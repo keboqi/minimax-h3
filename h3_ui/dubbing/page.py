@@ -112,11 +112,12 @@ class DubRun(PageRun):
     file: str | None = None
     batch: bool = False
     dub_video: str | None = None
+    shot_progress: dict[str, dict[str, str]] | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
         return {**super().public(scene_id), "task": self.task, "session": self.session, "step": self.step,
                 "audio": self.audio is not None, "file": Path(self.file).name if self.file else None,
-                "batch": self.batch, "dub_video": self.dub_video}
+                "batch": self.batch, "dub_video": self.dub_video, "shot_progress": self.shot_progress}
 
 
 def _plain(text: str) -> str:
@@ -210,15 +211,14 @@ def _result_player_html(session_id, output, player) -> str:
     return player_html(player, key=Path(output).stem, url=urls.__getitem__)
 
 
-def _lip_sync_payload(sid: str, video: Path | None) -> dict | None:
+def _lip_sync_payload(sid: str, output_path: str, video: Path | None, out: Path | None) -> dict | None:
     """Lip-sync availability, latest output, and any uncertain shots for optional review."""
-    if video is None or not video.is_file():
+    if video is None and out is None:
         return None
-    folder = player_folder(video)
-    ready = (folder / "alignment.json").is_file() and (folder / "alignment.npz").is_file()
-    out = video.with_name(f"{video.stem}.lipsync.mp4")
+    folder = player_folder(output_path)
+    ready = video is not None and (folder / "alignment.json").is_file() and (folder / "alignment.npz").is_file()
     output = None
-    if out.is_file():
+    if out is not None:
         ver = _version(out)
         output = {
             "name": out.name,
@@ -234,8 +234,8 @@ def _lip_sync_payload(sid: str, video: Path | None) -> dict | None:
         except (OSError, ValueError):
             report = None
     return {
-        "video": video.name,
-        "video_version": _version(video),
+        "video": video.name if video else None,
+        "video_version": _version(video) if video else None,
         "ready": ready,
         "output": output,
         "report": {
@@ -276,15 +276,16 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
         cues = len(player.lines)
         timed = sum(bool(cue.get("translation_words")) for cue in player.lines)
         failed = [cue.get("line_number") for cue in player.lines if cue.get("take_problem")]
-    snapshot = read_snapshot(result.audio or result.video) or {}
+    snapshot = read_snapshot(result.audio or result.video or result.lip_sync) or {}
     settings = snapshot.get("settings") or {}
+    latest_file = Path(output) if Path(output).is_file() else result.lip_sync
     return {"html": html, "files": files, "label": getattr(player, "target_language", "") or "",
-            "when": time.strftime("%b %d, %H:%M", time.localtime(Path(output).stat().st_mtime))
-            if Path(output).exists() else "",
+            "when": time.strftime("%b %d, %H:%M", time.localtime(latest_file.stat().st_mtime)) if latest_file else "",
             "duration": getattr(player, "duration", 0.0), "separated": getattr(player, "music", None) is not None,
             "word_timing": bool(getattr(player, "word_timing", False)), "cues": cues, "timed": timed,
             "failed": failed, "export": bool(result.video and result.translated_subtitles),
-            "lip_sync": _lip_sync_payload(sid, result.video),
+            "lip_sync": _lip_sync_payload(sid, output, result.video, result.lip_sync),
+            "has_video_player": bool(player and player.video),
             "settings": {key: settings.get(key) for key in ("timing", "preset", "voice_mode", "word_timing")}}
 
 
@@ -723,10 +724,13 @@ def install_dubbing_page(
             updates.close()
 
     def start(request: Request, kind: str, key: str, task: str, callback: Callable, values: list,
-              read: Callable[[DubRun, tuple], None], *, job=True, session_id=None, dub_video=None) -> dict:
+              read: Callable[[DubRun, tuple], None], *, job=True, session_id=None, dub_video=None,
+              shot_keys: list[str] | None = None) -> dict:
         owner = owner_of(request)
         request_session = session_of(request)
         run = DubRun(owner, key, kind, task=task, session=session_id, dub_video=dub_video)
+        if shot_keys is not None:
+            run.shot_progress = {key: {"state": "queued"} for key in shot_keys}
         run.status = "Starting…"
 
         def work(run: DubRun):
@@ -741,6 +745,8 @@ def install_dubbing_page(
     def reader(status_index: int, *, session_index: int | None = None, audio_index: int | None = None,
                file_index: int | None = None) -> Callable[[DubRun, tuple], None]:
         def read(run: DubRun, update: tuple) -> None:
+            if run.shot_progress is not None and isinstance(event := update[0], dict):
+                run.shot_progress = {**run.shot_progress, event["shot_key"]: event}
             status = _status(update[status_index])
             if status:
                 if status.strip() in ("Interrupted.", "Auto interrupted."):
@@ -1160,7 +1166,7 @@ def install_dubbing_page(
                     refinement=h3_refinement,
                 ),
                 [session_id, shot_keys, strength, feather, str(dub), revision],
-                reader(1), session_id=session_id, dub_video=dub.name,
+                reader(1), session_id=session_id, dub_video=dub.name, shot_keys=shot_keys,
             )
 
     @app.post(f"{API}/lip-sync-assemble", include_in_schema=False)
@@ -1397,13 +1403,7 @@ def install_dubbing_page(
         with found():
             owner_of(request)
             result = latest_result(session)
-        lip_sync_out = (
-            result.video.with_name(f"{result.video.stem}.lipsync.mp4")
-            if result.video is not None else None
-        )
-        candidates = [result.video, result.audio, *result.subtitles]
-        if lip_sync_out is not None and lip_sync_out.is_file():
-            candidates.append(lip_sync_out)
+        candidates = [result.video, result.audio, result.lip_sync, *result.subtitles]
         files = {path.name: path for path in candidates if path is not None}
         if name not in files:
             raise not_found()

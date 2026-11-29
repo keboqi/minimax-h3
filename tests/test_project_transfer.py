@@ -40,6 +40,7 @@ from h3_app.project_transfer import (
     import_remote_projects,
     list_local_projects,
     normalize_server_url,
+    project_export_stamp,
     rename_local_project,
 )
 from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
@@ -1057,14 +1058,18 @@ def test_local_project_manage_routes_and_ui_callbacks(tmp_path: Path):
         demo.close()
 
 
-def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_path: Path):
+def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_takes(tmp_path: Path, monkeypatch):
     from h3_app.dubbing.lip_sync import (
         PLAN_FILE,
         REPORT_FILE,
+        TAKES_DIR,
         WINDOW_CACHE_DIR,
         build_lip_sync_plan_payload,
+        lip_sync_take_preview_path,
         load_lip_sync_plan,
+        load_lip_sync_takes,
         load_manual_overrides,
+        save_lip_sync_takes,
         save_manual_overrides,
     )
     from h3_app.dubbing.lip_sync_match import (
@@ -1143,6 +1148,25 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         session.data["last_output"] = str(dub_mp4)
         session.save()
         dubbing_projects.save(src_runtime, "Talk Dub", session.id, source_video, {"target_language": "Chinese"})
+        stamp_before_takes = project_export_stamp("dubbing", "Talk Dub", store=src_store, runtime=src_runtime)
+        (player_dir / TAKES_DIR).mkdir()
+        takes = []
+        for number in (1, 2):
+            cache_name = f"win_take_{number}.mp4"
+            preview_name = f"preview_{number}.mp4"
+            (player_dir / WINDOW_CACHE_DIR / cache_name).write_bytes(f"rendered window {number}".encode())
+            (player_dir / TAKES_DIR / preview_name).write_bytes(f"rendered preview {number}".encode())
+            takes.append({
+                "id": f"t{number}", "number": number, "preview_file": preview_name,
+                "windows": [{"cache_file": cache_name}],
+            })
+        save_lip_sync_takes(dub_mp4, {
+            "dub": dub_mp4.name,
+            "dub_fingerprint": video_fingerprint(dub_mp4),
+            "shots": {"0:Host": {"active_take_id": "t2", "takes": takes}},
+            "assembled": {"output": dub_lipsync.name, "shot_takes": {"0:Host": "t2"}},
+        })
+        assert project_export_stamp("dubbing", "Talk Dub", store=src_store, runtime=src_runtime) != stamp_before_takes
         archive = export_project_archive("dubbing", "Talk Dub", tmp_path / "talk_dub.zip", store=src_store, runtime=src_runtime)
 
     with zipfile.ZipFile(archive, "r") as zf:
@@ -1151,6 +1175,8 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         assert f"result_player/{PLAN_FILE}" in names
         assert f"result_player/{REPORT_FILE}" in names
         assert f"result_player/{WINDOW_CACHE_DIR}/win_cached.mp4" not in names
+        for number in (1, 2):
+            assert f"result_player/{WINDOW_CACHE_DIR}/win_take_{number}.mp4" in names
         assert "session/vocals.wav" in names
         assert "session/takes/0.wav" in names
         assert "session/timed/0.wav" not in names
@@ -1165,6 +1191,8 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         assert first["status"] == "imported"
         _, imported_session = dubbing_projects.load(dst_runtime, "Talk Dub")
         imported_dub = Path(imported_session.data["last_output"])
+        assert imported_dub.read_bytes() == dub_mp4.read_bytes()
+        assert imported_dub.with_name(dub_lipsync.name).read_bytes() == dub_lipsync.read_bytes()
         # Simulate mtime drift on destination filesystem; fingerprint still matches.
         orig_stat = imported_dub.stat()
         os.utime(imported_dub, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 5_000_000_000))
@@ -1174,6 +1202,10 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         assert loaded_plan["video_fingerprint"] == video_fingerprint(imported_dub)
         assert loaded_plan["assignments"][0]["track_id"] == 7
         assert load_manual_overrides(imported_dub) == {(0, "Host"): 7}
+        imported_takes = load_lip_sync_takes(imported_dub)
+        assert imported_takes["shots"]["0:Host"]["active_take_id"] == "t2"
+        assert imported_takes["shots"]["0:Host"]["takes"] == takes
+        assert lip_sync_take_preview_path(imported_dub, "0:Host", "t1").read_bytes() == b"rendered preview 1"
 
         roots = (dst_runtime.output_dir, dst_runtime.outputs_dir)
         videos, video_total = dst_store.catalog_page(kind="Video", roots=roots)
@@ -1182,15 +1214,24 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         assert {Path(row["path"]).name for row in videos} == {imported_dub.name, f"{imported_dub.stem}.lipsync.mp4"}
 
         # Conflict rename updates plan video target and report output filename.
+        unrelated_assembly = imported_dub.with_name(f"{imported_dub.stem}_imported.lipsync.mp4")
+        unrelated_assembly.write_bytes(b"other project's assembled video")
         second = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
         assert second["status"] == "renamed"
         _, renamed_session = dubbing_projects.load(dst_runtime, second["target_name"])
         renamed_dub = Path(renamed_session.data["last_output"])
         assert renamed_dub.name != imported_dub.name
+        assert unrelated_assembly.read_bytes() == b"other project's assembled video"
+        assert renamed_dub.read_bytes() == dub_mp4.read_bytes()
+        assert renamed_dub.with_name(f"{renamed_dub.stem}.lipsync.mp4").read_bytes() == dub_lipsync.read_bytes()
         renamed_plan = load_lip_sync_plan(renamed_dub)
         assert renamed_plan is not None and renamed_plan["video"] == renamed_dub.name
         renamed_report = json.loads((dub_results.player_folder(renamed_dub) / REPORT_FILE).read_text(encoding="utf-8"))
         assert renamed_report["output"] == f"{renamed_dub.stem}.lipsync.mp4"
+        renamed_takes = load_lip_sync_takes(renamed_dub)
+        assert renamed_takes["shots"]["0:Host"] == imported_takes["shots"]["0:Host"]
+        assert renamed_takes["assembled"]["output"] == f"{renamed_dub.stem}.lipsync.mp4"
+        assert lip_sync_take_preview_path(renamed_dub, "0:Host", "t2").read_bytes() == b"rendered preview 2"
 
     with _using_workspace_env(src_runtime):
         dub_mp4.write_bytes(b"replacement video with a different fingerprint")
@@ -1203,8 +1244,44 @@ def test_dubbing_transfer_preserves_lipsync_plan_overrides_and_skips_caches(tmp_
         cached_audio.write_bytes(b"stretched take")
         import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="overwrite")
         assert load_lip_sync_plan(imported_dub) is None
+        assert load_lip_sync_takes(imported_dub)["shots"] == {}
         assert cached_audio.read_bytes() == b"stretched take"
         assert not stale_subtitle.exists()
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from h3_app.jobs import JOBS
+    from h3_app.workspace_store import install_owner_cookie
+    from h3_ui.dubbing.handlers import DubbingHandlers, DubbingServices
+    from h3_ui.dubbing.page import install_dubbing_page
+
+    with _using_workspace_env(src_runtime):
+        dub_mp3.unlink()
+        dub_mp4.unlink()
+        dub_lipsync.write_bytes(b"standalone assembled video")
+        archive = export_project_archive("dubbing", "Talk Dub", archive, store=src_store, runtime=src_runtime)
+        with zipfile.ZipFile(archive) as zf:
+            assert zf.read(f"result/{dub_lipsync.name}") == b"standalone assembled video"
+            assert f"result/{dub_mp4.name}" not in zf.namelist()
+
+    with _using_workspace_env(dst_runtime):
+        import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="overwrite")
+        assert imported_dub.with_name(dub_lipsync.name).read_bytes() == b"standalone assembled video"
+
+        standalone = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
+        monkeypatch.setattr(JOBS, "store", dst_store)
+        app = FastAPI()
+        install_owner_cookie(app, dst_store)
+        install_dubbing_page(app, DubbingHandlers(DubbingServices(lambda: dst_runtime, None, lambda _mode: [], gpu=False)))
+        client = TestClient(app)
+        payload = client.post("/dubbing/api/project/load", json={"name": standalone["target_name"]}).json()
+        assert "session" in payload, payload
+        result = payload["session"]["result"]
+        assert result["lip_sync"]["video"] is None
+        assert not result["has_video_player"]
+        lip_sync = result["lip_sync"]["output"]
+        assert client.get(lip_sync["inline_url"]).content == b"standalone assembled video"
+        assert client.get(lip_sync["url"]).content == b"standalone assembled video"
 
 
 def test_storyboard_references_cast_and_media_scenes_stay_done_after_transfer(tmp_path: Path):

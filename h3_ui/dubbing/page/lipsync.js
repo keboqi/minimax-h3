@@ -69,8 +69,8 @@ const lsState = {
   settingsOpen: false,
   assemblyOpen: false,
   checkedKeys: new Set(),
-  activeBatchKeys: new Set(),
-  lastRenderedKeys: [],
+  shotProgressKey: null,
+  renderedBatchKey: null,
   autoplayPreview: false,
   queueScrollTop: 0,
   videoTime: null,
@@ -97,18 +97,37 @@ function stopOverlayLoop() {
 
 function reviewTarget(app) {
   const ls = app.session?.result?.lip_sync;
-  return ls ? {session: app.session.id, video: ls.video, video_version: ls.video_version} : null;
+  return ls?.video ? {session: app.session.id, video: ls.video, video_version: ls.video_version} : null;
 }
 
 function isLipSyncBusy(app) {
   return !!app.runs?.auto?.active || !!app.runs?.["lip-sync"]?.active || !!app.runs?.["lip-sync-detect"]?.active;
 }
 
-function isShotBatchActive(app) {
-  return !!app.runs?.["lip-sync"]?.active && app.runs["lip-sync"].task === "lip-sync-shots";
+function shotBatchRun(app) {
+  const run = app.runs?.["lip-sync"];
+  const target = reviewTarget(app);
+  return target && run?.task === "lip-sync-shots" && run.session === target.session && run.dub_video === target.video ? run : null;
 }
 
-export async function loadLipSyncPlan(app, {silent = false, openPreview = false} = {}) {
+export async function syncLipSyncShotProgress(app) {
+  const run = shotBatchRun(app);
+  if (!run?.active || app.screen !== "lipsync" || !lsState.data) return;
+  const progress = run.shot_progress || {};
+  const key = JSON.stringify([run.id, progress]);
+  if (key === lsState.shotProgressKey) return;
+  const rendered = Object.values(progress).filter(({state}) => state === "rendered").length;
+  const renderedKey = JSON.stringify([run.id, rendered]);
+  if (rendered && renderedKey !== lsState.renderedBatchKey) {
+    if (!await loadLipSyncPlan(app, {silent: true, preserveVideo: true})) return;
+  } else {
+    rerenderLipSync(app, {preserveVideo: true});
+  }
+  lsState.shotProgressKey = key;
+  lsState.renderedBatchKey = renderedKey;
+}
+
+export async function loadLipSyncPlan(app, {silent = false, previewKey = null, preserveVideo = false} = {}) {
   const target = reviewTarget(app);
   if (!target) return;
   const key = JSON.stringify(target);
@@ -117,7 +136,7 @@ export async function loadLipSyncPlan(app, {silent = false, openPreview = false}
       targetKey: key, data: null, saving: false, selectedShot: 0, selectedSpeaker: null,
       stageMode: "align", compareOriginal: false, compareOffset: null, compareResume: false,
       sizeDrawerOpen: false, settingsOpen: false, assemblyOpen: false,
-      checkedKeys: new Set(), activeBatchKeys: new Set(), lastRenderedKeys: [], autoplayPreview: false,
+      checkedKeys: new Set(), shotProgressKey: null, renderedBatchKey: null, autoplayPreview: false,
       queueScrollTop: 0, videoTime: null,
     });
   }
@@ -129,31 +148,26 @@ export async function loadLipSyncPlan(app, {silent = false, openPreview = false}
     const data = await api.get("lip-sync-plan", target);
     if (isCurrent()) {
       lsState.data = data;
-      lsState.activeBatchKeys.clear();
-      if (openPreview) {
-        const focusKey = lsState.lastRenderedKeys[0]
-          || (lsState.selectedSpeaker ? `${lsState.selectedShot}:${lsState.selectedSpeaker}` : null);
-        lsState.lastRenderedKeys = [];
-        if (focusKey) {
-          const sep = focusKey.indexOf(":");
+      if (previewKey) {
+        const take = activeTakeFor(data, previewKey);
+        if (take?.preview_url) {
+          const sep = previewKey.indexOf(":");
           if (sep > 0) {
-            lsState.selectedShot = Number(focusKey.slice(0, sep));
-            lsState.selectedSpeaker = focusKey.slice(sep + 1);
-          }
-          const take = activeTakeFor(data, focusKey);
-          if (take?.preview_url) {
+            lsState.selectedShot = Number(previewKey.slice(0, sep));
+            lsState.selectedSpeaker = previewKey.slice(sep + 1);
             lsState.stageMode = "preview";
             lsState.compareOriginal = false;
             lsState.autoplayPreview = true;
           }
         }
       }
+      return true;
     }
   } catch (error) {
     if (isCurrent()) lsState.error = error.message;
   } finally {
     if (lsState.request === request) lsState.loading = false;
-    if (isCurrent() && app.screen === "lipsync") app.render();
+    if (isCurrent() && app.screen === "lipsync") rerenderLipSync(app, {preserveVideo});
   }
 }
 
@@ -689,12 +703,17 @@ function renderLockedReason(ls, app, plan) {
   return "";
 }
 
-function failedWindowMap(ls) {
+function failedWindowMap(app) {
+  const ls = app.session?.result?.lip_sync;
   const failedWindows = Array.isArray(ls?.report?.failed_windows) ? ls.report.failed_windows : [];
   const map = new Map();
   for (const f of failedWindows) {
     const k = `${f.shot_index}:${f.speaker}`;
     if (!map.has(k)) map.set(k, f);
+  }
+  for (const [key, progress] of Object.entries(shotBatchRun(app)?.shot_progress || {})) {
+    if (progress.state === "rendered") map.delete(key);
+    else if (progress.state === "failed") map.set(key, progress);
   }
   return map;
 }
@@ -945,7 +964,7 @@ function assemblyDrawerHtml(items, data, plan, asm, failedByKey, canRender, canA
         <h3>Fast-splice assembly map</h3>
         <span class="muted small">Splices each shot's active take onto the dubbed MP4 on CPU — no GPU re-rendering.</span>
         <span class="spacer"></span>
-        ${data?.output ? '<button type="button" class="btn btn-small" data-ls-action="to-result">Watch in Result →</button>' : ""}
+        ${data?.output ? '<button type="button" class="btn btn-small" data-ls-action="watch-assembly">Watch assembled video →</button>' : ""}
       </div>
       <div class="ls-timeline-map">${tiles}</div>
       ${asm.changedShots.length ? `
@@ -1024,7 +1043,7 @@ function onboardingHtml(app, ls, data, detectReason) {
 export function renderLipSync(app) {
   const result = app.session?.result;
   const ls = result?.lip_sync;
-  if (!result || !ls) {
+  if (!ls?.video) {
     return `
       <div class="card card-pad stack-12">
         <h1>Lip sync</h1>
@@ -1048,12 +1067,12 @@ export function renderLipSync(app) {
 
   const items = shotItems(plan);
   const asm = assemblySummary(items, data, plan);
-  const failedByKey = failedWindowMap(ls);
+  const failedByKey = failedWindowMap(app);
   const {uncertainCount, confirmedCount, offCount} = shotCounts(items);
   const renderReason = renderLockedReason(ls, app, plan);
   const busy = isLipSyncBusy(app);
-  const batchActive = isShotBatchActive(app);
-  if (!batchActive && lsState.activeBatchKeys.size) lsState.activeBatchKeys.clear();
+  const batchRun = shotBatchRun(app);
+  const pendingProgress = batchRun?.active ? batchRun.shot_progress : null;
   const canRender = !!(plan.revision && !renderReason && !lsState.loading);
   const canAssemble = !!(asm.activeTakesCount > 0 && !lsState.loading);
 
@@ -1167,7 +1186,7 @@ export function renderLipSync(app) {
             <button type="button" class="btn btn-small" data-ls-action="detect" data-busy="lip-sync-detect" data-locked="${!!detectReason}" ${detectReason ? `disabled title="${esc(detectReason)}"` : ""}>
               Re-detect
             </button>
-            ${data?.output && asm.changedCount === 0 ? '<button type="button" class="btn btn-small" data-ls-action="to-result">Watch in Result →</button>' : ""}
+            ${data?.output ? '<button type="button" class="btn btn-small" data-ls-action="watch-assembly">Watch assembled video →</button>' : ""}
             ${primaryCommandCta}
           </div>
         </div>
@@ -1321,10 +1340,13 @@ export function renderLipSync(app) {
           <div class="ls-queue-list">
             ${visible.map((it) => {
               const failedEntry = failedByKey.get(it.key);
-              const queued = batchActive && lsState.activeBatchKeys.has(it.key);
-              const badge = queued
+              const progress = pendingProgress?.[it.key]?.state;
+              const rendering = progress === "rendering";
+              const badge = rendering
                 ? {label: "Rendering…", cls: "chip", tone: "ok"}
-                : failedEntry
+                : progress === "queued"
+                  ? {label: "Queued", cls: "chip chip-quiet", tone: "quiet"}
+                  : failedEntry
                   ? {label: "Failed", cls: "chip chip-fail", tone: "fail"}
                   : takeStatusBadge(it, plan, data);
               const selected = activeItem && it.key === activeItem.key;
@@ -1338,7 +1360,7 @@ export function renderLipSync(app) {
                   ? `Take ${tk.number} · ${formatTakeMeta(tk, it.shot)}`
                   : shotTargetDescription(it, plan);
               return `
-                <div class="ls-shot-row ${selected ? "selected" : ""} ${queued ? "is-rendering" : ""}" data-ls-row-key="${esc(it.key)}">
+                <div class="ls-shot-row ${selected ? "selected" : ""} ${rendering ? "is-rendering" : ""}" data-ls-row-key="${esc(it.key)}">
                   <input type="checkbox" class="ls-shot-check" data-ls-check="${esc(it.key)}" ${checked ? "checked" : ""} ${uncheckable ? "disabled" : ""} aria-label="Select Shot ${it.shot.index + 1} ${esc(speakerLabel(it.speaker))}">
                   <button type="button" class="ls-shot-main" data-ls-shot="${it.shot.index}" data-ls-speaker="${esc(it.speaker)}" data-ls-time="${it.seekTime}">
                     <div class="row align-center">
@@ -1486,12 +1508,12 @@ function captureQueueScroll() {
 function rerenderLipSync(app, {preserveVideo = false} = {}) {
   captureQueueScroll();
   const video = preserveVideo ? document.getElementById("ls-video") : null;
-  const savedTime = video && video.dataset.stageMode === "align" ? video.currentTime : null;
+  const savedTime = video ? video.currentTime : null;
   const wasPaused = video ? video.paused : true;
   app.render();
   if (savedTime !== null) {
     const nextVideo = document.getElementById("ls-video");
-    if (nextVideo && nextVideo.dataset.stageMode === "align") {
+    if (nextVideo && nextVideo.getAttribute("src") === video.getAttribute("src") && nextVideo.dataset.stageMode === video.dataset.stageMode) {
       const restore = () => {
         nextVideo.currentTime = savedTime;
         if (!wasPaused) nextVideo.play().catch(() => {});
@@ -1752,7 +1774,7 @@ function syncFaceSizeUI(app) {
     renderBtn.dataset.locked = String(locked);
     renderBtn.disabled = busy || locked;
   }
-  const failedByKey = failedWindowMap(ls);
+  const failedByKey = failedWindowMap(app);
   for (const it of items) {
     const badgeEl = document.querySelector(`[data-ls-row-badge="${CSS.escape(it.key)}"]`);
     if (badgeEl && !failedByKey.has(it.key)) {
@@ -1877,7 +1899,7 @@ function selectShotInPlace(app, shotIndex, speaker, seekTime, {scroll = false} =
   const activeTake = activeItem ? activeTakeFor(data, activeItem.key) : null;
   const activeStatus = activeItem ? shotTakeStatus(activeItem, data) : "unrendered";
   const ls = app.session?.result?.lip_sync;
-  const failedByKey = failedWindowMap(ls);
+  const failedByKey = failedWindowMap(app);
 
   const stageTop = document.getElementById("ls-stage-top");
   if (stageTop) stageTop.innerHTML = stageTopHtml(activeItem, items, entry, activeTake, false, false);
@@ -1949,12 +1971,7 @@ function renderShotsPayload(app, shotKeys, {fresh = true} = {}) {
 function startShotRender(app, shotKeys) {
   const payload = renderShotsPayload(app, shotKeys, {fresh: true});
   if (!payload) return;
-  lsState.lastRenderedKeys = payload.shot_keys;
-  lsState.activeBatchKeys = new Set(payload.shot_keys);
-  app.startRun("lip-sync-shots", payload).then((run) => {
-    if (run && app.screen === "lipsync") rerenderLipSync(app, {preserveVideo: true});
-    else if (!run) lsState.activeBatchKeys.clear();
-  });
+  app.startRun("lip-sync-shots", payload);
 }
 
 export function bindLipSync(app) {
@@ -1977,7 +1994,7 @@ export function bindLipSync(app) {
       const kind = jumpBtn.dataset.lsJump;
       const plan = lsState.data?.plan;
       const items = shotItems(plan);
-      const failedByKey = failedWindowMap(app.session?.result?.lip_sync);
+      const failedByKey = failedWindowMap(app);
       if (kind === "ready") lsState.filter = "ready";
       else if (kind === "pending") lsState.filter = "pending";
       else lsState.filter = "attention";
@@ -2085,7 +2102,8 @@ export function bindLipSync(app) {
     const btn = event.target.closest("[data-ls-action]");
     if (!btn) return;
     const action = btn.dataset.lsAction;
-    if (action === "to-result") {
+    if (action === "to-result" || action === "watch-assembly") {
+      if (action === "watch-assembly") app.playerView = {...app.playerView, video: "lipsync"};
       stopOverlayLoop();
       app.go("result");
     } else if (action === "to-dub") {

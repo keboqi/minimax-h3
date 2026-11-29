@@ -1371,6 +1371,7 @@ def project_export_stamp(
 
     if kind == "dubbing":
         from h3_app.dubbing import projects as dubbing_projects, results as dub_results
+        from h3_app.dubbing.lip_sync import TAKES_FILE
 
         mtimes = dubbing_projects.project_mtime_ns(runtime, project_id)
         if mtimes is None:
@@ -1383,9 +1384,10 @@ def project_export_stamp(
             f"{mtimes[0]}:{mtimes[1]}",
             json.dumps(data.get("settings") or {}, sort_keys=True, ensure_ascii=False),
             _stat_stamp(last_path),
-            _stat_stamp(last_path.with_name(f"{last_path.stem}.lipsync.mp4") if last_path else None),
+            _stat_stamp(dub_results.lip_sync_output_path(last_path) if last_path else None),
             _stat_stamp(player_dir / dub_results.PLAYER_FILE if player_dir else None),
             _stat_stamp(player_dir / "lip_sync_plan.json" if player_dir else None),
+            _stat_stamp(player_dir / TAKES_FILE if player_dir else None),
         ]
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
@@ -2303,6 +2305,7 @@ def _skip_dubbing_player_rel(rel: PurePosixPath) -> bool:
 
 def _export_dubbing(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     from h3_app.dubbing import projects as dubbing_projects, results as dub_results
+    from h3_app.dubbing.lip_sync import WINDOW_CACHE_DIR, load_lip_sync_takes
 
     data, session = dubbing_projects.load(runtime, project_id)
     plan_out.add_dir(session.root, "session", skip_rel=_skip_dubbing_session_rel)
@@ -2324,20 +2327,29 @@ def _export_dubbing(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
         last_path = Path(last_output)
         last_output_name = last_path.name
         last_output_stem = last_path.stem
-        candidates = [result.audio, result.video, *result.subtitles]
+        candidates = [result.audio, result.video, result.lip_sync, *result.subtitles]
+        take_windows = set()
         if result.video is not None:
-            lipsync = result.video.with_name(f"{result.video.stem}.lipsync.mp4")
-            if lipsync.is_file():
-                candidates.append(lipsync)
+            take_windows = {
+                window["cache_file"]
+                for shot in load_lip_sync_takes(result.video)["shots"].values()
+                for take in shot["takes"]
+                for window in take["windows"]
+            }
         for file_path in candidates:
             if file_path is None:
                 continue
             plan_out.add_file(file_path, f"result/{file_path.name}")
             snap = snapshot_path(file_path)
             plan_out.add_file(snap, f"result/{snap.name}")
-        plan_out.add_dir(
-            dub_results.player_folder(last_path), "result_player", skip_rel=_skip_dubbing_player_rel
-        )
+        def skip_player_file(rel: PurePosixPath) -> bool:
+            if not _skip_dubbing_player_rel(rel):
+                return False
+            if rel == PurePosixPath(WINDOW_CACHE_DIR):
+                return not take_windows
+            return rel.parent != PurePosixPath(WINDOW_CACHE_DIR) or rel.name not in take_windows
+
+        plan_out.add_dir(dub_results.player_folder(last_path), "result_player", skip_rel=skip_player_file)
 
     plan_out.writestr(
         "project.json",
@@ -3495,6 +3507,7 @@ def _import_dubbing(
                 for candidate in (last_output_name, f"{orig_stem}.mp3", f"{orig_stem}.mp4", f"{orig_stem}.lipsync.mp4")
             ):
                 used_stems = {p.stem for p in dub_out_dir.iterdir() if p.is_file()}
+                used_stems |= {p.name.removesuffix(".lipsync.mp4") for p in dub_out_dir.glob("*.lipsync.mp4") if p.is_file()}
                 target_stem = _unique_name(orig_stem, used_stems, style="stem")
 
             for arc_name in result_entries:
@@ -3572,7 +3585,7 @@ def _import_dubbing(
                                     )
                             write_json_atomic(meta_path, meta)
 
-                    from h3_app.dubbing.lip_sync import PLAN_FILE, REPORT_FILE
+                    from h3_app.dubbing.lip_sync import PLAN_FILE, REPORT_FILE, TAKES_FILE
 
                     plan_path = work_player.get(f"result_player/{PLAN_FILE}")
                     if plan_path:
@@ -3584,6 +3597,19 @@ def _import_dubbing(
                             plan["video"] = f"{target_stem}.mp4"
                             write_json_atomic(plan_path, plan)
 
+
+                    takes_path = work_player.get(f"result_player/{TAKES_FILE}")
+                    if takes_path:
+                        try:
+                            takes = json.loads(takes_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            takes = None
+                        if isinstance(takes, dict) and takes.get("dub") == f"{orig_stem}.mp4":
+                            takes["dub"] = f"{target_stem}.mp4"
+                            assembled = takes.get("assembled")
+                            if isinstance(assembled, dict) and assembled.get("output") == f"{orig_stem}.lipsync.mp4":
+                                assembled["output"] = f"{target_stem}.lipsync.mp4"
+                            write_json_atomic(takes_path, takes)
 
                     report_path = work_player.get(f"result_player/{REPORT_FILE}")
                     if report_path is not None and report_path.is_file():

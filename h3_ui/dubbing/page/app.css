@@ -387,6 +387,7 @@ details.sec > summary { cursor: pointer; min-height: 32px; display: flex; align-
 .result-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .result-player { overflow: hidden; }
+.standalone-lip-sync { display: block; width: 100%; max-height: 75vh; background: var(--screen); }
 .player-controls { display: flex; flex-wrap: wrap; gap: 10px 20px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
 .control { display: flex; align-items: center; gap: 8px; }
 .output-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px; }

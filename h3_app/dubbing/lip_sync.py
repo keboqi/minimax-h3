@@ -2340,10 +2340,12 @@ def render_lip_sync_shots(
         for shot_pos, (s_idx, spk) in enumerate(ordered_shot_keys, start=1):
             check_cancelled()
             s_key = shot_key_str(s_idx, spk)
+            yield {"shot_key": s_key, "state": "rendering"}
             existing_entry = registry.get("shots", {}).get(s_key) or {}
             next_num = int(existing_entry.get("next_number") or (len(existing_entry.get("takes") or ()) + 1))
             shot_wins = windows_by_key[(s_idx, spk)]
             shot_rendered: list[tuple[LipSyncWindow, Path]] = []
+            first_failure = len(failed_windows)
 
             for w_idx, window in enumerate(shot_wins, start=1):
                 check_cancelled()
@@ -2467,6 +2469,9 @@ def render_lip_sync_shots(
                 )
                 save_lip_sync_takes(dub, registry)
                 rendered_shots.append({"shot_key": s_key, "shot_index": s_idx, "speaker": spk, "take": take})
+                yield {"shot_key": s_key, "state": "rendered"}
+            else:
+                yield {"shot_key": s_key, "state": "failed", "error": failed_windows[first_failure]["error"]}
 
     if not rendered_shots:
         if failed_windows:

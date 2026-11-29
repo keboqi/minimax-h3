@@ -18,6 +18,10 @@ function playerVideo(app) {
   return available && app.playerView?.video !== "original" ? "lipsync" : "original";
 }
 
+function standaloneLipSyncUrl(result) {
+  return result.has_video_player ? null : result.lip_sync?.output?.inline_url;
+}
+
 function controls(app, result) {
   const same = app.session.same;
   const hasLipSync = !!result.lip_sync?.output;
@@ -126,13 +130,13 @@ function lipSyncCard(app, result) {
     <section class="card card-pad stack-10" aria-labelledby="ls-h">
       <div class="row align-center row-wrap"><h2 id="ls-h">Lip sync</h2>${stats}</div>
       <p class="muted small">${out
-        ? "Switch between Original and Lip sync video in the player above. Open the Lip Sync workspace to review or adjust face alignment and re-render."
+        ? (standaloneLipSyncUrl(result) ? "Play or download the assembled lip-sync video." : "Switch between Original and Lip sync video in the player above.")
         : "Auto-detect faces and speakers, confirm face alignment on the playing video with dubbed audio, then render lip sync."}</p>
       ${failedList}
       <div class="row row-wrap">
-        <button type="button" class="btn btn-small ${out ? "" : "btn-primary"}" data-action="to-lipsync">
+        ${ls.video ? `<button type="button" class="btn btn-small ${out ? "" : "btn-primary"}" data-action="to-lipsync">
           ${out ? "Open Lip Sync workspace →" : "Go to Lip Sync step →"}
-        </button>
+        </button>` : ""}
         ${out ? `<a class="btn btn-small btn-primary" href="${esc(out.url)}" download>${icon("download", 14)} Download lip-sync MP4 (${size(out.size)})</a>` : ""}
       </div>
     </section>`;
@@ -211,7 +215,7 @@ export function renderResult(app) {
           <button type="button" class="btn btn-small btn-fail" data-action="retry-failed">Retry in Review lines</button>
         </div>` : ""}
       <section class="card result-player" aria-label="Player">
-        ${controls(app, result)}
+        ${standaloneLipSyncUrl(result) ? "" : controls(app, result)}
         <div class="player-slot" id="player-slot"></div>
       </section>
       <div class="output-grid">
@@ -285,7 +289,8 @@ export async function afterResult(app) {
   const slot = document.getElementById("player-slot");
   const result = app.session?.result;
   if (!slot || !result) return;
-  if (result.html === null) {
+  const standalone = standaloneLipSyncUrl(result);
+  if (!standalone && result.html === null) {
     slot.textContent = "Loading player…";
     if (!playerRequests.has(result)) playerRequests.set(result, api.get("result-player", {session: app.session.id}));
     try {
@@ -297,14 +302,16 @@ export async function afterResult(app) {
     }
     if (!slot.isConnected) return;
   }
-  const key = result.html;
+  const key = standalone
+    ? `<video class="standalone-lip-sync" src="${esc(standalone)}" controls playsinline preload="metadata" aria-label="Lip-sync video"></video>`
+    : result.html;
   if (mounted.key !== key) {
     if (!bindPlayers) bindPlayers = (await import("./player.js")).bindPlayers;
     if (!slot.isConnected) return;
     pauseResultPlayer();
     const node = document.createElement("div");
     node.className = "player-host";
-    node.innerHTML = result.html;
+    node.innerHTML = key;
     const cues = node.querySelector("[data-cues]");
     if (cues) {
       const tools = document.createElement("div");

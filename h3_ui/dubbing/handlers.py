@@ -543,7 +543,8 @@ class DubbingHandlers:
         result = load_result(output) if output else None
         if result is None:
             return (gr.skip(),) * 9
-        video = str(result.video) if result.video else None
+        picture = result.video or result.lip_sync
+        video = str(picture) if picture else None
         translated = result.translated_subtitles
         export = {"video": video, "subtitles": str(translated)} if video and translated else None
         return (panel_update(dub_html(result.player, scope="dub")) if result.player else gr.update(visible=False),
@@ -937,6 +938,9 @@ class DubbingHandlers:
                 **extra,
             ):
                 if isinstance(update, dict):
+                    if "shot_key" in update:
+                        yield update, None
+                        continue
                     rendered = update.get("rendered_shots") or ()
                     failed = update.get("failed_windows") or ()
                     if failed:

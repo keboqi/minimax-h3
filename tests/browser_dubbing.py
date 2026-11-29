@@ -2,7 +2,9 @@
 
 import json
 import os
+import re
 import subprocess
+from threading import Event
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -485,7 +487,7 @@ class DubbingBrowserTests(PageTests):
             browser.close()
 
     def test_workshop_lip_sync_disables_detect_preserves_video_and_shows_imported_plan(self):
-        from h3_app.dubbing.lip_sync import PLAN_FILE, build_lip_sync_plan_payload
+        from h3_app.dubbing.lip_sync import PLAN_FILE, build_lip_sync_plan_payload, save_lip_sync_takes
         from h3_app.dubbing.lip_sync_match import FaceTrack, Shot, SourceScan, TrackObservation, assign_speakers_to_shots
 
         lines = [{"speaker": spk, "start": start, "end": end, "source": spk, "translation": spk}
@@ -495,10 +497,17 @@ class DubbingBrowserTests(PageTests):
         dub = self.runtime.outputs_dir / "workshop_sample.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=160x120:r=24:d=2",
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(dub)], check=True)
-        dub.with_name("workshop_sample.lipsync.mp4").write_bytes(dub.read_bytes())
+        assembled = dub.with_name("workshop_sample.lipsync.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=160x120:r=24:d=2",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(assembled)], check=True)
         sessions.modify(session, lambda current: current.data.update(last_output=str(dub)))
         folder = player_folder(dub)
         folder.mkdir(parents=True)
+        audio = dub.with_suffix(".mp3")
+        original = folder / "original.mp3"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=2", str(audio)], check=True)
+        original.write_bytes(audio.read_bytes())
+        save_player(folder, Player(dub, audio, original, None, 2.0, []))
         spoken = {"0": [0.0, 0.9], "1": [1.1, 1.9]}
         (folder / "alignment.json").write_text(json.dumps({"lines": lines, "spoken": spoken}))
         np.savez(folder / "alignment.npz", **{key: np.ones(100, dtype=np.float32) for key in spoken})
@@ -508,6 +517,8 @@ class DubbingBrowserTests(PageTests):
         plan = build_lip_sync_plan_payload(dub=dub, scan=scan, lines=lines, spoken=spoken,
                                            assignments=assign_speakers_to_shots(scan, lines), windows=[])
         (folder / PLAN_FILE).write_text(json.dumps(plan))
+        save_lip_sync_takes(dub, {"dub": dub.name, "shots": {},
+                                  "assembled": {"output": assembled.name, "shot_takes": {"0:A": "t1"}}})
 
         boot = self.client.get("/dubbing/api/boot").json()
         boot.update(gpu=False, lip_sync=False, pipelines=[item for item in boot["pipelines"] if item["cloud"]])
@@ -544,13 +555,43 @@ class DubbingBrowserTests(PageTests):
             expect(page.get_by_role("button", name="Restore automatic match")).to_be_visible()
             expect(page.locator('[data-ls-action="render"]')).to_be_disabled()
 
+            page.locator('button[data-screen="result"]').click()
+            video = page.locator(".h3-dub-player video")
+            has_frame_color = """(red) => {
+                const video = document.querySelector('.h3-dub-player video');
+                if (!video || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 1;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(video, 0, 0, 1, 1);
+                return (ctx.getImageData(0, 0, 1, 1).data[0] > 200) === red;
+            }"""
+            page.locator('[data-player-control="video"][data-value="original"]').click()
+            expect(video).to_have_attribute("src", re.compile(r"/track\?.*name=video"))
+            page.wait_for_function(has_frame_color, arg=False)
+            page.locator('[data-player-control="video"][data-value="lipsync"]').click()
+            page.wait_for_function(has_frame_color, arg=True)
+            page.locator('[data-player-control="video"][data-value="original"]').click()
+            page.locator('button[data-screen="lipsync"]').click()
+            expect(page.locator("#ls-video")).to_have_attribute("src", re.compile(r"name=workshop_sample\.mp4"))
+            page.get_by_role("button", name="Watch assembled video").click()
+            expect(video).to_have_attribute("src", re.compile(r"name=workshop_sample\.lipsync\.mp4"))
+
             # When no plan exists in Workshop, the onboarding Auto-detect button is disabled and Skip to Result works.
             (folder / PLAN_FILE).unlink()
+            page.locator('button[data-screen="lipsync"]').click()
             page.reload()
             expect(page.locator('[data-ls-action="detect"]')).to_have_count(1)
             expect(page.locator('[data-ls-action="detect"]')).to_be_disabled()
             page.get_by_role("button", name="Skip to Result", exact=True).click()
             expect(page.locator("#screen")).to_have_attribute("data-screen", "result")
+
+            dub.unlink()
+            audio.unlink()
+            page.goto("http://dubbing.test/dubbing/")
+            page.locator('button[data-screen="result"]').click()
+            expect(page.get_by_label("Lip-sync video")).to_have_attribute("src", re.compile(r"name=workshop_sample\.lipsync\.mp4"))
+            expect(page.get_by_role("link", name="Download lip-sync MP4")).to_be_visible()
             browser.close()
 
     def test_face_size_range_filters_overlay_boxes_and_face_buttons(self):
@@ -781,6 +822,43 @@ class DubbingBrowserTests(PageTests):
             expect(page.locator(".ls-shot-row")).to_have_count(3)
             page.locator('[data-ls-action="toggle-hide-skipped"]').click()
             expect(page.locator(".ls-shot-row")).to_have_count(2)
+
+            finish_first = Event()
+            finish_second = Event()
+
+            def render_shots(**_kwargs):
+                yield {"shot_key": "0:A", "state": "rendering"}
+                if not finish_first.wait(10):
+                    return
+                entry = takes_reg["shots"]["0:A"]
+                take = {**entry["takes"][0], "id": "t2", "number": 2}
+                entry["takes"].append(take)
+                entry["active_take_id"] = "t2"
+                (folder / TAKES_FILE).write_text(json.dumps(takes_reg))
+                yield {"shot_key": "0:A", "state": "rendered"}
+                yield {"shot_key": "1:A", "state": "rendering"}
+                if finish_second.wait(10):
+                    yield {"rendered_shots": [take]}
+
+            with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                    patch("h3_ui.dubbing.page.run_job", lambda run, owner, session, family, values, callback: callback(*values)), \
+                    patch("h3_ui.dubbing.handlers.render_lip_sync_shots", side_effect=render_shots):
+                try:
+                    page.locator('[data-ls-check="0:A"]').check()
+                    page.locator('[data-ls-check="1:A"]').check()
+                    page.locator('[data-ls-action="render-selected"]').click()
+                    first_badge = page.locator('[data-ls-row-badge="0:A"]')
+                    second_badge = page.locator('[data-ls-row-badge="1:A"]')
+                    expect(first_badge).to_have_text("Rendering…")
+                    expect(second_badge).to_have_text("Queued")
+                    finish_first.set()
+                    expect(first_badge).to_have_text("T2 · Updated")
+                    expect(second_badge).to_have_text("Rendering…")
+                    page.locator('[data-ls-row-key="0:A"] button[data-ls-shot]').click()
+                    expect(page.locator('[data-ls-stage="preview"]')).to_be_enabled()
+                finally:
+                    finish_first.set()
+                    finish_second.set()
             browser.close()
 
 

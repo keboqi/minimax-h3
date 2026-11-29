@@ -8,7 +8,7 @@ import {renderSource, bindSource, autoBody} from "./source.js";
 import {bindBatch} from "./batch.js";
 import {renderReview, bindReview} from "./review.js";
 import {renderDub, bindDub, selectedTiming} from "./dub.js";
-import {renderLipSync, bindLipSync, afterLipSync, loadLipSyncPlan} from "./lipsync.js";
+import {renderLipSync, bindLipSync, afterLipSync, loadLipSyncPlan, syncLipSyncShotProgress} from "./lipsync.js";
 import {renderResult, bindResult, afterResult, pauseResultPlayer} from "./result.js";
 
 const STORE = "h3-dubbing-page";
@@ -106,7 +106,7 @@ function attention(session) {
 function renderSteps() {
   const session = app.session;
   const result = session?.result;
-  const hasLipSync = !!result?.lip_sync;
+  const hasLipSync = !!result?.lip_sync?.video;
   const done = {source: !!session, review: !!session && !!result, dub: !!result, lipsync: !!result?.lip_sync?.output, result: false};
   const notes = {
     source: app.source?.name || session?.source?.name || "",
@@ -240,6 +240,7 @@ export function setSession(session, {focus, keepSettings = false} = {}) {
     }
     app.focus = 0;
     app.linesRequest = null;
+    if (app.playerView) delete app.playerView.video;
     if (session && !keepSettings) app.settings.voice_mode = session.voice_default;
   }
   if (session?.pipeline && session.voice_modes && !session.voice_modes.includes(app.settings.voice_mode)) {
@@ -320,6 +321,7 @@ async function poll() {
     for (const [kind, run] of Object.entries(app.runs)) {
       await handleCompletion(kind, run);
     }
+    await syncLipSyncShotProgress(app);
     updateRunViews();
   } catch (_) {
     retry = true;
@@ -386,12 +388,15 @@ async function finished(kind, run) {
     }
     return;
   }
+  if (kind === "lip-sync" && run.task === "lip-sync-shots") {
+    if (run.session !== app.session?.id || run.dub_video !== app.session.result?.lip_sync?.video) return;
+    const completed = !run.error && !run.stop_requested && run.status !== "Interrupted.";
+    const previewKey = completed ? Object.keys(run.shot_progress || {}).find((key) => run.shot_progress[key].state === "rendered") : null;
+    await loadLipSyncPlan(app, {silent: true, previewKey, preserveVideo: !previewKey});
+    return;
+  }
   if (kind === "lip-sync" && !run.error && !run.stop_requested && run.status !== "Interrupted.") {
     if (run.session !== app.session?.id || run.dub_video !== app.session.result?.lip_sync?.video) return;
-    if (run.task === "lip-sync-shots") {
-      await loadLipSyncPlan(app, {silent: true, openPreview: true});
-      return;
-    }
     await refresh();
     if (run.session !== app.session?.id || run.dub_video !== app.session.result?.lip_sync?.video) return;
     await loadLipSyncPlan(app, {silent: true});

@@ -1481,13 +1481,17 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(reg["assembled"]["shot_takes"], {"0:A": "t1", "1:B": "t1"})
 
             # 2. Selective render of ONLY Shot 0 creates t2 + preview clip, does NOT touch Shot 1 or assemble.
-            shot_updates = list(render_lip_sync_shots(
+            shot_updates = render_lip_sync_shots(
                 dub=self.dub, shot_keys=["0:A"], services=None, reviewed_plan=plan,
                 fresh=True, engine="latentsync", runtime=runtime,
-            ))
+            )
+            self.assertEqual(next(shot_updates), {"shot_key": "0:A", "state": "rendering"})
+            self.assertEqual(next(update for update in shot_updates if isinstance(update, dict)),
+                             {"shot_key": "0:A", "state": "rendered"})
+            self.assertEqual(load_lip_sync_takes(self.dub)["shots"]["0:A"]["active_take_id"], "t2")
+            summary = next(shot_updates)
             self.assertEqual(len(worker_calls), 3)
             self.assertEqual(len(assembled_calls), 1)
-            summary = shot_updates[-1]
             self.assertEqual(len(summary["rendered_shots"]), 1)
             self.assertEqual(summary["rendered_shots"][0]["take"]["id"], "t2")
             preview = lip_sync_take_preview_path(self.dub, "0:A", "t2")

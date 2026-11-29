@@ -47,6 +47,11 @@ def player_folder(output: str | Path) -> Path:
     return output.parent / PLAYER_DIR / output.stem
 
 
+def lip_sync_output_path(output: str | Path) -> Path:
+    output = Path(output)
+    return output.with_name(f"{output.stem}.lipsync.mp4")
+
+
 def save_player(folder: Path, player: Player) -> None:
     folder = Path(folder)
     destination = folder / PLAYER_FILE
@@ -103,6 +108,7 @@ class SavedResult:
     video: Path | None
     subtitles: tuple[Path, ...]
     player: Player | None
+    lip_sync: Path | None
 
     @property
     def translated_subtitles(self) -> Path | None:
@@ -110,22 +116,24 @@ class SavedResult:
 
 
 def load_result(output: str | Path) -> SavedResult | None:
-    """Find this dub's outputs, including surviving audio if its video was removed."""
+    """Find this dub's surviving outputs, including the assembled lip-sync video."""
     output = Path(output)
     audio, video = output.with_suffix(".mp3"), output.with_suffix(".mp4")
     audio = audio if audio.is_file() else None
     video = video if video.is_file() else None
-    if audio is None and video is None:
+    lip_sync = lip_sync_output_path(output)
+    lip_sync = lip_sync if lip_sync.is_file() else None
+    if audio is None and video is None and lip_sync is None:
         return None
     # The dot boundary avoids collecting another dub whose stem starts with this one.
     subtitles = tuple(sorted(path for path in output.parent.iterdir()
                              if path.name.startswith(output.stem + ".")
                              and path.suffix == ".srt" and path.is_file()))
-    return SavedResult(audio, video, subtitles, load_player(output))
+    return SavedResult(audio, video, subtitles, load_player(output), lip_sync)
 
 
 def prune_players(output_dir: Path) -> None:
-    """Drop player folders whose dub was deleted from Media: neither its ``.mp3`` nor ``.mp4`` is left."""
+    """Drop player folders whose dub and assembled video were deleted from Media."""
     import shutil
 
     root = Path(output_dir) / PLAYER_DIR
@@ -133,5 +141,5 @@ def prune_players(output_dir: Path) -> None:
         if folder.name == SCAN_CACHE_DIR:
             continue
         if folder.is_dir() and not any((Path(output_dir) / f"{folder.name}{suffix}").exists()
-                                       for suffix in (".mp3", ".mp4")):
+                                       for suffix in (".mp3", ".mp4", ".lipsync.mp4")):
             shutil.rmtree(folder, ignore_errors=True)
