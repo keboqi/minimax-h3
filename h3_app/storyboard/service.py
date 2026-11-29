@@ -20,6 +20,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.gallery_store import gallery_thumbnail_path
 from h3_app.media_review import review_path
+from h3_app.media_tools import BT709_VUI_ARGS, bt709_normalize_filter, probe_video_color
 from h3_app.processes import run_media_process
 
 from . import clip, model, subtitles
@@ -1063,7 +1064,6 @@ class StoryboardService:
             model.is_media(scene) or ((take := model.active_take(board, scene)) and not take.get("latent"))
             for scene in board["scenes"]
         )
-        fit = f",scale={width}:{height}:flags=lanczos,setsar=1" if mixed else ""
         sound = f",aresample={clip.AUDIO_RATE},aformat=channel_layouts=stereo" if mixed else ""
         arguments, chains, videos, sounds = [], [], "", ""
         translations = translations or {}
@@ -1074,13 +1074,19 @@ class StoryboardService:
         captions = []
         elapsed_frames = 0
 
-        def cut(label, output, start, end=None):
+        def cut(label, output, start, end=None, *, norm=",format=yuv420p"):
             until = f":end_frame={end}" if end is not None else ""
-            return f"{label}trim=start_frame={start}{until},setpts=PTS-STARTPTS{fit},format=yuv420p[{output}]"
+            return f"{label}trim=start_frame={start}{until},setpts=PTS-STARTPTS{norm}[{output}]"
 
         for index, item in enumerate(clips):
             video = Path(item["video"]).resolve() if burn_subtitles else item["video"]
             arguments += ["-i", str(video)]
+            color = probe_video_color(item["video"])
+            clip_norm = (
+                f",{bt709_normalize_filter(**color, target_size=f'{width}:{height}')},setsar=1"
+                if mixed
+                else f",{bt709_normalize_filter(**color)}"
+            )
             start = int(item["trim_frames"])
             following = clips[index + 1] if index + 1 < len(clips) else None
             hand_off = int(following["trim_frames"]) if following and following.get("blend") else 0
@@ -1092,16 +1098,19 @@ class StoryboardService:
             total = clip.video_frame_total(item["video"]) if hand_off or with_subtitles else None
             if hand_off and total <= hand_off:
                 raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
-            chains.append(cut(source or f"[sb{index}]", f"b{index}", start, total - hand_off if hand_off else None))
+            chains.append(cut(
+                source or f"[sb{index}]", f"b{index}", start,
+                total - hand_off if hand_off else None, norm=clip_norm,
+            ))
             if item.get("blend"):
-                chains.append(cut(f"[sh{index}]", f"h{index}", 0, start))
+                chains.append(cut(f"[sh{index}]", f"h{index}", 0, start, norm=clip_norm))
                 # Ease from the real frames (A) into the redrawn overlap (B); the frame after it is all new.
                 d = start + 1
                 chains.append(f"[t{index - 1}][h{index}]blend=all_expr=A+(B-A)*(N+1)*(N+1)*({3 * d}-2*(N+1))/{d ** 3}"
                               f"[x{index}]")
                 videos += f"[x{index}]"
             if hand_off:
-                chains.append(cut(f"[st{index}]", f"t{index}", total - hand_off))
+                chains.append(cut(f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
             videos += f"[b{index}]"
             chains.append(f"[{index}:a]atrim=start={start / model.FPS:.6f},asetpts=PTS-STARTPTS{sound}[a{index}]")
             sounds += f"[a{index}]"
@@ -1152,6 +1161,7 @@ class StoryboardService:
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,
                      "-filter_complex", graph, "-map", "[burned]" if burn_subtitles else "[v]", "-map", "[a]", *tracks,
                      "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                     *BT709_VUI_ARGS,
                      "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial.resolve())],
                     timeout=timeout, partial_outputs=(partial,), cwd=cwd,
                 )

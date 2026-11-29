@@ -1517,6 +1517,39 @@ class H3RefinementCompilerGuard:
 class H3SaveVideoNVENC:
     """Encode an in-memory VIDEO, preferring NVENC with a software fallback."""
 
+    # ITU-T H.273 / FFmpeg AVColorPrimaries, AVColorTransferCharacteristic,
+    # AVColorSpace, and AVColorRange codes. Kept on the class so standalone
+    # AST-loaded unit tests need no extra PyAV submodule imports.
+    _BT709 = 1
+    _BT2020 = 9
+    _TRC_BT709 = 1
+    _TRC_SMPTE2084 = 16
+    _TRC_ARIB_STD_B67 = 18
+    _RANGE_MPEG = 1
+
+    @classmethod
+    def _color_spec(cls, video) -> tuple[int, int, int, int]:
+        get_color_space = getattr(video, "get_color_space", None)
+        color_space = get_color_space() if callable(get_color_space) else "sRGB"
+        if color_space == "HDR":
+            return (cls._BT2020, cls._TRC_ARIB_STD_B67, cls._BT2020, cls._RANGE_MPEG)
+        if color_space == "HDR PQ":
+            return (cls._BT2020, cls._TRC_SMPTE2084, cls._BT2020, cls._RANGE_MPEG)
+        return (cls._BT709, cls._TRC_BT709, cls._BT709, cls._RANGE_MPEG)
+
+    @staticmethod
+    def _apply_color_tags(target, primaries: int, trc: int, colorspace: int, color_range: int) -> None:
+        if target is None:
+            return
+        for attr, value in (
+            ("color_primaries", primaries),
+            ("color_trc", trc),
+            ("colorspace", colorspace),
+            ("color_range", color_range),
+        ):
+            if hasattr(target, attr):
+                setattr(target, attr, value)
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
@@ -1645,12 +1678,17 @@ class H3SaveVideoNVENC:
                         value if isinstance(value, str) else json.dumps(value)
                     )
 
+                primaries, trc, colorspace, color_range = self._color_spec(video)
                 video_stream = output.add_stream(encoder, rate=frame_rate)
                 video_stream.width = width
                 video_stream.height = height
                 video_stream.pix_fmt = "yuv420p"
                 video_stream.bit_rate = 0
                 video_stream.options = encoder_options
+                self._apply_color_tags(
+                    getattr(video_stream, "codec_context", None),
+                    primaries, trc, colorspace, color_range,
+                )
 
                 audio = components.audio
                 audio_stream = None
@@ -1688,7 +1726,12 @@ class H3SaveVideoNVENC:
                         .numpy()
                     )
                     frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
-                    frame = frame.reformat(format="yuv420p")
+                    frame = frame.reformat(
+                        format="yuv420p",
+                        dst_colorspace=colorspace,
+                        dst_color_range=color_range,
+                    )
+                    self._apply_color_tags(frame, primaries, trc, colorspace, color_range)
                     for packet in video_stream.encode(frame):
                         output.mux(packet)
                 for packet in video_stream.encode(None):
@@ -1717,6 +1760,105 @@ class H3SaveVideoNVENC:
                 }]
             }
         }
+
+
+_KNOWN_AV_COLORSPACES = frozenset({1, 4, 5, 6, 7, 9, 10})
+
+
+def _reformat_video_frame_to_full_rgb(frame, reformatter):
+    """Convert non-alpha YUV frames to full-range RGB using their VUI matrix (or HD/SD fallback).
+
+    PyAV's ``frame.to_ndarray(format='gbrpf32le')`` leaves ``dst_color_range=0``
+    (UNSPECIFIED), which makes libswscale ignore BT.709 / BT.2020 matrices and
+    decode every 8-bit/10-bit YUV clip with BT.601 coefficients.
+    """
+    fmt = getattr(frame, "format", None)
+    if fmt is None or fmt.is_rgb or fmt.name == "pal8" or not fmt.components:
+        return frame
+    if any(component.is_alpha for component in fmt.components):
+        return frame
+    bits = max(component.bits for component in fmt.components)
+    colorspace = int(frame.colorspace)
+    if colorspace not in _KNOWN_AV_COLORSPACES:
+        colorspace = 1 if (frame.height >= 720 or frame.width > 1024) else 5
+    color_range = 2 if (int(frame.color_range) == 2 or fmt.name.startswith("yuvj")) else 1
+    target_format = "gbrpf32le" if bits > 8 else "rgb24"
+    pts = frame.pts
+    time_base = frame.time_base
+    rotation = getattr(frame, "rotation", 0)
+    converted = reformatter.reformat(
+        frame,
+        format=target_format,
+        src_colorspace=colorspace,
+        dst_colorspace=colorspace,
+        src_color_range=color_range,
+        dst_color_range=2,
+    )
+    converted.pts = pts
+    if time_base is not None:
+        converted.time_base = time_base
+    if rotation:
+        try:
+            converted.rotation = rotation
+        except Exception:
+            pass
+    return converted
+
+
+class _ColorAccuratePacket:
+    __slots__ = ("_packet", "_reformatter")
+
+    def __init__(self, packet, reformatter):
+        self._packet = packet
+        self._reformatter = reformatter
+
+    def __getattr__(self, name):
+        return getattr(self._packet, name)
+
+    def decode(self, *args, **kwargs):
+        reformatter = self._reformatter
+        return [_reformat_video_frame_to_full_rgb(frame, reformatter)
+                for frame in self._packet.decode(*args, **kwargs)]
+
+
+class _ColorAccurateContainer:
+    __slots__ = ("_container",)
+
+    def __init__(self, container):
+        self._container = container
+
+    def __getattr__(self, name):
+        return getattr(self._container, name)
+
+    def demux(self, *streams, **kwargs):
+        reformatter = av.video.reformatter.VideoReformatter()
+        for packet in self._container.demux(*streams, **kwargs):
+            if getattr(packet.stream, "type", None) == "video":
+                yield _ColorAccuratePacket(packet, reformatter)
+            else:
+                yield packet
+
+
+def _install_comfy_video_color_decode_fix() -> bool:
+    """Ensure ComfyUI's ``LoadVideo`` / ``GetVideoComponents`` honors BT.709 and BT.2020 matrices."""
+    try:
+        from comfy_api.latest._input_impl.video_types import VideoFromFile
+    except Exception:
+        return False
+    original = getattr(VideoFromFile, "get_components_internal", None)
+    if original is None or getattr(original, "_h3_color_accurate", False):
+        return False
+
+    @wraps(original)
+    def get_components_internal(self, container):
+        return original(self, _ColorAccurateContainer(container))
+
+    get_components_internal._h3_color_accurate = True
+    VideoFromFile.get_components_internal = get_components_internal
+    return True
+
+
+_install_comfy_video_color_decode_fix()
 
 
 class H3SemanticBridge:

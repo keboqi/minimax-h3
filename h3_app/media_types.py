@@ -13,3 +13,6 @@ class VideoMetadata:
     duration: float = 0.0
     frame_count: int = 0
     has_audio: bool = False
+    color_space: str = ""
+    color_range: str = ""
+    pix_fmt: str = ""

@@ -11,6 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from h3_app.errors import H3Error
+from h3_app.media_tools import (
+    BT709_SETPARAMS,
+    BT709_VUI_ARGS,
+    bt709_normalize_filter,
+    bt709_scale_options,
+    probe_video_color,
+    rgb_input_scale_options,
+)
 from h3_app.processes import run_media_process
 
 from .model import CROP, FPS, RESIZE, TAIL_FRAMES
@@ -56,12 +64,12 @@ def probe(path: str | Path) -> dict[str, Any]:
             "audio": any(stream.get("codec_type") == "audio" for stream in streams)}
 
 
-def fit_filter(fit: str, width: int, height: int) -> str:
+def fit_filter(fit: str, width: int, height: int, *, scale_options: str = ":flags=lanczos") -> str:
     """Resize stretches the whole frame onto the canvas; Crop covers it and cuts the overflow, centred."""
     if fit == RESIZE:
-        return f"scale={width}:{height}:flags=lanczos,setsar=1"
+        return f"scale={width}:{height}{scale_options},setsar=1"
     if fit == CROP:
-        return (f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+        return (f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2{scale_options},"
                 f"crop={width}:{height},setsar=1")
     raise H3Error(f"Unknown fit {fit!r}.")
 
@@ -97,11 +105,13 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     else:
         inputs += ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"]
         audio = ["-map", "1:a:0"]
+    scale_opts = bt709_scale_options(**probe_video_color(source))
     return _ffmpeg(
-        [*inputs, "-map", "0:v:0", "-vf", f"fps={FPS},{fit_filter(fit, width, height)}", *audio,
-         "-frames:v", str(frames), "-t", f"{frames / FPS:.6f}",
+        [*inputs, "-map", "0:v:0",
+         "-vf", f"fps={FPS},{fit_filter(fit, width, height, scale_options=scale_opts)},format=yuv420p,{BT709_SETPARAMS}",
+         *audio, "-frames:v", str(frames), "-t", f"{frames / FPS:.6f}",
          "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
+         *BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"],
         output, "Couldn't prepare the clip", timeout=3600,
     )
 
@@ -111,12 +121,13 @@ def cut_tail(conformed: str | Path, output: Path, *, frames: int) -> Path:
     if frames < TAIL_FRAMES:
         raise H3Error(f"The clip needs at least {TAIL_FRAMES} frames for a scene to continue it.")
     first = frames - TAIL_FRAMES
+    norm = bt709_normalize_filter(**probe_video_color(conformed))
     # Fresh timestamps at 24 fps: keeping the trimmed ones leaves the last frame without a duration.
     return _ffmpeg(
         ["-i", str(conformed),
-         "-vf", f"trim=start_frame={first}:end_frame={frames},setpts=N/({FPS}*TB)", "-r", str(FPS),
+         "-vf", f"trim=start_frame={first}:end_frame={frames},setpts=N/({FPS}*TB),{norm}", "-r", str(FPS),
          "-af", f"atrim=start={first / FPS:.6f}:end={frames / FPS:.6f},asetpts=PTS-STARTPTS",
-         "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le"],
+         "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", *BT709_VUI_ARGS, "-c:a", "pcm_s16le"],
         output, "Couldn't cut the clip's ending", timeout=600,
     )
 
@@ -136,8 +147,10 @@ def video_frame_total(path: str | Path) -> int:
 
 def still(source: str | Path, seconds: float, output: Path, *, width: int = 640) -> Path:
     """One frame as a small JPEG, for the Fit preview."""
+    color = probe_video_color(source)
+    scale_opts = rgb_input_scale_options(**color) if color else ""
     return _ffmpeg(
         ["-ss", f"{max(0.0, float(seconds)):.3f}", "-i", str(source),
-         "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2", "-q:v", "3"],
+         "-frames:v", "1", "-vf", f"scale='min({width},iw)':-2{scale_opts}", "-q:v", "3"],
         output, f"No frame at {float(seconds):.2f} seconds of the clip", timeout=60,
     )

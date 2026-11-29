@@ -314,6 +314,81 @@ class ManualTakeServiceTests(unittest.TestCase):
         self.service.delete_take("a", self.storyboard_id, first_id, take2_id)
         self.assertFalse(Path(t2["video"]).exists() or Path(t2["tail"]).exists())
 
+    def test_continuing_existing_hd_video_into_sd_storyboard_preserves_rec709_colors(self):
+        import numpy as np
+        from PIL import Image
+        from h3_app.remake.media import extract_frame
+
+        pattern = np.zeros((720, 1280, 3), dtype=np.uint8)
+        pattern[:, :640] = [220, 40, 30]
+        pattern[:, 640:] = [40, 210, 60]
+        still = self.root / "sb_color.png"
+        Image.fromarray(pattern).save(still)
+
+        hd_untagged = self.root / "hd_untagged.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "4", "-r", "24", "-i", str(still),
+             "-vf", "scale=1280:720:flags=accurate_rnd+full_chroma_int:in_range=pc:out_color_matrix=bt709:out_range=tv,"
+                    "format=yuv420p,setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown",
+             "-c:v", "libx264", "-qp", "0", str(hd_untagged)],
+            check=True,
+        )
+        # Verify both manual take import and Video from Media scene preparation normalize to Rec.709 TV.
+        first_id = self.board()["scenes"][0]["id"]
+        board_manual, manual_take_id = self.service.add_manual_take(
+            "a", self.storyboard_id, first_id, str(hd_untagged), source_kind="upload", source_name="hd.mp4",
+        )
+        manual_take = board_manual["takes"][manual_take_id]
+        self.assertEqual(probe(manual_take["video"], "stream=color_space,color_range"), "tv,bt709")
+        self.assertEqual(probe(manual_take["tail"], "stream=color_space,color_range"), "tv,bt709")
+
+        media_sb = self.service.create("a", "MediaColor", {**profile(), "width": 320, "height": 192},
+                                       scenes=[sb.new_scene("Next", "continue", link=sb.FLOW)])
+        _, media_id = self.service.add_media_scene("a", media_sb)
+        self.service.move_scene("a", media_sb, media_id, -1)
+        self.service.set_scene_video("a", media_sb, media_id, str(hd_untagged))
+        self.service.prepare_media_scene("a", media_sb, media_id)
+        prepared = self.service.load("a", media_sb)["takes"][self.service.load("a", media_sb)["scenes"][0]["in_use"]]
+        self.assertEqual(probe(prepared["video"], "stream=color_space,color_range"), "tv,bt709")
+        self.assertEqual(probe(prepared["tail"], "stream=color_space,color_range"), "tv,bt709")
+
+        def rec709_take(_values, graph, outputs):
+            video = self.runtime.output_dir / f"{graph.output_prefix}_00001_.mp4"
+            video.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "3.5", "-r", "24", "-i", str(still),
+                 "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+                 "-vf", "scale=320:192:flags=accurate_rnd+full_chroma_int:in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                 "-c:v", "libx264", "-qp", "0", "-c:a", "aac", "-shortest", str(video)],
+                check=True,
+            )
+            latent = f"{graph.latent_output_prefix}_00001_.safetensors"
+            write_latent(self.runtime.output_dir / latent, 39)
+            outputs["latent"] = latent
+            yield GenerationUpdate(str(video), "Completed")
+
+        handlers = StoryboardHandlers(StoryboardServices(
+            service=lambda: self.service, generate_take=rec709_take,
+            request_defaults=lambda: dict(PROFILE_VALUES), publish=lambda path, metadata: None,
+        ))
+        with patch.object(handlers_module, "stage_file", return_value="h3_gradio/storyboard_tails/tail.mp4"):
+            list(handlers.generate_remaining(self.storyboard_id, SimpleNamespace()))
+
+        exported = self.service.render(self.board(), self.root / "sb_rec709.mp4")
+        self.assertEqual(probe(exported, "stream=color_space,color_range"), "tv,bt709")
+        # Check Scene 1, inside the 39-frame overlap blend, and Scene 2 after the join.
+        readings = []
+        for sec in (0.5, 3.0, 5.0):
+            frame_png = extract_frame(exported, sec, self.root / f"sb_chk_{sec}.png")
+            with Image.open(frame_png) as img:
+                rgb = np.asarray(img.convert("RGB"))
+            np.testing.assert_allclose(rgb[50, 50], [220, 40, 30], atol=4)
+            np.testing.assert_allclose(rgb[50, 240], [40, 210, 60], atol=4)
+            readings.append((rgb[50, 50].astype(int), rgb[50, 240].astype(int)))
+        np.testing.assert_allclose(readings[0][0], readings[1][0], atol=3)
+        np.testing.assert_allclose(readings[1][0], readings[2][0], atol=3)
+
     def test_manual_take_on_continuing_scene_inherits_and_toggles_overlap(self):
         list(self.handlers.generate_remaining(self.storyboard_id, SimpleNamespace()))
         second_id = self.board()["scenes"][1]["id"]

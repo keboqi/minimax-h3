@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from h3_app.errors import H3Error
-from h3_app.media_tools import probe_video_metadata
+from h3_app.media_tools import (
+    BT709_SETPARAMS,
+    BT709_VUI_ARGS,
+    bt709_normalize_filter,
+    bt709_scale_options,
+    probe_video_color,
+    probe_video_metadata,
+    rgb_input_scale_options,
+)
 from h3_app.processes import run_media_process
 
 from .model import FPS
@@ -44,9 +52,11 @@ def frame_seconds(start: float, frame: int) -> float:
 def extract_frame(video: str | Path, seconds: float, output: Path) -> Path:
     """Save the source frame at ``seconds`` as a lossless PNG."""
     partial = output.with_suffix(".partial.png")
+    color = probe_video_color(video)
+    vf = ["-vf", f"scale=iw:ih{rgb_input_scale_options(**color)},format=rgb24"] if color else []
     _run_ffmpeg(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(seconds):.3f}", "-i", str(video),
-         "-frames:v", "1", str(partial)],
+         *vf, "-frames:v", "1", str(partial)],
         timeout=60, partial_outputs=(partial,),
     )
     if not partial.is_file():
@@ -59,9 +69,11 @@ def filmstrip(video: str | Path, start: float, seconds: float, output: Path, cou
     """One image of ``count`` evenly spaced frames, side by side, for the page's timeline."""
     partial = output.with_suffix(".partial.jpg")
     rate = count / max(float(seconds), 0.04)
+    color = probe_video_color(video)
+    scale_opts = rgb_input_scale_options(**color) if color else ""
     _run_ffmpeg(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(start):.3f}", "-t", f"{float(seconds):.3f}", "-i", str(video),
-         "-vf", f"fps={rate:.6f},scale=-2:72,tile={count}x1", "-frames:v", "1", "-q:v", "5", str(partial)],
+         "-vf", f"fps={rate:.6f},scale=-2:72{scale_opts},tile={count}x1", "-frames:v", "1", "-q:v", "5", str(partial)],
         timeout=120, partial_outputs=(partial,),
     )
     if not partial.is_file():
@@ -100,9 +112,10 @@ def join_windows(pieces: Sequence[dict[str, Any]], audio_source: str | Path, *, 
     for index, piece in enumerate(pieces):
         arguments += ["-i", str(piece["path"])]
         first = int(piece["first"])
+        norm = bt709_normalize_filter(**probe_video_color(piece["path"]))
         chains.append(
             f"[{index}:v]trim=start_frame={first}:end_frame={first + int(piece['frames'])},"
-            f"setpts=PTS-STARTPTS,fps={FPS},format=yuv420p,settb=AVTB[v{index}]"
+            f"setpts=PTS-STARTPTS,fps={FPS},{norm},settb=AVTB[v{index}]"
         )
     joined, length = "v0", int(pieces[0]["frames"])
     for index, piece in enumerate(pieces[1:], 1):
@@ -122,7 +135,7 @@ def join_windows(pieces: Sequence[dict[str, Any]], audio_source: str | Path, *, 
          "-filter_complex", ";".join(chains), "-map", f"[{joined}]",
          *(["-map", f"{len(pieces)}:a:0", "-c:a", "aac", "-b:a", "320k"] if has_audio else []),
          "-frames:v", str(length), "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-         "-movflags", "+faststart", str(partial)],
+         *BT709_VUI_ARGS, "-movflags", "+faststart", str(partial)],
         timeout=7200, partial_outputs=(partial,), capture_output=True, text=True,
     )
     if process.returncode != 0 or not partial.is_file():
@@ -135,10 +148,11 @@ def join_windows(pieces: Sequence[dict[str, Any]], audio_source: str | Path, *, 
 def held_clip(take: str | Path, output: Path, *, first: int, frames: int) -> Path:
     """Copy exactly these frames of a take, losslessly, for the next window to start from."""
     partial = output.with_suffix(".partial.mp4")
+    norm = bt709_normalize_filter(**probe_video_color(take))
     _run_ffmpeg(
         ["ffmpeg", "-y", "-v", "error", "-i", str(take), "-map", "0:v:0",
-         "-vf", f"trim=start_frame={int(first)}:end_frame={int(first) + int(frames)},setpts=PTS-STARTPTS",
-         "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", str(partial)],
+         "-vf", f"trim=start_frame={int(first)}:end_frame={int(first) + int(frames)},setpts=PTS-STARTPTS,{norm}",
+         "-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p", *BT709_VUI_ARGS, str(partial)],
         timeout=120, partial_outputs=(partial,),
     )
     if not partial.is_file() or probe_video_metadata(partial).frame_count < frames:
@@ -175,9 +189,17 @@ def splice_into_source(
     remade_end = (start_frame + remade_count) / FPS
 
     target_w, target_h = remade_meta.width, remade_meta.height
+    source_scale_opts = bt709_scale_options(
+        width=source_meta.width, height=source_meta.height,
+        color_space=source_meta.color_space, color_range=source_meta.color_range, pix_fmt=source_meta.pix_fmt,
+    )
+    remade_norm = bt709_normalize_filter(
+        width=remade_meta.width, height=remade_meta.height,
+        color_space=remade_meta.color_space, color_range=remade_meta.color_range, pix_fmt=remade_meta.pix_fmt,
+    )
     fit = (
-        f"fps={FPS},scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
-        f"crop={target_w}:{target_h},setsar=1,format=yuv420p,settb=AVTB"
+        f"fps={FPS},scale={target_w}:{target_h}:force_original_aspect_ratio=increase:force_divisible_by=2"
+        f"{source_scale_opts},crop={target_w}:{target_h},setsar=1,format=yuv420p,{BT709_SETPARAMS},settb=AVTB"
     )
     inputs: list[str] = []
     chains: list[str] = []
@@ -193,7 +215,7 @@ def splice_into_source(
     inputs += ["-i", str(remade)]
     chains.append(
         f"[{remade_idx}:v]fps={FPS},trim=start_frame=0:end_frame={remade_count},"
-        f"setpts=PTS-STARTPTS,setsar=1,format=yuv420p,settb=AVTB[seg_remade]"
+        f"setpts=PTS-STARTPTS,{remade_norm},setsar=1,settb=AVTB[seg_remade]"
     )
     segments.append("[seg_remade]")
 
@@ -220,7 +242,7 @@ def splice_into_source(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *inputs,
          "-filter_complex", ";".join(chains), "-map", video_map, *audio_args,
          "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-         "-movflags", "+faststart", str(partial)],
+         *BT709_VUI_ARGS, "-movflags", "+faststart", str(partial)],
         timeout=7200, partial_outputs=(partial,), capture_output=True, text=True,
     )
     if process.returncode != 0 or not partial.is_file():
@@ -239,13 +261,15 @@ def trim_source(video: str | Path, output: Path, *, start: float, frames: int, w
     duration, which can outlast the video slightly, so a few missing frames repeat the last one.
     """
     partial = output.with_suffix(".partial.mp4")
+    scale_opts = bt709_scale_options(**probe_video_color(video))
     _run_ffmpeg(
         ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(start):.3f}", "-i", str(video),
          "-t", f"{(frames + 2) / FPS:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
          "-vf", f"fps={FPS},tpad=stop_mode=clone:stop={MAX_HELD_LAST_FRAMES},"
-                f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}",
+                f"scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2{scale_opts},"
+                f"crop={width}:{height},format=yuv420p,{BT709_SETPARAMS}",
          "-frames:v", str(frames), "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "320k", str(partial)],
+         *BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "320k", str(partial)],
         timeout=600, partial_outputs=(partial,),
     )
     written = probe_video_metadata(partial).frame_count

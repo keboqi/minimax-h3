@@ -29,10 +29,19 @@ except ImportError:
 def load_saver(av_module):
     path = Path(__file__).resolve().parents[1] / "custom_nodes/H3Acceleration/__init__.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "H3SaveVideoNVENC")
+    wanted = []
+    for item in tree.body:
+        if isinstance(item, ast.ClassDef) and item.name == "H3SaveVideoNVENC":
+            wanted.append(item)
+        elif isinstance(item, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "_KNOWN_AV_COLORSPACES" for t in item.targets
+        ):
+            wanted.append(item)
+        elif isinstance(item, ast.FunctionDef) and item.name == "_reformat_video_frame_to_full_rgb":
+            wanted.append(item)
     namespace = dict(av=av_module, Fraction=Fraction, json=json, logging=logging,
                      math=math, os=os, torch=SimpleNamespace(uint8=np.uint8))
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    exec(compile(ast.Module(body=wanted, type_ignores=[]), str(path), "exec"), namespace)
     return namespace["H3SaveVideoNVENC"], namespace
 
 
@@ -177,6 +186,15 @@ class SoftwareVideoSaveTests(unittest.TestCase):
                     self.assertEqual(stream.codec_context.name, "h264")
                     self.assertEqual((stream.width, stream.height), (64, 48))
                     self.assertEqual(stream.average_rate, Fraction(2997, 125))
+                    self.assertEqual(
+                        (
+                            int(stream.codec_context.color_primaries),
+                            int(stream.codec_context.color_trc),
+                            int(stream.codec_context.colorspace),
+                            int(stream.codec_context.color_range),
+                        ),
+                        (1, 1, 1, 1),
+                    )
                     decoded = list(output.decode(video=0))
                     self.assertEqual(len(decoded), 16)
                     self.assertLess(decoded[0].to_ndarray(format="rgb24")[..., 0].mean(),
@@ -211,6 +229,42 @@ class SoftwareVideoSaveTests(unittest.TestCase):
                 node().save(video, "h3/test", "p4", 23)
             select.assert_called_once()
             self.assertEqual(list(Path(directory).glob("*.mp4")), [])
+
+    def test_saver_writes_rec709_and_decode_helper_preserves_srgb_colors(self):
+        node, namespace = load_saver(av)
+        reformat_helper = namespace["_reformat_video_frame_to_full_rgb"]
+        with TemporaryDirectory() as directory:
+            namespace["folder_paths"] = SimpleNamespace(
+                get_output_directory=lambda: directory,
+                get_save_image_path=lambda *args: (directory, "color", 1, "", None),
+            )
+            original_probe = node._probe_encoder
+
+            def software_only(encoder, *args):
+                if encoder == "h264_nvenc":
+                    raise RuntimeError("software test")
+                return original_probe(encoder, *args)
+
+            frames = np.zeros((4, 720, 1280, 3), dtype=np.float32)
+            frames[:, :, :640] = np.array([220, 40, 30], dtype=np.float32) / 255.0
+            frames[:, :, 640:] = np.array([40, 210, 60], dtype=np.float32) / 255.0
+            video = SimpleNamespace(
+                get_components=lambda: SimpleNamespace(images=CpuTensor(frames), audio=None, frame_rate=24),
+                get_color_space=lambda: "sRGB",
+            )
+            with patch.object(node, "_probe_encoder", side_effect=software_only), self.assertLogs(level="WARNING"):
+                info = node().save(video, "h3/color", "p4", 10)["ui"]["videos"][0]
+            saved = Path(directory) / info["filename"]
+            meta = probe_video_metadata(saved)
+            self.assertEqual((meta.color_space, meta.color_range), ("bt709", "tv"))
+
+            reformatter = av.video.reformatter.VideoReformatter()
+            with av.open(str(saved)) as container:
+                raw_frame = next(container.decode(video=0))
+                fixed = reformat_helper(raw_frame, reformatter)
+                rgb = fixed.to_ndarray(format="rgb24")
+            np.testing.assert_allclose(rgb[100, 100], [220, 40, 30], atol=3)
+            np.testing.assert_allclose(rgb[100, 900], [40, 210, 60], atol=3)
 
 
 if __name__ == "__main__":

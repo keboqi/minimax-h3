@@ -6,6 +6,7 @@ import json
 import subprocess
 import uuid
 from pathlib import Path
+from typing import Any
 
 from h3_app.catalog import COMFY_UPSCALE_OPTIONS
 from h3_app.config import RuntimeConfig
@@ -15,6 +16,128 @@ from h3_app.processes import run_media_process
 
 from .jobs import check_cancelled
 from .provenance import copy_snapshot
+
+BT709_VUI_ARGS: tuple[str, ...] = (
+    "-colorspace", "bt709",
+    "-color_primaries", "bt709",
+    "-color_trc", "bt709",
+    "-color_range", "tv",
+)
+BT709_SETPARAMS = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+_BT601_SPACES = frozenset({"bt470bg", "bt470m", "smpte170m", "smpte240m", "fcc"})
+_BT2020_SPACES = frozenset({"bt2020nc", "bt2020c", "bt2020_ncl", "bt2020_cl"})
+
+
+def infer_video_color_matrix_and_range(
+    *,
+    width: int,
+    height: int,
+    color_space: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+) -> tuple[str | None, str]:
+    """Infer ``swscale`` input color matrix and range matching HTML5/ITU playback rules."""
+    cs = (color_space or "").strip().lower()
+    cr = (color_range or "").strip().lower()
+    pf = (pix_fmt or "").strip().lower()
+    is_rgb = any(tag in pf for tag in ("rgb", "bgr", "gbr", "pal8"))
+    in_range = "pc" if (is_rgb or cr in ("pc", "jpeg", "full") or pf.startswith("yuvj")) else "tv"
+    if is_rgb:
+        return None, "pc"
+    if cs == "bt709":
+        return "bt709", in_range
+    if cs in _BT601_SPACES:
+        return "bt601", in_range
+    if cs in _BT2020_SPACES:
+        return "bt2020", in_range
+    # Untagged YUV: browsers and players decode >=720p / >1024px wide as Rec.709, smaller as Rec.601.
+    return ("bt709" if (int(height) >= 720 or int(width) > 1024) else "bt601"), in_range
+
+
+def bt709_scale_options(
+    *,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+) -> str:
+    """``scale`` filter options that convert any SDR input to Rec.709 TV range cleanly."""
+    if width <= 0 and height <= 0 and not color_space and not color_range and not pix_fmt:
+        return ":flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv"
+    in_matrix, in_range = infer_video_color_matrix_and_range(
+        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+    )
+    matrix_part = f":in_color_matrix={in_matrix}" if in_matrix else ""
+    return (
+        f":flags=lanczos+accurate_rnd+full_chroma_int"
+        f"{matrix_part}:in_range={in_range}:out_color_matrix=bt709:out_range=tv"
+    )
+
+
+def bt709_normalize_filter(
+    *,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+    target_size: str = "iw:ih",
+    extra: str = "",
+) -> str:
+    """Scale/normalize filter producing Rec.709 limited-range ``yuv420p`` frames."""
+    extra_part = f":{extra.lstrip(':')}" if extra else ""
+    opts = bt709_scale_options(
+        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+    )
+    return f"scale={target_size}{extra_part}{opts},format=yuv420p,{BT709_SETPARAMS}"
+
+
+def rgb_input_scale_options(
+    *,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+) -> str:
+    """``scale`` options so FFmpeg decodes YUV stills using the same matrix as video players."""
+    if width <= 0 and height <= 0 and not color_space and not color_range and not pix_fmt:
+        return ":flags=lanczos+accurate_rnd+full_chroma_int"
+    in_matrix, in_range = infer_video_color_matrix_and_range(
+        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+    )
+    matrix_part = f":in_color_matrix={in_matrix}" if in_matrix else ""
+    return f":flags=lanczos+accurate_rnd+full_chroma_int{matrix_part}:in_range={in_range}:out_range=pc"
+
+
+def probe_video_color(source: str | Path) -> dict[str, Any]:
+    """Best-effort probe of video dimensions and color tags; returns empty defaults if unavailable."""
+    path = Path(source)
+    if not path.is_file():
+        return {}
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,pix_fmt,color_space,color_range",
+        "-of", "json", str(path),
+    ]
+    try:
+        proc = run_media_process(cmd, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            return {}
+        streams = json.loads(proc.stdout or "{}").get("streams") or []
+        if not streams:
+            return {}
+        stream = streams[0]
+        return {
+            "width": int(stream.get("width") or 0),
+            "height": int(stream.get("height") or 0),
+            "color_space": str(stream.get("color_space") or ""),
+            "color_range": str(stream.get("color_range") or ""),
+            "pix_fmt": str(stream.get("pix_fmt") or ""),
+        }
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {}
 
 
 def has_encoder(name: str) -> bool:
@@ -53,7 +176,7 @@ def postprocess_video(source: Path, option: str, *, runtime: RuntimeConfig) -> P
         cmd += ["-c:v", encoder, "-preset", "p5", "-cq", "19"]
     else:
         cmd += ["-c:v", encoder, "-preset", "medium", "-crf", "18"]
-    cmd += ["-c:a", "aac", "-b:a", "192k", "-f", "mp4", str(pending)]
+    cmd += [*BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "192k", "-f", "mp4", str(pending)]
     try:
         try:
             proc = run_media_process(
@@ -93,7 +216,7 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,pix_fmt,color_space,color_range:format=duration",
         "-of",
         "json",
         str(source),
@@ -140,6 +263,9 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
             duration=duration,
             frame_count=frame_count,
             has_audio=any(item.get("codec_type") == "audio" for item in streams),
+            color_space=str(stream.get("color_space") or ""),
+            color_range=str(stream.get("color_range") or ""),
+            pix_fmt=str(stream.get("pix_fmt") or ""),
         )
     except (
         KeyError,

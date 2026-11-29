@@ -348,6 +348,81 @@ class MediaTests(unittest.TestCase):
         meta_end = probe_video_metadata(end_only)
         self.assertEqual((meta_end.width, meta_end.height, meta_end.frame_count), (832, 480, 144))
 
+    def test_splice_into_source_and_join_windows_keep_consistent_rec709_colors_across_boundaries(self):
+        pattern = np.zeros((720, 1280, 3), dtype=np.uint8)
+        pattern[:, :640] = [220, 40, 30]
+        pattern[:, 640:] = [40, 210, 60]
+        still = self.root / "color_ref.png"
+        Image.fromarray(pattern).save(still)
+
+        src_bt709 = self.root / "src_bt709.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "5", "-r", "24", "-i", str(still),
+             "-vf", "scale=1280:720:flags=accurate_rnd+full_chroma_int:in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p",
+             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+             "-c:v", "libx264", "-qp", "0", str(src_bt709)],
+            check=True,
+        )
+        src_untagged_hd = self.root / "src_untagged_hd.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src_bt709),
+             "-vf", "setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown",
+             "-c:v", "libx264", "-qp", "0", str(src_untagged_hd)],
+            check=True,
+        )
+        src_bt601 = self.root / "src_bt601.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "5", "-r", "24", "-i", str(still),
+             "-vf", "scale=1280:720:flags=accurate_rnd+full_chroma_int:in_range=pc:out_color_matrix=bt601:out_range=tv,format=yuv420p",
+             "-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m", "-color_range", "tv",
+             "-c:v", "libx264", "-qp", "0", str(src_bt601)],
+            check=True,
+        )
+        remade_bt709 = self.root / "remade_bt709.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-loop", "1", "-t", "2", "-r", "24", "-i", str(still),
+             "-vf", "scale=1280:720:flags=accurate_rnd+full_chroma_int:in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p",
+             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+             "-c:v", "libx264", "-qp", "0", str(remade_bt709)],
+            check=True,
+        )
+
+        # Extracting a frame from an untagged HD source must match browser Rec.709 colors, not BT.601.
+        extracted = extract_frame(src_untagged_hd, 0.2, self.root / "untagged_hd_frame.png")
+        with Image.open(extracted) as img:
+            arr = np.asarray(img.convert("RGB"))
+        np.testing.assert_allclose(arr[100, 100], [220, 40, 30], atol=4)
+        np.testing.assert_allclose(arr[100, 900], [40, 210, 60], atol=4)
+
+        for label, source in (("bt709", src_bt709), ("untagged_hd", src_untagged_hd), ("bt601", src_bt601)):
+            with self.subTest(source=label):
+                spliced = splice_into_source(
+                    source, remade_bt709, start=1.0, frames=48,
+                    output=self.root / f"spliced_{label}.mp4", has_audio=False,
+                )
+                meta = probe_video_metadata(spliced)
+                self.assertEqual((meta.color_space, meta.color_range), ("bt709", "tv"))
+                samples = []
+                for sec in (0.4, 2.0, 4.2):
+                    frame_png = extract_frame(spliced, sec, self.root / f"sp_{label}_{sec}.png")
+                    with Image.open(frame_png) as img:
+                        rgb = np.asarray(img.convert("RGB"))
+                    np.testing.assert_allclose(rgb[100, 100], [220, 40, 30], atol=4)
+                    np.testing.assert_allclose(rgb[100, 900], [40, 210, 60], atol=4)
+                    samples.append((rgb[100, 100].astype(int), rgb[100, 900].astype(int)))
+                # Before -> remade -> after must have no seam color jump (< 3 LSB).
+                np.testing.assert_allclose(samples[0][0], samples[1][0], atol=3)
+                np.testing.assert_allclose(samples[1][0], samples[2][0], atol=3)
+                np.testing.assert_allclose(samples[0][1], samples[1][1], atol=3)
+                np.testing.assert_allclose(samples[1][1], samples[2][1], atol=3)
+
+        joined = join_windows(
+            [{"path": str(remade_bt709), "first": 0, "frames": 24, "continues": False},
+             {"path": str(remade_bt709), "first": 0, "frames": 24, "continues": True}],
+            src_bt709, start=0.0, frames=48, mix=0, output=self.root / "joined_win.mp4", has_audio=False,
+        )
+        self.assertEqual(probe_video_metadata(joined).color_space, "bt709")
+
 
 class AlignmentTests(unittest.TestCase):
     def setUp(self):
@@ -561,11 +636,11 @@ class HandlerTests(unittest.TestCase):
     def test_single_window_keep_rest_on_full_source_skips_splicing(self):
         exact_src = self.root / "exact.mp4"
         subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24:duration=4.5",
-             str(exact_src)], check=True,
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24",
+             "-frames:v", "107", str(exact_src)], check=True,
         )
         updates = list(self.handlers.generate_remake(
-            SWAP, str(exact_src), 0, 4.5, 480, SIX_SECTIONS, True, str(self.picture),
+            SWAP, str(exact_src), 0, 107 / 24, 480, SIX_SECTIONS, True, str(self.picture),
             None, None, None, 12, None, None, None, keep_rest=True,
         ))
         self.assertEqual(updates[-1], ("result.mp4", "done"))
