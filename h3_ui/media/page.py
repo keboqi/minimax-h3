@@ -51,7 +51,12 @@ SCAN, DOWNLOAD, ENHANCE = "scan", "download", "enhance"
 BUSY = {SCAN: "A historical scan is already running.", DOWNLOAD: "A download is already running.",
         ENHANCE: "An enhancement is already running."}
 # The enhance methods each type offers, as the Gradio view switched them.
-IMAGE_METHODS = (catalog.SEEDVR2_UPSCALE, *catalog.RELAYVSR_OPTIONS, catalog.LTX25_CQ_IMAGE_ENHANCER)
+IMAGE_METHODS = (
+    catalog.SEEDVR2_UPSCALE,
+    *catalog.RELAYVSR_OPTIONS,
+    *catalog.KANDINSKY_IMAGESR_OPTIONS,
+    catalog.LTX25_CQ_IMAGE_ENHANCER,
+)
 LTX_OPTIONS = {catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE} | set(catalog.LTX25_SAME_RESOLUTION_OPTIONS)
 METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. "
                "Target resolution is set here.")
@@ -61,7 +66,11 @@ SEEDVR2_HELP = ("Downloaded on first use. 7B INT8 is the default quality/VRAM ba
 
 def method_fields(value: str) -> dict[str, Any]:
     """Which enhance settings a method uses, and the scene prompt's hint, as the Gradio view showed them."""
-    ai = value in catalog.AI_POSTPROCESS_OPTIONS or value == catalog.LTX25_CQ_IMAGE_ENHANCER
+    ai = (
+        value in catalog.AI_POSTPROCESS_OPTIONS
+        or value == catalog.LTX25_CQ_IMAGE_ENHANCER
+        or value in catalog.KANDINSKY_IMAGESR_OPTIONS
+    )
     grouped = ai and value != catalog.H3_REFINEMENT
     prompt = (value in LTX_OPTIONS | set(catalog.H3_REGENERATE_MODELS)
               and value not in {catalog.LTX25_CQ_ENHANCER, catalog.LTX25_SDR_TO_HDR})
@@ -80,14 +89,20 @@ def method_fields(value: str) -> dict[str, Any]:
         if value in catalog.LTX25_RESTORATION_OPTIONS else
         "Optional but recommended. Uses the finishing model selected here."
     )
+    fixed_scale = (
+        value in catalog.RELAYVSR_OPTIONS
+        or value in catalog.RECAVSR_OPTIONS
+        or value in catalog.KANDINSKY_VSR_OPTIONS
+        or value in catalog.KANDINSKY_IMAGESR_OPTIONS
+    )
     return {
         "seed": grouped,
         "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
         "ltx_model": grouped and value in LTX_OPTIONS,
+        "creativity": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
         "prompt": grouped and prompt,
         "prompt_hint": hint,
-        "resolution": ai and value not in catalog.LTX25_SAME_RESOLUTION_OPTIONS
-        and value not in catalog.RELAYVSR_OPTIONS,
+        "resolution": ai and value not in catalog.LTX25_SAME_RESOLUTION_OPTIONS and not fixed_scale,
     }
 
 
@@ -722,12 +737,21 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             seed = int(body.get("seed", -1))
         except (TypeError, ValueError) as exc:
             raise H3Error("Seed must be a whole number.") from exc
+        prompt_value = str(body.get("prompt") or "")
+        if method in catalog.KANDINSKY_IMAGESR_OPTIONS:
+            try:
+                creativity = int(body.get("creativity", catalog.KANDINSKY_IMAGESR_DEFAULT_CREATIVITY))
+            except (TypeError, ValueError) as exc:
+                raise H3Error("Creativity must be a whole number from 0 to 8.") from exc
+            if not 0 <= creativity <= 8:
+                raise H3Error("Creativity must be between 0 and 8.")
+            prompt_value = str(creativity)
         values = [mode, path, method, seed,
                   choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
                          services.seedvr2_default or models.DEFAULT_SEEDVR2_MODEL),
                   choice(body.get("ltx_model"), models.LTX25_MODEL_CHOICES, "finishing LTX model",
                          models.DEFAULT_LTX25_MODEL),
-                  str(body.get("prompt") or ""), bool(body.get("force_offload")),
+                  prompt_value, bool(body.get("force_offload")),
                   choice(body.get("resolution"), catalog.UPSCALE_RESOLUTION_PRESETS, "target resolution",
                          catalog.DEFAULT_UPSCALE_RESOLUTION)]
         if services.h3_values is not None:

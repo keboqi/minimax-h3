@@ -18,11 +18,15 @@ from h3_app.catalog import (
     LTX25_TILED_UPSCALE,
     SEEDVR2_UPSCALE,
     RELAYVSR_OPTIONS,
+    RECAVSR_OPTIONS,
+    KANDINSKY_VSR_OPTIONS,
     H3_REFINEMENT,
     H3_REGENERATE_MODELS,
 )
 from h3_app.refinement import resolve_refinement
 from h3_app.errors import H3Error
+from h3_app.workflows.kandinsky_vsr import build_kandinsky_vsr_graph, required_kandinsky_vsr_nodes
+from h3_app.workflows.recavsr import build_recavsr_graph, required_recavsr_nodes
 from h3_app.workflows.regenerate import build_h3_regenerate_graph, required_h3_regenerate_nodes
 from h3_app.workflows.relayvsr import build_relayvsr_graph, required_relayvsr_nodes
 from h3_app.graph import Graph
@@ -681,6 +685,10 @@ def build_ltx25_tiled_upscale_graph(
 def required_upscale_nodes(option: str, models: ModelConfig | None = None, refinement=None) -> set[str]:
     if option in RELAYVSR_OPTIONS:
         return required_relayvsr_nodes()
+    if option in RECAVSR_OPTIONS:
+        return required_recavsr_nodes()
+    if option in KANDINSKY_VSR_OPTIONS:
+        return required_kandinsky_vsr_nodes()
     if option in H3_REGENERATE_MODELS or option == H3_REFINEMENT:
         return required_h3_regenerate_nodes(models, (refinement or {}) if option == H3_REFINEMENT else None)
     if option == LTX25_TILED_UPSCALE:
@@ -825,6 +833,16 @@ def build_upscale_graph(
             option=option, source=source_video, seed=seed, fps=fps,
             output_token=f"{output_stamp}_{output_nonce}",
         ), 1
+    if option in RECAVSR_OPTIONS:
+        return build_recavsr_graph(
+            option=option, source=source_video, seed=seed,
+            output_token=f"{output_stamp}_{output_nonce}",
+        ), 1
+    if option in KANDINSKY_VSR_OPTIONS:
+        return build_kandinsky_vsr_graph(
+            option=option, source=source_video, seed=seed, fps=fps,
+            output_token=f"{output_stamp}_{output_nonce}",
+        ), 2
     if option in H3_REGENERATE_MODELS or option == H3_REFINEMENT:
         if width is None or height is None:
             raise H3Error("H3 Regenerate requires the source video dimensions.")

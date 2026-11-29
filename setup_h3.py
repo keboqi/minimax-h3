@@ -67,6 +67,10 @@ from h3_requirements import (
     H3_AUDIO_T8_REF,
     DRAMA3_REPO,
     DRAMA3_REF,
+    RECAVSR_REPO,
+    RECAVSR_REF,
+    KANDINSKY_VSR_REPO,
+    KANDINSKY_VSR_REF,
     COMFY_FRONTEND_VERSION,
     COMFY_REF,
     GRADIO_VERSION,
@@ -898,6 +902,29 @@ def sync_external_nodes(
             "h3_t8/core.py",
         ),
     )
+
+    # ReCaVSR native ComfyUI streaming VSR; triton and opencv are already installed.
+    sync_git_repo(
+        RECAVSR_REPO,
+        comfy / "custom_nodes" / "ComfyUI-ReCaVSR",
+        ref=RECAVSR_REF,
+        required_paths=("__init__.py", "nodes.py"),
+    )
+
+    # Kandinsky 6.0 Video SR standalone ComfyUI pack lives under comfyui/.
+    kandinsky_vsr_checkout = comfy.parent / "kandinsky-video-sr-src"
+    sync_git_repo(
+        KANDINSKY_VSR_REPO,
+        kandinsky_vsr_checkout,
+        ref=KANDINSKY_VSR_REF,
+        required_paths=("comfyui/__init__.py", "comfyui/kandinsky6_vsr/nodes.py"),
+    )
+    kandinsky_vsr_node = comfy / "custom_nodes" / "kandinsky6-sr"
+    if kandinsky_vsr_node.exists():
+        shutil.rmtree(kandinsky_vsr_node)
+    shutil.copytree(kandinsky_vsr_checkout / "comfyui", kandinsky_vsr_node)
+    if install_requirements and (kandinsky_vsr_node / "requirements.txt").is_file():
+        install_custom_node_requirements(kandinsky_vsr_node / "requirements.txt")
 
     sol = comfy / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
     sync_git_repo(

@@ -153,6 +153,10 @@
               <select class="field" id="ltx"></select>
               <span>Used only for this finishing request. Downloaded on first use.</span>
             </label>
+            <label class="stack small muted" id="creativity-box" hidden>Creativity (0–8)
+              <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
+              <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
+            </label>
           </div>
           <label class="stack small muted" id="prompt-box">Scene prompt
             <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>

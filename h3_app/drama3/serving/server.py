@@ -321,10 +321,12 @@ def gpu_memory():
 
 
 def reclaim_audio_tools():
-    """Stop the resident VoiceDesign/Stable Audio worker; fresh GPU memory if it was running."""
-    from h3_app import audio_tools
+    """Stop resident auxiliary GPU workers; fresh GPU memory if any was running."""
+    from h3_app import audio_tools, kandinsky_imagesr
 
-    return gpu_memory() if audio_tools.stop() else None
+    stopped = audio_tools.stop()
+    stopped = kandinsky_imagesr.stop() or stopped
+    return gpu_memory() if stopped else None
 
 
 class SglangOmniServer:

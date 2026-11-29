@@ -55,6 +55,41 @@ COMFY_FRONTEND_VERSION = "1.59.6"
 DRAMA3_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Drama3.git"
 # 2026-10-29 weights support (line_head.weight), pin_experts, Speed Options, voice_guidance.
 DRAMA3_REF = "cb44d7cbbe80f51611153579df58da69ee9dc01f"
+# ReCaVSR native ComfyUI streaming video super-resolution (Wan2.2 TI2V-5B + FlashDecoder).
+RECAVSR_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR.git"
+RECAVSR_REF = "831769467c89b35ee47926189ac8189be63883d1"
+# Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
+KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
+KANDINSKY_VSR_REF = "2c9f25d32c78ce90795fb6fc59e4aaa6e6d41f09"
+# Kandinsky ImageSR 2.0 requires diffusers>=0.41 and transformers>=5.20, so it runs
+# in its own isolated venv beside ComfyUI.
+KANDINSKY_IMAGESR_REPO = "https://github.com/kandinskylab/kandinsky-image-sr.git"
+KANDINSKY_IMAGESR_REF = "968896e3842cfba27ec459ece48091fb9d698d5c"
+KANDINSKY_IMAGESR_READY_MARKER = "h3-kandinsky-imagesr-ready.txt"
+KANDINSKY_IMAGESR_PYTHON = "3.12"
+KANDINSKY_IMAGESR_REQUIREMENTS = (
+    f"torch=={TORCH_VERSION}",
+    f"torchvision=={TORCHVISION_VERSION}",
+    "accelerate>=0.31.0",
+    "diffusers>=0.41.0",
+    "huggingface-hub>=1.32,<2",
+    "hf-xet>=1.1",
+    "numpy>=1.26",
+    "Pillow>=10.0,<13",
+    "safetensors>=0.8",
+    "transformers>=5.20,<6",
+    "click>=8.1",
+    "loguru>=0.7",
+    "omegaconf>=2.3",
+    "pydantic>=2.0",
+)
+KANDINSKY_IMAGESR_SMOKE = (
+    "import torch, diffusers, transformers, accelerate, safetensors, hf_xet; "
+    "from kandinsky_image_sr import KandinskyImageSRPipeline; "
+    "from kandinsky_image_sr.png import save_png; "
+    "assert torch.version.cuda, 'Kandinsky ImageSR installed CPU-only Torch'; "
+    "assert callable(KandinskyImageSRPipeline.from_pretrained) and callable(save_png)"
+)
 # Drama 3 backend, isolated from ComfyUI's Torch stack.
 DRAMA3_SGLANG_TORCH_BACKEND = "cu130"
 DRAMA3_SGLANG_PYTHON = "3.12"
@@ -673,6 +708,36 @@ def lip_sync_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> l
     ]
 
 
+def kandinsky_imagesr_fingerprint() -> str:
+    """Match first-use installs and the prebuilt Modal Kandinsky ImageSR 2.0 environment."""
+    import hashlib
+
+    pins = "|".join((
+        KANDINSKY_IMAGESR_PYTHON,
+        KANDINSKY_IMAGESR_REPO,
+        KANDINSKY_IMAGESR_REF,
+        *KANDINSKY_IMAGESR_REQUIREMENTS,
+        TORCH_INDEX,
+        KANDINSKY_IMAGESR_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def kandinsky_imagesr_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install Kandinsky ImageSR 2.0 in an isolated diffusers>=0.41/transformers>=5.20 venv."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", KANDINSKY_IMAGESR_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", *KANDINSKY_IMAGESR_REQUIREMENTS],
+        [*uv, "pip", "install", "--python", python, "--no-deps",
+         f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}"],
+        [python, "-c", KANDINSKY_IMAGESR_SMOKE],
+    ]
+
+
 def selftest() -> None:
     import tempfile
     from unittest.mock import patch
@@ -761,6 +826,10 @@ def selftest() -> None:
     assert any("git" in cmd and MUSETALK_REPO in cmd for cmd in cmds)
     assert any("git" in cmd and LATENTSYNC_REPO in cmd for cmd in cmds)
     assert any("diffusers==0.32.2" in cmd for cmd in cmds)
+    assert len(kandinsky_imagesr_fingerprint()) == 64
+    sr_cmds = kandinsky_imagesr_install_commands(Path("/opt/h3/kandinsky-imagesr-venv"))
+    assert sr_cmds[0][:2] == ["uv", "venv"]
+    assert any(f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}" in cmd for cmd in sr_cmds)
     print("h3_requirements selftest OK")
 
 

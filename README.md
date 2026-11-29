@@ -515,8 +515,10 @@ structured Fibo 2.0 negatives as written instead of cleaning them like captions
 text-to-image negative applies as intended, and adds aimdo 0.6.0 dynamic-VRAM KV caches for
 Qwen Image 2.1. It requires frontend package 1.59.6, Comfy Kitchen 0.2.41,
 aimdo 0.6.0, workflow templates 0.11.111 and embedded docs 0.5.17.
-Media offers native RelayVSR 2x and 4x enhancement for videos and images, with
-matching models downloaded on first use and no additional resizing.
+Media offers native RelayVSR 2x and 4x enhancement for videos and images,
+ReCaVSR 2x/4x and Kandinsky 6.0 VSR 2x/2.25x/4x for videos, and Kandinsky
+ImageSR 2.0 (1x/2x/4x with Creativity 0–8) for images, with matching models
+downloaded on first use and no additional resizing.
 v0.42 adds native MOSS-Image, Qwen 3.x decode speedups, TextGenerate cleanup,
 baked-in H3 PDD heads and synchronized CUDA-graph teardown.
 v0.40.0 fixed Qwen Image 2.1 caching under low VRAM and updates shared

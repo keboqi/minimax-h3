@@ -20,16 +20,24 @@ from h3_app.catalog import (
     H3_REFINEMENT,
     H3_REGENERATE_MODELS,
     IMAGE_EXTENSIONS,
+    KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+    KANDINSKY_IMAGESR_OPTIONS,
+    KANDINSKY_VSR_OPTIONS,
+    KANDINSKY_VSR_SCALES,
     LTX25_CQ_IMAGE_ENHANCER,
     LTX25_POSTPROCESS_MODELS,
     LTX25_SAME_RESOLUTION_OPTIONS,
     POSTPROCESS_OPTIONS,
+    RECAVSR_OPTIONS,
     RELAYVSR_OPTIONS,
     SEEDVR2_UPSCALE,
     UPSCALE_RESOLUTION_PRESETS,
     VIDEO_EXTENSIONS,
 )
 from h3_app.errors import H3Error
+from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
+from h3_app.workflows.kandinsky_vsr import check_kandinsky_vsr_size, kandinsky_vsr_model_keys
+from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 from h3_app.workflows.relayvsr import (
     build_relayvsr_graph, check_relayvsr_size, relayvsr_model_keys, required_relayvsr_nodes,
 )
@@ -88,6 +96,7 @@ class MediaServices:
     postprocess_video: Callable[..., Path]
     probe_video_metadata: Callable[..., Any]
     write_snapshot: Callable[..., Any]
+    run_kandinsky_imagesr: Callable[..., Any] | None = None
 
 
 class MediaController:
@@ -516,7 +525,12 @@ class MediaController:
                     "Video", result, option, time.monotonic() - started, request
                 )
                 return
-            models = None if option in RELAYVSR_OPTIONS else self.services.load_model_config()
+            standalone_sr = (
+                option in RELAYVSR_OPTIONS
+                or option in RECAVSR_OPTIONS
+                or option in KANDINSKY_VSR_OPTIONS
+            )
+            models = None if standalone_sr else self.services.load_model_config()
             if option == H3_REFINEMENT:
                 metadata = self.services.probe_video_metadata(source)
                 target_width, target_height = self.services.upscale_target_dimensions(
@@ -545,6 +559,18 @@ class MediaController:
                 yield self.gallery_media_progress_result(f"Checking {option} models")
                 downloaded = self.services.ensure_model_keys(relayvsr_model_keys(option))
                 stage_bucket = "relayvsr_upscale"
+            elif option in RECAVSR_OPTIONS:
+                metadata = self.services.probe_video_metadata(source)
+                check_recavsr_size(option, metadata.width, metadata.height)
+                yield self.gallery_media_progress_result(f"Checking {option} models")
+                downloaded = self.services.ensure_model_keys(recavsr_model_keys(option))
+                stage_bucket = "recavsr_upscale"
+            elif option in KANDINSKY_VSR_OPTIONS:
+                metadata = self.services.probe_video_metadata(source)
+                check_kandinsky_vsr_size(option, metadata.width, metadata.height)
+                yield self.gallery_media_progress_result(f"Checking {option} models")
+                downloaded = self.services.ensure_model_keys(kandinsky_vsr_model_keys(option))
+                stage_bucket = "kandinsky_vsr_upscale"
             elif option == SEEDVR2_UPSCALE:
                 model_status = f"SeedVR2 {seedvr2_model}"
                 yield self.gallery_media_progress_result(
@@ -571,11 +597,19 @@ class MediaController:
                 yield self.gallery_media_progress_result(
                     f"{option} models downloaded"
                 )
-            if option != H3_REFINEMENT and option not in RELAYVSR_OPTIONS:
+            if option != H3_REFINEMENT and not standalone_sr:
                 metadata = self.services.probe_video_metadata(source)
             if option in RELAYVSR_OPTIONS:
                 scale = RELAYVSR_OPTIONS[option]
                 target_width, target_height = metadata.width * scale, metadata.height * scale
+                ltx25_prompt = ""
+            elif option in RECAVSR_OPTIONS:
+                scale = RECAVSR_OPTIONS[option]
+                target_width, target_height = metadata.width * scale, metadata.height * scale
+                ltx25_prompt = ""
+            elif option in KANDINSKY_VSR_OPTIONS:
+                scale = KANDINSKY_VSR_SCALES[option]
+                target_width, target_height = round(metadata.width * scale), round(metadata.height * scale)
                 ltx25_prompt = ""
             elif option in LTX25_SAME_RESOLUTION_OPTIONS:
                 target_width, target_height = metadata.width, metadata.height
@@ -690,6 +724,8 @@ class MediaController:
         upscale_resolution: str,
         request: gr.Request,
         progress=gr.Progress(track_tqdm=False),
+        *,
+        creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     ):
         """Enhance one selected gallery still and retain its original."""
         started = time.monotonic()
@@ -698,11 +734,69 @@ class MediaController:
                 raise H3Error("Select a gallery image first.")
             cq_image = option == LTX25_CQ_IMAGE_ENHANCER
             relay = option in RELAYVSR_OPTIONS
-            if option not in {SEEDVR2_UPSCALE, LTX25_CQ_IMAGE_ENHANCER} | set(RELAYVSR_OPTIONS):
+            kandinsky_img = option in KANDINSKY_IMAGESR_OPTIONS
+            if option not in (
+                {SEEDVR2_UPSCALE, LTX25_CQ_IMAGE_ENHANCER}
+                | set(RELAYVSR_OPTIONS)
+                | set(KANDINSKY_IMAGESR_OPTIONS)
+            ):
                 raise H3Error(
                     f"Unsupported image enhancement method: {option}"
                 )
             source = self.managed_gallery_image_path(selected_image)
+            if kandinsky_img:
+                from PIL import Image, ImageOps
+
+                if self.services.run_kandinsky_imagesr is None:
+                    raise H3Error("Kandinsky ImageSR 2.0 worker is not configured.")
+                creativity_level = int(creativity)
+                if not 0 <= creativity_level <= 8:
+                    raise H3Error("Kandinsky ImageSR creativity must be between 0 and 8.")
+                with Image.open(source) as still:
+                    source_width, source_height = ImageOps.exif_transpose(still).size
+                check_kandinsky_imagesr_size(option, source_width, source_height)
+                scale_by = KANDINSKY_IMAGESR_OPTIONS[option]
+                target_width, target_height = source_width * scale_by, source_height * scale_by
+                yield self.gallery_media_progress_result(
+                    f"Running {option} (creativity {creativity_level}) on `{source.name}`"
+                )
+                output_token = uuid.uuid4().hex
+                output_dir = (self._runtime().output_dir / "h3" / "input_upscale").resolve()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                result = output_dir / f"kandinsky_imagesr_{output_token}_gallery.png"
+                reply = self.services.run_kandinsky_imagesr(
+                    input_path=source,
+                    output_path=result,
+                    upscale_factor=scale_by,
+                    creativity=creativity_level,
+                    force_offload=bool(force_offload),
+                )
+                out_w = int((reply or {}).get("width") or target_width)
+                out_h = int((reply or {}).get("height") or target_height)
+                self.services.write_snapshot(
+                    result,
+                    {
+                        "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex],
+                        "family": option,
+                        "settings": {
+                            "source": source.name,
+                            "source_resolution": f"{source_width}×{source_height}",
+                            "target_resolution": f"{out_w}×{out_h}",
+                            "model": "Kandinsky ImageSR 2.0",
+                            "method": option,
+                            "creativity": creativity_level,
+                        },
+                    },
+                )
+                progress(1, desc="Complete")
+                yield self.gallery_media_processed_result(
+                    "Image",
+                    result,
+                    option,
+                    time.monotonic() - started,
+                    request,
+                )
+                return
             if relay:
                 from PIL import Image, ImageOps
 
@@ -877,6 +971,9 @@ class MediaController:
             )
             return
         if media_mode == "Image":
+            creativity = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY
+            if option in KANDINSKY_IMAGESR_OPTIONS and str(ltx25_prompt or "").strip().isdigit():
+                creativity = int(str(ltx25_prompt).strip())
             yield from self.postprocess_selected_gallery_image(
                 selected_media,
                 option,
@@ -886,6 +983,7 @@ class MediaController:
                 upscale_resolution,
                 request,
                 progress,
+                creativity=creativity,
             )
             return
         yield from self._postprocess_selected_video(

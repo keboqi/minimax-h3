@@ -194,7 +194,20 @@ MEDIA = MediaController(MediaServices(
     postprocess_video=lambda *args, **kwargs: postprocess_video(*args, **kwargs),
     probe_video_metadata=lambda *args, **kwargs: probe_video_metadata(*args, **kwargs),
     write_snapshot=lambda *args, **kwargs: write_snapshot(*args, **kwargs),
+    run_kandinsky_imagesr=lambda **kwargs: _run_kandinsky_imagesr(**kwargs),
 ))
+
+
+def _run_kandinsky_imagesr(**kwargs):
+    from h3_app import kandinsky_imagesr
+    from h3_models import resolve_hf_token
+
+    return kandinsky_imagesr.run(
+        **kwargs,
+        runtime=_runtime_config(),
+        free_gpu=free_comfy_vram,
+        hf_token=resolve_hf_token(),
+    )
 
 
 H3 = H3Handlers(H3Services(

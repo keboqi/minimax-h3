@@ -78,6 +78,19 @@ designed for video; still images use a single-frame input. No scene prompt is ne
 Update setup and restart ComfyUI (or rebuild/redeploy the Modal image) to load
 the native RelayVSR nodes and matching comfy-kitchen dependency.
 
+Video mode also offers **ReCaVSR 2x** / **ReCaVSR 4x** (one-step streaming Wan2.2
+VSR with INT8 ConvRot weights and `FlashDecoder` via `ComfyUI-ReCaVSR`, preserving
+source FPS and audio) and **Kandinsky VSR 2x** / **2.25x** / **4x** (Kandinsky 6.0
+VSR 2.0 distilled 2-step tiled video super-resolution via `kandinsky6-sr`, up to
+361 frames at 24 fps with audio trimmed to match). Both refuse outputs above 8192
+pixels on either side before downloading weights on first use.
+
+Image mode also offers **Kandinsky ImageSR 1x**, **2x**, and **4x** (Kandinsky
+ImageSR 2.0 zero-text generative enhancement/upscaling with a **Creativity 0–8**
+dial, level 4 default). Because it requires `diffusers>=0.41` and
+`transformers>=5.20`, it runs in an isolated resident worker beside ComfyUI and
+downloads its BF16 bundle on first use.
+
 Image mode also offers the one-step **SeedVR2 2x** workflow and
 **LTX-2.5 CQ Image Enhancer**, using the same target-resolution presets.
 CQ resizes the selected still to fit the target, then generatively restores

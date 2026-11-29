@@ -121,6 +121,41 @@ MODEL_SPECS: dict[str, ModelSpec] = {
             ("vae", "vae", f"relayvsr_flash_vae_x{scale}_fp32.safetensors"),
         )
     },
+    "recavsr_dit": ModelSpec(
+        "PedroMarinhoDev/ReCaVSR-ComfyUI", "recavsr", "recavsr/transformer_int8_convrot.safetensors",
+        "ReCaVSR · INT8 ConvRot DiT",
+        revision="2fffebd4413433ad4b8be7aec44b7fb60c897d6a",
+    ),
+    "recavsr_prompt": ModelSpec(
+        "kopper/ReCaVSR", "recavsr", "prompt.safetensors",
+        "ReCaVSR · Prompt Embedding",
+        revision="9c874580eedeea516f31ee1f7c562a311dbf9cf7",
+    ),
+    "recavsr_flashdecoder": ModelSpec(
+        "kopper/ReCaVSR", "recavsr", "flashdecoder.safetensors",
+        "ReCaVSR · FlashDecoder",
+        revision="9c874580eedeea516f31ee1f7c562a311dbf9cf7",
+    ),
+    **{
+        key: ModelSpec(
+            "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers",
+            "diffusion_models",
+            relpath,
+            "Kandinsky 6.0 VSR 2.0 · Distilled 2-Step",
+            local_filename=f"Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers/{relpath}",
+            revision="97dec7ebe8b617aecbaac1938d265c7b6cdb35a3",
+        )
+        for key, relpath in (
+            ("kandinsky_vsr_model_index", "model_index.json"),
+            ("kandinsky_vsr_scheduler_config", "scheduler/scheduler_config.json"),
+            ("kandinsky_vsr_dit", "transformer/diffusion_pytorch_model.safetensors"),
+            ("kandinsky_vsr_dit_config", "transformer/config.json"),
+            ("kandinsky_vsr_vae", "vae/diffusion_pytorch_model.safetensors"),
+            ("kandinsky_vsr_vae_config", "vae/config.json"),
+            ("kandinsky_vsr_latent_upscaler", "latent_upscaler/diffusion_pytorch_model.safetensors"),
+            ("kandinsky_vsr_latent_upscaler_config", "latent_upscaler/config.json"),
+        )
+    },
     **{
         key: ModelSpec(
             "PrunaAI/P-H3-Image-Comfy", folder, f"{folder}/{filename}",
@@ -1091,8 +1126,26 @@ SEEDVR2_UPSCALE_MODEL_KEYS = (
 RELAYVSR_MODEL_KEYS = tuple(
     f"relayvsr_{scale}x_{part}" for scale in (2, 4) for part in ("dit", "vae")
 )
+RECAVSR_MODEL_KEYS = (
+    "recavsr_dit",
+    "recavsr_prompt",
+    "recavsr_flashdecoder",
+)
+KANDINSKY_VSR_BUNDLE_DIR = "Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers"
+KANDINSKY_VSR_MODEL_KEYS = (
+    "kandinsky_vsr_model_index",
+    "kandinsky_vsr_scheduler_config",
+    "kandinsky_vsr_dit",
+    "kandinsky_vsr_dit_config",
+    "kandinsky_vsr_vae",
+    "kandinsky_vsr_vae_config",
+    "kandinsky_vsr_latent_upscaler",
+    "kandinsky_vsr_latent_upscaler_config",
+)
 LAZY_POSTPROCESS_MODEL_KEYS = (
     *RELAYVSR_MODEL_KEYS,
+    *RECAVSR_MODEL_KEYS,
+    *KANDINSKY_VSR_MODEL_KEYS,
     *SEEDVR2_UPSCALE_MODEL_KEYS,
     "ltx25_pixel_upscaler_x2",
     "ltx25_decompression",
@@ -2490,6 +2543,8 @@ def selftest() -> None:
     assert set(MODEL_SPECS) == {
         "h3_image_dit", "h3_image_vae", "h3_image_upsampler",
         *RELAYVSR_MODEL_KEYS,
+        *RECAVSR_MODEL_KEYS,
+        *KANDINSKY_VSR_MODEL_KEYS,
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
         *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,

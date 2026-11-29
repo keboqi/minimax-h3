@@ -78,6 +78,8 @@ _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("SeedVR2", ("seedvr2_",)),
     ("Soundstage / Remake", ("soundstage_", "remake_", "face_")),
     ("RelayVSR", ("relayvsr_",)),
+    ("ReCaVSR", ("recavsr_",)),
+    ("Kandinsky 6.0 VSR", ("kandinsky_vsr_",)),
 )
 _FAMILY_ORDER = (
     "MiniMax H3",
@@ -92,6 +94,8 @@ _FAMILY_ORDER = (
     "SeedVR2",
     "Soundstage / Remake",
     "RelayVSR",
+    "ReCaVSR",
+    "Kandinsky 6.0 VSR",
 )
 _VRAM_FREE_RE = re.compile(r"([\d.]+)\s*/\s*([\d.]+)\s*GiB VRAM free")
 _VRAM_TOTAL_RE = re.compile(r"([\d.]+)\s*GiB VRAM")

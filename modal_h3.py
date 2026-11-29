@@ -76,6 +76,7 @@ AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
 MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
+KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
@@ -162,6 +163,9 @@ from h3_requirements import (  # noqa: E402
     LIP_SYNC_READY_MARKER,
     lip_sync_fingerprint,
     lip_sync_install_commands,
+    KANDINSKY_IMAGESR_READY_MARKER,
+    kandinsky_imagesr_fingerprint,
+    kandinsky_imagesr_install_commands,
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
@@ -173,6 +177,10 @@ from h3_requirements import (  # noqa: E402
     H3_AUDIO_T8_REF,
     DRAMA3_REPO,
     DRAMA3_REF,
+    RECAVSR_REPO,
+    RECAVSR_REF,
+    KANDINSKY_VSR_REPO,
+    KANDINSKY_VSR_REF,
     COMFY_FRONTEND_VERSION,
     COMFY_REF,
     GRADIO_VERSION,
@@ -313,6 +321,19 @@ def build(revision: str) -> None:
     _print_git_revision(drama3_dir)
     _clone(H3_AUDIO_T8_REPO, audio_t8_dir, ref=H3_AUDIO_T8_REF)
     _print_git_revision(audio_t8_dir)
+
+    recavsr_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-ReCaVSR"
+    _clone(RECAVSR_REPO, recavsr_dir, ref=RECAVSR_REF)
+    _print_git_revision(recavsr_dir)
+
+    kandinsky_vsr_src = Path(ROOT) / "kandinsky-video-sr-src"
+    _clone(KANDINSKY_VSR_REPO, kandinsky_vsr_src, ref=KANDINSKY_VSR_REF)
+    _print_git_revision(kandinsky_vsr_src)
+    kandinsky_vsr_dir = Path(COMFY) / "custom_nodes" / "kandinsky6-sr"
+    if kandinsky_vsr_dir.exists():
+        shutil.rmtree(kandinsky_vsr_dir)
+    shutil.copytree(kandinsky_vsr_src / "comfyui", kandinsky_vsr_dir)
+    shutil.rmtree(kandinsky_vsr_src, ignore_errors=True)
 
     sol_dir = Path(COMFY) / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
     _clone(SOL_REPO, sol_dir, ref=SOL_REF)
@@ -550,6 +571,7 @@ def build(revision: str) -> None:
     )
 
     custom_requirements = [
+        kandinsky_vsr_dir / "requirements.txt",
         sol_dir / "requirements.txt",
         sla_dir / "requirements.txt",
         veda_dir / "requirements.txt",
@@ -776,6 +798,14 @@ image = image.run_commands(
     f"{(LIP_SYNC_VENV / LIP_SYNC_READY_MARKER).as_posix()}",
 )
 
+# Kandinsky ImageSR 2.0 requires diffusers>=0.41 and transformers>=5.20, so it runs in
+# an isolated environment beside ComfyUI. Model weights download lazily on first use.
+image = image.run_commands(
+    *(shlex.join(command) for command in kandinsky_imagesr_install_commands(KANDINSKY_IMAGESR_VENV)),
+    f"echo {kandinsky_imagesr_fingerprint()} > "
+    f"{(KANDINSKY_IMAGESR_VENV / KANDINSKY_IMAGESR_READY_MARKER).as_posix()}",
+)
+
 if IS_LOCAL:
     for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
         image = image.add_local_file(
@@ -950,6 +980,7 @@ def service_env() -> dict[str, str]:
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
+            "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),

@@ -216,6 +216,7 @@
     $("resolution-box").hidden = !fields.resolution;
     $("seedvr2-box").hidden = !fields.seedvr2;
     $("ltx-box").hidden = !fields.ltx_model;
+    $("creativity-box").hidden = !fields.creativity;
     $("prompt-box").hidden = !fields.prompt;
     $("prompt-help").textContent = fields.prompt_hint || "";
     $("seed-box").hidden = !fields.seed;
@@ -226,6 +227,7 @@
     const answer = await post("/enhance", {
       mode: app.item.mode, path: app.item.path, method: $("method").value,
       seed: Number($("seed").value || -1), seedvr2_model: $("seedvr2").value, ltx_model: $("ltx").value,
+      creativity: Number($("creativity").value ?? 4),
       prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
     });
     takeRuns(answer.runs);

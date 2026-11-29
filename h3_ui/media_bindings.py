@@ -14,6 +14,9 @@ from h3_app.catalog import (
     LTX25_TILED_UPSCALE,
     H3_REFINEMENT,
     H3_REGENERATE_MODELS,
+    KANDINSKY_IMAGESR_OPTIONS,
+    KANDINSKY_VSR_OPTIONS,
+    RECAVSR_OPTIONS,
     RELAYVSR_OPTIONS,
 )
 from .job_bindings import bind_gpu_action, owned_generation, owned_interrupt
@@ -189,7 +192,7 @@ def bind_gallery_view(
             gr.update(value=False),
             gr.update(
                 choices=(
-                    [seedvr_option, *RELAYVSR_OPTIONS, LTX25_CQ_IMAGE_ENHANCER]
+                    [seedvr_option, *RELAYVSR_OPTIONS, *KANDINSKY_IMAGESR_OPTIONS, LTX25_CQ_IMAGE_ENHANCER]
                     if value == "Image" else video_postprocess_options
                 ),
                 value=seedvr_option,
@@ -303,7 +306,11 @@ def bind_gallery_view(
             ),
             gr.update(
                 visible=(value in ai_options or value == LTX25_CQ_IMAGE_ENHANCER)
-                and value not in LTX25_SAME_RESOLUTION_OPTIONS and value not in RELAYVSR_OPTIONS
+                and value not in LTX25_SAME_RESOLUTION_OPTIONS
+                and value not in RELAYVSR_OPTIONS
+                and value not in RECAVSR_OPTIONS
+                and value not in KANDINSKY_VSR_OPTIONS
+                and value not in KANDINSKY_IMAGESR_OPTIONS
             ),
             gr.update(visible=value in ltx_options),
         ),
