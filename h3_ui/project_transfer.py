@@ -197,7 +197,9 @@ class _ExportArchiveCache:
         storyboard_takes: str = "all",
     ) -> Path:
         takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
-        stamp = project_export_stamp(kind, project_id, store=store, runtime=runtime)
+        stamp = project_export_stamp(
+            kind, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
+        )
         cache_key = (
             str(Path(runtime.output_dir).resolve()),
             str(Path(runtime.outputs_dir).resolve()),

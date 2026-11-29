@@ -12,6 +12,7 @@ import time
 import zipfile
 from contextlib import contextmanager
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -26,6 +27,7 @@ from h3_app.drama3 import sounds as drama3_sounds, speakers as drama3_speakers
 from h3_app.drama3.serving.takes import takes_root
 from h3_app.dubbing import projects as dubbing_projects, results as dub_results, session as dub_sessions
 from h3_app.errors import H3Error
+from h3_app.media_review import DONE, review_path, save_decision, save_llm
 from h3_app.project_transfer import (
     TRANSFER_SCHEMA_VERSION,
     build_auth_headers,
@@ -47,6 +49,7 @@ from h3_app.workspace_store import WorkspaceStore
 from h3_ui.drama3 import visuals as drama3_visuals
 from h3_ui.drama3.controls import UPLOAD_SOUND, UPLOAD_VOICE
 from h3_ui.project_transfer import install_project_transfer_routes
+from h3_ui.storyboard.payload import board_payload
 
 
 def _make_workspace(root: Path) -> tuple[RuntimeConfig, WorkspaceStore]:
@@ -313,6 +316,8 @@ def test_storyboard_roundtrip_preserves_media_takes_and_done_state(tmp_path: Pat
     take_video.parent.mkdir(parents=True, exist_ok=True)
     take_video.write_bytes(b"take-video-bytes")
     write_snapshot(take_video, {"family": "MiniMax H3", "settings": {"prompt": "Launch"}})
+    save_decision(take_video, {"status": DONE, "score": 91, "scores": {"fit": 91}})
+    save_llm(take_video, {"summary": "The take matches the launch prompt."})
     latent_rel = f"{prefix}.safetensors"
     src_service.output_path(latent_rel).write_bytes(b"latent-bytes")
     stage_rel = f"{prefix}_stage.safetensors"
@@ -352,6 +357,11 @@ def test_storyboard_roundtrip_preserves_media_takes_and_done_state(tmp_path: Pat
     assert dst_service.output_path(dst_take["latent"]).read_bytes() == b"latent-bytes"
     assert dst_service.output_path(dst_take["stage_latent"]).read_bytes() == b"stage-bytes"
     assert sb_model.scene_states(dst_board) == [sb_model.DONE]
+    shown_take = board_payload(imported["target_id"], dst_board)["scenes"][0]["takes"][0]
+    assert shown_take["review"]["status"] == DONE
+    assert shown_take["review"]["score"] == 91
+    assert shown_take["review"]["scores"] == {"fit": 91}
+    assert shown_take["llm_review"]["summary"] == "The take matches the launch prompt."
 
     # Rename conflict allocates a fresh board id and preserves the original.
     renamed = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
@@ -2398,9 +2408,6 @@ def test_storyboard_takes_in_use_roundtrip_and_merge_back(tmp_path: Path):
 
 
 def test_storyboard_takes_none_workshop_gpu_roundtrip(tmp_path: Path):
-    from h3_app.media_review import review_path
-    from h3_ui.storyboard.payload import board_payload
-
     ws_runtime, ws_store = _make_workspace(tmp_path / "workshop")
     gpu_runtime, gpu_store = _make_workspace(tmp_path / "gpu")
     ws_sb = StoryboardService(ws_store, lambda: ws_runtime)
@@ -2708,10 +2715,12 @@ def test_export_archive_cache_isolates_storyboard_takes_modes_and_validates(tmp_
     board = src_sb.load("owner-a", board_id)
     sc0_id = board["scenes"][0]["id"]
     src_sb.update_scene("owner-a", board_id, sc0_id, prompt="Shot")
+    videos = {}
     for tid in ("tk_old", "tk_cur"):
         vid = src_sb.output_path(f"{src_sb.take_prefix(board_id, sc0_id, tid)}.mp4")
         vid.parent.mkdir(parents=True, exist_ok=True)
         vid.write_bytes(f"vid-{tid}".encode())
+        videos[tid] = vid
         b = src_sb.load("owner-a", board_id)
         src_sb.record_take(
             "owner-a", board_id, sc0_id, tid, video=str(vid), latents={"latent": None}, seed=1,
@@ -2733,6 +2742,29 @@ def test_export_archive_cache_isolates_storyboard_takes_modes_and_validates(tmp_
         )
         assert r_all.status_code == 200 and r_use.status_code == 200 and r_none.status_code == 200
         assert len(r_all.content) > len(r_use.content) > len(r_none.content)
+
+        # Saving scores changes the review files without updating the storyboard row.
+        for tid, score in (("tk_old", 75), ("tk_cur", 92)):
+            save_decision(videos[tid], {"status": DONE, "score": score})
+        old_review = f"takes/{review_path(videos['tk_old']).name}"
+        current_review = f"takes/{review_path(videos['tk_cur']).name}"
+        for mode, expected in (
+            ("all", {old_review: 75, current_review: 92}),
+            ("in_use", {current_review: 92}),
+            ("none", {}),
+        ):
+            response = httpx.get(
+                f"{base_url}/api/projects/transfer/export",
+                params={"kind": "storyboard", "id": board_id, "storyboard_takes": mode},
+            )
+            assert response.status_code == 200
+            with zipfile.ZipFile(BytesIO(response.content)) as archive:
+                scores = {
+                    name: json.loads(archive.read(name))["score"]
+                    for name in archive.namelist()
+                    if name in {old_review, current_review}
+                }
+            assert scores == expected
 
         bad_export = httpx.get(
             f"{base_url}/api/projects/transfer/export",

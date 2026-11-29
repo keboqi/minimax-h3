@@ -1297,7 +1297,9 @@ def serialize_project_transfer(func):
 
 
 @serialize_project_transfer
-def project_export_stamp(kind: str, project_id: str, *, store, runtime) -> str:
+def project_export_stamp(
+    kind: str, project_id: str, *, store, runtime, storyboard_takes: str = "all"
+) -> str:
     """Compute a fast freshness fingerprint for export caching, raising H3Error if missing."""
     if kind not in PROJECT_KINDS:
         raise H3Error(f"Unsupported project kind: {kind!r}")
@@ -1351,13 +1353,21 @@ def project_export_stamp(kind: str, project_id: str, *, store, runtime) -> str:
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
     if kind == "storyboard":
+        from h3_app.media_review import review_path
+
         if store is None:
             raise H3Error("Workspace store is unavailable.")
         with store.connect() as db:
-            row = db.execute("SELECT updated FROM storyboards WHERE id=?", (project_id,)).fetchone()
+            row = db.execute("SELECT updated, payload FROM storyboards WHERE id=?", (project_id,)).fetchone()
         if row is None:
             raise H3Error(f'Storyboard "{project_id}" no longer exists.')
-        return f"sb:{row['updated']}"
+        parts = [str(row["updated"])]
+        if storyboard_takes != "none":
+            output_dir = Path(runtime.output_dir)
+            for take in (json.loads(row["payload"]).get("takes") or {}).values():
+                if isinstance(take, dict) and take.get("video"):
+                    parts.append(_stat_stamp(review_path(output_dir / str(take["video"]))))
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
     if kind == "dubbing":
         from h3_app.dubbing import projects as dubbing_projects, results as dub_results
@@ -2047,6 +2057,7 @@ def _export_storyboard(
     storyboard_takes: str = "all",
 ) -> str:
     from h3_app.catalog import VIDEO_EXTENSIONS
+    from h3_app.media_review import review_path
 
     takes_mode = normalize_storyboard_takes(storyboard_takes)
 
@@ -2223,6 +2234,7 @@ def _export_storyboard(
                 snap = snapshot_path(resolved)
                 if snap.is_file():
                     plan_out.add_file(snap, f"takes/{filename}.settings.json")
+                plan_out.add_file(review_path(resolved), review_path(arc).as_posix())
             take_map[resolved] = arc
             take[key] = arc
         inputs = take.get("inputs")
