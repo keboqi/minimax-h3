@@ -40,7 +40,7 @@ FITS = (RESIZE, CROP)
 # The frames of a Media scene that the next scene's graph encodes and continues from (5 + 17 * 4).
 TAIL_FRAMES = 73
 VIDEO_FIELDS = ("video_in", "video_out", "fit")
-MANUAL_TAKE_SOURCES = ("upload", "library")
+MANUAL_TAKE_SOURCES = ("upload", "library", "h3_edit")
 # What a scene waiting for the scene before it says; it is not the scene's own problem.
 WAITING_PREFIXES = ("Generate scene", "Prepare scene")
 

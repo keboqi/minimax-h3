@@ -546,8 +546,10 @@ class StoryboardService:
         source_kind="upload",
         source_name=None,
         fit=model.RESIZE,
+        edit_result_id=None,
+        edit_prefix_frames=0,
     ) -> tuple[dict[str, Any], str]:
-        """Conform an uploaded or Media library video to the canvas and add it as a scene's new take."""
+        """Conform an external video to the canvas and add it as a scene's new take."""
         if source_kind not in model.MANUAL_TAKE_SOURCES:
             raise ValueError(f"Unknown manual take source {source_kind!r}.")
         if fit not in model.FITS:
@@ -556,6 +558,15 @@ class StoryboardService:
         scene = board["scenes"][self.scene_index(board, scene_id)]
         if model.is_media(scene):
             raise H3Error("A scene from Media uses its Video input instead of extra takes.")
+
+        def existing_edit(current, target):
+            if edit_result_id:
+                return next((key for key in target["takes"]
+                             if current["takes"].get(key, {}).get("edit_result_id") == edit_result_id), None)
+            return None
+
+        if existing := existing_edit(board, scene):
+            return board, existing
         width, height = model.canvas(board["profile"])
         info = clip.probe(source)
         if clip.frame_count(0.0, info["seconds"]) < 1:
@@ -581,10 +592,14 @@ class StoryboardService:
                 target = current["scenes"][index]
                 if model.is_media(target):
                     raise H3Error("A scene from Media uses its Video input instead of extra takes.")
+                if existing := existing_edit(current, target):
+                    return existing
                 inputs = model.scene_inputs(current, index)
                 flow = model.flows_from_previous(current, index)
                 current_take = model.active_take(current, target)
                 inherited = int(current_take.get("prefix_frames") or 0) if current_take else 0
+                if edit_result_id:
+                    inherited = edit_prefix_frames
                 prefix_frames = inherited if flow and inherited > 0 and actual_frames > inherited else 0
                 current["takes"][take_id] = {
                     "id": take_id, "scene": scene_id, "created": time.time(), "video": str(video),
@@ -595,17 +610,23 @@ class StoryboardService:
                     "duration": round(actual_frames / model.FPS, 3),
                     "frames": actual_frames,
                 }
+                if edit_result_id:
+                    current["takes"][take_id]["edit_result_id"] = edit_result_id
                 target["takes"].append(take_id)
-                if current_take is None or current_take["inputs"] != inputs or current_take.get("omitted"):
+                if current_take is None or (not edit_result_id and
+                                            (current_take["inputs"] != inputs or current_take.get("omitted"))):
                     target["in_use"] = take_id
                 return take_id
 
-            saved, _ = self.change(owner, storyboard_id, edit)
+            saved, recorded_id = self.change(owner, storyboard_id, edit)
         except Exception:
             video.unlink(missing_ok=True)
             tail.unlink(missing_ok=True)
             raise
-        return saved, take_id
+        if recorded_id != take_id:
+            video.unlink(missing_ok=True)
+            tail.unlink(missing_ok=True)
+        return saved, recorded_id
 
     def set_take_overlap(self, owner, storyboard_id, scene_id, take_id, trim_overlap: bool) -> dict[str, Any]:
         """Toggle whether an imported take skips the continuing scene's opening overlap frames."""

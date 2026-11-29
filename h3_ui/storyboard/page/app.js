@@ -675,6 +675,7 @@
     if (take.omitted) return "Not transferred";
     if (take.source === "upload") return "Uploaded";
     if (take.source === "library") return "Media";
+    if (take.source === "h3_edit") return "H3 edit";
     if (take.seed !== undefined && take.seed !== null) return `#${take.seed}`;
     return "";
   };
@@ -690,7 +691,7 @@
     return {score, pending, level, label};
   };
 
-  const isImportedTake = (take) => take?.source === "upload" || take?.source === "library";
+  const isImportedTake = (take) => ["upload", "library", "h3_edit"].includes(take?.source);
   const isTakeUnscored = (take) => Boolean(
     take && !take.missing && !isImportedTake(take) && take.review?.status !== "done" && take.review?.status !== "pending",
   );
@@ -818,6 +819,9 @@
           const [file] = await pickFiles("video/*", false);
           if (file) uploadTake(file);
         }, "btn sm", {id: "upload-take", disabled: busy, title: "Upload an edited or external video clip as a new take"}),
+        state.boot?.h3_edit && button("H3 edits", openH3Edits, "btn sm", {
+          id: "h3-edits-take", disabled: busy, title: "Preview and add results from MiniMax H3 for this scene",
+        }),
         (state.boot?.library || projectMediaForKind("video").length > 0) && button("From Media",
           () => openLibrary(libraryTake, "video", "Add as new take", {defaultSource: state.boot?.library ? "global" : "project"}),
           "btn sm", {id: "library-take", disabled: busy, title: "Choose a video from Media as a new take"})));
@@ -825,8 +829,8 @@
 
   const renderTakeOriginMeta = (item, shown, busy) => {
     if (!shown) return [];
-    if (shown.source === "upload" || shown.source === "library") {
-      const origin = shown.source === "library" ? "From Media" : "Uploaded";
+    if (isImportedTake(shown)) {
+      const origin = shown.source === "library" ? "From Media" : takeMetaLabel(shown);
       const dur = shown.duration !== undefined && shown.duration !== null ? ` · ${seconds(shown.duration)}` : "";
       const nodes = [h("span", {className: "take-meta", title: shown.source_name || ""}, `${origin}${dur}`)];
       if (item.flow && !shown.missing && (shown.frames === undefined || shown.frames > item.overlap)) {
@@ -908,6 +912,12 @@
       if ($("inspector")) renderInspector();
     };
     const choices = [];
+    if (shown && !shown.missing && state.boot?.h3_edit) {
+      choices.push(button("Edit in H3", () => sendTakeToH3(item, shown), "btn sm", {
+        id: "edit-take-in-h3", disabled: busy || state.openingH3Edit,
+        title: "Replace the MiniMax H3 prompt and reference media with a new draft using this take as Video 1",
+      }));
+    }
     if (shown && !shown.missing && state.boot?.remake) {
       choices.push(button("Remake", () => sendTakeToRemake(item, shown), "btn sm",
         {id: "remake-take", disabled: busy,
@@ -1181,6 +1191,57 @@
     const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${item.id}/takes/${take.id}/send-to-remake`));
     if (!data) return;
     openStudio("Remake", "", () => window.open(data.url || "/remake/", "_blank"));
+  };
+  const sendTakeToH3 = async (item, take) => {
+    if (state.openingH3Edit) return;
+    const boardId = state.board.id;
+    state.openingH3Edit = true;
+    renderTakes();
+    try {
+      await flush();
+      await saves;
+      if (state.board?.id !== boardId || state.sceneId !== item.id) return;
+      const data = await act(() => request("POST", `${API}/boards/${boardId}/scenes/${item.id}/takes/${take.id}/edit-in-h3`));
+      if (data && state.board?.id === boardId && state.sceneId === item.id) {
+        openStudio("Video", "MiniMax H3", () => window.location.assign(data.url), data.url);
+      }
+    } finally {
+      state.openingH3Edit = false;
+      if (state.board) renderTakes();
+    }
+  };
+  const openH3Edits = async () => {
+    const boardId = state.board.id;
+    const sceneId = state.sceneId;
+    const url = sceneUrl("/h3-edits");
+    const data = await act(() => request("GET", url));
+    if (!data || state.board?.id !== boardId || state.sceneId !== sceneId) return;
+    const dialog = $("h3-edits");
+    if (dialog.open) return;
+    const area = visibleArea();
+    dialog.style.marginTop = `${area.top + 16}px`;
+    dialog.style.maxHeight = `${area.bottom - area.top - 32}px`;
+    const header = h("div", {className: "library-bar"},
+      h("strong", {}, "H3 edits"), button("Close", () => dialog.close()));
+    if (data.videos.length) {
+      let selected = data.videos[0];
+      const preview = h("video", {src: selected.url, controls: true, preload: "metadata",
+        style: "width: 100%; max-height: 50vh", "aria-label": "Selected H3 edit"});
+      const options = h("select", {onchange: (event) => {
+        selected = data.videos.find((video) => video.id === event.target.value);
+        preview.src = selected.url;
+      }}, data.videos.map((video, index) => h("option", {value: video.id}, `Video ${index + 1} · ${video.name}`)));
+      const add = button("Add as new take", () => {
+        dialog.close();
+        toast("Preparing H3 edit…");
+        addManualTake(sceneId, boardId, () => request("POST", url, {result_id: selected.id}));
+      }, "btn primary");
+      dialog.replaceChildren(header, h("label", {className: "field"}, "Edited video", options), preview, add);
+    } else {
+      dialog.replaceChildren(header, h("p", {className: "small muted"},
+        "No H3 edits yet. Choose Edit in H3 on a take, then generate a video."));
+    }
+    dialog.showModal();
   };
   const toggleTakeOverlap = async (take, trimOverlap) => {
     const boardId = state.board.id;
@@ -3200,7 +3261,7 @@
       ...state.boot.boards.filter((row) => row.id !== data.id)];
     showBoard(data);
   };
-  const showBoard = (data) => {
+  const showBoard = (data, preferredScene) => {
     closeFullVideo();
     clearPendingPosterQueue();
     clearTimeout(state.pollTimer);
@@ -3219,19 +3280,20 @@
     state.confirmProfile = false;
     state.confirmClearTakes = false;
     stored.set("h3-storyboard-board", data.id);
-    const saved = stored.get("h3-storyboard-scene");
+    const saved = preferredScene || stored.get("h3-storyboard-scene");
     state.sceneId = data.scenes.some((item) => item.id === saved) ? saved : data.scenes[0].id;
+    if (preferredScene) stored.set("h3-storyboard-scene", state.sceneId);
     followRun(data.run ?? null);
     $("start").hidden = true;
     $("editor").hidden = false;
     render();
     revealSelectedFrame();
   };
-  const openBoard = async (storyboardId) => {
+  const openBoard = async (storyboardId, preferredScene) => {
     await flush();
     await saves;
     const data = await act(() => request("GET", `${API}/boards/${storyboardId}`));
-    if (data) showBoard(data);
+    if (data) showBoard(data, preferredScene);
   };
 
   // In the tab, the frame sizes to fit the active view so only the parent window scrolls.
@@ -3296,8 +3358,14 @@
       if (!boards.length) {
         showStart();
       } else {
+        const params = new URLSearchParams(window.location.search);
+        const target = params.get("board");
         const saved = stored.get("h3-storyboard-board");
-        await openBoard(boards.some((row) => row.id === saved) ? saved : boards[0].id);
+        if (boards.some((row) => row.id === target)) {
+          await openBoard(target, params.get("scene"));
+        } else {
+          await openBoard(boards.some((row) => row.id === saved) ? saved : boards[0].id);
+        }
       }
     } catch (error) {
       toast(error.message, true);

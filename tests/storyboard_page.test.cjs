@@ -71,7 +71,8 @@ function inspectorFixture(fetch) {
   });
   const inspector = h("aside", {});
   const library = h("dialog", {});
-  const $ = (id) => ({inspector, library}[id] || find(inspector, (node) => node?.id === id));
+  const edits = h("dialog", {});
+  const $ = (id) => ({inspector, library, "h3-edits": edits}[id] || find(inspector, (node) => node?.id === id));
   const context = vm.createContext({
     H3PageCommon: {$, h, visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}})},
     document: {addEventListener() {}, querySelector: (selector) => selector === "#inspector textarea"
@@ -79,7 +80,7 @@ function inspectorFixture(fetch) {
     setTimeout() {}, clearTimeout() {}, fetch,
   });
   vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
-    "  globalThis.page = {state, renderInspector, renderInspectorDerived, followRun, browseGlobalMedia};\n})();"), context);
+    "  globalThis.page = {state, renderInspector, renderInspectorDerived, followRun, browseGlobalMedia, openH3Edits};\n})();"), context);
   const page = context.page;
   const item = {
     id: "scene-A", number: 1, mode: "Reference media", prompt: "An opening shot", seconds: 5,
@@ -90,8 +91,26 @@ function inspectorFixture(fetch) {
     board: {id: "board-A", scenes: [item], cast: []}, sceneId: item.id,
     boot: {gpu: true, seconds: [3, 12], overlaps: [4], max_takes: 1},
   });
-  return {page, item, $, find, inspector, library};
+  return {page, item, $, find, inspector, library, edits};
 }
+
+test("H3 edits lets a scene preview each result before adding a take", async () => {
+  const {page, find, edits} = inspectorFixture(async (url, {method}) => {
+    assert.equal(method, "GET");
+    assert.equal(url, "/storyboard/api/boards/board-A/scenes/scene-A/h3-edits");
+    return {ok: true, json: async () => ({videos: [
+      {id: "one", name: "first.mp4", url: "/first.mp4"},
+      {id: "two", name: "second.mp4", url: "/second.mp4"},
+    ]})};
+  });
+  await page.openH3Edits();
+  assert.equal(edits.open, true);
+  const preview = find(edits, (node) => node?.tag === "video");
+  assert.equal(preview.src, "/first.mp4");
+  find(edits, (node) => node?.tag === "select").onchange({target: {value: "two"}});
+  assert.equal(preview.src, "/second.mp4");
+  assert.ok(find(edits, (node) => node?.textContent === "Add as new take"));
+});
 
 test("the inspector Generate button follows readiness, takes, and run state", () => {
   const {page, item, $} = inspectorFixture();
@@ -337,6 +356,8 @@ test("renderTakes offers upload and Media library take actions and renders manua
   assert.equal(findAll(takeRow, (n) => n.id === "library-take").length, 1);
   emptyScene.ref_videos = [];
   page.state.boot.library = true;
+  page.state.boot.h3_edit = true;
+  page.state.boot.remake = true;
   emptyScene.takes = [
     {id: "t1", number: 1, source: "upload", source_name: "edit.mp4", duration: 4.5, frames: 108, prefix_frames: 39, missing: false},
     {id: "t2", number: 2, source: "library", source_name: "clip.mp4", duration: 5.0, frames: 120, prefix_frames: 0, missing: false},
@@ -344,6 +365,8 @@ test("renderTakes offers upload and Media library take actions and renders manua
   emptyScene.in_use = "t1";
   page.renderTakes();
   assert.ok(findAll(takeRow, (n) => n.id === "library-take").length === 1);
+  assert.ok(findAll(takeRow, (n) => n.id === "edit-take-in-h3").length === 1);
+  assert.ok(findAll(takeRow, (n) => n.id === "remake-take").length === 1);
   const labels = findAll(takeRow, (n) => n.className?.includes("take-card-meta")).map((n) => n.children.map((c) => c.textContent).join(" "));
   assert.deepEqual(labels, ["Take 1 Uploaded", "Take 2 Media"]);
   assert.equal(findAll(takeRow, (n) => n.textContent === "Use seed").length, 0);

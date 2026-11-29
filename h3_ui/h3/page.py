@@ -8,6 +8,7 @@ thread here, and the page polls it. Remake and Storyboard follow the settings sa
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -229,7 +230,47 @@ class H3PageState(OwnerPageState):
         return {"values": values, "memory": saved.get("memory") or None, "writer": writer, "media": media,
                 "prompt": str(saved.get("prompt") or ""), "references": saved.get("references") or {},
                 "results": results, "result_context": result_context,
+                "storyboard_edit": saved.get("storyboard_edit"),
+                "storyboard_edits": saved.get("storyboard_edits") or {},
                 "ui": saved.get("ui") if isinstance(saved.get("ui"), dict) else {}}
+
+    def start_storyboard_edit(self, owner, storyboard_id, scene_id, video, *, size, duration, prefix_frames):
+        with self.lock, ExitStack() as rollback:
+            state = self.load(owner)
+            try:
+                source = self.keep(owner, video, rollback)
+            except FileNotFoundError as exc:
+                raise H3Error("This take's video isn't available on disk.") from exc
+            state["media"] = {slot: path for slot, path in state["media"].items() if slot not in REFERENCE_SLOTS}
+            state["media"]["ref_video_1"] = source
+            state.update(prompt="", references={}, storyboard_edit={
+                "board": storyboard_id, "scene": scene_id, "source": source, "prefix_frames": prefix_frames,
+            })
+            width, height = size
+            duration = min(15, max(2, round(duration * 2) / 2))
+            self.apply(state, "width", {
+                "mode": "Reference media", "width": width, "height": height, "duration": duration,
+            })
+            self.references(state)
+            self.save(owner, state)
+            rollback.pop_all()
+
+    @staticmethod
+    def active_storyboard_edit(state):
+        edit = state["storyboard_edit"]
+        if (edit and state["values"]["mode"] == "Reference media"
+                and state["media"].get("ref_video_1") == edit["source"]):
+            return edit
+        return None
+
+    def storyboard_edit_results(self, owner, storyboard_id, scene_id):
+        with self.lock:
+            state = self.load(owner)
+            return [
+                {**item, "url": f"{API}/file?path={_quote(self.grant(owner, item['path']))}"}
+                for item in state["storyboard_edits"].get(storyboard_id, {}).get(scene_id, [])
+                if Path(item["path"]).is_file()
+            ]
 
     def save(self, owner: str, state: dict[str, Any]) -> None:
         self.write_saved(owner, state)
@@ -346,8 +387,10 @@ class H3PageState(OwnerPageState):
         except ValueError:
             decoder = ""
         latent = bool(values["latent_upscale"])
+        edit = self.active_storyboard_edit(state)
         return {
             "values": values, "writer": state["writer"], "prompt": state["prompt"], "ui": state["ui"],
+            "storyboard_edit": {"board": edit["board"], "scene": edit["scene"]} if edit else None,
             "media": {name: self.media_item(name, path) for name, path in state["media"].items()},
             "references": [{"tag": b.tag, "engine": b.engine_tag, "kind": b.kind, "slot": b.slot,
                             "unresolved": b.unresolved, "active": bool(b.engine_ordinal)}
@@ -438,9 +481,10 @@ class H3PageState(OwnerPageState):
         return {"videos": videos, "settings": render_snapshot(paths) if paths else ""}
 
 
-def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True) -> H3PageState:
+def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
+                    pages: H3PageState | None = None) -> H3PageState:
     """Serve the page at ``/h3/`` and its API under ``/h3/api``."""
-    pages = H3PageState(services)
+    pages = pages if pages is not None else H3PageState(services)
     runs = {kind: Runs(busy=message) for kind, message in BUSY.items()}
     for follower in services.followers:
         def load(owner, follower=follower):
@@ -566,7 +610,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True)
     @guarded
     def empty_draft(request: Request):
         def change(state):
-            state.update(prompt="", media={}, references={})
+            state.update(prompt="", media={}, references={}, storyboard_edit=None)
             pages.apply(state, "mode", {"mode": "Text to video"})
 
         return edit(request, change)
@@ -703,6 +747,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True)
         with pages.lock:
             state = pages.load(owner)
             values, media_indices = job_values(state)
+            edit = pages.active_storyboard_edit(state)
         count = int(values[0])
 
         def work(run: H3Run):
@@ -737,6 +782,15 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True)
                     latest = pages.load(owner)
                     latest["results"] = finished
                     latest["result_context"] = {path: captured_context for path in finished}
+                    if edit:
+                        candidates = latest["storyboard_edits"].setdefault(edit["board"], {})
+                        previous = candidates.get(edit["scene"], [])
+                        known_paths = {item["path"] for item in previous}
+                        candidates[edit["scene"]] = [
+                            {"id": uuid.uuid4().hex, "path": path, "name": Path(path).name,
+                             "prefix_frames": edit["prefix_frames"]}
+                            for path in dict.fromkeys(finished) if path not in known_paths and Path(path).is_file()
+                        ] + [item for item in previous if Path(item["path"]).is_file()]
                     pages.save(owner, latest)
 
         return start(owner, GENERATE, work)

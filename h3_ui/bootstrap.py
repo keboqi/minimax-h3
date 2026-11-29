@@ -270,6 +270,19 @@ def build_ui(
                 runtime_config=lambda: services.engine_deps.runtime_config(), interrupt=services.interrupt,
                 music=engine_handlers.get("music"),
                 video_export=video_export))
+        from .h3.page import H3PageServices, H3PageState, install_h3_page
+        from .image.page import ImagePageState, install_image_page
+        from .ltx.page import LtxPageState, install_ltx_page, media_targets as ltx_media_targets
+        from .song.page import SongPageState, install_song_page
+
+        remake_library = lambda: engine_handlers["remake"].library
+        followers = tuple(handlers for handlers in (engine_handlers["remake"], services.storyboard_handlers)
+                          if handlers is not None)
+        h3_page_services = H3PageServices.from_bootstrap(
+            catalog, services, library=remake_library, followers=followers,
+        )
+        h3_saved = H3PageState(h3_page_services)
+        demo.h3_routes = (*demo.h3_routes, partial(install_h3_page, services=h3_page_services, pages=h3_saved))
         if app_views.storyboard is not None and services.storyboard_handlers is not None:
             from h3_ui.storyboard.tab import build_storyboard_tab
 
@@ -282,21 +295,8 @@ def build_ui(
                 triggers=(),
                 interrupt=services.interrupt,
                 remake=engine_handlers["remake"].receive_source,
+                h3_pages=h3_saved,
             )
-        from .h3.page import H3PageServices, H3PageState, install_h3_page
-        from .image.page import ImagePageState, install_image_page
-        from .ltx.page import LtxPageState, install_ltx_page, media_targets as ltx_media_targets
-        from .song.page import SongPageState, install_song_page
-
-        remake_library = lambda: engine_handlers["remake"].library
-        followers = tuple(handlers for handlers in (engine_handlers["remake"], services.storyboard_handlers)
-                          if handlers is not None)
-        h3_page_services = H3PageServices.from_bootstrap(
-            catalog, services, library=remake_library, followers=followers,
-        )
-        demo.h3_routes = (*demo.h3_routes, partial(install_h3_page, services=h3_page_services))
-        # Reads what the MiniMax H3 page saved: P-H3-Image runs on that page's settings.
-        h3_saved = H3PageState(h3_page_services)
         image_pages.append(
             ImagePageState.from_bootstrap(
                 services, image_controller, engine_views, engine_handlers,

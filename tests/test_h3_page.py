@@ -12,12 +12,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from h3_app import storyboard as sb
+from h3_app.config import RuntimeConfig
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.jobs import JOBS
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.h3.handlers import H3Handlers, H3Services
 from h3_ui.h3.page import MEDIA_FIELDS, SETTING_FIELDS, H3PageServices, install_h3_page, setting_defaults
 from h3_ui.job_bindings import owned_generation
+from h3_ui.storyboard.handlers import StoryboardHandlers, StoryboardServices
+from h3_ui.storyboard.page import install_storyboard_page
 
 API = "/h3/api"
 
@@ -43,9 +47,9 @@ class H3PageTests(unittest.TestCase):
             root=lambda: self.root / "pages", resolve=handlers.resolve_request_settings,
             describe=handlers.describe_settings, enhance=self.enhance,
             interrupt=lambda request, family, job_id: "Stopping.", followers=(self.remake, self.storyboard))
-        app = FastAPI()
+        app = self.app = FastAPI()
         install_owner_cookie(app, self.store)
-        install_h3_page(app, self.services)
+        self.pages = install_h3_page(app, self.services)
         self.client = TestClient(app)
         self.boot = self.ok(self.client.get(f"{API}/boot"))
 
@@ -310,6 +314,68 @@ class H3PageTests(unittest.TestCase):
         self.assertTrue(sent["ref_image_1"])
         self.assertIsNone(sent["ref_image_3"])
         self.assertFalse(sent["semantic_bridge"] and False)
+
+    def test_storyboard_take_edit_round_trip(self):
+        from tests.test_storyboard_media import make_video
+
+        runtime = RuntimeConfig(script_dir=self.root, comfy_url="http://comfy", comfy_dir=self.root / "comfy",
+                                models_config=self.root / "models.json", outputs_dir=self.root / "out")
+        service = sb.StoryboardService(self.store, lambda: runtime)
+        handlers = StoryboardHandlers(StoryboardServices(
+            service=lambda: service, generate_take=None,
+            request_defaults=lambda: {**sb.model.request_defaults(), "width": 320, "height": 192},
+            publish=lambda path, metadata: None,
+        ))
+        install_storyboard_page(self.app, handlers, gpu=True, h3_pages=self.pages)
+        storyboard = "/storyboard/api"
+        board = self.ok(self.client.post(f"{storyboard}/boards", json={"name": "Narration", "story": "One.\n\n---\n\nTwo."}))
+        board_id = board["id"]
+        scene, other_scene = [row["id"] for row in board["scenes"]]
+        url = f"{storyboard}/boards/{board_id}/scenes/{scene}"
+        other_url = f"{storyboard}/boards/{board_id}/scenes/{other_scene}"
+        source = make_video(self.root / "original.mp4", width=320, height=192, seconds=4, audio=True, rate=24)
+        original = self.ok(self.client.post(f"{url}/takes", files={"file": (source.name, source.read_bytes())}))["take_id"]
+        self.upload("ref_image_3")
+        self.ok(self.client.post(f"{API}/prompt", json={"prompt": "Previous draft <Picture 3>."}))
+        self.assertEqual(self.client.post(f"{other_url}/takes/{original}/edit-in-h3").status_code, 400)
+        self.ok(self.client.post(f"{url}/takes/{original}/edit-in-h3"))
+
+        draft = self.ok(self.client.get(f"{API}/boot"))["state"]
+        self.assertEqual(draft["values"]["mode"], "Reference media")
+        self.assertEqual(draft["values"]["duration"], 4)
+        self.assertEqual(draft["storyboard_edit"], {"board": board_id, "scene": scene})
+        self.assertEqual(set(draft["media"]), {"ref_video_1"})
+        self.assertEqual(draft["references"][0]["tag"], "<Video 1>")
+        self.assertEqual(draft["prompt"], "")
+        self.assertTrue(self.client.get(draft["media"]["ref_video_1"]["url"]).content)
+        self.assertEqual(self.ok(self.client.get(f"{url}/h3-edits"))["videos"], [])
+
+        prompt = "Keep the camera and soundtrack of <Video 1>. Keep the character's mouth still during narration."
+        self.ok(self.client.post(f"{API}/prompt", json={"prompt": prompt}))
+        self.ok(self.client.post(f"{API}/writer", json={"changes": {"review": False}}))
+        self.change("batch_count", batch_count=2)
+        self.ok(self.client.post(f"{API}/generate"))
+        self.assertIsNone(self.finished("generate")["runs"]["generate"]["error"])
+        self.assertEqual(self.generated[0]["prompt"], prompt)
+        self.assertTrue(self.generated[0]["ref_video_1"])
+        outputs = self.ok(self.client.get(f"{url}/h3-edits"))["videos"]
+        self.assertEqual(len(outputs), 2)
+        chosen = outputs[1]
+        (self.root / "out" / chosen["name"]).write_bytes(source.read_bytes())
+        payload = {"result_id": chosen["id"]}
+        self.assertEqual(self.ok(self.client.get(f"{other_url}/h3-edits"))["videos"], [])
+        self.assertEqual(self.client.post(f"{other_url}/h3-edits", json=payload).status_code, 400)
+        with TestClient(self.app) as other:
+            self.assertEqual(self.ok(other.get(f"{url}/h3-edits"))["videos"], [])
+            self.assertEqual(other.get(chosen["url"]).status_code, 404)
+
+        added = self.ok(self.client.post(f"{url}/h3-edits", json=payload))
+        take_id = added["take_id"]
+        self.assertEqual(added["scenes"][0]["in_use"], original)
+        self.assertEqual(added["scenes"][0]["takes"][1]["source"], "h3_edit")
+        self.assertEqual(self.ok(self.client.post(f"{url}/h3-edits", json=payload))["take_id"], take_id)
+        board = self.ok(self.client.post(f"{url}/use-take", json={"take_id": take_id, "confirmed": True}))
+        self.assertEqual(board["scenes"][0]["in_use"], take_id)
 
     def test_enhance_returns_a_suggestion_in_the_users_tags(self):
         self.change("mode", mode="Reference media")

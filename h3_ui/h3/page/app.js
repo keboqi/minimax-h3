@@ -447,7 +447,12 @@
     if (v("mode") === "Reference media") renderReferences();
   };
   const renderPrompt = () => {
-    if (document.activeElement !== $("prompt") && $("prompt").value !== app.s.prompt) $("prompt").value = app.s.prompt;
+    const prompt = $("prompt");
+    if (document.activeElement !== prompt && prompt.value !== app.s.prompt) prompt.value = app.s.prompt;
+    prompt.dataset.defaultPlaceholder ??= prompt.placeholder;
+    prompt.placeholder = app.s.storyboard_edit
+      ? "Describe what to change in <Video 1> and what to keep."
+      : prompt.dataset.defaultPlaceholder;
     app.saved ??= app.s.prompt;
     const run = app.runs.enhance;
     $("writer-line").textContent = w("prompt_writer_backend");
@@ -654,6 +659,10 @@
     $("empty-line").textContent = run?.active ? run.status : "Write a prompt on the right, then press Generate video.";
     $("viewer-line").textContent = current ? `${videos.length} ${videos.length === 1 ? "video" : "videos"}` : "No result yet";
     $("result-name").textContent = current?.name || "";
+    const edit = app.s.storyboard_edit;
+    const back = $("back-to-storyboard");
+    back.hidden = !edit;
+    if (edit) back.href = `/storyboard/?${new URLSearchParams({board: edit.board, scene: edit.scene})}`;
     renderReview(run?.active ? null : current);
     renderTakeReview(run?.active ? null : current);
     $("download").hidden = !current;
@@ -740,6 +749,12 @@
     $("run").addEventListener("click", () => { app.progress = []; app.take = 0; startRun("/generate"); });
     $("stop").addEventListener("click", () => interrupt("generate"));
     $("refresh").addEventListener("click", guard(async () => { take(await request("GET", "/run?state=true")); toast("Status refreshed."); }));
+    $("back-to-storyboard").addEventListener("click", guard(async (event) => {
+      event.preventDefault();
+      const url = event.currentTarget.href;
+      await savePrompt();
+      openStudio("Storyboard", "", () => window.location.assign(url), url);
+    }));
     $("restore").addEventListener("click", () => change("restore"));
     $("fine-toggle").addEventListener("click", () => { saveUi({fine: !app.s.ui.fine}); render(); });
     $("fine-close").addEventListener("click", () => { saveUi({fine: false}); render(); });

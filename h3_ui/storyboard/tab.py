@@ -64,7 +64,7 @@ def _bind_settings_capture(handlers, h3_values, triggers):
 
 
 def build_storyboard_tab(root, demo: gr.Blocks, handlers: StoryboardHandlers, *, h3_values=None, triggers=(),
-                         interrupt=None, gpu=True, remake=None):
+                         interrupt=None, gpu=True, remake=None, h3_pages=None):
     """Fill ``root``. ``h3_values`` maps MiniMax H3 setting names to their components (Studio only).
 
     Without them (the Workshop) storyboards start from the default settings and the page's
@@ -78,4 +78,4 @@ def build_storyboard_tab(root, demo: gr.Blocks, handlers: StoryboardHandlers, *,
     # Read by build_server, which owns the application these routes join.
     demo.h3_routes = (*getattr(demo, "h3_routes", ()),
                       partial(install_storyboard_page, handlers=handlers, gpu=gpu, interrupt=interrupt,
-                              remake=remake))
+                              remake=remake, h3_pages=h3_pages))

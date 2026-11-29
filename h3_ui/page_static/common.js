@@ -109,7 +109,7 @@
     return String(field.preset ?? "blank");
   };
 
-  const openStudio = (task, label, onFallback) => {
+  const openStudio = (task, label, onFallback, url) => {
     try {
       const page = window.parent.document;
       const find = (selector, text) => [...page.querySelectorAll(selector)].find((item) => item.textContent.trim() === text)?.querySelector("input");
@@ -125,6 +125,12 @@
       if (create && create.getAttribute("aria-selected") !== "true") create.click();
       const tab = targetTab && page.querySelector(`#h3-engine-tabs [role="tab"][data-tab-id="${targetTab}"]`);
       if (tab && tab.getAttribute("aria-selected") !== "true") tab.click();
+      if (url) {
+        const path = new URL(url, window.location.href).pathname;
+        const frame = page.querySelector(`iframe[src="${path}"]`);
+        if (!frame?.contentWindow) throw new Error();
+        frame.contentWindow.location.replace(url);
+      }
       const needsTask = Boolean(taskInput && (!taskInput.checked || (create && create.getAttribute("aria-selected") !== "true")));
       if (needsTask) taskInput.click();
       const choose = (tries) => {

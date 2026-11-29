@@ -96,7 +96,7 @@ def _still(video: Path, which: str, start: float, end: float, root: Path) -> Pat
 
 
 def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: bool, interrupt=None,
-                            remake=None) -> None:
+                            remake=None, h3_pages=None) -> None:
     # One run per storyboard of any kind: the page shows one, and a join reads the takes a
     # generation writes.
     runs = Runs(blocked=lambda run: (
@@ -210,6 +210,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             "tail_frames": sb.TAIL_FRAMES,
             "overlaps": list(OVERLAP_FRAMES), "max_takes": MAX_TAKES_PER_RUN,
             "library": handlers.library is not None, "remake": remake is not None,
+            "h3_edit": h3_pages is not None and gpu and not is_cpu_only(),
             "auto": auto_payload(owner),
             "enhance": handlers.services.enhance_prompt is not None,
             "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_default": DEFAULT_GEMINI_PROMPT_MODEL,
@@ -660,13 +661,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         handlers.service.delete_take(owner, storyboard_id, scene_id, take_id)
         return payload(owner, storyboard_id)
 
-    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/send-to-remake",
-              include_in_schema=False)
-    @guarded
-    def send_take_to_remake(storyboard_id: str, scene_id: str, take_id: str, request: Request):
-        if remake is None:
-            raise H3Error("Remake isn't available here.")
-        owner = owner_of(request)
+    def editable_take(owner, storyboard_id, scene_id, take_id):
         board = handlers.service.load(owner, storyboard_id)
         index = handlers.service.scene_index(board, scene_id)
         scene = board["scenes"][index]
@@ -678,10 +673,62 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         video = take.get("video") if take else None
         if not video or not Path(video).is_file():
             raise H3Error("This take's video isn't available on disk.")
+        return board, index, scene, take
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/send-to-remake",
+              include_in_schema=False)
+    @guarded
+    def send_take_to_remake(storyboard_id: str, scene_id: str, take_id: str, request: Request):
+        if remake is None:
+            raise H3Error("Remake isn't available here.")
+        owner = owner_of(request)
+        board, index, scene, take = editable_take(owner, storyboard_id, scene_id, take_id)
         number = scene["takes"].index(take_id) + 1
         label = f"{board.get('name') or 'Storyboard'} - Scene {index + 1} Take {number}"
-        remake(owner, str(video), label)
+        remake(owner, str(take["video"]), label)
         return {"ok": True, "url": "/remake/"}
+
+    if h3_pages is not None:
+        @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/edit-in-h3",
+                  include_in_schema=False)
+        @guarded
+        def edit_take_in_h3(storyboard_id: str, scene_id: str, take_id: str, request: Request):
+            if not gpu or is_cpu_only():
+                raise H3Error(CPU_ONLY_MESSAGE)
+            owner = owner_of(request)
+            board, _, scene, take = editable_take(owner, storyboard_id, scene_id, take_id)
+            h3_pages.start_storyboard_edit(
+                owner, storyboard_id, scene_id, take["video"], size=sb.canvas(board["profile"]),
+                duration=take.get("duration") or (take.get("inputs") or {}).get("seconds") or scene["seconds"],
+                prefix_frames=int(take.get("prefix_frames") or 0),
+            )
+            return {"url": "/h3/"}
+
+        @app.get(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/h3-edits", include_in_schema=False)
+        @guarded
+        def list_h3_edits(storyboard_id: str, scene_id: str, request: Request):
+            owner = owner_of(request)
+            board = handlers.service.load(owner, storyboard_id)
+            index = handlers.service.scene_index(board, scene_id)
+            if sb.is_media(board["scenes"][index]):
+                raise H3Error("A scene from Media uses its Video input instead of extra takes.")
+            results = h3_pages.storyboard_edit_results(owner, storyboard_id, scene_id)
+            return {"videos": [{key: result[key] for key in ("id", "name", "url")} for result in results]}
+
+        @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/h3-edits", include_in_schema=False)
+        @guarded
+        def add_h3_edit(storyboard_id: str, scene_id: str, request: Request, body: dict = Body(...)):
+            owner = owner_of(request)
+            require_idle(owner, storyboard_id, "adding a take")
+            result = next((item for item in h3_pages.storyboard_edit_results(owner, storyboard_id, scene_id)
+                           if item["id"] == body.get("result_id")), None)
+            if result is None:
+                raise H3Error("This H3 result isn't available for this scene. Reopen H3 edits to refresh the list.")
+            _, take_id = handlers.service.add_manual_take(
+                owner, storyboard_id, scene_id, result["path"], source_kind="h3_edit", source_name=result["name"],
+                edit_result_id=result["id"], edit_prefix_frames=result["prefix_frames"],
+            )
+            return {**payload(owner, storyboard_id), "take_id": take_id}
 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/review", include_in_schema=False)
     @guarded
