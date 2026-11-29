@@ -605,7 +605,7 @@ test("decisionScoreRadar builds an interactive SVG radar chart for multi-aspect 
   assert.equal(readout.children[1].textContent, "Hover or focus any aspect");
 });
 
-test("renderTakes shows the radar chart under take-detail and keeps take-detail compact", () => {
+test("renderTakes keeps take-detail compact and opens the radar chart in the Review inspector tab", () => {
   const findAll = (root, matches, out = []) => {
     if (!root || typeof root !== "object") return out;
     if (matches(root)) out.push(root);
@@ -622,13 +622,15 @@ test("renderTakes shows the radar chart under take-detail and keeps take-detail 
   const takeConfirm = h("div", {id: "take-confirm"});
   const takeReview = h("div", {id: "take-review"});
   const takesPanel = h("div", {id: "takes-panel"});
-  const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel};
+  const inspector = h("aside", {id: "inspector"});
+  const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel, inspector};
   const context = vm.createContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
       createToast: () => ({toast() {}}),
       scoreTone: () => "good",
+      scoreLevel: (v) => (v >= 85 ? "strong" : v >= 70 ? "good" : "fair"),
       decisionScoreChips: (review, {includeBreakdown = true} = {}) => includeBreakdown
         ? [h("span", {className: "review-chip"}, `Take score ${review.score}`), h("span", {className: "review-chip"}, "Visuals 90")]
         : [h("span", {className: "review-chip"}, `Take score ${review.score}`)],
@@ -636,28 +638,39 @@ test("renderTakes shows the radar chart under take-detail and keeps take-detail 
       llmReviewNodes: () => [],
       copyToClipboard() {},
     },
-    document: {addEventListener() {}},
+    document: {addEventListener() {}, querySelector: () => null},
     setTimeout() {}, clearTimeout() {},
   });
   vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
-    "  globalThis.page = {state, renderTakes};\n})();"), context);
+    "  globalThis.page = {state, renderTakes, renderInspector};\n})();"), context);
   const page = context.page;
   const sceneItem = {
-    id: "s1", number: 1, kind: "generated", flow: false, overlap: 39, in_use: "t1",
+    id: "s1", number: 1, kind: "generated", mode: "Text to video", flow: false, overlap: 39, seconds: 5, issues: [], in_use: "t1",
     takes: [{
       id: "t1", number: 1, seed: 1, missing: false,
       review: {status: "done", score: 80, scores: {prompt: 80, visuals: 90, style: 85, camera: 75, action: 80, continuity: 65, audio: 75, speech: 55}},
     }],
   };
-  page.state.boot = {gpu: false, library: false, writer: {gemini_models: []}};
-  page.state.board = {id: "b1", scenes: [sceneItem]};
+  page.state.boot = {gpu: false, library: false, seconds: [5, 15], overlaps: [39], max_takes: 3, writer: {gemini_models: []}};
+  page.state.board = {id: "b1", cast: [], scenes: [sceneItem]};
   page.state.sceneId = "s1";
 
   page.renderTakes();
   const detail = findAll(takeRow, (n) => n.className === "take-detail")[0];
-  const radarCards = findAll(takeRow, (n) => n.className === "score-radar-card");
-  assert.equal(radarCards.length, 1);
+  assert.equal(findAll(takeRow, (n) => n.className === "score-radar-card").length, 0);
   assert.equal(findAll(detail, (n) => n.className === "review-chip").length, 1);
+
+  const inspectBtn = findAll(detail, (n) => n.id === "inspect-take-review")[0];
+  assert.ok(inspectBtn);
+  inspectBtn.onclick();
+  assert.equal(page.state.inspectorTab, "review");
+  const initialReviewBox = findAll(inspector, (n) => n.className === "take-review-box")[0];
+  assert.equal(findAll(inspector, (n) => n.className === "score-radar-card").length, 1);
+  assert.ok(initialReviewBox);
+
+  // Repeated renderTakes calls (e.g. background review polls) keep the Review tab DOM intact when nothing changed.
+  page.renderTakes();
+  assert.equal(findAll(inspector, (n) => n.className === "take-review-box")[0], initialReviewBox);
 });
 
 test("scoreLevel maps scores into five distinct color levels", () => {

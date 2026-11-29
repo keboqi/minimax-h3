@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Storyboard</title>
-<link rel="stylesheet" href="app.css?v=16">
+<link rel="stylesheet" href="app.css?v=17">
 <link rel="stylesheet" href="score_radar.css?v=1">
 </head>
 <body>
@@ -13,11 +13,14 @@
   <div class="note" id="gpu-note" hidden>Scenes are generated on the GPU endpoint. Prepare every scene here, then open the GPU endpoint's Storyboard and press <strong>Generate all remaining scenes</strong>.</div>
   <section class="filmstrip" aria-label="Filmstrip">
     <div class="filmstrip-head">
-      <h2 class="filmstrip-label" id="strip-heading">Timeline</h2>
+      <div class="filmstrip-title-group">
+        <h2 class="filmstrip-label" id="strip-heading">Timeline</h2>
+        <span class="board-score-pill mono" id="board-score-pill" hidden></span>
+      </div>
       <div class="strip-actions" id="strip-actions"></div>
     </div>
     <div class="strip" id="strip"></div>
-    <div id="subtitle-toolbar-home">
+    <div id="subtitle-toolbar-home" hidden>
         <section class="subtitle-tools" id="subtitle-toolbar" aria-labelledby="subtitle-heading">
           <div class="subtitle-row">
             <h2 id="subtitle-heading">Subtitles</h2>
@@ -67,6 +70,6 @@
 <dialog id="library" class="library" aria-label="Media library"></dialog>
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=4"></script>
-<script src="app.js?v=22"></script>
+<script src="app.js?v=23"></script>
 </body>
 </html>

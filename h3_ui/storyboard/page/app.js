@@ -39,14 +39,14 @@
   const state = {
     boot: null, board: null, sceneId: null, previewTake: null, panel: null, inspectorTab: "prompt", question: null,
     confirmProfile: false, confirmClearTakes: false, previousPrompts: new Map(), dragSceneId: null, deletingTake: null, addingTake: false,
-    includeOutdated: true, showSubtitles: true, burnSubtitles: false, subtitlesOpen: true,
+    includeOutdated: true, showSubtitles: true, burnSubtitles: false, subtitlesOpen: false,
     showTranslation: true, exportTranslation: stored.get("h3-storyboard-translate-subtitles") === "true",
     saveLabel: "All changes saved",
     run: null, seenRevision: null, pollTimer: null, reviewTimer: null, previewKey: null,
     auto: null, autoBoards: null, autoSelected: new Set(), autoTimer: null,
     reviewAdvice: new Map(), reviewBusy: new Map(), reviewError: new Map(),
     reviewModel: stored.get("h3-storyboard-review-model") || "", takeReviewKey: null,
-    batchScoreBusy: null, remakeSent: new Set(),
+    batchScoreBusy: null,
   };
   const scenes = () => state.board.scenes;
   const scene = () => scenes().find((item) => item.id === state.sceneId) || scenes()[0];
@@ -89,10 +89,17 @@
   let saves = Promise.resolve();
   let savesFinished = 0;
 
+  const saveStatusClass = (label) => {
+    if (label.includes("Couldn't")) return "save-status is-error";
+    if (label.includes("Saving") || label.includes("retrying")) return "save-status is-saving";
+    return "save-status";
+  };
   const setSaveLabel = (label) => {
     state.saveLabel = label;
     const node = $("save-state");
     if (node) node.textContent = label;
+    const wrap = $("save-state-wrap");
+    if (wrap) wrap.className = saveStatusClass(label);
   };
   const edit = (field, value) => {
     const item = scene();
@@ -202,8 +209,13 @@
 
   const toggleSubtitleToolbar = (open) => {
     state.subtitlesOpen = open;
-    $("subtitle-toolbar-home").hidden = !open;
-    $("toggle-subtitles").setAttribute("aria-expanded", String(open));
+    const home = $("subtitle-toolbar-home");
+    if (home) home.hidden = !open;
+    const btn = $("toggle-subtitles");
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(open));
+      btn.className = open ? "btn quiet sm" : "btn sm";
+    }
   };
 
   const renderTopbar = () => {
@@ -227,23 +239,21 @@
       h("span", {className: "topbar-brand-icon", "aria-hidden": "true"},
         icon("M4 6h16v12H4z M10 9.5l5 2.5-5 2.5z")),
       h("strong", {}, "Storyboard"));
-    const subtitleToggle = button("Subtitles", () => toggleSubtitleToolbar(!state.subtitlesOpen), "btn sm", {
-      id: "toggle-subtitles", "aria-controls": "subtitle-toolbar", "aria-expanded": String(state.subtitlesOpen),
-    });
     $("topbar").replaceChildren(...[
       brand,
       h("div", {className: "board-picker"}, select),
       button("New storyboard", showStart, "btn sm"),
       h("div", {className: "stat-pill mono small"},
         `${scenes().length} scenes · ${state.board.total} · ${state.board.done} done`),
-      h("div", {className: "small muted", id: "save-state", role: "status"}, state.saveLabel),
+      h("div", {className: saveStatusClass(state.saveLabel), id: "save-state-wrap"},
+        h("span", {className: "save-dot", "aria-hidden": "true"}),
+        h("span", {id: "save-state", role: "status"}, state.saveLabel)),
       h("div", {className: "grow"}),
       state.auto?.active ? h("div", {className: "small muted", id: "auto-state", role: "status"}, autoSummary()) : null,
       h("nav", {className: "chips topbar-nav", role: "group", "aria-label": "Panels"},
         directorButton,
         panelButton("auto", "Auto render"),
         panelButton("cast", "Cast"), panelButton("versions", "Versions"), panelButton("settings", "Settings")),
-      subtitleToggle,
       button("Play full video", playFullVideo, "btn primary sm"),
     ].filter(Boolean));
   };
@@ -700,19 +710,34 @@
     return {unscored, pending, total};
   };
 
-  const boardInUseScoreCounts = () => {
+  const boardInUseScoreSummary = () => {
     let unscored = 0;
     let pending = 0;
     let total = 0;
+    let scoreSum = 0;
+    let scoredCount = 0;
     for (const item of scenes()) {
       if (item.kind === "media") continue;
       const inUse = (item.takes || []).find((take) => take.id === item.in_use);
       if (!inUse || inUse.missing || isImportedTake(inUse)) continue;
       total += 1;
-      if (isTakeUnscored(inUse)) unscored += 1;
-      else if (isTakePendingScore(inUse)) pending += 1;
+      const info = takeBadgeInfo(inUse);
+      if (info.score !== null) {
+        scoreSum += info.score;
+        scoredCount += 1;
+      } else if (info.pending) {
+        pending += 1;
+      } else {
+        unscored += 1;
+      }
     }
-    return {unscored, pending, total};
+    return {
+      unscored,
+      pending,
+      total,
+      scoredCount,
+      avgScore: scoredCount > 0 ? Math.round(scoreSum / scoredCount) : null,
+    };
   };
 
   const scheduleReviewPoll = () => {
@@ -793,9 +818,6 @@
           const [file] = await pickFiles("video/*", false);
           if (file) uploadTake(file);
         }, "btn sm", {id: "upload-take", disabled: busy, title: "Upload an edited or external video clip as a new take"}),
-        state.boot?.library && state.remakeSent.has(item.id) && button("Use latest from Media",
-          useLatestVideoFromLibrary, "btn primary sm",
-          {id: "latest-library-take", disabled: busy, title: "Pick the newest video in Media (such as a Remake result) as a new take"}),
         (state.boot?.library || projectMediaForKind("video").length > 0) && button("From Media",
           () => openLibrary(libraryTake, "video", "Add as new take", {defaultSource: state.boot?.library ? "global" : "project"}),
           "btn sm", {id: "library-take", disabled: busy, title: "Choose a video from Media as a new take"})));
@@ -879,11 +901,21 @@
     const chips = cards;
     const row = [];
     if (shown?.subtitle_error) row.push(h("span", {className: "small muted"}, shown.subtitle_error));
+    const openReviewTab = () => {
+      state.panel = null;
+      state.inspectorTab = "review";
+      if ($("topbar")) renderTopbar();
+      if ($("inspector")) renderInspector();
+    };
     const choices = [];
     if (shown && !shown.missing && state.boot?.remake) {
-      choices.push(button("Remake take", () => sendTakeToRemake(item, shown), "btn sm",
+      choices.push(button("Remake", () => sendTakeToRemake(item, shown), "btn sm",
         {id: "remake-take", disabled: busy,
-          title: "Open this take in Remake; when Remake saves to Media, pick it back here as a new take"}));
+          title: "Create a new Remake project with this take as the original and open it"}));
+    }
+    if (shown && !shown.missing) {
+      choices.push(button("Inspect review →", openReviewTab, "btn sm quiet",
+        {id: "inspect-take-review", title: "Open the Review & Score tab in the right inspector"}));
     }
     if (shown && shown.id !== item.in_use) {
       choices.push(button("Use this take", useTake, "btn quiet"));
@@ -892,12 +924,10 @@
           title: state.run?.active ? "Wait for the current run to finish." : "Delete this take for good"}));
     }
     const review = shown?.review;
-    let radar = null;
     if (review?.status === "pending") {
       row.push(h("span", {className: "small muted"}, "Scoring this take…"));
     } else if (review?.status === "done") {
-      radar = decisionScoreRadar?.(review, {chipClass: "review-chip", includeTags: false, includeHeadline: false}) || null;
-      row.push(...decisionScoreChips(review, {chipClass: "review-chip", includeTags: false, includeBreakdown: !radar}));
+      row.push(...decisionScoreChips(review, {chipClass: "review-chip", includeTags: false, includeBreakdown: false}));
     } else if (review?.status === "failed") {
       row.push(h("span", {className: "small muted", title: review.error || ""}, "Auto score failed."));
     }
@@ -907,7 +937,6 @@
       toolbar,
       chips.length ? h("div", {className: "take-chips"}, chips) : null,
       row.length || choices.length ? h("div", {className: "take-detail"}, row, h("div", {className: "grow"}), choices) : null,
-      radar,
     ].filter(Boolean));
     const doomed = shown?.id === state.deletingTake && shown.id !== item.in_use ? shown : null;
     $("take-confirm").replaceChildren(...(state.question ? [h("div", {className: "confirm", role: "alertdialog", "aria-label": "Switch takes"},
@@ -920,7 +949,19 @@
       button("Delete permanently", () => deleteTake(doomed), "btn danger"),
       button("Cancel", () => { state.deletingTake = null; renderTakes(); }),
     )] : []));
-    renderTakeReview(item, shown);
+    $("take-review").replaceChildren();
+    if (!state.panel && $("inspector") && state.inspectorTab === "review") {
+      const nextReviewKey = takeReviewRenderKey(item, shown);
+      if (nextReviewKey !== state.takeReviewKey) {
+        state.takeReviewKey = nextReviewKey;
+        renderInspector();
+      } else {
+        syncInspectorReviewBadge(shown);
+      }
+    } else {
+      state.takeReviewKey = null;
+      syncInspectorReviewBadge(shown);
+    }
     $("takes-panel").hidden = !$("take-row").children.length && !$("take-confirm").children.length && !$("take-review").children.length;
   };
 
@@ -967,22 +1008,61 @@
     }
   };
 
-  const renderTakeReview = (item, shown) => {
-    const container = $("take-review");
+  const takeReviewRenderKey = (item, shown) => {
+    if (!shown || shown.missing || item.kind === "media") return `empty:${item.id}:${item.takes?.length || 0}`;
+    const busy = state.reviewBusy.get(shown.id) || "";
+    const err = state.reviewError.get(shown.id) || "";
+    const llm = shown.llm_review || null;
+    const rev = shown.review || null;
+    return JSON.stringify([
+      item.id, shown.id, shown.number, shown.ref_count || 0,
+      busy, err, selectedReviewModel(),
+      rev?.status || "", rev?.score ?? rev?.fit ?? "", rev?.error || "",
+      llm?.finished || 0, llm?.finetuned_prompt?.length || 0,
+    ]);
+  };
+
+  const syncInspectorReviewBadge = (shown) => {
+    const badgeNode = $("inspector-review-badge");
+    if (!badgeNode) return;
+    const badge = takeBadgeInfo(shown && !shown.missing ? shown : null);
+    if (badge.score !== null) {
+      badgeNode.hidden = false;
+      badgeNode.textContent = String(badge.score);
+      badgeNode.className = badge.level ? `inspector-tab-badge mono score-level-${badge.level}` : "inspector-tab-badge mono";
+    } else if (badge.pending) {
+      badgeNode.hidden = false;
+      badgeNode.textContent = "…";
+      badgeNode.className = "inspector-tab-badge mono";
+    } else {
+      badgeNode.hidden = true;
+      badgeNode.textContent = "";
+    }
+  };
+
+  const buildTakeReviewNodes = (item, shown) => {
     if (!shown || shown.missing || item.kind === "media") {
-      if (state.takeReviewKey !== null) {
-        container.replaceChildren();
-        state.takeReviewKey = null;
-      }
-      return;
+      return [h("div", {className: "review-tab-empty"},
+        item.takes?.length
+          ? "This take is not available on disk to score or review."
+          : "Generate or add a take to inspect Gemini Decision scores, radar dimensions, and prompt review.")];
     }
     const busy = state.reviewBusy.get(shown.id) || "";
     const err = state.reviewError.get(shown.id) || "";
     const llm = shown.llm_review || null;
     const model = selectedReviewModel();
-    const key = JSON.stringify([item.id, shown.id, shown.number, shown.ref_count || 0, busy, err, model, llm?.finished || 0, llm?.finetuned_prompt?.length || 0]);
-    if (key === state.takeReviewKey) return;
-    state.takeReviewKey = key;
+    const review = shown.review;
+
+    const nodes = [];
+    if (review?.status === "pending") {
+      nodes.push(h("div", {className: "small muted", role: "status"}, `Scoring Take ${shown.number} with Gemini Decision in the background…`));
+    } else if (review?.status === "done") {
+      const radar = decisionScoreRadar?.(review, {chipClass: "review-chip", includeTags: true, includeHeadline: true}) || null;
+      if (radar) nodes.push(radar);
+      else nodes.push(h("div", {className: "chips"}, ...decisionScoreChips(review, {chipClass: "review-chip", includeTags: true, includeBreakdown: true})));
+    } else if (review?.status === "failed") {
+      nodes.push(h("div", {className: "warning", role: "status"}, review.error || "Auto score failed."));
+    }
 
     const models = state.boot?.writer?.gemini_models || [];
     const modelSelect = h("select", {
@@ -1019,7 +1099,7 @@
       onCopy: (text) => copyToClipboard(text, toast),
     })) : null;
 
-    container.replaceChildren(h("div", {className: "take-review-box"},
+    nodes.push(h("div", {className: "take-review-box"},
       h("div", {className: "take-review-head"},
         h("div", {className: "chips"},
           h("strong", {className: "small"}, `Review & score Take ${shown.number}`),
@@ -1035,6 +1115,7 @@
       err ? h("div", {className: "warning", role: "status"}, err) : null,
       llmCard,
     ));
+    return nodes;
   };
 
   const deleteQuestion = (take) => {
@@ -1096,20 +1177,9 @@
     toast("Preparing take from Media…");
     await addManualTake(sceneId, boardId, () => request("PUT", `${API}/boards/${boardId}/scenes/${sceneId}/takes`, body));
   };
-  const useLatestVideoFromLibrary = async () => {
-    const data = await act(() => request("GET", `${API}/library?kind=video&limit=1`));
-    if (!data) return;
-    if (!data.items?.length) {
-      toast("No videos in Media yet.", true);
-      return;
-    }
-    await libraryTake(data.items[0].path);
-  };
   const sendTakeToRemake = async (item, take) => {
     const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${item.id}/takes/${take.id}/send-to-remake`));
     if (!data) return;
-    state.remakeSent.add(item.id);
-    renderTakes();
     openStudio("Remake", "", () => window.open(data.url || "/remake/", "_blank"));
   };
   const toggleTakeOverlap = async (take, trimOverlap) => {
@@ -1192,6 +1262,26 @@
 
   const renderStrip = () => {
     $("strip-heading").textContent = `Timeline · ${scenes().length} scenes`;
+    const scorePill = $("board-score-pill");
+    if (scorePill) {
+      const summary = boardInUseScoreSummary();
+      if (summary.avgScore !== null) {
+        const lvl = scoreLevel(summary.avgScore);
+        scorePill.hidden = false;
+        scorePill.className = lvl ? `board-score-pill mono score-level-${lvl}` : "board-score-pill mono";
+        scorePill.replaceChildren(
+          "Board avg ",
+          h("strong", {}, String(summary.avgScore)),
+          ` · ${summary.scoredCount}/${summary.total} scored${summary.pending ? ` (${summary.pending} scoring…)` : ""}`,
+        );
+      } else if (summary.pending > 0) {
+        scorePill.hidden = false;
+        scorePill.className = "board-score-pill mono";
+        scorePill.textContent = `Scoring ${summary.pending} in-use take${summary.pending === 1 ? "" : "s"}…`;
+      } else {
+        scorePill.hidden = true;
+      }
+    }
     const running = activeGenerate()?.scene_id;
     const items = [];
     scenes().forEach((item, index) => {
@@ -1293,18 +1383,12 @@
     const actions = [];
     if (state.boot.gpu) {
       actions.push(generating
-        ? button("Interrupt", interrupt, "btn danger")
+        ? button("Interrupt", interrupt, "btn danger sm")
         : button(pending ? `Generate all remaining scenes (${pending})` : "All scenes are done",
-          () => startGeneration({action: "remaining"}), "btn primary", {disabled: !pending || busy}));
-      actions.push(busy && run.kind === "subtitles"
-        ? button("Interrupt subtitles", interrupt, "btn danger")
-        : button("Generate word-aligned subtitles", startSubtitles, "btn", {
-          disabled: busy || !scenes().some((scene) => scene.kind !== "media"
-            && scene.takes.some((take) => take.id === scene.in_use && !take.missing)),
-          title: "Transcribe and time the audio in all generated takes currently in use",
-        }));
+          () => startGeneration({action: "remaining"}), "btn primary sm", {disabled: !pending || busy}));
+      actions.push(h("span", {className: "strip-sep", "aria-hidden": "true"}));
     }
-    const boardScores = boardInUseScoreCounts();
+    const boardScores = boardInUseScoreSummary();
     const boardScoreBusy = state.batchScoreBusy === "board";
     const boardScoreLabel = boardScoreBusy
       ? "Scoring in-use takes…"
@@ -1316,12 +1400,27 @@
             ? "In-use takes scored"
             : "Score in-use takes";
     actions.push(
-      button(boardScoreLabel, () => batchScoreTakes("board"), "btn", {
+      button(boardScoreLabel, () => batchScoreTakes("board"), "btn sm", {
         id: "score-board-takes",
         disabled: Boolean(state.batchScoreBusy) || boardScores.unscored === 0,
         title: "Score every unscored in-use generated take across this storyboard with Gemini Decision",
       }),
-      button("Export to Media", exportToMedia, "btn", {disabled: busy}),
+      button("Subtitles", () => toggleSubtitleToolbar(!state.subtitlesOpen), state.subtitlesOpen ? "btn quiet sm" : "btn sm", {
+        id: "toggle-subtitles", "aria-controls": "subtitle-toolbar", "aria-expanded": String(state.subtitlesOpen),
+      }),
+    );
+    if (state.boot.gpu) {
+      actions.push(busy && run.kind === "subtitles"
+        ? button("Interrupt subtitles", interrupt, "btn danger sm")
+        : button("Generate word-aligned subtitles", startSubtitles, "btn sm", {
+          disabled: busy || !scenes().some((scene) => scene.kind !== "media"
+            && scene.takes.some((take) => take.id === scene.in_use && !take.missing)),
+          title: "Transcribe and time the audio in all generated takes currently in use",
+        }));
+    }
+    actions.push(
+      h("span", {className: "strip-sep", "aria-hidden": "true"}),
+      button("Export to Media", exportToMedia, "btn sm", {disabled: busy}),
       h("label", {className: "check-label"},
         h("input", {type: "checkbox", checked: state.includeOutdated,
           onchange: (event) => { state.includeOutdated = event.target.checked; }}),
@@ -1719,10 +1818,20 @@
     const refCount = item.mode === "Reference media"
       ? (item.pictures?.length || 0) + (item.ref_videos?.length || 0) + (item.ref_audios?.length || 0)
       : (item.first_image ? 1 : 0) + (item.last_image ? 1 : 0) + (item.ref_audios?.length || 0);
+    const shown = shownTake();
+    const reviewBadge = takeBadgeInfo(shown && !shown.missing ? shown : null);
+    const reviewBadgeNode = h("span", {
+      id: "inspector-review-badge",
+      className: reviewBadge.score !== null && reviewBadge.level
+        ? `inspector-tab-badge mono score-level-${reviewBadge.level}`
+        : "inspector-tab-badge mono",
+      hidden: reviewBadge.score === null && !reviewBadge.pending,
+    }, reviewBadge.score !== null ? String(reviewBadge.score) : reviewBadge.pending ? "…" : "");
     const tabs = [
-      ["prompt", "Prompt & Flow"],
-      ["media", item.mode === "Text to video" ? "Media & Cast" : `Media & Cast (${refCount})`],
-      ["timing", "Timing & Seed"],
+      ["prompt", "Prompt"],
+      ["media", item.mode === "Text to video" ? "Media" : ["Media", h("span", {className: "inspector-tab-badge mono"}, String(refCount))]],
+      ["timing", "Timing"],
+      ["review", ["Review", reviewBadgeNode]],
     ];
     const activateTab = (id) => {
       if (state.inspectorTab !== id) {
@@ -1839,6 +1948,11 @@
       ]),
     ];
 
+    if (tab === "review") state.takeReviewKey = takeReviewRenderKey(item, shown);
+    const reviewTab = [
+      h("div", {className: "column"}, buildTakeReviewNodes(item, shown)),
+    ];
+
     const footer = h("div", {className: "inspector-footer"},
       h("div", {className: "small muted"},
         h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
@@ -1846,7 +1960,7 @@
       generateSceneButton(item, "inspector-generate-scene"),
       checklist(item));
 
-    const body = tab === "media" ? mediaTab : (tab === "timing" ? timingTab : promptTab);
+    const body = tab === "media" ? mediaTab : (tab === "timing" ? timingTab : (tab === "review" ? reviewTab : promptTab));
     const panel = h("div", {id: "inspector-tab-panel", role: "tabpanel", "aria-labelledby": `inspector-tab-${tab}`}, body);
     return [headerBar, panel, footer];
   };
@@ -2190,6 +2304,7 @@
     const status = h("p", {className: "small muted", role: "status"}, "");
     const pick = (path, scope) => { dialog.close(); onPick(path, scope); };
     const attach = attachLabel ? button(attachLabel, () => pick(selectedPath, selectedScope), "btn primary sm", {disabled: true}) : null;
+    const sidecar = attach ? h("aside", {className: "library-sidecar", "aria-label": "Selected media preview"}) : null;
     const more = button(`Show more ${noun}`, () => { limit += 24; loadGlobal(); }, "btn sm", {hidden: true});
     const searchLabel = h("span", {}, "");
     const query = h("input", {
@@ -2207,20 +2322,58 @@
     });
     const searchBtn = button("Search", () => loadGlobal());
 
+    const renderSidecar = (meta = null) => {
+      if (!sidecar) return;
+      if (!meta) {
+        sidecar.replaceChildren(
+          h("strong", {className: "small muted"}, "Selected preview"),
+          h("p", {className: "small muted"}, `Select one of the ${noun} on the left to preview details before confirming.`),
+          attach,
+        );
+        return;
+      }
+      const previewMedia = meta.thumb
+        ? (kind === "video" && meta.url
+          ? posterImg(meta.thumb, meta.url, {alt: meta.name || ""})
+          : h("img", {src: meta.thumb, alt: meta.name || ""}))
+        : null;
+      const previewBox = previewMedia
+        ? h("div", {className: "library-sidecar-preview"}, previewMedia)
+        : h("div", {className: "library-sidecar-preview mono small muted"}, kind.toUpperCase());
+      const audioPlayer = kind === "audio" && meta.url
+        ? h("audio", {src: meta.url, controls: true, preload: "none", style: "width:100%;height:32px"})
+        : null;
+      const note = kind === "video" && attachLabel === "Add as new take"
+        ? h("div", {className: "library-sidecar-note"}, "Conforms on CPU to the storyboard size at 24 fps and keeps its last 73 frames for continuation.")
+        : null;
+      sidecar.replaceChildren(...[
+        h("strong", {className: "small muted"}, "Selected preview"),
+        previewBox,
+        audioPlayer,
+        h("div", {className: "library-sidecar-meta"},
+          h("strong", {}, meta.name || "Selected item"),
+          meta.detail ? h("span", {className: "small muted"}, meta.detail) : null),
+        note,
+        attach,
+      ].filter(Boolean));
+    };
+
     const clearSelection = () => {
       if (!attach) return;
       selectedPath = null;
       selectedScope = null;
       attach.disabled = true;
+      renderSidecar(null);
     };
 
-    const selectCard = (buttonNode, path, scope) => {
+    const selectCard = (buttonNode, path, scope, meta = null) => {
       if (!attach) return pick(path, scope);
       grid.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
       buttonNode.setAttribute("aria-pressed", "true");
       selectedPath = path;
       selectedScope = scope;
       attach.disabled = false;
+      renderSidecar(meta || {name: path, detail: scope === "project" ? "Project Media Library" : "Global Media Library"});
     };
 
     const renderProject = () => {
@@ -2249,7 +2402,7 @@
         if (kind === "audio") {
           const head = [h("div", {className: "project-media-thumb mono small"}, "AUDIO"), meta];
           const picker = onPick
-            ? button(head, (event) => selectCard(event.currentTarget, entry.path, "project"),
+            ? button(head, (event) => selectCard(event.currentTarget, entry.path, "project", {name: entry.name, url: entry.url, detail: usageText}),
               "library-audio-pick", {title: `${entry.name} (${usageText})`, "aria-label": entry.name, "aria-pressed": attach ? "false" : null})
             : h("div", {className: "library-card-meta"}, ...head);
           return h("div", {className: "library-project-card library-audio-card"},
@@ -2262,7 +2415,7 @@
           : h("img", {src: entry.thumb || entry.url, alt: onPick ? "" : entry.name, loading: "lazy"});
         const children = [preview, meta];
         if (!onPick) return h("div", {className: "library-project-card"}, ...children);
-        return button(children, (event) => selectCard(event.currentTarget, entry.path, "project"),
+        return button(children, (event) => selectCard(event.currentTarget, entry.path, "project", {name: entry.name, thumb: entry.thumb || entry.url, url: entry.url, detail: usageText}),
           "library-project-card", {title: `${entry.name} (${usageText})`, "aria-label": entry.name, "aria-pressed": attach ? "false" : null});
       }));
     };
@@ -2287,7 +2440,7 @@
         if (!onPick) {
           return kind === "audio" ? h("div", {className: "library-project-card"}, ...content) : thumbnail;
         }
-        return button(content, (event) => selectCard(event.currentTarget, row.path, "global"),
+        return button(content, (event) => selectCard(event.currentTarget, row.path, "global", {name: row.caption, thumb: row.thumb, detail: "Global Media Library"}),
           "", {title: row.caption, "aria-label": row.caption, "aria-pressed": attach ? "false" : null});
       }));
     };
@@ -2330,7 +2483,11 @@
       h("div", {className: "library-head"},
         h("label", {className: "field grow"}, searchLabel, query),
         searchBtn),
-      attach ? h("div", {className: "row"}, status, attach) : status, grid, more);
+      attach
+        ? h("div", {className: "library-body"},
+          h("div", {className: "library-main"}, status, grid, more),
+          sidecar)
+        : h("div", {className: "library-main"}, status, grid, more));
     syncControls();
     dialog.showModal();
     if (sourceScope === "project") renderProject();
