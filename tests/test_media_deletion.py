@@ -98,6 +98,27 @@ class MediaDeletionTests(TestCase):
                 self.assertEqual(self.index.inventory(mode).total, 0)
                 app.MEDIA.delete_selected_gallery_media(other_mode, str(retained), True)
 
+    def test_delete_refuses_when_layer_project_revision_changed(self):
+        from h3_app.layered_images import create_layer_project, layer_project_revision, read_layer_project, save_layer_project
+
+        source, _ = self.create_media("Image", "layered_delete")
+        layer = self.root / "layer.png"
+        Image.new("RGBA", (8, 8), (200, 50, 50, 255)).save(layer)
+        create_layer_project(source, [layer], (8, 8))
+        initial_revision = layer_project_revision(source)
+        self.assertIsNotNone(initial_revision)
+        project = layer_project_path(source)
+        loaded = read_layer_project(project)
+        loaded["layers"][0]["name"] = "Updated"
+        save_layer_project(project, loaded["revision"], loaded["layers"], image=source)
+
+        result = app.MEDIA.delete_selected_gallery_media(
+            "Image", str(source), True, expected_layer_revision=initial_revision,
+        )
+        self.assertIn("Delete failed", result[2])
+        self.assertTrue(source.exists())
+        self.assertTrue(project.exists())
+
     def test_cleanup_failure_still_retires_deleted_original(self):
         source, _ = self.create_media("Image")
         original_unlink = Path.unlink

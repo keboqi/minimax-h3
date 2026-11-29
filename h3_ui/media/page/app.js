@@ -494,6 +494,12 @@
         app.item.url = layerURL(project.path, {revision: project.revision});
         renderPreview();
       }
+      for (const slot of ["a", "b"]) {
+        if (app.pair[slot]?.path === project.path) {
+          app.pair[slot].url = layerURL(project.path, {revision: project.revision});
+        }
+      }
+      loadItems().catch(() => {});
     } catch (error) {
       showLayerSaveError(error.message);
     } finally {
@@ -889,14 +895,23 @@
       layerChanged();
     });
     for (const axis of ["x", "y"]) {
-      $(`layer-${axis}`).addEventListener("change", (event) => {
-        const input = event.target;
+      const input = $(`layer-${axis}`);
+      input.addEventListener("input", () => {
+        if (!input.value || !input.checkValidity()) return;
+        const value = input.valueAsNumber;
+        if (!Number.isInteger(value) || value === selectedLayer()[axis]) return;
+        selectedLayer()[axis] = value;
+        layerChanged();
+      });
+      input.addEventListener("change", () => {
         if (!input.value || !input.reportValidity()) {
           input.value = selectedLayer()[axis];
           return;
         }
-        selectedLayer()[axis] = input.valueAsNumber;
-        layerChanged();
+        if (input.valueAsNumber !== selectedLayer()[axis]) {
+          selectedLayer()[axis] = input.valueAsNumber;
+          layerChanged();
+        }
       });
     }
     $("compare-run").addEventListener("click", compare);

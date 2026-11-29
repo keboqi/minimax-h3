@@ -3,10 +3,9 @@
 from h3_app.catalog import LAYER_STAGING
 from h3_app.errors import H3Error
 from h3_app.graph import Graph
-from h3_models import MODEL_SPECS
+from h3_models import MING_IMAGE_LAYER_MODEL_KEYS as LAYER_MODEL_KEYS, MODEL_SPECS
 
 LAYER_MODEL = "Ming-Image 0.1 Design-Layer"
-LAYER_MODEL_KEYS = ("ming_image_layer_int8", "ming_image_layer_text_int8", "ming_image_vae")
 MIN_LAYERS, MAX_LAYERS = 2, 9
 DEFAULT_LAYERS = 4
 

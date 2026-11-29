@@ -377,6 +377,32 @@ class H3PageTests(unittest.TestCase):
         board = self.ok(self.client.post(f"{url}/use-take", json={"take_id": take_id, "confirmed": True}))
         self.assertEqual(board["scenes"][0]["in_use"], take_id)
 
+    def test_storyboard_edit_preserves_32px_canvas_when_h3_latent_upscale_was_enabled(self):
+        from tests.test_storyboard_media import make_video
+
+        self.change("latent_upscale", latent_upscale=True)
+        self.assertTrue(self.ok(self.client.get(f"{API}/boot"))["state"]["values"]["latent_upscale"])
+        runtime = RuntimeConfig(script_dir=self.root, comfy_url="http://comfy", comfy_dir=self.root / "comfy",
+                                models_config=self.root / "models.json", outputs_dir=self.root / "out")
+        service = sb.StoryboardService(self.store, lambda: runtime)
+        handlers = StoryboardHandlers(StoryboardServices(
+            service=lambda: service, generate_take=None,
+            request_defaults=lambda: {**sb.model.request_defaults(), "width": 864, "height": 480, "latent_upscale": False},
+            publish=lambda path, metadata: None,
+        ))
+        install_storyboard_page(self.app, handlers, gpu=True, h3_pages=self.pages)
+        storyboard = "/storyboard/api"
+        board = self.ok(self.client.post(f"{storyboard}/boards", json={"name": "Wide32", "story": "One."}))
+        scene = board["scenes"][0]["id"]
+        url = f"{storyboard}/boards/{board['id']}/scenes/{scene}"
+        source = make_video(self.root / "wide.mp4", width=864, height=480, seconds=4, audio=True, rate=24)
+        take_id = self.ok(self.client.post(f"{url}/takes", files={"file": (source.name, source.read_bytes())}))["take_id"]
+        self.ok(self.client.post(f"{url}/takes/{take_id}/edit-in-h3"))
+
+        draft = self.ok(self.client.get(f"{API}/boot"))["state"]["values"]
+        self.assertEqual((draft["width"], draft["height"]), (864, 480))
+        self.assertFalse(draft["latent_upscale"])
+
     def test_enhance_returns_a_suggestion_in_the_users_tags(self):
         self.change("mode", mode="Reference media")
         self.upload("ref_image_2")

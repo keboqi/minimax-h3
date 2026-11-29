@@ -26,6 +26,24 @@ BT709_VUI_ARGS: tuple[str, ...] = (
 BT709_SETPARAMS = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 _BT601_SPACES = frozenset({"bt470bg", "bt470m", "smpte170m", "smpte240m", "fcc"})
 _BT2020_SPACES = frozenset({"bt2020nc", "bt2020c", "bt2020_ncl", "bt2020_cl"})
+_HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
+_WIDE_GAMUT_PRIMARIES = frozenset({"bt2020", "smpte428", "smpte431", "smpte432"})
+_ZSCALE_PRIMARIES = frozenset({
+    "bt709", "bt2020", "smpte170m", "smpte240m", "bt470bg", "bt470m",
+    "smpte428", "smpte431", "smpte432",
+})
+_ZSCALE_SDR_TRANSFERS = {
+    "bt709": "bt709",
+    "smpte170m": "smpte170m",
+    "smpte240m": "smpte240m",
+    "bt2020-10": "bt2020-10",
+    "bt2020_10bit": "bt2020-10",
+    "bt2020-12": "bt2020-12",
+    "bt2020_12bit": "bt2020-12",
+    "iec61966-2-1": "iec61966-2-1",
+    "iec61966-2-4": "iec61966-2-4",
+    "linear": "linear",
+}
 
 
 def infer_video_color_matrix_and_range(
@@ -33,11 +51,15 @@ def infer_video_color_matrix_and_range(
     width: int,
     height: int,
     color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
     color_range: str = "",
     pix_fmt: str = "",
 ) -> tuple[str | None, str]:
     """Infer ``swscale`` input color matrix and range matching HTML5/ITU playback rules."""
     cs = (color_space or "").strip().lower()
+    ct = (color_transfer or "").strip().lower()
+    cp = (color_primaries or "").strip().lower()
     cr = (color_range or "").strip().lower()
     pf = (pix_fmt or "").strip().lower()
     is_rgb = any(tag in pf for tag in ("rgb", "bgr", "gbr", "pal8"))
@@ -50,8 +72,69 @@ def infer_video_color_matrix_and_range(
         return "bt601", in_range
     if cs in _BT2020_SPACES:
         return "bt2020", in_range
+    if cp == "bt2020" or ct in _HDR_TRANSFERS:
+        return "bt2020", in_range
     # Untagged YUV: browsers and players decode >=720p / >1024px wide as Rec.709, smaller as Rec.601.
     return ("bt709" if (int(height) >= 720 or int(width) > 1024) else "bt601"), in_range
+
+
+def hdr_to_bt709_filter(
+    *,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+) -> str:
+    """Return a ``zscale``/``tonemap`` prefix converting HDR or wide-gamut inputs to Rec.709 TV, or ``""`` for SDR."""
+    ct = (color_transfer or "").strip().lower()
+    cp = (color_primaries or "").strip().lower()
+    is_hdr = ct in _HDR_TRANSFERS
+    is_wide_gamut = cp in _WIDE_GAMUT_PRIMARIES
+    if not is_hdr and not is_wide_gamut:
+        return ""
+    cs = (color_space or "").strip().lower()
+    in_matrix, in_range = infer_video_color_matrix_and_range(
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
+    )
+    if in_matrix is None:
+        z_matrix = "gbr"
+    elif cs in ("bt2020c", "bt2020_cl"):
+        z_matrix = "bt2020c"
+    elif in_matrix == "bt2020":
+        z_matrix = "bt2020nc"
+    elif cs == "smpte240m":
+        z_matrix = "smpte240m"
+    elif in_matrix == "bt601":
+        z_matrix = "smpte170m"
+    else:
+        z_matrix = "bt709"
+    if cp in _ZSCALE_PRIMARIES:
+        z_primaries = cp
+    elif is_hdr or z_matrix in ("bt2020nc", "bt2020c"):
+        z_primaries = "bt2020"
+    else:
+        z_primaries = "bt709"
+    z_range = "full" if in_range == "pc" else "limited"
+    if is_hdr:
+        return (
+            f"zscale=min={z_matrix}:pin={z_primaries}:tin={ct}:rin={z_range}:t=linear:npl=100,"
+            "format=gbrpf32le,"
+            "zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=limited,"
+            "format=yuv444p16le"
+        )
+    z_transfer = _ZSCALE_SDR_TRANSFERS.get(ct, "bt709")
+    return (
+        f"zscale=min={z_matrix}:pin={z_primaries}:tin={z_transfer}:rin={z_range}"
+        ":m=bt709:p=bt709:t=bt709:r=limited,"
+        "format=yuv444p16le"
+    )
 
 
 def bt709_scale_options(
@@ -59,14 +142,21 @@ def bt709_scale_options(
     width: int = 0,
     height: int = 0,
     color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
     color_range: str = "",
     pix_fmt: str = "",
 ) -> str:
     """``scale`` filter options that convert any SDR input to Rec.709 TV range cleanly."""
-    if width <= 0 and height <= 0 and not color_space and not color_range and not pix_fmt:
+    if (
+        width <= 0 and height <= 0 and not color_space and not color_transfer
+        and not color_primaries and not color_range and not pix_fmt
+    ):
         return ":flags=lanczos+accurate_rnd+full_chroma_int:out_color_matrix=bt709:out_range=tv"
     in_matrix, in_range = infer_video_color_matrix_and_range(
-        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
     )
     matrix_part = f":in_color_matrix={in_matrix}" if in_matrix else ""
     return (
@@ -75,11 +165,81 @@ def bt709_scale_options(
     )
 
 
+def _prepend_hdr_prefix(
+    scale_expr: str,
+    *,
+    options_fn,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+    **extra_opts,
+) -> str:
+    prefix = hdr_to_bt709_filter(
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
+    )
+    if prefix:
+        opts = options_fn(
+            width=width, height=height, color_space="bt709", color_range="tv",
+            pix_fmt="yuv444p16le", **extra_opts,
+        )
+        return f"{prefix},{scale_expr}{opts}"
+    opts = options_fn(
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt, **extra_opts,
+    )
+    return f"{scale_expr}{opts}"
+
+
+def video_color_kwargs(meta: VideoMetadata) -> dict[str, Any]:
+    """Extract color-probing keyword arguments from a ``VideoMetadata`` record."""
+    return {
+        "width": meta.width,
+        "height": meta.height,
+        "color_space": meta.color_space,
+        "color_transfer": meta.color_transfer,
+        "color_primaries": meta.color_primaries,
+        "color_range": meta.color_range,
+        "pix_fmt": meta.pix_fmt,
+    }
+
+
+def bt709_scale_filter(
+    target_size: str = "iw:ih",
+    *,
+    extra: str = "",
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+) -> str:
+    """Scale filter (with any HDR/wide-gamut conversion prefix) targeting Rec.709 TV."""
+    extra_part = f":{extra.lstrip(':')}" if extra else ""
+    return _prepend_hdr_prefix(
+        f"scale={target_size}{extra_part}",
+        options_fn=bt709_scale_options,
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
+    )
+
+
 def bt709_normalize_filter(
     *,
     width: int = 0,
     height: int = 0,
     color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
     color_range: str = "",
     pix_fmt: str = "",
     target_size: str = "iw:ih",
@@ -87,10 +247,21 @@ def bt709_normalize_filter(
 ) -> str:
     """Scale/normalize filter producing Rec.709 limited-range ``yuv420p`` frames."""
     extra_part = f":{extra.lstrip(':')}" if extra else ""
-    opts = bt709_scale_options(
-        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+    if target_size == "iw:ih" and not extra_part:
+        prefix = hdr_to_bt709_filter(
+            width=width, height=height, color_space=color_space,
+            color_transfer=color_transfer, color_primaries=color_primaries,
+            color_range=color_range, pix_fmt=pix_fmt,
+        )
+        if prefix:
+            return f"{prefix},format=yuv420p,{BT709_SETPARAMS}"
+    scaled = bt709_scale_filter(
+        target_size, extra=extra,
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
     )
-    return f"scale={target_size}{extra_part}{opts},format=yuv420p,{BT709_SETPARAMS}"
+    return f"{scaled},format=yuv420p,{BT709_SETPARAMS}"
 
 
 def rgb_input_scale_options(
@@ -98,17 +269,48 @@ def rgb_input_scale_options(
     width: int = 0,
     height: int = 0,
     color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
+    color_range: str = "",
+    pix_fmt: str = "",
+    jpeg: bool = False,
+) -> str:
+    """``scale`` options so FFmpeg decodes YUV stills using the same matrix as video players."""
+    out_matrix = ":out_color_matrix=bt601" if jpeg else ""
+    if (
+        width <= 0 and height <= 0 and not color_space and not color_transfer
+        and not color_primaries and not color_range and not pix_fmt
+    ):
+        return f":flags=lanczos+accurate_rnd+full_chroma_int{out_matrix}"
+    in_matrix, in_range = infer_video_color_matrix_and_range(
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt,
+    )
+    matrix_part = f":in_color_matrix={in_matrix}" if in_matrix else ""
+    return f":flags=lanczos+accurate_rnd+full_chroma_int{matrix_part}:in_range={in_range}{out_matrix}:out_range=pc"
+
+
+def still_scale_filter(
+    target_size: str = "iw:ih",
+    *,
+    jpeg: bool = False,
+    width: int = 0,
+    height: int = 0,
+    color_space: str = "",
+    color_transfer: str = "",
+    color_primaries: str = "",
     color_range: str = "",
     pix_fmt: str = "",
 ) -> str:
-    """``scale`` options so FFmpeg decodes YUV stills using the same matrix as video players."""
-    if width <= 0 and height <= 0 and not color_space and not color_range and not pix_fmt:
-        return ":flags=lanczos+accurate_rnd+full_chroma_int"
-    in_matrix, in_range = infer_video_color_matrix_and_range(
-        width=width, height=height, color_space=color_space, color_range=color_range, pix_fmt=pix_fmt,
+    """Scale filter (with any HDR/wide-gamut conversion prefix) for PNG/JPEG frame extraction."""
+    return _prepend_hdr_prefix(
+        f"scale={target_size}",
+        options_fn=rgb_input_scale_options,
+        width=width, height=height, color_space=color_space,
+        color_transfer=color_transfer, color_primaries=color_primaries,
+        color_range=color_range, pix_fmt=pix_fmt, jpeg=jpeg,
     )
-    matrix_part = f":in_color_matrix={in_matrix}" if in_matrix else ""
-    return f":flags=lanczos+accurate_rnd+full_chroma_int{matrix_part}:in_range={in_range}:out_range=pc"
 
 
 def probe_video_color(source: str | Path) -> dict[str, Any]:
@@ -118,7 +320,7 @@ def probe_video_color(source: str | Path) -> dict[str, Any]:
         return {}
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,pix_fmt,color_space,color_range",
+        "-show_entries", "stream=width,height,pix_fmt,color_space,color_transfer,color_primaries,color_range",
         "-of", "json", str(path),
     ]
     try:
@@ -133,6 +335,8 @@ def probe_video_color(source: str | Path) -> dict[str, Any]:
             "width": int(stream.get("width") or 0),
             "height": int(stream.get("height") or 0),
             "color_space": str(stream.get("color_space") or ""),
+            "color_transfer": str(stream.get("color_transfer") or ""),
+            "color_primaries": str(stream.get("color_primaries") or ""),
             "color_range": str(stream.get("color_range") or ""),
             "pix_fmt": str(stream.get("pix_fmt") or ""),
         }
@@ -167,7 +371,10 @@ def postprocess_video(source: Path, option: str, *, runtime: RuntimeConfig) -> P
     runtime.outputs_dir.mkdir(parents=True, exist_ok=True)
     target = runtime.outputs_dir / f"{source.stem}_{uuid.uuid4().hex[:8]}.mp4"
     pending = target.with_suffix(target.suffix + ".partial")
-    filters = ["minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir"]
+    filters = [
+        bt709_normalize_filter(**probe_video_color(source)),
+        "minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir",
+    ]
     encoder = "h264_nvenc" if has_encoder("h264_nvenc") else "libx264"
     cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(source)]
     if filters:
@@ -216,7 +423,7 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,pix_fmt,color_space,color_range:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,pix_fmt,color_space,color_transfer,color_primaries,color_range:format=duration",
         "-of",
         "json",
         str(source),
@@ -264,6 +471,8 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
             frame_count=frame_count,
             has_audio=any(item.get("codec_type") == "audio" for item in streams),
             color_space=str(stream.get("color_space") or ""),
+            color_transfer=str(stream.get("color_transfer") or ""),
+            color_primaries=str(stream.get("color_primaries") or ""),
             color_range=str(stream.get("color_range") or ""),
             pix_fmt=str(stream.get("pix_fmt") or ""),
         )

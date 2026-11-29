@@ -44,7 +44,9 @@ from h3_app.workflows.relayvsr import (
     build_relayvsr_graph, check_relayvsr_size, relayvsr_model_keys, required_relayvsr_nodes,
 )
 from h3_app.jobs import check_cancelled, record_failure
-from h3_app.layered_images import create_layer_project, layer_project_path, project_lock
+from h3_app.layered_images import (
+    create_layer_project, layer_project_path, layer_project_revision, project_lock,
+)
 from h3_app.media import history_output_candidates
 from h3_app.provenance import copy_media, score_path, snapshot_path
 from h3_app.media_review import review_path
@@ -1081,7 +1083,11 @@ class MediaController:
             h3_refinement=h3_refinement,
         )
 
-    def _delete_generated_media(self, selected_media, mode):
+    _UNCHECKED_LAYER_REVISION = object()
+
+    def _delete_generated_media(
+        self, selected_media, mode, *, expected_layer_revision=_UNCHECKED_LAYER_REVISION
+    ):
         """Delete only managed outputs and retire their catalog entries immediately."""
         store = gallery_store
         runtime = self.services._runtime_config()
@@ -1097,6 +1103,12 @@ class MediaController:
         }[mode](media, runtime=runtime)
         placeholder = store.gallery_placeholder_path(media, kind=mode, runtime=runtime)
         with project_lock:
+            if (
+                mode == "Image"
+                and expected_layer_revision is not self._UNCHECKED_LAYER_REVISION
+                and layer_project_revision(media) != expected_layer_revision
+            ):
+                raise H3Error("The layer project changed. Review the deletion again.")
             media.unlink()
             # Retire the catalog entry even if removing a sidecar fails.
             self.forget_gallery_metadata(media)
@@ -1110,7 +1122,12 @@ class MediaController:
         return media.name
 
     def delete_selected_gallery_media(
-        self, mode: str, selected_media: str | None, confirmed: bool
+        self,
+        mode: str,
+        selected_media: str | None,
+        confirmed: bool,
+        *,
+        expected_layer_revision=_UNCHECKED_LAYER_REVISION,
     ) -> GalleryMediaMutationResult:
         media_mode = self.gallery_media_mode(mode)
         if not confirmed:
@@ -1125,7 +1142,9 @@ class MediaController:
                 media_mode, f"Select {MEDIA_NOUNS[media_mode][0]} to delete.", clear_selection=True,
             )
         try:
-            name = self._delete_generated_media(selected_media, media_mode)
+            name = self._delete_generated_media(
+                selected_media, media_mode, expected_layer_revision=expected_layer_revision,
+            )
             message = f"Deleted `{name}`."
         except (H3Error, OSError) as exc:
             message = f"Delete failed: {exc}"
@@ -1134,7 +1153,12 @@ class MediaController:
         )
 
     def empty_generated_media_gallery(
-        self, mode: str, selected_media: str | None, confirmed: bool
+        self,
+        mode: str,
+        selected_media: str | None,
+        confirmed: bool,
+        *,
+        expected_layer_revisions: dict[str, str | None] | None = None,
     ) -> GalleryMediaMutationResult:
         media_mode = self.gallery_media_mode(mode)
         if not confirmed:
@@ -1144,10 +1168,18 @@ class MediaController:
                 selected_media=selected_media,
                 clear_selection=False,
             )
+        expected_by_resolved = (
+            {str(Path(path).resolve()): rev for path, rev in expected_layer_revisions.items()}
+            if expected_layer_revisions is not None else None
+        )
         deleted = failed = 0
         for candidate in self.list_media_paths(media_mode):
+            expected = (
+                expected_by_resolved.get(str(Path(candidate).resolve()), self._UNCHECKED_LAYER_REVISION)
+                if expected_by_resolved is not None else self._UNCHECKED_LAYER_REVISION
+            )
             try:
-                self._delete_generated_media(candidate, media_mode)
+                self._delete_generated_media(candidate, media_mode, expected_layer_revision=expected)
                 deleted += 1
             except (H3Error, OSError):
                 failed += 1

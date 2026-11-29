@@ -419,6 +419,11 @@ class MediaPageTests(unittest.TestCase):
         with Image.open(BytesIO(response.content)) as composite:
             self.assertEqual(composite.getpixel((0, 0))[3], 0)
             self.assertEqual(composite.getpixel((1, 0)), (255, 0, 0, 128))
+        # The standalone gallery PNG on disk is also updated so Set as and Enhance see saved edits.
+        self.assertEqual(result.read_bytes(), response.content)
+        with Image.open(result) as published:
+            self.assertEqual(published.getpixel((0, 0))[3], 0)
+            self.assertEqual(published.getpixel((1, 0)), (255, 0, 0, 128))
         raw = self.client.get(f"{API}/layers/png", params={**params, "layer": 1})
         with Image.open(BytesIO(raw.content)) as layer:
             self.assertEqual(layer.getpixel((0, 0)), (255, 0, 0, 255))
@@ -429,6 +434,77 @@ class MediaPageTests(unittest.TestCase):
             self.assertIn(b'name="Title"', ora.read("stack.xml"))
             self.assertIn(b'visibility="hidden"', ora.read("stack.xml"))
         self.refused(self.client.get(f"{API}/layers", params={"path": str(front)}), "unavailable")
+
+    def test_layer_save_invalidates_thumbnail_and_blocks_stale_deletion_confirmation(self):
+        from h3_app import gallery_store
+        from h3_app.config import RuntimeConfig
+        from h3_app.layered_images import layer_project_path
+        from h3_app.media_catalog import MediaCatalog
+
+        result = self.root / "library" / "Image" / "editable_layers.png"
+        front, back = self.root / "red.png", self.root / "blue.png"
+        Image.new("RGBA", (8, 8), (255, 0, 0, 255)).save(front)
+        Image.new("RGBA", (8, 8), (0, 0, 255, 255)).save(back)
+        create_layer_project(result, [front, back], (8, 8))
+        source = self.indexed("Image", "orig.png")
+        source_id = uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex
+        runtime = RuntimeConfig(
+            script_dir=self.root,
+            comfy_url="http://comfy",
+            comfy_dir=self.root / "comfy",
+            models_config=self.root / "models.json",
+            outputs_dir=self.root / "library",
+        )
+        self.index.catalog = MediaCatalog(self.store, lambda: runtime)
+        self.index.catalog.register(result, {"source_asset_ids": [source_id]})
+        thumb = gallery_store.gallery_image_thumbnail_path(result, runtime=runtime)
+        self.assertTrue(thumb.is_file())
+        with Image.open(thumb) as before_thumb:
+            self.assertGreater(before_thumb.getpixel((4, 4))[0], 200)
+
+        # Prepare deletion before saving a layer edit in another tab.
+        self.ok(self.client.post(f"{API}/delete/prepare", json={
+            "mode": "Image", "path": str(result), "action": "selected",
+        }))
+        project = self.ok(self.client.get(f"{API}/layers", params={"path": str(result)}))
+        layers = project["layers"]
+        layers[0]["visible"] = False
+        layers[1]["visible"] = False
+        saved = self.ok(self.client.post(f"{API}/layers", json={
+            "path": str(result), "revision": project["revision"], "layers": layers,
+        }))
+        # Both gallery PNG and its regenerated thumbnail reflect the hidden layers, and lineage survives.
+        with Image.open(result) as after_png:
+            self.assertEqual(after_png.getpixel((4, 4))[3], 0)
+        with Image.open(thumb) as after_thumb:
+            self.assertLess(after_thumb.getpixel((4, 4))[0], 60)
+        described = self.ok(self.client.get(f"{API}/item", params={"mode": "Image", "path": str(result)}))
+        self.assertEqual(described["layer_source"]["name"], "orig.png")
+
+        # Stale deletion confirmation is refused and preserves both the PNG and .ora project.
+        self.refused(self.client.post(f"{API}/delete/confirm", json={
+            "mode": "Image", "path": str(result),
+        }), "changed")
+        self.assertTrue(result.is_file())
+        self.assertTrue(layer_project_path(result).is_file())
+
+        # Even an .ora-only edit (e.g. stack metadata change while PNG stat stays identical) invalidates deletion.
+        self.ok(self.client.post(f"{API}/delete/prepare", json={
+            "mode": "Image", "path": str(result), "action": "selected",
+        }))
+        stat_before = result.stat()
+        layers = saved["layers"]
+        layers[0]["name"] = "Renamed layer"
+        self.ok(self.client.post(f"{API}/layers", json={
+            "path": str(result), "revision": saved["revision"], "layers": layers,
+        }))
+        import os
+        os.utime(result, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+        self.refused(self.client.post(f"{API}/delete/confirm", json={
+            "mode": "Image", "path": str(result),
+        }), "changed")
+        self.assertTrue(result.is_file())
+        self.assertTrue(layer_project_path(result).is_file())
 
     def test_ming_layer_graph_samples_one_sequence_and_decodes_each_layer(self):
         graph = build_ming_layers_graph(

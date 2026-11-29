@@ -234,7 +234,10 @@ class H3PageState(OwnerPageState):
                 "storyboard_edits": saved.get("storyboard_edits") or {},
                 "ui": saved.get("ui") if isinstance(saved.get("ui"), dict) else {}}
 
-    def start_storyboard_edit(self, owner, storyboard_id, scene_id, video, *, size, duration, prefix_frames):
+    def start_storyboard_edit(
+        self, owner, storyboard_id, scene_id, video, *, size, duration, prefix_frames,
+        latent_upscale: bool | None = None,
+    ):
         with self.lock, ExitStack() as rollback:
             state = self.load(owner)
             try:
@@ -248,9 +251,14 @@ class H3PageState(OwnerPageState):
             })
             width, height = size
             duration = min(15, max(2, round(duration * 2) / 2))
-            self.apply(state, "width", {
+            changes: dict[str, Any] = {
                 "mode": "Reference media", "width": width, "height": height, "duration": duration,
-            })
+            }
+            if width % 64 or height % 64:
+                changes["latent_upscale"] = False
+            elif latent_upscale is not None:
+                changes["latent_upscale"] = bool(latent_upscale)
+            self.apply(state, "width", changes)
             self.references(state)
             self.save(owner, state)
             rollback.pop_all()

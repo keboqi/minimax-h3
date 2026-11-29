@@ -125,14 +125,22 @@
       if (create && create.getAttribute("aria-selected") !== "true") create.click();
       const tab = targetTab && page.querySelector(`#h3-engine-tabs [role="tab"][data-tab-id="${targetTab}"]`);
       if (tab && tab.getAttribute("aria-selected") !== "true") tab.click();
-      if (url) {
-        const path = new URL(url, window.location.href).pathname;
-        const frame = page.querySelector(`iframe[src="${path}"]`);
-        if (!frame?.contentWindow) throw new Error();
-        frame.contentWindow.location.replace(url);
-      }
       const needsTask = Boolean(taskInput && (!taskInput.checked || (create && create.getAttribute("aria-selected") !== "true")));
       if (needsTask) taskInput.click();
+      if (url) {
+        const path = new URL(url, window.location.href).pathname;
+        const navigateFrame = (tries) => {
+          const currentTab = targetTab && page.querySelector(`#h3-engine-tabs [role="tab"][data-tab-id="${targetTab}"]`);
+          if (currentTab && currentTab.getAttribute("aria-selected") !== "true") currentTab.click();
+          const frame = page.querySelector(`iframe[src="${path}"]`);
+          if (frame?.contentWindow) {
+            frame.contentWindow.location.replace(url);
+          } else if (tries > 0) {
+            setTimeout(() => navigateFrame(tries - 1), 50);
+          }
+        };
+        navigateFrame(50);
+      }
       const choose = (tries) => {
         if (tab && tab.getAttribute("aria-selected") !== "true") tab.click();
         const found = find(".h3-engine-bar label", label);

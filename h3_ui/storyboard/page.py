@@ -701,6 +701,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                 owner, storyboard_id, scene_id, take["video"], size=sb.canvas(board["profile"]),
                 duration=take.get("duration") or (take.get("inputs") or {}).get("seconds") or scene["seconds"],
                 prefix_frames=int(take.get("prefix_frames") or 0),
+                latent_upscale=bool(board["profile"].get("latent_upscale")),
             )
             return {"url": "/h3/"}
 

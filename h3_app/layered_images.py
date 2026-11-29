@@ -19,6 +19,22 @@ def layer_project_path(image: Path) -> Path:
     return image.with_name(f"{image.name}.ora")
 
 
+def layer_project_revision(image: Path) -> str | None:
+    """Return the stack revision for ``image``'s OpenRaster sidecar, or None if absent."""
+    project = layer_project_path(image.resolve())
+    if not project.exists() or project.is_symlink():
+        return None
+    try:
+        with ZipFile(project) as archive:
+            return sha256(archive.read("stack.xml")).hexdigest()
+    except (BadZipFile, KeyError, OSError):
+        try:
+            info = project.stat()
+            return f"corrupt:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+        except OSError:
+            return None
+
+
 def _layer_entry(layer_id: int) -> str:
     return f"data/layer_{layer_id:02d}.png"
 
@@ -29,7 +45,7 @@ def _png(image: Image.Image) -> bytes:
     return output.getvalue()
 
 
-def _write_project(path, size, layers, assets):
+def _write_project(path: Path, size, layers, assets, *, image: Path | None = None):
     width, height = size
     root = ET.Element("image", w=str(width), h=str(height), name=Path(path.stem).stem, version="0.0.3")
     stack = ET.SubElement(root, "stack")
@@ -55,6 +71,10 @@ def _write_project(path, size, layers, assets):
     merged = _png(composite)
     composite.thumbnail((256, 256), Image.Resampling.LANCZOS)
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    temporary_image = (
+        image.with_name(f".{image.name}.{uuid4().hex}.tmp")
+        if image is not None else None
+    )
     try:
         with ZipFile(temporary, "w") as output:
             output.writestr("mimetype", "image/openraster")
@@ -63,9 +83,15 @@ def _write_project(path, size, layers, assets):
             output.writestr("Thumbnails/thumbnail.png", _png(composite))
             for layer_id, pixels in assets.items():
                 output.writestr(_layer_entry(layer_id), pixels)
+        if temporary_image is not None:
+            temporary_image.write_bytes(merged)
         temporary.replace(path)
+        if temporary_image is not None and image is not None:
+            temporary_image.replace(image)
     finally:
         temporary.unlink(missing_ok=True)
+        if temporary_image is not None:
+            temporary_image.unlink(missing_ok=True)
     return merged
 
 
@@ -79,15 +105,11 @@ def create_layer_project(image: Path, frames: list[Path], size: tuple[int, int])
             assets[index] = _png(pixels)
         layers.append({"id": index, "name": f"Layer {index}", "x": 0, "y": 0, "opacity": 100, "visible": True})
     project = layer_project_path(image)
-    temporary = image.with_name(f".{image.name}.{uuid4().hex}.tmp")
     try:
-        temporary.write_bytes(_write_project(project, size, layers, assets))
-        temporary.replace(image)
+        _write_project(project, size, layers, assets, image=image)
     except Exception:
         project.unlink(missing_ok=True)
         raise
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _read_stack(project: ZipFile) -> dict:
@@ -122,7 +144,7 @@ def read_layer_png(path: Path, layer_id: int | None = None) -> bytes:
         raise H3Error("This layer image is unavailable.") from exc
 
 
-def save_layer_project(path: Path, revision, edits) -> dict:
+def save_layer_project(path: Path, revision, edits, *, image: Path | None = None) -> dict:
     try:
         with ZipFile(path) as project:
             current = _read_stack(project)
@@ -152,5 +174,12 @@ def save_layer_project(path: Path, revision, edits) -> dict:
             raise H3Error("Invalid layer position, opacity, or visibility.")
         clean.append({"id": layer_id, "name": name.strip(), "x": x, "y": y, "opacity": opacity, "visible": visible})
         seen.add(layer_id)
-    _write_project(path, (width, height), clean, assets)
+    target = image
+    if target is None and path.name.endswith(".ora"):
+        candidate = path.with_name(path.name.removesuffix(".ora"))
+        if candidate.is_file() and not candidate.is_symlink():
+            target = candidate
+    if target is not None and target.is_symlink():
+        raise H3Error("This layer image cannot be updated.")
+    _write_project(path, (width, height), clean, assets, image=target)
     return read_layer_project(path)

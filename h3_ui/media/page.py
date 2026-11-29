@@ -38,7 +38,7 @@ from h3_app.workflows.ming_layers import (
 
 from ..job_admission import execute_accepted
 from ..library_tools import lineage_steps
-from ..media_actions import DeletionIntent, file_fingerprints
+from ..media_actions import DeletionIntent, capture_deletion_intent, deletion_intent_unchanged
 from ..page_fields import plain
 from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of as build_session
 from ..page_runs import Run, Runs, guarded
@@ -322,6 +322,41 @@ class MediaPageState:
                     break
         return found
 
+    def refresh_image_preview(self, image: Path) -> None:
+        """Invalidate the cached JPEG thumbnail and re-index updated image pixels."""
+        from h3_app import gallery_store
+        from h3_app.media_catalog import get_media_catalog
+
+        resolved = image.resolve()
+        media_catalog = getattr(self.services.index(), "catalog", None) or get_media_catalog()
+        runtime = None
+        if media_catalog is not None:
+            runtime = media_catalog.runtime()
+        else:
+            for provider in (
+                getattr(self.controller, "_runtime", None),
+                getattr(getattr(self.controller, "services", None), "_runtime_config", None),
+            ):
+                if callable(provider):
+                    runtime = provider()
+                    break
+        if runtime is not None:
+            gallery_store.gallery_image_thumbnail_path(resolved, runtime=runtime).unlink(missing_ok=True)
+            gallery_store.gallery_placeholder_path(resolved, kind="Image", runtime=runtime).unlink(missing_ok=True)
+        if media_catalog is not None:
+            metadata = dict(read_snapshot(resolved) or {})
+            row = self.asset_row(resolved)
+            if row is not None:
+                try:
+                    existing = json.loads(row["metadata"])
+                except (TypeError, ValueError):
+                    existing = {}
+                if isinstance(existing, dict):
+                    for key, value in existing.items():
+                        if key != "_media" and key not in metadata:
+                            metadata[key] = value
+            media_catalog.register(resolved, metadata)
+
     def views(self, item: Path, mode: str, snapshot: dict | None) -> dict[str, Any]:
         """The Soundstage view, dub player and illustrated video for the selected item, as Media showed them.
 
@@ -406,8 +441,9 @@ class MediaPageState:
             raise H3Error("This library is empty.")
         names = ", ".join(Path(path).name for path in paths[:3])
         remainder = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+        intent = capture_deletion_intent(mode, selected, action, paths)
         with self.lock:
-            self.intents[owner] = DeletionIntent(mode, selected, action, paths, file_fingerprints(paths))
+            self.intents[owner] = intent
         return (f"Permanently delete {len(paths)} {mode.lower()} item(s) from the generated library? "
                 f"{names}{remainder}. Settings sidecars and previews are removed too.")
 
@@ -420,16 +456,13 @@ class MediaPageState:
         current = (str(selected),) if intent.action == "selected" and selected in paths else paths
         if current != intent.paths:
             raise H3Error("The library changed. Review the deletion again.")
-        try:
-            unchanged = file_fingerprints(current) == intent.fingerprints
-        except OSError:
-            unchanged = False
-        if not unchanged:
-            raise H3Error("The media changed. Review the deletion again.")
         if any(JOBS.references_path(path) for path in intent.paths):
             raise H3Error("A queued or active job uses this media. Cancel or finish that job first.")
-        result = (self.controller.delete_selected_gallery_media(mode, selected, True) if intent.action == "selected"
-                  else self.controller.empty_generated_media_gallery(mode, selected, True))
+        with project_lock:
+            if not deletion_intent_unchanged(intent, current):
+                raise H3Error("The media changed. Review the deletion again.")
+            result = (self.controller.delete_selected_gallery_media(mode, selected, True) if intent.action == "selected"
+                      else self.controller.empty_generated_media_gallery(mode, selected, True))
         return plain(result[2])
 
     def cancel_deletion(self, owner: str) -> None:
@@ -583,12 +616,15 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     def read_stage(request: Request, mode: str, path: str):
         return checked(request, lambda: pages.stage(mode, path))
 
-    def project_for(path: str) -> Path:
+    def layered_image(path: str) -> tuple[Path, Path]:
         image = pages.managed(path, "Image").resolve()
         project = layer_project_path(image)
         if not project.is_file() or project.is_symlink():
             raise H3Error("This image has no layer project.")
-        return project
+        return image, project
+
+    def project_for(path: str) -> Path:
+        return layered_image(path)[1]
 
     @app.get(f"{API}/layers", include_in_schema=False)
     @guarded
@@ -602,8 +638,10 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     def edit_layers(request: Request, body: dict = Body(...)):
         owner_of(request)
         with project_lock:
-            return save_layer_project(project_for(str(body.get("path") or "")),
-                                      body.get("revision"), body.get("layers"))
+            image, project = layered_image(str(body.get("path") or ""))
+            saved = save_layer_project(project, body.get("revision"), body.get("layers"), image=image)
+            pages.refresh_image_preview(image)
+            return saved
 
     @app.get(f"{API}/layers/png", include_in_schema=False)
     @guarded

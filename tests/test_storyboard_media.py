@@ -389,6 +389,59 @@ class ManualTakeServiceTests(unittest.TestCase):
         np.testing.assert_allclose(readings[0][0], readings[1][0], atol=3)
         np.testing.assert_allclose(readings[1][0], readings[2][0], atol=3)
 
+        # Fit preview JPEG stills also match Rec.709 colors without a BT.601 matrix shift.
+        preview_jpg = sb.clip.still(exported, 0.5, self.root / "sb_preview.jpg")
+        with Image.open(preview_jpg) as img:
+            jpg_rgb = np.asarray(img.convert("RGB"))
+        np.testing.assert_allclose(jpg_rgb[50, 50], [220, 40, 30], atol=6)
+        np.testing.assert_allclose(jpg_rgb[50, 240], [40, 210, 60], atol=6)
+
+    def test_hdr_pq_and_hlg_clips_convert_transfer_and_primaries_to_rec709(self):
+        import numpy as np
+        from PIL import Image
+        from h3_app.media_tools import probe_video_color, probe_video_metadata
+        from h3_app.remake.media import extract_frame
+
+        outputs = {}
+        for label, cs, cp, ct in (
+            ("bt709", "bt709", "bt709", "bt709"),
+            ("pq", "bt2020nc", "bt2020", "smpte2084"),
+            ("hlg", "bt2020nc", "bt2020", "arib-std-b67"),
+        ):
+            src = self.root / f"neutral_{label}.mp4"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "color=c=0x808080:s=160x120:r=24:d=1.0",
+                 "-vf", f"format=yuv420p10le,setparams=colorspace={cs}:color_primaries={cp}:color_trc={ct}:range=tv",
+                 "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct, "-color_range", "tv",
+                 "-c:v", "libx264", "-crf", "10", str(src)],
+                check=True,
+            )
+            probed = probe_video_color(src)
+            self.assertEqual((probed["color_transfer"], probed["color_primaries"]), (ct, cp))
+            meta = probe_video_metadata(src)
+            self.assertEqual((meta.color_transfer, meta.color_primaries), (ct, cp))
+
+            conformed = sb.clip.conform(
+                src, self.root / f"conformed_{label}.mp4",
+                start=0.0, end=0.5, fit=sb.RESIZE, width=128, height=96, has_audio=False,
+            )
+            conformed_meta = probe_video_metadata(conformed)
+            self.assertEqual(
+                (conformed_meta.color_space, conformed_meta.color_transfer,
+                 conformed_meta.color_primaries, conformed_meta.color_range),
+                ("bt709", "bt709", "bt709", "tv"),
+            )
+            png = extract_frame(conformed, 0.1, self.root / f"conformed_{label}.png")
+            with Image.open(png) as img:
+                rgb = np.asarray(img.convert("RGB"))
+            outputs[label] = float(rgb[48, 64].mean())
+
+        # PQ, HLG and BT.709 neutral mid-codeword patches must convert to distinct SDR luma rather than pass through.
+        self.assertGreater(outputs["pq"] - outputs["bt709"], 10.0)
+        self.assertNotAlmostEqual(outputs["pq"], outputs["hlg"], delta=10.0)
+        self.assertGreater(abs(outputs["hlg"] - outputs["bt709"]), 1.0)
+
     def test_manual_take_on_continuing_scene_inherits_and_toggles_overlap(self):
         list(self.handlers.generate_remaining(self.storyboard_id, SimpleNamespace()))
         second_id = self.board()["scenes"][1]["id"]

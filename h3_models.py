@@ -1414,6 +1414,11 @@ MING_IMAGE_MODEL_KEYS = (
     *MING_IMAGE_TEXT_ENCODER_CHOICES.values(),
     "ming_image_vae",
 )
+MING_IMAGE_LAYER_MODEL_KEYS = (
+    "ming_image_layer_int8",
+    "ming_image_layer_text_int8",
+    "ming_image_vae",
+)
 NEMOTRON_IMAGE_MODEL_INT8 = "INT8 ConvRot (quality)"
 NEMOTRON_IMAGE_MODEL_W4A8 = "W4A8 INT8 dense (faster / lower VRAM)"
 NEMOTRON_IMAGE_MODEL_CHOICES = {
@@ -1473,6 +1478,8 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *MOSS_IMAGE_MODEL_KEYS,
     *FIBO2_MODEL_KEYS,
     *MING_IMAGE_MODEL_KEYS,
+    "ming_image_layer_int8",
+    "ming_image_layer_text_int8",
     *NEMOTRON_IMAGE_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
@@ -2640,7 +2647,7 @@ def selftest() -> None:
         *KANDINSKY_VSR_MODEL_KEYS,
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
-        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
+        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
         *(key for pair in QWEN_IMAGE21_PROMPT_ENHANCERS.values() for key in pair),
         "lightvae_encoder", "lightvae_decoder", "lightvae_decoder_int8",
         "veda_t2va",
@@ -2771,6 +2778,7 @@ def selftest() -> None:
         == MODEL_SPECS["singularity_v2_ref2va"].local_name
     )
     assert set(PRELOAD_MODEL_KEYS).isdisjoint(PROFILE_MODEL_KEYS["10eros"])
+    assert set(PRELOAD_MODEL_KEYS).isdisjoint(MING_IMAGE_LAYER_MODEL_KEYS)
     assert (
         MODEL_SPECS["eros_max_v1_fl2va"].local_name
         != MODEL_SPECS["eros_max_v1_ref2va"].local_name
