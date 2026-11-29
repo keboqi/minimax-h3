@@ -101,16 +101,22 @@ class TenErosTests(unittest.TestCase):
             **values,
         }
 
-    def test_10eros_model_spec_is_lazy_pinned_and_shared_across_modes(self):
+    def test_10eros_model_specs_are_lazy_and_pinned_by_mode(self):
         fl2va = h3_models.MODEL_SPECS["eros_max_v1_fl2va"]
         ref2va = h3_models.MODEL_SPECS["eros_max_v1_ref2va"]
-        self.assertEqual(fl2va, ref2va)
         self.assertEqual(fl2va.repo_id, "TenStrip/10Eros-Max")
         self.assertEqual(fl2va.revision, "875036a9e9c363483095c82ee5da18fee3cef08b")
         self.assertEqual(fl2va.local_name, "10Eros_Max_8stepTurbo_v1.0_hybrid-int8_HQ.safetensors")
         self.assertEqual(
             fl2va.expected_sha256,
             "776194990379ecaf81f8c56925164894f78f3ab27d905c23d85c1164f20ec5bc",
+        )
+        self.assertEqual(ref2va.repo_id, fl2va.repo_id)
+        self.assertEqual(ref2va.revision, "252b9650c8477c61747ddf10f11c43eb82fc19a8")
+        self.assertEqual(ref2va.local_name, "10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_int8.safetensors")
+        self.assertEqual(
+            ref2va.expected_sha256,
+            "267331410282a5dab628632d62db1fbac4e96f4e3f8d488099cf33a58bb8e1d2",
         )
         self.assertIn("10Eros v1.0", MODEL_PROFILE_CHOICES)
         self.assertNotIn("eros_max_v1_fl2va", h3_models.PRELOAD_MODEL_KEYS)
@@ -119,14 +125,38 @@ class TenErosTests(unittest.TestCase):
         self.assertTrue(h3_models.is_baked_turbo_profile("10Eros v1.0"))
         self.assertFalse(h3_models.is_baked_turbo_profile("Quality"))
 
+    def test_10eros_config_upgrade_and_on_demand_selection(self):
+        fl2va = h3_models.MODEL_SPECS["eros_max_v1_fl2va"]
+        ref2va = h3_models.MODEL_SPECS["eros_max_v1_ref2va"]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "h3_models.json"
+            runtime = SimpleNamespace(models_config=path)
             config = h3_models.build_model_config("manifest.json")
-            config["profiles"].pop("10eros")
-            path.write_text(json.dumps(config), encoding="utf-8")
-            loaded = model_service.load_model_config(runtime=SimpleNamespace(models_config=path))
-            self.assertEqual(loaded.profile("10Eros v1.0").fl2va, fl2va.local_name)
-            self.assertEqual(loaded.profile("10Eros v1.0").ref2va, ref2va.local_name)
+            current = config["profiles"].pop("10eros")
+            legacy = {**current, "ref2va": fl2va.local_name, "ref2va_source": fl2va.source}
+            custom = {**current, "ref2va": "custom_ref2va.safetensors", "ref2va_source": "custom"}
+            for entry, expected in (
+                (None, current),
+                (legacy, current),
+                (current, current),
+                (custom, custom),
+            ):
+                with self.subTest(entry=entry):
+                    if entry is not None:
+                        config["profiles"]["10eros"] = entry
+                    path.write_text(json.dumps(config), encoding="utf-8")
+                    loaded = model_service.load_model_config(runtime=runtime)
+                    self.assertEqual(loaded.profile("10Eros v1.0"), ModelProfile(**expected))
+
+            for mode, key, spec in (
+                ("Text to video", "eros_max_v1_fl2va", fl2va),
+                ("First / last frame", "eros_max_v1_fl2va", fl2va),
+                ("Reference media", "eros_max_v1_ref2va", ref2va),
+            ):
+                with self.subTest(mode=mode), patch.object(model_service, "ensure_models") as ensure:
+                    model_service.ensure_profile_model("10eros", ModelProfile(**current), mode, runtime=runtime)
+                    self.assertEqual(ensure.call_args.args, ((key,),))
+                    self.assertEqual(ensure.call_args.kwargs["files"], {key: spec.local_name})
 
     def test_presets_select_requested_base_models_and_default_is_balanced(self):
         self.assertEqual(DEFAULT_PRESET, "Balanced")
@@ -326,6 +356,7 @@ class TenErosTests(unittest.TestCase):
                 with self.subTest(mode=mode, steps=steps):
                     args = self.graph_args(steps=steps)
                     if build is h3.build_ref2va_graph:
+                        args["model_name"] = EROS_MODELS.profile("10Eros v1.0").ref2va
                         for name in ("first_image", "last_image", "voice_reference_audios", *h3.FL2VA_ONLY_OPTIONS):
                             args.pop(name, None)
                     graph = build(**{**args, **media})
@@ -459,17 +490,19 @@ class TenErosTests(unittest.TestCase):
         ph3_updates = list(generate_ph3_image(ph3_request, ph3_services, SimpleNamespace()))
         self.assertIn("P-H3-Image requires a non-turbo FL2VA base model", ph3_updates[-1].status)
 
-        # Provenance pins upstream identity only for the pinned 10Eros v1.0 filename.
-        spec = h3_models.MODEL_SPECS["eros_max_v1_fl2va"]
-        profile = builtin_turbo_sampling_profile(spec.local_name, 7, "simple")
-        self.assertEqual(
-            (profile["sampler"], profile["video_shift"], profile["audio_shift"], profile["steps"], profile["adapter"]),
-            ("euler", 12.0, 3.0, 7, None),
-        )
-        self.assertEqual(
-            (profile["repo_id"], profile["revision"], profile["sha256"]),
-            (spec.repo_id, spec.revision, spec.expected_sha256),
-        )
+    def test_builtin_turbo_provenance_identifies_both_10eros_checkpoints(self):
+        for key in ("eros_max_v1_fl2va", "eros_max_v1_ref2va"):
+            with self.subTest(key=key):
+                spec = h3_models.MODEL_SPECS[key]
+                profile = builtin_turbo_sampling_profile(spec.local_name, 7, "simple")
+                self.assertEqual(
+                    (profile["sampler"], profile["video_shift"], profile["audio_shift"], profile["steps"], profile["adapter"]),
+                    ("euler", 12.0, 3.0, 7, None),
+                )
+                self.assertEqual(
+                    (profile["repo_id"], profile["revision"], profile["sha256"]),
+                    (spec.repo_id, spec.revision, spec.expected_sha256),
+                )
         custom = builtin_turbo_sampling_profile("custom_10eros.safetensors", 8, "simple")
         self.assertIsNone(custom["repo_id"])
         self.assertIsNone(custom["revision"])

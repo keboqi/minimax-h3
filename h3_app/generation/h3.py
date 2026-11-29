@@ -15,7 +15,7 @@ from h3_app.contracts import GENERATION_FIELDS
 from h3_app.progress import ProgressCallback, no_progress
 from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings, progress_status
-from h3_models import MODEL_SPECS, is_baked_turbo_profile
+from h3_models import MODEL_SPECS, PROFILE_MODEL_KEYS, is_baked_turbo_profile
 from h3_app.catalog import (
     BUILTIN_TURBO,
     DEFAULT_PRESET,
@@ -76,8 +76,8 @@ def lightx2v_fusion_sampling_profile(variant: str, adapter: str, steps: int) -> 
 
 def builtin_turbo_sampling_profile(model_filename: str, steps: int, scheduler: str) -> dict[str, Any]:
     """Provenance for a fused built-in Turbo base checkpoint; upstream identity only for the pinned file."""
-    spec = MODEL_SPECS["eros_max_v1_fl2va"]
-    pinned = model_filename == spec.local_name
+    specs = (MODEL_SPECS[key] for key in PROFILE_MODEL_KEYS["10eros"])
+    spec = next((spec for spec in specs if model_filename == spec.local_name), None)
     video_shift, audio_shift = turbo_sigma_shifts(BUILTIN_TURBO, None) or (12.0, 3.0)
     return {
         "name": BUILTIN_TURBO,
@@ -87,9 +87,9 @@ def builtin_turbo_sampling_profile(model_filename: str, steps: int, scheduler: s
         "steps": int(steps),
         "adapter": None,
         "base_model": model_filename,
-        "repo_id": spec.repo_id if pinned else None,
-        "revision": spec.revision if pinned else None,
-        "sha256": spec.expected_sha256 if pinned else None,
+        "repo_id": spec.repo_id if spec else None,
+        "revision": spec.revision if spec else None,
+        "sha256": spec.expected_sha256 if spec else None,
     }
 
 

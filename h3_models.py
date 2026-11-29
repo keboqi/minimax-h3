@@ -30,6 +30,7 @@ ORIGINAL_MODEL_REPO = "Comfy-Org/MiniMax-H3"
 SINGULARITY_MODEL_REPO = "WarmBloodAban/Minimax-h3_Singularity"
 EROS_MAX_REPO = "TenStrip/10Eros-Max"
 EROS_MAX_V1_REVISION = "875036a9e9c363483095c82ee5da18fee3cef08b"
+EROS_MAX_V1_REF2VA_REVISION = "252b9650c8477c61747ddf10f11c43eb82fc19a8"
 TURBO_REPO = "lightx2v/Minimax-h3-Turbo"
 TURBO_FUSION_REPO = "lightx2v/Minimax-H3-Turbo-Fusion"
 TURBO_FUSION_REVISION = "660ce29d8082a504bc14bf6b7299e60441c05633"
@@ -579,10 +580,10 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     "eros_max_v1_ref2va": ModelSpec(
         EROS_MAX_REPO,
         "diffusion_models",
-        "10Eros_Max_8stepTurbo_v1.0_hybrid-int8_HQ.safetensors",
-        "10Eros v1.0 · hybrid 8-step Turbo INT8 HQ",
-        expected_sha256="776194990379ecaf81f8c56925164894f78f3ab27d905c23d85c1164f20ec5bc",
-        revision=EROS_MAX_V1_REVISION,
+        "10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_int8.safetensors",
+        "10Eros v1.0 · Ref2VA Orthfix 8-step Turbo INT8",
+        expected_sha256="267331410282a5dab628632d62db1fbac4e96f4e3f8d488099cf33a58bb8e1d2",
+        revision=EROS_MAX_V1_REF2VA_REVISION,
     ),
     "text_encoder": ModelSpec(
         TEXT_ENCODER_REPO,
@@ -2762,7 +2763,7 @@ def selftest() -> None:
     assert set(PRELOAD_MODEL_KEYS).isdisjoint(PROFILE_MODEL_KEYS["10eros"])
     assert (
         MODEL_SPECS["eros_max_v1_fl2va"].local_name
-        == MODEL_SPECS["eros_max_v1_ref2va"].local_name
+        != MODEL_SPECS["eros_max_v1_ref2va"].local_name
     )
     assert MODEL_SPECS["eros_max_v1_fl2va"].repo_id == EROS_MAX_REPO
     assert MODEL_SPECS["eros_max_v1_fl2va"].revision == EROS_MAX_V1_REVISION

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
@@ -103,6 +104,12 @@ def load_model_config(*, runtime: RuntimeConfig) -> ModelConfig:
             fl2va_source=fl2va.source,
             ref2va_source=ref2va.source,
         )
+
+    # Upgrade the previous 10Eros Ref2VA default in existing generated configs.
+    eros = profiles["10eros"]
+    if eros.ref2va == MODEL_SPECS["eros_max_v1_fl2va"].local_name:
+        ref2va = MODEL_SPECS["eros_max_v1_ref2va"]
+        profiles["10eros"] = replace(eros, ref2va=ref2va.local_name, ref2va_source=ref2va.source)
 
     if default_profile not in profiles:
         default_profile = "singularity"
