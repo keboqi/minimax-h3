@@ -920,3 +920,5 @@ AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".flac", ".ogg", ".m4a"})
 
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+LAYER_STAGING = "ming_layer_staging"
+LAYER_DECOMPOSITION = "Layer decomposition"

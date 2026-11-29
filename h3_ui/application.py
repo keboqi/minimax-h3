@@ -1112,6 +1112,7 @@ def build_ui(*, runtime: RuntimeConfig | None = None, store=None, build_models=N
 
     configure_media_catalog(JOBS.store, _runtime_config)
     from h3_app.media import history_output_candidates
+    from h3_app.catalog import LAYER_STAGING
 
     JOBS.history_outputs = lambda history, entry: [
         str(path)
@@ -1120,6 +1121,7 @@ def build_ui(*, runtime: RuntimeConfig | None = None, store=None, build_models=N
             history,
             VIDEO_EXTENSIONS | IMAGE_EXTENSIONS | AUDIO_EXTENSIONS,
         )
+        if path.parent.name != LAYER_STAGING
     ]
     dubbing_actions = dubbing_handlers
     if is_cpu_only():

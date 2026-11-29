@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Decompose an image</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet><style>body{margin:0}a{color:#065f51}a:hover{color:#087f6c}</style></helmet>
+<main style="min-height:100vh;background:#f2f5f3;color:#202e2b;font:14px/1.45 'Source Sans 3',system-ui,sans-serif">
+  <header style="background:#ffffff;border-bottom:1px solid #dbe3df">
+    <div style="box-sizing:border-box;max-width:1160px;margin:0 auto;display:flex;align-items:center;gap:16px;padding:12px 24px">
+      <a href="Main.dc.html" style="min-height:44px;display:flex;align-items:center;gap:7px;text-decoration:none;font-weight:650">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg>Media
+      </a>
+      <span style="padding-left:16px;border-left:1px solid #dbe3df;color:#596963">Image processing</span>
+    </div>
+  </header>
+  <div style="box-sizing:border-box;max-width:1160px;margin:0 auto;padding:28px 24px">
+    <h1 style="margin:0 0 18px;font-size:30px;letter-spacing:-.025em;line-height:1.2">Layer decomposition</h1>
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:start">
+      <section aria-label="Source image" style="flex:999 1 435px;min-width:0;background:#ffffff;border:1px solid #dbe3df;border-radius:12px;overflow:hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:13px 16px;border-bottom:1px solid #dbe3df">
+          <h2 style="font-size:16px;margin:0">Source image</h2><span style="font-size:12px;color:#596963">PNG</span>
+        </div>
+        <div style="min-height:480px;padding:20px;box-sizing:border-box;display:grid;place-items:center;background:#e8eeeb">
+          <div role="img" aria-label="Alpine field guide poster" style="position:relative;width:330px;max-width:100%;aspect-ratio:4 / 5;background:#e9dfc3;box-shadow:0 10px 26px #1a332a32;color:#263d35;overflow:hidden">
+            <div style="position:absolute;inset:5%;border:1px solid #a59f86"></div>
+            <div style="position:absolute;inset:34% 5% 13%;background:#789b8d;clip-path:polygon(0 83%,14% 76%,33% 30%,41% 48%,62% 5%,90% 64%,100% 56%,100% 100%,0 100%)"></div>
+            <div style="position:absolute;inset:33% 5% 13%;background:#476f62;clip-path:polygon(0 87%,21% 65%,34% 42%,43% 67%,64% 21%,79% 55%,100% 41%,100% 100%,0 100%)"></div>
+            <div style="position:absolute;inset:37% 5% 13%;background:#274b3f;clip-path:polygon(0 86%,18% 72%,31% 76%,52% 58%,64% 62%,78% 43%,100% 71%,100% 100%,0 100%)"></div>
+            <div style="position:absolute;left:62%;top:35%;width:23%;aspect-ratio:1;border-radius:50%;background:#c0683f"></div>
+            <div style="position:absolute;top:10%;left:10%;font-size:10px;font-weight:750;letter-spacing:.16em">FIELD NOTES / 04</div>
+            <div style="position:absolute;top:15%;left:9%;font:750 clamp(28px,4vw,51px)/.92 Georgia,serif;letter-spacing:-.065em">Alpine<br>field guide</div>
+            <div style="position:absolute;bottom:7.5%;left:10%;right:10%;display:flex;justify-content:space-between;font-size:9px;font-weight:750;letter-spacing:.13em">NORTHERN RIDGE <span>EDITION 04</span></div>
+          </div>
+        </div>
+        <footer style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 16px;border-top:1px solid #dbe3df;color:#596963;font-size:13px"><strong style="color:#202e2b">alpine-field-guide.png</strong><span>1,600 × 2,000 px</span></footer>
+      </section>
+      <section aria-label="Decomposition settings" style="flex:1 1 354px;min-width:0;display:flex;flex-direction:column;gap:17px;background:#ffffff;border:1px solid #dbe3df;border-radius:12px;padding:18px">
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <h2 style="margin:0;font-size:17px">Decomposition settings</h2>
+          <p style="margin:0;color:#596963">Ming-Image 0.1 Design-Layer</p>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+          <label for="count" style="font-weight:650">Number of layers</label>
+          <div style="display:flex;align-items:center;border:1px solid #b7ccc2;border-radius:7px">
+            <button type="button" onClick="{{fewer}}" disabled="{{minimum}}" aria-label="Fewer layers" style="width:44px;height:44px;border:0;border-radius:7px 0 0 7px;background:#edf4f1;color:#202e2b;font-size:18px">−</button>
+            <output id="count" aria-live="polite" style="text-align:center;min-width:38px;font-weight:700">{{count}}</output>
+            <button type="button" onClick="{{more}}" disabled="{{maximum}}" aria-label="More layers" style="width:44px;height:44px;border:0;border-radius:0 7px 7px 0;background:#edf4f1;color:#202e2b;font-size:18px">+</button>
+          </div>
+        </div>
+        <label style="display:flex;flex-direction:column;gap:7px;font-weight:650">
+          <span>Layer plan <span style="font-weight:400;color:#596963">(optional)</span></span>
+          <textarea rows="4" value="{{plan}}" onChange="{{writePlan}}" placeholder="Title and labels&#10;Sun&#10;Mountain range&#10;Paper" style="box-sizing:border-box;width:100%;padding:9px 10px;resize:vertical;font:inherit;font-weight:400;color:#202e2b;background:#ffffff;border:1px solid #b7ccc2;border-radius:7px"></textarea>
+          <span style="font-size:13px;font-weight:400;color:#596963">Describe each layer on its own line, from front to back.</span>
+        </label>
+        <div style="padding:10px 12px;background:#edf4f1;border-radius:7px;color:#344841;font-size:13px">
+          <strong>Check overlapping areas in the editor.</strong> Ming estimates what’s behind other layers.
+        </div>
+        <details style="border-top:1px solid #dbe3df">
+          <summary style="box-sizing:border-box;min-height:44px;padding:12px 0;cursor:pointer;font-weight:650">Seed and memory</summary>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label style="display:flex;align-items:center;gap:8px">Seed <input type="number" value="-1" style="box-sizing:border-box;width:88px;min-height:44px;border:1px solid #b7ccc2;border-radius:6px;padding:0 8px;color:#202e2b;background:#ffffff"></label>
+            <label style="display:flex;align-items:center;min-height:44px;gap:7px"><input type="checkbox" style="accent-color:#087f6c">Unload models first</label>
+          </div>
+        </details>
+        <div style="display:flex;flex-direction:column;gap:7px">
+          <a href="Main.dc.html" style="display:flex;justify-content:center;align-items:center;min-height:48px;padding:0 10px;text-decoration:none;border-radius:7px;background:#087f6c;color:#ffffff;font-weight:700">Decompose image</a>
+          <span style="font-size:12px;color:#596963;text-align:center">Creates a new editable result in Media.</span>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":900}}'>
+class Component extends DCLogic {
+  state = {count: 4, plan: ""};
+  renderVals() {
+    const {count, plan} = this.state;
+    return {count, plan, minimum: count <= 2, maximum: count >= 9,
+      fewer: () => this.setState({count: Math.max(2, count - 1)}),
+      more: () => this.setState({count: Math.min(9, count + 1)}),
+      writePlan: event => this.setState({plan: event.target.value})};
+  }
+}
+</script>
+</body>
+</html>

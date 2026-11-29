@@ -15,7 +15,7 @@ from threading import Lock
 from types import EllipsisType
 from urllib.parse import quote
 
-from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, LAYER_DECOMPOSITION, LAYER_STAGING, VIDEO_EXTENSIONS
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.processes import run_media_process
@@ -138,6 +138,7 @@ def managed_image_path(
     if (
         resolved.suffix.lower() not in IMAGE_EXTENSIONS
         or ".processing" in resolved.parts
+        or resolved.parent.name == LAYER_STAGING
         or resolved.is_relative_to(thumbnail_root)
         or not any(resolved.is_relative_to(root) for root in roots)
         or (require_file and not resolved.is_file())
@@ -204,7 +205,7 @@ def _gallery_paths(extensions, *, limit, runtime, exclude_thumbnails=False, stri
                         candidate = directory / entry.name
                         if entry.is_dir(follow_symlinks=False):
                             # Work, preview and staging folders; .dub-player holds a dub's player tracks.
-                            if entry.name not in {".processing", ".remake", ".gallery_thumbnails", ".gallery-thumbnails", ".h3-workspace", ".dub-player", ".storyboard", ".soundstage"} and not candidate.is_relative_to(thumbnail_root):
+                            if entry.name not in {".processing", ".remake", ".gallery_thumbnails", ".gallery-thumbnails", ".h3-workspace", ".dub-player", ".storyboard", ".soundstage", LAYER_STAGING} and not candidate.is_relative_to(thumbnail_root):
                                 directories.append(candidate)
                             continue
                         if candidate.suffix.lower() not in extensions:
@@ -540,6 +541,8 @@ def generated_image_family(image: str | Path, *, runtime: RuntimeConfig) -> str:
             return "Fibo 2.0"
         if resolved.name.lower().startswith("ming_image_"):
             return "Ming-Image 0.2 Design"
+        if resolved.name.lower().startswith("ming_layers_"):
+            return LAYER_DECOMPOSITION
         if resolved.name.lower().startswith("nemotron_image_"):
             return "Nemotron-Labs-Image 30B"
         if resolved.name.lower().startswith("gpt_image_"):

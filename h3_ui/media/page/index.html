@@ -90,6 +90,7 @@
             </a>
             <button type="button" class="btn compact" id="add-a" hidden>Add to compare A</button>
             <button type="button" class="btn compact" id="add-b" hidden>Add to compare B</button>
+            <button type="button" class="btn compact" id="layers-open" aria-haspopup="dialog" hidden>Open layers</button>
           </div>
           <div class="set-as" id="set-as" hidden>
             <div class="row tight end">
@@ -135,7 +136,7 @@
         </div>
 
         <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
-          <p class="small muted">Enhancing saves a new copy beside the original.</p>
+          <p class="small muted">Processing creates a new library item.</p>
           <label class="stack small muted">Method
             <select class="field" id="method"></select>
             <span id="method-help"></span>
@@ -281,6 +282,118 @@
     </div>
   </div>
   <footer class="sheet-foot"><button type="button" class="btn" id="add-done">Done</button></footer>
+</dialog>
+
+<dialog id="decompose-dialog" class="sheet layers-sheet" aria-labelledby="decompose-title">
+  <header class="sheet-head">
+    <h2 class="grow" id="decompose-title">Layer decomposition</h2>
+    <button type="button" class="btn" id="decompose-close">Cancel</button>
+  </header>
+  <div class="sheet-body layers-workspace decompose-workspace">
+    <section class="layer-preview">
+      <div class="layer-bar"><h3>Source image</h3><span class="small muted" id="decompose-size"></span></div>
+      <div class="layer-stage"><img id="decompose-source" alt=""></div>
+      <div class="layer-caption small muted name" id="decompose-name"></div>
+    </section>
+    <form class="layer-card stack" id="decompose-form">
+      <div><h3>Decomposition settings</h3><p class="small muted">Ming-Image 0.1 Design-Layer</p></div>
+      <div class="row layer-count-row">
+        <label class="grow" for="layer-count">Number of layers</label>
+        <div class="layer-count">
+          <button type="button" class="btn icon" id="layer-fewer" aria-label="Fewer layers">−</button>
+          <input class="field" type="number" id="layer-count" min="2" max="9" step="1" value="4" required>
+          <button type="button" class="btn icon" id="layer-more" aria-label="More layers">+</button>
+        </div>
+      </div>
+      <label class="stack">Layer plan (optional)
+        <textarea class="field" id="layer-plan" rows="4" maxlength="4000" placeholder="Title and labels&#10;Foreground illustration&#10;Background"></textarea>
+        <span class="small muted">Describe each layer on its own line, from front to back.</span>
+      </label>
+      <p class="note-box small">Ming estimates what’s behind overlapping elements. You can inspect those areas in the layer editor.</p>
+      <details class="line-above">
+        <summary>Seed and memory</summary>
+        <div class="row tight">
+          <label class="inline small">Seed (-1 random) <input class="field num" id="layer-seed" value="-1" inputmode="numeric" pattern="-?[0-9]+"></label>
+          <label class="inline small"><input type="checkbox" id="layer-offload"> Unload resident models first</label>
+        </div>
+      </details>
+      <button type="submit" class="btn big primary" id="decompose-run">Decompose image</button>
+      <p class="small muted" id="decompose-status" role="status">Creates a new editable result in Media.</p>
+    </form>
+  </div>
+</dialog>
+
+<dialog id="layers-dialog" class="sheet layers-sheet layer-editor" aria-labelledby="layers-title">
+  <header class="sheet-head">
+    <div class="grow"><h2 class="name" id="layers-title">Image layers</h2><p class="small muted" id="layers-dimensions"></p></div>
+    <button type="button" class="btn" id="layers-close">Close editor</button>
+  </header>
+  <div class="sheet-body layers-workspace">
+    <section class="layer-preview">
+      <div class="layer-bar">
+        <div class="seg" role="group" aria-label="Preview mode">
+          <button type="button" id="layers-composite" aria-pressed="true">Composite</button>
+          <button type="button" id="layers-original" aria-pressed="false" hidden>Original</button>
+        </div>
+        <button type="button" class="btn" id="layers-zoom" aria-pressed="false">Zoom in</button>
+      </div>
+      <div class="layer-stage" id="layers-stage">
+        <div class="layer-stage-inner">
+          <canvas id="layers-preview" aria-label="Live layer composite"></canvas>
+          <img id="layers-source" alt="" hidden>
+        </div>
+      </div>
+      <div class="layer-caption small muted"><span id="layers-preview-status"></span><span>Checkerboard shows transparency</span></div>
+    </section>
+    <div class="layer-sidebar">
+      <div class="seg layer-mobile-panels" role="group" aria-label="Layer editor panel">
+        <button type="button" id="layer-panel-list" aria-pressed="true">Layers</button>
+        <button type="button" id="layer-panel-adjust" aria-pressed="false">Adjust layer</button>
+      </div>
+      <section class="layer-card stack" id="layer-stack">
+        <div class="layer-stack-head"><h3>Layers</h3><span class="small muted">Front to back</span></div>
+        <div id="layer-list" role="group" aria-label="Layer stack"></div>
+        <div class="row tight">
+          <button type="button" class="btn" id="layer-up">Move forward</button>
+          <button type="button" class="btn" id="layer-down">Move backward</button>
+        </div>
+      </section>
+      <fieldset id="layer-controls" class="layer-card stack">
+        <legend>Selected layer</legend>
+        <label class="stack small muted">Name <input class="field" id="layer-name" maxlength="80"></label>
+        <label class="stack small muted">
+          <span class="layer-opacity-label">Opacity <output id="layer-opacity-value" for="layer-opacity"></output></span>
+          <input type="range" id="layer-opacity" min="0" max="100">
+        </label>
+        <div class="layer-offsets">
+          <label class="stack small muted">X offset (px) <input class="field" id="layer-x" type="number" step="1"></label>
+          <label class="stack small muted">Y offset (px) <input class="field" id="layer-y" type="number" step="1"></label>
+        </div>
+      </fieldset>
+    </div>
+  </div>
+  <footer class="sheet-foot layers-footer">
+    <span class="small muted grow" id="layers-status" role="status"></span>
+    <div class="row tight">
+      <button type="button" class="btn" id="layers-save">Save edits</button>
+      <button type="button" class="btn primary" id="layers-export" popovertarget="layers-formats">Export</button>
+    </div>
+  </footer>
+  <section class="layer-formats" id="layers-formats" popover aria-labelledby="layers-export-title">
+    <header class="layer-stack-head">
+      <h3 id="layers-export-title">Export</h3>
+      <button type="button" class="btn icon" popovertarget="layers-formats" popovertargetaction="hide" aria-label="Close export">×</button>
+    </header>
+    <fieldset id="layers-format-options">
+      <legend class="sr-only">Export format</legend>
+      <label><input type="radio" name="layer-format" value="ora" checked><span><strong>Editable project</strong><small>OpenRaster (.ora) keeps the layer stack and adjustments.</small></span></label>
+      <label><input type="radio" name="layer-format" value="composite"><span><strong>Composite PNG</strong><small>Flattens the visible stack with transparency.</small></span></label>
+      <label><input type="radio" name="layer-format" value="layer"><span><strong>Selected layer PNG</strong><small id="layer-export-name"></small></span></label>
+    </fieldset>
+    <p class="small muted" id="layer-export-status" role="status" hidden></p>
+    <button type="button" class="btn primary big" id="layers-save-export" hidden>Save edits</button>
+    <a class="btn primary big" id="layers-download" download>Download OpenRaster</a>
+  </section>
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

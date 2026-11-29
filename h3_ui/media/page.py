@@ -25,10 +25,16 @@ from fastapi.responses import FileResponse, Response
 
 import h3_models as models
 from h3_app import catalog
-from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, LAYER_DECOMPOSITION, VIDEO_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
+from h3_app.layered_images import (
+    layer_project_path, project_lock, read_layer_png, read_layer_project, save_layer_project,
+)
 from h3_app.provenance import read_snapshot
+from h3_app.workflows.ming_layers import (
+    DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS, layer_prompt,
+)
 
 from ..job_admission import execute_accepted
 from ..library_tools import lineage_steps
@@ -56,6 +62,7 @@ IMAGE_METHODS = (
     *catalog.RELAYVSR_OPTIONS,
     *catalog.KANDINSKY_IMAGESR_OPTIONS,
     catalog.LTX25_CQ_IMAGE_ENHANCER,
+    LAYER_DECOMPOSITION,
 )
 LTX_OPTIONS = {catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE} | set(catalog.LTX25_SAME_RESOLUTION_OPTIONS)
 METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. "
@@ -96,7 +103,8 @@ def method_fields(value: str) -> dict[str, Any]:
         or value in catalog.KANDINSKY_IMAGESR_OPTIONS
     )
     return {
-        "seed": grouped,
+        "seed": grouped or value == LAYER_DECOMPOSITION,
+        "layers": value == LAYER_DECOMPOSITION,
         "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
         "ltx_model": grouped and value in LTX_OPTIONS,
         "creativity": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
@@ -285,6 +293,7 @@ class MediaPageState:
             else "Settings unavailable for this output.",
             "asset_id": None, "tags": "", "favorite": False, "lineage": [], "identity": None,
         }
+        sources = []
         if row is not None:
             metadata = json.loads(row["metadata"])
             sources, copies = JOBS.store.asset_lineage(row["id"])
@@ -298,6 +307,19 @@ class MediaPageState:
                                     indent=2, ensure_ascii=False),
             )
         found["views"] = self.views(file, mode, snapshot)
+        project = layer_project_path(file.resolve())
+        if mode == "Image" and project.is_file() and not project.is_symlink():
+            found["layered"] = True
+            found["url"] = f"{API}/layers/png?path={quote(str(file), safe='')}"
+            found["download"] = f"{found['url']}&download=1"
+            for source, _ in sources:
+                try:
+                    original = self.managed(source, "Image")
+                except H3Error:
+                    continue
+                if original.resolve() != file.resolve():
+                    found["layer_source"] = {"name": original.name, "url": media_url(original, "Image")}
+                    break
         return found
 
     def views(self, item: Path, mode: str, snapshot: dict | None) -> dict[str, Any]:
@@ -525,6 +547,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 "methods": {"Video": video_methods, "Image": list(IMAGE_METHODS)},
                 "fields": {method: method_fields(method) for method in {*video_methods, *IMAGE_METHODS}},
                 "method_help": METHOD_HELP, "seedvr2_help": SEEDVR2_HELP,
+                "layer_count": {"min": MIN_LAYERS, "max": MAX_LAYERS, "default": DEFAULT_LAYERS},
                 "resolutions": list(catalog.UPSCALE_RESOLUTION_PRESETS),
                 "resolution": catalog.DEFAULT_UPSCALE_RESOLUTION,
                 "seedvr2": list(models.SEEDVR2_MODEL_CHOICES),
@@ -559,6 +582,56 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @app.get(f"{API}/stage", include_in_schema=False)
     def read_stage(request: Request, mode: str, path: str):
         return checked(request, lambda: pages.stage(mode, path))
+
+    def project_for(path: str) -> Path:
+        image = pages.managed(path, "Image").resolve()
+        project = layer_project_path(image)
+        if not project.is_file() or project.is_symlink():
+            raise H3Error("This image has no layer project.")
+        return project
+
+    @app.get(f"{API}/layers", include_in_schema=False)
+    @guarded
+    def read_layers(request: Request, path: str):
+        owner_of(request)
+        with project_lock:
+            return read_layer_project(project_for(path))
+
+    @app.post(f"{API}/layers", include_in_schema=False)
+    @guarded
+    def edit_layers(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        with project_lock:
+            return save_layer_project(project_for(str(body.get("path") or "")),
+                                      body.get("revision"), body.get("layers"))
+
+    @app.get(f"{API}/layers/png", include_in_schema=False)
+    @guarded
+    def layer_png(request: Request, path: str, layer: int | None = None, download: bool = False):
+        owner_of(request)
+        with project_lock:
+            pixels = read_layer_png(project_for(path), layer)
+        headers = {"Cache-Control": "no-store"}
+        if download:
+            name = Path(path).stem
+            name = f"{name}-composite.png" if layer is None else f"{name}-layer-{layer:02d}.png"
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+        return Response(pixels, media_type="image/png", headers=headers)
+
+    @app.get(f"{API}/layers/ora", include_in_schema=False)
+    @guarded
+    def layer_ora(request: Request, path: str):
+        owner_of(request)
+        with project_lock:
+            project = project_for(path)
+            try:
+                archive = project.read_bytes()
+            except OSError as exc:
+                raise H3Error("This layer project could not be exported.") from exc
+        name = quote(f"{Path(path).stem}.ora", safe="")
+        return Response(archive, media_type="image/openraster", headers={
+            "Cache-Control": "no-store", "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+        })
 
     # Annotations ----------------------------------------------------------------------
     @app.post(f"{API}/annotate", include_in_schema=False)
@@ -733,11 +806,21 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         allowed = IMAGE_METHODS if mode == "Image" else tuple(catalog.POSTPROCESS_OPTIONS)
         if method not in allowed:
             raise H3Error("Choose an enhancement method.")
+        raw_seed = body.get("seed", -1)
         try:
-            seed = int(body.get("seed", -1))
+            if method == LAYER_DECOMPOSITION and type(raw_seed) not in (int, str):
+                raise ValueError
+            seed = int(raw_seed)
         except (TypeError, ValueError) as exc:
             raise H3Error("Seed must be a whole number.") from exc
         prompt_value = str(body.get("prompt") or "")
+        if method == LAYER_DECOMPOSITION:
+            count = body.get("layer_count", DEFAULT_LAYERS)
+            plan = body.get("layer_plan", "")
+            layer_prompt(count, plan)
+            if not -1 <= seed < 2**63:
+                raise H3Error("Choose a seed from -1 through 9223372036854775807.")
+            prompt_value = json.dumps({"count": count, "plan": plan})
         if method in catalog.KANDINSKY_IMAGESR_OPTIONS:
             try:
                 creativity = int(body.get("creativity", catalog.KANDINSKY_IMAGESR_DEFAULT_CREATIVITY))
@@ -773,6 +856,8 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 if isinstance(selected, str) and selected and selected != path:
                     run.result = selected
                 run.revision += 1
+            if method == LAYER_DECOMPOSITION and run.result is None:
+                raise H3Error(run.status)
 
         return start(owner, ENHANCE, work, "Waiting for the GPU…", mode)
 

@@ -1,5 +1,7 @@
 """The Media page's JSON API: browsing, the selected item, annotations, deletion, import, Set as and enhancement."""
 
+from io import BytesIO
+import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -8,13 +10,18 @@ import time
 import unittest
 from unittest.mock import patch
 import uuid
+from zipfile import ZipFile
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import h3_models as models
 from h3_app import catalog
+from h3_app.catalog import LAYER_DECOMPOSITION, LAYER_STAGING
 from h3_app.jobs import JOBS
+from h3_app.layered_images import create_layer_project
+from h3_app.workflows.ming_layers import build_ming_layers_graph
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.job_bindings import owned_generation
 from h3_ui.media.page import (
@@ -367,6 +374,74 @@ class MediaPageTests(unittest.TestCase):
                 self.refused(self.client.post(f"{API}/enhance", json={**base, name: "Made up"}), label)
         self.refused(self.client.post(f"{API}/enhance", json={**base, "seed": "x"}), "whole number")
         self.assertEqual(self.enhanced, [])
+
+    def test_layer_decomposition_uses_the_image_queue_and_preserves_the_plan(self):
+        source = self.indexed("Image", "poster.png")
+        values = {"mode": "Image", "path": str(source), "method": LAYER_DECOMPOSITION}
+        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_count": 10}), "2 to 9")
+        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_count": 2.5}), "whole number")
+        self.ok(self.client.post(f"{API}/enhance", json={**values, "layer_count": 2, "layer_plan": "Title\nBackground"}))
+        run = self.wait("enhance")
+        self.assertIsNone(run["error"], run)
+        self.assertEqual(json.loads(self.enhanced[0]["ltx25_prompt"]), {"count": 2, "plan": "Title\nBackground"})
+        self.assertEqual(self.enhanced[0]["option"], LAYER_DECOMPOSITION)
+
+    def test_layer_project_reopens_and_exports_edited_stack(self):
+        result = self.root / "library" / "Image" / "poster_layers.png"
+        front, back = self.root / "front.png", self.root / "back.png"
+        red = Image.new("RGBA", (3, 2))
+        red.putpixel((0, 0), (255, 0, 0, 255))
+        red.save(front)
+        Image.new("RGBA", (3, 2), (0, 0, 255, 255)).save(back)
+        create_layer_project(result, [front, back], (3, 2))
+        source = self.indexed("Image", "poster.png")
+        source_id = uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex
+        self.store.index_assets([(result, "Image", {"source_asset_ids": [source_id]})])
+        params = {"path": str(result)}
+        item = self.ok(self.client.get(f"{API}/item", params={**params, "mode": "Image"}))
+        self.assertTrue(item["layered"])
+        self.assertEqual(item["layer_source"]["name"], "poster.png")
+        self.assertEqual(self.client.get(item["layer_source"]["url"]).content, source.read_bytes())
+        source.unlink()
+        self.assertNotIn("layer_source", self.ok(self.client.get(f"{API}/item", params={**params, "mode": "Image"})))
+        project = self.ok(self.client.get(f"{API}/layers", params=params))
+        layers = project["layers"]
+        self.assertEqual([layer["id"] for layer in layers], [1, 2])
+        layers[0].update(name="Title", x=1, opacity=50)
+        layers[1]["visible"] = False
+        edits = {**params, "revision": project["revision"], "layers": layers[::-1]}
+        saved = self.ok(self.client.post(f"{API}/layers", json=edits))
+        self.refused(self.client.post(f"{API}/layers", json=edits), "project changed")
+        self.assertEqual(saved, self.ok(self.client.get(f"{API}/layers", params=params)))
+        response = self.client.get(f"{API}/layers/png", params={**params, "download": True})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("attachment", response.headers["Content-Disposition"])
+        with Image.open(BytesIO(response.content)) as composite:
+            self.assertEqual(composite.getpixel((0, 0))[3], 0)
+            self.assertEqual(composite.getpixel((1, 0)), (255, 0, 0, 128))
+        raw = self.client.get(f"{API}/layers/png", params={**params, "layer": 1})
+        with Image.open(BytesIO(raw.content)) as layer:
+            self.assertEqual(layer.getpixel((0, 0)), (255, 0, 0, 255))
+        archive = self.client.get(f"{API}/layers/ora", params=params)
+        with ZipFile(BytesIO(archive.content)) as ora:
+            self.assertEqual(ora.read("mimetype"), b"image/openraster")
+            self.assertEqual(ora.read("mergedimage.png"), response.content)
+            self.assertIn(b'name="Title"', ora.read("stack.xml"))
+            self.assertIn(b'visibility="hidden"', ora.read("stack.xml"))
+        self.refused(self.client.get(f"{API}/layers", params={"path": str(front)}), "unavailable")
+
+    def test_ming_layer_graph_samples_one_sequence_and_decodes_each_layer(self):
+        graph = build_ming_layers_graph(
+            source="photo.png", width=1024, height=768, count=2, prompt="Decompose", seed=9, token="test",
+        )
+        inputs = lambda kind: [node["inputs"] for node in graph.values() if node["class_type"] == kind]
+        self.assertEqual(inputs("EmptyHunyuanLatentVideo")[0]["length"], 9)
+        self.assertEqual(inputs("KSampler")[0]["cfg"], 2.0)
+        self.assertEqual([node["index"] for node in inputs("LatentCut")], [1, 2])
+        self.assertEqual(
+            [node["filename_prefix"] for node in inputs("SaveImage")],
+            [f"h3/{LAYER_STAGING}/test_01", f"h3/{LAYER_STAGING}/test_02"],
+        )
 
     def test_enhance_refuses_audio_and_methods_of_another_type(self):
         take = self.controller.add("Audio", "take.wav")

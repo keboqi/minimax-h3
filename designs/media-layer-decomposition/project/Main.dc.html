@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Media layer editor</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet><style>body{margin:0}a{color:#065f51}a:hover{color:#087f6c}</style></helmet>
+<main style="min-height:100vh;display:flex;flex-direction:column;background:#f2f5f3;color:#202e2b;font:14px/1.45 'Source Sans 3',system-ui,sans-serif">
+  <header style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;padding:15px 28px;border-bottom:1px solid #dbe3df;background:#ffffff">
+    <div style="display:flex;align-items:center;gap:16px;min-width:0">
+      <a href="Setup.dc.html" style="display:flex;min-height:44px;align-items:center;gap:7px;font-weight:650;text-decoration:none;white-space:nowrap">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg>Media
+      </a>
+      <div style="padding-left:16px;border-left:1px solid #dbe3df;min-width:0">
+        <h1 style="margin:0;font-size:17px;line-height:1.35">Alpine field guide</h1>
+        <p style="margin:2px 0 0;color:#596963;font-size:12px">816 × 1,024 px · 4 layers</p>
+      </div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span aria-live="polite" style="color:#596963;font-size:13px">{{status}}</span>
+      <button type="button" onClick="{{save}}" disabled="{{clean}}" style="box-sizing:border-box;min-height:44px;padding:0 16px;background:#ffffff;color:#202e2b;opacity:{{saveOpacity}};border:1px solid #b7ccc2;border-radius:7px;font:inherit;font-weight:650">Save edits</button>
+      <button type="button" onClick="{{toggleExport}}" aria-expanded="{{exportOpen}}" style="box-sizing:border-box;min-height:44px;padding:0 16px;display:flex;align-items:center;gap:9px;color:#ffffff;background:#087f6c;border:1px solid #087f6c;border-radius:7px;font:inherit;font-weight:650">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v5h16v-5" /></svg>Export
+      </button>
+    </div>
+  </header>
+  <div style="display:flex;flex-wrap:wrap;gap:18px;padding:20px 24px;max-width:1680px;width:100%;margin:0 auto;box-sizing:border-box;align-items:start">
+    <section aria-label="Preview workspace" style="flex:999 1 620px;min-width:0;background:#ffffff;border:1px solid #dbe3df;border-radius:12px;overflow:hidden">
+      <header style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;border-bottom:1px solid #dbe3df">
+        <div role="group" aria-label="Preview mode" style="display:flex;gap:3px;padding:3px;background:#edf4f1;border-radius:8px">
+          <button type="button" onClick="{{showComposite}}" aria-pressed="{{editing}}" style="min-height:44px;padding:0 12px;border:0;border-radius:6px;background:{{compositeBackground}};color:#202e2b;font:inherit;font-weight:650">Composite</button>
+          <button type="button" onClick="{{showOriginal}}" aria-pressed="{{original}}" style="min-height:44px;padding:0 12px;border:0;border-radius:6px;background:{{originalBackground}};color:#202e2b;font:inherit;font-weight:650">Original</button>
+        </div>
+        <button type="button" onClick="{{toggleFit}}" aria-label="Toggle preview size" style="min-height:44px;padding:0 12px;border:1px solid #dbe3df;border-radius:7px;background:#ffffff;color:#202e2b;font:inherit">{{fitLabel}}</button>
+      </header>
+      <div style="display:flex;justify-content:center;align-items:center;min-height:560px;padding:28px;box-sizing:border-box;background:#e8eeeb;overflow:hidden">
+        <div role="img" aria-label="Alpine field guide poster preview" style="position:relative;width:{{posterWidth}};max-width:100%;aspect-ratio:4 / 5;isolation:isolate;overflow:hidden;box-shadow:0 12px 35px #1a332a32;background:repeating-conic-gradient(#cdd5d0 0% 25%,#f5f7f6 0% 50%) 0 0 / 20px 20px;color:#263d35">
+          <sc-for list="{{posterLayers}}" as="part" hint-placeholder-count="4">
+            <div style="position:absolute;inset:0;z-index:{{part.depth}};opacity:{{part.alpha}};transform:translate({{part.x}}%,{{part.y}}%);pointer-events:none">
+              <sc-if value="{{part.paper}}" hint-placeholder-val="{{true}}">
+                <div style="position:absolute;inset:0;background:#e9dfc3"></div>
+                <div style="position:absolute;inset:5%;border:1px solid #a59f86"></div>
+              </sc-if>
+              <sc-if value="{{part.mountains}}" hint-placeholder-val="{{false}}">
+                <div style="position:absolute;inset:34% 5% 13%;background:#789b8d;clip-path:polygon(0 83%,14% 76%,33% 30%,41% 48%,62% 5%,90% 64%,100% 56%,100% 100%,0 100%)"></div>
+                <div style="position:absolute;inset:33% 5% 13%;background:#476f62;clip-path:polygon(0 87%,21% 65%,34% 42%,43% 67%,64% 21%,79% 55%,100% 41%,100% 100%,0 100%)"></div>
+                <div style="position:absolute;inset:37% 5% 13%;background:#274b3f;clip-path:polygon(0 86%,18% 72%,31% 76%,52% 58%,64% 62%,78% 43%,100% 71%,100% 100%,0 100%)"></div>
+              </sc-if>
+              <sc-if value="{{part.sun}}" hint-placeholder-val="{{false}}">
+                <div style="position:absolute;left:62%;top:35%;width:23%;aspect-ratio:1;border-radius:50%;background:#c0683f"></div>
+              </sc-if>
+              <sc-if value="{{part.title}}" hint-placeholder-val="{{false}}">
+                <div style="position:absolute;top:10%;left:10%;right:9%;font-size:clamp(8px,1vw,12px);font-weight:750;letter-spacing:.16em">FIELD NOTES / 04</div>
+                <div style="position:absolute;top:15%;left:9%;right:5%;font:750 clamp(22px,4.1vw,56px)/.92 Georgia,serif;letter-spacing:-.065em">Alpine<br>field guide</div>
+                <div style="position:absolute;bottom:7.5%;left:10%;right:10%;display:flex;justify-content:space-between;font-size:clamp(7px,1vw,10px);font-weight:750;letter-spacing:.13em">NORTHERN RIDGE <span>EDITION 04</span></div>
+              </sc-if>
+            </div>
+          </sc-for>
+        </div>
+      </div>
+      <footer style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;color:#596963;font-size:12px;border-top:1px solid #dbe3df">
+        <span>{{previewLabel}}</span><span>Checkerboard shows transparency</span>
+      </footer>
+    </section>
+    <aside aria-label="Layer controls" style="flex:1 1 312px;min-width:0;display:flex;flex-direction:column;gap:14px">
+      <section style="padding:16px;background:#ffffff;border:1px solid #dbe3df;border-radius:12px">
+        <div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin:0 0 12px">
+          <h2 style="margin:0;font-size:16px">Layers</h2><span style="color:#596963;font-size:12px">Front to back</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:5px">
+          <sc-for list="{{rows}}" as="row" hint-placeholder-count="4">
+            <div style="display:flex;align-items:center;gap:2px;padding:2px;border:1px solid {{row.border}};border-radius:8px;background:{{row.tint}}">
+              <button type="button" onClick="{{row.select}}" aria-pressed="{{row.selected}}" style="min-width:0;flex:1;display:flex;gap:10px;align-items:center;min-height:44px;padding:2px 7px;border:0;text-align:left;background:transparent;color:#202e2b;font:inherit;font-weight:650">
+                <span aria-hidden="true" style="flex:0 0 32px;width:32px;height:32px;border:1px solid #b7ccc2;border-radius:4px;background:{{row.swatch}}"></span><span style="min-width:0;overflow-wrap:anywhere">{{row.name}}</span>
+              </button>
+              <button type="button" onClick="{{row.visibility}}" aria-label="{{row.verb}}" aria-pressed="{{row.visible}}" style="width:44px;height:44px;flex:0 0 44px;border:0;border-radius:6px;background:transparent;color:{{row.ink}}">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" /><circle cx="12" cy="12" r="2.5" /><sc-if value="{{row.hidden}}" hint-placeholder-val="{{false}}"><path d="M3 21 21 3" /></sc-if></svg>
+              </button>
+            </div>
+          </sc-for>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+          <button type="button" onClick="{{forward}}" disabled="{{first}}" style="min-height:44px;padding:0 10px;border:1px solid #dbe3df;border-radius:6px;background:#ffffff;color:#202e2b;opacity:{{forwardOpacity}};font:inherit">Move forward</button>
+          <button type="button" onClick="{{backward}}" disabled="{{last}}" style="min-height:44px;padding:0 10px;border:1px solid #dbe3df;border-radius:6px;background:#ffffff;color:#202e2b;opacity:{{backwardOpacity}};font:inherit">Move backward</button>
+        </div>
+      </section>
+      <section style="padding:16px;background:#ffffff;border:1px solid #dbe3df;border-radius:12px;display:flex;flex-direction:column;gap:11px">
+        <h2 style="margin:0;font-size:16px">Selected layer</h2>
+        <label style="display:flex;flex-direction:column;gap:5px;color:#596963;font-size:12px">Name
+          <input type="text" value="{{name}}" onChange="{{rename}}" maxlength="80" style="box-sizing:border-box;min-height:44px;width:100%;padding:0 10px;border:1px solid #b7ccc2;border-radius:6px;background:#ffffff;color:#202e2b;font:14px system-ui,sans-serif">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:1px;color:#596963;font-size:12px">
+          <span style="display:flex;justify-content:space-between">Opacity <strong style="color:#202e2b">{{opacity}}%</strong></span>
+          <input type="range" min="0" max="100" value="{{opacity}}" onChange="{{changeOpacity}}" style="height:44px;width:100%;margin:0;accent-color:#087f6c">
+        </label>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+          <label style="display:flex;flex-direction:column;gap:5px;color:#596963;font-size:12px">X offset (px)<input type="number" value="{{x}}" onChange="{{changeX}}" style="box-sizing:border-box;min-height:44px;width:100%;padding:0 10px;border:1px solid #b7ccc2;border-radius:6px;background:#ffffff;color:#202e2b;font:14px system-ui,sans-serif"></label>
+          <label style="display:flex;flex-direction:column;gap:5px;color:#596963;font-size:12px">Y offset (px)<input type="number" value="{{y}}" onChange="{{changeY}}" style="box-sizing:border-box;min-height:44px;width:100%;padding:0 10px;border:1px solid #b7ccc2;border-radius:6px;background:#ffffff;color:#202e2b;font:14px system-ui,sans-serif"></label>
+        </div>
+      </section>
+      <sc-if value="{{exportOpen}}" hint-placeholder-val="{{false}}">
+        <section aria-label="Export formats" style="position:fixed;right:28px;top:76px;z-index:6;box-sizing:border-box;width:344px;max-width:calc(100% - 32px);padding:16px;background:#ffffff;border:1px solid #b7ccc2;border-radius:12px;box-shadow:0 12px 36px #202e2b30">
+          <header style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+            <h2 style="margin:0;font-size:16px">Export</h2><button type="button" onClick="{{toggleExport}}" aria-label="Close export" style="height:44px;width:44px;border:0;border-radius:6px;background:#edf4f1;color:#202e2b;font:inherit;font-size:22px">×</button>
+          </header>
+          <sc-for list="{{formats}}" as="format" hint-placeholder-count="3">
+            <button type="button" aria-pressed="{{format.selected}}" onClick="{{format.pick}}" style="display:flex;flex-direction:column;align-items:start;width:100%;padding:9px 10px;margin-bottom:5px;text-align:left;border:1px solid {{format.border}};border-radius:7px;background:{{format.background}};color:#202e2b;font:inherit"><strong>{{format.title}}</strong><span style="font-size:12px;color:#596963">{{format.detail}}</span></button>
+          </sc-for>
+          <sc-if value="{{saveBeforeExport}}" hint-placeholder-val="{{false}}">
+            <button type="button" onClick="{{save}}" style="width:100%;min-height:44px;margin-top:6px;border:1px solid #087f6c;border-radius:7px;background:#087f6c;color:#ffffff;font:inherit;font-weight:650">Save edits before export</button>
+          </sc-if>
+          <sc-if value="{{downloadReady}}" hint-placeholder-val="{{true}}">
+            <button type="button" onClick="{{confirmFormat}}" style="width:100%;min-height:44px;margin-top:6px;border:1px solid #087f6c;border-radius:7px;background:#087f6c;color:#ffffff;font:inherit;font-weight:650">{{downloadLabel}}</button>
+          </sc-if>
+        </section>
+      </sc-if>
+    </aside>
+  </div>
+</main>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+class Component extends DCLogic {
+  originalLayers = [
+    {id: "title", name: "Title and labels", swatch: "#e9dfc3", visible: true, opacity: 100, x: 0, y: 0},
+    {id: "sun", name: "Sun", swatch: "radial-gradient(circle, #c0683f 0 30%, #e9dfc3 32%)", visible: true, opacity: 100, x: 0, y: 0},
+    {id: "mountains", name: "Mountain range", swatch: "linear-gradient(145deg, #e9dfc3 40%, #789b8d 41% 65%, #274b3f 66%)", visible: true, opacity: 100, x: 0, y: 0},
+    {id: "paper", name: "Paper", swatch: "#daceaa", visible: true, opacity: 100, x: 0, y: 0},
+  ];
+  state = {layers: this.originalLayers, selected: "sun", dirty: false, original: false, zoom: false, exportOpen: false, format: "ora", exportLabel: ""};
+  update(id, patch) {
+    this.setState(state => ({layers: state.layers.map(layer => layer.id === id ? {...layer, ...patch} : layer), dirty: true, original: false}));
+  }
+  move(delta) {
+    const layers = [...this.state.layers];
+    const index = layers.findIndex(layer => layer.id === this.state.selected);
+    const target = index + delta;
+    if (target < 0 || target >= layers.length) return;
+    [layers[index], layers[target]] = [layers[target], layers[index]];
+    this.setState({layers, dirty: true, original: false});
+  }
+  renderVals() {
+    const {layers, selected, dirty, original, zoom, exportOpen, format, exportLabel} = this.state;
+    const index = layers.findIndex(layer => layer.id === selected);
+    const {name, opacity, x, y} = layers[index];
+    const top = index === 0, bottom = index === layers.length - 1;
+    return {
+      name, opacity, x, y, dirty, original, exportOpen, clean: !dirty, editing: !original,
+      status: dirty ? "Unsaved edits" : exportLabel || "All edits saved",
+      saveOpacity: dirty ? 1 : .6, save: () => this.setState({dirty: false, exportLabel: ""}),
+      compositeBackground: original ? "transparent" : "#ffffff",
+      originalBackground: original ? "#ffffff" : "transparent",
+      showComposite: () => this.setState({original: false}), showOriginal: () => this.setState({original: true}),
+      posterWidth: zoom ? "448px" : "360px", fitLabel: zoom ? "Zoomed · Fit" : "Fit · Zoom in",
+      toggleFit: () => this.setState({zoom: !zoom}),
+      previewLabel: original ? "Source image" : "Layer composite",
+      toggleExport: () => this.setState({exportOpen: !exportOpen}),
+      saveBeforeExport: dirty && format !== "layer", downloadReady: !dirty || format === "layer",
+      downloadLabel: format === "ora" ? "Download OpenRaster" : "Download PNG",
+      confirmFormat: () => this.setState({exportOpen: false, exportLabel: format === "ora" ? "OpenRaster selected" : "PNG selected"}),
+      rename: event => this.update(selected, {name: event.target.value}),
+      changeOpacity: event => this.update(selected, {opacity: Number(event.target.value)}),
+      changeX: event => this.update(selected, {x: Number(event.target.value)}),
+      changeY: event => this.update(selected, {y: Number(event.target.value)}),
+      first: top, last: bottom, forwardOpacity: top ? .5 : 1, backwardOpacity: bottom ? .5 : 1,
+      forward: () => this.move(-1), backward: () => this.move(1),
+      rows: layers.map(layer => ({
+        ...layer, selected: layer.id === selected, hidden: !layer.visible,
+        tint: layer.id === selected ? "#e3f1ec" : "#ffffff",
+        border: layer.id === selected ? "#087f6c" : "#dbe3df",
+        ink: layer.visible ? "#065f51" : "#596963",
+        verb: (layer.visible ? "Hide " : "Show ") + layer.name,
+        select: () => this.setState({selected: layer.id}),
+        visibility: () => this.update(layer.id, {visible: !layer.visible}),
+      })),
+      posterLayers: (original ? this.originalLayers : layers).map((layer, order) => ({
+        paper: layer.id === "paper", sun: layer.id === "sun", mountains: layer.id === "mountains", title: layer.id === "title",
+        depth: layers.length - order, alpha: layer.visible ? layer.opacity / 100 : 0, x: layer.x / 8.16, y: layer.y / 10.24,
+      })),
+      formats: [
+        {id: "ora", title: "Editable project · OpenRaster", detail: "Keeps layer order, visibility and positions"},
+        {id: "composite", title: "Composite · PNG", detail: "Exports the visible stack with transparency"},
+        {id: "layer", title: "Selected layer · PNG", detail: name || "Untitled layer"},
+      ].map(item => ({...item, selected: format === item.id,
+        border: format === item.id ? "#087f6c" : "#dbe3df", background: format === item.id ? "#e3f1ec" : "#ffffff",
+        pick: () => this.setState({format: item.id})})),
+    };
+  }
+}
+</script>
+</body>
+</html>

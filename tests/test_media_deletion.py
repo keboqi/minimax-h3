@@ -8,6 +8,7 @@ from unittest.mock import patch
 from PIL import Image
 from h3_app import gallery_store
 from h3_app.config import RuntimeConfig
+from h3_app.layered_images import layer_project_path
 from h3_app.media_catalog import MediaCatalog
 from h3_app.media_review import review_path
 from h3_app.provenance import snapshot_path, write_snapshot
@@ -55,18 +56,25 @@ class MediaDeletionTests(TestCase):
         for mode in ("Video", "Image", "Audio"):
             with self.subTest(mode=mode):
                 source, preview = self.create_media(mode)
+                project = layer_project_path(source) if mode == "Image" else None
+                if project:
+                    project.write_bytes(b"layer project fixture")
                 result = app.MEDIA.delete_selected_gallery_media(mode, str(source), False)
                 self.assertIn("Confirm permanent deletion", result[2])
                 self.assertTrue(source.exists())
                 self.assertTrue(preview.exists())
                 self.assertTrue(snapshot_path(source).exists())
                 self.assertTrue(review_path(source).exists())
+                if project:
+                    self.assertTrue(project.exists())
                 result = app.MEDIA.delete_selected_gallery_media(mode, str(source), True)
                 self.assertIn(f"Deleted `{source.name}`", result[2])
                 self.assertFalse(source.exists())
                 self.assertFalse(preview.exists())
                 self.assertFalse(snapshot_path(source).exists())
                 self.assertFalse(review_path(source).exists())
+                if project:
+                    self.assertFalse(project.exists())
                 self.assertIsNone(result[7])
                 self.assertEqual(result[1], [])
                 reopened = WorkspaceStore(self.store.root)

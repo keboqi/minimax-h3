@@ -410,6 +410,16 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="568f398909e5333877f8eae6167f97550541b6b568cf130da7b6900083c20cb0",
         revision=MING_IMAGE_REVISION,
     ),
+    "ming_image_layer_int8": ModelSpec(
+        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.1_design_layer_int8_convrot.safetensors",
+        "Ming-Image 0.1 Design-Layer INT8 ConvRot",
+        expected_sha256="ef3f306c7981ac477f1fc28693144338ea35fb3f17cb0954c570553f53727a92",
+    ),
+    "ming_image_layer_text_int8": ModelSpec(
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.1_ling_mini_2.0_layer_int8_convrot.safetensors",
+        "Ming-Image 0.1 Design-Layer Ling-Mini-2.0 INT8 ConvRot",
+        expected_sha256="086324b766a04844dc918866e48e40b5cede499d869ac3fa05ceaa87ad7c6850",
+    ),
     "ming_image_vae": ModelSpec(
         MING_IMAGE_REPO, "vae", "vae/ming_image_vae_bf16.safetensors",
         "Ming-Image BF16 VAE",

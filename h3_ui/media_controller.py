@@ -24,6 +24,8 @@ from h3_app.catalog import (
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
+    LAYER_DECOMPOSITION,
+    LAYER_STAGING,
     LTX25_CQ_IMAGE_ENHANCER,
     LTX25_POSTPROCESS_MODELS,
     LTX25_SAME_RESOLUTION_OPTIONS,
@@ -41,7 +43,9 @@ from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 from h3_app.workflows.relayvsr import (
     build_relayvsr_graph, check_relayvsr_size, relayvsr_model_keys, required_relayvsr_nodes,
 )
-from h3_app.jobs import record_failure
+from h3_app.jobs import check_cancelled, record_failure
+from h3_app.layered_images import create_layer_project, layer_project_path, project_lock
+from h3_app.media import history_output_candidates
 from h3_app.provenance import copy_media, score_path, snapshot_path
 from h3_app.media_review import review_path
 from h3_app.status import progress_status
@@ -49,6 +53,9 @@ from h3_app.workflows.upscale import (
     required_cq_image_enhance_nodes,
     required_seedvr2_image_upscale_nodes,
     required_upscale_nodes,
+)
+from h3_app.workflows.ming_layers import (
+    LAYER_MODEL, LAYER_MODEL_KEYS, build_ming_layers_graph, layer_prompt,
 )
 from dataclasses import dataclass
 
@@ -714,6 +721,71 @@ class MediaController:
                 except Exception:
                     pass
 
+    def _decompose_gallery_image(self, source, settings, seed, force_offload, request, progress):
+        from PIL import Image, ImageOps
+        import json
+
+        started = time.monotonic()
+        settings = json.loads(settings)
+        count, plan = settings["count"], settings["plan"]
+        prompt = layer_prompt(count, plan)
+        with Image.open(source) as still:
+            width, height = ImageOps.exif_transpose(still).size
+        scale = 1024 / max(width, height)
+        width, height = (max(16, round(value * scale / 16) * 16) for value in (width, height))
+        token = f"ming_layers_{uuid.uuid4().hex}"
+        seed = int(seed)
+        seed = random.randrange(2**63) if seed < 0 else seed
+        yield self.gallery_media_progress_result(f"Preparing {count} layers with {LAYER_MODEL}")
+        staged = self.services.stage_file(str(source), "gallery_image_layers", reuse=True)
+        graph = build_ming_layers_graph(source=staged, width=width, height=height,
+                                        count=count, prompt=prompt, seed=seed, token=token)
+        missing = {node["class_type"] for node in graph.values()} - set(self.services.object_info())
+        if missing:
+            raise H3Error(f"{LAYER_MODEL} requires current ComfyUI nodes: {', '.join(sorted(missing))}")
+        yield self.gallery_media_progress_result(f"Checking {LAYER_MODEL} weights")
+        self.services.ensure_model_keys(LAYER_MODEL_KEYS)
+        if force_offload:
+            self.services.unload_comfy_models()
+        check_cancelled()
+        output_root = self._runtime().output_dir
+        staging = output_root / "h3" / LAYER_STAGING
+        try:
+            prompt_id = self.services.submit_prompt(graph, str(uuid.uuid4()))
+            for stage, completed, total, step, step_total in self.services.poll_comfy_progress(prompt_id, graph):
+                if step is not None and step_total:
+                    progress((step, step_total), desc=stage)
+                elif total:
+                    progress((completed, total), desc=stage)
+                yield self.gallery_media_progress_result(progress_status(
+                    stage, started=started, completed_nodes=completed, total_nodes=total,
+                    step=step, step_total=step_total, detail=LAYER_MODEL,
+                ))
+            history = self.services.wait_for_history(prompt_id)
+            candidates = history_output_candidates(output_root, history, frozenset({".png"}), directory=staging)
+            frames = []
+            for index in range(1, count + 1):
+                matches = {path for path in candidates if path.name.startswith(f"{token}_{index:02d}_")}
+                if len(matches) != 1:
+                    raise H3Error(f"Ming did not return exactly one image for layer {index}.")
+                frames.append(matches.pop())
+            check_cancelled()
+            result = (output_root / "h3" / "input_upscale" / f"{token}.png").resolve()
+            result.parent.mkdir(parents=True, exist_ok=True)
+            create_layer_project(result, frames, (width, height))
+            self.services.write_snapshot(result, {
+                "job_id": prompt_id, "family": LAYER_DECOMPOSITION,
+                "settings": {"model": LAYER_MODEL, "layer_count": count, "prompt": prompt,
+                             "seed": seed, "target_resolution": f"{width}×{height}"},
+            })
+        finally:
+            for frame in staging.glob(f"{token}_*.png"):
+                frame.unlink(missing_ok=True)
+        progress(1, desc="Complete")
+        yield self.gallery_media_processed_result(
+            "Image", result, LAYER_DECOMPOSITION, time.monotonic() - started, request,
+        )
+
     def postprocess_selected_gallery_image(
         self,
         selected_image: str | None,
@@ -726,12 +798,19 @@ class MediaController:
         progress=gr.Progress(track_tqdm=False),
         *,
         creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+        layer_settings: str = "",
     ):
         """Enhance one selected gallery still and retain its original."""
         started = time.monotonic()
         try:
             if not selected_image:
                 raise H3Error("Select a gallery image first.")
+            if option == LAYER_DECOMPOSITION:
+                source = self.managed_gallery_image_path(selected_image)
+                yield from self._decompose_gallery_image(
+                    source, layer_settings, seed, force_offload, request, progress,
+                )
+                return
             cq_image = option == LTX25_CQ_IMAGE_ENHANCER
             relay = option in RELAYVSR_OPTIONS
             kandinsky_img = option in KANDINSKY_IMAGESR_OPTIONS
@@ -945,7 +1024,8 @@ class MediaController:
         except Exception as exc:
             record_failure(exc)
             yield self.gallery_media_progress_result(
-                error_markdown("Image enhancement failed", exc)
+                error_markdown("Layer decomposition failed" if option == LAYER_DECOMPOSITION
+                               else "Image enhancement failed", exc)
             )
 
     def postprocess_selected_gallery_media(
@@ -984,6 +1064,7 @@ class MediaController:
                 request,
                 progress,
                 creativity=creativity,
+                layer_settings=ltx25_prompt if option == LAYER_DECOMPOSITION else "",
             )
             return
         yield from self._postprocess_selected_video(
@@ -1015,9 +1096,12 @@ class MediaController:
             "Audio": store.gallery_audio_thumbnail_path,
         }[mode](media, runtime=runtime)
         placeholder = store.gallery_placeholder_path(media, kind=mode, runtime=runtime)
-        media.unlink()
-        # Even if sidecar cleanup fails, browsing must stop offering this file.
-        self.forget_gallery_metadata(media)
+        with project_lock:
+            media.unlink()
+            # Retire the catalog entry even if removing a sidecar fails.
+            self.forget_gallery_metadata(media)
+            if mode == "Image":
+                layer_project_path(media).unlink(missing_ok=True)
         snapshot_path(media).unlink(missing_ok=True)
         score_path(media).unlink(missing_ok=True)
         review_path(media).unlink(missing_ok=True)
