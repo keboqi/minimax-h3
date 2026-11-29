@@ -827,6 +827,7 @@ image = (
     image.run_commands(
         "curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/h3-nodesource-setup.sh",
         "bash /tmp/h3-nodesource-setup.sh",
+        "grep -rq nodesource /etc/apt/sources.list.d/",
     )
     .apt_install("nodejs")
     .run_commands(
