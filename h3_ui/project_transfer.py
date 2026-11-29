@@ -301,6 +301,8 @@ class _ExportArchiveCache:
 
 
 class _ArchiveResponse(FileResponse):
+    chunk_size = 1 << 20
+
     def __init__(self, cache, path, filename):
         super().__init__(path, media_type="application/zip", filename=filename,
                          headers={TRANSFER_HEADER: "1", "etag": f'"{path.stem}"'})

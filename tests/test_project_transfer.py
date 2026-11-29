@@ -1667,8 +1667,8 @@ def test_http_retry_range_resume_skip_fastpath_and_parallel_ordering(tmp_path: P
 
         # Stage 0 resumed via Range header, and _EXPORT_CACHE built Stage 0's archive only ONCE.
         stage0_ranges = [rng for _k, pid, rng in export_requests if pid == "Stage 0"]
-        assert stage0_ranges[0] is None
-        assert stage0_ranges[1] is not None and stage0_ranges[1].startswith("bytes=")
+        assert stage0_ranges[0] == "bytes=0-2097151"
+        assert stage0_ranges[1] is not None and stage0_ranges[1].endswith("-")
         assert export_builds.count(("soundstage", "Stage 0")) == 1
 
         # Editing Stage 0 invalidates the export cache stamp and builds a fresh archive.
@@ -2040,6 +2040,59 @@ def test_workshop_to_gpu_studio_and_back_incremental_sync_all_four_kinds(tmp_pat
         assert ws_store.storyboard(None, board_id)["scenes"][0]["prompt"] != "Accidental local edit"
 
 
+@pytest.mark.parametrize("kind", ["soundstage", "storyboard", "dubbing", "remake"])
+@pytest.mark.parametrize("reject_range", [False, True])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_archive_parallel_ranges(tmp_path: Path, monkeypatch, kind, reject_range, method):
+    from h3_app import project_transfer as transfer
+
+    monkeypatch.setattr(transfer, "_ARCHIVE_FIRST_RANGE_BYTES", 1024)
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("session/audio.wav", os.urandom(8192))
+    data = buffer.getvalue()
+    workers = threading.Barrier(3, timeout=5)
+    resumes = []
+
+    def serve(request):
+        assert request.method == method
+        if method == "GET":
+            assert request.url.path == "/api/projects/transfer/export"
+            expected = {"kind": kind, "id": "test"}
+            if kind == "storyboard":
+                expected["storyboard_takes"] = "none"
+            assert dict(request.url.params) == expected
+        assert request.headers["accept-encoding"] == "identity"
+        start, end = request.headers["range"].removeprefix("bytes=").split("-")
+        first = int(start)
+        last = int(end) if end else len(data) - 1
+        if first:
+            assert request.headers["if-range"] == '"archive"'
+            if end:
+                workers.wait()
+                if reject_range and first == 1024:
+                    return httpx.Response(200, content=data)
+            else:
+                resumes.append(first)
+        return httpx.Response(206, content=data[first:last + 1], headers={
+            "etag": '"archive"', "content-range": f"bytes {first}-{last}/{len(data)}",
+        })
+
+    path = tmp_path / "transfer.zip"
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        if method == "GET":
+            assert transfer._download_project_archive(
+                client, "http://source", kind, "test", path, storyboard_takes="none",
+            ) == path
+        else:
+            assert transfer._stream_archive_with_resume(
+                client, "http://source", method=method, endpoint="/delta", kind=kind,
+                project_id="test", archive_path=path, allow_delta_responses=True,
+            ) == ("archive", path)
+    assert path.read_bytes() == data
+    assert resumes == ([1024] if reject_range else [])
+
+
 def test_delta_range_resume_legacy_server_fallback_and_missing_donor_recovery(tmp_path: Path, monkeypatch):
     from fastapi.responses import PlainTextResponse, StreamingResponse
 
@@ -2107,7 +2160,8 @@ def test_delta_range_resume_legacy_server_fallback_and_missing_donor_recovery(tm
                     media_type="application/zip",
                 )
         response = await call_next(request)
-        if request.url.path.endswith("/delta") and request.headers.get("range"):
+        request_range = request.headers.get("range")
+        if request.url.path.endswith("/delta") and request_range and request_range.endswith("-"):
             resumed_responses.append(response.status_code)
         return response
 
@@ -2129,8 +2183,8 @@ def test_delta_range_resume_legacy_server_fallback_and_missing_donor_recovery(tm
         )
         assert res1[0]["status"] == "overwritten"
         assert res1[0]["incremental"] is True
-        assert delta_ranges[0] is None
-        assert delta_ranges[1] is not None and delta_ranges[1].startswith("bytes=")
+        assert delta_ranges[0] == "bytes=0-2097151"
+        assert delta_ranges[1] is not None and delta_ranges[1].endswith("-")
         assert export_hits == 1  # Never fell back to full /export
 
         assert resumed_responses == [206]

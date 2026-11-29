@@ -72,6 +72,7 @@ _STORYBOARD_LIST_MEDIA_KEYS = ("ref_images", "ref_videos", "ref_audios")
 _SYMLINK_MODE = 0o120000
 _FILE_TYPE_MASK = 0o170000
 _IO_CHUNK_BYTES = 4 << 20
+_ARCHIVE_FIRST_RANGE_BYTES = 2 << 20
 _HTTP_MAX_ATTEMPTS = 4
 _MAX_PARALLEL_DOWNLOADS = 3
 _MEDIA_PREPARE_WORKERS = 4
@@ -3961,6 +3962,55 @@ def _parse_content_range_start(header_value: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _download_archive_tail(
+    client: httpx.Client,
+    url: str,
+    headers: Mapping[str, str],
+    archive_path: Path,
+    etag: str,
+    start: int,
+    total: int,
+    on_bytes: Callable[[int, int], None] | None,
+    *,
+    method: str,
+    params: Mapping[str, str] | None,
+    json_body: Mapping[str, Any] | None,
+) -> None:
+    """Write disjoint ranges of one immutable archive, keeping its contiguous prefix for retry."""
+    remaining = total - start
+    workers = min(_MAX_PARALLEL_DOWNLOADS, (remaining + _ARCHIVE_FIRST_RANGE_BYTES - 1) // _ARCHIVE_FIRST_RANGE_BYTES)
+    span = (total - start + workers - 1) // workers
+    done = start
+    lock = threading.Lock()
+
+    def fetch(first: int, last: int) -> None:
+        nonlocal done
+        range_headers = {**headers, "Range": f"bytes={first}-{last}", "If-Range": etag}
+        with client.stream(method, url, params=params, json=json_body, headers=range_headers) as response:
+            if (response.status_code != 206 or response.headers.get("etag") != etag
+                    or response.headers.get("content-range") != f"bytes {first}-{last}/{total}"
+                    or response.headers.get("content-encoding", "identity") != "identity"):
+                raise ValueError("Remote archive range changed or is unavailable")
+            with archive_path.open("r+b") as handle:
+                handle.seek(first)
+                for chunk in response.iter_bytes(chunk_size=256 << 10):
+                    if handle.tell() + len(chunk) > last + 1:
+                        raise ValueError("Oversized archive range")
+                    handle.write(chunk)
+                    if on_bytes:
+                        with lock:
+                            done += len(chunk)
+                            on_bytes(done, total)
+                if handle.tell() != last + 1:
+                    raise ValueError("Incomplete archive range")
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-archive-range") as pool:
+        futures = [pool.submit(fetch, first, min(first + span, total) - 1)
+                   for first in range(start, total, span)]
+        for future in futures:
+            future.result()
+
+
 def _stream_archive_with_resume(
     client: httpx.Client,
     normalized_url: str,
@@ -3977,7 +4027,7 @@ def _stream_archive_with_resume(
     allow_delta_responses: bool = False,
 ) -> tuple[str, Path | dict[str, Any] | None]:
     """Stream an exported or delta archive with transient retry and HTTP Range resume."""
-    base_headers = dict(headers or {})
+    base_headers = {**(headers or {}), "Accept-Encoding": "identity"}
     downloaded = 0
     total_bytes = 0
     etag: str | None = None
@@ -3986,6 +4036,10 @@ def _stream_archive_with_resume(
 
     for attempt in range(_HTTP_MAX_ATTEMPTS):
         req_headers = dict(base_headers)
+        first_range = attempt == 0
+        split_tail = False
+        if first_range:
+            req_headers["Range"] = f"bytes=0-{_ARCHIVE_FIRST_RANGE_BYTES - 1}"
         if downloaded > 0 and archive_path.is_file():
             req_headers["Range"] = f"bytes={downloaded}-"
             if etag:
@@ -4003,7 +4057,7 @@ def _stream_archive_with_resume(
                 if allow_delta_responses and status in (404, 405) and TRANSFER_HEADER.lower() not in response.headers:
                     response.read()
                     return "unsupported", None
-                if status == 416 and downloaded > 0:
+                if status == 416 and (first_range or downloaded > 0):
                     archive_path.unlink(missing_ok=True)
                     downloaded = 0
                     total_bytes = 0
@@ -4050,6 +4104,18 @@ def _stream_archive_with_resume(
                     except ValueError:
                         total_bytes = 0
 
+                if first_range and status == 206:
+                    extent = re.fullmatch(r"bytes 0-(\d+)/(\d+)", response.headers.get("content-range", ""))
+                    if not extent:
+                        continue
+                    end, total_bytes = map(int, extent.groups())
+                    if end != min(_ARCHIVE_FIRST_RANGE_BYTES, total_bytes) - 1:
+                        continue
+                    if end + 1 < total_bytes:
+                        if not response.headers.get("etag") or response.headers.get("content-encoding", "identity") != "identity":
+                            continue
+                        split_tail = True
+
                 with archive_path.open(mode, buffering=_IO_CHUNK_BYTES) as handle:
                     for chunk in response.iter_bytes():
                         if not chunk:
@@ -4058,6 +4124,19 @@ def _stream_archive_with_resume(
                         downloaded += len(chunk)
                         if on_bytes is not None:
                             on_bytes(downloaded, total_bytes)
+
+            if split_tail and etag and downloaded == _ARCHIVE_FIRST_RANGE_BYTES:
+                try:
+                    _download_archive_tail(
+                        client, f"{normalized_url}{endpoint}", base_headers,
+                        archive_path, etag, downloaded, total_bytes, on_bytes,
+                        method=method, params=params, json_body=json_body,
+                    )
+                except (ValueError, httpx.RequestError):
+                    with archive_path.open("r+b") as handle:
+                        handle.truncate(downloaded)
+                    continue
+                downloaded = total_bytes
 
             if total_bytes > 0 and downloaded < total_bytes:
                 if attempt + 1 < _HTTP_MAX_ATTEMPTS:
