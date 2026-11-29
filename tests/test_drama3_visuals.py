@@ -689,3 +689,48 @@ class IllustratedMixTests(unittest.TestCase):
         effects_req = json.loads(effect_enhancement.request_text([], "rev-1"))
         self.assertIn("metric depth", effects_req["application_modes"]["behind"])
         self.assertIn("Depth-occluded", effects_req["presets"]["sunbeams"]["description"])
+
+    def test_plan_shots_retries_once_on_validation_error_and_normalizes_transition_and_null_effects(self):
+        settings = {"duration": 10, "chunks": [{"name": "Ana", "text": "Wait here.", "start": 0, "end": 5}]}
+        runtime = SimpleNamespace(prompt_systems={"Drama 3 visuals": Path("prompts/prompt_drama3_visuals.txt")})
+        bad_reply = json.dumps({"shots": [{"cue": 0, "offset": 0, "transition": "cut", "beat": "Only one", "prompt": "Ana"}]})
+        good_reply = json.dumps({
+            "shots": [
+                {"cue": 0, "offset": 0, "transition": "Cut", "effects": None, "beat": "Wait", "prompt": "Ana waits."},
+                {"cue": 0, "offset": 0.5, "transition": "Dissolve", "effects": ["push_in"], "beat": "Turn", "prompt": "Ana turns."},
+            ]
+        })
+        seen_contexts = []
+
+        def fake_writer(**kwargs):
+            seen_contexts.append((kwargs.get("context"), kwargs.get("temperature")))
+            return (bad_reply, "ok") if len(seen_contexts) == 1 else (good_reply, "ok")
+
+        with patch("h3_app.drama3.visual_plan.write_prompt", side_effect=fake_writer):
+            _, shots = plan_shots(settings, 2, "model", "", "Gemini", "", "", "", runtime=runtime)
+        self.assertEqual(len(seen_contexts), 2)
+        self.assertEqual(seen_contexts[0], ("", 0.3))
+        self.assertIn("fewer than the minimum of 2", seen_contexts[1][0])
+        self.assertEqual(len(shots), 2)
+        self.assertEqual([s.dissolve for s in shots], [False, True])
+
+    def test_serial_illustrate_handles_none_gaps_and_hosted_match_preserves_aspect(self):
+        from h3_ui.drama3.visuals import character_match_request
+
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ("s1", "s2")
+            out = dict(zip(names, (png(tmp, n) for n in names)))
+            shots = [Shot(0, FPS, False, "A"), Shot(FPS, FPS, False, "B")]
+            finished = {"portraits": {}, "shots": [None, out["s2"]]}
+            controller = Mock()
+            controller.generate.side_effect = [[([out["s1"]], "Complete")]]
+            images, _, _ = drain(illustrate_shots(controller, "qwen", shots, {}, False, finished, {}))
+            self.assertEqual(images, [out["s1"], out["s2"]])
+            controller.generate.assert_called_once()
+
+            _, _, gpt_opts = character_match_request("gpt_image", out["s1"], {"mara": out["s2"]},
+                                                     Shot(0, FPS, False, "A"), {"gpt_image__match_first_aspect": False})
+            self.assertTrue(gpt_opts["gpt_image__match_first_aspect"])
+            _, _, mai_opts = character_match_request("mai_image", out["s1"], {"mara": out["s2"]},
+                                                     Shot(0, FPS, False, "A"), {"mai_image__match_first_aspect": False})
+            self.assertTrue(mai_opts["mai_image__match_first_aspect"])

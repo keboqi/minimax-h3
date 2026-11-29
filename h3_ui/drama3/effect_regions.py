@@ -166,11 +166,12 @@ def _same_mask(first, second):
 
 
 def _valid_mask(mask, total_pixels, filter_full_frame):
-    box = mask.point(lambda n: 255 if n >= 128 else 0).getbbox()
+    binary = mask.point(lambda n: 255 if n >= 128 else 0)
+    box = binary.getbbox()
     if not box:
         return None
-    area = (box[2] - box[0]) * (box[3] - box[1])
-    if area < total_pixels * 0.0005 or (filter_full_frame and area >= total_pixels * 0.96):
+    fg_pixels = binary.histogram()[255]
+    if fg_pixels < total_pixels * 0.0005 or (filter_full_frame and fg_pixels >= total_pixels * 0.96):
         return None
     return box
 
@@ -386,28 +387,36 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
         if pbox:
             return combined, _norm_box(pbox, width, height)
 
-    def score_candidate(mask, nbox, *, source_bonus: float) -> float:
+    def score_candidate(mask, nbox, *, source_bonus: float) -> tuple[float, bool]:
         score = source_bonus
+        matched = not include and hint_box is None
         if include:
-            score += 2.0 * _mask_point_hits(mask, include, width, height)
+            hits = _mask_point_hits(mask, include, width, height)
+            score += 2.0 * hits
+            if hits > 0.0:
+                matched = True
         if exclude:
             score -= 2.0 * _mask_point_hits(mask, exclude, width, height)
         if hint_box is not None:
-            score += 1.5 * _box_iou(nbox, hint_box) + 0.5 * _box_containment(nbox, hint_box)
-        return score
+            iou = _box_iou(nbox, hint_box)
+            contain = _box_containment(nbox, hint_box)
+            score += 1.5 * iou + 0.5 * contain
+            if iou >= 0.05 or contain >= 0.2:
+                matched = True
+        return score, matched
 
     scored = [
-        (score_candidate(mask, nbox, source_bonus=0.25), mask, nbox)
+        (*score_candidate(mask, nbox, source_bonus=0.25), mask, nbox)
         for mask, nbox in valid_text
     ] + [
-        (score_candidate(mask, nbox, source_bonus=0.0), mask, nbox)
+        (*score_candidate(mask, nbox, source_bonus=0.0), mask, nbox)
         for mask, nbox in valid_point
     ]
     if not scored:
         return None
     scored.sort(key=lambda entry: entry[0], reverse=True)
-    best_score, best_mask, best_box = scored[0]
-    if (include or hint_box is not None) and best_score < -0.5:
+    best_score, best_matched, best_mask, best_box = scored[0]
+    if (include or hint_box is not None) and (best_score < -0.5 or not best_matched):
         return None
     return best_mask, best_box
 

@@ -685,4 +685,17 @@ test("video action bar reports accurate titles for effects enhancement runs and 
   assert.ok(source.includes('refine_effect_mask: "Mask update stopped"'));
 });
 
+test("WebGPU dissolve avoids borrowing incoming depth for outgoing shot and preserves non-layered effects", async () => {
+  const {readFileSync} = await import("node:fs");
+  const webgpu = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const effects = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
+  assert.ok(!webgpu.includes("scene?.backDepthImage ?? scene?.depthImage"));
+  assert.ok(!webgpu.includes("scene.backDepthImage ?? scene.depthImage"));
+  assert.ok(!webgpu.includes("scene?.backDepthMeta ?? scene?.depthMeta"));
+  assert.ok(!webgpu.includes("scene.backDepthMeta ?? scene.depthMeta"));
+  assert.ok(webgpu.includes("const maskScale = Math.min(1, 1280 / Math.max(first.naturalWidth, first.naturalHeight))"));
+  assert.ok(effects.includes("scene?.layers ?? fullFrame(effects)"));
+  assert.ok(effects.includes("scene?.backLayers ?? fullFrame(scene?.backEffects)"));
+});
+
 

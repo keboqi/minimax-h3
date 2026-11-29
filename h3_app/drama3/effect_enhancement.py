@@ -173,27 +173,32 @@ def copy_shot_prompt(shot, token, runtime, *, can_add_regions=True, user_directi
     return f"{read_system_prompt(shot_prompt_path(runtime), 'Sound Stage shot effects')}\n\n{body}"
 
 
-def _invoke_writer(request, writer, system_path, target, *, media_values=()):
+def _invoke_writer(request, writer, system_path, target, *, media_values=(), context=""):
     model, gemini_key, backend, openai_key, openai_model, openai_url = writer
     reply, status = write_prompt(
         prompt=request, request_text=request, model=model, temporary_api_key=gemini_key,
         backend=backend, openai_api_key=openai_key, openai_model=openai_model,
         openai_base_url=openai_url, target=target, system_path=system_path,
-        media_values=list(media_values), context="", temperature=0.3,
+        media_values=list(media_values), context=context, temperature=0.3,
     )
     if status.startswith("Prompt enhancement failed"):
         raise H3Error(status)
     return reply
 
 
-def generate_reply(shots, token, writer, runtime):
-    return _invoke_writer(request_text(shots, token), writer, prompt_path(runtime), "Sound Stage effects")
+def generate_reply(shots, token, writer, runtime, *, context=""):
+    return _invoke_writer(
+        request_text(shots, token), writer, prompt_path(runtime), "Sound Stage effects", context=context
+    )
 
 
-def generate_shot_reply(shot, token, writer, runtime, *, media_values=(), can_add_regions=True, user_direction=""):
+def generate_shot_reply(
+    shot, token, writer, runtime, *, media_values=(), can_add_regions=True, user_direction="", context=""
+):
     request = shot_request_text(shot, token, can_add_regions=can_add_regions, user_direction=user_direction)
     return _invoke_writer(
-        request, writer, shot_prompt_path(runtime), "Sound Stage shot effects", media_values=media_values
+        request, writer, shot_prompt_path(runtime), "Sound Stage shot effects",
+        media_values=media_values, context=context,
     )
 
 
@@ -286,11 +291,11 @@ def check_new_regions(value, existing_ids, *, max_new=MAX_NEW_REGIONS):
     return cleaned
 
 
-def check_shot_reply(reply, shot, token):
+def check_shot_reply(reply, shot, token, *, verify_revision=True):
     parsed = _reply_json(reply)
     if not isinstance(parsed, dict):
         raise H3Error("The shot effects reply must be a JSON object.")
-    if parsed.get("revision") != token:
+    if verify_revision and parsed.get("revision") != token:
         raise H3Error("This reply is for an older effects prompt. Copy the current prompt and try again.")
     shot_id = shot["shot_id"]
     if isinstance(parsed.get("shots"), list):
@@ -393,11 +398,11 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
     )
 
 
-def check_reply(reply, shots, token):
+def check_reply(reply, shots, token, *, verify_revision=True):
     parsed = _reply_json(reply)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("shots"), list):
         raise H3Error("The effects reply must be a JSON object with a shots list.")
-    if parsed.get("revision") != token:
+    if verify_revision and parsed.get("revision") != token:
         raise H3Error("This reply is for an older effects prompt. Copy the current prompt and try again.")
     by_id = {}
     for item in parsed["shots"]:

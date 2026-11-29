@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from h3_app.drama3.visuals import FPS
 from h3_app.errors import H3Error
+from h3_app.jobs import check_cancelled
 from .effect_depth import DEPTH_FOLDER
 from .effect_regions import MASK_FOLDER
 
@@ -145,6 +146,7 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 page.evaluate("scene => window.prepareStage(scene)", {"shots": timeline, "sounds": sounds})
                 stream = folder / "stage-frames.mjpeg"
                 for start in range(0, total_frames, BATCH_FRAMES):
+                    check_cancelled()
                     end = min(total_frames, start + BATCH_FRAMES)
                     if progress:
                         progress(start, total_frames)

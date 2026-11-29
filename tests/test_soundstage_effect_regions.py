@@ -347,3 +347,29 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             with Image.open(vis_out) as vis_img:
                 self.assertEqual(vis_img.size, (64, 38))
                 self.assertEqual(vis_img.mode, "RGB")
+
+    def test_valid_mask_uses_pixel_coverage_and_rejects_unmatched_stray_text_mask(self):
+        # Diagonal bar spans corners (bbox = 100% of frame) but only ~12% actual pixels -> valid!
+        diag = Image.new("L", (100, 100), 0)
+        ImageDraw.Draw(diag).line((0, 0, 99, 99), fill=255, width=10)
+        self.assertIsNotNone(effect_regions._valid_mask(diag, 100 * 100, True))
+
+        # Two tiny corner speckles have a 100% bbox but only 2 pixels (< 0.05% coverage) -> rejected!
+        speckles = Image.new("L", (100, 100), 0)
+        speckles.putpixel((0, 0), 255)
+        speckles.putpixel((99, 99), 255)
+        self.assertIsNone(effect_regions._valid_mask(speckles, 100 * 100, True))
+
+        # A stray text mask that misses every include point and has zero overlap with hint_box -> rejected!
+        stray = Image.new("L", (100, 100), 0)
+        ImageDraw.Draw(stray).rectangle((0, 0, 20, 20), fill=255)
+        req = {
+            "id": "new_1",
+            "label": "lantern",
+            "prompt": "lantern",
+            "box": [0.7, 0.7, 0.95, 0.95],
+            "include": [[0.8, 0.8], [0.85, 0.85]],
+            "exclude": [],
+            "merge": False,
+        }
+        self.assertIsNone(effect_regions._select_best_new_mask([stray], [], req, 100, 100))

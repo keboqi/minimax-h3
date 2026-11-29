@@ -173,10 +173,13 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
     intervals = pairwise(_frame_boundaries(rows, duration))
     shots = []
     for i, (row, (first, end)) in enumerate(zip(rows, intervals, strict=True), 1):
-        check_effects(row.get("effects", []))
+        raw_effects = row.get("effects")
+        check_effects([] if raw_effects is None else raw_effects)
         if not all(_text(row.get(key)) for key in ("prompt", "beat")):
             raise H3Error(f"Shot {i} is missing its beat or image prompt.")
-        if row.get("transition") not in ("cut", "dissolve"):
+        raw_transition = row.get("transition")
+        transition = raw_transition.strip().lower() if isinstance(raw_transition, str) else raw_transition
+        if transition not in ("cut", "dissolve"):
             raise H3Error(f"Shot {i} has an unknown transition.")
         scene, mentioned = expand_prompt(row["prompt"].strip(), known)
         # Older plans listed references separately instead of mentioning them.
@@ -194,7 +197,7 @@ def compile_plan(plan, duration, art_direction, limit, *, orientation="landscape
                                           f"Art style: {art_style}" if art_style else None, art_direction,
                                           scene]))
         frames = end - first
-        dissolve = first > 0 and frames > 1 and row["transition"] == "dissolve"
+        dissolve = first > 0 and frames > 1 and transition == "dissolve"
         shots.append(Shot(first, frames, dissolve, prompt, row["beat"], references, tagged, row.get("id", "")))
     return shots
 
@@ -338,11 +341,22 @@ def plan_shots(settings, minimum, model, temporary_api_key, backend, openai_api_
                openai_base_url, *, runtime):
     """Plan at least ``minimum`` shots; the writer adds more wherever the story needs them."""
     request = plan_request(settings, minimum)
-    reply, status = write_prompt(prompt=request, request_text=request, model=model,
-                                 temporary_api_key=temporary_api_key, backend=backend,
-                                 openai_api_key=openai_api_key, openai_model=openai_model,
-                                 openai_base_url=openai_base_url, target="Sound Stage shot plan",
-                                 system_path=runtime.prompt_systems["Drama 3 visuals"], media_values=[], context="")
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
-    return check_plan_reply(reply, settings, minimum)
+    context = ""
+    for attempt in range(2):
+        reply, status = write_prompt(prompt=request, request_text=request, model=model,
+                                     temporary_api_key=temporary_api_key, backend=backend,
+                                     openai_api_key=openai_api_key, openai_model=openai_model,
+                                     openai_base_url=openai_base_url, target="Sound Stage shot plan",
+                                     system_path=runtime.prompt_systems["Drama 3 visuals"], media_values=[],
+                                     context=context, temperature=0.3)
+        if status.startswith("Prompt enhancement failed"):
+            raise H3Error(status)
+        try:
+            return check_plan_reply(reply, settings, minimum)
+        except H3Error as exc:
+            if attempt > 0:
+                raise
+            context = (
+                f"Your previous JSON shot plan failed validation: {exc}\n"
+                "Return one complete, valid JSON object fixing this error."
+            )

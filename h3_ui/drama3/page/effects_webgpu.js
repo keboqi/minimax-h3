@@ -1470,8 +1470,9 @@ function syncMaskTexture(hostDoc, maskImages, feather, maskUrls) {
   const readyMasks = (maskImages || []).filter((img) => readyStill(img));
   if (!readyMasks.length || (maskUrls?.length && readyMasks.length !== maskUrls.length)) return null;
   const first = readyMasks[0];
-  const mw = Math.min(1280, first.naturalWidth);
-  const mh = Math.min(1280, first.naturalHeight);
+  const maskScale = Math.min(1, 1280 / Math.max(first.naturalWidth, first.naturalHeight));
+  const mw = Math.max(1, Math.round(first.naturalWidth * maskScale));
+  const mh = Math.max(1, Math.round(first.naturalHeight * maskScale));
   const fVal = feather ?? 1;
   const urlKey = maskUrls?.length ? maskUrls.join("|") : readyMasks.map((m) => m.currentSrc || m.src).join("|");
   const key = `${urlKey}@${fVal}@${mw}x${mh}`;
@@ -1714,11 +1715,11 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   const backSrc = readyStill(scene?.stillBack);
   const frontSrc = fading && readyStill(scene.stillFront);
 
-  const depthBackImg = fading ? (scene?.backDepthImage ?? scene?.depthImage) : scene?.depthImage;
+  const depthBackImg = fading ? (scene?.backDepthImage ?? null) : scene?.depthImage;
   const depthFrontImg = fading ? scene?.depthImage : null;
   const depthBackSrc = readyStill(depthBackImg);
   const depthFrontSrc = readyStill(depthFrontImg);
-  const depthBackMeta = fading ? (scene?.backDepthMeta ?? scene?.depthMeta) : scene?.depthMeta;
+  const depthBackMeta = fading ? (scene?.backDepthMeta ?? null) : scene?.depthMeta;
   const depthFrontMeta = fading ? scene?.depthMeta : null;
   const hasBackDepth = Boolean(depthBackSrc && depthBackMeta && (depthBackMeta.depth_strength ?? 1) > 0.01);
   const hasFrontDepth = Boolean(depthFrontSrc && depthFrontMeta && (depthFrontMeta.depth_strength ?? 1) > 0.01);
@@ -1861,20 +1862,23 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const frontSrc = fading && readyStill(scene?.stillFront);
   if (!backSrc || (fading && !frontSrc)) return false;
 
+  const backDepthImg = fading ? (scene.backDepthImage ?? null) : scene.depthImage;
+  const backDepthMeta = fading ? (scene.backDepthMeta ?? null) : scene.depthMeta;
+  const hasBackDepth = Boolean(backDepthMeta && (backDepthMeta.depth_strength ?? 1) > 0.01 && readyStill(backDepthImg));
+  const fDepthSrc = fading ? readyStill(scene.depthImage) : null;
+  const hasFrontDepth = Boolean(fading && scene.depthMeta && (scene.depthMeta.depth_strength ?? 1) > 0.01 && fDepthSrc);
+
   let stillBack, stillFront = null, backDepth = null, frontDepth = null;
   try {
     stillBack = syncStillTexture("back", scene.stillBack, backSrc);
     if (!stillBack) return false;
-    const backDepthImg = fading ? (scene.backDepthImage ?? scene.depthImage) : scene.depthImage;
-    const backDepthMeta = fading ? (scene.backDepthMeta ?? scene.depthMeta) : scene.depthMeta;
-    if (backDepthMeta && readyStill(backDepthImg)) {
+    if (hasBackDepth) {
       backDepth = syncDepthTexture("backDepth", backDepthImg, readyStill(backDepthImg));
     }
     if (fading) {
       stillFront = frontSrc === backSrc ? stillBack : syncStillTexture("front", scene.stillFront, frontSrc);
       if (!stillFront) return false;
-      const fDepthSrc = readyStill(scene.depthImage);
-      if (scene.depthMeta && fDepthSrc) {
+      if (hasFrontDepth) {
         frontDepth = fDepthSrc === readyStill(backDepthImg) && backDepth
           ? backDepth
           : syncDepthTexture("frontDepth", scene.depthImage, fDepthSrc);
@@ -1970,7 +1974,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const backCueT = fading ? Math.max(0, scene.backCueElapsed ?? backT) : Math.max(0, scene?.cueElapsed ?? seconds);
   const backLightCueT = fading ? (scene.backLightningCueElapsed ?? -1) : (scene?.lightningCueElapsed ?? -1);
   const backSeed = fading ? (scene.backShotIndex ?? 0) : (scene?.shotIndex ?? 0);
-  const backMeta = fading ? (scene.backDepthMeta ?? scene.depthMeta) : scene?.depthMeta;
+  const backMeta = fading ? (scene.backDepthMeta ?? null) : scene?.depthMeta;
 
   const finalBackView = scheduleShot("back", stillBack, backDepth, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers);
   if (!finalBackView) return false;

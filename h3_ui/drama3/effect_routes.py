@@ -218,7 +218,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                     )
                     if reply is None:
                         return
-                    decisions.extend(effect_enhancement.check_reply(reply, batch, token))
+                    decisions.extend(effect_enhancement.check_reply(reply, batch, token, verify_revision=False))
                 with runs.lock:
                     if not run.stop_requested:
                         store_effect_proposal(name, include_manual, decisions=decisions, expected=token)
@@ -433,29 +433,47 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             )
             run.status = f"Enhancing shot {cur_item['index'] + 1} effects with {model_label}…"
             pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-shot-effects-writer")
+            decision = None
             try:
                 with TemporaryDirectory() as scratch:
                     media_values = effects_pass.shot_media_inputs(cur_folder, cur_item, scratch)
-                    reply = await_writer_reply(
-                        pool,
-                        run,
-                        effect_enhancement.generate_shot_reply,
-                        shot_input,
-                        token,
-                        writer,
-                        runtime,
-                        timeout_message="The shot effects writer timed out. Try again or paste a reply.",
-                        media_values=media_values,
-                        can_add_regions=can_add,
-                        user_direction=direction,
-                    )
+                    retry_context = ""
+                    for attempt in range(2):
+                        reply = await_writer_reply(
+                            pool,
+                            run,
+                            effect_enhancement.generate_shot_reply,
+                            shot_input,
+                            token,
+                            writer,
+                            runtime,
+                            timeout_message="The shot effects writer timed out. Try again or paste a reply.",
+                            media_values=media_values,
+                            can_add_regions=can_add,
+                            user_direction=direction,
+                            context=retry_context,
+                        )
+                        if run.stop_requested or reply is None:
+                            return
+                        try:
+                            decision = effect_enhancement.check_shot_reply(
+                                reply, shot_input, token, verify_revision=False
+                            )
+                            break
+                        except H3Error as exc:
+                            if attempt > 0 or run.stop_requested:
+                                raise
+                            retry_context = (
+                                f"Your previous JSON reply failed validation: {exc}\n"
+                                "Return one valid JSON object fixing this error."
+                            )
+                            run.status = f"Retrying shot {cur_item['index'] + 1} effects with {model_label}…"
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)
 
-            if run.stop_requested or reply is None:
+            if run.stop_requested or decision is None:
                 return
 
-            decision = effect_enhancement.check_shot_reply(reply, shot_input, token)
             id_map, warnings = materialize_new_shot_regions(
                 run, owner, session, name, body, cur_folder, cur_item, decision["new_regions"], runtime
             )
@@ -587,7 +605,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
     @app.post(f"{api}/project/video/effects/region", include_in_schema=False)
     @guarded
     def add_effect_region(name: str, request: Request, body: dict = Body(...)):
-        if not gpu:
+        if not has_gpu():
             raise H3Error("Open Sound Stage on the GPU server to add a segment.")
         owner, session = owner_of(request), session_of(request)
         folder, items, _ = effect_inputs(name)

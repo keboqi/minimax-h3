@@ -176,6 +176,10 @@ def character_match_request(engine, scene, portraits, shot, captured):
         options.update(qwen__edit_size=QWEN_EDIT_SIZE_MATCH, qwen__reference_resolution=0,
                        qwen__output_resolution_1k=None, qwen__output_resolution_2k=None,
                        qwen__prompt_enhancer="Off")
+    elif engine == "gpt_image":
+        options["gpt_image__match_first_aspect"] = True
+    elif engine in HOSTED_IMAGE_PROVIDERS:
+        options[f"{engine}__match_first_aspect"] = True
     return "\n".join(lines), [scene, *portraits.values()], options
 
 
@@ -288,7 +292,9 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
     portraits = portraits or {}
     options = dict(captured)
     widescreen(engine, options, orientation)
-    cast = list(dict.fromkeys(key for shot in shots for key in visible_face_references(shot) if key in portraits)) if use_references else []
+    limit = reference_limit(engine, options.get("qwen__turbo_variant", "Off")) if use_references else 0
+    slots = max(0, limit - 1)
+    cast = list(dict.fromkeys(key for shot in shots for key in visible_face_references(shot) if key in portraits)) if slots else []
     missing = [key for key in cast if not drawn.get(key) or not Path(drawn[key]).is_file()]
 
     def portrait_task(key):
@@ -298,11 +304,12 @@ def illustrate_shots(controller, engine, shots, captured, use_references, finish
                                        f"Portrait · {key}"))
         return task
 
-    for index, complete, value in _parallel_images([portrait_task(key) for key in missing], options):
-        if complete:
-            drawn[missing[index]] = value
-        else:
-            yield value
+    if missing:
+        for index, complete, value in _parallel_images([portrait_task(key) for key in missing], options):
+            if complete:
+                drawn[missing[index]] = value
+            else:
+                yield value
 
     def shot_task(index):
         def task(values):
@@ -374,14 +381,12 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
         who = dict(list(who.items())[:slots])
         label = f"Shot {index + 1} of {len(shots)}"
         details = {}
-        if index < len(done) and Path(done[index]).is_file():
+        if index < len(done) and done[index] and Path(done[index]).is_file():
             path = done[index]
             details = shot_details.get(index, {})
             yield gr.skip(), f"{label} · Reused from the interrupted export"
         else:
-            del done[index:]
-            for old in [i for i in shot_details if i >= index]:
-                del shot_details[old]
+            shot_details.pop(index, None)
             yield gr.skip(), label
             path = yield from _stream(controller.generate(engine, "Text to image", shot.prompt, [], captured), label)
             if who:
@@ -395,7 +400,9 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
                 if snapshot:
                     details["matching"].update(job_id=snapshot.get("job_id"),
                                                effective_settings=snapshot.get("settings", {}))
-            done.append(path)
+            while len(done) <= index:
+                done.append(None)
+            done[index] = path
             shot_details[index] = details
         images.append(path)
         shot_records.append({"first_frame": shot.first, "frames": shot.frames, "dissolve": shot.dissolve,

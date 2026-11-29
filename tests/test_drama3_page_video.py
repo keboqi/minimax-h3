@@ -1755,6 +1755,45 @@ class Drama3PageVideoTests(unittest.TestCase):
         self.assertEqual(len(fallback["effects"]), 2)
         self.assertTrue(any("Skipped" in w for w in fallback["warnings"]))
 
+        # 3. CPU-only env also blocks point-based add_effect_region even when gpu=True was passed.
+        with patch.dict(os.environ, {h3_gpu.CPU_ONLY_ENV: "1"}):
+            resp = self.client.post(
+                f"{API}/project/video/effects/region", params=NAME,
+                json={"shot_id": shot0["shot_id"], "image": shot0["image"], "include": [[0.5, 0.5]]},
+            )
+            self.assertEqual(resp.status_code, 400)
+
+        # 4. Automated single-shot enhancement retries once on a validation error and tolerates a
+        #    garbled revision echo (server already verifies state before committing).
+        attempts = []
+
+        def retry_writer(**kwargs):
+            attempts.append(kwargs.get("context"))
+            if len(attempts) == 1:
+                return ("not valid json", "ok")
+            return (json.dumps({
+                "revision": "garbled-hash-from-llm",
+                "shot_id": shot0["shot_id"],
+                "action": "replace",
+                "summary": "Added soft fog.",
+                "effects": [{"preset": "fog", "mode": "full_frame", "intensity": 0.5}],
+            }), "ok")
+
+        with (
+            patch.dict(os.environ, {h3_gpu.CPU_ONLY_ENV: "1"}),
+            patch("h3_app.drama3.effect_enhancement.write_prompt", side_effect=retry_writer),
+        ):
+            self.ok(self.client.post(f"{API}/project/video/effects/shot/generate", params=NAME, json={
+                "shot_id": shot0["shot_id"],
+                "image": shot0["image"],
+            }))
+            self.assertIsNone(self.wait()["error"])
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], "")
+        self.assertIn("failed validation", attempts[1])
+        retried = self.project()["video"]["effect_enhancement"]["shots"][0]["proposal"]
+        self.assertEqual(retried["effects"], [{"preset": "fog", "mode": "full_frame", "intensity": 0.5}])
+
 
 if __name__ == "__main__":
     unittest.main()

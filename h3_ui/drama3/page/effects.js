@@ -612,8 +612,9 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     if (gpuStatus() === "idle" || gpuStatus() === "ready") {
       probeWebGPU(repaintLast);
     }
-    const gpuLayers = attachLayerAssets(scene?.layers);
-    const gpuBackLayers = fading ? attachLayerAssets(scene?.backLayers) : null;
+    const fullFrame = (presets) => (presets || []).map((preset) => ({ preset, mode: "full_frame" }));
+    const gpuLayers = attachLayerAssets(scene?.layers ?? fullFrame(effects));
+    const gpuBackLayers = fading ? attachLayerAssets(scene?.backLayers ?? fullFrame(scene?.backEffects)) : null;
     const gpuScene = {
       ...scene,
       fading,
