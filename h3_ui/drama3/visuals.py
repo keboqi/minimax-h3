@@ -49,7 +49,8 @@ PLAN_TICK = 3  # Seconds between planning status updates.
 PLAN_TIMEOUT = 300  # Seconds before planning gives up on the writer.
 # Widescreen sizes on each model's grid, so stills fill the 1280x720 video without bars.
 _WIDESCREEN = {"qwen": (1664, 928), "h3": (1664, 928), "flux3": (1344, 768),
-               "moss_image": (1344, 768), "fibo2": (1344, 768), "gpt_image": (1920, 1088)}
+               "moss_image": (1344, 768), "fibo2": (1344, 768), "ming_image": (1344, 768),
+               "nemotron_image": (1360, 768), "gpt_image": (1920, 1088)}
 
 
 PORTRAIT_SIZE = 1024

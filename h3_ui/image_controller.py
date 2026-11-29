@@ -21,7 +21,12 @@ from h3_app.hosted_image import (
 )
 from .h3.layout import start_frame_generation_resolution
 
-IMAGE_MODELS = ("h3", "qwen", "flux3", "moss_image", "fibo2", *API_IMAGE_ENGINES)
+IMAGE_MODELS = ("h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image", *API_IMAGE_ENGINES)
+GENERATE_ONLY_IMAGE_MODELS = {
+    "moss_image": "MOSS-Image",
+    "ming_image": "Ming-Image 0.2 Design",
+    "nemotron_image": "Nemotron-Labs-Image 30B",
+}
 GPT_IMAGE_ASPECT_SIZES = dict(zip(("16:9", "9:16"), GPT_IMAGE_SIZES, strict=True))
 
 
@@ -51,7 +56,7 @@ def matched_api_aspect(engine, mode, references, settings):
 
 def image_mode(engine, intent):
     """Generation-only models leave the shared edit draft inactive."""
-    return "Text to image" if engine == "moss_image" else intent
+    return "Text to image" if engine in GENERATE_ONLY_IMAGE_MODELS else intent
 
 
 def reference_limit(engine, variant="Off", h3_backend=H3_IMAGE_OFFICIAL):
@@ -59,7 +64,15 @@ def reference_limit(engine, variant="Off", h3_backend=H3_IMAGE_OFFICIAL):
         return qwen_image21_reference_limit(variant)
     if engine in HOSTED_IMAGE_PROVIDERS:
         return HOSTED_IMAGE_PROVIDERS[engine].max_references
-    return {"h3": 8 if h3_backend == H3_IMAGE_PRUNA else H3_IMAGE_MAX_REFERENCES, "flux3": 10, "moss_image": 0, "fibo2": 4, "gpt_image": GPT_IMAGE_MAX_REFERENCES}[engine]
+    return {
+        "h3": 8 if h3_backend == H3_IMAGE_PRUNA else H3_IMAGE_MAX_REFERENCES,
+        "flux3": 10,
+        "moss_image": 0,
+        "fibo2": 4,
+        "ming_image": 0,
+        "nemotron_image": 0,
+        "gpt_image": GPT_IMAGE_MAX_REFERENCES,
+    }[engine]
 
 
 def reference_tag(engine, index, count, separate=False):
@@ -82,8 +95,8 @@ def draft_issue(engine, mode, prompt, references, variant="Off", fibo_model="Dev
     if mode not in {"Text to image", "Image edit"}:
         return "Choose Generate or Edit."
     editing = mode == "Image edit"
-    if editing and engine == "moss_image":
-        return "MOSS-Image supports generation only. Choose Generate or another model."
+    if editing and engine in GENERATE_ONLY_IMAGE_MODELS:
+        return f"{GENERATE_ONLY_IMAGE_MODELS[engine]} supports generation only. Choose Generate or another model."
     if not editing and engine == "fibo2" and fibo_model == "Edit Turbo":
         return "Fibo Edit Turbo requires Edit mode. Choose Dev to generate from text."
     if engine == "gpt_image":
@@ -189,9 +202,18 @@ GENERATION_OPTIONS = {
         ("height", "height"), ("edit_size", "edit_size"), ("seed", "seed"),
         ("steps", "steps"), ("cfg", "cfg"),
     ),
+    "ming_image": (
+        ("model_choice", "model"), ("text_encoder_choice", "text_encoder"), ("width", "width"),
+        ("height", "height"), ("seed", "seed"), ("steps", "steps"),
+    ),
+    "nemotron_image": (
+        ("model_choice", "model"), ("width", "width"), ("height", "height"), ("seed", "seed"),
+        ("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k"),
+    ),
 }
 GENERATION_METHODS = {"qwen": "generate_qwen_image21", "flux3": "generate_flux3",
-                      "moss_image": "generate_moss_image", "fibo2": "generate_fibo2"}
+                      "moss_image": "generate_moss_image", "fibo2": "generate_fibo2",
+                      "ming_image": "generate_ming_image", "nemotron_image": "generate_nemotron_image"}
 
 
 class ImageGenerationController:
@@ -331,7 +353,7 @@ class ImageGenerationController:
             return generate_ph3_image(H3Request.from_values(values), self.deps.generation_services(),
                                       self.deps.runtime_config())
         options["prompt"] = prompt
-        if engine != "moss_image":
+        if engine not in GENERATE_ONLY_IMAGE_MODELS:
             options["reference_images"] = active_references
         if engine == "qwen":
             options["mode"] = mode

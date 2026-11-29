@@ -73,6 +73,8 @@ _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("FLUX 3", ("flux3_",)),
     ("MOSS-Image", ("moss_image_",)),
     ("Fibo 2.0", ("fibo2_",)),
+    ("Ming-Image 0.2 Design", ("ming_image_",)),
+    ("Nemotron-Labs-Image 30B", ("nemotron_image_",)),
     ("Music 3", ("music3_",)),
     ("YuE2", ("yue2_",)),
     ("SeedVR2", ("seedvr2_",)),

@@ -63,7 +63,7 @@ FALLBACK_GPU_GIB = 95.6
 # Image jobs leave a loaded server awake when the rest of the GPU still gives them
 # image_room_gib (H3_DRAMA3_IMAGE_ROOM_GIB). On the RTX PRO 6000 int4 leaves about
 # 53 GiB and stays loaded; FP8 leaves about 37 GiB and sleeps as before.
-IMAGE_FAMILIES = frozenset({"qwen_image21", "flux3", "moss_image", "fibo2"})
+IMAGE_FAMILIES = frozenset({"qwen_image21", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image"})
 # CUDA contexts of the Omni stage processes, beyond their memory fractions.
 PROCESS_OVERHEAD_GIB = 2.0
 # Drivers that cannot checkpoint CUDA IPC need Omni's stages to exchange

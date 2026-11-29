@@ -729,7 +729,8 @@ class UiContractTests(unittest.TestCase):
         self.assertEqual(
             [self.components[n["id"]]["props"]["label"] for n in children],
             ["MiniMax H3", "Image workspace", "LTX 2.5", "Qwen Image 2.1", "Song", "MiniMax Music 3", "YuE2",
-             "FLUX 3 Image Klein", "MOSS-Image", "Fibo 2.0", "Remake", "Storyboard", "Soundstage", "Dubbing"],
+             "FLUX 3 Image Klein", "MOSS-Image", "Fibo 2.0", "Ming-Image 0.2 Design", "Nemotron-Labs-Image 30B",
+             "Remake", "Storyboard", "Soundstage", "Dubbing"],
         )
         task = next(
             c for c in self.config["components"]
@@ -851,7 +852,7 @@ class UiContractTests(unittest.TestCase):
             for component in self.config["components"]
             if component.get("props", {}).get("label") in labels
         ]
-        self.assertEqual(len(outputs), 9)  # Includes the single H3 image preview.
+        self.assertEqual(len(outputs), 11)  # Includes the single H3 image preview.
         for output in outputs:
             self.assertFalse(output["props"]["interactive"], output["props"]["label"])
 

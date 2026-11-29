@@ -34,6 +34,8 @@ OPTION_FIELDS = {
     "moss_image": ("preset", "turbo_variant", "model", "text_encoder", "vae", "steps", "cfg", "accelerate",
                    "rewrite_mode", "layout"),
     "fibo2": ("model", "precision", "steps", "cfg"),
+    "ming_image": ("model", "text_encoder", "steps"),
+    "nemotron_image": ("model", "temperature", "top_p", "top_k"),
 }
 
 

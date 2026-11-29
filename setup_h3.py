@@ -69,6 +69,8 @@ from h3_requirements import (
     DRAMA3_REF,
     RECAVSR_REPO,
     RECAVSR_REF,
+    NEMOTRON_IMAGE_REPO,
+    NEMOTRON_IMAGE_REF,
     KANDINSKY_VSR_REPO,
     KANDINSKY_VSR_REF,
     COMFY_FRONTEND_VERSION,
@@ -908,6 +910,14 @@ def sync_external_nodes(
         RECAVSR_REPO,
         comfy / "custom_nodes" / "ComfyUI-ReCaVSR",
         ref=RECAVSR_REF,
+        required_paths=("__init__.py", "nodes.py"),
+    )
+
+    # Nemotron-Labs-Image-30B-A3B native ComfyUI nodes (no extra pip dependencies).
+    sync_git_repo(
+        NEMOTRON_IMAGE_REPO,
+        comfy / "custom_nodes" / "ComfyUI-Nemotron-Image",
+        ref=NEMOTRON_IMAGE_REF,
         required_paths=("__init__.py", "nodes.py"),
     )
 

@@ -6,6 +6,11 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Mapping
 
 from h3_gpu import default_flux3_model
+from h3_models import (
+    DEFAULT_MING_IMAGE_MODEL,
+    DEFAULT_MING_IMAGE_TEXT_ENCODER,
+    DEFAULT_NEMOTRON_IMAGE_MODEL,
+)
 
 
 @dataclass(frozen=True)
@@ -53,6 +58,29 @@ class Fibo2Request:
     seed: int = -1
     steps: int = 30
     cfg: float = 5.0
+
+
+@dataclass(frozen=True)
+class MingImageRequest:
+    prompt: str
+    model_choice: str = DEFAULT_MING_IMAGE_MODEL
+    text_encoder_choice: str = DEFAULT_MING_IMAGE_TEXT_ENCODER
+    width: int = 2048
+    height: int = 2048
+    seed: int = -1
+    steps: int = 12
+
+
+@dataclass(frozen=True)
+class NemotronImageRequest:
+    prompt: str
+    model_choice: str = DEFAULT_NEMOTRON_IMAGE_MODEL
+    width: int = 1024
+    height: int = 1024
+    seed: int = -1
+    temperature: float = 0.9
+    top_p: float = 1.0
+    top_k: int = 0
 
 
 @dataclass(frozen=True)

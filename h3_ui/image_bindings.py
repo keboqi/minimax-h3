@@ -15,7 +15,8 @@ from h3_app.h3_image import H3_IMAGE_OFFICIAL
 from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS
 from .engines.controls import QUIET, bind_resolution_presets, resolution_preset_values
 from .image_controller import (
-    IMAGE_MODELS, ImageGenerationController, draft_issue, image_mode, matched_api_aspect, reference_limit, suggest_prompt,
+    GENERATE_ONLY_IMAGE_MODELS, IMAGE_MODELS, ImageGenerationController, draft_issue, image_mode, matched_api_aspect,
+    reference_limit, suggest_prompt,
 )
 from .job_bindings import bind_gpu_action, bind_prompt_action, owned_generation, owned_interrupt
 
@@ -49,8 +50,8 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
     refs.change(lambda paths: "Image edit" if paths else gr.skip(), inputs=refs, outputs=mode, **QUIET)
 
     def use_result(engine, path):
-        if engine == "moss_image":
-            raise gr.Error("MOSS-Image supports generation only. Choose an edit-capable model first.")
+        if engine in GENERATE_ONLY_IMAGE_MODELS:
+            raise gr.Error(f"{labels[engine]} supports generation only. Choose an edit-capable model first.")
         if not path:
             raise gr.Error("Select an image result first.")
         return [path], "Image edit"
@@ -135,7 +136,8 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
     def edit_actions(engine):
         if engine not in IMAGE_MODELS:
             return gr.skip(), gr.skip()
-        return gr.update(visible=engine != "moss_image"), gr.update(visible=engine != "moss_image")
+        editable = engine not in GENERATE_ONLY_IMAGE_MODELS
+        return gr.update(visible=editable), gr.update(visible=editable)
 
     gr.on(triggers=[app_views.engine.input], fn=edit_actions, inputs=app_views.engine,
           outputs=[mode, view.result_edit_actions], trigger_mode="always_last", **QUIET)
@@ -177,7 +179,7 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
             hosted_options=hosted_options,
         )
         limit = reference_limit(engine, variant, backend)
-        note = ("MOSS-Image generates from text only." if engine == "moss_image" else
+        note = (f"{labels[engine]} generates from text only." if engine in GENERATE_ONLY_IMAGE_MODELS else
                 f"Up to {limit} references per edit. Upload order is preserved.")
         if editing and engine == "qwen":
             note += " First image is the target; use `<image1>`, `<image2>`, … for multiple references."

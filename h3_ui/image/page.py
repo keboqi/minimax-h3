@@ -40,7 +40,8 @@ from ..engines.moss_image import moss_image_turbo_defaults, moss_image_turbo_siz
 from ..engines.qwen.bindings import qwen_turbo_defaults
 from ..engines.qwen.view import QWEN_IMAGE21_LIGHTNING_MODES
 from ..image_controller import (
-    GPT_IMAGE_ASPECT_SIZES, IMAGE_MODELS, draft_issue, image_mode, matched_api_aspect, reference_limit, reference_tag,
+    GENERATE_ONLY_IMAGE_MODELS, GPT_IMAGE_ASPECT_SIZES, IMAGE_MODELS, draft_issue, image_mode, matched_api_aspect,
+    reference_limit, reference_tag,
 )
 from ..job_admission import execute_accepted
 from ..page_fields import (
@@ -75,6 +76,7 @@ GROUP_OF = {
     "backend": 0, "model_choice": 0, "quality": 0,
     "precision": 0, "turbo_variant": 0, "lightning_strength": 0, "text_encoder_choice": 0,
     "vae_choice": 0, "steps": 0, "cfg": 0, "negative_prompt": 0, "sampler_name": 0, "scheduler": 0,
+    "temperature": 0, "top_p": 0, "top_k": 0,
     "width": 1, "height": 1, "seed": 1,
     "reference_resolution": 2, "cache_device": 2, "cache_dtype": 2,
     "attention_backend": 3, "accelerator": 3, "accelerate": 3,
@@ -202,8 +204,9 @@ class ImagePageState(OwnerPageState):
                             "qwen": (engine_views["qwen"].output_resolution_1k, engine_views["qwen"].output_resolution_2k),
                             **{
                                 engine: (engine_views[engine].resolution_small, engine_views[engine].resolution_large)
-                                for engine in ("flux3", "moss_image", "fibo2")
+                                for engine in ("flux3", "moss_image", "fibo2", "ming_image")
                             },
+                            "nemotron_image": (engine_views["nemotron_image"].resolution_small,),
                         }.items()
                     },
                     "h3": (H3_IMAGE_4M_RESOLUTION_PRESETS, H3_IMAGE_8M_RESOLUTION_PRESETS, H3_IMAGE_16M_PRESETS),
@@ -491,6 +494,10 @@ class ImagePageState(OwnerPageState):
             note += " The first image is the target; name several as <image1>, <image2>, …"
         if engine == "fibo2":
             note += " Plain text or VGL JSON" + ("; refer to images as <image_1>, <image_2>, …" if editing else ".")
+        if engine == "ming_image":
+            note += " Native 2K design model (12 steps, Euler)."
+        if engine == "nemotron_image":
+            note += " Autoregressive 30B-A3B model; non-commercial / research use only."
         if editing and engine == "gpt_image":
             note += " Refer to images as <image_1>, <image_2>, …"
         if editing and engine == "h3":
@@ -561,7 +568,7 @@ class ImagePageState(OwnerPageState):
             price = GPT_IMAGE_OUTPUT_PRICES[options["gpt_image__quality"]]
             gpt_price = f"~{price}/image · {GPT_IMAGE_PRICE_SCOPE}"
         return {
-            "engine": engine, "mode": mode, "editing": editing, "generate_only": engine == "moss_image",
+            "engine": engine, "mode": mode, "editing": editing, "generate_only": engine in GENERATE_ONLY_IMAGE_MODELS,
             "available": api_availability.get(engine, True),
             "api_availability": api_availability,
             "hosted_model": hosted_model, "hosted_resolution": hosted_resolution, "hosted_aspect_ratio": hosted_ratio,

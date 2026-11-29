@@ -159,11 +159,13 @@ class ImagePageTests(unittest.TestCase):
         for name in own:
             self.assertIn(name.partition("__")[2], {*GROUP_OF, *COMPOSE}, name)
         self.assertEqual([engine["id"] for engine in self.boot["engines"]],
-                         ["h3", "qwen", "flux3", "moss_image", "fibo2", "gpt_image", "nano_banana", "mai_image"])
+                         ["h3", "qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image",
+                          "gpt_image", "nano_banana", "mai_image"])
         self.assertEqual({engine: [tier["label"] for tier in tiers] for engine, tiers in self.boot["sizes"].items()},
                          {"qwen": ["1K", "2K"], "h3": ["4M", "8M", "16M"], "flux3": ["1K", "2K"],
-                          "moss_image": ["1M", "2M"], "fibo2": ["1M", "2M"], "gpt_image": ["2M"],
-                          "nano_banana": [], "mai_image": []})
+                          "moss_image": ["1M", "2M"], "fibo2": ["1M", "2M"],
+                          "ming_image": ["1K", "2K"], "nemotron_image": ["1K"],
+                          "gpt_image": ["2M"], "nano_banana": [], "mai_image": []})
 
     def test_hosted_image_models_price_hints_and_batch_limits(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test",

@@ -382,7 +382,7 @@ def build_ui(
         destinations = {}
         for feature in FEATURES:
             # Remake's pictures are delivered to its page directly, below.
-            if feature.id not in {"qwen", "flux3", "moss_image", "fibo2", "music", "remake", "ltx"}:
+            if feature.id not in {"qwen", "flux3", "moss_image", "fibo2", "ming_image", "nemotron_image", "music", "remake", "ltx"}:
                 destinations.update(feature.destinations_of(engine_views[feature.id]))
         # The Image page has its own Media library picker, as MiniMax H3's does.
         set_as = build_media_image_destinations(

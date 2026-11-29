@@ -54,6 +54,10 @@ MOSS_IMAGE_REPO = "Comfy-Org/MOSS-Image"
 MOSS_IMAGE_DMD_REPO = "lodestones/MOSS-Image-SFT-8-steps-dmd"
 MOSS_IMAGE_4STEP_REPO = "akhaliq/MOSS-Image-SFT-4-steps"
 FIBO2_REPO = "Comfy-Org/Fibo-2.0"
+MING_IMAGE_REPO = "Comfy-Org/Ming-Image"
+MING_IMAGE_REVISION = "a9c56d4ca8f91013ed55b698fa43197856769a39"
+NEMOTRON_IMAGE_REPO = "PedroMarinhoDev/Nemotron-Labs-Image-ComfyUI"
+NEMOTRON_IMAGE_REVISION = "125b2ec3c90ea443664f42d0c9ce49965059e886"
 DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 
@@ -380,6 +384,54 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         FIBO2_REPO, "text_encoders", "text_encoders/qwen3vl_4b_bf16.safetensors",
         "Fibo 2.0 Qwen3-VL 4B BF16 text encoder",
         expected_sha256="36f3ff447ef59201722e8f9ce6020c9819fdcfba6aa2608c4e09b1c0ce114e34",
+    ),
+    "ming_image_02_bf16": ModelSpec(
+        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.2_design_bf16.safetensors",
+        "Ming-Image 0.2 Design BF16 · official ComfyUI",
+        expected_sha256="a1c168101f77348673a22106e81c5e3247a14035c1ce4f90a166af394fcabb03",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_02_int8": ModelSpec(
+        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
+        "Ming-Image 0.2 Design INT8 ConvRot · official ComfyUI",
+        expected_sha256="40732a86d99e47df8decc99acdee45ee42fd5d7ea6d3c70d5b6d40ec999a55a1",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_02_text_int8": ModelSpec(
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
+        "Ming-Image 0.2 Ling-Mini-2.0 INT8 ConvRot text encoder",
+        expected_sha256="ea4403f8b20a46585273e277ea3ce505e0b96469e0b6ff3e9884654691fd9310",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_02_text_w4a8": ModelSpec(
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.2_ling_mini_2.0_w4a8.safetensors",
+        "Ming-Image 0.2 Ling-Mini-2.0 W4A8 text encoder",
+        expected_sha256="568f398909e5333877f8eae6167f97550541b6b568cf130da7b6900083c20cb0",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_vae": ModelSpec(
+        MING_IMAGE_REPO, "vae", "vae/ming_image_vae_bf16.safetensors",
+        "Ming-Image BF16 VAE",
+        expected_sha256="7f5bed402dc8c77dc2e0ab1929a85d4df433b7cf7b599dfa8c353da98db0b90a",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "nemotron_image_int8": ModelSpec(
+        NEMOTRON_IMAGE_REPO, "diffusion_models", "nemotron_labs_image_30b_a3b_int8_convrot.safetensors",
+        "Nemotron-Labs-Image-30B-A3B INT8 ConvRot · ComfyUI",
+        expected_sha256="d048205b540e3de8b041951f197fa1ebc2c1ad2418354371783ba4a305d99f17",
+        revision=NEMOTRON_IMAGE_REVISION,
+    ),
+    "nemotron_image_w4a8_int8dense": ModelSpec(
+        NEMOTRON_IMAGE_REPO, "diffusion_models", "nemotron_labs_image_30b_a3b_w4a8_int8dense.safetensors",
+        "Nemotron-Labs-Image-30B-A3B W4A8 INT8 dense · ComfyUI",
+        expected_sha256="fb9031b3e3e3462a6e52e487652a99fd194ce55c3fcab6af1b26c03f5b71c4e7",
+        revision=NEMOTRON_IMAGE_REVISION,
+    ),
+    "nemotron_image_vae": ModelSpec(
+        NEMOTRON_IMAGE_REPO, "vae", "nemotron_labs_image_tokenizer_bf16.safetensors",
+        "Nemotron-Labs-Image L24SQ pixel decoder (VAE)",
+        expected_sha256="944ee1507429764af1bbd9ede289b785cec034e70c37f993f6dd108a71d97e98",
+        revision=NEMOTRON_IMAGE_REVISION,
     ),
     "drama3_asr": ModelSpec(
         "PedroMarinhoDev/Qwen3-ASR-ComfyUI", "asr", "qwen3_asr_1.7b_bf16.safetensors",
@@ -1334,6 +1386,34 @@ FIBO2_MODEL_KEYS = (
     *(key for weights in FIBO2_MODEL_CHOICES.values() for key in weights.values()),
     *FIBO2_TEXT_ENCODERS.values(), "flux3_vae",
 )
+MING_IMAGE_MODEL_BF16 = "BF16"
+MING_IMAGE_MODEL_INT8 = "INT8 ConvRot (lower VRAM)"
+MING_IMAGE_MODEL_CHOICES = {
+    MING_IMAGE_MODEL_BF16: "ming_image_02_bf16",
+    MING_IMAGE_MODEL_INT8: "ming_image_02_int8",
+}
+DEFAULT_MING_IMAGE_MODEL = MING_IMAGE_MODEL_BF16
+MING_IMAGE_TEXT_ENCODER_CHOICES = {
+    "INT8 ConvRot (recommended)": "ming_image_02_text_int8",
+    "W4A8 (lower VRAM)": "ming_image_02_text_w4a8",
+}
+DEFAULT_MING_IMAGE_TEXT_ENCODER = "INT8 ConvRot (recommended)"
+MING_IMAGE_MODEL_KEYS = (
+    *MING_IMAGE_MODEL_CHOICES.values(),
+    *MING_IMAGE_TEXT_ENCODER_CHOICES.values(),
+    "ming_image_vae",
+)
+NEMOTRON_IMAGE_MODEL_INT8 = "INT8 ConvRot (quality)"
+NEMOTRON_IMAGE_MODEL_W4A8 = "W4A8 INT8 dense (faster / lower VRAM)"
+NEMOTRON_IMAGE_MODEL_CHOICES = {
+    NEMOTRON_IMAGE_MODEL_INT8: "nemotron_image_int8",
+    NEMOTRON_IMAGE_MODEL_W4A8: "nemotron_image_w4a8_int8dense",
+}
+DEFAULT_NEMOTRON_IMAGE_MODEL = NEMOTRON_IMAGE_MODEL_INT8
+NEMOTRON_IMAGE_MODEL_KEYS = (
+    *NEMOTRON_IMAGE_MODEL_CHOICES.values(),
+    "nemotron_image_vae",
+)
 DRAMA3_ASR_CHOICES = {"1.7B (quality)": "drama3_asr", "0.6B (smaller)": "drama3_asr_small"}
 DEFAULT_DRAMA3_ASR = "1.7B (quality)"
 DRAMA3_ASR_MODEL_KEYS = tuple(DRAMA3_ASR_CHOICES.values())
@@ -1381,6 +1461,8 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *FLUX3_MODEL_KEYS,
     *MOSS_IMAGE_MODEL_KEYS,
     *FIBO2_MODEL_KEYS,
+    *MING_IMAGE_MODEL_KEYS,
+    *NEMOTRON_IMAGE_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
     "lightvae_encoder",
@@ -2547,7 +2629,7 @@ def selftest() -> None:
         *KANDINSKY_VSR_MODEL_KEYS,
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
-        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
+        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
         *(key for pair in QWEN_IMAGE21_PROMPT_ENHANCERS.values() for key in pair),
         "lightvae_encoder", "lightvae_decoder", "lightvae_decoder_int8",
         "veda_t2va",

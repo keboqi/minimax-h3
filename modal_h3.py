@@ -179,6 +179,8 @@ from h3_requirements import (  # noqa: E402
     DRAMA3_REF,
     RECAVSR_REPO,
     RECAVSR_REF,
+    NEMOTRON_IMAGE_REPO,
+    NEMOTRON_IMAGE_REF,
     KANDINSKY_VSR_REPO,
     KANDINSKY_VSR_REF,
     COMFY_FRONTEND_VERSION,
@@ -325,6 +327,10 @@ def build(revision: str) -> None:
     recavsr_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-ReCaVSR"
     _clone(RECAVSR_REPO, recavsr_dir, ref=RECAVSR_REF)
     _print_git_revision(recavsr_dir)
+
+    nemotron_image_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Nemotron-Image"
+    _clone(NEMOTRON_IMAGE_REPO, nemotron_image_dir, ref=NEMOTRON_IMAGE_REF)
+    _print_git_revision(nemotron_image_dir)
 
     kandinsky_vsr_src = Path(ROOT) / "kandinsky-video-sr-src"
     _clone(KANDINSKY_VSR_REPO, kandinsky_vsr_src, ref=KANDINSKY_VSR_REF)

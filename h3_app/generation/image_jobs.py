@@ -35,7 +35,7 @@ class PreparedImage:
 @dataclass(frozen=True)
 class ImageEngine:
     family: str  # status and settings family
-    clip_type: str  # CLIPLoader type the backend must offer
+    clip_type: str | None  # CLIPLoader type the backend must offer, or None when no CLIPLoader is used
     label: str  # the engine's name in the missing-encoder message
     validate: Callable[[Any], None]
     # (request, values, object_info, runtime) -> PreparedImage, yielding notes first.
@@ -100,9 +100,10 @@ def run_image_job(engine: ImageEngine, request, services, runtime, *, progress=n
         missing = {node["class_type"] for node in graph.values()} - set(info)
         if missing:
             raise H3Error(f"Update setup and restart ComfyUI (the pinned Core nodes are required). Missing nodes: {', '.join(sorted(missing))}")
-        clip_types = info.get("CLIPLoader", {}).get("input", {}).get("required", {}).get("type", [[]])[0]
-        if engine.clip_type not in clip_types:
-            raise H3Error(f"This backend lacks the {engine.label} text encoder. Update setup and restart ComfyUI.")
+        if engine.clip_type is not None:
+            clip_types = info.get("CLIPLoader", {}).get("input", {}).get("required", {}).get("type", [[]])[0]
+            if engine.clip_type not in clip_types:
+                raise H3Error(f"This backend lacks the {engine.label} text encoder. Update setup and restart ComfyUI.")
         services.models.unload_prompt_rewriter()
         yield GenerationUpdate(None, f"Preparing {family} models; missing weights download on first use.")
         if prepared.ensure_base_model is not None:

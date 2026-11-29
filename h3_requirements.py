@@ -58,6 +58,9 @@ DRAMA3_REF = "cb44d7cbbe80f51611153579df58da69ee9dc01f"
 # ReCaVSR native ComfyUI streaming video super-resolution (Wan2.2 TI2V-5B + FlashDecoder).
 RECAVSR_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-ReCaVSR.git"
 RECAVSR_REF = "831769467c89b35ee47926189ac8189be63883d1"
+# Nemotron-Labs-Image-30B-A3B native ComfyUI autoregressive image generation nodes.
+NEMOTRON_IMAGE_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Nemotron-Image.git"
+NEMOTRON_IMAGE_REF = "8f0d8e2d26814d815adbc1d93a3935e5faf417c7"
 # Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
 KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
 KANDINSKY_VSR_REF = "2c9f25d32c78ce90795fb6fc59e4aaa6e6d41f09"
