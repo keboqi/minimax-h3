@@ -440,6 +440,16 @@ Studio renders confirmed windows with **Confirm & render lip sync** and caches
 unchanged rendered windows separately per engine and settings. The separate
 `.lipsync.mp4` preserves the dubbed audio, optional original soundtrack and subtitles.
 
+Use **Score takes** in a shot's take panel to review complete renders in Studio or
+Workshop. With the Gemini API key configured in System, Gemini Decision receives up
+to three four-second comparisons of the original picture and each new take, with
+that speaker's isolated fitted dub audio. The cards show mouth fit, face preservation,
+visual quality, and any checks that need review. Partial renders and takes from an
+outdated face or timing plan are labeled and excluded from scoring. Scores are saved
+with their takes. **Recommended** appears when all complete takes have confident
+scores and the leading take passes the checks with every window sampled and a clear
+lead over any other passing take. Click a take to make it active for assembly.
+
 ## 5 · Result
 
 The finished dub opens on **Result**: its name, when it was made and the settings it

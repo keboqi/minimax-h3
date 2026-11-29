@@ -1045,19 +1045,20 @@ def load_lip_sync_takes(dub: Path) -> dict[str, Any]:
     }
 
 
-def save_lip_sync_takes(dub: Path, registry: dict[str, Any]) -> None:
+def save_lip_sync_takes(dub: Path, registry: dict[str, Any]) -> bool:
     """Persist per-shot lip-sync takes atomically beside the dub."""
     folder = player_folder(dub)
-    folder.mkdir(parents=True, exist_ok=True)
     destination = folder / TAKES_FILE
     temporary = folder / f"{TAKES_FILE}.{uuid4().hex}.tmp"
     try:
+        folder.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temporary, destination)
     except OSError:
-        pass
+        return False
     finally:
         temporary.unlink(missing_ok=True)
+    return True
 
 
 def lip_sync_take_preview_path(dub: Path, shot_key: str, take_id: str, *, build_missing: bool = False) -> Path | None:

@@ -395,6 +395,12 @@ async function finished(kind, run) {
     await loadLipSyncPlan(app, {silent: true, previewKey, preserveVideo: !previewKey});
     return;
   }
+  if (kind === "lip-sync" && run.task === "lip-sync-score-takes") {
+    if (run.session === app.session?.id && run.dub_video === app.session.result?.lip_sync?.video) {
+      await loadLipSyncPlan(app, {silent: true, preserveVideo: true});
+    }
+    return;
+  }
   if (kind === "lip-sync" && !run.error && !run.stop_requested && run.status !== "Interrupted.") {
     if (run.session !== app.session?.id || run.dub_video !== app.session.result?.lip_sync?.video) return;
     await refresh();

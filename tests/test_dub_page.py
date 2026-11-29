@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+from dataclasses import asdict
+import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from h3_app.dubbing import pipeline, session as sessions
 from h3_app.dubbing.results import Player, player_folder, save_player
+from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.dubbing.handlers import DubbingHandlers, DubbingServices
@@ -67,6 +74,103 @@ class PageTests(unittest.TestCase):
 
 
 class WorkshopPageTests(PageTests):
+    def test_lip_sync_review_requires_valid_scores_and_a_clear_lead(self):
+        from h3_app.dubbing import lip_sync_review as review
+
+        answers = {name: {"type": "score", "score": 3.6, "confidence": 0.95} for name in review.RUBRICS}
+        answers.update({name: {"type": "noul", "noul": 0.95, "confidence": 0.95} for name in review.CHECKS})
+        first = {"id": "t1", "coverage": "complete", "review": review._review_result(answers, 1, 1)}
+        answers["mouth_fit"]["score"] = 3.5
+        second = {"id": "t2", "coverage": "complete", "review": review._review_result(answers, 1, 1)}
+        self.assertIsNone(review.recommended_take([first, second]))
+        answers["target_face"]["noul"] = 0.2
+        second["review"] = review._review_result(answers, 1, 1)
+        self.assertEqual(review.recommended_take([first, second]), "t1")
+        answers["mouth_fit"]["score"] = 10
+        with self.assertRaisesRegex(H3Error, "invalid take review"):
+            review._review_result(answers, 1, 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
+    def test_workshop_scores_saved_lip_sync_takes_and_preserves_selection(self):
+        from h3_app.dubbing import lip_sync, lip_sync_review
+
+        line = {"start": 0, "end": 3, "speaker": "speaker1", "source": "Hello", "translation": "Salut"}
+        created = self.session([line])
+        dub = self.runtime.outputs_dir / "dubbing" / "clip.mp4"
+        dub.parent.mkdir(parents=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=96x64:r=30000/1001:d=3",
+                        "-c:v", "libx264", str(dub)], check=True)
+        folder = player_folder(dub)
+        cache = folder / lip_sync.WINDOW_CACHE_DIR
+        cache.mkdir(parents=True)
+        rate = lip_sync.FITTED_AUDIO_RATE
+        speech = (0.25 * np.sin(2 * np.pi * 440 * np.arange(3 * rate) / rate)).astype(np.float32)
+        np.savez(folder / "alignment.npz", **{"0": speech})
+        (folder / "alignment.json").write_text(json.dumps({"lines": [line], "spoken": {"0": [0, 3]}}))
+        windows = [asdict(lip_sync.LipSyncWindow("speaker1", start, start + 1, start, start + 1,
+                                                start * 24, 24, 39, 0, 24, (48, 32, 12))) for start in (0, 2)]
+        plan = {"revision": "reviewed", "window_version": 5, "video": dub.name, "windows": windows,
+                "video_fingerprint": lip_sync.video_fingerprint(dub),
+                "assignments": [{"shot_index": 0, "speaker": "speaker1", "status": "matched", "track_id": 4}],
+                "turns": [{"start": 0, "end": 3, "speaker": "speaker1", "text": "Salut"}]}
+        (folder / lip_sync.PLAN_FILE).write_text(json.dumps(plan))
+        rendered = cache / "rendered.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=96x64:r=24:d=1",
+                        "-c:v", "libx264", str(rendered)], check=True)
+        takes = [{"id": f"t{number}", "number": number, "track_id": 4,
+                  "windows": [{"cache_file": rendered.name, "window": window} for window in windows[:count]]}
+                 for number, count in ((1, 1), (2, 2))]
+        shot_key = "0:speaker1"
+        lip_sync.save_lip_sync_takes(dub, {"dub": dub.name, "shots": {
+            shot_key: {"active_take_id": "t1", "takes": takes},
+        }})
+        sessions.modify(created, lambda session: session.data.update(last_output=str(dub)))
+        body = {"session": created.id, "shot_key": shot_key, "plan_revision": "reviewed", "api_key": "test-key"}
+
+        def decide(questions, blocks, *, key, timeout):
+            self.assertEqual(key, "test-key")
+            self.assertIn("Salut", blocks[1]["text"])
+            self.assertEqual([block["type"] for block in blocks], ["text", "text", "video", "text", "video"])
+            for index, block in enumerate(blocks[2::2]):
+                clip = self.root / f"probe-{index}.mp4"
+                clip.write_bytes(base64.b64decode(block["data"]))
+                probe = subprocess.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(clip)])
+                video, audio = json.loads(probe)["streams"]
+                self.assertEqual((video["width"], video["height"], video["nb_frames"]), (960, 320, "30"))
+                self.assertEqual((audio["codec_type"], audio["channels"]), ("audio", 1))
+            return {name: ({"type": "score", "score": 3.8, "confidence": 0.95, "legend": question["criteria"]}
+                           if question["type"] == "score" else {"type": "noul", "noul": 0.95, "confidence": 0.95})
+                    for name, question in questions.items()}
+
+        with patch.dict(os.environ, {"H3_DECISION": "1"}), patch.object(lip_sync_review.decisions, "decide", side_effect=decide) as ask:
+            stale = self.client.post(f"{API}/lip-sync-score-takes", json={**body, "plan_revision": "old"})
+            self.assertEqual(stale.status_code, 400)
+            for _ in range(2):
+                started = self.client.post(f"{API}/lip-sync-score-takes", json=body)
+                self.assertEqual(started.status_code, 200, started.text)
+                self.assertIsNone(self.wait("lip-sync", created.id)["error"])
+            ask.assert_called_once()
+
+        def shot_response():
+            res = self.client.get(f"{API}/lip-sync-plan", params={"session": created.id})
+            return res.json()["takes"]["shots"][shot_key]
+
+        reviewed = shot_response()
+        self.assertEqual(reviewed["active_take_id"], "t1")
+        self.assertEqual(reviewed["recommended_take_id"], "t2")
+        self.assertEqual(reviewed["takes"][0]["coverage"], "partial")
+        self.assertIsNone(reviewed["takes"][0]["review"])
+        self.assertEqual(reviewed["takes"][1]["review"]["metrics"]["mouth_fit"]["value"], 0.95)
+        plan["windows"][1]["end"] = 2.98
+        (folder / lip_sync.PLAN_FILE).write_text(json.dumps(plan))
+        self.assertEqual(shot_response()["takes"][1]["coverage"], "outdated")
+        plan["windows"][1]["end"] = 3
+        plan["assignments"][0]["track_id"] = 5
+        (folder / lip_sync.PLAN_FILE).write_text(json.dumps(plan))
+        changed = shot_response()
+        self.assertEqual(changed["takes"][1]["coverage"], "outdated")
+        self.assertIsNone(changed["recommended_take_id"])
+
     def test_page_and_assets_are_served(self):
         self.assertEqual(self.client.get("/dubbing/").status_code, 200)
         self.assertEqual(self.client.get("/dubbing/app.js").headers["content-type"], "application/javascript")

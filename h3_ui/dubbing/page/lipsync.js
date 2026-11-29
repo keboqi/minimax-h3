@@ -174,7 +174,8 @@ export async function loadLipSyncPlan(app, {silent = false, previewKey = null, p
 function shotTakeEntry(data, key) {
   const entry = data?.takes?.shots?.[key];
   return entry && typeof entry === "object"
-    ? {active_take_id: entry.active_take_id || "original", takes: Array.isArray(entry.takes) ? entry.takes : []}
+    ? {active_take_id: entry.active_take_id || "original", recommended_take_id: entry.recommended_take_id,
+      takes: Array.isArray(entry.takes) ? entry.takes : []}
     : {active_take_id: "original", takes: []};
 }
 
@@ -843,7 +844,25 @@ function historyTakeCount(data) {
   return removable;
 }
 
-function takesPanelHtml(activeItem, activeEntry, activeStatus, data) {
+function takeReviewHtml(take, recommended) {
+  if (take.coverage === "partial") return '<span class="chip chip-warn">Partial render</span>';
+  if (take.coverage === "outdated") return '<span class="chip chip-warn">Plan changed</span>';
+  const review = take.review;
+  if (!review) return "";
+  const metrics = [["Mouth fit", "mouth_fit"], ["Face preservation", "face_preservation"], ["Visual quality", "visual_quality"]];
+  const percent = (score) => `${Math.round(100 * score)}%`;
+  return `
+    ${recommended ? '<span class="chip">Recommended</span>' : ""}
+    ${review.status === "uncertain" ? '<span class="chip chip-warn">Needs review</span>' : ""}
+    ${review.status === "scored" && !review.correct_face ? '<span class="chip chip-warn">Check target face</span>' : ""}
+    ${review.excerpts < review.windows ? `<span class="muted small">Sampled ${review.excerpts} of ${review.windows} windows</span>` : ""}
+    ${metrics.map(([label, key]) => {
+      const metric = review.metrics[key];
+      return `<span class="muted small" title="Gemini confidence ${percent(metric.confidence)}">${label} ${percent(metric.value)}</span>`;
+    }).join("")}`;
+}
+
+function takesPanelHtml(activeItem, activeEntry, activeStatus, data, busy) {
   if (!activeItem) return "";
   const histCount = historyTakeCount(data);
   const clearHistBtn = histCount > 0
@@ -858,11 +877,13 @@ function takesPanelHtml(activeItem, activeEntry, activeStatus, data) {
         ${clearHistBtn}
       </div>`;
   }
+  const canScore = data?.take_scoring && activeEntry.takes.some((take) => take.coverage === "complete" && take.review?.status !== "scored");
   return `
     <div class="row align-center row-wrap">
       <strong class="small">Takes · Shot ${activeItem.shot.index + 1}</strong>
       <span class="muted small">Click a take to preview &amp; set active for assembly</span>
       <span class="spacer"></span>
+      ${canScore ? `<button type="button" class="btn btn-small" data-ls-action="score-takes" data-busy="lip-sync" data-shot-key="${esc(activeItem.key)}" ${busy ? "disabled" : ""} title="Send short comparison clips with isolated dub dialogue to Gemini Decision">Score takes</button>` : ""}
       ${clearHistBtn}
       ${activeStatus === "outdated" ? '<span class="chip chip-warn">Face changed — render a new take</span>' : ""}
     </div>
@@ -891,6 +912,7 @@ function takesPanelHtml(activeItem, activeEntry, activeStatus, data) {
                 <span class="${pillCls}">${pillLabel}</span>
               </div>
               <span class="muted small">${esc(formatTakeMeta(tk, activeItem.shot))}</span>
+              ${takeReviewHtml(tk, activeEntry.recommended_take_id === tk.id)}
             </button>
             <button type="button" class="ls-take-del" data-ls-delete-take="${esc(tk.id)}" data-shot-key="${esc(activeItem.key)}" title="Delete Take ${tk.number}" aria-label="Delete Take ${tk.number}">×</button>
           </div>`;
@@ -1310,7 +1332,7 @@ export function renderLipSync(app) {
             </div>
 
             <!-- Compact Shot Takes Strip -->
-            ${activeItem ? `<div class="ls-takes-panel" id="ls-takes-panel">${takesPanelHtml(activeItem, activeEntry, activeStatus, data)}</div>` : ""}
+            ${activeItem ? `<div class="ls-takes-panel" id="ls-takes-panel">${takesPanelHtml(activeItem, activeEntry, activeStatus, data, busy)}</div>` : ""}
           </div>
         </section>
 
@@ -1929,7 +1951,7 @@ function selectShotInPlace(app, shotIndex, speaker, seekTime, {scroll = false} =
   const recSlot = document.getElementById("ls-recovery-slot");
   if (recSlot) recSlot.innerHTML = recoveryStripHtml(activeItem, plan, activeItem ? failedByKey.get(activeItem.key) : null, app);
   const takesEl = document.getElementById("ls-takes-panel");
-  if (takesEl) takesEl.innerHTML = takesPanelHtml(activeItem, entry, activeStatus, data);
+  if (takesEl) takesEl.innerHTML = takesPanelHtml(activeItem, entry, activeStatus, data, isLipSyncBusy(app));
   for (const row of document.querySelectorAll(".ls-shot-row")) {
     const isSelected = row.dataset.lsRowKey === key;
     row.classList.toggle("selected", isSelected);
@@ -2146,6 +2168,11 @@ export function bindLipSync(app) {
       patchBulkSelection(app);
     } else if (action === "clear-history-takes") {
       await clearHistoryTakes(app);
+    } else if (action === "score-takes") {
+      const target = reviewTarget(app);
+      const revision = lsState.data?.plan?.revision;
+      if (lsState.targetKey !== JSON.stringify(target) || !revision || lsState.saving || lsState.loading || isLipSyncBusy(app)) return;
+      app.startRun("lip-sync-score-takes", {...target, plan_revision: revision, shot_key: btn.dataset.shotKey, api_key: app.apiKey});
     } else if (action === "render-shot") {
       const shotKey = btn.dataset.shotKey;
       if (shotKey) startShotRender(app, [shotKey]);

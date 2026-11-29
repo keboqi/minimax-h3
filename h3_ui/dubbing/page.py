@@ -25,7 +25,7 @@ from fastapi import Body, FastAPI, File, Request, UploadFile
 from fastapi.responses import Response
 
 from h3_app.catalog import AUDIO_EXTENSIONS, DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, VIDEO_EXTENSIONS
-from h3_app.dubbing import moss, nemotron, pipeline, projects, review_checks, segments as segment_tools, session as sessions, shares
+from h3_app.dubbing import lip_sync_review, moss, nemotron, pipeline, projects, review_checks, segments as segment_tools, session as sessions, shares
 from h3_app.dubbing.lip_sync import (
     LipSyncWindow,
     REPORT_FILE,
@@ -48,6 +48,7 @@ from h3_app.dubbing.tools import FAMILY_ANALYZE, FAMILY_DUB, FAMILY_LINES, FAMIL
 from h3_app.drama3.serving.audio import encode_wav
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
+from h3_app.llm import decisions
 from h3_app.take_cleanup import register_project_busy_check
 
 from ..drama3.page_common import SKIP, PageRun, file_response, found, not_found, run_job, value
@@ -917,12 +918,15 @@ def install_dubbing_page(
             if spk and spk not in speakers:
                 speakers[spk] = presenters.speaker_label(spk)
         raw_takes = load_lip_sync_takes(dub)
+        review_shots = lip_sync_review.review_shots(plan)
         takes_shots: dict[str, Any] = {}
         for s_key, entry in (raw_takes.get("shots") or {}).items():
             if not isinstance(entry, dict):
                 continue
             enriched_list = []
+            review_shot = review_shots.get(s_key)
             for tk in entry.get("takes") or ():
+                coverage = lip_sync_review.take_coverage(review_shot, tk)
                 item = {
                     "id": tk.get("id"),
                     "number": tk.get("number"),
@@ -932,6 +936,8 @@ def install_dubbing_page(
                     "engine": tk.get("engine"),
                     "settings": tk.get("settings") or {},
                     "track_id": tk.get("track_id"),
+                    "coverage": coverage,
+                    "review": lip_sync_review.current_review(review_shot, tk, coverage),
                     "preview_url": (
                         f"{API}/lip-sync-take-preview?session={sid}"
                         f"&shot_key={quote(s_key)}&take_id={quote(str(tk.get('id') or ''))}"
@@ -941,6 +947,7 @@ def install_dubbing_page(
                 enriched_list.append(item)
             takes_shots[s_key] = {
                 "active_take_id": entry.get("active_take_id") or TAKE_ORIGINAL,
+                "recommended_take_id": lip_sync_review.recommended_take(enriched_list),
                 "takes": enriched_list,
             }
         return {
@@ -951,6 +958,7 @@ def install_dubbing_page(
             "speakers": speakers,
             "plan": plan,
             "overrides": {f"{s}:{spk}": tid for (s, spk), tid in overrides.items()},
+            "take_scoring": decisions.enabled(),
             "output": output,
             "takes": {
                 "shots": takes_shots,
@@ -1092,7 +1100,10 @@ def install_dubbing_page(
         dub = result.video
         if dub is None or not dub.is_file():
             raise not_found()
-        preview = lip_sync_take_preview_path(dub, shot_key, take_id, build_missing=True)
+        preview = lip_sync_take_preview_path(dub, shot_key, take_id)
+        if preview is None:
+            with admission_lock:
+                preview = lip_sync_take_preview_path(dub, shot_key, take_id, build_missing=not lip_sync_busy(dub.name))
         if preview is None:
             raise not_found()
         return file_response(preview)
@@ -1168,6 +1179,39 @@ def install_dubbing_page(
                 [session_id, shot_keys, strength, feather, str(dub), revision],
                 reader(1), session_id=session_id, dub_video=dub.name, shot_keys=shot_keys,
             )
+
+    @app.post(f"{API}/lip-sync-score-takes", include_in_schema=False)
+    @guarded
+    def lip_sync_score_takes(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = str(body.get("session") or "")
+        shot_key = str(body.get("shot_key") or "")
+        key = decisions.key_or_none(body.get("api_key"))
+        if not key:
+            raise H3Error("Enable Gemini Decision and configure a Gemini API key in System to score lip-sync takes.")
+        with admission_lock:
+            _, dub = lip_sync_source(session_id, body.get("video"), body.get("video_version"))
+            plan = checked_lip_sync_plan(dub, body.get("plan_revision"))
+            shot = lip_sync_review.review_shots(plan).get(shot_key)
+            entry = load_lip_sync_takes(dub)["shots"].get(shot_key) or {}
+            candidates = [take for take in entry.get("takes", ())
+                          if lip_sync_review.take_coverage(shot, take) == "complete"]
+            if not candidates:
+                raise H3Error("Render a complete take for this shot's current face and speaking windows first.")
+
+            def score():
+                for update in lip_sync_review.score_shot_takes(dub, shot, candidates, key=key):
+                    if isinstance(update, str):
+                        yield None, update
+                        continue
+                    # Yield before committing so an interrupted page run discards an in-flight result.
+                    yield None, "Saving take score…"
+                    with admission_lock:
+                        checked_lip_sync_plan(dub, plan["revision"])
+                        lip_sync_review.save_take_review(dub, shot_key, *update)
+
+            return start(request, LIP_SYNC, session_id, "lip-sync-score-takes", score, [], reader(1),
+                         job=False, session_id=session_id, dub_video=dub.name)
 
     @app.post(f"{API}/lip-sync-assemble", include_in_schema=False)
     @guarded
