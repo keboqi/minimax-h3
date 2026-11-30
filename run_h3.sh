@@ -554,8 +554,9 @@ export GRADIO_SERVER_NAME="$GRADIO_SERVER_NAME"
 export GRADIO_SERVER_PORT="$GRADIO_SERVER_PORT"
 export AUTO_START_COMFYUI="0"
 
-log "Starting Gradio"
 ensure_repo_integrity
+revision="$(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null || true)"
+log "Starting Gradio from $SCRIPT_DIR (revision ${revision:-unknown})"
 if [[ -f "$SCRIPT_DIR/gradio_app.py" ]]; then
   PYTHONPATH="$SCRIPT_DIR:${PYTHONPATH:-}" "$PYTHON_BIN" -u "$SCRIPT_DIR/gradio_app.py" &
 else

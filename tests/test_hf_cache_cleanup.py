@@ -174,7 +174,7 @@ class HfCacheCleanupTests(unittest.TestCase):
             self.assertTrue(dest.exists())
             self.assertEqual(dest.read_bytes(), b"model-weights-content")
 
-    def test_download_model_invokes_cache_removal(self):
+    def test_download_recreates_removed_destination_before_installing(self):
         with TemporaryDirectory() as temp_dir:
             temp = Path(temp_dir)
             cached_dir = temp / "hub" / "models--org--repo" / "snapshots" / "rev1"
@@ -182,7 +182,7 @@ class HfCacheCleanupTests(unittest.TestCase):
             cached_file = cached_dir / "weights.safetensors"
             cached_file.write_bytes(b"downloaded-data")
 
-            dest = temp / "comfy" / "weights.safetensors"
+            dest = temp / "comfy" / "models" / "transformer" / "weights.safetensors"
             dest.parent.mkdir(parents=True)
 
             spec = h3_models.ModelSpec(
@@ -201,7 +201,11 @@ class HfCacheCleanupTests(unittest.TestCase):
                 "blob_id": None,
             }
 
-            with patch("huggingface_hub.hf_hub_download", return_value=str(cached_file)):
+            def download(**_kwargs):
+                dest.parent.rmdir()
+                return str(cached_file)
+
+            with patch("huggingface_hub.hf_hub_download", side_effect=download):
                 result = h3_models._download_model(plan, token=None, log_prefix="[test]")
 
             self.assertEqual(result, "test_key")

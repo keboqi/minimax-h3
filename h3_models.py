@@ -1713,7 +1713,6 @@ def _plan_model(
     log_prefix: str,
 ) -> dict[str, Any]:
     dest = root / spec.folder / spec.local_name
-    dest.parent.mkdir(parents=True, exist_ok=True)
     manifest_key = model_manifest_key(spec)
     old = manifest.setdefault("files", {}).get(manifest_key, {})
 
@@ -2257,7 +2256,6 @@ def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, r
     spec: ModelSpec = plan["spec"]
     logical_dest: Path = plan["dest"]
     ram_dest = root / spec.folder / spec.local_name
-    ram_dest.parent.mkdir(parents=True, exist_ok=True)
     # A private Hub cache per download, also in RAM: parallel workers never share
     # (or remove) each other's snapshot folders.
     cache_dir = _model_download_cache(root, plan)
@@ -2277,6 +2275,8 @@ def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, r
             # fetch it again rather than repeatedly returning the bad cache hit.
             _clear_download_caches(cache_dir)
             raise
+        ram_dest.parent.mkdir(parents=True, exist_ok=True)
+        logical_dest.parent.mkdir(parents=True, exist_ok=True)
         temporary_model.unlink(missing_ok=True)
         os.link(cached.resolve(), temporary_model)
         os.replace(temporary_model, ram_dest)
@@ -2366,6 +2366,7 @@ def _download_model(
 
     tmp = dest.with_suffix(dest.suffix + ".partial")
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
         try:
             # Share the cached blob's bytes; removing the cache entry then frees
