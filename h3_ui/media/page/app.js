@@ -74,6 +74,7 @@
     if (app.selected && !found.items.some((item) => item.path === app.selected)) clearSelection();
   };
   const changeMode = (mode) => {
+    if (mode !== app.mode) $("method").selectedIndex = -1;
     app.mode = mode;
     app.engine = "";
     app.batch = null;
@@ -239,7 +240,8 @@
     select.value = values.includes(current) ? current : (value ?? values[0] ?? "");
   };
   const fillMethods = (mode) => {
-    fillSelect($("method"), app.boot.enhance.methods[mode] || []);
+    const {methods, default_methods} = app.boot.enhance;
+    fillSelect($("method"), methods[mode] || [], default_methods?.[mode]);
     renderMethod();
   };
   let enhancePending = false;

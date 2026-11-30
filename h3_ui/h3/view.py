@@ -424,7 +424,7 @@ SETTINGS_TABS = (
     # Gradio keeps a hidden tab's button, so audio hides only this tab's controls.
     ("Upscale & finish", "Raise resolution during sampling, or run an upscaling pass after generation. "
                          "Video and image results only."),
-    ("Input upscaling", "Upscale uploaded frames or reference pictures with SeedVR2 before generating."),
+    ("Input upscaling", "Upscale uploaded frames or reference pictures before generating."),
 )
 
 
@@ -585,7 +585,7 @@ def _build_workspace_h3(generation_view, defaults, services, *, advanced_root=No
     )
     finishing_controls = build_finishing_section(defaults, services, fine.finish)
     with fine.inputs:
-        input_upscale_section = build_input_upscale_section(defaults, services)
+        input_upscale_section = build_input_upscale_section(services)
     return (
         model_section,
         prompt_section,

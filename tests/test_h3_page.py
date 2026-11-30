@@ -252,11 +252,12 @@ class H3PageTests(unittest.TestCase):
                     yield [str(output), str(output), *[{"__type__": "update"} for _ in UPSCALE_OUTPUTS[2:]], [], "Done"]
 
                 with patch.dict(JOBS.callbacks, {"h3-input": lambda: None}), \
-                        patch.object(JOBS, "accept", return_value=SimpleNamespace(id="fixture-upscale")), \
+                        patch.object(JOBS, "accept", return_value=SimpleNamespace(id="fixture-upscale")) as accept, \
                         patch("h3_ui.h3.page.execute_accepted", updates):
                     try:
                         self.ok(self.client.post(f"{API}/input-upscale", json={"slots": ["First frame", "Last frame"]}))
                         self.assertTrue(started.wait(3))
+                        self.assertEqual(accept.call_args.args[2][1], "Kandinsky ImageSR 4x")
                         if action == "empty":
                             self.ok(self.client.post(f"{API}/empty"))
                         elif action == "remove":

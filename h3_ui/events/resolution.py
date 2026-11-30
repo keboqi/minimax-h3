@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gradio as gr
-from h3_app.catalog import AI_POSTPROCESS_OPTIONS, LTX25_TILED_UPSCALE, LTX25_UPSCALE, SEEDVR2_UPSCALE, H3_REGENERATE_MODELS
+from h3_app.catalog import AI_POSTPROCESS_OPTIONS, LTX25_TILED_UPSCALE, LTX25_UPSCALE, RECAVSR_OPTIONS, SEEDVR2_UPSCALE, H3_REGENERATE_MODELS
 
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,7 @@ def bind_resolution(
                 ),
             ),
             gr.update(visible=value in {LTX25_UPSCALE, LTX25_TILED_UPSCALE}),
+            gr.update(visible=value in AI_POSTPROCESS_OPTIONS and value not in RECAVSR_OPTIONS),
         ),
         inputs=components.generation_postprocess,
         outputs=[
@@ -42,6 +43,7 @@ def bind_resolution(
             components.generation_seedvr2_model,
             components.generation_ltx25_note,
             components.ltx25_model,
+            components.generation_upscale_resolution,
         ],
         queue=False,
         show_progress="hidden",

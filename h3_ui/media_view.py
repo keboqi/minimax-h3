@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 import gradio as gr
 
+from h3_app.catalog import RECAVSR_4X
+
 from .result_views import dub_panel, soundstage_panel, stage_mode_switch, stage_panel
 
 
@@ -309,7 +311,7 @@ def build_gallery_view(
                         with gr.Row(equal_height=True):
                             postprocess = gr.Dropdown(
                                 choices=list(postprocess_options),
-                                value=postprocess_options[0],
+                                value=RECAVSR_4X,
                                 label="Method",
                                 info="H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. Target resolution is set here.",
                                 scale=2,
@@ -318,6 +320,7 @@ def build_gallery_view(
                                 choices=list(resolution_choices),
                                 value=default_resolution,
                                 label="Target resolution",
+                                visible=False,
                                 info="Fits the source inside this frame while preserving its aspect ratio.",
                                 scale=2,
                             )
@@ -328,7 +331,7 @@ def build_gallery_view(
                                 choices=list(seedvr2_choices),
                                 value=default_seedvr2,
                                 label="SeedVR2 model",
-                                visible=True,
+                                visible=False,
                                 info="Downloaded on first use. 7B INT8 is the default quality/VRAM balance; FP16 favors fidelity, 7B Sharp favors stronger detail, and MXFP8/NVFP4 are experimental speed options.",
                             )
                             ltx25_model = gr.Dropdown(

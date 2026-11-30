@@ -11,6 +11,7 @@ from h3_app.catalog import (
     COMFY_UPSCALE_OPTIONS,
     H3_REGENERATE_MODELS,
     LTX25_TILED_UPSCALE,
+    RECAVSR_OPTIONS,
     SEEDVR2_UPSCALE,
 )
 from h3_app.policy import upscale_target_dimensions
@@ -18,6 +19,7 @@ from h3_app.progress import ProgressCallback
 from h3_app.jobs import CURRENT_JOB, record_failure
 from h3_app.provenance import write_snapshot
 from h3_app.status import StageTimings, progress_status
+from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 
 from .preparation import PreparedH3
 from .requests import H3Request
@@ -167,7 +169,21 @@ def finish_video(
             output_prefix=output_prefix,
         )
     if request.finishing.postprocess in COMFY_UPSCALE_OPTIONS:
-        if request.finishing.postprocess in H3_REGENERATE_MODELS:
+        option = request.finishing.postprocess
+        metadata = services.media.probe_video_metadata(source)
+        if option in RECAVSR_OPTIONS:
+            check_recavsr_size(option, metadata.width, metadata.height)
+            scale = RECAVSR_OPTIONS[option]
+            target_width, target_height = metadata.width * scale, metadata.height * scale
+        else:
+            target_width, target_height = upscale_target_dimensions(
+                metadata.width, metadata.height, request.finishing.upscale_resolution
+            )
+        if option in RECAVSR_OPTIONS:
+            stage_bucket = "recavsr_upscale"
+            yield GenerationUpdate(None, progress_status(f"Checking {option} models", started=started))
+            downloaded = services.models.ensure_model_keys(recavsr_model_keys(option))
+        elif option in H3_REGENERATE_MODELS:
             stage_bucket = "h3_regenerate"
             yield GenerationUpdate(None, progress_status(
                 f"Checking {request.finishing.postprocess} models", started=started,
@@ -204,10 +220,6 @@ def finish_video(
                     started=started,
                 ),
             )
-        metadata = services.media.probe_video_metadata(source)
-        target_width, target_height = upscale_target_dimensions(
-            metadata.width, metadata.height, request.finishing.upscale_resolution
-        )
         # Narrative prompts can stamp subjects into each spatial tile.
         upscale_prompt = (
             ""
@@ -241,6 +253,7 @@ def finish_video(
                 target_width=target_width,
                 target_height=target_height,
                 fps=metadata.fps,
+                **({"output_nonce": client_id} if option in RECAVSR_OPTIONS else {}),
             )
         )
 

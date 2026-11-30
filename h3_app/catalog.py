@@ -30,6 +30,7 @@ from h3_models import (
     DEFAULT_SEEDVR2_MODEL,
     PROFILE_LABELS,
     QWEN_IMAGE21_OFFICIAL_TURBO,
+    SEEDVR2_MODEL_CHOICES,
 )
 
 COMFY_PROXY_PATH = "/comfyui"
@@ -644,6 +645,8 @@ POSTPROCESS_OPTIONS = [
 
 GENERATION_POSTPROCESS_OPTIONS = [
     "None",
+    RECAVSR_4X,
+    RECAVSR_2X,
     SEEDVR2_UPSCALE,
     *H3_REGENERATE_MODELS,
     LTX25_UPSCALE,
@@ -667,6 +670,10 @@ INPUT_IMAGE_UPSCALE_SLOTS = (
     "Last frame",
     *(f"Picture {index}" for index in range(1, MAX_REFERENCE_IMAGES + 1)),
 )
+
+DEFAULT_INPUT_IMAGE_UPSCALE_MODEL = KANDINSKY_IMAGESR_4X
+INPUT_IMAGE_KANDINSKY_OPTIONS = (KANDINSKY_IMAGESR_4X, KANDINSKY_IMAGESR_2X)
+INPUT_IMAGE_UPSCALE_MODELS = (*INPUT_IMAGE_KANDINSKY_OPTIONS, *SEEDVR2_MODEL_CHOICES)
 
 
 INPUT_IMAGE_FRAME_PRESETS = {
@@ -790,7 +797,7 @@ UI_DEFAULTS = {
     "latent_upscale_refine_steps": 2,
     "latent_upscale_refine_lora": SAME_REFINEMENT_LORA,
     "latent_upscale_method": H3_LATENT_UPSCALE_STANDARD,
-    "postprocess": "None",
+    "postprocess": RECAVSR_4X,
     "seedvr2_model": DEFAULT_SEEDVR2_MODEL,
     "upscale_force_offload": False,
     "face_refine": False,

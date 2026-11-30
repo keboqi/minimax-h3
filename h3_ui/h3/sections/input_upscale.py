@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING
 
 import gradio as gr
+from h3_app.catalog import DEFAULT_INPUT_IMAGE_UPSCALE_MODEL, INPUT_IMAGE_UPSCALE_MODELS
 
 if TYPE_CHECKING:
     from ..services import H3ViewServices
@@ -25,50 +26,43 @@ class InputUpscaleSection:
     input_upscale_status: gr.components.Component
 
 
-def build_input_upscale_section(
-    defaults: Mapping[str, Any], services: H3ViewServices
-) -> InputUpscaleSection:
-    gr.Markdown(
-        "Select uploaded start/end frames or reference pictures, then "
-        "fit smaller images upward into a target frame before generation. "
-        "Aspect ratio is preserved and images already at or beyond the "
-        "frame are not downscaled."
-    )
+def build_input_upscale_section(services: H3ViewServices) -> InputUpscaleSection:
     input_upscale_slots = gr.CheckboxGroup(
         choices=list(services.INPUT_IMAGE_UPSCALE_SLOTS),
         value=[],
         label="Images to upscale",
     )
+    input_upscale_model = gr.Dropdown(
+        choices=list(INPUT_IMAGE_UPSCALE_MODELS),
+        value=DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
+        label="Input upscaler",
+        info="Kandinsky uses a fixed scale. SeedVR2 models fit images into a target frame while preserving aspect ratio.",
+    )
     input_upscale_frame_preset = gr.Dropdown(
         choices=list(services.INPUT_IMAGE_FRAME_PRESETS),
         value=services.DEFAULT_INPUT_IMAGE_FRAME_PRESET,
         label="Target frame preset",
+        visible=False,
     )
     with gr.Row():
         input_upscale_frame_width = gr.Number(
             value=1920,
             precision=0,
             label="Frame width",
+            visible=False,
         )
         input_upscale_frame_height = gr.Number(
             value=1920,
             precision=0,
             label="Frame height",
+            visible=False,
         )
     with gr.Row():
-        input_upscale_model = gr.Dropdown(
-            choices=list(services.SEEDVR2_MODEL_CHOICES),
-            value=defaults["seedvr2_model"],
-            label="SeedVR2 model",
-            info=(
-                "7B INT8 is the default quality/VRAM balance. FP16 favors "
-                "fidelity; MXFP8 and NVFP4 are experimental speed options."
-            ),
-        )
         input_upscale_seed = gr.Number(
             value=-1,
             precision=0,
             label="Seed (-1 random)",
+            visible=False,
         )
     input_upscale_force_offload = gr.Checkbox(
         value=False,
@@ -76,7 +70,7 @@ def build_input_upscale_section(
         info="Useful when H3 or another large model is already resident in VRAM.",
     )
     input_upscale_run = gr.Button(
-        "Upscale selected inputs to frame", variant="secondary"
+        "Upscale selected inputs", variant="secondary"
     )
     input_upscale_downloads = gr.File(
         label="Selected input image files",

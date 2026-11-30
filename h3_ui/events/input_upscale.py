@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gradio as gr
+from h3_app.catalog import INPUT_IMAGE_KANDINSKY_OPTIONS
 
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,22 @@ from ..job_bindings import bind_gpu_action, owned_generation
 def bind_input_upscale(
     components: AppComponents, services: BootstrapServices
 ) -> gr.events.Dependency:
+    def frame_visibility(model):
+        return tuple(gr.update(visible=model not in INPUT_IMAGE_KANDINSKY_OPTIONS) for _ in range(4))
+
+    components.input_upscale_model.change(
+        frame_visibility,
+        inputs=components.input_upscale_model,
+        outputs=[
+            components.input_upscale_frame_preset,
+            components.input_upscale_frame_width,
+            components.input_upscale_frame_height,
+            components.input_upscale_seed,
+        ],
+        queue=False,
+        show_progress="hidden",
+        api_name=False,
+    )
     components.input_upscale_frame_preset.change(
         services.input_image_frame_preset_updates,
         inputs=[

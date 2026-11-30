@@ -54,7 +54,7 @@
     ["Speed & attention", "Attention backend and sampling acceleration. The defaults suit most jobs."],
     ["Memory & decoding", "Text encoder, model offloading, input reuse, and the video encoder and decoder."],
     ["Upscale & finish", "Raise resolution during sampling, or run an upscaling pass after generation."],
-    ["Input upscaling", "Upscale uploaded frames or reference pictures with SeedVR2 before generating."],
+    ["Input upscaling", "Upscale uploaded frames or reference pictures before generating."],
   ];
   // The Next run card names the groups as the settings policy knows them.
   const GROUP_KEYS = ["Model & sampling", "Size, seed & canvas", "Prompt writer", "Speed & attention", "Memory & decoding", "Upscale & finish", "Input upscaling"];
@@ -63,6 +63,7 @@
   const is = (key, ...values) => () => values.includes(v(key));
   const writerIs = (name) => () => w("prompt_writer_backend") === name;
   const post_ = () => v("postprocess");
+  const inputFitsFrame = () => !app.boot.input_kandinsky_models.includes(app.input.model);
   const LOCAL = "Local MiniMax-H3 8B";
   // [group, key, label, kind, extras]. Kinds: choice, bool, num, text, password, head, button, multi.
   const FIELDS = [
@@ -127,8 +128,8 @@
     [5, "latent_upscale_refine_lora", "High-resolution refinement LoRA", "choice", {when: () => v("latent_upscale"), locked: () => app.boot.postprocess_kinds.regenerate.includes(v("latent_upscale_method")), hint: "Same as generation preserves the generation LoRA. Choose a different LoRA for just the high-resolution pass; downloaded on first use."}],
     [5, "latent_upscale_method", "High-resolution refinement method", "choice", {when: () => v("latent_upscale"), hint: "Full-frame is the normal path. Regenerate rank 16/384 uses a dedicated refiner plus LightX2V with three Euler steps, overriding refinement steps and LoRA above. Rank 16 downloads 155 MB; rank 384 downloads 5.87 GB."}],
     [5, null, "After generation", "head"],
-    [5, "postprocess", "After generation", "choice", {hint: "Optionally run SeedVR2, H3 Regenerate or LTX-2.5 upscaling immediately after the base H3 video finishes. The source video remains in the gallery."}],
-    [5, "upscale_resolution", "Output resolution", "choice", {when: () => app.boot.postprocess_kinds.ai.includes(post_()), hint: "Fits the source inside the selected square while preserving aspect ratio."}],
+    [5, "postprocess", "After generation", "choice", {hint: "ReCaVSR upscales the generated video by the selected factor. Select None to skip the finishing pass. The source video remains in the gallery."}],
+    [5, "upscale_resolution", "Output resolution", "choice", {when: () => app.boot.postprocess_kinds.ai.includes(post_()) && !app.boot.postprocess_kinds.fixed_scale.includes(post_()), hint: "Fits the source inside the selected square while preserving aspect ratio."}],
     [5, "seedvr2_model", "SeedVR2 model", "choice", {when: () => post_() === app.boot.postprocess_kinds.seedvr2, hint: "Downloaded on first use. 7B INT8 is the default quality/VRAM balance; FP16 favors fidelity, 7B Sharp favors stronger detail, and MXFP8/NVFP4 are experimental speed options."}],
     [5, "ltx25_model", "Generation finishing LTX model", "choice", {when: () => app.boot.postprocess_kinds.ltx.includes(post_()), hint: "Used for H3 finishing independently of the LTX generation workspace, with the H3 generation prompt. The gated 2x IC-LoRA downloads on first use."}],
     [5, "upscale_force_offload", "Unload H3 models before upscaling", "bool", {when: () => app.boot.postprocess_kinds.ai.includes(post_()), hint: "Reduces peak VRAM at the cost of reloading H3 for the next generation."}],
@@ -136,14 +137,14 @@
     [5, "face_refine", "Refine small faces after generation", "bool", {hint: "Turn on for wide shots with distant faces. Re-renders the largest face up close and blends it back before any upscaling, adding an extra pass with the selected H3 sampler and LoRA. The face detector downloads on first use."}],
     [5, "face_refine_strength", "Face refine strength", "num", {when: () => v("face_refine"), range: () => app.boot.limits.face_refine_strength.join(" – "), hint: "How much of the face H3 may redraw. Higher fixes more but can drift from the original face."}],
 
-    [6, "slots", "Images to upscale", "multi", {store: "input", options: () => app.boot.choices.input_slots, hint: "Fits smaller images upward into a target frame before generation. Aspect ratio is preserved and images already at or beyond the frame are not downscaled."}],
-    [6, "preset", "Target frame preset", "choice", {store: "input", options: () => app.boot.choices.input_preset}],
-    [6, "width", "Frame width", "num", {store: "input", when: () => app.input.preset === "Custom"}],
-    [6, "height", "Frame height", "num", {store: "input", when: () => app.input.preset === "Custom"}],
-    [6, "model", "SeedVR2 model", "choice", {store: "input", options: () => app.boot.choices.seedvr2_model, hint: "7B INT8 is the default quality/VRAM balance. FP16 favors fidelity; MXFP8 and NVFP4 are experimental speed options."}],
-    [6, "seed", "Seed (-1 random)", "num", {store: "input"}],
+    [6, "slots", "Images to upscale", "multi", {store: "input", options: () => app.boot.choices.input_slots}],
+    [6, "model", "Input upscaler", "choice", {store: "input", options: () => app.boot.choices.input_model, hint: "Kandinsky uses a fixed scale. SeedVR2 models fit images into a target frame while preserving aspect ratio."}],
+    [6, "preset", "Target frame preset", "choice", {store: "input", when: inputFitsFrame, options: () => app.boot.choices.input_preset}],
+    [6, "width", "Frame width", "num", {store: "input", when: () => inputFitsFrame() && app.input.preset === "Custom"}],
+    [6, "height", "Frame height", "num", {store: "input", when: () => inputFitsFrame() && app.input.preset === "Custom"}],
+    [6, "seed", "Seed (-1 random)", "num", {store: "input", when: inputFitsFrame}],
     [6, "force_offload", "Unload resident models before input upscaling", "bool", {store: "input", hint: "Useful when H3 or another large model is already resident in VRAM."}],
-    [6, "run", "Upscale", "button", {text: "Upscale selected inputs to frame", run: () => startRun("/input-upscale", app.input), status: () => app.runs["input-upscale"], files: true}],
+    [6, "run", "Upscale", "button", {text: "Upscale selected inputs", run: () => startRun("/input-upscale", app.input), status: () => app.runs["input-upscale"], files: true}],
   ];
 
   const fieldValue = (key, store) => store === "writer" ? w(key) : store === "input" ? app.input[key] : v(key);
@@ -842,7 +843,7 @@
     } catch { /* Framed by another origin. */ }
     try {
       app.boot = await request("GET", "/boot");
-      app.input.model = app.boot.default_seedvr2 || app.boot.choices.seedvr2_model[0] || "";
+      app.input.model = app.boot.default_input_model;
       bind();
       $("workshop-note").hidden = app.boot.gpu;
       $("loading").hidden = true;

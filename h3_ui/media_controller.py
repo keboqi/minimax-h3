@@ -20,6 +20,7 @@ from h3_app.catalog import (
     H3_REFINEMENT,
     H3_REGENERATE_MODELS,
     IMAGE_EXTENSIONS,
+    INPUT_IMAGE_KANDINSKY_OPTIONS,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
@@ -1212,7 +1213,7 @@ class MediaController:
         ref_image_9: Any,
         progress=gr.Progress(track_tqdm=False),
     ):
-        """Upscale selected H3 stills to fit a frame and replace their UI values."""
+        """Upscale selected H3 stills and replace their UI values."""
         slot_labels = list(INPUT_IMAGE_UPSCALE_SLOTS)
         slot_keys = [
             "first",
@@ -1240,6 +1241,8 @@ class MediaController:
             raise gr.Error("Unknown input image selection: " + ", ".join(unknown))
         values_by_label = dict(zip(slot_labels, image_values))
         keys_by_label = dict(zip(slot_labels, slot_keys))
+        kandinsky = model_choice in INPUT_IMAGE_KANDINSKY_OPTIONS
+        kandinsky_sources: dict[str, Path] = {}
         staged: list[tuple[str, str, float]] = []
         unchanged_results: dict[str, Path] = {}
         dimension_notes: list[str] = []
@@ -1248,6 +1251,20 @@ class MediaController:
             if not paths:
                 raise gr.Error(f"Upload {label} before selecting it for upscaling.")
             source_path = Path(paths[0]).resolve()
+            slot_key = keys_by_label[label]
+            if kandinsky:
+                from PIL import Image, ImageOps
+
+                try:
+                    with Image.open(source_path) as still:
+                        width, height = ImageOps.exif_transpose(still).size
+                    check_kandinsky_imagesr_size(model_choice, width, height)
+                except Exception as exc:
+                    raise gr.Error(f"Could not prepare {label}: {exc}") from exc
+                scale = KANDINSKY_IMAGESR_OPTIONS[model_choice]
+                kandinsky_sources[slot_key] = source_path
+                dimension_notes.append(f"{label}: {width}×{height} → {width * scale}×{height * scale}")
+                continue
             try:
                 source_width, source_height, dest_width, dest_height, scale_by = (
                     self.services.input_image_upscale_dimensions(
@@ -1256,7 +1273,6 @@ class MediaController:
                 )
             except Exception as exc:
                 raise gr.Error(f"Could not prepare {label}: {exc}") from exc
-            slot_key = keys_by_label[label]
             if scale_by > 1.0:
                 staged.append(
                     (
@@ -1271,11 +1287,29 @@ class MediaController:
             else:
                 unchanged_results[slot_key] = source_path
                 dimension_notes.append(f"{label}: {source_width}×{source_height} unchanged")
-        actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
-        generated_keys = {slot_key for slot_key, _path, _scale in staged}
+        generated_keys = set(kandinsky_sources) | {slot_key for slot_key, _path, _scale in staged}
         results = dict(unchanged_results)
         try:
-            if staged:
+            if kandinsky:
+                if self.services.run_kandinsky_imagesr is None:
+                    raise H3Error("Kandinsky ImageSR 2.0 worker is not configured.")
+                output_dir = self._runtime().output_dir / "h3" / "input_upscale"
+                output_dir.mkdir(parents=True, exist_ok=True)
+                output_token = uuid.uuid4().hex
+                for index, (slot_key, source_path) in enumerate(kandinsky_sources.items()):
+                    check_cancelled()
+                    progress((index, len(kandinsky_sources)), desc=f"Upscaling inputs with {model_choice}")
+                    output = output_dir / f"kandinsky_imagesr_{output_token}_{slot_key}.png"
+                    self.services.run_kandinsky_imagesr(
+                        input_path=source_path,
+                        output_path=output,
+                        upscale_factor=KANDINSKY_IMAGESR_OPTIONS[model_choice],
+                        creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+                        force_offload=bool(force_offload) and index == 0,
+                    )
+                    results[slot_key] = output
+            elif staged:
+                actual_seed = random.randrange(0, 2**63 - 1) if int(seed) < 0 else int(seed)
                 progress(0, desc="Checking SeedVR2 input upscaler")
                 available = set(self.services.object_info())
                 missing = required_seedvr2_image_upscale_nodes() - available
@@ -1329,7 +1363,9 @@ class MediaController:
                 downloads.append(str(results[slot_key]))
         progress(1, desc="Input images ready")
         summary = (
-            f"Fit selected images into a {int(frame_width)}×{int(frame_height)} frame: {len(staged)} upscaled with SeedVR2 {model_choice}, {len(unchanged_results)} already large enough. Aspect ratios were preserved and no image was downscaled.\n\n"
-            + "  \n".join(dimension_notes)
-        )
+            f"Upscaled {len(kandinsky_sources)} selected inputs with {model_choice}."
+            if kandinsky else
+            f"Fit selected images into a {int(frame_width)}×{int(frame_height)} frame: {len(staged)} upscaled with "
+            f"SeedVR2 {model_choice}, {len(unchanged_results)} already large enough. Aspect ratios were preserved."
+        ) + "\n\n" + "  \n".join(dimension_notes)
         return (*component_updates, downloads, summary)

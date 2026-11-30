@@ -578,6 +578,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 "openai_model": list(catalog.OPENAI_PROMPT_MODELS),
                 "input_slots": list(catalog.INPUT_IMAGE_UPSCALE_SLOTS),
                 "input_preset": list(catalog.INPUT_IMAGE_FRAME_PRESETS),
+                "input_model": list(catalog.INPUT_IMAGE_UPSCALE_MODELS),
             },
             "resolutions": {"draft": list(catalog.DRAFT_RESOLUTIONS), "fast": list(catalog.FAST_RESOLUTIONS),
                             "large": list(catalog.LARGE_RESOLUTIONS)},
@@ -585,10 +586,12 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
             "limits": {"batch": [catalog.MIN_VIDEO_BATCH_COUNT, catalog.MAX_VIDEO_BATCH_COUNT],
                        "face_refine_strength": list(catalog.FACE_REFINE_STRENGTH_RANGE)},
             "postprocess_kinds": {"ai": sorted(catalog.AI_POSTPROCESS_OPTIONS), "seedvr2": catalog.SEEDVR2_UPSCALE,
+                                  "fixed_scale": list(catalog.RECAVSR_OPTIONS),
                                   "ltx": [catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE],
                                   "regenerate": list(catalog.H3_REGENERATE_MODELS)},
             "attention_locked": services.attention_backend != "sol",
-            "default_seedvr2": request_defaults().get("seedvr2_model"),
+            "input_kandinsky_models": list(catalog.INPUT_IMAGE_KANDINSKY_OPTIONS),
+            "default_input_model": catalog.DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
         }
 
     # Settings --------------------------------------------------------------
@@ -922,7 +925,10 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
         slots = [slot for slot in body.get("slots") or [] if slot in catalog.INPUT_IMAGE_UPSCALE_SLOTS]
         if not slots:
             raise H3Error("Choose at least one image to upscale.")
-        values = [slots, str(body.get("model") or request_defaults().get("seedvr2_model")),
+        model = str(body.get("model") or catalog.DEFAULT_INPUT_IMAGE_UPSCALE_MODEL)
+        if model not in catalog.INPUT_IMAGE_UPSCALE_MODELS:
+            raise H3Error("Choose an input upscaler from the list.")
+        values = [slots, model,
                   int(body.get("seed", -1)), bool(body.get("force_offload")), int(body.get("width") or 1920),
                   int(body.get("height") or 1920), *(media.get(name) for name in IMAGE_SLOTS)]
         media_indices = tuple(6 + index for index, name in enumerate(IMAGE_SLOTS) if media.get(name))

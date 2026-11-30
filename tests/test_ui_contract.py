@@ -601,6 +601,7 @@ class UiContractTests(unittest.TestCase):
         }
         mode = controls["Media type"]
         self.assertEqual(mode["props"]["value"], "Video")
+        self.assertEqual(controls["Method"]["props"]["value"], _catalog.RECAVSR_4X)
         self.assertEqual(
             [choice[1] for choice in mode["props"]["choices"]],
             ["Video", "Image", "Audio"],
@@ -624,6 +625,7 @@ class UiContractTests(unittest.TestCase):
         self.assertTrue(updates[1]["visible"])
         self.assertFalse(updates[2]["visible"])
         self.assertTrue(updates[5]["visible"])
+        self.assertEqual(updates[7]["value"], _catalog.KANDINSKY_IMAGESR_4X)
         self.assertEqual(updates[7]["choices"], [
             _catalog.SEEDVR2_UPSCALE,
             *_catalog.RELAYVSR_OPTIONS,
@@ -631,6 +633,8 @@ class UiContractTests(unittest.TestCase):
             _catalog.LTX25_CQ_IMAGE_ENHANCER,
         ])
         self.assertTrue(updates[9]["visible"])
+        updates = self.demo.fns[dependency["id"]].fn("Video", filters.copy(), 48, None, mode_event)
+        self.assertEqual(updates[7]["value"], _catalog.RECAVSR_4X)
 
         tab_open = next(
             item

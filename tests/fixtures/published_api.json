@@ -61,7 +61,7 @@
         {"parameter_name": "easycache_end", "parameter_has_default": true, "parameter_default": 0.85, "type": "type_25"},
         {"parameter_name": "easycache_verbose", "parameter_has_default": true, "parameter_default": false, "type": "type_6"},
         {"parameter_name": "ref_image_size", "parameter_has_default": true, "parameter_default": "match", "type": "type_28"},
-        {"parameter_name": "postprocess", "parameter_has_default": true, "parameter_default": "None", "type": "type_100"},
+        {"parameter_name": "postprocess", "parameter_has_default": true, "parameter_default": "ReCaVSR 4x", "type": "type_100"},
         {"parameter_name": "reuse_unchanged_inputs", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
         {"parameter_name": "latent_upscale", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
         {"parameter_name": "latent_upscaler_model", "parameter_has_default": true, "parameter_default": "Quality (FP32)", "type": "type_30"},
@@ -152,7 +152,7 @@
     "/upscale_h3_input_images": {
       "parameters": [
         {"parameter_name": "selected_slots", "parameter_has_default": true, "parameter_default": [], "type": "type_55"},
-        {"parameter_name": "model_choice", "parameter_has_default": true, "parameter_default": "7B INT8", "type": "type_40"},
+        {"parameter_name": "model_choice", "parameter_has_default": true, "parameter_default": "Kandinsky ImageSR 4x", "type": "input_upscale_model"},
         {"parameter_name": "seed", "parameter_has_default": true, "parameter_default": -1, "type": "type_12"},
         {"parameter_name": "force_offload", "parameter_has_default": true, "parameter_default": false, "type": "type_6"},
         {"parameter_name": "frame_width", "parameter_has_default": true, "parameter_default": 1920, "type": "type_12"},
@@ -805,6 +805,22 @@
     "type_40": {
       "type": "string",
       "enum": [
+        "7B FP16",
+        "7B INT8",
+        "3B FP16",
+        "3B INT8",
+        "7B Sharp FP16",
+        "7B MXFP8",
+        "3B NVFP4",
+        "7B NVFP4",
+        "7B Sharp NVFP4"
+      ]
+    },
+    "input_upscale_model": {
+      "type": "string",
+      "enum": [
+        "Kandinsky ImageSR 4x",
+        "Kandinsky ImageSR 2x",
         "7B FP16",
         "7B INT8",
         "3B FP16",
@@ -1576,6 +1592,8 @@
       "type": "string",
       "enum": [
         "None",
+        "ReCaVSR 4x",
+        "ReCaVSR 2x",
         "SeedVR2 2x",
         "H3 Regenerate 2K · rank 16 (experimental)",
         "H3 Regenerate 2K · rank 384 (experimental)",

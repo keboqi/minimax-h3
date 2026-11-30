@@ -183,6 +183,10 @@ class MediaPageTests(unittest.TestCase):
         enhance = self.boot["enhance"]
         self.assertEqual(enhance["methods"]["Video"], list(catalog.POSTPROCESS_OPTIONS))
         self.assertEqual(enhance["methods"]["Image"], list(IMAGE_METHODS))
+        self.assertEqual(enhance["default_methods"], {
+            "Video": "ReCaVSR 4x",
+            "Image": "Kandinsky ImageSR 4x",
+        })
         self.assertEqual(enhance["resolution"], catalog.DEFAULT_UPSCALE_RESOLUTION)
         self.assertEqual(self.boot["set_as"], ["LTX · First frame", "Song · Visual inspiration"])
         self.assertEqual([value for _label, value in self.boot["sorts"]], ["newest", "oldest", "name"])

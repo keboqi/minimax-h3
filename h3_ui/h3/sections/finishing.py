@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 
 import gradio as gr
-from h3_app.catalog import FACE_REFINE_STRENGTH_RANGE, REFINEMENT_LORA_CHOICES
+from h3_app.catalog import AI_POSTPROCESS_OPTIONS, FACE_REFINE_STRENGTH_RANGE, RECAVSR_OPTIONS, REFINEMENT_LORA_CHOICES, SEEDVR2_UPSCALE
 
 if TYPE_CHECKING:
     from ..services import H3ViewServices
@@ -105,21 +105,23 @@ def build_finishing_section(
             value=defaults["postprocess"],
             label="After generation",
             info=(
-                "Optionally run SeedVR2, H3 Regenerate or LTX-2.5 upscaling immediately after the base H3 "
-                "video finishes. The source video remains in the gallery."
+                "ReCaVSR upscales the generated video by the selected factor. "
+                "Select None to skip the finishing pass. The source video remains in the gallery."
             ),
         )
-        with gr.Group(visible=False) as generation_postprocess_settings:
+        with gr.Group(visible=defaults["postprocess"] in AI_POSTPROCESS_OPTIONS) as generation_postprocess_settings:
             generation_upscale_resolution = gr.Dropdown(
                 choices=list(services.UPSCALE_RESOLUTION_PRESETS),
                 value=services.DEFAULT_UPSCALE_RESOLUTION,
                 label="Output resolution",
+                visible=defaults["postprocess"] not in RECAVSR_OPTIONS,
                 info="Fits the source inside the selected square while preserving aspect ratio.",
             )
             generation_seedvr2_model = gr.Dropdown(
                 choices=list(services.SEEDVR2_MODEL_CHOICES),
                 value=defaults["seedvr2_model"],
                 label="SeedVR2 model",
+                visible=defaults["postprocess"] == SEEDVR2_UPSCALE,
                 info=(
                     "Downloaded on first use. 7B INT8 is the default quality/VRAM "
                     "balance; FP16 favors fidelity, 7B Sharp favors stronger detail, "

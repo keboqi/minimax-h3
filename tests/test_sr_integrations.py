@@ -9,14 +9,17 @@ from unittest.mock import Mock
 from PIL import Image
 
 from h3_app.catalog import (
+    DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
     POSTPROCESS_OPTIONS,
     RECAVSR_OPTIONS,
+    UI_DEFAULTS,
 )
 from h3_app.errors import H3Error
+from h3_app.generation.finish_video import finish_video
 from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
 from h3_app.workflows.kandinsky_vsr import (
     build_kandinsky_vsr_graph,
@@ -76,6 +79,25 @@ def make_services(**overrides) -> MediaServices:
 
 
 class ReCaVSRTests(unittest.TestCase):
+    def test_h3_default_finishing_uses_recavsr_at_four_times_the_source_size(self):
+        services = make_services()
+        finishing = SimpleNamespace(
+            face_refine=False, postprocess=UI_DEFAULTS["postprocess"], upscale_resolution="unused",
+            upscale_force_offload=False, seedvr2_model="unused", ltx25_model="unused",
+        )
+        run = finish_video(
+            SimpleNamespace(finishing=finishing, media=SimpleNamespace(prompt="Scene")),
+            SimpleNamespace(models=None, actual_seed=11, resolved_width=640, resolved_height=360),
+            SimpleNamespace(media=services, models=services, workflows=services, execution=services),
+            Path("source.mp4"), "client", 0.0, Mock(), Mock(),
+        )
+        updates = list(run)
+        services.ensure_model_keys.assert_called_once_with(RECAVSR_MODEL_KEYS)
+        services.ensure_ltx25_upscale_models.assert_not_called()
+        graph = services.submit_prompt.call_args.args[0]
+        self.assertEqual(node(graph, "ReCaVSRUpscale")[1]["scale"], 4.0)
+        self.assertTrue(any("2560×1440" in update.status for update in updates))
+
     def test_video_graph_uses_int8_convrot_and_flashdecoder(self):
         for option, scale in RECAVSR_OPTIONS.items():
             with self.subTest(option=option):
@@ -188,6 +210,35 @@ class KandinskyVSRTests(unittest.TestCase):
 
 
 class KandinskyImageSRTests(unittest.TestCase):
+    def test_h3_input_upscale_replaces_selected_slots_with_fixed_scale_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.png"
+            Image.new("RGB", (32, 24)).save(source)
+
+            def upscale(*, input_path, output_path, upscale_factor, **kwargs):
+                with Image.open(input_path) as image:
+                    image.resize((image.width * upscale_factor, image.height * upscale_factor)).save(output_path)
+
+            services = make_services(
+                _runtime_config=lambda: SimpleNamespace(output_dir=root),
+                run_kandinsky_imagesr=Mock(side_effect=upscale),
+            )
+            updates = MediaController(services).upscale_selected_input_images(
+                ["First frame", "Picture 1"], DEFAULT_INPUT_IMAGE_UPSCALE_MODEL, -1, True, 80, 80,
+                str(source), None, str(source), *([None] * 8), progress=Mock(),
+            )
+            self.assertEqual(updates[-2], [updates[0]["value"], updates[2]["value"]])
+            self.assertEqual(updates[1], {"__type__": "update"})
+            for output in updates[-2]:
+                with Image.open(output) as image:
+                    self.assertEqual(image.size, (128, 96))
+            self.assertEqual(
+                [call.kwargs["force_offload"] for call in services.run_kandinsky_imagesr.call_args_list],
+                [True, False],
+            )
+            services.input_image_upscale_dimensions.assert_not_called()
+
     def test_image_methods_and_fields(self):
         for option in KANDINSKY_IMAGESR_OPTIONS:
             with self.subTest(option=option):
