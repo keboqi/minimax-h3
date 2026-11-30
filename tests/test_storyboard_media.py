@@ -243,6 +243,35 @@ class MediaSceneServiceTests(unittest.TestCase):
     def board(self):
         return self.service.load("a", self.storyboard_id)
 
+    def test_continuing_a_take_at_a_different_size_uses_its_video_tail(self):
+        defaults = {**profile(), "width": 320, "height": 192, "latent_upscale": False}
+        scenes = [sb.new_scene("Opening", "First shot"), sb.new_scene("Continue", "More action")]
+        storyboard_id = self.service.create("a", "Size test", defaults, scenes=scenes)
+
+        def render_take(values, graph, outputs):
+            self.graphs.append(graph)
+            video = self.runtime.output_dir / f"{graph.output_prefix}_00001_.mp4"
+            video.parent.mkdir(parents=True, exist_ok=True)
+            make_video(video, width=values["width"], height=values["height"], seconds=4, rate=24)
+            latent = f"{graph.latent_output_prefix}_00001_.safetensors"
+            write_latent(self.runtime.output_dir / latent, 39 if graph.continuation_video else 0)
+            outputs["latent"] = latent
+            yield GenerationUpdate(str(video), "Completed")
+
+        self.handlers.services = replace(self.handlers.services, generate_take=render_take)
+        list(self.handlers.generate_scene(storyboard_id, scenes[0]["id"], profile={**defaults, "width": 384}))
+        list(self.handlers.generate_scene(storyboard_id, scenes[1]["id"]))
+
+        continued = self.graphs[1]
+        self.assertIsNone(continued.continuation_source)
+        staged = self.runtime.input_dir / continued.continuation_video
+        self.assertEqual(probe(staged, "stream=width,height,nb_read_frames"), f"384,192,{sb.TAIL_FRAMES}")
+        document = self.service.load("a", storyboard_id)
+        self.assertEqual(sb.scene_states(document), [sb.DONE, sb.DONE])
+        self.assertEqual([item["blend"] for item in self.service.clips(document)], [False, True])
+        joined = self.service.render(document, self.root / "mixed-size.mp4")
+        self.assertEqual(probe(joined, "stream=width,height,nb_read_frames"), "320,192,153")
+
     def test_preparing_fits_the_range_to_the_canvas_and_cuts_its_tail(self):
         source = make_video(self.root / "wide.mp4", seconds=5, audio=False)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))

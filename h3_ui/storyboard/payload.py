@@ -136,6 +136,7 @@ def _scene(storyboard_id, board, index, states, continuations) -> dict[str, Any]
             "id": take_id,
             "number": number,
             "seed": take.get("seed"),
+            "h3_settings": take.get("profile_override") is not None,
             "source": take.get("source"),
             "source_name": take.get("source_name"),
             "duration": take.get("duration"),

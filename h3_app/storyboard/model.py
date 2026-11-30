@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from h3_app.contracts import GENERATION_FIELDS
+from h3_app.policy import h3_latent_upscale_dimensions
 
 # Whole seconds, within the H3 clip limit; a continuing scene's overlap must fit with room to spare.
 SCENE_SECONDS = tuple(range(5, 16))
@@ -157,6 +158,14 @@ def on_grid(value: float) -> int:
 def canvas(profile: dict[str, Any]) -> tuple[int, int]:
     """The storyboard's output size on the H3 grid, as ``(width, height)``."""
     return on_grid(profile["width"]), on_grid(profile["height"])
+
+
+def generation_canvas(profile: dict[str, Any]) -> tuple[int, int]:
+    """The actual target size of an H3 take, including latent upscale alignment."""
+    if profile.get("latent_upscale"):
+        _, _, width, height = h3_latent_upscale_dimensions(profile["width"], profile["height"])
+        return width, height
+    return canvas(profile)
 
 
 def shaped_like(profile: dict[str, Any], width: int, height: int) -> tuple[int, int]:
@@ -455,7 +464,9 @@ def check_scene(board: dict[str, Any], index: int) -> None:
         raise ValueError(f"Scene {index + 1}: " + "; ".join(issues) + ".")
 
 
-def scene_request_values(board: dict[str, Any], index: int, defaults: dict[str, Any], seed: int) -> dict[str, Any]:
+def scene_request_values(
+    board: dict[str, Any], index: int, defaults: dict[str, Any], seed: int, *, profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Every H3 generate value for one take of this scene."""
     scene = board["scenes"][index]
     if is_media(scene):
@@ -465,7 +476,7 @@ def scene_request_values(board: dict[str, Any], index: int, defaults: dict[str, 
     flow = flows_from_previous(board, index)
     prompt, pictures = cast_prompt(board, scene) if mode == REFERENCES else (scene["prompt"].strip(), [])
     values = dict(defaults)
-    values.update(board["profile"])
+    values.update(board["profile"] if profile is None else profile)
     values.update(
         mode=mode,
         prompt=prompt,

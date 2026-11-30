@@ -117,18 +117,23 @@ test("the inspector Generate button follows readiness, takes, and run state", ()
   item.issues = ["Write a prompt"];
   page.renderInspector();
   const generate = $("inspector-generate-scene");
+  const generateWithH3 = $("inspector-generate-h3");
   assert.equal(generate.disabled, true);
+  assert.equal(generateWithH3.disabled, true);
 
   item.issues = [];
   page.renderInspectorDerived();
   assert.equal($("inspector-generate-scene"), generate);
   assert.equal(generate.disabled, false);
+  assert.equal(generateWithH3.disabled, false);
 
   page.followRun({id: "run-A", active: true});
   assert.equal(generate.disabled, true);
+  assert.equal(generateWithH3.disabled, true);
   item.takes = [{id: "take-A"}];
   page.followRun(null);
   assert.equal(generate.disabled, false);
+  assert.equal(generateWithH3.disabled, false);
   assert.equal(generate.textContent, "Generate another take");
 });
 

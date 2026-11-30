@@ -50,9 +50,10 @@ WRITER_DEFAULTS = {
     "local_prompt_top_p": 0.9, "local_prompt_greedy": False, "local_prompt_seed": 0,
 }
 GENERATE_SCENE, GENERATE_REMAINING, SWITCH_AND_REGENERATE = "scene", "remaining", "switch"
+GENERATE_WITH_H3_SETTINGS = "scene_h3_settings"
 GENERATE_SUBTITLES = "subtitles"
 LOG = logging.getLogger(__name__)
-# Tail clips of scenes from Media, staged in ComfyUI's input for the scene that continues them.
+# Video tails staged in ComfyUI's input for the scene that continues them.
 TAIL_CATEGORY = "storyboard_tails"
 
 
@@ -166,10 +167,13 @@ class StoryboardHandlers(StoryboardApiHandlers):
             scenes.append(sb.new_scene(sb.title_from(text), text, seconds=length or int(seconds), link=link))
         return self.service.create(owner, name, self._profile_for(owner), scenes=scenes)
 
-    def apply_profile(self, owner, storyboard_id):
+    def current_h3_profile(self, owner):
         if "profile" not in self.settings.get(owner, {}):
-            raise H3Error("Open Storyboard from the Studio's tab so it can read your MiniMax H3 settings.")
-        self.service.apply_profile(owner, storyboard_id, self._profile_for(owner))
+            raise H3Error("Open MiniMax H3 in Studio first so Storyboard can read your current settings.")
+        return self._profile_for(owner)
+
+    def apply_profile(self, owner, storyboard_id):
+        self.service.apply_profile(owner, storyboard_id, self.current_h3_profile(owner))
 
     def enhance(self, owner, storyboard_id, scene_id, writer: dict[str, Any] | None = None) -> str:
         """Improve the scene's prompt with the MiniMax H3 prompt writer and its settings."""
@@ -448,7 +452,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
         return path
 
     # Generation ------------------------------------------------------------
-    def _take(self, owner, storyboard_id, scene_id, seed):
+    def _take(self, owner, storyboard_id, scene_id, seed, *, profile=None, take_id=None):
         """Generate one take of the selected scene and yield status text."""
         service = self.service
         board = service.load(owner, storyboard_id)
@@ -458,9 +462,10 @@ class StoryboardHandlers(StoryboardApiHandlers):
         source = None
         if sb.flows_from_previous(board, index):
             source = board["takes"][board["scenes"][index - 1]["in_use"]]
-        take_id = sb.new_id()
+        take_id = take_id or sb.new_id()
         prefix = service.take_prefix(storyboard_id, scene["id"], take_id)
         tail = None
+        reencoded_source = False
         if source is not None and not source.get("latent"):
             # A scene from Media: this take's graph encodes the clip's ending itself.
             if not source.get("tail"):
@@ -476,6 +481,19 @@ class StoryboardHandlers(StoryboardApiHandlers):
                     f"{sb.TAIL_FRAMES / sb.model.FPS:.1f} s)."
                 )
             tail = stage_file(source["tail"], TAIL_CATEGORY, reuse=True, runtime=service.runtime())
+        elif source is not None and (profile is not None or source.get("profile_override") is not None):
+            source_profile = source.get("profile_override", board["profile"])
+            target_profile = profile if profile is not None else board["profile"]
+            if (sb.model.generation_canvas(source_profile) != sb.model.generation_canvas(target_profile)
+                    or (target_profile.get("latent_upscale") and not source.get("stage_latent"))):
+                # Re-encode the preceding video at the sizes the new sampler needs.
+                video = source.get("video")
+                if not video or not Path(video).is_file():
+                    raise H3Error(f"Scene {index}'s video is needed to continue at these settings.")
+                with TemporaryDirectory(prefix="storyboard-tail-") as directory:
+                    ending = clip.cut_tail(video, Path(directory) / "tail.mkv", frames=clip.video_frame_total(video))
+                    tail = stage_file(str(ending), TAIL_CATEGORY, reuse=True, runtime=service.runtime())
+                reencoded_source = True
         graph = StoryboardGraph(
             output_prefix=prefix,
             latent_output_prefix=prefix,
@@ -484,8 +502,9 @@ class StoryboardHandlers(StoryboardApiHandlers):
             continuation_video=tail,
             continuation_frames=int(scene["overlap"]),
         )
+        # Scene freshness follows the storyboard's inputs. The per-take profile is saved separately.
         inputs = sb.scene_inputs(board, index)
-        values = sb.scene_request_values(board, index, self.services.request_defaults(), seed)
+        values = sb.scene_request_values(board, index, self.services.request_defaults(), seed, profile=profile)
         outputs: dict[str, str] = {}
         video = None
         for update in self.services.generate_take(values, graph, outputs):
@@ -498,7 +517,8 @@ class StoryboardHandlers(StoryboardApiHandlers):
         outputs["prefix_frames"] = latent_prefix_frames(service.output_path(outputs["latent"])) if source else 0
         job = CURRENT_JOB.get()
         saved = service.record_take(owner, storyboard_id, scene["id"], take_id, video=video, latents=outputs,
-                                    seed=seed, inputs=inputs, job_id=job.id if job else None)
+                                    seed=seed, inputs=inputs, job_id=job.id if job else None,
+                                    profile_override=profile, reencoded_source=reencoded_source)
         if saved.get("auto_score"):
             # Score asynchronously in the background with prompt + active refs so generation never waits.
             captured = self.settings.get(owner, {})
@@ -578,34 +598,37 @@ class StoryboardHandlers(StoryboardApiHandlers):
         self.service.prepare_media_scene(owner, storyboard_id, scene_id)
         yield f"Scene {index + 1} prepared."
 
-    def _run_scene(self, owner, storyboard_id, scene_id):
+    def _run_scene(self, owner, storyboard_id, scene_id, *, profile=None, take_id=None):
         board = self.service.load(owner, storyboard_id)
         index = self.service.scene_index(board, scene_id)
         scene = board["scenes"][index]
         self.running_scene[(owner, storyboard_id)] = scene["id"]
         if sb.is_media(scene):
+            if profile is not None:
+                raise H3Error("Choose a generated scene to use MiniMax H3 settings.")
             yield from self.prepare_scene(owner, storyboard_id, scene_id)
             return
-        count = int(scene["takes_per_run"])
+        count = 1 if profile is not None else int(scene["takes_per_run"])
         base = int(scene["seed"])
         seeds = [random.randrange(0, 2**63 - 1) if base < 0 else base + number for number in range(count)]
         for number, seed in enumerate(seeds, 1):
             job = CURRENT_JOB.get()
             if job is not None:
                 job.check()
-            for status in self._take(owner, storyboard_id, scene_id, seed):
+            for status in self._take(owner, storyboard_id, scene_id, seed, profile=profile, take_id=take_id):
                 yield (f"Take {number}/{count} · " if count > 1 else "") + status
 
-    def generate_scene(self, storyboard_id, scene_id, request=None):
+    def generate_scene(self, storyboard_id, scene_id, request=None, *, profile=None):
         """Yields (status, the new take's video once done)."""
         owner = require_owner(request)
         if not storyboard_id or not scene_id:
             raise H3Error("Select a scene first.")
-        for status in self._run_scene(owner, storyboard_id, scene_id):
+        take_id = sb.new_id() if profile is not None else None
+        for status in self._run_scene(owner, storyboard_id, scene_id, profile=profile, take_id=take_id):
             yield status, None
         board = self.service.load(owner, storyboard_id)
         index = self.service.scene_index(board, scene_id)
-        take = board["takes"].get(board["scenes"][index]["in_use"])
+        take = board["takes"].get(take_id or board["scenes"][index]["in_use"])
         yield f"Scene {index + 1} {made(board['scenes'][index])}.", take["video"] if take else None
 
     def generate_remaining(self, storyboard_id, request=None):
@@ -679,14 +702,16 @@ class StoryboardHandlers(StoryboardApiHandlers):
         affected = [later for later in self.depends_on(board, index) if later in pending]
         yield from self._generate_pending(owner, storyboard_id, board, affected)
 
-    def run_job(self, action, storyboard_id, scene_id, take_id, request=None):
-        """The storyboard job family's one callback; its values are what the Jobs tab retries."""
+    def run_job(self, action, storyboard_id, scene_id, selection, request=None):
+        """Run a retained job. Selection holds the take ID for a switch or the captured H3 profile."""
         if action == GENERATE_SCENE:
             yield from self.generate_scene(storyboard_id, scene_id, request)
+        elif action == GENERATE_WITH_H3_SETTINGS:
+            yield from self.generate_scene(storyboard_id, scene_id, request, profile=selection)
         elif action == GENERATE_REMAINING:
             yield from self.generate_remaining(storyboard_id, request)
         elif action == SWITCH_AND_REGENERATE:
-            yield from self.switch_and_regenerate(storyboard_id, scene_id, take_id, request)
+            yield from self.switch_and_regenerate(storyboard_id, scene_id, selection, request)
         elif action == GENERATE_SUBTITLES:
             if self.services.free_gpu is None:
                 raise H3Error("Audio subtitles are generated on the GPU endpoint.")

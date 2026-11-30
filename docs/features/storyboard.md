@@ -92,6 +92,12 @@ first and names them, and the first fresh start after them that stays as it is:
 **Switch and regenerate them**, **Switch, regenerate later**, or **Cancel**. Fresh
 starts stop changes from rippling further.
 
+In Studio, **Generate one take with current H3 settings** uses the settings last saved
+on the MiniMax H3 page for a single take of the selected scene. The scene supplies the
+prompt, references, duration and seed. Storyboard keeps its saved settings and leaves
+the current take in use when there is one. Select the take marked **H3 settings** to
+preview it or choose **Use this take**.
+
 You can also add a video manually as a new take on any generated scene using **Upload
 take** (for example, after editing a generated take in another tool) or **From Media**
 (to pick a video from the Media library). The clip is conformed to the storyboard's

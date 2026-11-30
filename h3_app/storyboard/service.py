@@ -521,7 +521,8 @@ class StoryboardService:
         return members
 
     # Takes -----------------------------------------------------------------
-    def record_take(self, owner, storyboard_id, scene_id, take_id, *, video, latents, seed, inputs, job_id=None):
+    def record_take(self, owner, storyboard_id, scene_id, take_id, *, video, latents, seed, inputs, job_id=None,
+                    profile_override=None, reencoded_source=False):
         prefix_frames = int(latents.get("prefix_frames", 0))
 
         def edit(board):
@@ -531,11 +532,16 @@ class StoryboardService:
                 "latent": latents["latent"], "stage_latent": latents.get("stage_latent"),
                 "prefix_frames": prefix_frames, "seed": int(seed), "job_id": job_id, "inputs": inputs,
             }
+            if profile_override is not None:
+                board["takes"][take_id]["profile_override"] = profile_override
+            if reencoded_source:
+                board["takes"][take_id]["reencoded_source"] = True
             scene["takes"].append(take_id)
-            # A take made from the scene as it is now replaces one made from older inputs;
-            # later takes of the same inputs leave the choice in use alone.
+            # An experiment preserves the selected take. Regular generation replaces stale inputs.
             current = board["takes"].get(scene["in_use"]) if scene["in_use"] else None
-            if current is None or current["inputs"] != inputs or current.get("omitted"):
+            if current is None or current.get("omitted") or (
+                profile_override is None and current["inputs"] != inputs
+            ):
                 scene["in_use"] = take_id
         return self.change(owner, storyboard_id, edit)[0]
 
@@ -1051,7 +1057,9 @@ class StoryboardService:
             # fine detail such as eyes would otherwise jump at the join.
             prev_scene = board["scenes"][index - 1] if index > 0 else None
             prev_take = model.active_take(board, prev_scene) if prev_scene else None
-            blend = bool(flows and trim and (model.is_media(prev_scene) or (prev_take and not prev_take.get("latent"))))
+            blend = bool(flows and trim and (
+                take.get("reencoded_source") or model.is_media(prev_scene) or (prev_take and not prev_take.get("latent"))
+            ))
             clips.append({"video": take["video"], "trim_frames": trim, "blend": blend})
         return clips
 
@@ -1060,10 +1068,16 @@ class StoryboardService:
                translations: dict[str, list[str]] | None = None, translation_language: str = "") -> Path:
         """Join the takes, trimming repeated overlap and optionally burning captions into the picture."""
         clips = self.clips(board, include_outdated=include_outdated)
-        # A video from Media or imported take is fitted to the canvas, which a generated take's size may differ from.
+        # Media and experimental takes can have different dimensions from regular generated takes.
         width, height = model.canvas(board["profile"])
         mixed = any(
             model.is_media(scene) or ((take := model.active_take(board, scene)) and not take.get("latent"))
+            for scene in board["scenes"]
+        )
+        generation_size = model.generation_canvas(board["profile"])
+        resize = mixed or any(
+            (profile := board["takes"][scene["in_use"]].get("profile_override"))
+            and model.generation_canvas(profile) != generation_size
             for scene in board["scenes"]
         )
         audio_norm = (
@@ -1097,7 +1111,7 @@ class StoryboardService:
             color = probe_video_color(item["video"])
             clip_norm = (
                 f",{bt709_normalize_filter(**color, target_size=f'{width}:{height}')},setsar=1"
-                if mixed
+                if resize
                 else f",{bt709_normalize_filter(**color)}"
             )
             start = int(item["trim_frames"])

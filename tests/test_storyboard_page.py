@@ -257,6 +257,48 @@ class StoryboardPageTests(unittest.TestCase):
         job = next(job for job in JOBS.records.values() if job.family == "storyboard" and job.id in JOBS.records)
         self.assertEqual(job.state, "completed")
 
+    def test_one_take_uses_current_h3_settings_without_changing_the_storyboard(self):
+        board = self.create()
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        url = f"{API}/boards/{board['id']}"
+        first = board["scenes"][0]
+        defaults = self.service.load(owner, board["id"])["profile"]
+        seen = []
+
+        def capture_take(values, graph, outputs):
+            seen.append(values)
+            yield from self.fake_take(values, graph, outputs)
+
+        self.handlers.services = replace(self.handlers.services, generate_take=capture_take)
+        self.client.post(f"{url}/generate", json={"action": "remaining"}).raise_for_status()
+        self.assertIsNone(self.wait_for_run(board)["error"])
+        before = self.client.get(url).json()
+        self.client.patch(self.scene_url(board, 0), json={"takes_per_run": 3, "seed": 42}).raise_for_status()
+        action = {"action": "scene_h3_settings", "scene_id": first["id"]}
+        self.assertEqual(self.client.post(f"{url}/generate", json=action).status_code, 400)
+        self.handlers.capture_settings(owner, {"width": 1024, "steps": 7}, {})
+        self.client.post(f"{url}/generate", json=action).raise_for_status()
+        self.assertIsNone(self.wait_for_run(board)["error"])
+
+        after = self.client.get(url).json()
+        self.assertEqual(after["done"], 3)
+        self.assertEqual(after["scenes"][0]["in_use"], before["scenes"][0]["in_use"])
+        self.assertEqual(after["scenes"][1:], before["scenes"][1:])
+        self.assertEqual(len(after["scenes"][0]["takes"]), 2)
+        variant = after["scenes"][0]["takes"][-1]
+        self.assertTrue(variant["h3_settings"])
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(
+            {field: seen[-1][field] for field in ("width", "steps", "prompt", "seed")},
+            {"width": 1024, "steps": 7, "prompt": "One.", "seed": 42},
+        )
+        saved = self.service.load(owner, board["id"])
+        self.assertEqual(saved["profile"], defaults)
+        take = saved["takes"][variant["id"]]
+        job = JOBS.records[take["job_id"]]
+        self.assertEqual(job.values()[3], take["profile_override"])
+        self.assertIn(take["video"], job.outputs)
+
     def test_review_reads_the_selected_takes_saved_generation_settings(self):
         board = self.create()
         self.client.post(f"{API}/boards/{board['id']}/generate", json={"action": "remaining"}).raise_for_status()

@@ -661,12 +661,18 @@
   const generateSceneButton = (item, id) => state.boot.gpu && button(generateSceneLabel(item),
     () => startGeneration({action: "scene", scene_id: item.id}), "btn primary",
     {disabled: generateSceneDisabled(item), id});
+  const generateWithH3Button = (item) => state.boot.gpu && button("Generate one take with current H3 settings",
+    () => startGeneration({action: "scene_h3_settings", scene_id: item.id}), "btn",
+    {disabled: generateSceneDisabled(item), id: "inspector-generate-h3",
+      title: "Use the settings last saved in MiniMax H3 for this take only"});
 
   const syncInspectorGenerate = () => {
     const generate = $("inspector-generate-scene");
     if (!generate) return;
     const item = scene();
     generate.disabled = generateSceneDisabled(item);
+    const generateWithH3 = $("inspector-generate-h3");
+    if (generateWithH3) generateWithH3.disabled = generate.disabled;
     const label = generateSceneLabel(item);
     if (generate.textContent !== label) generate.textContent = label;
   };
@@ -676,6 +682,7 @@
     if (take.source === "upload") return "Uploaded";
     if (take.source === "library") return "Media";
     if (take.source === "h3_edit") return "H3 edit";
+    if (take.h3_settings) return `H3 settings · #${take.seed}`;
     if (take.seed !== undefined && take.seed !== null) return `#${take.seed}`;
     return "";
   };
@@ -2043,6 +2050,7 @@
         h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
         ` · ${item.added || item.runs_as}`),
       generateSceneButton(item, "inspector-generate-scene"),
+      generateWithH3Button(item),
       checklist(item));
 
     const body = tab === "media" ? mediaTab : (tab === "timing" ? timingTab : (tab === "review" ? reviewTab : promptTab));

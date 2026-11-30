@@ -38,7 +38,8 @@ from ..page_routes import install_static_page, interrupt_active_run, owner_of, s
 from ..page_runs import Run as Run, Runs as Runs, guarded as guarded
 from .auto import WAITING, AutoRenders
 from .handlers import (
-    GENERATE_REMAINING, GENERATE_SCENE, GENERATE_SUBTITLES, SWITCH_AND_REGENERATE, StoryboardHandlers,
+    GENERATE_REMAINING, GENERATE_SCENE, GENERATE_SUBTITLES, GENERATE_WITH_H3_SETTINGS,
+    SWITCH_AND_REGENERATE, StoryboardHandlers,
 )
 from .payload import board_payload, file_url, referenced_paths, translation_track_url
 
@@ -120,10 +121,10 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             return None
         return run.public(handlers.running_scene.get((owner, storyboard_id)) if run.kind == "generate" else None)
 
-    def start_generation(owner, storyboard_id, action, session, scene_id=None, take_id=None) -> Run:
+    def start_generation(owner, storyboard_id, action, session, scene_id=None, selection=None) -> Run:
         def work(run):
             # Accepted here, once this is the storyboard's only run: a refused run leaves no job.
-            job = JOBS.accept(owner, "storyboard", [action, storyboard_id, scene_id, take_id],
+            job = JOBS.accept(owner, "storyboard", [action, storyboard_id, scene_id, selection],
                               callback=handlers.run_job, output_indices=(1,), key=uuid.uuid4().hex)
             run.job_id = job.id
             try:
@@ -882,12 +883,19 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             raise H3Error("Scenes are generated on the GPU endpoint.")
         owner = owner_of(request)
         action = body.get("action")
-        if action not in (GENERATE_SCENE, GENERATE_REMAINING, SWITCH_AND_REGENERATE):
+        if action not in (GENERATE_SCENE, GENERATE_WITH_H3_SETTINGS, GENERATE_REMAINING, SWITCH_AND_REGENERATE):
             raise H3Error("Unknown generation request.")
         board = handlers.service.load(owner, storyboard_id)
-        if action == GENERATE_SCENE:
-            sb.check_scene(board, handlers.service.scene_index(board, body.get("scene_id")))
-        start_generation(owner, storyboard_id, action, session_of(request), body.get("scene_id"), body.get("take_id"))
+        scene_id = body.get("scene_id")
+        selection = body.get("take_id")
+        if action in (GENERATE_SCENE, GENERATE_WITH_H3_SETTINGS):
+            index = handlers.service.scene_index(board, scene_id)
+            sb.check_scene(board, index)
+            if action == GENERATE_WITH_H3_SETTINGS:
+                if sb.is_media(board["scenes"][index]):
+                    raise H3Error("Choose a generated scene to use MiniMax H3 settings.")
+                selection = handlers.current_h3_profile(owner)
+        start_generation(owner, storyboard_id, action, session_of(request), scene_id, selection)
         return {"run": run_payload(owner, storyboard_id)}
 
     @app.post(f"{api}/boards/{{storyboard_id}}/subtitles", include_in_schema=False)
