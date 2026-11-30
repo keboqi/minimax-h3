@@ -1,0 +1,860 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Media — Browse &amp; Stage Inspector</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    a { color: #06584a; text-decoration: none; }
+    a:hover { color: #076e5d; }
+    :focus-visible { outline: 2px solid #076e5d; outline-offset: 2px; }
+  </style>
+</helmet>
+
+<main style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45;">
+
+  <!-- Unified Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; align-items: center; gap: 9px;">
+      <span style="width: 32px; height: 32px; border-radius: 8px; background: {{t.soft}}; border: 1px solid {{t.dash}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><circle cx="8.5" cy="9.5" r="1.5"></circle><path d="M21 15l-5-5L5 20"></path></svg>
+      </span>
+      <div style="display: flex; flex-direction: column;">
+        <strong style="font-size: 15px; font-weight: 700; letter-spacing: -0.01em; line-height: 1.2;">Media Library</strong>
+        <span style="font-size: 11.5px; color: {{t.muted}}; line-height: 1.2;">121 indexed outputs · 4.8 GB</span>
+      </div>
+    </div>
+
+    <!-- Media Kind Switcher -->
+    <div role="group" aria-label="Media type" style="display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}};">
+      <sc-for list="{{kindTabs}}" as="kt" hint-placeholder-count="3">
+        <button type="button" onClick="{{kt.pick}}" aria-pressed="{{kt.pressed}}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border: 0; border-radius: 6px; background: {{kt.bg}}; color: {{kt.color}}; font-size: 13px; font-weight: {{kt.weight}}; box-shadow: {{kt.shadow}};">
+          <span>{{kt.label}}</span>
+          <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; color: {{kt.countColor}};">{{kt.count}}</span>
+        </button>
+      </sc-for>
+    </div>
+
+    <!-- Live Search Input (no redundant Search button) -->
+    <label style="display: flex; align-items: center; gap: 8px; flex: 1 1 250px; min-width: 200px; max-width: 380px; min-height: 36px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.bg}}; color: {{t.muted}};">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+      <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);">Search media</span>
+      <input type="search" value="{{query}}" onInput="{{onSearch}}" placeholder="Filter filenames, prompts, tags, or models…" style="flex: 1; min-width: 0; border: 0; background: transparent; color: {{t.text}}; font-size: 13px; outline: none;">
+    </label>
+
+    <!-- Single Favorites Toggle (replaces duplicate button + chip) -->
+    <button type="button" onClick="{{toggleFavoritesOnly}}" aria-pressed="{{favFilterPressed}}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid {{favFilterBorder}}; border-radius: 8px; background: {{favFilterBg}}; color: {{favFilterColor}}; font-size: 13px; font-weight: 600;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="{{favFilterFill}}" stroke="{{favFilterStroke}}" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
+      <span>Starred</span>
+      <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; opacity: 0.85;">{{starredCount}}</span>
+    </button>
+
+    <!-- Engine & Sort Compact Filters -->
+    <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: {{t.muted}};">
+      <span>Engine</span>
+      <select value="{{engine}}" onChange="{{onEngine}}" style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 500;">
+        <option value="all">All engines</option>
+        <option value="MiniMax H3">MiniMax H3</option>
+        <option value="ReCaVSR 4x">ReCaVSR 4x</option>
+        <option value="Drama3">Drama3 Soundstage</option>
+        <option value="Dubbing">Dubbing Studio</option>
+        <option value="Ming-Image">Ming-Image Layer</option>
+        <option value="Flux.3">Flux.3 Pro</option>
+      </select>
+    </label>
+
+    <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: {{t.muted}};">
+      <span>Sort</span>
+      <select value="{{sort}}" onChange="{{onSort}}" style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 500;">
+        <option value="newest">Newest first</option>
+        <option value="oldest">Oldest first</option>
+        <option value="name">Filename A–Z</option>
+      </select>
+    </label>
+
+    <div style="flex: 1 1 auto;"></div>
+
+    <!-- Workspace Mode Links & Primary Ingest -->
+    <a href="CompareAndBatch.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600; text-decoration: none;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><line x1="12" y1="4" x2="12" y2="20"></line></svg>
+      <span>Compare &amp; Batch</span>
+      <span style="padding: 1px 6px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">{{pairReadyCount}}/2</span>
+    </a>
+
+    <button type="button" onClick="{{toggleTheme}}" aria-label="Switch color theme" style="width: 36px; height: 36px; padding: 0; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.muted}}; display: inline-flex; align-items: center; justify-content: center;">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+    </button>
+
+    <a href="AddMediaSheet.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 14px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 600; text-decoration: none;">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+      <span>Add media</span>
+    </a>
+  </header>
+
+  <!-- Main Split Workarea: Catalog (Left) + Wider Stage Inspector (Right) -->
+  <div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; padding: 16px 20px 24px; width: 100%; max-width: 1720px; margin: 0 auto;">
+
+    <!-- Left Column: Filter Summary + Asset Grid + Sticky Compare Dock -->
+    <section aria-label="Asset catalog" style="flex: 999 1 600px; min-width: 0; display: flex; flex-direction: column; gap: 12px;">
+
+      <!-- Sub-toolbar: Live Status + Upkeep Link + Active Filter Reset -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 14px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 10px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: {{t.muted}};">
+          <span style="font-weight: 600; color: {{t.text}};">{{visibleCountLabel}}</span>
+          <span>·</span>
+          <span>Hover or use card controls to star or assign A/B compare</span>
+          <sc-if value="{{hasActiveFilters}}" hint-placeholder-val="{{false}}">
+            <button type="button" onClick="{{clearFilters}}" style="min-height: 26px; padding: 0 9px; border: 1px solid {{t.dash}}; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 600;">Reset filters ×</button>
+          </sc-if>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <a href="AddMediaSheet.dc.html" style="display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 9px; border-radius: 6px; color: {{t.ink}}; font-size: 12.5px; font-weight: 600;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path></svg>
+            <span>Scan &amp; upkeep</span>
+          </a>
+        </div>
+      </div>
+
+      <!-- Empty Filter State -->
+      <sc-if value="{{isEmpty}}" hint-placeholder-val="{{false}}">
+        <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 56px 20px; border: 1.5px dashed {{t.dash}}; border-radius: 12px; background: {{t.surface}}; text-align: center;">
+          <strong style="font-size: 15px; color: {{t.text}};">No matching assets in {{mode}}</strong>
+          <span style="font-size: 13px; color: {{t.muted}}; max-width: 420px;">Clear your current search or engine filter, import files from your computer, or scan historical studio folders.</span>
+          <button type="button" onClick="{{clearFilters}}" style="margin-top: 4px; min-height: 36px; padding: 0 14px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600;">Show all {{mode}} items</button>
+        </div>
+      </sc-if>
+
+      <!-- Responsive Asset Card Grid -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min({{cardMinWidth}}, 100%), 1fr)); gap: {{gridGap}};">
+        <sc-for list="{{cards}}" as="card" hint-placeholder-count="6">
+          <article style="display: flex; flex-direction: column; gap: 8px; padding: {{cardPad}}; border: {{card.borderWidth}} solid {{card.borderColor}}; border-radius: 12px; background: {{card.bg}}; box-shadow: {{card.shadow}}; min-width: 0;">
+
+            <!-- Cinema Thumbnail Frame with Direct Quick Controls -->
+            <div style="position: relative; aspect-ratio: 16 / 9; border-radius: 8px; overflow: hidden; background: {{t.screen}}; border: 1px solid {{t.line}};">
+              <button type="button" onClick="{{card.select}}" aria-label="Inspect {{card.name}}" style="position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; background: {{card.artBg}}; display: flex; align-items: center; justify-content: center;">
+                <!-- Scene visual composition -->
+                <span aria-hidden="true" style="position: absolute; inset: 0; background: {{card.artOverlay}}; transform: {{card.artScale}};"></span>
+                <sc-if value="{{card.isAudio}}" hint-placeholder-val="{{false}}">
+                  <span aria-hidden="true" style="position: relative; display: inline-flex; align-items: center; gap: 4px; height: 42px; padding: 0 14px; border-radius: 999px; background: rgba(9, 15, 13, 0.72); border: 1px solid rgba(134, 229, 204, 0.35);">
+                    <span style="width: 3px; height: 14px; border-radius: 2px; background: #66d8bb;"></span>
+                    <span style="width: 3px; height: 28px; border-radius: 2px; background: #66d8bb;"></span>
+                    <span style="width: 3px; height: 20px; border-radius: 2px; background: #8ee6cf;"></span>
+                    <span style="width: 3px; height: 32px; border-radius: 2px; background: #66d8bb;"></span>
+                    <span style="width: 3px; height: 12px; border-radius: 2px; background: #8ee6cf;"></span>
+                    <span style="width: 3px; height: 24px; border-radius: 2px; background: #66d8bb;"></span>
+                    <span style="width: 3px; height: 18px; border-radius: 2px; background: #8ee6cf;"></span>
+                  </span>
+                </sc-if>
+              </button>
+
+              <!-- Direct Star Button on Card -->
+              <button type="button" onClick="{{card.toggleFav}}" aria-label="{{card.favAria}}" aria-pressed="{{card.favPressed}}" style="position: absolute; top: 7px; left: 7px; z-index: 2; width: 28px; height: 28px; padding: 0; border: 1px solid rgba(255,255,255,0.18); border-radius: 999px; background: rgba(9, 15, 13, 0.72); color: {{card.starColor}}; display: inline-flex; align-items: center; justify-content: center;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="{{card.starFill}}" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
+              </button>
+
+              <!-- Compare Slot Pill (A or B) -->
+              <sc-if value="{{card.hasSlot}}" hint-placeholder-val="{{false}}">
+                <span style="position: absolute; top: 7px; right: 7px; z-index: 2; pointer-events: none; padding: 2px 8px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">Slot {{card.slotLabel}}</span>
+              </sc-if>
+
+              <!-- Spec / Duration Badge -->
+              <span style="position: absolute; bottom: 7px; right: 7px; z-index: 2; pointer-events: none; padding: 2px 7px; border-radius: 6px; background: rgba(9, 15, 13, 0.82); color: #eaf2ee; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 500;">{{card.specBadge}}</span>
+
+              <!-- Special Capability Badge (4 layers / Soundstage / Dub) -->
+              <sc-if value="{{card.hasFeatureBadge}}" hint-placeholder-val="{{true}}">
+                <span style="position: absolute; bottom: 7px; left: 7px; z-index: 2; pointer-events: none; padding: 2px 7px; border-radius: 6px; background: rgba(7, 110, 93, 0.9); color: #ffffff; font-size: 11px; font-weight: 600;">{{card.featureBadge}}</span>
+              </sc-if>
+            </div>
+
+            <!-- Card Metadata + Quick Compare Controls -->
+            <div style="display: flex; flex-direction: column; gap: 6px; padding: 0 2px; min-width: 0;">
+              <button type="button" onClick="{{card.select}}" style="padding: 0; border: 0; background: transparent; text-align: left; display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+                <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12.5px; font-weight: 600; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%;">{{card.name}}</span>
+                <span style="font-size: 12px; color: {{t.muted}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%;">{{card.subtitle}}</span>
+              </button>
+
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-top: 4px; border-top: 1px solid {{t.line}};">
+                <span style="display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: {{t.raised}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{card.engine}}</span>
+                <sc-if value="{{card.canCompare}}" hint-placeholder-val="{{true}}">
+                  <div style="display: inline-flex; align-items: center; gap: 4px; flex: none;">
+                    <button type="button" onClick="{{card.assignA}}" aria-pressed="{{card.isA}}" aria-label="Assign {{card.name}} to compare slot A" style="min-height: 24px; padding: 0 7px; border: 1px solid {{card.aBorder}}; border-radius: 5px; background: {{card.aBg}}; color: {{card.aColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">A</button>
+                    <button type="button" onClick="{{card.assignB}}" aria-pressed="{{card.isB}}" aria-label="Assign {{card.name}} to compare slot B" style="min-height: 24px; padding: 0 7px; border: 1px solid {{card.bBorder}}; border-radius: 5px; background: {{card.bBg}}; color: {{card.bColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">B</button>
+                  </div>
+                </sc-if>
+              </div>
+            </div>
+          </article>
+        </sc-for>
+      </div>
+
+      <!-- Sticky Compare Mini-Dock (replaces buried bottom tray) -->
+      <div role="region" aria-label="Active A/B comparison pair" style="position: sticky; bottom: 12px; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 14px; border: 1px solid {{t.dash}}; border-radius: 12px; background: {{t.surface}}; box-shadow: 0 10px 28px rgba(15, 28, 24, 0.14);">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0;">
+          <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.ink}};">Compare Pair</span>
+          <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.line}}; max-width: 240px;">
+            <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex: none;">A</span>
+            <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{slotAName}}</span>
+          </div>
+          <span style="color: {{t.muted}}; font-size: 12px; font-weight: 600;">vs</span>
+          <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.line}}; max-width: 240px;">
+            <span style="width: 18px; height: 18px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex: none;">B</span>
+            <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{slotBName}}</span>
+          </div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <button type="button" onClick="{{clearPair}}" style="min-height: 32px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">Clear pair</button>
+          <a href="CompareAndBatch.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 13px; border: 1px solid {{t.accent}}; border-radius: 7px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 600; text-decoration: none;">
+            <span>Open A/B Split Stage</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"></path></svg>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Column: Wider Docked Stage Inspector -->
+    <aside aria-label="Media stage inspector" style="flex: 1 1 440px; max-width: 520px; min-width: 0; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px; overflow: hidden; display: flex; flex-direction: column;">
+
+      <!-- Cinema Preview Well -->
+      <div style="padding: 14px 16px; border-bottom: 1px solid {{t.line}}; display: flex; flex-direction: column; gap: 10px;">
+        <sc-if value="{{sel.hasStageSwitch}}" hint-placeholder-val="{{false}}">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}};">Soundstage output view</span>
+            <div role="group" aria-label="Soundstage mix view" style="display: inline-flex; gap: 2px; padding: 2px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}};">
+              <button type="button" onClick="{{setStageVideo}}" aria-pressed="{{stageIsVideo}}" style="min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: {{stageVideoBg}}; color: {{stageVideoColor}}; font-size: 12px; font-weight: 600;">Illustrated Video</button>
+              <button type="button" onClick="{{setStageAudio}}" aria-pressed="{{stageIsAudio}}" style="min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: {{stageAudioBg}}; color: {{stageAudioColor}}; font-size: 12px; font-weight: 600;">Multitrack Mix</button>
+            </div>
+          </div>
+        </sc-if>
+
+        <div style="position: relative; aspect-ratio: 16 / 9; border-radius: 10px; overflow: hidden; background: {{t.screen}}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; justify-content: space-between; padding: 12px;">
+          <div aria-hidden="true" style="position: absolute; inset: 0; background: {{sel.artBg}};"></div>
+          <div aria-hidden="true" style="position: absolute; inset: 0; background: {{sel.artOverlay}};"></div>
+
+          <div style="position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span style="padding: 2px 8px; border-radius: 6px; background: rgba(9, 15, 13, 0.78); color: #eaf2ee; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">{{sel.mode}} · {{sel.engine}}</span>
+            <span style="padding: 2px 8px; border-radius: 6px; background: rgba(9, 15, 13, 0.78); color: #a6bcb2; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px;">{{sel.dimensions}}</span>
+          </div>
+
+          <!-- Transport Bar for Video / Audio -->
+          <sc-if value="{{sel.playable}}" hint-placeholder-val="{{true}}">
+            <div style="position: relative; z-index: 1; display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: rgba(9, 15, 13, 0.84); color: #eaf2ee;">
+              <button type="button" onClick="{{togglePlay}}" aria-label="{{playAria}}" style="width: 28px; height: 28px; padding: 0; border: 0; border-radius: 999px; background: #5cd4b6; color: #08241d; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+                <sc-if value="{{playing}}" hint-placeholder-val="{{false}}">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14"></rect><rect x="14" y="5" width="4" height="14"></rect></svg>
+                </sc-if>
+                <sc-if value="{{paused}}" hint-placeholder-val="{{true}}">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 5 19 12 7 19"></polygon></svg>
+                </sc-if>
+              </button>
+              <div style="flex: 1; height: 5px; border-radius: 999px; background: rgba(255,255,255,0.22); overflow: hidden;">
+                <div style="width: {{playProgress}}; height: 100%; background: #5cd4b6;"></div>
+              </div>
+              <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; color: #eaf2ee;">{{sel.timecode}}</span>
+            </div>
+          </sc-if>
+        </div>
+
+        <!-- Title + Star + Action Strip -->
+        <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;">
+          <div style="min-width: 0; flex: 1;">
+            <h2 style="margin: 0; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 14px; font-weight: 600; color: {{t.text}}; word-break: break-all;">{{sel.name}}</h2>
+            <p style="margin: 2px 0 0; font-size: 12.5px; color: {{t.muted}};">{{sel.created}} · {{sel.fileSize}} · {{sel.codec}}</p>
+          </div>
+          <button type="button" onClick="{{toggleSelectedFav}}" aria-pressed="{{selFavPressed}}" style="display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 11px; border: 1px solid {{selFavBorder}}; border-radius: 8px; background: {{selFavBg}}; color: {{selFavColor}}; font-size: 12.5px; font-weight: 600; flex: none;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="{{selFavFill}}" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>
+            <span>{{selFavLabel}}</span>
+          </button>
+        </div>
+
+        <!-- Contextual Action Row -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+          <a href="#download" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600; text-decoration: none;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"></path></svg>
+            <span>{{sel.downloadLabel}}</span>
+          </a>
+          <sc-if value="{{sel.isLayered}}" hint-placeholder-val="{{false}}">
+            <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border: 1px solid {{t.accent}}; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12.5px; font-weight: 600;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline></svg>
+              <span>Open 4 layers</span>
+            </button>
+          </sc-if>
+          <sc-if value="{{sel.canCompare}}" hint-placeholder-val="{{true}}">
+            <button type="button" onClick="{{assignSelA}}" style="min-height: 32px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 500;">Set Compare A</button>
+            <button type="button" onClick="{{assignSelB}}" style="min-height: 32px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 500;">Set Compare B</button>
+          </sc-if>
+        </div>
+
+        <!-- Send Image to Studio Input (shown for Images) -->
+        <sc-if value="{{sel.isImage}}" hint-placeholder-val="{{false}}">
+          <div style="display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: {{t.bg}}; border: 1px solid {{t.line}};">
+            <label style="display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; font-size: 12.5px; color: {{t.muted}};">
+              <span style="white-space: nowrap; font-weight: 600;">Send to</span>
+              <select style="flex: 1; min-width: 0; min-height: 30px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px;">
+                <option>MiniMax H3 · Start frame</option>
+                <option>MiniMax H3 · Character reference</option>
+                <option>Storyboard · Scene reference</option>
+                <option>LTX-2.5 · First keyframe</option>
+              </select>
+            </label>
+            <button type="button" onClick="{{sendToInput}}" style="min-height: 30px; padding: 0 11px; border: 1px solid {{t.accent}}; border-radius: 6px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 600;">{{sendLabel}}</button>
+          </div>
+        </sc-if>
+      </div>
+
+      <!-- Inspector Mode Tabs -->
+      <div style="padding: 10px 16px 0; background: {{t.surface}};">
+        <div role="tablist" aria-label="Inspector sections" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}};">
+          <button type="button" role="tab" onClick="{{tabOverview}}" aria-selected="{{isOverviewTab}}" style="min-height: 32px; padding: 0 10px; border: 0; border-radius: 6px; background: {{overviewTabBg}}; color: {{overviewTabColor}}; font-size: 13px; font-weight: 600;">Overview &amp; Lineage</button>
+          <button type="button" role="tab" onClick="{{tabEnhance}}" aria-selected="{{isEnhanceTab}}" style="min-height: 32px; padding: 0 10px; border: 0; border-radius: 6px; background: {{enhanceTabBg}}; color: {{enhanceTabColor}}; font-size: 13px; font-weight: 600;">{{enhanceTabLabel}}</button>
+        </div>
+      </div>
+
+      <!-- Tab 1: Structured Overview, Tags & Visual Lineage (replaces raw <pre> JSON dump) -->
+      <sc-if value="{{isOverview}}" hint-placeholder-val="{{true}}">
+        <div role="tabpanel" style="padding: 14px 16px; display: flex; flex-direction: column; gap: 14px;">
+
+          <!-- Scannable Prompt Card -->
+          <div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}};">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Generation Prompt</span>
+              <button type="button" onClick="{{copyPrompt}}" style="min-height: 24px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.ink}}; font-size: 11.5px; font-weight: 600;">{{copyPromptLabel}}</button>
+            </div>
+            <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{t.text}};">{{sel.prompt}}</p>
+          </div>
+
+          <!-- Structured Key Parameters Grid -->
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+            <sc-for list="{{sel.params}}" as="p" hint-placeholder-count="4">
+              <div style="display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}};">
+                <span style="font-size: 11.5px; color: {{t.muted}};">{{p.label}}</span>
+                <strong style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12.5px; font-weight: 600; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{p.val}}</strong>
+              </div>
+            </sc-for>
+          </div>
+
+          <!-- Interactive Tag Chips -->
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <span style="font-size: 12px; font-weight: 700; color: {{t.muted}};">Tags</span>
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+              <sc-for list="{{selTags}}" as="tg" hint-placeholder-count="3">
+                <span style="display: inline-flex; align-items: center; gap: 4px; min-height: 26px; padding: 0 6px 0 9px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 600;">
+                  <span>#{{tg.name}}</span>
+                  <button type="button" onClick="{{tg.remove}}" aria-label="Remove tag {{tg.name}}" style="width: 18px; height: 18px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: {{t.ink}}; font-size: 13px; line-height: 1;">×</button>
+                </span>
+              </sc-for>
+              <button type="button" onClick="{{addQuickTag}}" style="min-height: 26px; padding: 0 9px; border: 1px dashed {{t.dash}}; border-radius: 999px; background: transparent; color: {{t.muted}}; font-size: 12px; font-weight: 600;">+ Add #approved</button>
+            </div>
+          </div>
+
+          <!-- Visual Lineage Chain -->
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <span style="font-size: 12px; font-weight: 700; color: {{t.muted}};">Provenance &amp; Lineage</span>
+            <ol style="margin: 0; padding: 0; list-style: none; border: 1px solid {{t.line}}; border-radius: 10px; overflow: hidden;">
+              <sc-for list="{{sel.lineage}}" as="step" hint-placeholder-count="3">
+                <li style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; background: {{step.bg}}; border-top: {{step.borderTop}};">
+                  <div style="display: flex; align-items: center; gap: 9px; min-width: 0;">
+                    <span style="width: 20px; height: 20px; border-radius: 999px; background: {{step.dotBg}}; color: {{step.dotColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex: none;">{{step.idx}}</span>
+                    <div style="display: flex; flex-direction: column; min-width: 0;">
+                      <strong style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{step.name}}</strong>
+                      <span style="font-size: 11.5px; color: {{t.muted}};">{{step.note}}</span>
+                    </div>
+                  </div>
+                  <span style="padding: 2px 7px; border-radius: 999px; background: {{step.badgeBg}}; color: {{step.badgeColor}}; font-size: 11px; font-weight: 600; flex: none;">{{step.role}}</span>
+                </li>
+              </sc-for>
+            </ol>
+          </div>
+
+          <!-- Tucked-away Raw JSON Sidecar -->
+          <details style="border: 1px solid {{t.line}}; border-radius: 8px; padding: 8px 10px; background: {{t.bg}};">
+            <summary style="font-size: 12.5px; font-weight: 600; color: {{t.muted}}; cursor: pointer;">Raw snapshot &amp; asset identity JSON</summary>
+            <pre style="margin: 8px 0 0; padding: 10px; border-radius: 6px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; line-height: 1.45; color: {{t.text}}; overflow-x: auto; white-space: pre-wrap;">{{sel.rawJson}}</pre>
+          </details>
+        </div>
+      </sc-if>
+
+      <!-- Tab 2: GPU Enhance / Process Copy -->
+      <sc-if value="{{isEnhance}}" hint-placeholder-val="{{false}}">
+        <div role="tabpanel" style="padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+          <p style="margin: 0; font-size: 12.5px; color: {{t.muted}};">Creates a new indexed library output linked in this asset's lineage.</p>
+
+          <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600;">
+            <span>Processing method</span>
+            <select value="{{enhanceMethod}}" onChange="{{onEnhanceMethod}}" style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 500;">
+              <sc-for list="{{methodOptions}}" as="opt" hint-placeholder-count="4">
+                <option value="{{opt}}">{{opt}}</option>
+              </sc-for>
+            </select>
+          </label>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600;">
+              <span>Target resolution</span>
+              <select style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px;">
+                <option>1920 × 1080 (FHD)</option>
+                <option>2560 × 1440 (QHD)</option>
+                <option>3840 × 2160 (4K UHD)</option>
+              </select>
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600;">
+              <span>Seed (-1 random)</span>
+              <input type="number" value="-1" style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 13px;">
+            </label>
+          </div>
+
+          <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600;">
+            <span>Detail guidance prompt (optional)</span>
+            <textarea rows="3" placeholder="Describe fine surface texture, lighting, and sharpness to preserve…" style="padding: 8px 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.bg}}; color: {{t.text}}; font-size: 13px; resize: vertical;"></textarea>
+          </label>
+
+          <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: {{t.text}};">
+            <input type="checkbox" checked="checked" style="accent-color: {{t.accent}};">
+            <span>Unload resident studio models first to lower peak VRAM</span>
+          </label>
+
+          <button type="button" onClick="{{triggerEnhance}}" style="min-height: 42px; padding: 0 16px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 600;">{{enhanceActionLabel}}</button>
+
+          <sc-if value="{{enhanceQueued}}" hint-placeholder-val="{{false}}">
+            <div role="status" style="padding: 9px 12px; border-radius: 8px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12.5px; font-weight: 600;">Queued GPU job: {{enhanceMethod}} on {{sel.name}}. Output will select automatically when ready.</div>
+          </sc-if>
+        </div>
+      </sc-if>
+
+      <!-- Safe Single-Asset Footer (Empty library moved to Upkeep sheet!) -->
+      <div style="margin-top: auto; padding: 10px 16px 12px; border-top: 1px solid {{t.line}}; background: {{t.bg}};">
+        <sc-if value="{{confirmClosed}}" hint-placeholder-val="{{true}}">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+            <span style="font-size: 12px; color: {{t.muted}};">{{sel.protectionNote}}</span>
+            <button type="button" onClick="{{openDeleteConfirm}}" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.failLine}}; border-radius: 7px; background: {{t.surface}}; color: {{t.failInk}}; font-size: 12px; font-weight: 600;">Delete item…</button>
+          </div>
+        </sc-if>
+        <sc-if value="{{confirmOpen}}" hint-placeholder-val="{{false}}">
+          <div role="alertdialog" aria-label="Confirm item deletion" style="display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid {{t.failLine}}; border-radius: 8px; background: {{t.failBg}}; color: {{t.failInk}}; font-size: 12.5px;">
+            <span>Permanently delete <strong>{{sel.name}}</strong>, its preview, and settings sidecar?</span>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <button type="button" onClick="{{closeDeleteConfirm}}" style="min-height: 30px; padding: 0 11px; border: 1px solid {{t.failInk}}; border-radius: 6px; background: {{t.failInk}}; color: #ffffff; font-size: 12px; font-weight: 600;">Confirm delete</button>
+              <button type="button" onClick="{{closeDeleteConfirm}}" style="min-height: 30px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Keep item</button>
+            </div>
+          </div>
+        </sc-if>
+      </div>
+    </aside>
+  </div>
+</main>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"density":{"editor":"enum","options":["comfortable","compact"],"default":"comfortable","section":"Layout"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  catalog = [
+    {
+      id: "v1", mode: "Video", name: "harbor_rain_recavsr_4x.mp4", subtitle: "Upscaled 4x · Neon Harbor Scene 02",
+      engine: "ReCaVSR 4x", favorite: true, specBadge: "00:08 · 1080p", featureBadge: "4x Upscaled",
+      dimensions: "1920 × 1080 · 24 fps", created: "Today, 12:48", fileSize: "14.8 MB", codec: "H.264 + AAC",
+      timecode: "00:03 / 00:08", playable: true, hasStageSwitch: false, isLayered: false,
+      artBg: "linear-gradient(135deg, #0b2228 0%, #133b43 48%, #1e293b 100%)",
+      artOverlay: "radial-gradient(circle at 72% 34%, rgba(245, 158, 11, 0.42), transparent 36%), radial-gradient(circle at 28% 72%, rgba(45, 212, 191, 0.35), transparent 45%)",
+      prompt: "Rain-slicked stone pier at dusk, warm sodium harbor lanterns reflecting across wet cobblestones, slow dolly push toward moored tugboat, 35mm anamorphic cinema grain.",
+      tags: ["noir", "scene-02", "upscaled"],
+      protectionNote: "Referenced by Storyboard · Neon Harbor Scene 02 (protected).",
+      params: [
+        { label: "Method", val: "ReCaVSR 4x VSR" },
+        { label: "Resolution", val: "1920 × 1080" },
+        { label: "Timing", val: "193 frames · 24 fps" },
+        { label: "Seed", val: "48109244" }
+      ],
+      lineage: [
+        { idx: "1", name: "harbor_rain_h3_draft.mp4", note: "MiniMax H3 14B · 960 × 540 draft", role: "Source", current: false },
+        { idx: "2", name: "harbor_rain_recavsr_4x.mp4", note: "ReCaVSR 4x · Temporal VSR pass", role: "Current", current: true },
+        { idx: "3", name: "neon_harbor_cut_v3.mp4", note: "Storyboard export · Scene 02", role: "Derived", current: false }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_9f31c80b\",\n  \"family\": \"h3_postprocess\",\n  \"method\": \"ReCaVSR 4x\",\n  \"source\": \"harbor_rain_h3_draft.mp4\",\n  \"seed\": 48109244,\n  \"fps\": 24,\n  \"resolution\": \"1920x1080\"\n}"
+    },
+    {
+      id: "v2", mode: "Video", name: "harbor_rain_h3_draft.mp4", subtitle: "Base draft · LightX2V 4-step",
+      engine: "MiniMax H3", favorite: true, specBadge: "00:08 · 540p", featureBadge: "",
+      dimensions: "960 × 540 · 24 fps", created: "Today, 12:41", fileSize: "4.1 MB", codec: "H.264 + AAC",
+      timecode: "00:00 / 00:08", playable: true, hasStageSwitch: false, isLayered: false,
+      artBg: "linear-gradient(135deg, #0d242a 0%, #193e46 52%, #243042 100%)",
+      artOverlay: "radial-gradient(circle at 70% 36%, rgba(245, 158, 11, 0.34), transparent 40%), radial-gradient(circle at 30% 70%, rgba(45, 212, 191, 0.28), transparent 46%)",
+      prompt: "Rain-slicked stone pier at dusk, warm sodium harbor lanterns reflecting across wet cobblestones, slow dolly push toward moored tugboat.",
+      tags: ["noir", "draft"],
+      protectionNote: "Media used by queued or active jobs stays protected.",
+      params: [
+        { label: "Engine", val: "MiniMax H3 14B" },
+        { label: "Resolution", val: "960 × 540" },
+        { label: "Sampler", val: "Euler · 4 steps" },
+        { label: "Seed", val: "48109244" }
+      ],
+      lineage: [
+        { idx: "1", name: "pier_keyframe_01.png", note: "Flux.3 start frame", role: "Input", current: false },
+        { idx: "2", name: "harbor_rain_h3_draft.mp4", note: "MiniMax H3 base generation", role: "Current", current: true },
+        { idx: "3", name: "harbor_rain_recavsr_4x.mp4", note: "ReCaVSR 4x upscale", role: "Derived", current: false }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_8a102f11\",\n  \"family\": \"minimax_h3\",\n  \"steps\": 4,\n  \"seed\": 48109244,\n  \"resolution\": \"960x540\"\n}"
+    },
+    {
+      id: "v3", mode: "Video", name: "midnight_train_stage.mp4", subtitle: "Illustrated Soundstage · 3 voices",
+      engine: "Drama3", favorite: false, specBadge: "00:42 · 1080p", featureBadge: "Soundstage",
+      dimensions: "1920 × 1080 · 24 fps", created: "Today, 11:19", fileSize: "38.2 MB", codec: "H.264 + 48kHz",
+      timecode: "00:14 / 00:42", playable: true, hasStageSwitch: true, isLayered: false,
+      artBg: "linear-gradient(150deg, #1b192e 0%, #2d264c 50%, #133337 100%)",
+      artOverlay: "linear-gradient(90deg, transparent 0%, rgba(102, 216, 187, 0.22) 50%, transparent 100%)",
+      prompt: "Late-night express carriage dialogue with synchronized spatial foley, rain against window glass, and camera rack-focus.",
+      tags: ["episode-04", "soundstage"],
+      protectionNote: "Media used by queued or active jobs stays protected.",
+      params: [
+        { label: "Family", val: "Drama3 Illustrated" },
+        { label: "Dialogue", val: "3 cast tracks + SFX" },
+        { label: "Duration", val: "42.4s · 6 beats" },
+        { label: "LUFS", val: "-14.2 integrated" }
+      ],
+      lineage: [
+        { idx: "1", name: "midnight_train_mix.wav", note: "Drama3 Soundstage master mix", role: "Audio mix", current: false },
+        { idx: "2", name: "midnight_train_stage.mp4", note: "Illustrated stage video export", role: "Current", current: true }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_4d99e210\",\n  \"family\": \"drama3_illustrated\",\n  \"source\": \"midnight_train_mix.wav\"\n}"
+    },
+    {
+      id: "v4", mode: "Video", name: "keynote_dub_ja_lipsync.mp4", subtitle: "EN → JA Dubbing · Lip-synced",
+      engine: "Dubbing", favorite: true, specBadge: "01:18 · 1080p", featureBadge: "Dub + Tracks",
+      dimensions: "1920 × 1080 · 29.97 fps", created: "Yesterday, 19:05", fileSize: "64.0 MB", codec: "H.264 + Multi-track",
+      timecode: "00:26 / 01:18", playable: true, hasStageSwitch: false, isLayered: false,
+      artBg: "linear-gradient(135deg, #1d2b28 0%, #0f3d36 55%, #16222f 100%)",
+      artOverlay: "radial-gradient(circle at 50% 42%, rgba(142, 230, 207, 0.28), transparent 48%)",
+      prompt: "Japanese voice-cloned dubbing pass preserving room ambience stem and speaker prosody.",
+      tags: ["dubbing", "ja-jp"],
+      protectionNote: "Media used by queued or active jobs stays protected.",
+      params: [
+        { label: "Languages", val: "English → Japanese" },
+        { label: "Speakers", val: "2 cloned voices" },
+        { label: "Stems", val: "Vocal + Foley preserved" },
+        { label: "Timing drift", val: "< 18 ms" }
+      ],
+      lineage: [
+        { idx: "1", name: "keynote_source_en.mp4", note: "Imported YouTube 1080p source", role: "Imported", current: false },
+        { idx: "2", name: "keynote_dub_ja_lipsync.mp4", note: "Dubbed + lip-synced master", role: "Current", current: true }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_dub7712\",\n  \"family\": \"dubbing\",\n  \"target_lang\": \"ja\"\n}"
+    },
+    {
+      id: "i1", mode: "Image", name: "alpine_field_guide_layers.png", subtitle: "Editable 4-layer decomposition",
+      engine: "Ming-Image", favorite: true, specBadge: "816 × 1024", featureBadge: "4 layers",
+      dimensions: "816 × 1024 · RGBA PNG", created: "Today, 10:12", fileSize: "6.4 MB", codec: "PNG + .ora stack",
+      timecode: "", playable: false, hasStageSwitch: false, isLayered: true,
+      artBg: "linear-gradient(160deg, #e9dfc3 0%, #789b8d 55%, #274b3f 100%)",
+      artOverlay: "radial-gradient(circle at 68% 34%, rgba(192, 104, 63, 0.82), transparent 22%)",
+      prompt: "Editorial alpine field guide poster decomposed into Title typography, Terracotta sun, Ridges, and Paper grain.",
+      tags: ["poster", "layered", "ora"],
+      protectionNote: "Layer stack (.ora) saved with all 4 transparent plates.",
+      params: [
+        { label: "Model", val: "Ming-Image 0.1 Layer" },
+        { label: "Layers", val: "4 RGBA plates" },
+        { label: "Dimensions", val: "816 × 1024 px" },
+        { label: "Seed", val: "903112" }
+      ],
+      lineage: [
+        { idx: "1", name: "alpine_poster_source.png", note: "Original flat poster illustration", role: "Source", current: false },
+        { idx: "2", name: "alpine_field_guide_layers.png", note: "Ming 4-layer editable stack", role: "Current", current: true }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_ming04\",\n  \"layered\": true,\n  \"layers\": 4\n}"
+    },
+    {
+      id: "i2", mode: "Image", name: "pier_keyframe_01.png", subtitle: "Start frame · Harbor Noir",
+      engine: "Flux.3", favorite: false, specBadge: "1920 × 1080", featureBadge: "Keyframe",
+      dimensions: "1920 × 1080 · PNG", created: "Today, 09:55", fileSize: "3.9 MB", codec: "24-bit PNG",
+      timecode: "", playable: false, hasStageSwitch: false, isLayered: false,
+      artBg: "linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%)",
+      artOverlay: "radial-gradient(circle at 74% 38%, rgba(251, 191, 36, 0.45), transparent 34%)",
+      prompt: "Wide establishing frame of rain-washed stone harbor pier under warm amber lamp glow.",
+      tags: ["keyframe", "noir"],
+      protectionNote: "Media used by queued or active jobs stays protected.",
+      params: [
+        { label: "Engine", val: "Flux.3 Pro" },
+        { label: "Dimensions", val: "1920 × 1080 px" },
+        { label: "Guidance", val: "3.5 CFG · 28 steps" },
+        { label: "Seed", val: "1104982" }
+      ],
+      lineage: [
+        { idx: "1", name: "pier_keyframe_01.png", note: "Flux.3 text-to-image keyframe", role: "Current", current: true },
+        { idx: "2", name: "harbor_rain_h3_draft.mp4", note: "Used as H3 start frame", role: "Derived", current: false }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_flux88\",\n  \"family\": \"flux3\",\n  \"resolution\": \"1920x1080\"\n}"
+    },
+    {
+      id: "a1", mode: "Audio", name: "midnight_train_mix.wav", subtitle: "Soundstage master · Stem timeline",
+      engine: "Drama3", favorite: true, specBadge: "00:42 · WAV", featureBadge: "Soundstage",
+      dimensions: "48 kHz · 24-bit Stereo", created: "Today, 11:04", fileSize: "11.6 MB", codec: "PCM WAV",
+      timecode: "00:18 / 00:42", playable: true, hasStageSwitch: true, isLayered: false,
+      artBg: "linear-gradient(135deg, #102420 0%, #193831 100%)",
+      artOverlay: "none",
+      prompt: "Spatialized three-character train compartment dialogue with rain ambience and rail rhythm.",
+      tags: ["master", "soundstage"],
+      protectionNote: "Media used by queued or active jobs stays protected.",
+      params: [
+        { label: "Sample rate", val: "48,000 Hz · 24-bit" },
+        { label: "Duration", val: "42.4 seconds" },
+        { label: "Tracks", val: "3 voices + 2 SFX" },
+        { label: "Peak", val: "-1.0 dBTP" }
+      ],
+      lineage: [
+        { idx: "1", name: "midnight_train_mix.wav", note: "Drama3 spatial audio master", role: "Current", current: true },
+        { idx: "2", name: "midnight_train_stage.mp4", note: "Illustrated stage export", role: "Derived", current: false }
+      ],
+      rawJson: "{\n  \"asset_id\": \"ast_aud01\",\n  \"family\": \"drama3\",\n  \"sample_rate\": 48000\n}"
+    }
+  ];
+
+  state = {
+    themeOverride: null,
+    mode: "Video",
+    query: "",
+    favOnly: false,
+    engine: "all",
+    sort: "newest",
+    selectedId: "v1",
+    tab: "overview",
+    stageView: "video",
+    playing: false,
+    copied: false,
+    sentInput: false,
+    enhanceMethod: "ReCaVSR 4x",
+    enhanceQueued: false,
+    confirmDelete: false,
+    slotA: "v2",
+    slotB: "v1",
+    favorites: { v1: true, v2: true, v3: false, v4: true, i1: true, i2: false, a1: true },
+    extraTags: {}
+  };
+
+  palette(dark) {
+    if (dark) {
+      return {
+        bg: "#0f1815", surface: "#16221f", raised: "#1e2f2a", line: "#2f443d", dash: "#4a6b5f",
+        text: "#eaf2ee", muted: "#a6bcb2", accent: "#5cd4b6", accentInk: "#08241d",
+        soft: "#1b3830", ink: "#86e5cc", screen: "#090f0d",
+        failBg: "#3f1919", failInk: "#fecaca", failLine: "#7a3434", star: "#f4c44e"
+      };
+    }
+    return {
+      bg: "#f2f5f3", surface: "#ffffff", raised: "#eaf1ee", line: "#d4dfd9", dash: "#9cb5aa",
+      text: "#182421", muted: "#4a5c56", accent: "#076e5d", accentInk: "#ffffff",
+      soft: "#dff0ea", ink: "#06584a", screen: "#0e1714",
+      failBg: "#fdeaea", failInk: "#991b1b", failLine: "#e5c2c2", star: "#b87a08"
+    };
+  }
+
+  renderVals() {
+    const dark = (this.state.themeOverride ?? this.props.theme ?? "light") === "dark";
+    const compact = (this.props.density ?? "comfortable") === "compact";
+    const t = this.palette(dark);
+    const { mode, query, favOnly, engine, sort, selectedId, tab, stageView, playing, copied, sentInput, enhanceMethod, enhanceQueued, confirmDelete, slotA, slotB, favorites, extraTags } = this.state;
+
+    const counts = { Video: 34, Image: 68, Audio: 19 };
+    const kindTabs = ["Video", "Image", "Audio"].map((k) => {
+      const active = k === mode;
+      return {
+        label: k,
+        count: String(counts[k]),
+        pressed: String(active),
+        bg: active ? t.surface : "transparent",
+        color: active ? t.ink : t.muted,
+        countColor: active ? t.ink : t.muted,
+        weight: active ? "700" : "600",
+        shadow: active ? "0 1px 2px rgba(15, 30, 25, 0.12)" : "none",
+        pick: () => {
+          const first = this.catalog.find((item) => item.mode === k);
+          this.setState({ mode: k, selectedId: first ? first.id : this.state.selectedId, confirmDelete: false, enhanceQueued: false });
+        }
+      };
+    });
+
+    const q = query.trim().toLowerCase();
+    let visible = this.catalog.filter((item) => {
+      if (item.mode !== mode) return false;
+      const isFav = Boolean(favorites[item.id]);
+      if (favOnly && !isFav) return false;
+      if (engine !== "all" && item.engine !== engine) return false;
+      if (q && !(item.name.toLowerCase().includes(q) || item.prompt.toLowerCase().includes(q) || item.engine.toLowerCase().includes(q) || item.tags.some((tg) => tg.includes(q)))) {
+        return false;
+      }
+      return true;
+    });
+    if (sort === "oldest") visible = [...visible].reverse();
+    if (sort === "name") visible = [...visible].sort((a, b) => a.name.localeCompare(b.name));
+
+    const cards = visible.map((item) => {
+      const active = item.id === selectedId;
+      const isFav = Boolean(favorites[item.id]);
+      const isA = slotA === item.id;
+      const isB = slotB === item.id;
+      const slotLabel = isA ? "A" : isB ? "B" : "";
+      return {
+        ...item,
+        isAudio: item.mode === "Audio",
+        canCompare: item.mode !== "Audio",
+        hasFeatureBadge: Boolean(item.featureBadge),
+        hasSlot: Boolean(slotLabel),
+        slotLabel,
+        isA: String(isA),
+        isB: String(isB),
+        aBg: isA ? t.accent : t.surface,
+        aColor: isA ? t.accentInk : t.muted,
+        aBorder: isA ? t.accent : t.line,
+        bBg: isB ? t.accent : t.surface,
+        bColor: isB ? t.accentInk : t.muted,
+        bBorder: isB ? t.accent : t.line,
+        borderWidth: active ? "2px" : "1px",
+        borderColor: active ? t.accent : t.line,
+        bg: active ? t.raised : t.surface,
+        shadow: active ? "0 4px 14px rgba(7, 110, 93, 0.14)" : "none",
+        artScale: active ? "scale(1.02)" : "scale(1)",
+        favPressed: String(isFav),
+        favAria: (isFav ? "Remove star from " : "Star ") + item.name,
+        starColor: isFav ? "#ffd26a" : "#eaf2ee",
+        starFill: isFav ? "#ffd26a" : "none",
+        select: () => this.setState({ selectedId: item.id, confirmDelete: false, copied: false, sentInput: false, enhanceQueued: false }),
+        toggleFav: () => this.setState({ favorites: { ...favorites, [item.id]: !isFav } }),
+        assignA: () => this.setState({ slotA: item.id, slotB: slotB === item.id ? null : slotB }),
+        assignB: () => this.setState({ slotB: item.id, slotA: slotA === item.id ? null : slotA })
+      };
+    });
+
+    const rawSel = this.catalog.find((item) => item.id === selectedId) || this.catalog[0];
+    const selFav = Boolean(favorites[rawSel.id]);
+    const currentTags = extraTags[rawSel.id] ?? rawSel.tags;
+    const selTags = currentTags.map((name) => ({
+      name,
+      remove: () => this.setState({ extraTags: { ...extraTags, [rawSel.id]: currentTags.filter((x) => x !== name) } })
+    }));
+
+    const sel = {
+      ...rawSel,
+      isImage: rawSel.mode === "Image",
+      canCompare: rawSel.mode !== "Audio",
+      downloadLabel: rawSel.isLayered ? "Download composite PNG" : rawSel.mode === "Image" ? "Download PNG" : rawSel.mode === "Audio" ? "Download WAV" : "Download MP4",
+      lineage: rawSel.lineage.map((step, i) => ({
+        ...step,
+        borderTop: i === 0 ? "0" : `1px solid ${t.line}`,
+        bg: step.current ? t.soft : t.surface,
+        dotBg: step.current ? t.accent : t.raised,
+        dotColor: step.current ? t.accentInk : t.muted,
+        badgeBg: step.current ? t.accent : t.raised,
+        badgeColor: step.current ? t.accentInk : t.muted
+      }))
+    };
+
+    const itemA = this.catalog.find((x) => x.id === slotA);
+    const itemB = this.catalog.find((x) => x.id === slotB);
+    const pairReadyCount = (itemA ? 1 : 0) + (itemB ? 1 : 0);
+
+    const methodOptions = sel.mode === "Image"
+      ? ["Kandinsky ImageSR 4x", "Ming-Image Layer Decomposition", "SeedVR2 7B INT8 Upscale", "LTX-2.5 CQ Image Enhancer"]
+      : ["ReCaVSR 4x", "SeedVR2 7B INT8 Upscale", "MiniMax H3 Native Refinement", "LTX-2.5 Deblur"];
+
+    return {
+      t,
+      mode,
+      query,
+      engine,
+      sort,
+      kindTabs,
+      cards,
+      isEmpty: cards.length === 0,
+      hasActiveFilters: Boolean(q) || favOnly || engine !== "all",
+      visibleCountLabel: `Showing ${cards.length} of ${counts[mode]} ${mode.toLowerCase()} outputs`,
+      cardMinWidth: compact ? "196px" : "232px",
+      gridGap: compact ? "10px" : "14px",
+      cardPad: compact ? "6px" : "8px",
+      starredCount: String(Object.values(favorites).filter(Boolean).length),
+      favFilterPressed: String(favOnly),
+      favFilterBg: favOnly ? t.soft : t.surface,
+      favFilterBorder: favOnly ? t.dash : t.line,
+      favFilterColor: favOnly ? t.ink : t.text,
+      favFilterFill: favOnly ? t.star : "none",
+      favFilterStroke: favOnly ? t.star : "currentColor",
+      toggleFavoritesOnly: () => this.setState({ favOnly: !favOnly }),
+      onSearch: (e) => this.setState({ query: e.target.value }),
+      onEngine: (e) => this.setState({ engine: e.target.value }),
+      onSort: (e) => this.setState({ sort: e.target.value }),
+      clearFilters: () => this.setState({ query: "", favOnly: false, engine: "all" }),
+      toggleTheme: () => this.setState({ themeOverride: dark ? "light" : "dark" }),
+
+      pairReadyCount: String(pairReadyCount),
+      slotAName: itemA ? itemA.name : "Pick slot A…",
+      slotBName: itemB ? itemB.name : "Pick slot B…",
+      clearPair: () => this.setState({ slotA: null, slotB: null }),
+
+      sel,
+      selTags,
+      selFavPressed: String(selFav),
+      selFavBg: selFav ? t.soft : t.surface,
+      selFavBorder: selFav ? t.dash : t.line,
+      selFavColor: selFav ? t.ink : t.text,
+      selFavFill: selFav ? t.star : "none",
+      selFavLabel: selFav ? "Starred" : "Star",
+      toggleSelectedFav: () => this.setState({ favorites: { ...favorites, [sel.id]: !selFav } }),
+      assignSelA: () => this.setState({ slotA: sel.id, slotB: slotB === sel.id ? null : slotB }),
+      assignSelB: () => this.setState({ slotB: sel.id, slotA: slotA === sel.id ? null : slotA }),
+      sendToInput: () => this.setState({ sentInput: true }),
+      sendLabel: sentInput ? "Queued ✓" : "Apply",
+
+      stageIsVideo: String(stageView === "video"),
+      stageIsAudio: String(stageView === "audio"),
+      stageVideoBg: stageView === "video" ? t.surface : "transparent",
+      stageVideoColor: stageView === "video" ? t.ink : t.muted,
+      stageAudioBg: stageView === "audio" ? t.surface : "transparent",
+      stageAudioColor: stageView === "audio" ? t.ink : t.muted,
+      setStageVideo: () => this.setState({ stageView: "video" }),
+      setStageAudio: () => this.setState({ stageView: "audio" }),
+
+      playing,
+      paused: !playing,
+      playAria: playing ? "Pause preview" : "Play preview",
+      playProgress: playing ? "62%" : "38%",
+      togglePlay: () => this.setState({ playing: !playing }),
+
+      isOverview: tab === "overview",
+      isEnhance: tab === "enhance" && sel.mode !== "Audio",
+      isOverviewTab: String(tab === "overview"),
+      isEnhanceTab: String(tab === "enhance"),
+      overviewTabBg: tab === "overview" ? t.surface : "transparent",
+      overviewTabColor: tab === "overview" ? t.ink : t.muted,
+      enhanceTabBg: tab === "enhance" ? t.surface : "transparent",
+      enhanceTabColor: tab === "enhance" ? t.ink : t.muted,
+      enhanceTabLabel: sel.mode === "Image" ? "Process / Layers" : "GPU Enhance",
+      tabOverview: () => this.setState({ tab: "overview" }),
+      tabEnhance: () => this.setState({ tab: sel.mode === "Audio" ? "overview" : "enhance" }),
+
+      copyPromptLabel: copied ? "Copied" : "Copy prompt",
+      copyPrompt: () => this.setState({ copied: true }),
+      addQuickTag: () => {
+        if (currentTags.includes("approved")) return;
+        this.setState({ extraTags: { ...extraTags, [sel.id]: [...currentTags, "approved"] } });
+      },
+
+      methodOptions,
+      enhanceMethod: methodOptions.includes(enhanceMethod) ? enhanceMethod : methodOptions[0],
+      onEnhanceMethod: (e) => this.setState({ enhanceMethod: e.target.value, enhanceQueued: false }),
+      enhanceActionLabel: sel.mode === "Image" && enhanceMethod.includes("Layer") ? "Configure layer decomposition…" : `Run ${methodOptions.includes(enhanceMethod) ? enhanceMethod : methodOptions[0]}`,
+      enhanceQueued,
+      triggerEnhance: () => this.setState({ enhanceQueued: true }),
+
+      confirmOpen: confirmDelete,
+      confirmClosed: !confirmDelete,
+      openDeleteConfirm: () => this.setState({ confirmDelete: true }),
+      closeDeleteConfirm: () => this.setState({ confirmDelete: false })
+    };
+  }
+}
+</script>
+</body>
+</html>

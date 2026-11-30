@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from threading import Event, RLock
+import time
 from typing import Any, Callable
 from urllib.parse import quote
 import uuid
@@ -177,6 +178,132 @@ def media_url(path, mode: str, *, download: bool = False) -> str:
     return f"{API}/file?mode={mode}&path={quote(str(path), safe='')}" + ("&download=1" if download else "")
 
 
+def _format_bytes(size: int | float | None) -> str:
+    if size is None or size < 0:
+        return ""
+    if size >= 1 << 30:
+        return f"{size / (1 << 30):.1f} GB"
+    if size >= 1 << 20:
+        return f"{size / (1 << 20):.1f} MB"
+    return f"{max(1, round(size / 1024))} KB"
+
+
+def _extract_structured_metadata(
+    file: Path,
+    mode: str,
+    snapshot: dict[str, Any] | None,
+    metadata: dict[str, Any] | None,
+    *,
+    layered: bool = False,
+) -> tuple[str, list[dict[str, str]], dict[str, Any]]:
+    snap = snapshot if isinstance(snapshot, dict) else {}
+    nested = snap.get("settings") if isinstance(snap.get("settings"), dict) else {}
+    meta = metadata if isinstance(metadata, dict) else {}
+    media_meta = meta.get("_media") if isinstance(meta.get("_media"), dict) else {}
+
+    def lookup(*keys: str) -> Any:
+        for source in (snap, nested, meta, media_meta):
+            for key in keys:
+                value = source.get(key)
+                if value not in (None, "", [], {}):
+                    return value
+        return None
+
+    prompt = ""
+    for key in ("prompt", "scene_prompt", "ltx25_prompt", "lyrics", "script", "caption"):
+        raw = snap.get(key) if key in snap else nested.get(key)
+        if isinstance(raw, str) and raw.strip():
+            text = raw.strip()
+            if key == "ltx25_prompt" and text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        text = str(parsed.get("plan") or "").strip()
+                except ValueError:
+                    pass
+            if text:
+                prompt = text
+                break
+
+    try:
+        stat = file.stat()
+        size_str = _format_bytes(stat.st_size)
+        created_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime))
+    except OSError:
+        size_str, created_str = "", ""
+
+    engine = str(lookup("family") or mode)
+    parameters: list[dict[str, str]] = []
+
+    def add_param(label: str, value: Any) -> None:
+        if value in (None, "", [], {}):
+            return
+        text = str(value).strip()
+        if text:
+            parameters.append({"label": label, "value": text})
+
+    add_param("Engine", lookup("family"))
+    add_param("Method", lookup("method", "option"))
+    add_param("Model", lookup("model", "model_variant", "seedvr2_model", "ltx25_model", "checkpoint"))
+
+    resolution = lookup("resolution", "upscale_resolution", "size")
+    width, height = lookup("width"), lookup("height")
+    if not resolution and width and height:
+        resolution = f"{width} × {height}"
+    add_param("Resolution", resolution)
+
+    fps = lookup("fps", "frame_rate")
+    frames = lookup("num_frames", "frames", "length")
+    duration = lookup("duration", "seconds")
+    timing_parts = []
+    if duration is not None:
+        timing_parts.append(f"{duration}s" if isinstance(duration, (int, float)) else str(duration))
+    if frames is not None:
+        timing_parts.append(f"{frames} frames")
+    if fps is not None:
+        timing_parts.append(f"{fps} fps")
+    if timing_parts:
+        add_param("Timing", " · ".join(timing_parts))
+
+    steps = lookup("steps", "num_inference_steps")
+    cfg = lookup("cfg", "guidance", "guidance_scale")
+    if steps is not None or cfg is not None:
+        step_parts = []
+        if steps is not None:
+            step_parts.append(f"{steps} steps")
+        if cfg is not None:
+            step_parts.append(f"CFG {cfg}")
+        add_param("Sampling", " · ".join(step_parts))
+
+    add_param("Creativity", lookup("creativity"))
+    add_param("Language", lookup("target_lang", "target_language", "language"))
+    if layered:
+        try:
+            proj_info = read_layer_project(layer_project_path(file.resolve()))
+            add_param("Layers", f"{len(proj_info.get('layers') or ())} editable plates")
+            if not resolution and proj_info.get("width") and proj_info.get("height"):
+                add_param("Dimensions", f"{proj_info['width']} × {proj_info['height']} px")
+        except Exception:
+            add_param("Layers", "Editable stack")
+
+    add_param("Seed", lookup("seed"))
+    add_param("File size", size_str)
+
+    protected = False
+    try:
+        protected = bool(JOBS.references_path(str(file)))
+    except Exception:
+        protected = False
+
+    summary = {
+        "engine": engine,
+        "created": created_str,
+        "file_size": size_str,
+        "protected": protected,
+    }
+    return prompt, parameters, summary
+
+
 class MediaPageState:
     """The page's server side: listing, selection, annotations and deletion intents per owner."""
 
@@ -275,10 +402,40 @@ class MediaPageState:
         version = index.versions.get(mode, 0)
         items = []
         for path, (thumb, caption) in zip(page.paths, page.items):
-            row = rows.get(str(Path(path))) or {}
-            items.append({"path": str(path), "name": Path(path).name, "caption": caption,
-                          "favorite": bool(row.get("favorite")),
-                          "thumb": f"/media-previews/{Path(thumb).name}?v={version}"})
+            resolved = Path(path)
+            row = rows.get(str(resolved)) or {}
+            raw_meta = row.get("metadata")
+            if isinstance(raw_meta, str):
+                try:
+                    meta = json.loads(raw_meta)
+                except ValueError:
+                    meta = {}
+            elif isinstance(raw_meta, dict):
+                meta = raw_meta
+            else:
+                meta = {}
+            media_meta = meta.get("_media") if isinstance(meta.get("_media"), dict) else {}
+            raw_tags = row.get("tags")
+            try:
+                parsed_tags = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags or ())
+            except ValueError:
+                parsed_tags = []
+            is_layered = False
+            if mode == "Image":
+                try:
+                    proj = layer_project_path(resolved.resolve())
+                    is_layered = proj.is_file() and not proj.is_symlink()
+                except OSError:
+                    is_layered = False
+            items.append({
+                "path": str(path), "name": resolved.name, "caption": caption,
+                "favorite": bool(row.get("favorite")),
+                "asset_id": row.get("id"),
+                "engine": str(media_meta.get("family") or meta.get("family") or ""),
+                "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
+                "layered": is_layered,
+                "thumb": f"/media-previews/{Path(thumb).name}?v={version}",
+            })
         status = f"{page.total} matching assets · {page.status}" + (
             " · Use Scan historical media to add older or externally created outputs." if page.total == 0 else "")
         return {"items": items, "total": page.total, "more": page.next_cursor is not None, "status": status,
@@ -297,13 +454,31 @@ class MediaPageState:
             "asset_id": None, "tags": "", "favorite": False, "lineage": [], "identity": None,
         }
         sources = []
+        copies = []
+        metadata: dict[str, Any] = {}
         if row is not None:
             metadata = json.loads(row["metadata"])
             sources, copies = JOBS.store.asset_lineage(row["id"])
+            known_targets: dict[str, tuple[str, str]] = {}
+            for candidate_path, _ in [*sources, *copies]:
+                candidate = Path(candidate_path)
+                cand_mode = next((k for k, exts in EXTENSIONS.items() if candidate.suffix.lower() in exts), None)
+                if cand_mode is None:
+                    continue
+                try:
+                    valid = self.managed(str(candidate), cand_mode)
+                    known_targets[valid.name] = (str(valid), cand_mode)
+                except H3Error:
+                    continue
+            lineage_items = []
+            for name, note, current in lineage_steps(row["path"], metadata, sources, copies):
+                step_entry: dict[str, Any] = {"name": name, "note": note, "current": current}
+                if not current and name in known_targets:
+                    step_entry["target_path"], step_entry["target_mode"] = known_targets[name]
+                lineage_items.append(step_entry)
             found.update(
                 asset_id=row["id"], tags=", ".join(json.loads(row["tags"])), favorite=bool(row["favorite"]),
-                lineage=[{"name": name, "note": note, "current": current}
-                         for name, note, current in lineage_steps(row["path"], metadata, sources, copies)],
+                lineage=lineage_items,
                 identity=json.dumps({"asset_id": row["id"], "filename": file.name,
                                      "settings_and_lineage": {key: value for key, value in metadata.items()
                                                               if key != "_media"}},
@@ -311,7 +486,8 @@ class MediaPageState:
             )
         found["views"] = self.views(file, mode, snapshot)
         project = layer_project_path(file.resolve())
-        if mode == "Image" and project.is_file() and not project.is_symlink():
+        is_layered = mode == "Image" and project.is_file() and not project.is_symlink()
+        if is_layered:
             found["layered"] = True
             found["url"] = f"{API}/layers/png?path={quote(str(file), safe='')}"
             found["download"] = f"{found['url']}&download=1"
@@ -323,6 +499,12 @@ class MediaPageState:
                 if original.resolve() != file.resolve():
                     found["layer_source"] = {"name": original.name, "url": media_url(original, "Image")}
                     break
+        prompt, parameters, item_summary = _extract_structured_metadata(
+            file, mode, snapshot, metadata, layered=is_layered
+        )
+        found["prompt"] = prompt
+        found["parameters"] = parameters
+        found["summary"] = item_summary
         return found
 
     def refresh_image_preview(self, image: Path) -> None:
@@ -488,14 +670,25 @@ class MediaPageState:
             raise H3Error(plain(result[2]))
         return {"name": name, "mode": mode, "selected": selected, "status": plain(result[2])}
 
-    def import_files(self, uploads: list[tuple[Path, str]]) -> dict[str, Any]:
+    def import_files(self, uploads: list[tuple[Path, str]], *, tags: str = "") -> dict[str, Any]:
         """Each uploaded file under its own type; one that fails leaves the others imported."""
         if not uploads:
             raise H3Error("Choose a video, image, or audio file.")
+        batch_tags = [tag.strip() for tag in str(tags or "").split(",") if tag.strip()]
         imported, failed = [], []
         for upload, filename in uploads:
             try:
-                imported.append(self.import_file(upload, filename))
+                entry = self.import_file(upload, filename)
+                if batch_tags:
+                    row = self.asset_row(Path(entry["selected"]))
+                    if row is not None:
+                        existing = json.loads(row["tags"]) if isinstance(row.get("tags"), str) else []
+                        JOBS.store.annotate(
+                            row["id"],
+                            tags=[*existing, *batch_tags],
+                            favorite=bool(row.get("favorite")),
+                        )
+                imported.append(entry)
             except (H3Error, OSError, ValueError) as exc:
                 failed.append({"name": Path(filename).name, "error": str(exc)})
         if not imported:
@@ -723,7 +916,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     # Import ---------------------------------------------------------------------------
     @app.post(f"{API}/import", include_in_schema=False)
     @guarded
-    def import_media(request: Request, files: list[UploadFile] = File(...)):
+    def import_media(request: Request, files: list[UploadFile] = File(...), tags: str = Form("")):
         owner_of(request)
         if len(files) > IMPORT_LIMIT:
             raise H3Error(f"Add up to {IMPORT_LIMIT} files at a time.")
@@ -737,7 +930,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 with upload.open("wb") as handle:
                     shutil.copyfileobj(file.file, handle)
                 uploads.append((upload, file.filename or ""))
-            return pages.import_files(uploads)
+            return pages.import_files(uploads, tags=tags)
         finally:
             shutil.rmtree(folder, ignore_errors=True)
 

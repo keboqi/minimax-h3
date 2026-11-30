@@ -2,28 +2,100 @@
 // The Media page. The server owns the library, annotations, deletion checks and long work; this draws what it answers.
 (() => {
   const API = "/media/api";
-  const {$, h, createClient, createToast} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, copyToClipboard} = globalThis.H3PageCommon;
   const {request, post: rawPost} = createClient(API);
   const post = (path, body = {}) => rawPost(path, body);
   const query = (params) => new URLSearchParams(params).toString();
   const {toast, guard} = createToast({duration: 3500, errorDuration: 6000});
 
-  const STAR = '<svg width="12" height="12" viewBox="0 0 24 24" fill="#ffd27a" role="img" aria-label="Favorite"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>';
+  const STAR_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"></path></svg>';
   const NOUN = {Video: "video", Image: "image", Audio: "audio"};
-  const PAIR_EMPTY = "Choose an image or video in the library to start.";
+  const PAIR_EMPTY = "Choose two images or two videos in the library to compare them side by side.";
 
   const app = {
     boot: null, mode: "Video", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
+    counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
+    themeOverride: null,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
-    pair: {kind: null, a: null, b: null}, pairMessage: null, runs: {}, seen: {}, baselined: false, polling: false, results: null,
+    pair: {kind: null, a: null, b: null}, pairMessage: null,
+    runs: {}, seen: {}, baselined: false, polling: false, results: null,
+  };
+
+  // Helpers -------------------------------------------------------------------
+  const hasActiveFilters = () => Boolean(app.query || app.favorite || app.engine);
+
+  const parseCardMeta = (item) => {
+    const rawParts = String(item.caption || "").split(" · ").map((part) => part.trim()).filter(Boolean);
+    const engine = item.engine || rawParts[0] || app.mode;
+    const rest = rawParts.filter((part, index) => part !== item.name && !(index === 0 && part === engine));
+    return {engine, meta: rest.join(" · ") || item.caption || app.mode};
+  };
+
+  const syncFilterChrome = () => {
+    const active = hasActiveFilters();
+    $("reset-filters").hidden = !active;
+    $("empty-reset").hidden = !active;
+    $("query-clear").hidden = !$("query").value;
+    $("favorite-only").setAttribute("aria-pressed", String(app.favorite));
+  };
+
+  const syncWorkspaceChrome = () => {
+    const enhanceAvailable = Boolean(app.boot?.enhance.on && app.boot?.enhance.methods[app.mode]?.length);
+    if (app.view === "batch" && !enhanceAvailable) {
+      app.view = "browse";
+      app.batch = null;
+    }
+    const isCompare = app.view === "compare";
+    const isBatch = app.view === "batch";
+    $("mode-browse").setAttribute("aria-pressed", String(app.view === "browse"));
+    $("mode-compare").setAttribute("aria-pressed", String(isCompare));
+    $("mode-batch").hidden = !enhanceAvailable;
+    $("mode-batch").setAttribute("aria-pressed", String(isBatch));
+    const pairCount = (app.pair.a ? 1 : 0) + (app.pair.b ? 1 : 0);
+    $("compare-mode-count").textContent = `${pairCount}/2`;
+    $("batch-mode-count").hidden = !app.batch?.size;
+    $("batch-mode-count").textContent = String(app.batch?.size ?? 0);
+
+    $("tray").hidden = !isCompare;
+    $("browse-workarea").hidden = isCompare;
+    const hasPair = Boolean(app.pair.a || app.pair.b);
+    $("compare-dock").hidden = isCompare || isBatch || !hasPair;
+    $("mobile-bar").hidden = isCompare || isBatch || !app.item || hasPair;
+    if (app.item) $("mobile-selected-name").textContent = app.item.name;
+  };
+
+  const setWorkspaceView = (nextView) => {
+    if (nextView === "batch") {
+      if (!app.boot?.enhance.on || !app.boot?.enhance.methods[app.mode]?.length) return;
+      app.view = "batch";
+      if (!app.batch) app.batch = new Map();
+    } else if (nextView === "compare") {
+      app.view = "compare";
+      app.batch = null;
+    } else {
+      app.view = "browse";
+      app.batch = null;
+    }
+    hideConfirm();
+    renderGrid();
+    renderTray();
+    renderSelection();
+    syncWorkspaceChrome();
+    queueFit();
   };
 
   // Browsing ------------------------------------------------------------------
-  const renderKinds = (counts = {}) => {
+  const renderKinds = (counts = app.counts) => {
+    app.counts = {...app.counts, ...counts};
+    const total = Object.values(app.counts).reduce((sum, count) => sum + Number(count || 0), 0);
+    $("total-summary").textContent = `${total.toLocaleString("en")} indexed output${total === 1 ? "" : "s"}`;
     $("kinds").replaceChildren(...app.boot.kinds.map((kind) => h("button", {
       type: "button", "aria-pressed": String(kind === app.mode), onclick: () => switchMode(kind),
-    }, kind, " ", h("span", {class: "count", text: String(counts[kind] ?? "")}))));
+    }, kind, " ", h("span", {class: "count", text: String(app.counts[kind] ?? 0)}))));
+    const kindCount = app.counts[app.mode] ?? 0;
+    $("empty-library").textContent = `Empty ${NOUN[app.mode]} library (${kindCount})…`;
   };
+
   const renderEngines = (engines, engine) => {
     const select = $("engine");
     select.replaceChildren(h("option", {value: "", text: "All engines"}),
@@ -31,31 +103,97 @@
     select.value = engine;
     app.engine = engine;
   };
+
+  const toggleCardFavorite = guard(async (entry) => {
+    const updated = await post("/annotate", {mode: app.mode, path: entry.path, favorite: !entry.favorite});
+    entry.favorite = updated.favorite;
+    if (app.item?.path === entry.path) {
+      app.item = updated;
+      renderSelection();
+    }
+    for (const slot of ["a", "b"]) {
+      if (app.pair[slot]?.path === entry.path) app.pair[slot].favorite = updated.favorite;
+    }
+    if (app.favorite && !updated.favorite) {
+      await loadItems();
+      return;
+    }
+    renderGrid();
+    renderCompareDecisions();
+  });
+
   const thumbCard = (item) => {
-    const mark = app.pair.a?.path === item.path ? "A" : app.pair.b?.path === item.path ? "B" : "";
+    const isA = app.pair.a?.path === item.path;
+    const isB = app.pair.b?.path === item.path;
+    const mark = isA ? "Slot A" : isB ? "Slot B" : "";
+    const inBatch = Boolean(app.batch);
+    const batchOrder = inBatch ? [...app.batch.keys()].indexOf(item.path) : -1;
+    const isSelected = inBatch ? batchOrder >= 0 : item.path === app.selected;
+    const {engine, meta} = parseCardMeta(item);
+
     const thumb = h("div", {class: "thumb"}, h("img", {src: item.thumb, alt: "", loading: "lazy"}));
-    if (item.favorite) thumb.append(h("span", {class: "star", innerHTML: STAR}));
     if (mark) thumb.append(h("span", {class: "mark", text: mark}));
-    const check = app.batch && h("span", {class: "batch-check", "aria-hidden": "true", text: "✓"});
-    if (check) thumb.append(check);
-    return h("button", {
-      type: "button", class: "card", title: item.caption,
-      "aria-pressed": String(app.batch ? app.batch.has(item.path) : item.path === app.selected),
-      onclick: (event) => {
-        if (!app.batch) return select(item.path, {scroll: true});
+    if (item.layered) thumb.append(h("span", {class: "feature-pill", text: "Layered"}));
+    if (inBatch) {
+      thumb.append(h("span", {
+        class: "batch-check", "aria-hidden": "true",
+        text: batchOrder >= 0 ? `#${batchOrder + 1}` : "+",
+      }));
+    }
+
+    const mainButton = h("button", {
+      type: "button", class: "card-main", title: item.caption,
+      "aria-pressed": String(isSelected),
+      onclick: () => {
+        if (!app.batch) return select(item.path);
         if (app.batch.has(item.path)) app.batch.delete(item.path);
         else app.batch.set(item.path, item);
-        event.currentTarget.setAttribute("aria-pressed", String(app.batch.has(item.path)));
+        renderGrid();
         renderBatch();
         renderMethod();
+        syncWorkspaceChrome();
       },
     }, thumb, h("span", {class: "label"},
-      h("span", {class: "name", text: item.name}), h("span", {class: "meta", text: item.caption})));
+      h("span", {class: "name", text: item.name}),
+      h("span", {class: "meta", text: meta})));
+
+    const starButton = !inBatch && h("button", {
+      type: "button",
+      class: "card-star",
+      "aria-pressed": String(Boolean(item.favorite)),
+      "aria-label": `${item.favorite ? "Remove star from" : "Star"} ${item.name}`,
+      title: item.favorite ? "Starred" : "Star output",
+      innerHTML: STAR_SVG,
+      onclick: (event) => {
+        event.stopPropagation();
+        toggleCardFavorite(item);
+      },
+    });
+
+    const canCompare = !inBatch && app.mode !== "Audio";
+    const footer = !inBatch && h("div", {class: "card-foot"},
+      h("span", {class: "engine-chip", text: engine, title: engine}),
+      canCompare && h("div", {class: "card-ab"},
+        h("button", {
+          type: "button", class: "ab-btn", "aria-pressed": String(isA),
+          "aria-label": `Assign ${item.name} to compare slot A`, title: "Set as Compare Slot A", text: "A",
+          onclick: (event) => { event.stopPropagation(); assignEntry("a", item); },
+        }),
+        h("button", {
+          type: "button", class: "ab-btn", "aria-pressed": String(isB),
+          "aria-label": `Assign ${item.name} to compare slot B`, title: "Set as Compare Slot B", text: "B",
+          onclick: (event) => { event.stopPropagation(); assignEntry("b", item); },
+        })));
+
+    return h("article", {class: "card", "data-selected": String(isSelected)}, starButton, mainButton, footer);
   };
+
   const renderGrid = () => {
     $("grid").replaceChildren(...app.items.map(thumbCard));
     $("empty").hidden = app.items.length > 0;
+    syncFilterChrome();
   };
+
   let listing = 0;
   const loadItems = async ({reset = false} = {}) => {
     if (reset) app.limit = app.boot.page_size;
@@ -63,81 +201,113 @@
     const found = await request("GET", `/items?${query({
       mode: app.mode, query: app.query, favorite: app.favorite, engine: app.engine, sort: app.sort, limit: app.limit,
     })}`);
-    if (ticket !== listing) return;  // A later search or type switch answered first.
+    if (ticket !== listing) return;
     app.items = found.items;
     $("status").textContent = found.status;
     $("more").disabled = !found.more;
     renderKinds(found.counts);
     renderEngines(found.engines, found.engine);
     renderGrid();
-    // A selection the library no longer lists is cleared, as the Gradio view did.
+    renderFilmstrip();
     if (app.selected && !found.items.some((item) => item.path === app.selected)) clearSelection();
+    syncWorkspaceChrome();
   };
+
   const changeMode = (mode) => {
     if (mode !== app.mode) $("method").selectedIndex = -1;
     app.mode = mode;
     app.engine = "";
+    app.view = "browse";
     app.batch = null;
     app.items = [];
+    hideUpkeepConfirm();
     clearSelection();
     renderGrid();
+    syncWorkspaceChrome();
   };
+
   const switchMode = guard(async (mode) => {
-    if (mode === app.mode) return;
+    if (mode === app.mode) {
+      if (app.view !== "browse") setWorkspaceView("browse");
+      return;
+    }
     changeMode(mode);
     await loadItems({reset: true});
   });
+
+  const resetFilters = guard(async () => {
+    clearTimeout(searchTimer);
+    $("query").value = "";
+    app.query = "";
+    app.favorite = false;
+    app.engine = "";
+    syncFilterChrome();
+    await loadItems({reset: true});
+  });
+
   let searchTimer = null;
   const liveSearch = () => {
+    $("query-clear").hidden = !$("query").value;
     clearTimeout(searchTimer);
     searchTimer = setTimeout(guard(async () => {
       app.query = $("query").value.trim();
       await loadItems({reset: true});
-    }), 300);
+    }), 260);
   };
 
-  // The selected item ------------------------------------------------------------
+  // The selected item ---------------------------------------------------------
   const clearSelection = () => {
     picking += 1;
     app.selected = null;
     app.item = null;
     hideConfirm();
     renderSelection();
+    syncWorkspaceChrome();
   };
+
   let picking = 0;
-  const select = guard(async (path, {scroll = false} = {}) => {
+  const select = guard(async (path, {mode = null} = {}) => {
+    if (mode && mode !== app.mode) {
+      changeMode(mode);
+      await loadItems({reset: true});
+    }
     app.selected = path;
     hideConfirm();
     renderGrid();
     const ticket = ++picking;
     const item = await request("GET", `/item?${query({mode: app.mode, path})}`);
-    if (ticket !== picking) return;  // A later pick answered first.
+    if (ticket !== picking) return;
     app.item = item;
     app.stage = "audio";
     $("set-as-status").textContent = "Single images replace; references fill the first empty slot or append to the list.";
     $("tags-status").textContent = "";
-    renderSelection();
-    if (scroll && matchMedia("(max-width: 767px)").matches) {
-      const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
-      document.querySelector(".inspector")?.scrollIntoView({behavior: smooth ? "smooth" : "auto", block: "start"});
+    for (const slot of ["a", "b"]) {
+      if (app.pair[slot]?.path === item.path) {
+        app.pair[slot].parameters = item.parameters || [];
+        app.pair[slot].favorite = item.favorite;
+      }
     }
+    renderSelection();
+    renderCompareDiff();
+    syncWorkspaceChrome();
   });
+
   const pausePreview = () => {
     for (const media of document.querySelectorAll(".inspector video, .inspector audio")) media.pause();
   };
+
   const renderPreview = () => {
     const item = app.item, views = item.views;
     const dub = Boolean(views.dub), switchable = views.switch && Boolean(views.stage);
     const illustrated = Boolean(views.stage) && !views.switch;
     const showStage = illustrated || (switchable && app.stage === "video");
-    $("stage-switch").hidden = !switchable;
+    $("stage-switch-row").hidden = !switchable;
     for (const button of $("stage-switch").querySelectorAll("button")) {
       button.setAttribute("aria-pressed", String(button.dataset.stage === app.stage));
     }
     const preview = $("preview");
     preview.replaceChildren();
     if (!dub && !showStage) {
-      // Assigned through the property so the Soundstage view finds its player.
       const node = item.mode === "Image" ? h("img", {alt: item.name})
         : item.mode === "Audio" ? h("audio", {controls: true, preload: "metadata"})
           : h("video", {controls: true, preload: "metadata", playsInline: true});
@@ -156,6 +326,41 @@
     if (showStage) mount(views.stage, app.results?.bindStage);
     mount(views.soundstage);
   };
+
+  const renderTagChips = (tagsText, enabled) => {
+    const list = String(tagsText || "").split(",").map((tag) => tag.trim()).filter(Boolean);
+    $("tag-chips").replaceChildren(...list.map((tag) => h("span", {class: "tag-chip"},
+      h("span", {text: `#${tag}`}),
+      enabled && h("button", {
+        type: "button",
+        "aria-label": `Remove tag ${tag}`,
+        title: `Remove #${tag}`,
+        text: "×",
+        onclick: () => {
+          const remaining = list.filter((entry) => entry !== tag).join(", ");
+          annotate({tags: remaining}, `Removed #${tag}.`);
+        },
+      }))));
+  };
+
+  const renderLineage = (steps) => {
+    if (!steps?.length) {
+      $("lineage").replaceChildren(h("li", {class: "none", text: "Select an output to see where it came from."}));
+      return;
+    }
+    $("lineage").replaceChildren(...steps.map((step) => h("li",
+      {"aria-current": step.current ? "true" : null},
+      h("div", {class: "lineage-step-body"},
+        h("strong", {text: step.name}),
+        h("span", {text: step.note})),
+      step.target_path && !step.current && h("button", {
+        type: "button",
+        class: "btn compact",
+        text: "Inspect →",
+        onclick: () => select(step.target_path, {mode: step.target_mode || app.mode}),
+      }))));
+  };
+
   const renderSelection = () => {
     const item = app.item;
     renderBatch();
@@ -165,85 +370,123 @@
     pausePreview();
     if (app.batch) fillMethods(app.mode);
     if (!item || app.batch) { renderTabs(); return; }
+
     renderPreview();
     $("item-name").textContent = item.name;
     const listed = app.items.find((entry) => entry.path === item.path);
-    $("item-caption").textContent = listed?.caption || "";
+    const summaryParts = [item.summary?.engine, item.summary?.created, item.summary?.file_size].filter(Boolean);
+    $("item-caption").textContent = summaryParts.length ? summaryParts.join(" · ") : (listed?.caption || "");
+
     $("favorite").setAttribute("aria-pressed", String(item.favorite));
+    $("favorite-label").textContent = item.favorite ? "Starred" : "Favorite";
     $("favorite").disabled = !item.asset_id;
+
     $("download").href = item.download;
     $("download").setAttribute("download", item.name);
     $("download-label").textContent = item.layered ? "Download composite PNG"
       : item.mode === "Image" ? "Download original image"
-      : item.mode === "Audio" ? "Download audio" : "Download video";
+        : item.mode === "Audio" ? "Download audio" : "Download video";
+
     $("layers-open").hidden = !item.layered;
     const comparable = item.mode !== "Audio" && Boolean(item.asset_id);
     $("add-a").hidden = $("add-b").hidden = item.mode === "Audio";
     $("add-a").disabled = $("add-b").disabled = !comparable;
     $("set-as").hidden = item.mode !== "Image" || !app.boot.set_as.length;
-    // Details
-    $("settings-title").textContent = `Settings used · ${item.name}`;
-    $("settings").textContent = item.settings;
-    // Tags & lineage
+
+    // Structured Overview: Prompt, Parameters, Tag Chips, Lineage & Collapsible Raw JSON
+    const promptText = String(item.prompt || "").trim();
+    $("prompt-card").hidden = !promptText;
+    $("prompt-text").textContent = promptText;
+
+    const params = Array.isArray(item.parameters) ? item.parameters : [];
+    $("param-grid").hidden = !params.length;
+    $("param-grid").replaceChildren(...params.map((entry) => h("div", {class: "param-tile"},
+      h("span", {text: entry.label}),
+      h("strong", {text: entry.value, title: entry.value}))));
+
     $("tags").value = item.tags;
     $("tags").disabled = $("tags-save").disabled = !item.asset_id;
-    $("lineage").replaceChildren(...(item.lineage.length ? item.lineage.map((step) => h("li",
-      {"aria-current": step.current ? "true" : null}, h("strong", {text: step.name}), h("span", {text: step.note})))
-      : [h("li", {class: "none", text: "Select an output to see where it came from."})]));
-    $("identity").textContent = item.identity || "This item isn't in the library index yet.";
-    // Enhance
+    renderTagChips(item.tags, Boolean(item.asset_id));
+    renderLineage(item.lineage);
+
+    $("settings-title").textContent = `Raw snapshot & identity JSON · ${item.name}`;
+    $("settings").textContent = item.settings;
+    $("identity").hidden = !item.identity;
+    $("identity").textContent = item.identity || "";
+
+    // Protection status
+    $("protection-note").textContent = item.summary?.protected
+      ? "Protected — referenced by an active or queued job."
+      : "Media used by queued or active jobs stays protected.";
+
+    // Enhance tab
     const enhance = app.boot.enhance.on && item.mode !== "Audio";
     $("tab-enhance").hidden = !enhance;
     $("tab-enhance").textContent = item.mode === "Image" ? "Process image" : "Enhance selected media";
     if (!enhance && app.tab === "enhance") app.tab = "details";
     if (enhance) fillMethods(item.mode);
     renderTabs();
-    $("empty-library").textContent = `Empty ${NOUN[item.mode]} library…`;
     queueFit();
   };
+
   const renderTabs = () => {
     for (const button of $("tabs").querySelectorAll("button")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === app.tab));
     }
-    for (const name of ["details", "tags"]) $(`panel-${name}`).hidden = app.tab !== name;
+    $("panel-details").hidden = Boolean(app.batch) || !app.item || app.tab !== "details";
     $("panel-enhance").hidden = !app.batch && (!app.item || app.tab !== "enhance");
     if (app.batch) $("panel-enhance").removeAttribute("role");
     else $("panel-enhance").setAttribute("role", "tabpanel");
   };
+
   const annotate = guard(async (changes, message) => {
     if (!app.item) return;
     app.item = await post("/annotate", {mode: app.item.mode, path: app.item.path, ...changes});
     const listed = app.items.find((entry) => entry.path === app.item.path);
     if (listed) listed.favorite = app.item.favorite;
+    for (const slot of ["a", "b"]) {
+      if (app.pair[slot]?.path === app.item.path) app.pair[slot].favorite = app.item.favorite;
+    }
     renderGrid();
     $("favorite").setAttribute("aria-pressed", String(app.item.favorite));
+    $("favorite-label").textContent = app.item.favorite ? "Starred" : "Favorite";
     $("tags").value = app.item.tags;
+    renderTagChips(app.item.tags, Boolean(app.item.asset_id));
+    renderCompareDecisions();
     if (message) $("tags-status").textContent = message;
     if (app.favorite && !app.item.favorite) await loadItems();
   });
 
-  // Enhance --------------------------------------------------------------------------
+  // Enhance & Batch Queue -----------------------------------------------------
   const renderBatch = () => {
     const batch = app.batch;
-    $("batch-toolbar").hidden = !app.boot.enhance.on || !app.boot.enhance.methods[app.mode]?.length;
+    const available = Boolean(app.boot.enhance.on && app.boot.enhance.methods[app.mode]?.length);
+    $("batch-toggle").hidden = !available;
     $("batch-toggle").setAttribute("aria-pressed", String(Boolean(batch)));
-    $("batch-toggle").textContent = batch ? "Exit batch selection" : "Select for batch";
-    $("batch-count").textContent = batch ? `${batch.size} selected` : "";
+    $("batch-toggle").textContent = batch ? "Exit batch mode" : "Select for batch";
+    $("batch-toolbar").hidden = !batch;
+    $("batch-count").textContent = batch?.size
+      ? `${batch.size} ${NOUN[app.mode]}${batch.size === 1 ? "" : "s"} queued in selection order.`
+      : "Click thumbnails in the order they should be processed.";
+    $("batch-clear").hidden = !batch?.size;
     $("batch-settings").hidden = !(batch?.size >= 2);
     $("batch-selection").hidden = !batch;
     $("batch-picks").hidden = !batch?.size;
-    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name}) => h("li", {text: name})));
+    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name}) => h("li", {class: "mono", text: name})));
   };
+
   const fillSelect = (select, values, value) => {
     const current = select.value;
     select.replaceChildren(...values.map((entry) => h("option", {value: entry, text: entry})));
     select.value = values.includes(current) ? current : (value ?? values[0] ?? "");
   };
+
   const fillMethods = (mode) => {
     const {methods, default_methods} = app.boot.enhance;
     fillSelect($("method"), methods[mode] || [], default_methods?.[mode]);
     renderMethod();
   };
+
   let enhancePending = false;
   const renderEnhanceActions = () => {
     const run = app.runs.enhance;
@@ -251,6 +494,7 @@
     $("enhance-stop").hidden = Boolean(app.batch || run?.batch);
     $("enhance-status").hidden = Boolean(app.batch || run?.batch);
   };
+
   const renderMethod = () => {
     const method = $("method").value, fields = app.boot.enhance.fields[method] || {};
     $("method-help").textContent = fields.layers
@@ -258,9 +502,9 @@
       : app.boot.enhance.method_help;
     $("enhance-run").textContent = fields.layers ? "Configure layers"
       : app.batch ? `Enhance ${app.batch.size} ${NOUN[app.mode]}s`
-      : app.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
-    $("enhance-copy").textContent = app.batch ? "Each processed copy is added to the library."
-      : "Processing creates a new library item.";
+        : app.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
+    $("enhance-copy").textContent = app.batch ? "Each processed copy joins the library linked to its source."
+      : "Processing creates a new library item linked in lineage.";
     $("resolution-box").hidden = !fields.resolution;
     $("seedvr2-box").hidden = !fields.seedvr2;
     $("ltx-box").hidden = !fields.ltx_model;
@@ -271,6 +515,7 @@
     renderEnhanceActions();
     queueFit();
   };
+
   const enhance = guard(async () => {
     if (app.batch ? app.batch.size < 2 : !app.item) return;
     const method = $("method").value;
@@ -297,6 +542,7 @@
     }
   });
 
+  // Layer Decomposition & Editor ----------------------------------------------
   let decomposition = null;
   const updateLayerCount = () => {
     const count = $("layer-count");
@@ -340,7 +586,6 @@
     }
   };
 
-  // Layer editor ---------------------------------------------------------------------
   let project = null;
   let openingLayers = false;
   const layerURL = (path, options = {}) => `${API}/layers/png?${query({path, ...options})}`;
@@ -569,60 +814,195 @@
     }
   });
 
-  // Compare ------------------------------------------------------------------------------
+  // A/B Split Compare & Diff --------------------------------------------------
   const pairStatus = () => {
     const filled = ["a", "b"].filter((slot) => app.pair[slot]).map((slot) => slot.toUpperCase());
-    if (filled.length === 2) return "A and B are ready. Compare them below.";
-    if (filled.length) return `${filled[0]} is set. Select another thumbnail and add it to ${filled[0] === "A" ? "B" : "A"}.`;
+    if (filled.length === 2) return "Slots A and B ready for split comparison.";
+    if (filled.length) return `Slot ${filled[0]} set — assign another output to ${filled[0] === "A" ? "B" : "A"}.`;
     return PAIR_EMPTY;
   };
+
+  const renderCompareDecisions = () => {
+    const {a, b} = app.pair;
+    const ready = Boolean(a && b);
+    $("compare-decisions").hidden = !ready;
+    if (!ready) return;
+    $("compare-star-a").textContent = a.favorite ? "Slot A Starred ★" : "Star Slot A";
+    $("compare-star-b").textContent = b.favorite ? "Slot B Starred ★" : "Star Slot B";
+  };
+
+  const renderCompareDiff = () => {
+    const {a, b} = app.pair;
+    $("compare-diff-only").setAttribute("aria-pressed", String(app.diffOnly));
+    if (!a || !b) {
+      $("compare-diff-rows").replaceChildren(h("div", {
+        class: "diff-empty",
+        text: "Assign both Slot A and Slot B to compare their generation parameters.",
+      }));
+      renderCompareDecisions();
+      return;
+    }
+    const mapOf = (entry) => new Map((entry?.parameters || []).map((p) => [p.label, p.value]));
+    const mapA = mapOf(a), mapB = mapOf(b);
+    const labels = [...new Set(["Filename", ...mapA.keys(), ...mapB.keys()])];
+    const rows = labels.map((label) => {
+      const valA = label === "Filename" ? a.name : (mapA.get(label) ?? "—");
+      const valB = label === "Filename" ? b.name : (mapB.get(label) ?? "—");
+      return {label, valA, valB, changed: valA !== valB};
+    }).filter((row) => !app.diffOnly || row.changed);
+
+    if (!rows.length) {
+      $("compare-diff-rows").replaceChildren(h("div", {
+        class: "diff-empty",
+        text: app.diffOnly ? "All recorded parameters match between A and B." : "No snapshot metadata recorded.",
+      }));
+      renderCompareDecisions();
+      return;
+    }
+    $("compare-diff-rows").replaceChildren(...rows.map((row) => h("div", {
+      class: "diff-row", "data-changed": String(row.changed),
+    },
+    h("span", {class: "muted", text: row.label}),
+    h("span", {class: "mono", text: row.valA}),
+    h("span", {class: "mono diff-b", text: row.valB}))));
+    renderCompareDecisions();
+  };
+
+  const renderFilmstrip = () => {
+    const holder = $("compare-filmstrip");
+    if (!holder) return;
+    if (app.mode === "Audio" || !app.items.length) {
+      holder.replaceChildren(h("span", {class: "small muted", text: "Switch to Video or Image to pick comparable outputs."}));
+      return;
+    }
+    holder.replaceChildren(...app.items.slice(0, 8).map((entry) => {
+      const isA = app.pair.a?.path === entry.path;
+      const isB = app.pair.b?.path === entry.path;
+      return h("div", {class: "filmstrip-item", "data-active": String(isA || isB)},
+        h("span", {class: "mono grow", text: entry.name, title: entry.name}),
+        h("div", {class: "card-ab"},
+          h("button", {
+            type: "button", class: "ab-btn", "aria-pressed": String(isA),
+            "aria-label": `Set ${entry.name} as slot A`, text: "A",
+            onclick: () => assignEntry("a", entry, {autoCompare: true}),
+          }),
+          h("button", {
+            type: "button", class: "ab-btn", "aria-pressed": String(isB),
+            "aria-label": `Set ${entry.name} as slot B`, text: "B",
+            onclick: () => assignEntry("b", entry, {autoCompare: true}),
+          })));
+    }));
+  };
+
   const renderTray = () => {
     const {a, b} = app.pair;
-    $("tray").hidden = !a && !b;
-    $("slots").replaceChildren(...[["a", a], ["b", b]].map(([slot, entry]) => h("div", {class: "slot"},
-      h("div", {class: "head"}, h("span", {class: "badge", text: slot.toUpperCase()}),
-        h("span", {class: "slot-name", text: entry ? entry.name : "Empty"}),
-        entry && h("button", {type: "button", class: "btn compact quiet", text: `Clear ${slot.toUpperCase()}`,
-          onclick: () => { app.pair[slot] = null; app.pairMessage = null; $("compare-view").replaceChildren(); renderTray(); renderGrid(); }})),
-      h("div", {class: "slot-thumb"}, entry && h("img", {src: entry.thumb, alt: ""})))));
-    $("compare-status").textContent = app.pairMessage || pairStatus();
+    const statusText = app.pairMessage || pairStatus();
+    $("dock-a-name").textContent = a ? a.name : "Empty";
+    $("dock-b-name").textContent = b ? b.name : "Empty";
+    $("compare-dock-status").textContent = statusText;
+    $("compare-status").textContent = statusText;
     $("compare-run").disabled = !(a && b);
+    $("tray-compare-run").disabled = !(a && b);
+    $("compare-swap").disabled = !(a && b);
+
+    $("slots").replaceChildren(...[["a", a], ["b", b]].map(([slot, entry]) => h("div", {class: "slot"},
+      h("div", {class: "slot-thumb"}, entry && h("img", {src: entry.thumb, alt: ""})),
+      h("div", {class: "head"},
+        h("span", {class: "badge", text: slot.toUpperCase()}),
+        h("span", {class: "slot-name", text: entry ? entry.name : "Empty"}),
+        entry && h("button", {
+          type: "button", class: "btn compact quiet", text: `Clear ${slot.toUpperCase()}`,
+          onclick: () => {
+            app.pair[slot] = null;
+            app.pairMessage = null;
+            $("compare-view").replaceChildren();
+            renderTray();
+            renderGrid();
+          },
+        })))));
+
+    renderFilmstrip();
+    renderCompareDiff();
+    syncWorkspaceChrome();
     queueFit();
   };
+
+  const commitSlot = (slot, described, thumbUrl, {autoCompare = false} = {}) => {
+    if (!described || !["Image", "Video"].includes(described.mode) || !described.asset_id) {
+      toast("Select an indexed image or video in the library first.", true);
+      return;
+    }
+    const other = slot === "a" ? "b" : "a";
+    app.pairMessage = null;
+    if (app.pair[other]) {
+      if (app.pair.kind !== described.mode) {
+        app.pair[other] = null;
+        app.pairMessage = `Started a new ${described.mode.toLowerCase()} pair. Add another ${described.mode.toLowerCase()} to ${other.toUpperCase()}.`;
+      } else if (app.pair[other].path === described.path) {
+        toast("This media is already in the other slot. Choose a different thumbnail.", true);
+        return;
+      }
+    }
+    app.pair.kind = described.mode;
+    app.pair[slot] = {
+      path: described.path,
+      mode: described.mode,
+      name: described.name,
+      url: described.url,
+      thumb: thumbUrl || described.url,
+      parameters: described.parameters || [],
+      favorite: Boolean(described.favorite),
+    };
+    $("compare-view").replaceChildren();
+    renderTray();
+    renderGrid();
+    if (autoCompare && app.pair.a && app.pair.b && app.view === "compare") compare();
+  };
+
   const assign = (slot) => {
     const item = app.item;
     if (!item || !["Image", "Video"].includes(item.mode) || !item.asset_id) {
       toast("Select an image or video thumbnail in the library first.", true);
       return;
     }
-    const other = slot === "a" ? "b" : "a";
-    app.pairMessage = null;
-    if (app.pair[other]) {
-      if (app.pair.kind !== item.mode) {
-        app.pair[other] = null;
-        app.pairMessage = `Started a new ${item.mode.toLowerCase()} pair. Add another ${item.mode.toLowerCase()} to ${other.toUpperCase()}.`;
-      } else if (app.pair[other].path === item.path) {
-        toast("This media is already in the other slot. Choose a different thumbnail.", true);
-        return;
-      }
-    }
     const listed = app.items.find((entry) => entry.path === item.path);
-    app.pair.kind = item.mode;
-    app.pair[slot] = {path: item.path, name: item.name, url: item.url, thumb: listed?.thumb || item.url};
-    $("compare-view").replaceChildren();
-    renderTray();
-    renderGrid();
+    commitSlot(slot, item, listed?.thumb || item.url);
   };
+
+  const assignEntry = guard(async (slot, entry, options = {}) => {
+    if (app.item?.path === entry.path) {
+      commitSlot(slot, app.item, entry.thumb, options);
+      return;
+    }
+    const described = await request("GET", `/item?${query({mode: app.mode, path: entry.path})}`);
+    commitSlot(slot, described, entry.thumb, options);
+  });
+
+  const applyCompareZoom = (zoom) => {
+    app.compareZoom = zoom;
+    $("compare-zoom-fit").setAttribute("aria-pressed", String(zoom === "fit"));
+    $("compare-zoom-200").setAttribute("aria-pressed", String(zoom === "200"));
+    const slider = $("compare-view").querySelector(".slider");
+    if (slider) {
+      if (zoom === "200") slider.dataset.zoom = "200";
+      else delete slider.dataset.zoom;
+    }
+  };
+
   const comparisonSlider = (a, b, kind) => {
     const range = h("input", {type: "range", min: "0", max: "100", value: "50", "aria-label": `Comparison ${kind} A / B`});
     const slider = h("div", {class: "slider"}, b, h("div", {class: "over"}, a),
       h("span", {class: "handle", "aria-hidden": "true"}),
-      h("span", {class: "tag", style: "left: 8px", text: "A"}), h("span", {class: "tag", style: "right: 8px", text: "B"}), range);
+      h("span", {class: "tag", style: "left: 10px", text: "A"}),
+      h("span", {class: "tag", style: "right: 10px", text: "B"}), range);
+    if (app.compareZoom === "200") slider.dataset.zoom = "200";
     range.addEventListener("input", () => slider.style.setProperty("--split", `${range.value}%`));
     return slider;
   };
+
   const imageSlider = (a, b) => comparisonSlider(
     h("img", {src: a.url, alt: `A · ${a.name}`}), h("img", {src: b.url, alt: `B · ${b.name}`}), "image");
+
   const videoPair = (left, right) => {
     const a = h("video", {preload: "metadata", playsInline: true, "aria-label": `A · ${left.name}`});
     const b = h("video", {preload: "metadata", playsInline: true, "aria-label": `B · ${right.name}`});
@@ -633,10 +1013,12 @@
       slider.style.setProperty("--video-ratio", a.videoWidth / a.videoHeight);
       queueFit();
     });
-    const play = h("button", {type: "button", class: "btn", text: "Play both"});
+    const play = h("button", {type: "button", class: "btn primary", text: "Play both"});
     const seek = h("input", {type: "range", min: "0", max: "0", step: "0.01", value: "0", class: "grow"});
-    const audio = h("select", {class: "field", "aria-label": "Comparison audio"}, h("option", {value: "mute", text: "Muted"}),
-      h("option", {value: "a", text: "A only"}), h("option", {value: "b", text: "B only"}));
+    const audio = h("select", {class: "field", "aria-label": "Comparison audio"},
+      h("option", {value: "mute", text: "Muted"}),
+      h("option", {value: "a", text: "A only"}),
+      h("option", {value: "b", text: "B only"}));
     const state = h("p", {class: "small muted", role: "status", "aria-live": "polite", text: "Loading media timing…"});
     const fullscreen = h("button", {type: "button", class: "btn", "data-fullscreen": true, hidden: true, text: "Fullscreen"});
     let playRequested = false;
@@ -690,7 +1072,6 @@
       video.addEventListener("loadedmetadata", () => { if (!buffering) showTiming(); });
       video.addEventListener("waiting", () => {
         if (!playRequested || video.paused) return;
-        // Leave the stalled video playing so it can buffer and emit `playing`.
         buffering = video;
         other.pause();
         state.textContent = "Buffering videos…";
@@ -720,23 +1101,50 @@
     b.src = right.url;
     return viewer;
   };
+
   const compare = () => {
     const {a, b, kind} = app.pair;
     if (!a || !b) return;
+    pausePreview();
+    app.view = "compare";
+    app.batch = null;
     $("compare-view").replaceChildren(kind === "Image" ? imageSlider(a, b) : videoPair(a, b));
+    renderTray();
     queueFit();
   };
 
-  // Deletion -----------------------------------------------------------------------------
+  const starCompareSlot = (slot) => guard(async () => {
+    const target = app.pair[slot];
+    if (!target) return;
+    const updated = await post("/annotate", {
+      mode: target.mode || app.pair.kind,
+      path: target.path,
+      favorite: !target.favorite,
+    });
+    target.favorite = updated.favorite;
+    const listed = app.items.find((entry) => entry.path === target.path);
+    if (listed) listed.favorite = updated.favorite;
+    if (app.item?.path === target.path) {
+      app.item = updated;
+      renderSelection();
+    }
+    renderGrid();
+    renderCompareDecisions();
+  });
+
+  // Deletion (Single-item in Inspector vs Quarantined Library Upkeep) ----------
   const hideConfirm = () => { $("confirm").hidden = true; $("manage-actions").hidden = false; };
-  const askDeletion = (action) => guard(async () => {
-    const answer = await post("/delete/prepare", {mode: app.mode, path: app.selected, action});
+  const hideUpkeepConfirm = () => { $("upkeep-confirm").hidden = true; $("upkeep-actions").hidden = false; };
+
+  const askSelectedDeletion = guard(async () => {
+    const answer = await post("/delete/prepare", {mode: app.mode, path: app.selected, action: "selected"});
     $("confirm-text").textContent = answer.message;
     $("confirm").hidden = false;
     $("manage-actions").hidden = true;
     queueFit();
   });
-  const confirmDeletion = guard(async () => {
+
+  const confirmSelectedDeletion = guard(async () => {
     try {
       const answer = await post("/delete/confirm", {mode: app.mode, path: app.selected});
       toast(answer.message);
@@ -747,7 +1155,26 @@
     }
   });
 
-  // Long work --------------------------------------------------------------------------
+  const askLibraryDeletion = guard(async () => {
+    const answer = await post("/delete/prepare", {mode: app.mode, path: app.selected, action: "library"});
+    $("upkeep-confirm-text").textContent = answer.message;
+    $("upkeep-confirm").hidden = false;
+    $("upkeep-actions").hidden = true;
+  });
+
+  const confirmLibraryDeletion = guard(async () => {
+    try {
+      const answer = await post("/delete/confirm", {mode: app.mode, path: app.selected});
+      toast(answer.message);
+      clearSelection();
+      $("add-dialog").close();
+    } finally {
+      hideUpkeepConfirm();
+      await loadItems({reset: true});
+    }
+  });
+
+  // Long work -----------------------------------------------------------------
   const RUN_STATUS = {scan: "scan-status", download: "download-status", enhance: "enhance-status"};
   const anyActive = () => Object.values(app.runs).some((run) => run?.active);
   const takeRuns = (runs) => {
@@ -763,7 +1190,6 @@
       if (!run.active && (watched || unseen)) finished(run);
       app.seen[kind] = {id: run.id, active: run.active};
     }
-    // Runs reported before this point were there when the page opened; they never complete here.
     app.baselined = true;
     $("scan").disabled = Boolean(app.runs.scan?.active);
     $("download-run").disabled = Boolean(app.runs.download?.active);
@@ -772,14 +1198,13 @@
     $("batch-stop").hidden = !enhancement?.active;
     $("batch-stop").disabled = Boolean(enhancement?.stopping);
     renderEnhanceActions();
-    // A running scan reports in the library's status line too, as it did in Gradio.
     if (app.runs.scan?.active) $("status").textContent = app.runs.scan.status;
     if (anyActive()) poll();
   };
+
   const finished = guard(async (run) => {
     if (run.error) toast(run.error, true);
     if (run.result && run.mode && !app.batch) {
-      // A new file: show it, as the Gradio view switched to its type and selected it.
       if (app.mode !== run.mode) changeMode(run.mode);
       await loadItems({reset: true});
       await select(run.result);
@@ -787,7 +1212,7 @@
     }
     await loadItems();
   });
-  // One loop at a time follows every running job; takeRuns starts it and it stops when all are done.
+
   const poll = async () => {
     if (app.polling) return;
     app.polling = true;
@@ -803,7 +1228,7 @@
     }
   };
 
-  // Add media ------------------------------------------------------------------------
+  // Add media & Upkeep Sheet --------------------------------------------------
   const showAddTab = (name) => {
     for (const button of $("add-tabs").querySelectorAll("button")) {
       button.setAttribute("aria-selected", String(button.dataset.add === name));
@@ -811,24 +1236,34 @@
     $("add-file").hidden = name !== "file";
     $("add-link").hidden = name !== "link";
     $("add-upkeep").hidden = name !== "upkeep";
+    if (name !== "upkeep") hideUpkeepConfirm();
   };
-  // Files waiting to be added; picking or dropping more adds to the batch.
+
+  const openAddSheet = (tab = "file") => {
+    showAddTab(tab);
+    $("add-dialog").showModal();
+  };
+
   const IMPORT_IDLE = "The library switches to the last file's type and selects it.";
   let picked = [];
   const kindOf = (file) => ({video: "Video", image: "Image", audio: "Audio"})[file.type.split("/")[0]] || null;
   const size = (bytes) => bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(1)} GB`
     : bytes >= 1 << 20 ? `${(bytes / (1 << 20)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
   const renderPicked = () => {
     const list = $("picked");
     list.hidden = !picked.length;
+    $("import-tags-box").hidden = !picked.length;
     list.replaceChildren(...picked.map((file, index) => {
       const kind = kindOf(file);
       return h("li", {},
         h("span", {class: kind ? "kind" : "kind bad", text: kind || "Other"}),
         h("span", {class: "file", text: file.name, title: file.name}),
         h("span", {class: "size", text: size(file.size)}),
-        h("button", {type: "button", class: "btn quiet icon", "aria-label": `Remove ${file.name}`, text: "✕",
-          onclick: () => { picked.splice(index, 1); renderPicked(); }}));
+        h("button", {
+          type: "button", class: "btn quiet icon", "aria-label": `Remove ${file.name}`, text: "✕",
+          onclick: () => { picked.splice(index, 1); renderPicked(); },
+        }));
     }));
     const count = picked.length;
     $("import-run").disabled = !count;
@@ -840,6 +1275,7 @@
         : IMPORT_IDLE;
     queueFit();
   };
+
   const pickFiles = (files) => {
     const key = (file) => `${file.name}:${file.size}:${file.lastModified}`;
     const known = new Set(picked.map(key));
@@ -847,18 +1283,21 @@
     $("import-file").value = "";
     renderPicked();
   };
+
   const importFiles = guard(async () => {
     if (!picked.length) return;
     const form = new FormData();
     for (const file of picked) form.append("files", file);
+    const batchTags = $("import-tags").value.trim();
+    if (batchTags) form.append("tags", batchTags);
     $("import-run").disabled = true;
     $("import-status").textContent = picked.length > 1 ? `Adding ${picked.length} files…` : `Adding ${picked[0].name}…`;
     try {
       const answer = await request("POST", "/import", form, {form: true});
       toast(answer.status, answer.failed.length > 0);
-      // Keep only the files that were refused, so they can be removed or tried again.
       const refused = new Set(answer.failed.map((item) => item.name));
       picked = picked.filter((file) => refused.has(file.name));
+      if (!picked.length) $("import-tags").value = "";
       renderPicked();
       $("import-status").textContent = answer.status;
       changeMode(answer.mode);
@@ -869,6 +1308,7 @@
       $("import-run").disabled = !picked.length;
     }
   });
+
   const cookieSource = () => $("cookie-source").querySelector('[aria-pressed="true"]').dataset.cookie;
   const takeCookies = (answer) => {
     $("cookie-summary").textContent = answer.summary;
@@ -893,7 +1333,7 @@
     }
   });
 
-  // Frame and theme, as on the other pages ----------------------------------------
+  // Frame and theme -----------------------------------------------------------
   const fitFrame = () => {
     const frame = window.frameElement;
     if (!frame) return;
@@ -906,29 +1346,84 @@
     fitQueued = true;
     requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
   };
-  const applyTheme = () => {
+  const detectParentDark = () => {
     let dark = matchMedia("(prefers-color-scheme: dark)").matches;
     try {
       if (window.parent !== window) dark = window.parent.document.body.classList.contains("dark");
     } catch { /* Framed by another origin. */ }
+    return dark;
+  };
+  const applyTheme = () => {
+    const dark = app.themeOverride ? app.themeOverride === "dark" : detectParentDark();
     document.documentElement.dataset.theme = dark ? "dark" : "light";
   };
 
+  // Event Bindings ------------------------------------------------------------
   const bind = () => {
-    $("search-form").addEventListener("submit", (event) => { event.preventDefault(); clearTimeout(searchTimer); app.query = $("query").value.trim(); guard(() => loadItems({reset: true}))(); });
-    $("query").addEventListener("input", liveSearch);
-    const toggleFavorites = guard(async () => {
-      app.favorite = !app.favorite;
-      $("favorite-only").setAttribute("aria-pressed", String(app.favorite));
-      $("favorite-chip").hidden = !app.favorite;
-      await loadItems({reset: true});
+    $("search-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      clearTimeout(searchTimer);
+      app.query = $("query").value.trim();
+      syncFilterChrome();
+      guard(() => loadItems({reset: true}))();
     });
-    $("favorite-only").addEventListener("click", toggleFavorites);
-    $("favorite-chip").addEventListener("click", toggleFavorites);
-    $("engine").addEventListener("change", guard(async (event) => { app.engine = event.target.value; await loadItems({reset: true}); }));
-    $("sort").addEventListener("change", guard(async (event) => { app.sort = event.target.value; await loadItems({reset: true}); }));
+    $("query").addEventListener("input", liveSearch);
+    $("query-clear").addEventListener("click", guard(async () => {
+      clearTimeout(searchTimer);
+      $("query").value = "";
+      app.query = "";
+      syncFilterChrome();
+      await loadItems({reset: true});
+    }));
+
+    $("favorite-only").addEventListener("click", guard(async () => {
+      app.favorite = !app.favorite;
+      syncFilterChrome();
+      await loadItems({reset: true});
+    }));
+    $("reset-filters").addEventListener("click", resetFilters);
+    $("empty-reset").addEventListener("click", resetFilters);
+    $("empty-add").addEventListener("click", () => openAddSheet("file"));
+
+    $("engine").addEventListener("change", guard(async (event) => {
+      app.engine = event.target.value;
+      syncFilterChrome();
+      await loadItems({reset: true});
+    }));
+    $("sort").addEventListener("change", guard(async (event) => {
+      app.sort = event.target.value;
+      await loadItems({reset: true});
+    }));
     $("refresh").addEventListener("click", guard(() => loadItems({reset: true})));
+    $("theme-toggle").addEventListener("click", () => {
+      const currentlyDark = document.documentElement.dataset.theme === "dark";
+      app.themeOverride = currentlyDark ? "light" : "dark";
+      applyTheme();
+    });
     $("more").addEventListener("click", guard(async () => { app.limit += app.boot.page_size; await loadItems(); }));
+
+    // Workspace View Switcher
+    $("mode-browse").addEventListener("click", () => setWorkspaceView("browse"));
+    $("mode-compare").addEventListener("click", () => {
+      if (app.pair.a && app.pair.b && !$("compare-view").children.length) {
+        compare();
+      } else {
+        setWorkspaceView("compare");
+      }
+    });
+    $("mode-batch").addEventListener("click", () => setWorkspaceView(app.view === "batch" ? "browse" : "batch"));
+    $("compare-back").addEventListener("click", () => setWorkspaceView("browse"));
+
+    // Mobile Quick Jump
+    $("mobile-inspect-jump").addEventListener("click", () => {
+      const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+      $("inspector")?.scrollIntoView({behavior: smooth ? "smooth" : "auto", block: "start"});
+    });
+    $("mobile-back-grid").addEventListener("click", () => {
+      const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+      $("browse-pane")?.scrollIntoView({behavior: smooth ? "smooth" : "auto", block: "start"});
+    });
+
     // Inspector
     $("stage-switch").addEventListener("click", (event) => {
       const button = event.target.closest("button[data-stage]");
@@ -939,10 +1434,43 @@
       queueFit();
     });
     $("favorite").addEventListener("click", () => annotate({favorite: !app.item?.favorite}));
+    $("copy-prompt").addEventListener("click", () => {
+      if (app.item?.prompt) copyToClipboard(app.item.prompt, toast, "Generation prompt copied.");
+    });
     $("tags-save").addEventListener("click", () => annotate({tags: $("tags").value}, "Asset annotations saved."));
-    $("tags").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); $("tags-save").click(); } });
+    $("tags").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); $("tags-save").click(); }
+    });
     $("add-a").addEventListener("click", () => assign("a"));
     $("add-b").addEventListener("click", () => assign("b"));
+
+    // Compare controls
+    $("compare-run").addEventListener("click", compare);
+    $("tray-compare-run").addEventListener("click", compare);
+    $("dock-clear").addEventListener("click", () => {
+      app.pair = {kind: null, a: null, b: null};
+      app.pairMessage = null;
+      $("compare-view").replaceChildren();
+      renderTray();
+      renderGrid();
+    });
+    $("compare-swap").addEventListener("click", () => {
+      if (!app.pair.a || !app.pair.b) return;
+      [app.pair.a, app.pair.b] = [app.pair.b, app.pair.a];
+      renderTray();
+      renderGrid();
+      if ($("compare-view").children.length) compare();
+    });
+    $("compare-zoom-fit").addEventListener("click", () => applyCompareZoom("fit"));
+    $("compare-zoom-200").addEventListener("click", () => applyCompareZoom("200"));
+    $("compare-diff-only").addEventListener("click", () => {
+      app.diffOnly = !app.diffOnly;
+      renderCompareDiff();
+    });
+    $("compare-star-a").addEventListener("click", starCompareSlot("a"));
+    $("compare-star-b").addEventListener("click", starCompareSlot("b"));
+
+    // Layer Decomposition & Editor
     $("layer-count").addEventListener("input", updateLayerCount);
     for (const [id, direction] of [["layer-fewer", -1], ["layer-more", 1]]) {
       $(id).addEventListener("click", () => {
@@ -1026,7 +1554,8 @@
         }
       });
     }
-    $("compare-run").addEventListener("click", compare);
+
+    // Set as & Inspector Tabs
     $("set-as-apply").addEventListener("click", guard(async () => {
       if (!$("set-as-name").value) throw new Error("Choose an image input from Set as.");
       const answer = await post("/set-as", {path: app.item.path, name: $("set-as-name").value});
@@ -1039,12 +1568,27 @@
       renderTabs();
       queueFit();
     });
+
+    // Batch & Enhance
     $("method").addEventListener("change", renderMethod);
-    $("batch-toggle").addEventListener("click", () => {
-      app.batch = app.batch ? null : new Map();
-      hideConfirm();
+    $("batch-toggle").addEventListener("click", () => setWorkspaceView(app.batch ? "browse" : "batch"));
+    $("batch-select-all").addEventListener("click", () => {
+      if (!app.batch) app.batch = new Map();
+      for (const entry of app.items) {
+        if (!app.batch.has(entry.path)) app.batch.set(entry.path, entry);
+      }
       renderGrid();
-      renderSelection();
+      renderBatch();
+      renderMethod();
+      syncWorkspaceChrome();
+    });
+    $("batch-clear").addEventListener("click", () => {
+      if (!app.batch) return;
+      app.batch.clear();
+      renderGrid();
+      renderBatch();
+      renderMethod();
+      syncWorkspaceChrome();
     });
     $("batch-settings").addEventListener("click", () => $("method").focus());
     $("enhance-run").addEventListener("click", enhance);
@@ -1055,13 +1599,26 @@
     });
     $("enhance-stop").addEventListener("click", stopEnhancement);
     $("batch-stop").addEventListener("click", stopEnhancement);
-    $("delete-selected").addEventListener("click", askDeletion("selected"));
-    $("empty-library").addEventListener("click", askDeletion("library"));
-    $("confirm-yes").addEventListener("click", confirmDeletion);
+
+    // Deletion (Single-item vs Quarantined Upkeep)
+    $("delete-selected").addEventListener("click", askSelectedDeletion);
+    $("confirm-yes").addEventListener("click", confirmSelectedDeletion);
     $("confirm-no").addEventListener("click", guard(async () => { hideConfirm(); await post("/delete/cancel"); }));
-    // Add media
-    $("add-open").addEventListener("click", () => { $("add-dialog").showModal(); });
+
+    $("empty-library").addEventListener("click", askLibraryDeletion);
+    $("upkeep-confirm-yes").addEventListener("click", confirmLibraryDeletion);
+    $("upkeep-confirm-no").addEventListener("click", guard(async () => { hideUpkeepConfirm(); await post("/delete/cancel"); }));
+
+    // Add media & Upkeep Sheet
+    $("add-open").addEventListener("click", () => openAddSheet("file"));
+    $("upkeep-open").addEventListener("click", () => openAddSheet("upkeep"));
     for (const id of ["add-close", "add-done"]) $(id).addEventListener("click", () => $("add-dialog").close());
+    $("add-dialog").addEventListener("close", () => {
+      if (! $("upkeep-confirm").hidden) {
+        hideUpkeepConfirm();
+        post("/delete/cancel").catch(() => {});
+      }
+    });
     $("add-tabs").addEventListener("click", (event) => {
       const button = event.target.closest("button[data-add]");
       if (button) showAddTab(button.dataset.add);
@@ -1076,7 +1633,7 @@
       if (event.dataTransfer?.files?.length) pickFiles(event.dataTransfer.files);
     });
     $("import-run").addEventListener("click", importFiles);
-    $("import-clear").addEventListener("click", () => { picked = []; renderPicked(); });
+    $("import-clear").addEventListener("click", () => { picked = []; $("import-tags").value = ""; renderPicked(); });
     $("download-run").addEventListener("click", guard(async () => {
       const answer = await post("/download", {url: $("url").value, quality: $("quality").value});
       takeRuns(answer.runs);
@@ -1092,17 +1649,23 @@
       $("download-status").textContent = answer.message;
       takeRuns(answer.runs);
     }));
-    $("cookies").addEventListener("toggle", guard(async () => { if ($("cookies").open) takeCookies(await request("GET", "/cookies")); }));
+    $("cookies").addEventListener("toggle", guard(async () => {
+      if ($("cookies").open) takeCookies(await request("GET", "/cookies"));
+    }));
     $("cookie-source").addEventListener("click", (event) => {
       const button = event.target.closest("button[data-cookie]");
       if (!button) return;
-      for (const other of $("cookie-source").querySelectorAll("button")) other.setAttribute("aria-pressed", String(other === button));
+      for (const other of $("cookie-source").querySelectorAll("button")) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
       $("curl-box").hidden = button.dataset.cookie !== "curl";
       $("cookie-file-box").hidden = button.dataset.cookie !== "file";
       $("cookie-domain").placeholder = button.dataset.cookie === "curl" ? "Detected from the command" : "youtube.com";
     });
     $("cookie-save").addEventListener("click", saveCookies);
-    $("cookie-delete").addEventListener("click", guard(async () => takeCookies(await post("/cookies/delete", {domain: $("cookie-site").value}))));
+    $("cookie-delete").addEventListener("click", guard(async () => {
+      takeCookies(await post("/cookies/delete", {domain: $("cookie-site").value}));
+    }));
     $("scan").addEventListener("click", guard(async () => takeRuns((await post("/scan")).runs)));
   };
 
@@ -1110,13 +1673,17 @@
     applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
     try {
-      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
+      new MutationObserver(() => {
+        app.themeOverride = null;
+        applyTheme();
+      }).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
     } catch { /* Framed by another origin. */ }
-    new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
+    new MutationObserver(queueFit).observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"],
+    });
     document.addEventListener("toggle", queueFit, true);
     window.addEventListener("resize", queueFit);
-    // A frame in a hidden tab keeps its last size, so its own size can't tell it was shown again:
-    // the frame element is watched from the page around it instead.
+
     const whenShown = (callback) => {
       let frame = null;
       try { frame = window.frameElement; } catch { /* Framed by another origin. */ }
@@ -1128,13 +1695,13 @@
         shown = visible;
       }).observe(frame || document.documentElement);
     };
-    // Opening the Media tab refreshes the library, as selecting the tab did.
     whenShown(() => { if (app.boot) guard(() => loadItems())(); });
+
     try {
-      // The Soundstage view follows its player from the moment media gets a source, so this loads first.
       app.results = await import("./results.js");
       app.results.followSubtitles();
     } catch { app.results = null; }
+
     try {
       app.boot = await request("GET", "/boot");
       const sort = $("sort");

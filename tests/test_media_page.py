@@ -630,6 +630,64 @@ class MediaPageTests(unittest.TestCase):
     def test_interrupt_with_nothing_running(self):
         self.assertEqual(self.ok(self.client.post(f"{API}/enhance/stop"))["message"], "Nothing is running.")
 
+    def test_item_extracts_structured_prompt_parameters_and_lineage_targets(self):
+        from h3_app.provenance import write_snapshot
+
+        source = self.indexed("Image", "start_frame.png", {"family": "flux3"})
+        source_id = uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex
+        clip = self.controller.add("Video", "harbor.mp4", b"video-bytes")
+        write_snapshot(clip, {
+            "family": "MiniMax H3",
+            "method": "ReCaVSR 4x",
+            "resolution": "1920x1080",
+            "fps": 24,
+            "frames": 193,
+            "seed": 48109244,
+            "prompt": "Rain-slicked harbor pier under amber lanterns.",
+        })
+        self.store.index_assets([(clip, "Video", {"family": "MiniMax H3", "source_asset_ids": [source_id]})])
+
+        item = self.ok(self.client.get(f"{API}/item", params={"mode": "Video", "path": str(clip)}))
+        self.assertEqual(item["prompt"], "Rain-slicked harbor pier under amber lanterns.")
+        params = {entry["label"]: entry["value"] for entry in item["parameters"]}
+        self.assertEqual(params["Engine"], "MiniMax H3")
+        self.assertEqual(params["Method"], "ReCaVSR 4x")
+        self.assertEqual(params["Resolution"], "1920x1080")
+        self.assertEqual(params["Seed"], "48109244")
+        self.assertIn("24 fps", params["Timing"])
+        self.assertEqual(item["summary"]["engine"], "MiniMax H3")
+        self.assertFalse(item["summary"]["protected"])
+
+        source_step = next(step for step in item["lineage"] if step["name"] == "start_frame.png")
+        self.assertEqual(source_step["target_path"], str(source))
+        self.assertEqual(source_step["target_mode"], "Image")
+
+    def test_import_batch_applies_optional_tags_to_indexed_assets(self):
+        original_import = self.controller.import_gallery_media
+
+        def import_and_index(mode, uploaded):
+            res = original_import(mode, uploaded)
+            self.store.index_assets([(Path(res[7]), mode, {"family": "Imported"})])
+            return res
+
+        with patch.object(self.controller, "import_gallery_media", side_effect=import_and_index):
+            answer = self.ok(self.client.post(
+                f"{API}/import",
+                data={"tags": "reference, noir"},
+                files=[("files", ("scene.png", b"png-data", "image/png"))],
+            ))
+        item = self.ok(self.client.get(f"{API}/item", params={"mode": "Image", "path": answer["selected"]}))
+        self.assertEqual(item["tags"], "noir, reference")
+
+    def test_page_markup_quarantines_library_wipe_into_upkeep_sheet(self):
+        html = self.client.get("/media/").text
+        manage_start = html.index('id="manage"')
+        dialog_start = html.index('id="add-dialog"')
+        upkeep_start = html.index('id="add-upkeep"')
+        empty_btn = html.index('id="empty-library"')
+        self.assertLess(manage_start, dialog_start)
+        self.assertGreater(empty_btn, upkeep_start)
+
 
 if __name__ == "__main__":
     unittest.main()
