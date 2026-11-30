@@ -103,6 +103,10 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 280px; overflow: auto; border-
 .thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .thumb .star { position: absolute; top: 6px; left: 6px; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: rgba(0, 0, 0, .55); }
 .thumb .mark { position: absolute; top: 6px; right: 6px; padding: 1px 7px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font: 600 11px "IBM Plex Mono", ui-monospace, monospace; }
+.batch-check { position: absolute; bottom: 6px; right: 6px; display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: transparent; }
+.card[aria-pressed="true"] .batch-check { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.batch-picks { max-height: 144px; overflow: auto; margin: 0; padding-inline-start: 20px; overflow-wrap: anywhere; }
+#batch-status { overflow-wrap: anywhere; }
 .card .label { display: flex; flex-direction: column; gap: 2px; padding: 0 4px; min-width: 0; }
 .card .label .name { font: 500 12px "IBM Plex Mono", ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card .label .meta { color: var(--muted); font-size: 12px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }

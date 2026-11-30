@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import time
 import unittest
@@ -19,10 +20,11 @@ from PIL import Image
 import h3_models as models
 from h3_app import catalog
 from h3_app.catalog import LAYER_DECOMPOSITION, LAYER_STAGING
-from h3_app.jobs import JOBS
+from h3_app.jobs import JOBS, check_cancelled
 from h3_app.layered_images import create_layer_project
 from h3_app.workflows.ming_layers import build_ming_layers_graph
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+from h3_ui.job_admission import require_owner
 from h3_ui.job_bindings import owned_generation
 from h3_ui.media.page import (
     IMAGE_METHODS, MediaPageServices, MediaPageState, install_media_page, method_fields, result_css,
@@ -118,7 +120,8 @@ class MediaPageTests(unittest.TestCase):
         set_as = SimpleNamespace(names=["LTX · First frame", "Song · Visual inspiration"], queue=self.queue)
         self.pages = MediaPageState(MediaPageServices(
             controller=self.controller, index=lambda: self.index, set_as=lambda: set_as, enhance=True,
-            interrupt=lambda *args, **kwargs: "Interrupting."))
+            interrupt=lambda request, family, job_id: JOBS.cancel(require_owner(request), family, None, None,
+                                                                 job_id=job_id)))
         previous = JOBS.callbacks.get("gallery")
         JOBS.callbacks["gallery"] = owned_generation(self.enhancer, "gallery", input_names=ENHANCE_NAMES)
         self.addCleanup(lambda: JOBS.callbacks.update({"gallery": previous}) if previous
@@ -374,6 +377,69 @@ class MediaPageTests(unittest.TestCase):
                 self.refused(self.client.post(f"{API}/enhance", json={**base, name: "Made up"}), label)
         self.refused(self.client.post(f"{API}/enhance", json={**base, "seed": "x"}), "whole number")
         self.assertEqual(self.enhanced, [])
+
+    def test_batch_enhancement_reuses_settings_in_selection_order_and_continues_after_failure(self):
+        first, broken, last = (self.controller.add("Image", f"{name}.png", name.encode())
+                               for name in ("z", "broken", "a"))
+        calls = []
+
+        def enhance(*values):
+            name = Path(values[1]).read_text()
+            calls.append(name)
+            if name == broken.stem:
+                yield ([], [], "Failed", None, None, None, "", None, False, "Unreadable image.")
+            else:
+                yield from self.enhancer(*values)
+
+        with patch.dict(JOBS.callbacks, gallery=owned_generation(enhance, "gallery", input_names=ENHANCE_NAMES)):
+            self.ok(self.client.post(f"{API}/enhance", json={
+                "mode": "Image", "paths": [str(first), str(broken), str(first), str(last)],
+                "method": catalog.SEEDVR2_UPSCALE, "seed": 12, "force_offload": True,
+            }))
+            run = self.wait("enhance")
+        self.assertEqual(calls, [first.stem, broken.stem, last.stem])
+        self.assertEqual([(item["seed"], item["force_offload"]) for item in self.enhanced], [(12, True)] * 2)
+        self.assertTrue(run["batch"])
+        self.assertEqual(run["status"], "Batch finished. 2 of 3 completed. 1 failed. broken.png — Unreadable image.")
+        self.assertTrue(all(path.is_file() for path in (first, broken, last)))
+
+    def test_batch_rejects_mixed_media_before_starting(self):
+        image = self.controller.add("Image", "frame.png")
+        video = self.controller.add("Video", "clip.mp4")
+        self.refused(self.client.post(f"{API}/enhance", json={
+            "mode": "Image", "paths": [str(image), str(video)], "method": catalog.SEEDVR2_UPSCALE,
+        }), "unavailable in the current library")
+        self.assertIsNone(self.ok(self.client.get(f"{API}/run"))["runs"]["enhance"])
+
+    def test_batch_interrupt_skips_waiting_files_and_releases_their_deletion_protection(self):
+        first, second = (self.controller.add("Video", f"{number}.mp4", str(number).encode()) for number in (1, 2))
+        started, release = Event(), Event()
+        calls = []
+
+        def enhance(*values):
+            calls.append(Path(values[1]).read_text())
+            started.set()
+            release.wait(5)
+            check_cancelled()
+            yield from self.enhancer(*values)
+
+        with patch.dict(JOBS.callbacks, gallery=owned_generation(enhance, "gallery", input_names=ENHANCE_NAMES)):
+            self.ok(self.client.post(f"{API}/enhance", json={
+                "mode": "Video", "paths": [str(first), str(second)], "method": catalog.SEEDVR2_UPSCALE,
+            }))
+            deletion = {"mode": "Video", "path": str(second), "action": "selected"}
+            try:
+                self.assertTrue(started.wait(5))
+                self.ok(self.client.post(f"{API}/delete/prepare", json=deletion))
+                self.refused(self.client.post(f"{API}/delete/confirm", json=deletion), "uses this media")
+                self.ok(self.client.post(f"{API}/enhance/stop"))
+            finally:
+                release.set()
+            run = self.wait("enhance")
+        self.assertEqual(calls, [first.stem])
+        self.assertEqual(run["status"], "Batch interrupted. 0 of 2 completed.")
+        self.ok(self.client.post(f"{API}/delete/prepare", json=deletion))
+        self.ok(self.client.post(f"{API}/delete/confirm", json=deletion))
 
     def test_layer_decomposition_uses_the_image_queue_and_preserves_the_plan(self):
         source = self.indexed("Image", "poster.png")

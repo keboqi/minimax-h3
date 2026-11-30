@@ -40,10 +40,19 @@
     <span id="status" role="status"></span>
     <button type="button" class="pill" id="favorite-chip" hidden>Favorites only ✕</button>
   </div>
+  <div class="status-line small muted" id="batch-progress" hidden>
+    <span id="batch-status" class="grow" role="status"></span>
+    <button type="button" class="btn compact" id="batch-stop" hidden>Interrupt batch</button>
+  </div>
 
   <div class="workarea">
     <div class="browse">
       <section class="panel library" aria-label="Library">
+        <div class="row batch-toolbar" id="batch-toolbar" hidden>
+          <button type="button" class="btn compact" id="batch-toggle" aria-pressed="false">Select for batch</button>
+          <span class="small muted grow" id="batch-count" role="status"></span>
+          <button type="button" class="btn compact" id="batch-settings" hidden>Batch settings</button>
+        </div>
         <div class="empty" id="empty" hidden><strong>Nothing matches</strong><span>Clear the filters, import a file, or use Scan historical media.</span></div>
         <div class="grid" id="grid"></div>
         <div class="center"><button type="button" class="btn" id="more" disabled>Show more</button></div>
@@ -63,7 +72,7 @@
       </section>
     </div>
 
-    <aside class="panel inspector" aria-label="Selected item">
+    <aside class="panel inspector" aria-label="Media inspector">
       <div class="inspector-empty muted small" id="no-selection">Select an output to inspect it.</div>
       <div id="selection" hidden>
         <div class="preview-block">
@@ -135,61 +144,68 @@
           </details>
         </div>
 
-        <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
-          <p class="small muted">Processing creates a new library item.</p>
-          <label class="stack small muted">Method
-            <select class="field" id="method"></select>
-            <span id="method-help"></span>
-          </label>
-          <div class="pair">
-            <label class="stack small muted" id="resolution-box">Target resolution
-              <select class="field" id="resolution"></select>
-              <span>Fits the source inside this frame while preserving its aspect ratio.</span>
-            </label>
-            <label class="stack small muted" id="seedvr2-box">SeedVR2 model
-              <select class="field" id="seedvr2"></select>
-              <span id="seedvr2-help"></span>
-            </label>
-            <label class="stack small muted" id="ltx-box">Finishing LTX model
-              <select class="field" id="ltx"></select>
-              <span>Used only for this finishing request. Downloaded on first use.</span>
-            </label>
-            <label class="stack small muted" id="creativity-box" hidden>Creativity (0–8)
-              <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
-              <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
-            </label>
-          </div>
-          <label class="stack small muted" id="prompt-box">Scene prompt
-            <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>
-            <span id="prompt-help"></span>
-          </label>
-          <details id="seed-box">
-            <summary>Seed and memory</summary>
-            <div class="row">
-              <label class="inline small">Seed (-1 random) <input class="field num" type="number" id="seed" value="-1" step="1"></label>
-              <label class="inline small"><input type="checkbox" id="offload"> Unload resident models first</label>
-            </div>
-            <p class="small muted">Unloading can lower peak VRAM before AI processing starts.</p>
-          </details>
-          <div class="row tight">
-            <button type="button" class="btn primary big grow" id="enhance-run">Enhance selected media</button>
-            <button type="button" class="btn big" id="enhance-stop">Interrupt</button>
-          </div>
-          <span class="small muted" id="enhance-status" role="status"></span>
-        </div>
+      </div>
 
-        <div class="manage">
-          <div class="row tight" id="manage-actions">
-            <span class="small muted grow">Media used by queued or active jobs stays protected.</span>
-            <button type="button" class="btn compact danger" id="delete-selected">Delete selected…</button>
-            <button type="button" class="btn compact quiet danger-text" id="empty-library">Empty library…</button>
+      <div class="tab-body" id="batch-selection" hidden>
+        <h2>Batch enhancement</h2>
+        <p class="small muted">Select at least two files. The chosen method and settings apply to each file in selection order.</p>
+        <ul class="batch-picks small" id="batch-picks" aria-label="Files selected for batch enhancement" hidden></ul>
+      </div>
+
+      <div class="tab-body" id="panel-enhance" role="tabpanel" hidden>
+        <p class="small muted" id="enhance-copy">Processing creates a new library item.</p>
+        <label class="stack small muted">Method
+          <select class="field" id="method"></select>
+          <span id="method-help"></span>
+        </label>
+        <div class="pair">
+          <label class="stack small muted" id="resolution-box">Target resolution
+            <select class="field" id="resolution"></select>
+            <span>Fits the source inside this frame while preserving its aspect ratio.</span>
+          </label>
+          <label class="stack small muted" id="seedvr2-box">SeedVR2 model
+            <select class="field" id="seedvr2"></select>
+            <span id="seedvr2-help"></span>
+          </label>
+          <label class="stack small muted" id="ltx-box">Finishing LTX model
+            <select class="field" id="ltx"></select>
+            <span>Used only for this finishing request. Downloaded on first use.</span>
+          </label>
+          <label class="stack small muted" id="creativity-box" hidden>Creativity (0–8)
+            <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
+            <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
+          </label>
+        </div>
+        <label class="stack small muted" id="prompt-box">Scene prompt
+          <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>
+          <span id="prompt-help"></span>
+        </label>
+        <details id="seed-box">
+          <summary>Seed and memory</summary>
+          <div class="row">
+            <label class="inline small">Seed (-1 random) <input class="field num" type="number" id="seed" value="-1" step="1"></label>
+            <label class="inline small"><input type="checkbox" id="offload"> Unload resident models first</label>
           </div>
-          <div class="confirm" id="confirm" role="alertdialog" aria-label="Confirm permanent deletion" hidden>
-            <span id="confirm-text"></span>
-            <div class="row tight">
-              <button type="button" class="btn compact solid-danger" id="confirm-yes">Confirm permanent deletion</button>
-              <button type="button" class="btn compact" id="confirm-no">Keep media</button>
-            </div>
+          <p class="small muted">Unloading can lower peak VRAM before AI processing starts.</p>
+        </details>
+        <div class="row tight">
+          <button type="button" class="btn primary big grow" id="enhance-run">Enhance selected media</button>
+          <button type="button" class="btn big" id="enhance-stop">Interrupt</button>
+        </div>
+        <span class="small muted" id="enhance-status" role="status"></span>
+      </div>
+
+      <div class="manage" id="manage" hidden>
+        <div class="row tight" id="manage-actions">
+          <span class="small muted grow">Media used by queued or active jobs stays protected.</span>
+          <button type="button" class="btn compact danger" id="delete-selected">Delete selected…</button>
+          <button type="button" class="btn compact quiet danger-text" id="empty-library">Empty library…</button>
+        </div>
+        <div class="confirm" id="confirm" role="alertdialog" aria-label="Confirm permanent deletion" hidden>
+          <span id="confirm-text"></span>
+          <div class="row tight">
+            <button type="button" class="btn compact solid-danger" id="confirm-yes">Confirm permanent deletion</button>
+            <button type="button" class="btn compact" id="confirm-no">Keep media</button>
           </div>
         </div>
       </div>
@@ -291,7 +307,7 @@
   </header>
   <div class="sheet-body layers-workspace decompose-workspace">
     <section class="layer-preview">
-      <div class="layer-bar"><h3>Source image</h3><span class="small muted" id="decompose-size"></span></div>
+      <div class="layer-bar"><h3 id="decompose-preview-title">Source image</h3><span class="small muted" id="decompose-size"></span></div>
       <div class="layer-stage"><img id="decompose-source" alt=""></div>
       <div class="layer-caption small muted name" id="decompose-name"></div>
     </section>
@@ -317,7 +333,7 @@
           <label class="inline small"><input type="checkbox" id="layer-offload"> Unload resident models first</label>
         </div>
       </details>
-      <button type="submit" class="btn big primary" id="decompose-run">Decompose image</button>
+        <button type="submit" class="btn big primary" id="decompose-run">Decompose image</button>
       <p class="small muted" id="decompose-status" role="status">Creates a new editable result in Media.</p>
     </form>
   </div>

@@ -14,7 +14,7 @@
 
   const app = {
     boot: null, mode: "Video", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
-    items: [], selected: null, item: null, tab: "details", stage: "audio",
+    items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null, runs: {}, seen: {}, baselined: false, polling: false, results: null,
   };
 
@@ -36,9 +36,19 @@
     const thumb = h("div", {class: "thumb"}, h("img", {src: item.thumb, alt: "", loading: "lazy"}));
     if (item.favorite) thumb.append(h("span", {class: "star", innerHTML: STAR}));
     if (mark) thumb.append(h("span", {class: "mark", text: mark}));
+    const check = app.batch && h("span", {class: "batch-check", "aria-hidden": "true", text: "✓"});
+    if (check) thumb.append(check);
     return h("button", {
-      type: "button", class: "card", "aria-pressed": String(item.path === app.selected), title: item.caption,
-      onclick: () => select(item.path, {scroll: true}),
+      type: "button", class: "card", title: item.caption,
+      "aria-pressed": String(app.batch ? app.batch.has(item.path) : item.path === app.selected),
+      onclick: (event) => {
+        if (!app.batch) return select(item.path, {scroll: true});
+        if (app.batch.has(item.path)) app.batch.delete(item.path);
+        else app.batch.set(item.path, item);
+        event.currentTarget.setAttribute("aria-pressed", String(app.batch.has(item.path)));
+        renderBatch();
+        renderMethod();
+      },
     }, thumb, h("span", {class: "label"},
       h("span", {class: "name", text: item.name}), h("span", {class: "meta", text: item.caption})));
   };
@@ -63,11 +73,17 @@
     // A selection the library no longer lists is cleared, as the Gradio view did.
     if (app.selected && !found.items.some((item) => item.path === app.selected)) clearSelection();
   };
+  const changeMode = (mode) => {
+    app.mode = mode;
+    app.engine = "";
+    app.batch = null;
+    app.items = [];
+    clearSelection();
+    renderGrid();
+  };
   const switchMode = guard(async (mode) => {
     if (mode === app.mode) return;
-    app.mode = mode;
-    app.engine = "";  // Engines differ per media type.
-    clearSelection();
+    changeMode(mode);
     await loadItems({reset: true});
   });
   let searchTimer = null;
@@ -81,6 +97,7 @@
 
   // The selected item ------------------------------------------------------------
   const clearSelection = () => {
+    picking += 1;
     app.selected = null;
     app.item = null;
     hideConfirm();
@@ -140,10 +157,13 @@
   };
   const renderSelection = () => {
     const item = app.item;
-    $("no-selection").hidden = Boolean(item);
-    $("selection").hidden = !item;
-    if (!item) { pausePreview(); return; }
+    renderBatch();
+    $("no-selection").hidden = Boolean(item || app.batch);
+    $("selection").hidden = !item || Boolean(app.batch);
+    $("manage").hidden = $("selection").hidden;
     pausePreview();
+    if (app.batch) fillMethods(app.mode);
+    if (!item || app.batch) { renderTabs(); return; }
     renderPreview();
     $("item-name").textContent = item.name;
     const listed = app.items.find((entry) => entry.path === item.path);
@@ -175,7 +195,7 @@
     $("tab-enhance").hidden = !enhance;
     $("tab-enhance").textContent = item.mode === "Image" ? "Process image" : "Enhance selected media";
     if (!enhance && app.tab === "enhance") app.tab = "details";
-    if (enhance) fillMethods();
+    if (enhance) fillMethods(item.mode);
     renderTabs();
     $("empty-library").textContent = `Empty ${NOUN[item.mode]} library…`;
     queueFit();
@@ -184,7 +204,10 @@
     for (const button of $("tabs").querySelectorAll("button")) {
       button.setAttribute("aria-selected", String(button.dataset.tab === app.tab));
     }
-    for (const name of ["details", "tags", "enhance"]) $(`panel-${name}`).hidden = app.tab !== name;
+    for (const name of ["details", "tags"]) $(`panel-${name}`).hidden = app.tab !== name;
+    $("panel-enhance").hidden = !app.batch && (!app.item || app.tab !== "enhance");
+    if (app.batch) $("panel-enhance").removeAttribute("role");
+    else $("panel-enhance").setAttribute("role", "tabpanel");
   };
   const annotate = guard(async (changes, message) => {
     if (!app.item) return;
@@ -199,18 +222,32 @@
   });
 
   // Enhance --------------------------------------------------------------------------
+  const renderBatch = () => {
+    const batch = app.batch;
+    $("batch-toolbar").hidden = !app.boot.enhance.on || !app.boot.enhance.methods[app.mode]?.length;
+    $("batch-toggle").setAttribute("aria-pressed", String(Boolean(batch)));
+    $("batch-toggle").textContent = batch ? "Exit batch selection" : "Select for batch";
+    $("batch-count").textContent = batch ? `${batch.size} selected` : "";
+    $("batch-settings").hidden = !(batch?.size >= 2);
+    $("batch-selection").hidden = !batch;
+    $("batch-picks").hidden = !batch?.size;
+    $("batch-picks").replaceChildren(...Array.from(batch?.values() ?? [], ({name}) => h("li", {text: name})));
+  };
   const fillSelect = (select, values, value) => {
     const current = select.value;
     select.replaceChildren(...values.map((entry) => h("option", {value: entry, text: entry})));
     select.value = values.includes(current) ? current : (value ?? values[0] ?? "");
   };
-  const fillMethods = () => {
-    const methods = app.boot.enhance.methods[app.item.mode] || [];
-    const select = $("method");
-    const before = select.value;
-    fillSelect(select, methods, methods[0]);
-    if (!methods.includes(before)) select.value = methods[0];
+  const fillMethods = (mode) => {
+    fillSelect($("method"), app.boot.enhance.methods[mode] || []);
     renderMethod();
+  };
+  let enhancePending = false;
+  const renderEnhanceActions = () => {
+    const run = app.runs.enhance;
+    $("enhance-run").disabled = enhancePending || Boolean(run?.active) || Boolean(app.batch && app.batch.size < 2);
+    $("enhance-stop").hidden = Boolean(app.batch || run?.batch);
+    $("enhance-status").hidden = Boolean(app.batch || run?.batch);
   };
   const renderMethod = () => {
     const method = $("method").value, fields = app.boot.enhance.fields[method] || {};
@@ -218,7 +255,10 @@
       ? "Ming-Image 0.1 Design-Layer creates editable transparent layers. Model weights download on first use."
       : app.boot.enhance.method_help;
     $("enhance-run").textContent = fields.layers ? "Configure layers"
-      : app.item.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
+      : app.batch ? `Enhance ${app.batch.size} ${NOUN[app.mode]}s`
+      : app.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
+    $("enhance-copy").textContent = app.batch ? "Each processed copy is added to the library."
+      : "Processing creates a new library item.";
     $("resolution-box").hidden = !fields.resolution;
     $("seedvr2-box").hidden = !fields.seedvr2;
     $("ltx-box").hidden = !fields.ltx_model;
@@ -226,23 +266,33 @@
     $("prompt-box").hidden = !fields.prompt;
     $("prompt-help").textContent = fields.prompt_hint || "";
     $("seed-box").hidden = !fields.seed || fields.layers;
+    renderEnhanceActions();
     queueFit();
   };
   const enhance = guard(async () => {
-    if (!app.item) return;
+    if (app.batch ? app.batch.size < 2 : !app.item) return;
     const method = $("method").value;
+    const source = app.batch ? {mode: app.mode, paths: [...app.batch.keys()]}
+      : {mode: app.item.mode, path: app.item.path};
     if (app.boot.enhance.fields[method]?.layers) {
-      openDecomposition(app.item, method);
+      openDecomposition(source, method, app.batch ? app.batch.values().next().value : app.item);
       return;
     }
-    const answer = await post("/enhance", {
-      mode: app.item.mode, path: app.item.path, method,
-      seed: Number($("seed").value || -1),
-      seedvr2_model: $("seedvr2").value, ltx_model: $("ltx").value,
-      creativity: Number($("creativity").value ?? 4),
-      prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
-    });
-    takeRuns(answer.runs);
+    enhancePending = true;
+    renderEnhanceActions();
+    try {
+      const answer = await post("/enhance", {
+        ...source, method,
+        seed: Number($("seed").value || -1),
+        seedvr2_model: $("seedvr2").value, ltx_model: $("ltx").value,
+        creativity: Number($("creativity").value ?? 4),
+        prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
+      });
+      takeRuns(answer.runs);
+    } finally {
+      enhancePending = false;
+      renderEnhanceActions();
+    }
   });
 
   let decomposition = null;
@@ -251,26 +301,30 @@
     $("layer-fewer").disabled = count.valueAsNumber <= Number(count.min);
     $("layer-more").disabled = count.valueAsNumber >= Number(count.max);
   };
-  const openDecomposition = (item, method) => {
-    decomposition = {path: item.path, mode: item.mode, method, pending: false};
+  const openDecomposition = (source, method, item) => {
+    decomposition = {source, method, pending: false};
+    const count = source.paths?.length;
+    $("decompose-preview-title").textContent = count ? "First selected image" : "Source image";
+    $("decompose-run").textContent = count ? `Decompose ${count} images` : "Decompose image";
     $("decompose-name").textContent = item.name;
     $("decompose-size").textContent = "";
     $("decompose-source").alt = item.name;
-    $("decompose-source").src = item.layered ? `${API}/file?${query({mode: item.mode, path: item.path})}` : item.url;
-    $("decompose-status").textContent = "Creates a new editable result in Media.";
+    $("decompose-source").src = `${API}/file?${query({mode: source.mode, path: item.path})}`;
+    $("decompose-status").textContent = count ? "Creates an editable result for each image in Media."
+      : "Creates a new editable result in Media.";
     updateLayerCount();
     $("decompose-dialog").showModal();
   };
   const startDecomposition = async (event) => {
     event.preventDefault();
     if (!decomposition || decomposition.pending) return;
-    const {path, mode, method} = decomposition;
+    const {source, method} = decomposition;
     decomposition.pending = true;
     $("decompose-run").disabled = $("decompose-close").disabled = true;
     $("decompose-status").textContent = "Submitting…";
     try {
       const answer = await post("/enhance", {
-        path, mode, method, layer_count: $("layer-count").valueAsNumber,
+        ...source, method, layer_count: $("layer-count").valueAsNumber,
         layer_plan: $("layer-plan").value, seed: $("layer-seed").value || "-1",
         force_offload: $("layer-offload").checked,
       });
@@ -698,7 +752,7 @@
     app.runs = runs || {};
     for (const [kind, run] of Object.entries(app.runs)) {
       if (!run) continue;
-      const node = $(RUN_STATUS[kind]);
+      const node = $(run.batch ? "batch-status" : RUN_STATUS[kind]);
       node.textContent = run.error ? `${run.status} ${run.error}` : run.status;
       node.hidden = false;
       const seen = app.seen[kind];
@@ -711,16 +765,20 @@
     app.baselined = true;
     $("scan").disabled = Boolean(app.runs.scan?.active);
     $("download-run").disabled = Boolean(app.runs.download?.active);
-    $("enhance-run").disabled = Boolean(app.runs.enhance?.active);
+    const enhancement = app.runs.enhance;
+    $("batch-progress").hidden = !enhancement?.batch;
+    $("batch-stop").hidden = !enhancement?.active;
+    $("batch-stop").disabled = Boolean(enhancement?.stopping);
+    renderEnhanceActions();
     // A running scan reports in the library's status line too, as it did in Gradio.
     if (app.runs.scan?.active) $("status").textContent = app.runs.scan.status;
     if (anyActive()) poll();
   };
   const finished = guard(async (run) => {
     if (run.error) toast(run.error, true);
-    if (run.result && run.mode) {
+    if (run.result && run.mode && !app.batch) {
       // A new file: show it, as the Gradio view switched to its type and selected it.
-      if (app.mode !== run.mode) { app.mode = run.mode; app.engine = ""; }
+      if (app.mode !== run.mode) changeMode(run.mode);
       await loadItems({reset: true});
       await select(run.result);
       return;
@@ -801,8 +859,7 @@
       picked = picked.filter((file) => refused.has(file.name));
       renderPicked();
       $("import-status").textContent = answer.status;
-      app.mode = answer.mode;
-      app.engine = "";
+      changeMode(answer.mode);
       await loadItems({reset: true});
       await select(answer.selected);
       if (!picked.length) $("add-dialog").close();
@@ -981,12 +1038,21 @@
       queueFit();
     });
     $("method").addEventListener("change", renderMethod);
+    $("batch-toggle").addEventListener("click", () => {
+      app.batch = app.batch ? null : new Map();
+      hideConfirm();
+      renderGrid();
+      renderSelection();
+    });
+    $("batch-settings").addEventListener("click", () => $("method").focus());
     $("enhance-run").addEventListener("click", enhance);
-    $("enhance-stop").addEventListener("click", guard(async () => {
+    const stopEnhancement = guard(async () => {
       const answer = await post("/enhance/stop");
       toast(answer.message);
       takeRuns(answer.runs);
-    }));
+    });
+    $("enhance-stop").addEventListener("click", stopEnhancement);
+    $("batch-stop").addEventListener("click", stopEnhancement);
     $("delete-selected").addEventListener("click", askDeletion("selected"));
     $("empty-library").addEventListener("click", askDeletion("library"));
     $("confirm-yes").addEventListener("click", confirmDeletion);

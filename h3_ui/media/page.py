@@ -10,12 +10,12 @@ Gradio view stays built but unseen for the published API and the modules that st
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import shutil
 import tempfile
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Callable
 from urllib.parse import quote
 import uuid
@@ -27,7 +27,7 @@ import h3_models as models
 from h3_app import catalog
 from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, LAYER_DECOMPOSITION, VIDEO_EXTENSIONS
 from h3_app.errors import H3Error
-from h3_app.jobs import JOBS
+from h3_app.jobs import JOBS, JobCancelled
 from h3_app.layered_images import (
     layer_project_path, project_lock, read_layer_png, read_layer_project, save_layer_project,
 )
@@ -165,9 +165,12 @@ class MediaRun(Run):
 
     result: str | None = None
     mode: str | None = None
+    batch_paths: tuple[str, ...] = ()
+    stop_requested: Event = field(default_factory=Event, repr=False, compare=False)
 
     def public(self, scene_id=None) -> dict[str, Any]:
-        return {**super().public(scene_id), "result": self.result, "mode": self.mode}
+        return {**super().public(scene_id), "result": self.result, "mode": self.mode,
+                "batch": bool(self.batch_paths), "stopping": self.stop_requested.is_set()}
 
 
 def media_url(path, mode: str, *, download: bool = False) -> str:
@@ -447,7 +450,7 @@ class MediaPageState:
         return (f"Permanently delete {len(paths)} {mode.lower()} item(s) from the generated library? "
                 f"{names}{remainder}. Settings sidecars and previews are removed too.")
 
-    def confirm_deletion(self, owner: str, mode: str, selected: str | None) -> str:
+    def confirm_deletion(self, owner: str, mode: str, selected: str | None, *, batch_paths=frozenset()) -> str:
         with self.lock:
             intent = self.intents.pop(owner, None)
         if intent is None or intent.mode != mode or intent.selected != selected:
@@ -456,7 +459,7 @@ class MediaPageState:
         current = (str(selected),) if intent.action == "selected" and selected in paths else paths
         if current != intent.paths:
             raise H3Error("The library changed. Review the deletion again.")
-        if any(JOBS.references_path(path) for path in intent.paths):
+        if any(str(Path(path).resolve()) in batch_paths or JOBS.references_path(path) for path in intent.paths):
             raise H3Error("A queued or active job uses this media. Cancel or finish that job first.")
         with project_lock:
             if not deletion_intent_unchanged(intent, current):
@@ -515,6 +518,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     """Serve the page at ``/media/`` and its API under ``/media/api``."""
     services = pages.services
     runs = {kind: Runs(busy=message) for kind, message in BUSY.items()}
+    enhancements = runs[ENHANCE]
     css = result_css()
 
     def session_of(request: Request, owner: str):
@@ -703,7 +707,11 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
     @guarded
     def confirm_deletion(request: Request, body: dict = Body(...)):
         owner = owner_of(request)
-        return {"message": pages.confirm_deletion(owner, str(body.get("mode")), body.get("path"))}
+        with enhancements.lock:
+            batch_paths = {path for run in enhancements.items.values() if run.finished_at is None
+                           for path in run.batch_paths}
+            return {"message": pages.confirm_deletion(owner, str(body.get("mode")), body.get("path"),
+                                                       batch_paths=batch_paths)}
 
     @app.post(f"{API}/delete/cancel", include_in_schema=False)
     @guarded
@@ -733,9 +741,9 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             shutil.rmtree(folder, ignore_errors=True)
 
     # Long work -------------------------------------------------------------------------
-    def start(owner: str, kind: str, work: Callable[[MediaRun], None], status: str, mode: str | None = None):
-        run = MediaRun(owner, kind, kind, mode=mode)
-        run.status = status
+    def start(owner: str, kind: str, work: Callable[[MediaRun], None], status: str, mode: str | None = None,
+              *, batch_paths: tuple[str, ...] = ()):
+        run = MediaRun(owner, kind, kind, status=status, mode=mode, batch_paths=batch_paths)
         runs[kind].start(run, work)
         return {"runs": run_payloads(owner)}
 
@@ -839,7 +847,9 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         mode = pages.mode_of(str(body.get("mode")))
         if mode == "Audio":
             raise H3Error("Audio gallery outputs are available for playback and download.")
-        path = str(pages.managed(str(body.get("path") or ""), mode))
+        requested = body.get("paths", [str(body.get("path") or "")])
+        if not isinstance(requested, list) or not requested or not all(isinstance(path, str) for path in requested):
+            raise H3Error("Select files of the same media type to enhance.")
         method = str(body.get("method") or "")
         allowed = IMAGE_METHODS if mode == "Image" else tuple(catalog.POSTPROCESS_OPTIONS)
         if method not in allowed:
@@ -867,7 +877,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             if not 0 <= creativity <= 8:
                 raise H3Error("Creativity must be between 0 and 8.")
             prompt_value = str(creativity)
-        values = [mode, path, method, seed,
+        settings = [method, seed,
                   choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
                          services.seedvr2_default or models.DEFAULT_SEEDVR2_MODEL),
                   choice(body.get("ltx_model"), models.LTX25_MODEL_CHOICES, "finishing LTX model",
@@ -879,31 +889,87 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             from h3_app.refinement import H3_REFINEMENT_FIELDS
 
             h3 = services.h3_values(owner)
-            values.extend(h3.get(name) for name in H3_REFINEMENT_FIELDS)
+            settings.extend(h3.get(name) for name in H3_REFINEMENT_FIELDS)
         session = session_of(request, owner)
 
-        def work(run: MediaRun):
-            job = JOBS.accept(owner, "gallery", values, callback=JOBS.callbacks["gallery"], key=uuid.uuid4().hex,
+        def process(run: MediaRun, path: str, prefix: str = "") -> tuple[str | None, str]:
+            if run.stop_requested.is_set():
+                raise JobCancelled()
+            job = JOBS.accept(owner, "gallery", [mode, path, *settings],
+                              callback=JOBS.callbacks["gallery"], key=uuid.uuid4().hex,
                               media_indices=(1,), output_indices=(3, 4))
-            run.job_id = job.id
-            for update in execute_accepted(job.id, session):
-                status = update[-1] if update else None
-                if isinstance(status, str) and status:
-                    run.status = plain(status)
-                selected = update[7] if len(update) > 7 else None
-                if isinstance(selected, str) and selected and selected != path:
-                    run.result = selected
-                run.revision += 1
-            if method == LAYER_DECOMPOSITION and run.result is None:
-                raise H3Error(run.status)
+            with enhancements.lock:
+                run.job_id = job.id
+                if run.stop_requested.is_set():
+                    job.cancelled.set()
+            result, detail = None, "The job produced no output."
+            try:
+                for update in execute_accepted(job.id, session):
+                    status = update[-1] if update else None
+                    if isinstance(status, str) and status:
+                        detail = plain(status)
+                        run.status = prefix + detail
+                    selected = update[7] if len(update) > 7 else None
+                    if isinstance(selected, str) and selected and selected != path:
+                        result = selected
+                    run.revision += 1
+            finally:
+                with enhancements.lock:
+                    run.job_id = None
+            return result, job.error or detail
 
-        return start(owner, ENHANCE, work, "Waiting for the GPU…", mode)
+        def work(run: MediaRun):
+            if not run.batch_paths:
+                run.result, detail = process(run, paths[0])
+                if method == LAYER_DECOMPOSITION and run.result is None:
+                    raise H3Error(detail)
+                return
+
+            completed = 0
+            failures = []
+            interrupted = False
+            for number, path in enumerate(paths, 1):
+                name = Path(path).name
+                prefix = f"{number} of {len(paths)} · {name} · "
+                try:
+                    run.status = prefix + "Waiting for processing…"
+                    run.revision += 1
+                    result, detail = process(run, path, prefix)
+                except JobCancelled:
+                    interrupted = True
+                    break
+                except Exception as exc:
+                    result, detail = None, str(exc)
+                if result:
+                    completed += 1
+                else:
+                    failures.append(f"{name} — {detail}")
+            summary = "Batch interrupted." if interrupted else "Batch finished."
+            run.status = f"{summary} {completed} of {len(paths)} completed."
+            if failures:
+                run.status += f" {len(failures)} failed. " + " ".join(failures)
+
+        with enhancements.lock:
+            paths = tuple(dict.fromkeys(str(pages.managed(path, mode).resolve()) for path in requested))
+            batch = paths if len(paths) > 1 else ()
+            status = f"Preparing {len(paths)} items…" if batch else "Waiting for the GPU…"
+            return start(owner, ENHANCE, work, status, mode, batch_paths=batch)
 
     @app.post(f"{API}/enhance/stop", include_in_schema=False)
     @guarded
     def enhance_stop(request: Request):
         owner = owner_of(request)
-        run = runs[ENHANCE].active(owner, ENHANCE)
+        with enhancements.lock:
+            run = enhancements.active(owner, ENHANCE)
+            if run and run.batch_paths:
+                run.stop_requested.set()
+                job_id = run.job_id
+            else:
+                job_id = None
+        if run and run.batch_paths:
+            if job_id and services.interrupt is not None:
+                services.interrupt(session_of(request, owner), family="gallery", job_id=job_id)
+            return {"message": "Batch interruption requested.", "runs": run_payloads(owner)}
         message = interrupt_active_run(
             request, run, "gallery", services.interrupt,
             starting="The enhancement is still starting. Try again in a moment.",
