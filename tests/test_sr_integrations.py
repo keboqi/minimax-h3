@@ -98,6 +98,67 @@ class ReCaVSRTests(unittest.TestCase):
         self.assertEqual(node(graph, "ReCaVSRUpscale")[1]["scale"], 4.0)
         self.assertTrue(any("2560×1440" in update.status for update in updates))
 
+    def test_large_h3_resolutions_adjust_recavsr_4x_to_2x_and_reject_oversized_before_sampling(self):
+        from h3_app.catalog import RECAVSR_2X, RECAVSR_4X
+        from h3_app.generation.preparation import prepare_h3
+        from h3_app.generation.requests import H3MediaInputs, H3Request
+        from h3_app.settings import FinishingSettings, GenerationRequest, OutputSettings, resolve_settings
+        from tests.workflow_cases import MODELS
+
+        adjusted = resolve_settings(GenerationRequest(
+            output=OutputSettings(width=2560, height=1440),
+            finishing=FinishingSettings(postprocess=RECAVSR_4X),
+        ))
+        self.assertEqual(adjusted.effective.finishing.postprocess, RECAVSR_2X)
+        self.assertEqual(adjusted.issues, ())
+        self.assertTrue(any(item.field == "postprocess" and item.effective == RECAVSR_2X for item in adjusted.adjustments))
+
+        oversized = resolve_settings(GenerationRequest(
+            output=OutputSettings(width=4160, height=2304),
+            finishing=FinishingSettings(postprocess=RECAVSR_2X),
+        ))
+        self.assertTrue(any("8192-pixel limit" in issue for issue in oversized.issues))
+
+        values = {
+            **{key: None for key in H3MediaInputs.__dataclass_fields__},
+            **UI_DEFAULTS,
+            "prompt": "Scene",
+            "width": 2560,
+            "height": 1440,
+            "postprocess": RECAVSR_4X,
+            "sol_step_off": 0.0,
+            "sol_sink_tokens": 0,
+            "batch_count": 1,
+            "auto_megapixels": "1 MP",
+            "image_edit_size": "Match first image size",
+            "upscale_resolution": "1920 × 1920",
+            "ltx25_model": "unused",
+        }
+        raw = GenerationRequest.from_values(values)
+        forced_unadjusted = SimpleNamespace(effective=raw, adjustments=(), inactive=frozenset(), issues=())
+        model_services = SimpleNamespace(
+            load_model_config=Mock(return_value=MODELS),
+            h3_text_encoder_settings=Mock(return_value=("text_encoder", MODELS.text_encoder, False)),
+            ensure_h3_text_encoder=Mock(return_value=(MODELS.text_encoder, False)),
+            ensure_int8_video_vae=Mock(),
+            ensure_lightvae=Mock(),
+            ensure_profile_model=Mock(),
+        )
+        prep_services = SimpleNamespace(
+            policy=SimpleNamespace(resolve_request_settings=lambda _v: forced_unadjusted),
+            models=model_services,
+        )
+        with self.assertRaisesRegex(H3Error, "8192-pixel limit"):
+            list(prepare_h3(
+                H3Request.from_values(values),
+                prep_services,
+                SimpleNamespace(memory_profile="dynamic"),
+                values,
+                0.0,
+                Mock(),
+            ))
+        model_services.ensure_profile_model.assert_not_called()
+
     def test_video_graph_uses_int8_convrot_and_flashdecoder(self):
         for option, scale in RECAVSR_OPTIONS.items():
             with self.subTest(option=option):

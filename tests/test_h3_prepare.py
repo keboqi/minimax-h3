@@ -43,6 +43,7 @@ class GroupTests(unittest.TestCase):
             self.assertTrue(set(keys) <= set(MODEL_SPECS), keys)
         self.assertIn("quality_fl2va", h3)
         self.assertIn("turbo_fusion_8step_full_lora", h3)
+        self.assertIn("recavsr_dit", h3)
         self.assertFalse(any(key.startswith("qwen_image21_") for key in h3))
         self.assertTrue(all(key.startswith("qwen_image21_") for key in qwen))
 
@@ -154,7 +155,7 @@ class LauncherOptionTests(unittest.TestCase):
         self.assertLess(source.index('h3_prepare.py'), source.index('starting ComfyUI at'))
         # Model files start before setup; Gradio starts beside ComfyUI, not after it.
         self.assertLess(source.index('PREPARE_FILES_EARLY=1'), source.index('running automatic setup'))
-        self.assertLess(source.index('log "Starting Gradio"'), source.index('log "Waiting for ComfyUI"'))
+        self.assertLess(source.index('log "Starting Gradio'), source.index('log "Waiting for ComfyUI"'))
         # The resource sampler watches the early download and can be turned off.
         self.assertLess(source.index('PREPARE_FILES_EARLY=1'), source.index('h3_startup_stats.py'))
         self.assertIn('H3_STARTUP_STATS:-1', source)

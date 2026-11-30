@@ -70,7 +70,6 @@ class PromptController:
         fl2va_audio_3: Any = None,
         openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
         openai_base_url: str | None = None,
-        *,
         continuation_context: str = "",
         continuation_media: Path | None = None,
     ) -> tuple[str, str]:

@@ -292,7 +292,13 @@ def resolve_settings(
         )
         inactive.add("turbo_variant")
 
-    from .catalog import LEGACY_TURBO_VARIANTS
+    from .catalog import (
+        LEGACY_TURBO_VARIANTS,
+        RECAVSR_2X,
+        RECAVSR_4X,
+        RECAVSR_MAX_OUTPUT_SIDE,
+        RECAVSR_OPTIONS,
+    )
 
     refine_variant = finishing.latent_upscale_refine_lora
     if refine_variant in LEGACY_TURBO_VARIANTS:
@@ -357,6 +363,26 @@ def resolve_settings(
         )
         adjusted("dimensions", (output.width, output.height), snapped, reason)
         output = replace(output, width=snapped[0], height=snapped[1])
+    if fmt == "Video" and finishing.postprocess in RECAVSR_OPTIONS:
+        longest = max(output.width, output.height)
+        scale = RECAVSR_OPTIONS[finishing.postprocess]
+        if longest * scale > RECAVSR_MAX_OUTPUT_SIDE:
+            if finishing.postprocess == RECAVSR_4X and longest * RECAVSR_OPTIONS[RECAVSR_2X] <= RECAVSR_MAX_OUTPUT_SIDE:
+                finishing = replace(
+                    finishing,
+                    postprocess=adjusted(
+                        "postprocess",
+                        RECAVSR_4X,
+                        RECAVSR_2X,
+                        f"{RECAVSR_4X} exceeds the {RECAVSR_MAX_OUTPUT_SIDE}-pixel ReCaVSR limit at "
+                        f"{output.width}×{output.height}; using {RECAVSR_2X}.",
+                    ),
+                )
+            else:
+                issues.append(
+                    f"{finishing.postprocess} would produce {output.width * scale}×{output.height * scale}, "
+                    f"over the {RECAVSR_MAX_OUTPUT_SIDE}-pixel limit. Use a lower scale or a smaller source."
+                )
     inactive.update({"image_frames", "image_vae"})
     if fmt == "Image":
         inactive.add("duration")

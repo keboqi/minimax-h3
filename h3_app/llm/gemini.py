@@ -30,16 +30,27 @@ _current_owner: ContextVar[str | None] = ContextVar("h3_gemini_owner", default=N
 def owner_context(owner: str | None) -> Iterator[None]:
     """Bind the active browser/job owner so session-scoped Gemini keys resolve downstream."""
     normalized = str(owner or "").strip() or None
+    previous = _current_owner.get()
     token = _current_owner.set(normalized)
     try:
         yield
     finally:
-        _current_owner.reset(token)
+        try:
+            _current_owner.reset(token)
+        except ValueError:
+            # Streaming generators may close in another worker thread's Context.
+            _current_owner.set(previous)
 
 
 def current_owner() -> str | None:
     """Return the active owner bound in this thread/request context, if any."""
-    return _current_owner.get()
+    owner = _current_owner.get()
+    if owner:
+        return owner
+    from h3_app.jobs import CURRENT_JOB
+
+    job = CURRENT_JOB.get()
+    return (str(job.owner).strip() or None) if job and job.owner else None
 
 
 def mask_key(key: str) -> str:
@@ -76,7 +87,7 @@ def clear_session_key(owner: str) -> None:
 
 def session_key(owner: str | None = None) -> str:
     """Return the in-memory session Gemini key for ``owner`` or the current context."""
-    target = str(owner).strip() if owner is not None else (_current_owner.get() or "")
+    target = str(owner).strip() if owner is not None else (current_owner() or "")
     if not target:
         return ""
     with _session_lock:

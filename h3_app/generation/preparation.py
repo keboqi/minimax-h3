@@ -20,6 +20,7 @@ from h3_app.catalog import (
     H3_SEMANTIC_BRIDGE_NODE,
     LARRY_TURBO,
     PIKA_FLEX,
+    RECAVSR_OPTIONS,
     REFINEMENT_LORA_SETTINGS,
     SAME_REFINEMENT_LORA,
     LTX25_UPSCALE_OPTIONS,
@@ -55,6 +56,7 @@ from h3_app.settings import ResolvedSettings
 from h3_app.status import progress_status
 from h3_app.workflows.h3 import required_nodes_for, turbo_required_nodes
 from h3_app.workflows.face_refine import REQUIRED_FACE_REFINE_NODES
+from h3_app.workflows.recavsr import check_recavsr_size
 from h3_app.workflows.upscale import required_upscale_nodes
 from h3_app.settings import (
     BAKED_TURBO_NO_EXTERNAL_REFINE_MESSAGE,
@@ -626,6 +628,8 @@ def prepare_h3(
     )
     policy_duration = generation_frames / 24.0
     resolved_width, resolved_height = effective.output.width, effective.output.height
+    if request.finishing.postprocess in RECAVSR_OPTIONS:
+        check_recavsr_size(request.finishing.postprocess, resolved_width, resolved_height)
     actual_seed = variant_seed(
         (CURRENT_JOB.get().variant if CURRENT_JOB.get() else 0),
         lambda: (

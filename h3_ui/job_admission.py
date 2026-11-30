@@ -95,18 +95,20 @@ def execute_accepted(job_id: str, request: gr.Request):
         with JOBS.run(owner, job.family, accepted=job):
             values = job.values()
             from h3_app.image_canvas import apply_job_canvas
+            from h3_app.llm.gemini import owner_context
 
             values = apply_job_canvas(job, values)
             while True:
                 token = CURRENT_JOB.set(job)
                 try:
-                    job.check()
-                    if iterator is None:
-                        result = job.callback(*values, request)
-                        iterator = (
-                            result if isinstance(result, Iterator) else iter((result,))
-                        )
-                    update = next(iterator)
+                    with owner_context(owner):
+                        job.check()
+                        if iterator is None:
+                            result = job.callback(*values, request)
+                            iterator = (
+                                result if isinstance(result, Iterator) else iter((result,))
+                            )
+                        update = next(iterator)
                     for index in job.output_indices:
                         if index < len(update):
                             for path in _output_paths(update[index]):

@@ -94,12 +94,18 @@ class UiContractTests(unittest.TestCase):
         qwen_inputs = set(next(
             d for d in self.config["dependencies"] if d.get("api_name") == "generate_qwen_image21"
         )["inputs"])
-        controls = {
-            c.get("props", {}).get("label"): c for c in self.config["components"]
+        qwen_helpers = {
+            cid
+            for d in self.config["dependencies"]
+            if d.get("outputs") and set(d["outputs"]) <= qwen_inputs
+            for cid in d.get("inputs", ())
         }
+        controls = {}
+        for c in self.config["components"]:
+            controls.setdefault(c.get("props", {}).get("label"), c)
         controls.update({
             c.get("props", {}).get("label"): c
-            for c in self.config["components"] if c["id"] in qwen_inputs
+            for c in self.config["components"] if c["id"] in (qwen_inputs | qwen_helpers)
         })
         return controls
 

@@ -242,6 +242,35 @@ def _enhance_h3_prompt_with_openai(
         return str(prompt or ""), f"OpenAI-compatible prompt enhancement failed: {exc}"
 
 
+def _strip_synthetic_continuation_frame_labels(
+    result: tuple[str, str], *, original_mode: str, has_last_image: bool
+) -> tuple[str, str]:
+    """Remove or renumber alignment labels added only because continuation supplied a first frame."""
+    enhanced, status = result
+    if "failed" in status.lower():
+        return result
+    if original_mode == "Text to video" and not has_last_image:
+        cleaned = re.sub(
+            r"^For the target video,\s*at 0\.00 seconds[^\n]*\n+",
+            "",
+            enhanced,
+            count=1,
+        ).lstrip()
+        return (cleaned or enhanced), status
+    if original_mode == "First / last frame" and has_last_image:
+        cleaned = re.sub(
+            r"^How the reference pictures align with the target video\s*[—-]\s*"
+            r"<?Picture 1>?\s*\(from \[?Shot 1\]?\)\s*aligns with the 0\.00-second mark of the target video;\s*"
+            r"<?Picture 2>?\s*\(from \[?(Shot \d+)\]?\)\s*aligns with the ([^\n]+)",
+            r"How the reference pictures align with the target video — <Picture 1> (from [\1]) aligns with the \2",
+            enhanced,
+            count=1,
+        )
+        cleaned = re.sub(r"<?Picture 2>?", "<Picture 1>", cleaned)
+        return cleaned, status
+    return result
+
+
 def fl2va_prompt_voice_context(prompt: str, mode: str, *slots: Any):
     """Describe voice labels to writers without exposing audio files or paths."""
     if mode != "First / last frame":
@@ -452,6 +481,8 @@ def enhance_h3_prompt(
                 "The local 8B writer was trained for whole-second durations; "
                 "choose an integer duration from 4 to 15 seconds."
             )
+        original_mode = mode
+        original_first_image = first_image
         if continuation_context and mode in {"Text to video", "First / last frame"}:
             if continuation_media is not None:
                 first_image = continuation_media
@@ -460,21 +491,24 @@ def enhance_h3_prompt(
                 mode = "Text to video"
         task = local_prompt_task(mode, first_image, last_image)
         resolution = local_prompt_resolution(width, height, task)
-        return finish(
-            rewrite_local_h3_prompt(
-                prompt=rough_prompt,
-                task=task,
-                resolution=resolution,
-                duration=int(numeric_duration),
-                first_frame=first_image,
-                last_frame=last_image,
-                base_model=local_base_model,
-                max_new_tokens=int(local_max_new_tokens),
-                temperature=float(local_temperature),
-                top_p=float(local_top_p),
-                greedy=bool(local_greedy),
-                seed=int(local_seed),
-            )
+        rewritten = rewrite_local_h3_prompt(
+            prompt=rough_prompt,
+            task=task,
+            resolution=resolution,
+            duration=int(numeric_duration),
+            first_frame=first_image,
+            last_frame=last_image,
+            base_model=local_base_model,
+            max_new_tokens=int(local_max_new_tokens),
+            temperature=float(local_temperature),
+            top_p=float(local_top_p),
+            greedy=bool(local_greedy),
+            seed=int(local_seed),
         )
+        if continuation_context and continuation_media is not None and original_first_image is None:
+            rewritten = _strip_synthetic_continuation_frame_labels(
+                rewritten, original_mode=original_mode, has_last_image=last_image is not None,
+            )
+        return finish(rewritten)
     except (H3Error, OSError, RuntimeError, ValueError) as exc:
         return original_prompt, f"Local prompt enhancement failed: {exc}"

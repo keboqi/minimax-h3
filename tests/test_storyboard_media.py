@@ -195,13 +195,40 @@ class MediaSceneServiceTests(unittest.TestCase):
             assert_green_frame(kwargs["first_frame"])
             self.assertEqual(kwargs["task"], "i2av")
             self.assertIn("continues directly", kwargs["prompt"])
-            return "Local rewrite", "Enhanced"
+            return (
+                "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+                "integrated_multimodal_description: [Shot 1] Local rewrite",
+                "Enhanced",
+            )
 
         with patch.object(h3_writer, "rewrite_local_h3_prompt", side_effect=rewrite_local):
             self.handlers.enhance("a", self.storyboard_id, scene_id, {"prompt_writer_backend": "Local MiniMax-H3 8B"})
         board = self.service.load("a", self.storyboard_id)
         self.assertIsNone(board["scenes"][0]["in_use"])
-        self.assertEqual(board["scenes"][1]["prompt"], "Local rewrite")
+        self.assertEqual(board["scenes"][1]["prompt"], "integrated_multimodal_description: [Shot 1] Local rewrite")
+
+        end_frame = self.root / "ending.png"
+        Image.new("RGB", (64, 64), "navy").save(end_frame)
+        self.service.set_mode("a", self.storyboard_id, scene_id, sb.FRAMES)
+        self.service.set_scene_media("a", self.storyboard_id, scene_id, "last_image", str(end_frame))
+
+        def rewrite_local_last_frame(**kwargs):
+            assert_green_frame(kwargs["first_frame"])
+            self.assertEqual(kwargs["task"], "fl2av")
+            self.assertIsNotNone(kwargs["last_frame"])
+            return (
+                "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the "
+                "0.00-second mark of the target video; Picture 2 (from Shot 2) aligns with the 3.00-second mark of the target video.\n\n"
+                "integrated_multimodal_description: [Shot 1] Moves toward Picture 2.",
+                "Enhanced",
+            )
+
+        with patch.object(h3_writer, "rewrite_local_h3_prompt", side_effect=rewrite_local_last_frame):
+            self.handlers.enhance("a", self.storyboard_id, scene_id, {"prompt_writer_backend": "Local MiniMax-H3 8B"})
+        rewritten_last = self.service.load("a", self.storyboard_id)["scenes"][1]["prompt"]
+        self.assertNotIn("Picture 2", rewritten_last)
+        self.assertIn("<Picture 1> (from [Shot 2]) aligns with the 3.00-second mark", rewritten_last)
+        self.assertIn("Moves toward <Picture 1>.", rewritten_last)
 
     def fake_take(self, values, graph, outputs):
         self.graphs.append(graph)
@@ -269,6 +296,44 @@ class MediaSceneServiceTests(unittest.TestCase):
         # Joined at the canvas: all of the video, then the new footage after the shared frames.
         joined = self.service.render(document, self.root / "joined.mp4")
         self.assertEqual(probe(joined, "stream=width,height,nb_read_frames"), f"320,192,{96 + 72 - 39}")
+
+    def test_render_validates_combined_opening_and_handoff_overlap_on_blended_middle_scene(self):
+        source = make_video(self.root / "s1.mp4", seconds=4)
+        self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))
+        self.service.prepare_media_scene("a", self.storyboard_id, self.media_id)
+        board, third_id = self.service.add_scene("a", self.storyboard_id)
+        self.service.update_scene("a", self.storyboard_id, third_id, prompt="Final beat", link=sb.FLOW)
+        middle_id = board["scenes"][1]["id"]
+
+        # 75 frames >= TAIL_FRAMES (73), so it produces a continuation tail,
+        # but 75 - 39 = 36 < 39 frames left for Scene 3's blend handoff.
+        short_mid = self.root / "mid_75.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=#445566:s=320x192:r=24:d=4",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-frames:v", "75", "-t", f"{75 / 24:.6f}",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(short_mid)],
+            check=True,
+        )
+        _, short_take = self.service.add_manual_take("a", self.storyboard_id, middle_id, short_mid)
+        self.service.set_take_overlap("a", self.storyboard_id, middle_id, short_take, True)
+        with patch.object(handlers_module, "stage_file", return_value="h3_gradio/storyboard_tails/tail.mp4"):
+            list(self.handlers.generate_scene(self.storyboard_id, third_id))
+        with self.assertRaisesRegex(H3Error, "shorter than the overlap the next scene continues"):
+            self.service.render(self.board(), self.root / "bad_join.mp4")
+
+        # Exact 78 frames (39 opening overlap + 39 handoff overlap, 0 unblended body frames) renders cleanly.
+        exact_mid = self.root / "mid_78.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=#445566:s=320x192:r=24:d=4",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-frames:v", "78", "-t", f"{78 / 24:.6f}",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(exact_mid)],
+            check=True,
+        )
+        _, exact_take = self.service.add_manual_take("a", self.storyboard_id, middle_id, exact_mid)
+        self.service.use_take("a", self.storyboard_id, middle_id, exact_take)
+        self.service.set_take_overlap("a", self.storyboard_id, middle_id, exact_take, True)
+        rendered = self.service.render(self.board(), self.root / "exact_join.mp4")
+        self.assertEqual(probe(rendered, "stream=width,height,nb_read_frames"), f"320,192,{96 + 39 + (72 - 39)}")
 
     def test_render_trims_aac_padding_and_crossfades_audio_across_media_continuation(self):
         import av

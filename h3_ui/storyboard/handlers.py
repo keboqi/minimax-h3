@@ -94,23 +94,27 @@ def latent_prefix_frames(path: Path) -> int:
     return int(header.get("__metadata__", {}).get("h3_prefix_frames", 0))
 
 
-def _continuation_writer_inputs(board, index, backend, directory: Path) -> dict[str, Any]:
+def _continuation_writer_inputs(service: sb.StoryboardService, board, index, backend, directory: Path) -> dict[str, Any]:
     previous = board["scenes"][index - 1]
     take = sb.active_take(board, previous)
-    video = Path(take["video"]) if take and take.get("video") else None
+    raw_video = Path(take["video"]) if take and take.get("video") else None
+    video = (raw_video if raw_video.is_absolute() else service.output_path(raw_video)) if raw_video else None
     if sb.is_media(previous) and (
         not video or not video.is_file() or take["inputs"] != sb.scene_inputs(board, index - 1)
     ):
         source = previous.get("video")
         video = None
-        if source and Path(source).is_file():
-            start, end = sb.video_range(previous)
-            width, height = sb.canvas(board["profile"])
-            video = clip.conform(
-                source, directory / "previous-scene.mp4", start=start, end=end,
-                fit=previous.get("fit", sb.RESIZE), width=width, height=height,
-                has_audio=bool((previous.get("video_info") or {}).get("audio")),
-            )
+        if source:
+            raw_source = Path(source)
+            source_path = raw_source if raw_source.is_absolute() else service.output_path(raw_source)
+            if source_path.is_file():
+                start, end = sb.video_range(previous)
+                width, height = sb.canvas(board["profile"])
+                video = clip.conform(
+                    source_path, directory / "previous-scene.mp4", start=start, end=end,
+                    fit=previous.get("fit", sb.RESIZE), width=width, height=height,
+                    has_audio=bool((previous.get("video_info") or {}).get("audio")),
+                )
 
     context = (
         "This storyboard scene continues directly from the preceding scene through an inherited opening overlap. "
@@ -186,7 +190,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
             continuation = {}
             if sb.flows_from_previous(board, index):
                 directory = Path(stack.enter_context(TemporaryDirectory(prefix="storyboard-rewrite-")))
-                continuation = _continuation_writer_inputs(board, index, backend, directory)
+                continuation = _continuation_writer_inputs(self.service, board, index, backend, directory)
             prompt, status = self.services.enhance_prompt(
                 prompt=values["prompt"], backend=backend,
                 local_base_model=settings["local_prompt_base_model"],

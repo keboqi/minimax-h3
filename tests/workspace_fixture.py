@@ -160,8 +160,8 @@ for name, rate, duration, color in (
         timeout=15,
         creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
     )
-app.PROMPTS.enhance_h3_prompt = lambda *args: (
-    args[0] + " Enhanced fixture.",
+app.PROMPTS.enhance_h3_prompt = lambda *args, **kwargs: (
+    (args[0] if args else kwargs.get("prompt", "")) + " Enhanced fixture.",
     "Enhancement finished.",
 )
 demo = app.build_ui().queue(default_concurrency_limit=1, max_size=8)

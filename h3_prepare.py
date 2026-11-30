@@ -56,10 +56,10 @@ def parse_groups(value: str) -> tuple[str, ...]:
 
 def h3_model_keys() -> tuple[str, ...]:
     """The files the MiniMax H3 tab's default Text to video run loads."""
-    from h3_app.catalog import TURBO_SETTINGS, UI_DEFAULTS
+    from h3_app.catalog import RECAVSR_OPTIONS, TURBO_SETTINGS, UI_DEFAULTS
     from h3_app.policy import h3_latent_upscaler_settings
     from h3_app.resources import resolve_decoders
-    from h3_models import H3_TEXT_ENCODER_CHOICES, PRELOAD_MODEL_KEYS, PROFILE_MODEL_KEYS
+    from h3_models import H3_TEXT_ENCODER_CHOICES, PRELOAD_MODEL_KEYS, PROFILE_MODEL_KEYS, RECAVSR_MODEL_KEYS
 
     defaults = UI_DEFAULTS
     keys = [*PRELOAD_MODEL_KEYS, PROFILE_MODEL_KEYS[defaults["model_profile"].lower()][0],
@@ -77,6 +77,8 @@ def h3_model_keys() -> tuple[str, ...]:
         keys.append("semantic_bridge_v1")
     if defaults["latent_upscale"]:
         keys.append(h3_latent_upscaler_settings(defaults["latent_upscaler_model"])[0])
+    if defaults["postprocess"] in RECAVSR_OPTIONS:
+        keys.extend(RECAVSR_MODEL_KEYS)
     return tuple(dict.fromkeys(keys))
 
 

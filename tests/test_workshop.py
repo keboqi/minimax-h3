@@ -38,8 +38,9 @@ class ModelManagerTests(unittest.TestCase):
         for keys in presets.values():
             self.assertFalse(set(keys) - MODEL_SPECS.keys() - SNAPSHOT_SPECS.keys())
         h3 = presets["MiniMax H3 defaults"]
-        self.assertTrue({"singularity_fl2va", "text_encoder", "turbo_lora",
-                         "turbo_ref_lora", "video_vae_lynnreal_int8"}.issubset(h3))
+        self.assertTrue({"quality_fl2va", "text_encoder_int8", "turbo_lora",
+                         "turbo_fusion_8step_full_lora", "video_vae_int8",
+                         "semantic_bridge_v1", "recavsr_dit"}.issubset(h3))
         self.assertEqual(presets["Qwen Image 2.1 defaults"], (
             "qwen_image21_dit_bf16", "qwen_image21_text_bf16", "qwen_image21_vae",
         ))

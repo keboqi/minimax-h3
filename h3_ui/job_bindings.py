@@ -69,6 +69,7 @@ def owned_generation(callback, family: str, input_names=None, *, metadata_output
     def run(*args):
         values, request = (args[:-1], args[-1])
         from .job_admission import require_owner
+        from h3_app.llm.gemini import owner_context
 
         owner = require_owner(request)
         context = {}
@@ -97,20 +98,21 @@ def owned_generation(callback, family: str, input_names=None, *, metadata_output
                     job_token = CURRENT_JOB.set(job)
                     run_token = RUN_CONTEXT.set(context)
                     try:
-                        job.check()
-                        if iterator is None:
-                            kwargs = (
-                                {"request": request}
-                                if "request" in signature.parameters
-                                else {}
-                            )
-                            result = callback(*values, **kwargs)
-                            iterator = (
-                                result
-                                if isinstance(result, Iterator)
-                                else iter((result,))
-                            )
-                        update = next(iterator)
+                        with owner_context(owner):
+                            job.check()
+                            if iterator is None:
+                                kwargs = (
+                                    {"request": request}
+                                    if "request" in signature.parameters
+                                    else {}
+                                )
+                                result = callback(*values, **kwargs)
+                                iterator = (
+                                    result
+                                    if isinstance(result, Iterator)
+                                    else iter((result,))
+                                )
+                            update = next(iterator)
                     except StopIteration:
                         return
                     finally:

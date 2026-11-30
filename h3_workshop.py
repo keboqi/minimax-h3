@@ -24,6 +24,7 @@ from h3_models import (
     PRELOAD_MODEL_KEYS,
     QWEN_IMAGE21_MODEL_CHOICES,
     QWEN_IMAGE21_TEXT_ENCODER_CHOICES,
+    RECAVSR_MODEL_KEYS,
     DEFAULT_FIBO2_PRECISION,
     DEFAULT_MOSS_IMAGE_MODEL,
     FIBO2_MODEL_CHOICES,
@@ -211,7 +212,7 @@ def model_presets() -> dict[str, tuple[str, ...]]:
     return {
         "MiniMax H3 defaults": tuple(dict.fromkeys((
             *PRELOAD_MODEL_KEYS, "turbo_lora", "turbo_fusion_8step_full_lora",
-            "video_vae_int8", "semantic_bridge_v1",
+            "video_vae_int8", "semantic_bridge_v1", *RECAVSR_MODEL_KEYS,
         ))),
         "Qwen Image 2.1 defaults": qwen,
         "Qwen Image 2.1 + Turbo LoRAs": (

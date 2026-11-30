@@ -1103,30 +1103,33 @@ class StoryboardService:
             start = int(item["trim_frames"])
             following = clips[index + 1] if index + 1 < len(clips) else None
             hand_off = int(following["trim_frames"]) if following and following.get("blend") else 0
-            parts = [f"b{index}"] + ([f"h{index}"] if item.get("blend") else []) + ([f"t{index}"] if hand_off else [])
+            total = clip.video_frame_total(item["video"])
+            if start and total <= start:
+                raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
+            if hand_off and (total <= hand_off or total - start < hand_off):
+                raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
+            body_end = total - hand_off if hand_off else None
+            has_body = body_end is None or start < body_end
+            parts = ([f"b{index}"] if has_body else []) + ([f"h{index}"] if item.get("blend") else []) + ([f"t{index}"] if hand_off else [])
             source = f"[{index}:v]"
             if len(parts) > 1:
                 chains.append(source + f"split={len(parts)}" + "".join(f"[s{part}]" for part in parts))
                 source = None
-            total = clip.video_frame_total(item["video"])
-            if hand_off and total <= hand_off:
-                raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
-            if start and total <= start:
-                raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
-            chains.append(cut(
-                source or f"[sb{index}]", f"b{index}", start,
-                total - hand_off if hand_off else None, norm=clip_norm,
-            ))
+            if has_body:
+                chains.append(cut(
+                    source or f"[sb{index}]", f"b{index}", start, body_end, norm=clip_norm,
+                ))
             if item.get("blend"):
-                chains.append(cut(f"[sh{index}]", f"h{index}", 0, start, norm=clip_norm))
+                chains.append(cut(source or f"[sh{index}]", f"h{index}", 0, start, norm=clip_norm))
                 # Ease from the real frames (A) into the redrawn overlap (B); the frame after it is all new.
                 d = start + 1
                 chains.append(f"[t{index - 1}][h{index}]blend=all_expr=A+(B-A)*(N+1)*(N+1)*({3 * d}-2*(N+1))/{d ** 3}"
                               f"[x{index}]")
                 videos += f"[x{index}]"
             if hand_off:
-                chains.append(cut(f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
-            videos += f"[b{index}]"
+                chains.append(cut(source or f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
+            if has_body:
+                videos += f"[b{index}]"
             fade = 0.0
             if index > 0 and start > 0 and prev_kept_frames > 0:
                 target_fade = blend_audio_fade if item.get("blend") else flow_audio_fade

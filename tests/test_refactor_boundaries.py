@@ -415,6 +415,8 @@ class MediaPublicationTests(unittest.TestCase):
             )
 
             def process(command, **kwargs):
+                if command[0] == "ffprobe":
+                    return subprocess.CompletedProcess(command, 0, "{}", "")
                 pending = Path(command[-1])
                 self.assertEqual(pending.suffix, ".partial")
                 pending.write_bytes(b"processed")
@@ -477,6 +479,8 @@ class MediaPublicationTests(unittest.TestCase):
             )
 
             def interrupted(command, **kwargs):
+                if command[0] == "ffprobe":
+                    return subprocess.CompletedProcess(command, 0, "{}", "")
                 Path(command[-1]).write_bytes(b"partial")
                 raise JobCancelled("Interrupted")
 

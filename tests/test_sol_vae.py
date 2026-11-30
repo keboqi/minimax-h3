@@ -31,12 +31,12 @@ class SolVaeTests(unittest.TestCase):
         runtime = SimpleNamespace(comfy_dir=Path("fixture"))
         models = SimpleNamespace(audio_vae="audio.safetensors")
         list(_ensure_decoders(request, services, runtime, models,
-                             has_visual_conditioning=False, use_lightvae=False,
+                             needs_video_encoder=False, use_lightvae=False,
                              selected_image_vae="", started=0, progress=Mock()))
         effects.ensure_int8_video_vae.assert_called_once_with(models, sol=True)
         effects.ensure_lightvae.assert_not_called()
         list(_ensure_base_vaes(request, services, runtime, models,
-                              has_visual_conditioning=False, started=0, progress=Mock()))
+                              needs_video_encoder=False, started=0, progress=Mock()))
         effects.ensure_base_video_vae.assert_not_called()
 
     def test_exclusive_selection_and_inactive_output_formats(self):
