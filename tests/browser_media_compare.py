@@ -93,6 +93,17 @@ def run():
             assert 30 <= split <= 40
             expect(slider.locator(".over")).to_have_css("clip-path", f"inset(0px {100 - split}% 0px 0px)")
 
+            # A browser can emit waiting before the first play() promise resolves.
+            b.evaluate("""video => video.addEventListener('play', () => {
+                video.dispatchEvent(new Event('waiting'));
+            }, {once: true})""")
+            page.get_by_role("button", name="Play both").click()
+            page.wait_for_function("""() => {
+                const videos = [...document.querySelectorAll('.video-slider video')];
+                return videos.every(video => !video.paused && video.currentTime > 0.15);
+            }""", timeout=3000)
+            page.get_by_role("button", name="Pause both").click()
+
             page.get_by_role("slider", name="Comparison time").fill("1.25")
             for video in (a, b):
                 expect(video).to_have_js_property("currentTime", 1.25)

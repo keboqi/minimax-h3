@@ -583,29 +583,78 @@
       h("option", {value: "a", text: "A only"}), h("option", {value: "b", text: "B only"}));
     const state = h("p", {class: "small muted", role: "status", "aria-live": "polite", text: "Loading media timing…"});
     const fullscreen = h("button", {type: "button", class: "btn", "data-fullscreen": true, hidden: true, text: "Fullscreen"});
-    let syncing = false;
-    const end = () => Math.min(a.duration || 0, b.duration || 0);
-    const pause = () => { a.pause(); b.pause(); play.textContent = "Play both"; };
+    let playRequested = false;
+    let playAttempt = 0;
+    let buffering = null;
+    const end = () => Number.isFinite(a.duration) && Number.isFinite(b.duration) ? Math.min(a.duration, b.duration) : 0;
+    const showTiming = () => {
+      const duration = end();
+      seek.max = duration;
+      state.textContent = duration ? `Shared timeline: ${duration.toFixed(2)} seconds. Audio: one source only.` : "Loading media timing…";
+    };
+    const pause = () => {
+      playRequested = false;
+      playAttempt++;
+      buffering = null;
+      a.pause();
+      b.pause();
+      play.textContent = "Play both";
+      showTiming();
+    };
+    const playbackError = () => {
+      pause();
+      state.textContent = "Could not play both videos. Check that both files are available and supported by your browser.";
+    };
+    const start = (video) => {
+      const attempt = playAttempt;
+      video.play().catch((error) => {
+        if (playRequested && attempt === playAttempt && error.name !== "AbortError") playbackError();
+      });
+    };
+    const align = (video, time) => {
+      if (!video.seeking && Math.abs(video.currentTime - time) > 0.08) video.currentTime = time;
+    };
     const mute = () => { a.muted = audio.value !== "a"; b.muted = audio.value !== "b"; };
     audio.addEventListener("change", mute); mute();
-    play.addEventListener("click", async () => {
-      if (!a.paused) { pause(); return; }
-      b.currentTime = a.currentTime;
-      try { await Promise.all([a.play(), b.play()]); play.textContent = "Pause both"; } catch { pause(); state.textContent = "Playback unavailable. Check browser codec support."; }
+    play.addEventListener("click", () => {
+      if (playRequested) { pause(); return; }
+      if (a.ended || b.ended || (end() && a.currentTime >= end())) {
+        a.currentTime = b.currentTime = 0;
+      } else {
+        align(b, a.currentTime);
+      }
+      playRequested = true;
+      play.textContent = "Pause both";
+      showTiming();
+      start(a);
+      start(b);
     });
     seek.addEventListener("input", () => { pause(); a.currentTime = b.currentTime = Number(seek.value); });
-    for (const video of [a, b]) {
-      video.addEventListener("loadedmetadata", () => { seek.max = end(); state.textContent = `Shared timeline: ${end().toFixed(2)} seconds. Audio: one source only.`; });
-      video.addEventListener("waiting", pause);
+    for (const [video, other] of [[a, b], [b, a]]) {
+      video.addEventListener("loadedmetadata", () => { if (!buffering) showTiming(); });
+      video.addEventListener("waiting", () => {
+        if (!playRequested || video.paused || video.seeking) return;
+        // Leave the stalled video playing so it can buffer and emit `playing`.
+        buffering = video;
+        other.pause();
+        state.textContent = "Buffering videos…";
+      });
+      video.addEventListener("playing", () => {
+        if (!playRequested || buffering !== video) return;
+        buffering = null;
+        align(other, video.currentTime);
+        start(other);
+        showTiming();
+      });
+      video.addEventListener("error", playbackError);
       video.addEventListener("ended", pause);
     }
     a.addEventListener("timeupdate", () => {
-      if (syncing) return;
-      syncing = true;
-      if (a.currentTime >= end()) pause();
-      if (Math.abs(a.currentTime - b.currentTime) > 0.08) b.currentTime = a.currentTime;
+      if (playRequested && end() && a.currentTime >= end()) pause();
+      if (playRequested && !buffering && !a.seeking && b.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+        align(b, a.currentTime);
+      }
       seek.value = a.currentTime;
-      syncing = false;
     });
     const viewer = h("div", {class: "stack", "data-fullscreen-pair": true}, slider,
       h("div", {class: "row tight"}, play, h("label", {class: "inline small grow"}, "Comparison time", seek),
