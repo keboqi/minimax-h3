@@ -59,7 +59,10 @@ def run():
                 request.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
 
             page.route("http://test.local/**", route)
+            page.emulate_media(color_scheme="light")
+            page.add_init_script("localStorage.setItem('h3_studio_theme', 'dark')")
             page.goto("http://test.local/media/")
+            expect(page.locator("html")).to_have_attribute("data-theme", "dark")
 
             def compare(extension):
                 for name in ("a", "b"):

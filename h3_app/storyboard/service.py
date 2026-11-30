@@ -1074,11 +1074,11 @@ class StoryboardService:
             model.is_media(scene) or ((take := model.active_take(board, scene)) and not take.get("latent"))
             for scene in board["scenes"]
         )
+        # An outdated regular take can still be selected after the board changes size.
+        colors = [probe_video_color(item["video"]) for item in clips]
         generation_size = model.generation_canvas(board["profile"])
         resize = mixed or any(
-            (profile := board["takes"][scene["in_use"]].get("profile_override"))
-            and model.generation_canvas(profile) != generation_size
-            for scene in board["scenes"]
+            (color.get("width"), color.get("height")) != generation_size for color in colors
         )
         audio_norm = (
             f"aresample={clip.AUDIO_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
@@ -1105,10 +1105,9 @@ class StoryboardService:
             until = f":end_frame={end}" if end is not None else ""
             return f"{label}trim=start_frame={start}{until},setpts=PTS-STARTPTS{norm}[{output}]"
 
-        for index, item in enumerate(clips):
+        for index, (item, color) in enumerate(zip(clips, colors)):
             video = Path(item["video"]).resolve() if burn_subtitles else item["video"]
             arguments += ["-i", str(video)]
-            color = probe_video_color(item["video"])
             clip_norm = (
                 f",{bt709_normalize_filter(**color, target_size=f'{width}:{height}')},setsar=1"
                 if resize

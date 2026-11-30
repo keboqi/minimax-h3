@@ -272,6 +272,10 @@ class MediaSceneServiceTests(unittest.TestCase):
         joined = self.service.render(document, self.root / "mixed-size.mp4")
         self.assertEqual(probe(joined, "stream=width,height,nb_read_frames"), "320,192,153")
 
+        document = self.service.apply_profile("a", storyboard_id, {**defaults, "width": 384})
+        joined = self.service.render(document, self.root / "outdated-size.mp4", include_outdated=True)
+        self.assertEqual(probe(joined, "stream=width,height,nb_read_frames"), "384,192,153")
+
     def test_preparing_fits_the_range_to_the_canvas_and_cuts_its_tail(self):
         source = make_video(self.root / "wide.mp4", seconds=5, audio=False)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))

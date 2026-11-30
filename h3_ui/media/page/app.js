@@ -1386,11 +1386,12 @@
     requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
   };
   const detectParentDark = () => {
-    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
     try {
-      if (window.parent !== window) dark = window.parent.document.body.classList.contains("dark");
-    } catch { /* Framed by another origin. */ }
-    return dark;
+      if (window.parent !== window) return window.parent.document.body.classList.contains("dark");
+      const saved = localStorage.getItem("h3_studio_theme");
+      if (saved === "dark" || saved === "light") return saved === "dark";
+    } catch { /* Storage or the parent document may be unavailable. */ }
+    return matchMedia("(prefers-color-scheme: dark)").matches;
   };
   const applyTheme = () => {
     document.documentElement.dataset.theme = detectParentDark() ? "dark" : "light";
