@@ -3,6 +3,7 @@
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from shutil import copyfile
 from threading import RLock
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -85,9 +86,26 @@ def _write_project(path: Path, size, layers, assets, *, image: Path | None = Non
                 output.writestr(_layer_entry(layer_id), pixels)
         if temporary_image is not None:
             temporary_image.write_bytes(merged)
-        temporary.replace(path)
-        if temporary_image is not None and image is not None:
-            temporary_image.replace(image)
+        backup = temporary.with_suffix(".bak") if temporary_image is not None and path.is_file() else None
+        try:
+            if backup is not None:
+                copyfile(path, backup)
+            temporary.replace(path)
+        except OSError:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
+        try:
+            if temporary_image is not None and image is not None:
+                temporary_image.replace(image)
+        except OSError:
+            if backup is not None:
+                backup.replace(path)
+            else:
+                path.unlink()
+            raise
+        if backup is not None:
+            backup.unlink()
     finally:
         temporary.unlink(missing_ok=True)
         if temporary_image is not None:
@@ -104,12 +122,7 @@ def create_layer_project(image: Path, frames: list[Path], size: tuple[int, int])
                 raise H3Error("Ming returned a layer without the expected RGBA canvas.")
             assets[index] = _png(pixels)
         layers.append({"id": index, "name": f"Layer {index}", "x": 0, "y": 0, "opacity": 100, "visible": True})
-    project = layer_project_path(image)
-    try:
-        _write_project(project, size, layers, assets, image=image)
-    except Exception:
-        project.unlink(missing_ok=True)
-        raise
+    _write_project(layer_project_path(image), size, layers, assets, image=image)
 
 
 def _read_stack(project: ZipFile) -> dict:
@@ -181,5 +194,8 @@ def save_layer_project(path: Path, revision, edits, *, image: Path | None = None
             target = candidate
     if target is not None and target.is_symlink():
         raise H3Error("This layer image cannot be updated.")
-    _write_project(path, (width, height), clean, assets, image=target)
+    try:
+        _write_project(path, (width, height), clean, assets, image=target)
+    except OSError as exc:
+        raise H3Error("Could not save the layer project. Close any other apps using the files and try again.") from exc
     return read_layer_project(path)

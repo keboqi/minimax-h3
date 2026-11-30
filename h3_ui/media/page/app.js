@@ -687,7 +687,7 @@
     for (const [video, other] of [[a, b], [b, a]]) {
       video.addEventListener("loadedmetadata", () => { if (!buffering) showTiming(); });
       video.addEventListener("waiting", () => {
-        if (!playRequested || video.paused || video.seeking) return;
+        if (!playRequested || video.paused) return;
         // Leave the stalled video playing so it can buffer and emit `playing`.
         buffering = video;
         other.pause();

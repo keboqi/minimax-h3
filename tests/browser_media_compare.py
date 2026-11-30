@@ -102,6 +102,21 @@ def run():
                 const videos = [...document.querySelectorAll('.video-slider video')];
                 return videos.every(video => !video.paused && video.currentTime > 0.15);
             }""", timeout=3000)
+            # Seeking an unbuffered frame must pause the peer until playback can resume.
+            waiting = b.evaluate("""video => new Promise(resolve => {
+                const peer = document.querySelector('.video-slider .over video');
+                video.addEventListener('waiting', () => {
+                    resolve({seeking: video.seeking, peerPaused: peer.paused});
+                }, {once: true});
+                video.currentTime = 1.5;
+                setTimeout(() => resolve(null), 1000);
+            })""")
+            assert waiting == {"seeking": True, "peerPaused": True}
+            page.wait_for_function("""() => {
+                const videos = [...document.querySelectorAll('.video-slider video')];
+                return videos.every(video => !video.paused && video.currentTime > 1.55)
+                    && Math.abs(videos[0].currentTime - videos[1].currentTime) < 0.08;
+            }""", timeout=3000)
             page.get_by_role("button", name="Pause both").click()
 
             page.get_by_role("slider", name="Comparison time").fill("1.25")

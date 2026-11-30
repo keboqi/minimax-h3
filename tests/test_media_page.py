@@ -501,6 +501,36 @@ class MediaPageTests(unittest.TestCase):
             self.assertIn(b'visibility="hidden"', ora.read("stack.xml"))
         self.refused(self.client.get(f"{API}/layers", params={"path": str(front)}), "unavailable")
 
+    def test_layer_save_preserves_both_files_when_the_gallery_png_cannot_be_replaced(self):
+        frame = self.root / "front.png"
+        Image.new("RGBA", (3, 2), "red").save(frame)
+        result = self.root / "library" / "Image" / "locked_layers.png"
+        create_layer_project(result, [frame], (3, 2))
+        self.store.index_assets([(result, "Image", {})])
+        params = {"path": str(result)}
+        project = self.ok(self.client.get(f"{API}/layers", params=params))
+        previous_png = result.read_bytes()
+        previous_archive = self.client.get(f"{API}/layers/ora", params=params).content
+        edits = {**params, "revision": project["revision"], "layers": [{**project["layers"][0], "visible": False}]}
+
+        replace = Path.replace
+
+        def replace_unless_locked(path, target):
+            if target == result:
+                raise PermissionError("Gallery PNG is open")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", replace_unless_locked):
+            self.refused(self.client.post(f"{API}/layers", json=edits), "Could not save the layer project")
+        self.assertEqual(result.read_bytes(), previous_png)
+        self.assertEqual(self.client.get(f"{API}/layers/ora", params=params).content, previous_archive)
+        self.assertEqual(self.ok(self.client.get(f"{API}/layers", params=params)), project)
+
+        saved = self.ok(self.client.post(f"{API}/layers", json=edits))
+        self.assertNotEqual(saved["revision"], project["revision"])
+        self.assertNotEqual(result.read_bytes(), previous_png)
+        self.assertEqual(result.read_bytes(), self.client.get(f"{API}/layers/png", params=params).content)
+
     def test_layer_save_invalidates_thumbnail_and_blocks_stale_deletion_confirmation(self):
         from h3_app import gallery_store
         from h3_app.config import RuntimeConfig
