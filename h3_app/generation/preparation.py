@@ -172,13 +172,13 @@ def _ensure_text_encoder(request, services, runtime, models, settings, *, starte
     return services.models.ensure_h3_text_encoder(models, request.sampling.text_encoder)
 
 
-def _ensure_decoders(request, services, runtime, models, *, has_visual_conditioning, use_lightvae,
+def _ensure_decoders(request, services, runtime, models, *, needs_video_encoder, use_lightvae,
                      selected_image_vae, started, progress):
     """The selected video encoder/decoder and image decoder files."""
     if use_lightvae:
         progress(0, desc="Preparing LightVAE")
         services.models.ensure_lightvae(
-            request.output.video_encoder if has_visual_conditioning else "Original",
+            request.output.video_encoder if needs_video_encoder else "Original",
             request.output.lightvae_decoder,
         )
     if request.output.use_int8_vae:
@@ -234,11 +234,10 @@ def _ensure_profile_model(request, services, runtime, models, *, started, progre
     return profile_key, profile, selected_model
 
 
-def _ensure_base_vaes(request, services, runtime, models, *, has_visual_conditioning, started, progress):
-    # H3 conditioning requires a video VAE even for Audio output and the
-    # single-frame image decoder. Provision the VAE used by add_model_stack,
-    # independently of whether the result includes decoded video.
-    if has_visual_conditioning or request.output.lightvae_decoder != "none" or not any(
+def _ensure_base_vaes(request, services, runtime, models, *, needs_video_encoder, started, progress):
+    # Visual references and continuation clips use the base VAE for encoding.
+    # The model stack also needs it when using the original or LightVAE decoder.
+    if needs_video_encoder or request.output.lightvae_decoder != "none" or not any(
         (
             request.output.use_int8_vae,
             request.output.use_trt_vae,
@@ -347,7 +346,7 @@ def _resolve_turbo(request, effective, services, models, profile, *, progress) -
     return _TurboChoice(use_turbo, selected_turbo, generation_note, turbo_lora_name, turbo_strength, label)
 
 
-def _run_label(request, turbo: _TurboChoice, *, has_visual_conditioning, effective_stage_offload,
+def _run_label(request, turbo: _TurboChoice, *, needs_video_encoder, effective_stage_offload,
                selected_image_vae) -> str:
     """What the status reports this run uses."""
     decoder_label = VideoDecoder.from_flags(
@@ -355,7 +354,7 @@ def _run_label(request, turbo: _TurboChoice, *, has_visual_conditioning, effecti
         request.output.use_trt_vae, request.output.lightvae_decoder, request.output.use_sol_vae,
     ).value
     selected_label = turbo.label + f" · {decoder_label} VAE"
-    if has_visual_conditioning:
+    if needs_video_encoder:
         selected_label += f" · video encoder {request.output.video_encoder}"
     selected_label += (
         f" · text encoder {request.sampling.text_encoder} · stage offload "
@@ -580,6 +579,8 @@ def prepare_h3(
     requested_values: dict[str, Any],
     started: float,
     progress: ProgressCallback,
+    *,
+    encode_continuation_video: bool = False,
 ) -> Generator[GenerationUpdate, None, PreparedH3]:
     voice_refs = active_fl2va_voice_references(
         request.media.mode,
@@ -651,12 +652,12 @@ def prepare_h3(
     selected_text_encoder, bf16_text_encoder = yield from _ensure_text_encoder(
         request, services, runtime, models, text_encoder_settings, started=started, progress=progress
     )
-    has_visual_conditioning = _has_visual_conditioning(request)
+    needs_video_encoder = encode_continuation_video or _has_visual_conditioning(request)
     use_lightvae = request.output.lightvae_decoder != "none" or (
-        has_visual_conditioning and request.output.video_encoder == "LightVAE Lite"
+        needs_video_encoder and request.output.video_encoder == "LightVAE Lite"
     )
     yield from _ensure_decoders(
-        request, services, runtime, models, has_visual_conditioning=has_visual_conditioning,
+        request, services, runtime, models, needs_video_encoder=needs_video_encoder,
         use_lightvae=use_lightvae, selected_image_vae=selected_image_vae, started=started, progress=progress,
     )
     if request.finishing.postprocess == SEEDVR2_UPSCALE:
@@ -667,13 +668,13 @@ def prepare_h3(
         request, services, runtime, models, started=started, progress=progress
     )
     yield from _ensure_base_vaes(
-        request, services, runtime, models, has_visual_conditioning=has_visual_conditioning,
+        request, services, runtime, models, needs_video_encoder=needs_video_encoder,
         started=started, progress=progress,
     )
 
     turbo = _resolve_turbo(request, effective, services, models, profile, progress=progress)
     selected_label = _run_label(
-        request, turbo, has_visual_conditioning=has_visual_conditioning,
+        request, turbo, needs_video_encoder=needs_video_encoder,
         effective_stage_offload=effective_stage_offload, selected_image_vae=selected_image_vae,
     )
 

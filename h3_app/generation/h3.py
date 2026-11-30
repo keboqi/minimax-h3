@@ -150,7 +150,8 @@ def generate(
             None, progress_status("Validating request", started=started)
         )
         prepared = yield from prepare_h3(
-            request, services, runtime, requested_values, started, progress
+            request, services, runtime, requested_values, started, progress,
+            encode_continuation_video=bool(storyboard and storyboard.continuation_video),
         )
 
         progress(0, desc="Building ComfyUI workflow")

@@ -8,6 +8,7 @@ import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -15,8 +16,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from h3_app.config import RuntimeConfig
-from h3_app.catalog import SINGLE_FRAME_IMAGE_VAE
-from h3_app.generation.construct_graph import construct_graph
+from h3_app.catalog import H3_ENCODE_AV_TAIL_NODE, SINGLE_FRAME_IMAGE_VAE, STORYBOARD_NODES
+from h3_app.generation import h3 as h3_generation
+from h3_app.generation.construct_graph import StoryboardGraph, construct_graph
 from h3_app.generation.preparation import prepare_h3
 from h3_app.generation.requests import H3Request
 from h3_app.execution import Submission, ExecutionRunner
@@ -26,10 +28,97 @@ from h3_app.processes import run_process
 from h3_app.resources import resolve_decoders
 from h3_app.settings import GenerationRequest, OutputSettings, resolve_settings
 from h3_app.workflows import h3 as h3_workflows
+from tests.workflow_cases import AVAILABLE_NODES, MODELS
 import websocket
 
 
 class DecoderTests(unittest.TestCase):
+    def test_storyboard_provisions_the_tail_encoder_before_submission(self):
+        from h3_ui import application as app
+
+        tail = StoryboardGraph(continuation_video="storyboard_tails/tail.mp4")
+        saved = StoryboardGraph(continuation_source="h3/.storyboard/prev.safetensors")
+        for storyboard, encoder in (
+            (tail, "Original"), (tail, "LightVAE Lite"), (saved, "LightVAE Lite"),
+        ):
+            with self.subTest(storyboard=storyboard, encoder=encoder):
+                values = {
+                    name: app.UI_DEFAULTS.get(name)
+                    if parameter.default is inspect.Parameter.empty
+                    else parameter.default
+                    for name, parameter in inspect.signature(app.generate).parameters.items()
+                    if name != "progress"
+                }
+                values.update(
+                    mode="Text to video", model_profile="Speed", prompt="Fixture",
+                    generation_mode="Normal", steps=15, seed=123,
+                    attention_mode="Kitchen", cache_mode="Off", stage_model_offload=False,
+                    sol_step_off=0.0, sol_sink_tokens=0,
+                    result_format="Video", latent_upscale=False, postprocess="None",
+                    semantic_bridge=False, face_refine=False,
+                    use_int8_vae=True, use_trt_vae=False, use_lynnreal_vae=False,
+                    use_sol_vae=False, video_encoder=encoder, lightvae_decoder="none",
+                )
+                ready = {MODELS.video_vae_int8, MODELS.audio_vae}
+                model_services = SimpleNamespace(
+                    unload_prompt_rewriter=Mock(),
+                    load_model_config=Mock(return_value=MODELS),
+                    h3_text_encoder_settings=Mock(return_value=("text_encoder", MODELS.text_encoder, False)),
+                    ensure_h3_text_encoder=Mock(return_value=(MODELS.text_encoder, False)),
+                    ensure_profile_model=Mock(),
+                    model_file_is_ready=lambda path: path.name != MODELS.video_vae or path.name in ready,
+                    ensure_base_video_vae=Mock(side_effect=lambda _: ready.add(MODELS.video_vae)),
+                    ensure_int8_video_vae=Mock(),
+                    ensure_lightvae=Mock(),
+                )
+
+                def submit(graph, _client_id):
+                    for node in graph.values():
+                        if node["class_type"] == "VAELoader":
+                            self.assertIn(node["inputs"]["vae_name"], ready)
+                    return "storyboard-job"
+
+                available = AVAILABLE_NODES | STORYBOARD_NODES | {H3_ENCODE_AV_TAIL_NODE, "LightVAELoader"}
+                services = SimpleNamespace(
+                    models=model_services,
+                    execution=SimpleNamespace(
+                        object_info=lambda: dict.fromkeys(available),
+                        submit_prompt=Mock(side_effect=submit),
+                    ),
+                    policy=SimpleNamespace(
+                        resolve_request_settings=lambda v: resolve_settings(GenerationRequest.from_values(v)),
+                        resolve_sol_policy=app.resolve_sol_policy,
+                    ),
+                    workflows=h3_workflows,
+                )
+                with patch.object(h3_generation, "is_cpu_only", return_value=False), closing(
+                    h3_generation.generate(
+                        H3Request.from_values(values), services, app.RUNTIME,
+                        run_context={}, storyboard=storyboard,
+                    )
+                ) as updates:
+                    status = next(
+                        update.status for update in updates if update.status.startswith(("Queued", "Error"))
+                    )
+                self.assertIn("Queued `storyboard-job`", status)
+                graph = services.execution.submit_prompt.call_args.args[0]
+                (decode,) = (node for node in graph.values() if node["class_type"] == "VAEDecode")
+                self.assertEqual(graph[decode["inputs"]["vae"][0]]["inputs"]["vae_name"], MODELS.video_vae_int8)
+                if storyboard.continuation_video:
+                    model_services.ensure_base_video_vae.assert_called_once_with(MODELS)
+                    (encode,) = (node for node in graph.values() if node["class_type"] == H3_ENCODE_AV_TAIL_NODE)
+                    loader = graph[encode["inputs"]["vae"][0]]
+                    if encoder == "LightVAE Lite":
+                        self.assertEqual(loader["class_type"], "LightVAELoader")
+                        loader = graph[loader["inputs"]["base_vae"][0]]
+                    self.assertEqual(loader["inputs"]["vae_name"], MODELS.video_vae)
+                else:
+                    model_services.ensure_base_video_vae.assert_not_called()
+                if storyboard.continuation_video and encoder == "LightVAE Lite":
+                    model_services.ensure_lightvae.assert_called_once_with(encoder, "none")
+                else:
+                    model_services.ensure_lightvae.assert_not_called()
+
     def test_conditioning_vae_is_ready_before_audio_or_image_graph_construction(self):
         from h3_ui import application as app
 
