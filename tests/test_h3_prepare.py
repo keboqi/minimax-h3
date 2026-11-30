@@ -41,11 +41,17 @@ class GroupTests(unittest.TestCase):
         for keys in (h3, qwen, h3_prepare.drama3_model_keys()):
             self.assertTrue(keys)
             self.assertTrue(set(keys) <= set(MODEL_SPECS), keys)
-        self.assertIn("quality_fl2va", h3)
-        self.assertIn("turbo_fusion_8step_full_lora", h3)
-        self.assertIn("recavsr_dit", h3)
-        self.assertFalse(any(key.startswith("qwen_image21_") for key in h3))
         self.assertTrue(all(key.startswith("qwen_image21_") for key in qwen))
+
+    def test_default_background_download_matches_the_balanced_video_workflow(self):
+        with TemporaryDirectory() as directory, patch.object(h3_prepare, "sync_model_files") as sync:
+            [(_, prepare)] = h3_prepare.plan(h3_prepare.DEFAULT_GROUPS, None, Path(directory), others=False)
+            prepare()
+        sync.assert_called_once_with((
+            "quality_fl2va", "text_encoder_int8", "audio_vae", "video_vae_int8",
+            "turbo_fusion_8step_full_lora", "semantic_bridge_v1", "h3_latent_upscaler_3d_fp32",
+            "recavsr_dit", "recavsr_prompt", "recavsr_flashdecoder",
+        ), None)
 
     def test_plan_shares_one_download_and_adds_drama3_steps(self):
         with TemporaryDirectory() as directory:

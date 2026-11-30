@@ -59,26 +59,37 @@ def h3_model_keys() -> tuple[str, ...]:
     from h3_app.catalog import RECAVSR_OPTIONS, TURBO_SETTINGS, UI_DEFAULTS
     from h3_app.policy import h3_latent_upscaler_settings
     from h3_app.resources import resolve_decoders
-    from h3_models import H3_TEXT_ENCODER_CHOICES, PRELOAD_MODEL_KEYS, PROFILE_MODEL_KEYS, RECAVSR_MODEL_KEYS
+    from h3_app.settings import GenerationRequest, resolve_settings
+    from h3_app.workflows.recavsr import recavsr_model_keys
+    from h3_models import H3_TEXT_ENCODER_CHOICES, PROFILE_LABELS, PROFILE_MODEL_KEYS
 
-    defaults = UI_DEFAULTS
-    keys = [*PRELOAD_MODEL_KEYS, PROFILE_MODEL_KEYS[defaults["model_profile"].lower()][0],
-            H3_TEXT_ENCODER_CHOICES[defaults["text_encoder"]]]
-    keys += resolve_decoders(
-        defaults["result_format"], defaults["image_vae"],
-        use_trt_vae=defaults["use_trt_vae"], use_int8_vae=defaults["use_int8_vae"],
-        use_lynnreal_vae=defaults["use_lynnreal_vae"], use_sol_vae=defaults["use_sol_vae"],
-        video_encoder=defaults["video_encoder"], lightvae_decoder=defaults["lightvae_decoder"],
-    ).optional_model_keys
-    turbo = TURBO_SETTINGS.get(defaults["turbo_variant"])
-    if defaults["generation_mode"] == "Turbo" and turbo is not None and turbo.lora_attr:
+    defaults = resolve_settings(GenerationRequest.from_values(UI_DEFAULTS)).effective
+    profile_key = next(key for key, label in PROFILE_LABELS.items() if label == defaults.model_profile)
+    keys = [
+        PROFILE_MODEL_KEYS[profile_key][0],
+        H3_TEXT_ENCODER_CHOICES[defaults.sampling.text_encoder],
+        "audio_vae",
+    ]
+    decoders = resolve_decoders(
+        defaults.output.result_format, defaults.output.image_vae,
+        use_trt_vae=defaults.use_trt_vae, use_int8_vae=defaults.use_int8_vae,
+        use_lynnreal_vae=defaults.use_lynnreal_vae, use_sol_vae=defaults.use_sol_vae,
+        lightvae_decoder=defaults.lightvae_decoder,
+    )
+    keys.extend(decoders.decoder_model_keys)
+    if decoders.video_decoder in {"official", "lightvae_lite", "lightvae_int8"} or defaults.finishing.face_refine:
+        keys.append("video_vae")
+    turbo = TURBO_SETTINGS.get(defaults.sampling.turbo_variant)
+    if defaults.generation_mode == "Turbo" and turbo is not None and turbo.lora_attr:
         keys.append(turbo.lora_attr)
-    if defaults["semantic_bridge"]:
+    if defaults.semantic_bridge and defaults.semantic_bridge_alpha:
         keys.append("semantic_bridge_v1")
-    if defaults["latent_upscale"]:
-        keys.append(h3_latent_upscaler_settings(defaults["latent_upscaler_model"])[0])
-    if defaults["postprocess"] in RECAVSR_OPTIONS:
-        keys.extend(RECAVSR_MODEL_KEYS)
+    if defaults.finishing.latent_upscale:
+        keys.append(h3_latent_upscaler_settings(UI_DEFAULTS["latent_upscaler_model"])[0])
+    if defaults.finishing.face_refine:
+        keys.append("face_yolov8m")
+    if defaults.finishing.postprocess in RECAVSR_OPTIONS:
+        keys.extend(recavsr_model_keys(defaults.finishing.postprocess))
     return tuple(dict.fromkeys(keys))
 
 
