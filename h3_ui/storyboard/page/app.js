@@ -1050,6 +1050,29 @@
     }
   };
 
+  const takeGenerationSettings = (item, take) => {
+    const url = boardUrl(`/scenes/${item.id}/takes/${take.id}/generation-settings`);
+    const status = h("div", {className: "small muted", role: "status"});
+    const settings = h("pre", {className: "take-generation-settings", hidden: true});
+    let requested = false;
+    return h("details", {ontoggle: async (event) => {
+      if (!event.currentTarget.open || requested) return;
+      requested = true;
+      status.textContent = "Loading generation settings…";
+      try {
+        const data = await request("GET", url);
+        settings.textContent = data.settings || "";
+        settings.hidden = !data.settings;
+        status.textContent = data.settings ? "" : "No generation settings were saved for this take.";
+      } catch (error) {
+        requested = false;
+        status.textContent = error.message;
+      }
+    }},
+    h("summary", {}, "Generation settings"),
+    h("div", {className: "details-body"}, status, settings));
+  };
+
   const buildTakeReviewNodes = (item, shown) => {
     if (!shown || shown.missing || item.kind === "media") {
       return [h("div", {className: "review-tab-empty"},
@@ -1125,6 +1148,7 @@
       err ? h("div", {className: "warning", role: "status"}, err) : null,
       llmCard,
     ));
+    nodes.push(takeGenerationSettings(item, shown));
     return nodes;
   };
 

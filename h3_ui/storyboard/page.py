@@ -9,6 +9,7 @@ long-lived connection and a run outlives the page that started it.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
@@ -24,6 +25,7 @@ from h3_app.catalog import (
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app.project_transfer import build_clear_takes_outcome
+from h3_app.provenance import read_snapshot
 from h3_app.take_cleanup import register_project_busy_check
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_app.storyboard import clip, subtitles
@@ -730,6 +732,20 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                 edit_result_id=result["id"], edit_prefix_frames=result["prefix_frames"],
             )
             return {**payload(owner, storyboard_id), "take_id": take_id}
+
+    @app.get(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/generation-settings",
+             include_in_schema=False)
+    @guarded
+    def take_generation_settings(storyboard_id: str, scene_id: str, take_id: str, request: Request):
+        board = handlers.service.load(owner_of(request), storyboard_id)
+        scene = board["scenes"][handlers.service.scene_index(board, scene_id)]
+        if take_id not in scene["takes"] or take_id not in board["takes"]:
+            raise HTTPException(404, "Take not found in this scene.")
+        snapshot = read_snapshot(board["takes"][take_id].get("video")) or {}
+        settings = snapshot.get("settings")
+        # Encode on the server so large integer seeds retain their exact digits.
+        return {"settings": json.dumps(settings, ensure_ascii=False, indent=2)
+                if isinstance(settings, dict) and settings else None}
 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/review", include_in_schema=False)
     @guarded

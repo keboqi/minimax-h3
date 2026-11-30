@@ -628,7 +628,7 @@ test("decisionScoreRadar builds an interactive SVG radar chart for multi-aspect 
   assert.equal(readout.children[1].textContent, "Hover or focus any aspect");
 });
 
-test("renderTakes keeps take-detail compact and opens the radar chart in the Review inspector tab", () => {
+test("Review shows the radar and loads generation settings for the previewed take on demand", async () => {
   const findAll = (root, matches, out = []) => {
     if (!root || typeof root !== "object") return out;
     if (matches(root)) out.push(root);
@@ -647,6 +647,8 @@ test("renderTakes keeps take-detail compact and opens the radar chart in the Rev
   const takesPanel = h("div", {id: "takes-panel"});
   const inspector = h("aside", {id: "inspector"});
   const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel, inspector};
+  const settingsRequests = [];
+  const settingsText = '{"seed": 9223372036854775807, "steps": 14}';
   const context = vm.createContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
@@ -661,6 +663,10 @@ test("renderTakes keeps take-detail compact and opens the radar chart in the Rev
       llmReviewNodes: () => [],
       copyToClipboard() {},
     },
+    async fetch(url, {method}) {
+      settingsRequests.push([method, url]);
+      return {ok: true, json: async () => ({settings: url.includes("/t2/") ? null : settingsText})};
+    },
     document: {addEventListener() {}, querySelector: () => null},
     setTimeout() {}, clearTimeout() {},
   });
@@ -672,7 +678,7 @@ test("renderTakes keeps take-detail compact and opens the radar chart in the Rev
     takes: [{
       id: "t1", number: 1, seed: 1, missing: false,
       review: {status: "done", score: 80, scores: {prompt: 80, visuals: 90, style: 85, camera: 75, action: 80, continuity: 65, audio: 75, speech: 55}},
-    }],
+    }, {id: "t2", number: 2, missing: false}],
   };
   page.state.boot = {gpu: false, library: false, seconds: [5, 15], overlaps: [39], max_takes: 3, writer: {gemini_models: []}};
   page.state.board = {id: "b1", cast: [], scenes: [sceneItem]};
@@ -694,6 +700,23 @@ test("renderTakes keeps take-detail compact and opens the radar chart in the Rev
   // Repeated renderTakes calls (e.g. background review polls) keep the Review tab DOM intact when nothing changed.
   page.renderTakes();
   assert.equal(findAll(inspector, (n) => n.className === "take-review-box")[0], initialReviewBox);
+
+  const details = findAll(inspector, (n) => n.tag === "details")[0];
+  assert.equal(details.children[0].textContent, "Generation settings");
+  assert.equal(settingsRequests.length, 0);
+  await details.ontoggle({currentTarget: {open: true}});
+  assert.equal(findAll(details, (n) => n.tag === "pre")[0].textContent, settingsText);
+
+  page.state.previewTake = "t2";
+  page.renderTakes();
+  const otherDetails = findAll(inspector, (n) => n.tag === "details")[0];
+  await otherDetails.ontoggle({currentTarget: {open: true}});
+  assert.equal(findAll(otherDetails, (n) => n.role === "status")[0].textContent,
+    "No generation settings were saved for this take.");
+  assert.deepEqual(settingsRequests, [
+    ["GET", "/storyboard/api/boards/b1/scenes/s1/takes/t1/generation-settings"],
+    ["GET", "/storyboard/api/boards/b1/scenes/s1/takes/t2/generation-settings"],
+  ]);
 });
 
 test("scoreLevel maps scores into five distinct color levels", () => {

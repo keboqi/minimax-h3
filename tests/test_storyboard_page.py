@@ -22,6 +22,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.generation.results import GenerationUpdate
 from h3_app.jobs import JOBS
+from h3_app.provenance import write_snapshot
 from h3_app.workspace_store import COOKIE, WorkspaceStore, install_owner_cookie
 from h3_ui.storyboard.handlers import MediaLibrary, StoryboardHandlers, StoryboardServices
 from h3_ui.storyboard.page import _image_thumbnail, install_storyboard_page
@@ -255,6 +256,24 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertEqual(after["run"]["id"], run["id"])
         job = next(job for job in JOBS.records.values() if job.family == "storyboard" and job.id in JOBS.records)
         self.assertEqual(job.state, "completed")
+
+    def test_review_reads_the_selected_takes_saved_generation_settings(self):
+        board = self.create()
+        self.client.post(f"{API}/boards/{board['id']}/generate", json={"action": "remaining"}).raise_for_status()
+        self.assertIsNone(self.wait_for_run(board)["error"])
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        saved = self.service.load(owner, board["id"])
+        take_id = saved["scenes"][0]["in_use"]
+        path = f"/takes/{take_id}/generation-settings"
+        url = self.scene_url(board, 0, path)
+        self.assertEqual(self.client.get(url).json(), {"settings": None})
+
+        settings = {"seed": 2**63 - 1, "steps": 14, "scheduler": "beta"}
+        write_snapshot(saved["takes"][take_id]["video"], {"settings": settings})
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(json.loads(response.json()["settings"]), settings)
+        self.assertEqual(self.client.get(self.scene_url(board, 1, path)).status_code, 404)
 
     def test_a_scene_that_is_not_ready_is_refused_before_the_gpu(self):
         board = self.create()

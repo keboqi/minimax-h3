@@ -743,11 +743,12 @@ span.link-toggle { cursor: default; }
 .take-llm-issues { list-style: none; padding-left: 0; }
 .take-llm-issues li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .take-llm-prompt { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
-.take-llm-prompt pre {
+.take-llm-prompt pre, .take-generation-settings {
   margin: 0; max-height: 220px; overflow: auto; white-space: pre-wrap; padding: 8px 10px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
   font: 12.5px/1.55 "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace;
 }
+.take-generation-settings { overflow-wrap: anywhere; }
 
 @media (max-width: 920px) {
   .workarea, .start-grid { flex-direction: column; }
