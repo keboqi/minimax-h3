@@ -65,8 +65,21 @@ class VoiceHandlers:
                         audio, transcript = update.output, update.status
                     else:
                         yield gr.skip(), gr.skip(), update.status
+            elif engine in ("Breeze-TTS-2", "breeze_tts2"):
+                from h3_app.audio.voice_design import design_voice_candidates
+                from h3_models import resolve_hf_token
+
+                yield gr.skip(), gr.skip(), "Preparing Breeze-TTS-2 voice design…"
+                cands = design_voice_candidates(
+                    description, preview_text, self._runtime_config(),
+                    engine="Breeze-TTS-2", language=language, count=1, temperature=temperature,
+                    free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token(),
+                )
+                if not cands or cands[0].audio_path is None:
+                    raise H3Error(cands[0].error if cands else "Breeze-TTS-2 Voice Design returned no audio.")
+                audio, transcript = cands[0].audio_path, cands[0].transcript
             else:
-                raise H3Error("Choose Drama 3 or Qwen3-TTS VoiceDesign to generate a voice.")
+                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
         except JobCancelled:
             raise
         except Exception as exc:
@@ -284,8 +297,25 @@ class VoiceHandlers:
                         raise
                     except Exception as exc:
                         errors.append(str(exc))
+            elif engine in ("Breeze-TTS-2", "breeze_tts2"):
+                from h3_app.audio.voice_design import design_voice_candidates
+                from h3_models import resolve_hf_token
+
+                yield frame(f"Designing {count} voice(s) with Breeze-TTS-2…")
+                cands = design_voice_candidates(
+                    brief["description"], brief["transcript"], self._runtime_config(),
+                    engine="Breeze-TTS-2", language="Auto", count=count, temperature=temperature,
+                    free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token(),
+                )
+                for idx, cand in enumerate(cands[:count]):
+                    if cand.audio_path is not None:
+                        clips[idx] = str(cand.audio_path)
+                        brief["transcript"] = cand.transcript
+                    elif cand.error:
+                        errors.append(cand.error)
+                yield frame(f"Designed {sum(clip is not None for clip in clips)}/{count} Breeze-TTS-2 voice(s).")
             else:
-                raise H3Error("Choose Drama 3 or Qwen3-TTS VoiceDesign to generate a voice.")
+                raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
         except JobCancelled:
             raise
         except Exception as exc:

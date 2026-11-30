@@ -1,0 +1,97 @@
+/* Shared Prism Studio Audio Kit (`/page-common/audio_kit.css`) */
+.h3-ak-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 11px;
+  background: #0b1210;
+  border: 1px solid #263c35;
+  color: #eaf2ee;
+}
+
+.h3-ak-words {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #111c19;
+  border: 1px solid #243831;
+}
+
+.h3-ak-word {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #9db6ab;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.h3-ak-word.is-past {
+  background: #19352d;
+  border-color: #2b5448;
+  color: #b8f2e3;
+}
+
+.h3-ak-word.is-active {
+  background: #66d8bb;
+  border-color: #66d8bb;
+  color: #07241d;
+  font-weight: 700;
+}
+
+.h3-ak-tagbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #d4dfd9);
+  border-radius: 9px;
+  background: var(--raised, #eaf1ee);
+}
+
+.h3-ak-tag {
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--dash, #9cb5aa);
+  border-radius: 6px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #065547);
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.h3-ak-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: rgba(8, 14, 12, 0.58);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.h3-ak-modal {
+  width: 100%;
+  max-width: 580px;
+  max-height: 82vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--line, #d4dfd9);
+  color: var(--text, #182421);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+}

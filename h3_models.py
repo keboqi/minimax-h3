@@ -488,6 +488,39 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="782cfbbdd504b68cc33700cef8066edd8033bb8a811e2e0e645d77a0d72194c9",
         revision=DRAMA3_COMFY_REVISION,
     ),
+    "breeze_tts2_codec": ModelSpec(
+        "drbaph/Breeze-TTS-2-comfyui",
+        "breezetts2/drbaph_Breeze-TTS-2-comfyui/audio_tokenizer",
+        "audio_tokenizer/model.safetensors",
+        "Breeze-TTS-2 Qwen3 audio tokenizer/codec (Research & Non-Commercial)",
+        local_filename="model.safetensors",
+        expected_sha256="836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258",
+        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
+    ),
+    "breeze_tts2_int8_hybrid": ModelSpec(
+        "drbaph/Breeze-TTS-2-comfyui",
+        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
+        "Breeze-TTS-2-int8-hybrid.safetensors",
+        "Breeze-TTS-2 ComfyUI INT8 Hybrid + BF16 depth decoder (~5.5 GB, Research & Non-Commercial)",
+        expected_sha256="e9f80ab9976caa3b5905e3d87e71d053aad8fae6b0e75caecbca9efdcf1cb2c8",
+        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
+    ),
+    "breeze_tts2_bf16": ModelSpec(
+        "drbaph/Breeze-TTS-2-comfyui",
+        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
+        "Breeze-TTS-2-bf16.safetensors",
+        "Breeze-TTS-2 ComfyUI BF16 combined (~7.5 GB, Research & Non-Commercial)",
+        expected_sha256="86fb2aba30c63e826393dba09168ebd6ef52278f0c0b57fb8dde4448e323300a",
+        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
+    ),
+    "breeze_tts2_int8_convrot": ModelSpec(
+        "drbaph/Breeze-TTS-2-comfyui",
+        "breezetts2/drbaph_Breeze-TTS-2-comfyui",
+        "Breeze-TTS-2-int8-convrot.safetensors",
+        "Breeze-TTS-2 ComfyUI INT8 ConvRot smallest (~5.2 GB, Research & Non-Commercial)",
+        expected_sha256="62a356ec2f09d5fa9ecc5ea9141cc49a3e0e130c13b889ce7e73200881470819",
+        revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
+    ),
     "lightvae_encoder": ModelSpec(
         "lightx2v/LightVAE", "vae/LightVAE", "lightvae-lite-h3-encoder.safetensors", "LightVAE Lite H3 encoder",
         expected_sha256="4b0e5af102da19324c64df40abbd95008d8acb0b9cf76e4704d74c8ac20cefac",
@@ -1449,6 +1482,22 @@ DRAMA3_COMFY_MODEL_KEYS = (
     DRAMA3_COMFY_CODEC_KEY,
     *DRAMA3_COMFY_MODELS,
 )
+BREEZE_TTS2_COMFY_CODEC_KEY = "breeze_tts2_codec"
+BREEZE_TTS2_COMFY_MODELS = {
+    "breeze_tts2_int8_hybrid": "INT8 Hybrid + BF16 decoder (~5.5 GB, recommended)",
+    "breeze_tts2_bf16": "BF16 combined (~7.5 GB, best quality)",
+    "breeze_tts2_int8_convrot": "INT8 ConvRot all linears (~5.2 GB, smallest)",
+}
+BREEZE_TTS2_COMFY_LOADER_LABELS = {
+    "breeze_tts2_int8_hybrid": "int8 hybrid (recommended)",
+    "breeze_tts2_bf16": "bf16 (best quality)",
+    "breeze_tts2_int8_convrot": "int8 (smallest, slower)",
+}
+DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_int8_hybrid"
+BREEZE_TTS2_COMFY_MODEL_KEYS = (
+    BREEZE_TTS2_COMFY_CODEC_KEY,
+    *BREEZE_TTS2_COMFY_MODELS,
+)
 SOUNDSTAGE_DEPTH_MODEL_KEYS = {
     "depthpro2-s": "soundstage_depthpro2_s",
     "depthpro2-b": "soundstage_depthpro2_b",
@@ -1487,6 +1536,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *NEMOTRON_IMAGE_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
+    *BREEZE_TTS2_COMFY_MODEL_KEYS,
     "lightvae_encoder",
     "lightvae_decoder",
     "lightvae_decoder_int8",
@@ -2651,7 +2701,7 @@ def selftest() -> None:
         *KANDINSKY_VSR_MODEL_KEYS,
         "ph3_image_lora", "ph3_image_text_encoder", "ph3_image_vae", "ph3_image_upsampler",
         "pika_flex_fl2va_lora", "pika_flex_ref2va_lora",
-        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS,
+        *FLUX3_MODEL_KEYS, *MOSS_IMAGE_MODEL_KEYS, *FIBO2_MODEL_KEYS, *MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS, *NEMOTRON_IMAGE_MODEL_KEYS, *DRAMA3_ASR_MODEL_KEYS, *DRAMA3_COMFY_MODEL_KEYS, *BREEZE_TTS2_COMFY_MODEL_KEYS,
         *(key for pair in QWEN_IMAGE21_PROMPT_ENHANCERS.values() for key in pair),
         "lightvae_encoder", "lightvae_decoder", "lightvae_decoder_int8",
         "veda_t2va",

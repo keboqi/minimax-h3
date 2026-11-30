@@ -68,6 +68,7 @@ _TASK_DISPLAY = {"TTS": "Soundstage", "Dub": "Dubbing"}
 _KIND_ORDER = {kind: index for index, kind in enumerate(PROJECT_KINDS)}
 _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Drama 3", ("drama3_",)),
+    ("Breeze-TTS-2", ("breeze_tts2_",)),
     ("LTX 2.5", ("ltx25_",)),
     ("Qwen Image 2.1", ("qwen_image21_",)),
     ("FLUX 3", ("flux3_",)),
@@ -87,6 +88,7 @@ _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
 _FAMILY_ORDER = (
     "MiniMax H3",
     "Drama 3",
+    "Breeze-TTS-2",
     "LTX 2.5",
     "Qwen Image 2.1",
     "FLUX 3",
@@ -588,9 +590,24 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     def boot(request: Request):
         owner = _owner(request)
         with gemini.owner_context(owner):
+            from h3_app.audio.serving import BACKEND_CHOICES as BREEZE_CHOICES, load_breeze_settings
+            from h3_models import BREEZE_TTS2_COMFY_MODELS
+
+            breeze_cfg = load_breeze_settings()
             return {
                 "backend": pages.backend(),
                 "drama3": pages.drama3(),
+                "breeze_tts2": {
+                    "backend": breeze_cfg.backend,
+                    "backend_label": breeze_cfg.backend_label,
+                    "comfy_model": breeze_cfg.comfy_model,
+                    "active_model_label": breeze_cfg.active_model_label,
+                    "omni_port": breeze_cfg.omni_port,
+                    "omni_url": breeze_cfg.omni_url,
+                    "sleep_mode": breeze_cfg.sleep_mode,
+                    "backends": [{"key": k, "label": l} for l, k in BREEZE_CHOICES],
+                    "comfy_models": [{"key": k, "label": v} for k, v in BREEZE_TTS2_COMFY_MODELS.items()],
+                },
                 "gemini_key": gemini.session_key_status(owner),
                 "projects": pages.local_projects(),
                 "models": pages.models_inventory(),
@@ -633,6 +650,34 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 str(body.get("model") or ""),
                 str(body.get("comfy_experts") or ""),
             )
+
+    @app.post(f"{API}/breeze", include_in_schema=False)
+    @guarded
+    def update_breeze(request: Request, body: dict = Body(...)):
+        from h3_app.audio.serving import BreezeServingSettings, load_breeze_settings, save_breeze_settings
+
+        if not isinstance(body, dict):
+            raise H3Error("Invalid Breeze-TTS-2 request body.")
+        del request
+        existing = load_breeze_settings()
+        saved = save_breeze_settings(
+            BreezeServingSettings(
+                backend=str(body.get("backend") or existing.backend),
+                comfy_model=str(body.get("comfy_model") or existing.comfy_model),
+                omni_url=str(body.get("omni_url") if "omni_url" in body else existing.omni_url),
+                omni_port=int(body.get("omni_port") or existing.omni_port),
+                sleep_mode=str(body.get("sleep_mode") or existing.sleep_mode),
+            )
+        )
+        return {
+            "backend": saved.backend,
+            "backend_label": saved.backend_label,
+            "comfy_model": saved.comfy_model,
+            "active_model_label": saved.active_model_label,
+            "omni_port": saved.omni_port,
+            "omni_url": saved.omni_url,
+            "sleep_mode": saved.sleep_mode,
+        }
 
     @app.get(f"{API}/gemini-key", include_in_schema=False)
     @guarded

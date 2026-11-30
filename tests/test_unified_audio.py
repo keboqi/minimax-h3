@@ -1,0 +1,253 @@
+"""Unit and integration tests for Unified Audio (`h3_app/audio/`, `/audio/`, and `Breeze-TTS-2`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from h3_app.audio import align as audio_align
+from h3_app.audio import breeze_script
+from h3_app.audio import breeze_tags
+from h3_app.audio import library as audio_library
+from h3_app.audio import pcm as audio_pcm
+from h3_app.audio.serving import (
+    BACKEND_COMFYUI,
+    BACKEND_SGLANG_OMNI,
+    BACKEND_VLLM_OMNI,
+    BreezeServingSettings,
+    OmniBreezeServer,
+    load_breeze_settings,
+    save_breeze_settings,
+)
+from h3_app.config import RuntimeConfig
+from h3_app.jobs import JOBS
+from h3_app.workflows.breeze_tts2 import build_breeze_tts2_comfy_graph
+from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+from h3_ui.audio import AudioPageServices, AudioPageState, install_audio_page
+
+
+class BreezeTagsAndScriptAdapterTests(unittest.TestCase):
+    def test_official_34_events_cover_english_and_simplified_chinese(self):
+        self.assertEqual(len(breeze_tags.BREEZE_CANONICAL_EVENTS), 34)
+        self.assertEqual(set(breeze_tags.BREEZE_TAGS_EN), set(breeze_tags.BREEZE_TAGS_ZH))
+        for tag in breeze_tags.BREEZE_TAGS_EN.values():
+            self.assertTrue(tag.startswith("(") and tag.endswith(")"), tag)
+        for tag in breeze_tags.BREEZE_TAGS_ZH.values():
+            self.assertTrue(tag.startswith("[") and tag.endswith("]"), tag)
+
+    def test_normalize_tags_prevents_mixed_en_zh_syntax_and_strips_cleanly(self):
+        en = breeze_tags.normalize_breeze_tags("Hello [叹气] world (laugh) and (clear throat)!", "en")
+        self.assertEqual(en, "Hello (sighs) world (laughs) and (clears throat)!")
+        self.assertEqual(breeze_tags.strip_breeze_tags(en), "Hello world and !")
+
+        zh = breeze_tags.normalize_breeze_tags("没想到过了这么久 (sigh) 你还记得 [清嗓子] 我的声音。", "zh")
+        self.assertEqual(zh, "没想到过了这么久 [叹气] 你还记得 [清嗓] 我的声音。")
+        self.assertEqual(breeze_tags.strip_breeze_tags(zh), "没想到过了这么久 你还记得 我的声音。")
+
+    def test_deterministic_and_llm_drama3_to_breeze_script_adaptation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            en_adapted = breeze_script.adapt_line_deterministic(
+                " <behind_door> [hushed, uneasy] They cut channel four, [sighs] <whisper>do not answer.</whisper> <#0.6#>",
+                line_id="0",
+                speaker="Clara",
+            )
+            self.assertEqual(en_adapted.language, "en")
+            self.assertIn("hushed, uneasy", en_adapted.instructions)
+            self.assertIn("(sighs)", en_adapted.text)
+            self.assertIn("(whispers)", en_adapted.text)
+            self.assertNotIn("<behind_door>", en_adapted.text)
+            self.assertNotIn("[hushed", en_adapted.text)
+
+            zh_adapted = breeze_script.adapt_line_deterministic(
+                "[压低声音，不安] 银行{yin2 hang2}信号断了，[叹气] <whisper>别回答。</whisper>",
+                line_id="1",
+                speaker="林克拉",
+            )
+            self.assertEqual(zh_adapted.language, "zh")
+            self.assertIn("压低声音", zh_adapted.instructions)
+            self.assertIn("银行信号断了", zh_adapted.text)
+            self.assertIn("[叹气]", zh_adapted.text)
+            self.assertIn("[耳语]", zh_adapted.text)
+            self.assertNotIn("{yin2", zh_adapted.text)
+
+            # LLM JSON mode + caching check
+            fake_llm_reply = json.dumps({
+                "items": [{
+                    "id": "c1",
+                    "language": "zh",
+                    "instructions": "以紧张压低的语气轻声警告，带着克制的不安。",
+                    "text": "第四频道失联了，[叹气] 千万别回应信标。",
+                }]
+            }, ensure_ascii=False)
+            with patch("h3_app.audio.breeze_script.common.write_prompt", return_value=(fake_llm_reply, "Enhanced")) as mocked:
+                first = breeze_script.adapt_drama3_lines_for_breeze(
+                    [{"id": "c1", "speaker": "林克拉", "text": "[uneasy] 第四频道失联了，[sighs] 千万别回应信标。"}],
+                    runtime=runtime,
+                    writer_config={"gemini_api_key": "test-key"},
+                )
+                self.assertEqual(mocked.call_count, 1)
+                self.assertEqual(first[0].source_mode, "llm")
+                self.assertEqual(first[0].text, "第四频道失联了，[叹气] 千万别回应信标。")
+
+                # Second call hits SHA-256 disk cache without calling LLM again
+                second = breeze_script.adapt_drama3_lines_for_breeze(
+                    [{"id": "c1", "speaker": "林克拉", "text": "[uneasy] 第四频道失联了，[sighs] 千万别回应信标。"}],
+                    runtime=runtime,
+                    writer_config={"gemini_api_key": "test-key"},
+                )
+                self.assertEqual(mocked.call_count, 1)
+                self.assertEqual(second[0].source_mode, "cache")
+
+
+class BreezeWorkflowAndServingTests(unittest.TestCase):
+    def test_comfy_graph_switches_between_design_clone_and_direction(self):
+        design_graph, save_id = build_breeze_tts2_comfy_graph(
+            text="(sighs) Hello there.",
+            instruction="Warm female alto narrator.",
+        )
+        self.assertEqual(design_graph["3"]["class_type"], "BreezeTTS2VoiceDesign")
+        self.assertEqual(design_graph[save_id]["class_type"], "SaveAudio")
+
+        clone_graph, _ = build_breeze_tts2_comfy_graph(
+            text="Hello there.",
+            reference_audio="breeze_comfy/ref.wav",
+            reference_transcript="Exact reference words.",
+        )
+        self.assertEqual(clone_graph["3"]["class_type"], "BreezeTTS2VoiceClone")
+
+        dir_graph, _ = build_breeze_tts2_comfy_graph(
+            text="(whispers) Keep quiet.",
+            instruction="Whisper tensely.",
+            reference_audio="breeze_comfy/ref.wav",
+            reference_transcript="Exact reference words.",
+        )
+        self.assertEqual(dir_graph["3"]["class_type"], "BreezeTTS2VoiceDirection")
+
+    def test_omni_payload_and_settings_roundtrip(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WorkspaceStore(root / "ws")
+            saved = save_breeze_settings(
+                BreezeServingSettings(backend=BACKEND_SGLANG_OMNI, comfy_model="breeze_tts2_bf16", omni_port=8091),
+                store=store,
+            )
+            loaded = load_breeze_settings(store=store)
+            self.assertEqual(loaded, saved)
+            self.assertEqual(loaded.backend_label, "SGLang-Omni")
+
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            ref_wav = root / "ref.wav"
+            audio_pcm.write_wav(np.zeros(2400, dtype=np.float32), 24000, ref_wav)
+            srv = OmniBreezeServer(runtime, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
+            payload = srv.payload(
+                text="(laughs) Welcome back!",
+                reference=ref_wav,
+                transcript="Reference sample.",
+                max_new_tokens=512,
+                sampling={"instructions": "Speak cheerfully.", "guidance_scale": 2.5},
+            )
+            self.assertEqual(payload["model"], "BreezeBlue/Breeze-TTS-2")
+            self.assertEqual(payload["instructions"], "Speak cheerfully.")
+            self.assertEqual(payload["ref_text"], "Reference sample.")
+            self.assertTrue(payload["ref_audio"].startswith("data:audio/wav;base64,"))
+
+
+class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
+    def test_audio_page_routes_voices_and_alignment_exports(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prev_store = JOBS.store
+            JOBS.store = store = WorkspaceStore(root / "state")
+            self.addCleanup(setattr, JOBS, "store", prev_store)
+
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            state = AudioPageState(
+                AudioPageServices(
+                    root=lambda: root / "pages",
+                    runtime=lambda: runtime,
+                    free_gpu=lambda: None,
+                )
+            )
+            app = FastAPI()
+            install_owner_cookie(app, store)
+            install_audio_page(app, pages=state)
+            client = TestClient(app)
+
+            index_res = client.get("/audio/")
+            self.assertEqual(index_res.status_code, 200)
+            self.assertIn("Audio Studio", index_res.text)
+
+            kit_res = client.get("/page-common/audio_kit.js")
+            self.assertEqual(kit_res.status_code, 200)
+            self.assertIn("H3AudioKit", kit_res.text)
+
+            boot = client.get("/audio/api/boot").json()
+            self.assertEqual(boot["modes"][0], "tts")
+            self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
+
+            sample_wav = root / "sample_voice.wav"
+            audio_pcm.write_wav(np.linspace(-0.2, 0.2, 4800, dtype=np.float32), 24000, sample_wav)
+            sliced = audio_pcm.read_wav_slice(sample_wav, 0.0, 0.1, target_rate=24000)
+            self.assertEqual(len(sliced), 2400)
+
+            save_res = client.post("/audio/api/voices/save", json={
+                "name": "Clara Lin",
+                "audio_path": str(sample_wav),
+                "transcript": "Testing unified voice registry.",
+                "description": "Calm documentary alto",
+                "group": "Global",
+            })
+            self.assertEqual(save_res.status_code, 200)
+            self.assertEqual(len(audio_library.list_voices(runtime)), 1)
+
+            srv_res = client.post("/audio/api/serving/breeze", json={"backend": BACKEND_COMFYUI})
+            self.assertEqual(srv_res.status_code, 200)
+            self.assertEqual(srv_res.json()["backend"], BACKEND_COMFYUI)
+
+            upload_res = client.post(
+                "/audio/api/upload",
+                files={"file": ("clip.wav", sample_wav.read_bytes(), "audio/wav")},
+            )
+            self.assertEqual(upload_res.status_code, 200)
+            stream_res = client.get(upload_res.json()["url"])
+            self.assertEqual(stream_res.status_code, 200)
+
+            adapt_res = client.post(
+                "/audio/api/breeze-adapt",
+                json={"script": "Maya: [whispering] Hold still! [sighs]", "use_llm": False},
+            )
+            self.assertEqual(adapt_res.status_code, 200)
+            self.assertIn("(sighs)", adapt_res.json()["items"][0]["text"])
+
+            vtt = audio_align.format_vtt([{
+                "text": "Signal locked",
+                "start": 1.0,
+                "end": 2.2,
+                "words": [
+                    {"text": "Signal", "start": 1.0, "end": 1.5},
+                    {"text": "locked", "start": 1.55, "end": 2.2},
+                ],
+            }])
+            self.assertIn("<00:00:01.550><c> locked</c>", vtt)
+
+
+if __name__ == "__main__":
+    unittest.main()

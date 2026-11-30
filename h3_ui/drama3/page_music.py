@@ -108,33 +108,22 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
     if target.is_file():
         return target
 
-    import numpy as np
-    from h3_app.drama3.serving import audio
+    from h3_app.audio.music import mix_underscore_bed
 
-    rate = 48000
     track = music_clip(clips, data)
     if track is None:
         raise H3Error("The background music clip is missing. Remix to generate it again.")
-    base = audio.load_audio_file(source, rate, stereo=True)
-    cue = audio.load_audio_file(track, rate, stereo=True)
-    if not len(base) or not len(cue):
-        raise H3Error("The mix or its background music contains no audio.")
-    bed = audio.loop_to_length(cue, len(base), rate, crossfade=0.18)
     settings = music_settings(data)
-    bed *= settings["music_volume"] / 100
-    if settings["music_ducking"]:
-        # Dialogue and effects are already mixed here. Detect activity on either channel.
-        activity = np.maximum(np.abs(base[:, 0]), np.abs(base[:, 1]))
-        bed *= audio.speech_duck_gain(activity, rate, depth_db=6)[:, None]
-    fade = min(int(0.35 * rate), len(bed) // 2)
-    if fade:
-        ramp = np.linspace(0, 1, fade, dtype=np.float32)[:, None]
-        bed[:fade] *= ramp
-        bed[-fade:] *= ramp[::-1]
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{uuid4().hex}.mp3")
     try:
-        audio.save_mp3(audio.limit_peaks(base + bed, rate), rate, temporary)
+        mix_underscore_bed(
+            source,
+            track,
+            temporary,
+            volume_percent=float(settings["music_volume"]),
+            ducking=bool(settings["music_ducking"]),
+        )
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)

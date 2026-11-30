@@ -461,3 +461,23 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         owner = owner_of(request)
         message = interrupted(request, edits.active(owner, EDIT_KEY, "edit"), "remake_edit")
         return {"message": message, "run": edit_payload(owner)}
+
+    @app.post(f"{api}/extract-audio", include_in_schema=False)
+    @guarded
+    def extract_window_audio(request: Request, body: dict = Body(...)):
+        """Extract the selected Remake window's soundtrack as a mono WAV for Audio Studio / Dubbing."""
+        from h3_app.remake.media import extract_selection_audio
+
+        owner = owner_of(request)
+        video = body.get("video")
+        handlers.require_readable(owner, video)
+        start = float(body.get("start") or 0.0)
+        end = float(body["end"]) if body.get("end") is not None else None
+        runtime = handlers.deps.runtime_config()
+        out_dir = Path(runtime.outputs_dir) / "imports" / "remake_audio"
+        out_path = out_dir / f"remake_window_{uuid.uuid4().hex[:10]}.wav"
+        extract_selection_audio(video, out_path, start=start, end=end)
+        return {
+            "audio_path": str(out_path),
+            "audio_studio_url": f"/audio/#transcribe",
+        }

@@ -51,7 +51,8 @@ STATIC_TYPES["app.css"] = "text/css"
 STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("camera", "atmosphere", "lighting")})
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
-                  "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool}
+                  "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
+                  "tts_engine": str}
 # The Speak step's slider ranges, which the page draws and saved values are kept inside.
 SETTING_RANGES = {"temperature": (0.0, 2.0, 0.05), "top_p": (0.05, 1.0, 0.05), "top_k": (0, 4096, 1),
                   "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1)}
@@ -256,7 +257,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         owner_of(request)
         return {"gpu": has_gpu(),
                 "background_music": has_gpu() and generate_music is not None,
-                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True},
+                "tts_engines": [{"id": "drama3", "label": "Drama 3"}, {"id": "breeze_tts2", "label": "Breeze-TTS-2"}],
+                "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "breeze_tts2": True},
                 "projects": [{"name": name, "generated": generated} for name, generated in store.soundstage_projects()],
                 "presets": {name: list(values) for name, values in DRAMA3_SAMPLING_PRESETS.items()},
                 "ranges": {key: list(bounds) for key, bounds in SETTING_RANGES.items()},
@@ -550,10 +552,14 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         # The page publishes after both speech and music have finished. Scripted callers
         # keep the generation handler's normal project publication.
         callback = callbacks[action]
+        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or "drama3")
+        raw_writer = (body or {}).get("writer") if isinstance(body, dict) else None
 
         @wraps(callback)
         def render(*values):
-            return callback(*values, publish=False)
+            if chosen_tts_engine == "drama3" and not raw_writer:
+                return callback(*values, publish=False)
+            return callback(*values, publish=False, tts_engine=chosen_tts_engine, writer_config=raw_writer)
 
         wrapped = owned_generation(render, "drama3")
         result = None

@@ -868,7 +868,18 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     Saved takes are reused unless their key is in ``request.regenerate``; with
     ``request.remix_only`` nothing is generated and every take must be saved.
     """
-    cfg, settings, server, label = _resolve_backend(runtime, default_label=LABEL)
+    from h3_app.audio.breeze_script import adapt_drama3_lines_for_breeze
+    from h3_app.audio.serving import resolve_breeze_server
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, normalize_speech_engine
+
+    resolved_tts_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
+    using_breeze = resolved_tts_engine == ENGINE_BREEZE_TTS2
+    if using_breeze:
+        cfg, settings = None, None
+        server = resolve_breeze_server(runtime)
+        label = f"Breeze-TTS-2 ({server.label})"
+    else:
+        cfg, settings, server, label = _resolve_backend(runtime, default_label=LABEL)
     started = time.monotonic()
 
     # Basic mode ignores staging, sound, pause and vocal-effect tags the text may still hold.
@@ -918,10 +929,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if missing:
             raise H3Error("No clip for sound(s): " + ", ".join(f'"{name}"' for name in dict.fromkeys(missing)) + ".")
 
-    engine_id = _take_engine(server)
+    engine_id = server.take_engine_id if using_breeze else _take_engine(server)
     stage_ref = (
         server.stage_reference
-        if cfg.backend == BACKEND_COMFYUI
+        if using_breeze or cfg.backend == BACKEND_COMFYUI
         else lambda path: _staged_reference(path, settings.media_dir)
     )
     # Each request is only the line's text and its speaker's clip with that clip's transcript.
@@ -932,6 +943,29 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     sampling = {"temperature": float(request.temperature), "top_p": float(request.top_p),
                 "top_k": int(request.top_k)}
 
+    breeze_adapted: dict[int, tuple[str, str]] = {}
+    if using_breeze:
+        yield GenerationUpdate(None, "Adapting Drama 3 cues & vocal events into Breeze-TTS-2 format…")
+        adapted_rows = adapt_drama3_lines_for_breeze(
+            [{"id": str(c.index), "speaker": str(c.speaker), "text": c.text} for c in chunks],
+            runtime=runtime,
+            writer_config=getattr(request, "writer_config", None),
+            use_llm=True,
+        )
+        for row in adapted_rows:
+            breeze_adapted[int(row.id)] = (row.instructions, row.text)
+
+    def chunk_sampling(chunk: Chunk) -> dict:
+        if not using_breeze or chunk.index not in breeze_adapted:
+            return sampling
+        instructions, _btext = breeze_adapted[chunk.index]
+        return {**sampling, "instructions": instructions}
+
+    def chunk_synth_text(chunk: Chunk) -> str:
+        if not using_breeze or chunk.index not in breeze_adapted:
+            return chunk.text
+        return breeze_adapted[chunk.index][1]
+
     def budget(chunk: Chunk) -> int:
         return frame_budget(chunk.text, int(request.max_frames))
 
@@ -939,8 +973,8 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     occurrences: dict[str, int] = {}
     for chunk in chunks:
         content_key = take_store.take_key(
-            speaker=chunk.speaker, text=chunk.text, reference=references[chunk.speaker][0].stem,
-            transcript=references[chunk.speaker][1], sampling=sampling, max_new_tokens=budget(chunk),
+            speaker=chunk.speaker, text=chunk_synth_text(chunk), reference=references[chunk.speaker][0].stem,
+            transcript=references[chunk.speaker][1], sampling=chunk_sampling(chunk), max_new_tokens=budget(chunk),
             engine=engine_id)
         occurrence = occurrences.get(content_key, 0)
         keys[chunk.index] = take_store.occurrence_key(content_key, occurrence)
@@ -982,19 +1016,27 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
 
     def synthesize(chunk: Chunk, stopped: threading.Event) -> Take:
         clip, transcript = references[chunk.speaker]
-        attempt = best_take(server, text=chunk.text, reference=clip, transcript=transcript,
-                            max_new_tokens=budget(chunk), sampling=sampling,
+        attempt = best_take(server, text=chunk_synth_text(chunk), reference=clip, transcript=transcript,
+                            max_new_tokens=budget(chunk), sampling=chunk_sampling(chunk),
                             attempts=max(int(request.retries), AUTOMATIC_RETRIES) + 1, stopped=stopped)
         return Take(chunk, attempt.samples, attempt.rate, attempt.number, attempt.check, attempt.wav)
 
     if pending_chunks:
-        yield from _ready_backend(cfg, settings, server, label, free_gpu, hf_token)
+        if using_breeze:
+            yield from _with_heartbeat(
+                f"Preparing {label}",
+                lambda report: server.ensure_ready(free_gpu, progress=report, hf_token=hf_token),
+            )
+        else:
+            yield from _ready_backend(cfg, settings, server, label, free_gpu, hf_token)
         # The server stays loaded after the job; release_all() frees it for other engines.
         total = len(pending_chunks)
         done_count = 0
         workers = _worker_count(request.parallel, total, server)
-        pool_prefix = "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else "drama3-sglang"
-        mode_note = " (sequential)" if workers == 1 and cfg.backend == BACKEND_COMFYUI else ""
+        pool_prefix = "breeze-tts2" if using_breeze else (
+            "drama3-comfy" if cfg.backend == BACKEND_COMFYUI else "drama3-sglang"
+        )
+        mode_note = " (sequential)" if workers == 1 and getattr(server, "max_workers", 16) == 1 else ""
         with _request_pool(workers, pool_prefix) as (pool, stopped):
             pending = {
                 pool.submit(contextvars.copy_context().run, synthesize, chunk, stopped): chunk

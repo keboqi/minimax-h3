@@ -128,20 +128,18 @@ def take_lines(take: dict) -> list[dict]:
 
 
 def transcribe(video: str, runtime, *, free_gpu, report) -> list[dict]:
+    from h3_app.audio.pcm import extract_mono_wav
     from h3_app.dubbing import tools
     from h3_models import resolve_hf_token
 
     with TemporaryDirectory(prefix="h3-storyboard-subtitles-") as folder:
         audio = Path(folder) / "take.wav"
         try:
-            process = run_media_process(
-                ["ffmpeg", "-y", "-v", "error", "-i", video, "-map", "0:a:0", "-vn",
-                 "-ac", "1", "-ar", str(ASR_RATE), str(audio)], timeout=120,
-            )
+            extract_mono_wav(video, audio, sample_rate=ASR_RATE)
         except FileNotFoundError as exc:
             raise H3Error("FFmpeg isn't installed in this environment.") from exc
-        if process.returncode != 0:
-            raise H3Error(f"Could not extract the take's audio: {process.stderr.strip()[-300:]}")
+        except H3Error as exc:
+            raise H3Error(f"Could not extract the take's audio: {str(exc)[-300:]}") from exc
         result = tools.run("transcribe", {"audio": str(audio), "aligner": True, "word_details": True},
                            runtime, free_gpu=free_gpu, hf_token=resolve_hf_token(), report=report)
     return aligned_lines(result.get("groups", []))

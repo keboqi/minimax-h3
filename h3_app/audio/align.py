@@ -1,0 +1,195 @@
+"""Unified Word-Level Forced Alignment & Subtitle Exporter (`h3_app/audio/align.py`).
+
+Shared across `/audio/#align`, Soundstage chunk word timing, Dubbing word alignment, and Storyboard subtitles.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import tempfile
+from typing import Any, Callable, Sequence
+
+from h3_app.dubbing import tools as dub_tools
+from h3_app.errors import H3Error
+
+from . import pcm
+from .breeze_tags import strip_breeze_tags
+
+
+@dataclass(frozen=True)
+class WordAlignmentResult:
+    duration_seconds: float
+    lines: list[dict[str, Any]]
+    words: list[dict[str, Any]]
+    refined: bool = False
+
+
+def _clean_alignment_lines(transcript_or_lines: str | Sequence[str]) -> list[str]:
+    if isinstance(transcript_or_lines, str):
+        raw_lines = [line.strip() for line in transcript_or_lines.splitlines() if line.strip()]
+    else:
+        raw_lines = [str(line).strip() for line in transcript_or_lines if str(line).strip()]
+    cleaned = [strip_breeze_tags(line) for line in raw_lines]
+    cleaned = [line for line in cleaned if line]
+    if not cleaned:
+        raise H3Error("Provide non-empty transcript text to align against the audio.")
+    return cleaned
+
+
+def align_audio_words(
+    audio_path: str | Path,
+    transcript_or_lines: str | Sequence[str],
+    runtime,
+    *,
+    language: str = "",
+    refine_boundaries: bool = False,
+    free_gpu: Callable[[], None],
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> WordAlignmentResult:
+    """Compute word-level start/end timestamps via Qwen3-ForcedAligner-0.6B (+ optional Desert Ant refinement)."""
+    src = Path(audio_path)
+    if not src.is_file():
+        raise H3Error(f"Audio file not found: {src}")
+    lines = _clean_alignment_lines(transcript_or_lines)
+
+    with tempfile.TemporaryDirectory(prefix="unified-align-") as tmp:
+        wav_path = pcm.extract_mono_wav(src, Path(tmp) / "align_16k.wav", sample_rate=16000)
+        samples = pcm.load_audio_file(wav_path, 16000, stereo=False)
+        duration = round(len(samples) / 16000.0, 3) if len(samples) else 0.0
+        if duration <= 0.0:
+            raise H3Error("Audio clip is empty and cannot be aligned.")
+
+        if len(lines) == 1:
+            payload: dict[str, Any] = {
+                "clips": [{"audio": str(wav_path), "text": lines[0], "duration": duration}],
+            }
+            if language and language.lower() not in {"auto", "auto-detect"}:
+                payload["language"] = language
+            reply = dub_tools.run("align_words", payload, runtime, free_gpu=free_gpu, hf_token=hf_token, report=report)
+            errors = reply.get("errors") or []
+            word_lists = reply.get("words") or [[]]
+            if errors and errors[0]:
+                raise H3Error(str(errors[0]))
+            words = list(word_lists[0] or [])
+            line_entries = [
+                {
+                    "index": 0,
+                    "text": lines[0],
+                    "start": words[0]["start"] if words else 0.0,
+                    "end": words[-1]["end"] if words else duration,
+                    "words": words,
+                }
+            ]
+        else:
+            reply = dub_tools.run(
+                "align_lines",
+                {"audio": str(wav_path), "lines": lines},
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            )
+            bounds = reply.get("bounds") or []
+            per_line_words = reply.get("words") or [[] for _ in lines]
+            line_entries = []
+            words = []
+            for idx, text_line in enumerate(lines):
+                lw = list(per_line_words[idx]) if idx < len(per_line_words) else []
+                start_t, end_t = bounds[idx] if idx < len(bounds) else (0.0, duration)
+                line_entries.append(
+                    {
+                        "index": idx,
+                        "text": text_line,
+                        "start": round(float(start_t), 3),
+                        "end": round(float(end_t), 3),
+                        "words": lw,
+                    }
+                )
+                words.extend(lw)
+
+        did_refine = False
+        if refine_boundaries and line_entries:
+            try:
+                from h3_app.dubbing import refinement
+
+                if getattr(refinement, "available", lambda: False)():
+                    refined_segments = refinement.refine_segments(wav_path, line_entries)
+                    if refined_segments:
+                        line_entries = list(refined_segments)
+                        words = [w for seg in line_entries for w in (seg.get("words") or [])]
+                        did_refine = True
+            except Exception:
+                did_refine = False
+
+    return WordAlignmentResult(
+        duration_seconds=duration,
+        lines=line_entries,
+        words=words,
+        refined=did_refine,
+    )
+
+
+def _vtt_time(seconds: float) -> str:
+    total_ms = max(0, int(round(float(seconds) * 1000)))
+    hrs, rem = divmod(total_ms, 3_600_000)
+    mins, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}.{ms:03d}"
+
+
+def _srt_time(seconds: float) -> str:
+    return _vtt_time(seconds).replace(".", ",")
+
+
+def format_vtt(lines: Sequence[dict[str, Any]], *, include_word_tags: bool = True) -> str:
+    """Format aligned lines as WebVTT, optionally embedding `<timestamp><c>` word-sync cues."""
+    blocks = ["WEBVTT", ""]
+    for cue in lines:
+        start = float(cue.get("start", 0.0))
+        end = max(start + 0.04, float(cue.get("end", start + 0.5)))
+        blocks.append(f"{_vtt_time(start)} --> {_vtt_time(end)}")
+        words = cue.get("words") or []
+        if include_word_tags and words:
+            parts: list[str] = []
+            for idx, w in enumerate(words):
+                wt = str(w.get("text") or "").strip()
+                if not wt:
+                    continue
+                if idx == 0:
+                    parts.append(wt)
+                else:
+                    parts.append(f"<{_vtt_time(float(w.get('start', start)))}><c> {wt}</c>")
+            blocks.append("".join(parts) if parts else str(cue.get("text") or ""))
+        else:
+            blocks.append(str(cue.get("text") or ""))
+        blocks.append("")
+    return "\n".join(blocks).rstrip() + "\n"
+
+
+def format_srt(lines: Sequence[dict[str, Any]]) -> str:
+    """Format aligned lines as SubRip (`.srt`)."""
+    blocks: list[str] = []
+    for idx, cue in enumerate(lines, start=1):
+        start = float(cue.get("start", 0.0))
+        end = max(start + 0.04, float(cue.get("end", start + 0.5)))
+        blocks.append(str(idx))
+        blocks.append(f"{_srt_time(start)} --> {_srt_time(end)}")
+        blocks.append(str(cue.get("text") or "").strip())
+        blocks.append("")
+    return "\n".join(blocks).rstrip() + "\n"
+
+
+def format_alignment_json(result: WordAlignmentResult) -> str:
+    return json.dumps(
+        {
+            "duration_seconds": result.duration_seconds,
+            "refined": result.refined,
+            "lines": result.lines,
+            "words": result.words,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )

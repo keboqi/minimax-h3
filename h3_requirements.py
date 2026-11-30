@@ -109,6 +109,24 @@ DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
 # 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
 DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
 DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
+# Breeze-TTS-2 (BreezeBlue Research & Non-Commercial License): ComfyUI node pack and vLLM-Omni serving.
+BREEZE_TTS2_COMFY_REPO = "https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2.git"
+BREEZE_TTS2_COMFY_REF = "0a7f8db7990439d417f8d04f1629785aa35dd120"
+BREEZE_TTS2_HF_REPO = "BreezeBlue/Breeze-TTS-2"
+BREEZE_TTS2_HF_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
+BREEZE_OMNI_READY_MARKER = "h3-breeze-omni-ready.txt"
+BREEZE_OMNI_PYTHON = "3.12"
+BREEZE_OMNI_REQUIREMENTS = (
+    "vllm-omni>=0.2.0",
+    "huggingface-hub>=1.5,<2",
+    "hf-xet>=1.1",
+    "soundfile>=0.12.1",
+    "requests>=2.32",
+)
+BREEZE_OMNI_SMOKE = (
+    "import torch, vllm, vllm_omni, soundfile, hf_xet; "
+    "assert torch.version.cuda, 'Breeze-Omni installed CPU-only Torch'"
+)
 WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
 PEDALBOARD_VERSION = "0.9.19"
@@ -741,6 +759,34 @@ def kandinsky_imagesr_install_commands(venv: str | Path, uv: str | list[str] = "
     ]
 
 
+def breeze_omni_fingerprint() -> str:
+    """Fingerprint for the isolated vLLM-Omni Breeze-TTS-2 serving environment."""
+    import hashlib
+
+    pins = "|".join((
+        BREEZE_OMNI_PYTHON,
+        BREEZE_TTS2_HF_REPO,
+        BREEZE_TTS2_HF_REVISION,
+        *BREEZE_OMNI_REQUIREMENTS,
+        TORCH_INDEX,
+        BREEZE_OMNI_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def breeze_omni_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install steps for the isolated vLLM-Omni Breeze-TTS-2 environment."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", BREEZE_OMNI_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", *BREEZE_OMNI_REQUIREMENTS],
+        [python, "-c", BREEZE_OMNI_SMOKE],
+    ]
+
+
 def selftest() -> None:
     import tempfile
     from unittest.mock import patch
@@ -833,6 +879,9 @@ def selftest() -> None:
     sr_cmds = kandinsky_imagesr_install_commands(Path("/opt/h3/kandinsky-imagesr-venv"))
     assert sr_cmds[0][:2] == ["uv", "venv"]
     assert any(f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}" in cmd for cmd in sr_cmds)
+    assert len(breeze_omni_fingerprint()) == 64
+    breeze_cmds = breeze_omni_install_commands(Path("/opt/h3/breeze-omni-venv"))
+    assert breeze_cmds[0][:2] == ["uv", "venv"]
     print("h3_requirements selftest OK")
 
 

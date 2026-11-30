@@ -64,23 +64,28 @@ class GenerationHandlers:
                 sounds.append((name, str(audio or ""), desc, dur))
         return tuple(sounds)
 
-    def generate_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True):
+    def generate_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
+                        tts_engine="drama3", writer_config=None):
         """Inputs: text, then (voice, audio, transcript) per speaker slot, then settings and sound slots.
 
         The parameter list is generated from the slot count; see ``_drama3_signature``.
         Lines with a saved take for the same text, voice and sampling are reused.
         """
-        yield from self._drama3_job(values, progress, publish=publish)
+        yield from self._drama3_job(values, progress, publish=publish, tts_engine=tts_engine, writer_config=writer_config)
 
-    def regenerate_drama3_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True):
+    def regenerate_drama3_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True,
+                               tts_engine="drama3", writer_config=None):
         """Generate one line's take again (``line`` is its take key from the takes table), then remix."""
         if not line:
             raise gr.Error("Choose a line from the takes table first.")
-        yield from self._drama3_job(values, progress, publish=publish, regenerate=(str(line),))
+        yield from self._drama3_job(values, progress, publish=publish, regenerate=(str(line),),
+                                    tts_engine=tts_engine, writer_config=writer_config)
 
-    def remix_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True):
+    def remix_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
+                     tts_engine="drama3", writer_config=None):
         """Rebuild the mix from saved takes, with the current sounds and effects; nothing is generated."""
-        yield from self._drama3_job(values, progress, publish=publish, remix_only=True)
+        yield from self._drama3_job(values, progress, publish=publish, remix_only=True,
+                                    tts_engine=tts_engine, writer_config=writer_config)
 
     def repair_drama3_words(self, output):
         """Refresh subtitle metadata for the existing audio; speech and mix remain unchanged."""

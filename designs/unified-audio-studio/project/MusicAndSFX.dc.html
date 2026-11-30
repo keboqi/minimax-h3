@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Audio Studio — Song, Music &amp; Sound Effects</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    a { color: #065547; text-decoration: none; }
+    a:hover { color: #076e5d; }
+    :focus-visible { outline: 2px solid #076e5d; outline-offset: 2px; }
+  </style>
+</helmet>
+
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45;">
+
+  <!-- Unified Audio Command Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; align-items: center; gap: 9px;">
+      <span style="width: 32px; height: 32px; border-radius: 8px; background: {{t.soft}}; border: 1px solid {{t.dash}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+      </span>
+      <div style="display: flex; flex-direction: column;">
+        <strong style="font-size: 15px; font-weight: 700; line-height: 1.2;">Audio Studio</strong>
+        <span style="font-size: 11.5px; color: {{t.muted}}; line-height: 1.2;">Unified Song, Instrumental Underscore &amp; Foley</span>
+      </div>
+    </div>
+
+    <!-- 7-Function Unified Mode Strip -->
+    <div role="group" aria-label="Audio Studio function" style="display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.raised}};">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 11px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">TTS</a>
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 11px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Voice Design</a>
+      <span aria-hidden="true" style="width: 1px; height: 18px; background: {{t.line}}; margin: 0 3px;"></span>
+      <button type="button" onClick="{{pickSong}}" aria-pressed="{{isSong}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{songTabBg}}; color: {{songTabColor}}; font-size: 13px; font-weight: {{songTabWeight}}; box-shadow: {{songTabShadow}};">Song</button>
+      <button type="button" onClick="{{pickMusic}}" aria-pressed="{{isMusic}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{musicTabBg}}; color: {{musicTabColor}}; font-size: 13px; font-weight: {{musicTabWeight}}; box-shadow: {{musicTabShadow}};">Music</button>
+      <button type="button" onClick="{{pickSFX}}" aria-pressed="{{isSFX}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{sfxTabBg}}; color: {{sfxTabColor}}; font-size: 13px; font-weight: {{sfxTabWeight}}; box-shadow: {{sfxTabShadow}};">Sound Effects</button>
+      <span aria-hidden="true" style="width: 1px; height: 18px; background: {{t.line}}; margin: 0 3px;"></span>
+      <a href="TranscribeAndAlign.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 11px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Transcribe</a>
+      <a href="TranscribeAndAlign.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 11px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Word Align</a>
+    </div>
+
+    <div style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border: 1px solid {{t.dash}}; border-radius: 8px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 600;">
+      <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.accent}};"></span>
+      <span>{{activeBadgeText}}</span>
+    </div>
+
+    <div style="flex: 1 1 auto;"></div>
+
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <button type="button" onClick="{{toggleTheme}}" aria-label="Switch light or dark theme" style="width: 36px; height: 36px; padding: 0; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.muted}}; display: inline-flex; align-items: center; justify-content: center;">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+      </button>
+      <button type="button" style="min-height: 38px; padding: 0 13px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Interrupt</button>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 16px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 700;">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+        <span>{{primaryLabel}}</span>
+        <kbd style="padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,0.18); font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 500;">Ctrl ↵</kbd>
+      </button>
+    </div>
+  </header>
+
+  <!-- Two-Column Studio Workarea -->
+  <main style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; padding: 16px 20px 28px; width: 100%; max-width: 1680px; margin: 0 auto;">
+
+    <!-- LEFT INSPECTOR -->
+    <aside aria-label="Composition brief and acoustic parameters" style="flex: 1 1 380px; max-width: 430px; min-width: 300px; display: flex; flex-direction: column; gap: 12px;">
+
+      <!-- SONG & MUSIC ENGINE BRIEF -->
+      <sc-if value="{{isSongOrMusic}}" hint-placeholder-val="{{true}}">
+        <section style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px;">
+          <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}};">Composition Engine</span>
+          <div role="group" aria-label="Music engine" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}};">
+            <sc-for list="{{musicEngines}}" as="me" hint-placeholder-count="3">
+              <button type="button" onClick="{{me.pick}}" aria-pressed="{{me.pressed}}" style="min-height: 32px; padding: 2px 6px; border: 0; border-radius: 6px; background: {{me.bg}}; color: {{me.color}}; font-size: 12.5px; font-weight: {{me.weight}}; box-shadow: {{me.shadow}};">{{me.label}}</button>
+            </sc-for>
+          </div>
+          <p style="margin: 0; font-size: 12.5px; color: {{t.muted}};">{{musicEngineDesc}}</p>
+        </section>
+
+        <section style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span style="font-size: 12.5px; font-weight: 700;">{{briefPromptHeading}}</span>
+            <span style="font-size: 11.5px; color: {{t.ink}}; font-weight: 600;">Shared `h3_app/audio/music.py`</span>
+          </div>
+          <textarea rows="4" style="padding: 9px 11px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.bg}}; color: {{t.text}}; font-size: 13px; resize: vertical;">{{briefPromptValue}}</textarea>
+
+          <sc-if value="{{isSong}}" hint-placeholder-val="{{true}}">
+            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}};">
+                <span>Who sings</span>
+                <select style="min-height: 36px; padding: 0 9px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px;">
+                  <option>Female lead</option>
+                  <option>Male lead</option>
+                  <option>Duet</option>
+                </select>
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}};">
+                <span>Lyric language</span>
+                <select style="min-height: 36px; padding: 0 9px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px;">
+                  <option>English</option>
+                  <option>Chinese</option>
+                  <option>Japanese</option>
+                </select>
+              </label>
+            </div>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" style="flex: 1; min-height: 38px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px; font-weight: 700;">Write Lyrics &amp; Structure</button>
+              <button type="button" style="min-height: 38px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600;">+ 3 Images</button>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{isMusic}}" hint-placeholder-val="{{false}}">
+            <!-- Instrumental Underscore & Soundstage Ducking Controls -->
+            <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid {{t.dash}}; border-radius: 10px; background: {{t.raised}};">
+              <strong style="font-size: 13px;">Underscore Loop &amp; Speech Ducking</strong>
+              <span style="font-size: 12px; color: {{t.muted}};">Identical DSP pipeline reused by Soundstage &amp; Storyboard</span>
+              <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+                <label style="display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: {{t.muted}}; font-weight: 600;">
+                  <span>Loop crossfade</span>
+                  <input type="text" value="180 ms" style="min-height: 32px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px;">
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: {{t.muted}}; font-weight: 600;">
+                  <span>Dialogue ducking</span>
+                  <input type="text" value="-6.0 dB @ 48 kHz" style="min-height: 32px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px;">
+                </label>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Duration Presets -->
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="font-size: 12px; font-weight: 600; color: {{t.muted}};">Maximum duration</span>
+              <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600; color: {{t.text}};">{{durationVal}}</span>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}};">
+              <button type="button" style="min-height: 28px; border: 0; border-radius: 5px; background: transparent; color: {{t.muted}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px;">35s</button>
+              <button type="button" style="min-height: 28px; border: 0; border-radius: 5px; background: {{t.surface}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 700;">90s</button>
+              <button type="button" style="min-height: 28px; border: 0; border-radius: 5px; background: transparent; color: {{t.muted}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px;">180s</button>
+              <button type="button" style="min-height: 28px; border: 0; border-radius: 5px; background: transparent; color: {{t.muted}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px;">300s</button>
+            </div>
+          </div>
+        </section>
+      </sc-if>
+
+      <!-- SOUND EFFECTS (SFX) MODE INSPECTOR -->
+      <sc-if value="{{isSFX}}" hint-placeholder-val="{{false}}">
+        <section style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}};">Foley &amp; Ambience Engine</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 11px; font-weight: 600;">1–47s Stereo WAV</span>
+          </div>
+
+          <div style="padding: 10px 12px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.raised}};">
+            <strong style="font-size: 13.5px;">Stable Audio 3 Medium (`T5Gemma`)</strong>
+            <p style="margin: 3px 0 0; font-size: 12px; color: {{t.muted}};">8-step pingpong diffusion in `audio-tools-venv` with SHA-256 prompt+duration cache.</p>
+          </div>
+
+          <label style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12.5px; font-weight: 700;">Acoustic prompt</span>
+            <textarea rows="4" style="padding: 9px 11px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.bg}}; color: {{t.text}}; font-size: 13px;">Heavy rain pattering against a corrugated tin roof, distant harbor foghorn low resonance, crisp close-mic stereo droplets, no music, no speech.</textarea>
+          </label>
+
+          <!-- Role: One-Shot Cue vs Ambient Bed -->
+          <div style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}};">Sound role (for Soundstage `&lt;sound&gt;` &amp; Storyboard)</span>
+            <div role="group" aria-label="Sound role" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}};">
+              <button type="button" onClick="{{pickRoleBed}}" aria-pressed="{{isBedRole}}" style="min-height: 32px; border: 0; border-radius: 6px; background: {{bedRoleBg}}; color: {{bedRoleColor}}; font-size: 12.5px; font-weight: 700;">Ambient Bed (Loop)</button>
+              <button type="button" onClick="{{pickRoleCue}}" aria-pressed="{{isCueRole}}" style="min-height: 32px; border: 0; border-radius: 6px; background: {{cueRoleBg}}; color: {{cueRoleColor}}; font-size: 12.5px; font-weight: 700;">One-Shot Cue (Foley)</button>
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}};">
+              <span>Length (max 47s)</span>
+              <input type="text" value="24.0 s" style="min-height: 36px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12.5px;">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}};">
+              <span>Batch variations</span>
+              <select style="min-height: 36px; padding: 0 9px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.text}}; font-size: 13px;">
+                <option>4 variations</option>
+                <option>2 variations</option>
+                <option>1 variation</option>
+              </select>
+            </label>
+          </div>
+        </section>
+      </sc-if>
+
+    </aside>
+
+    <!-- RIGHT MAIN STAGE -->
+    <section aria-label="Playback comparison and score or sound library" style="flex: 999 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
+
+      <!-- Shared A/B Player Stage -->
+      <div style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <h2 style="margin: 0; font-size: 16px; font-weight: 700;">{{stageHeading}}</h2>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 600;">{{stageTechChip}}</span>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+            <a href="SharedAudioReuse.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Send to Soundstage Bed</a>
+            <a href="SharedAudioReuse.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Attach to Storyboard</a>
+          </div>
+        </div>
+
+        <!-- Dual A/B Take Deck (Preserved & Upgraded from `/song/`) -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 10px; padding: 12px; border-radius: 11px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; color: #eaf2ee;">
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; background: #13201c; border: 1px solid #66d8bb;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="padding: 1px 7px; border-radius: 4px; background: #66d8bb; color: #07241d; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 700;">TAKE A</span>
+              <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9db6ab;">{{takeAMeta}}</span>
+            </div>
+            <strong style="font-size: 13.5px;">{{takeATitle}}</strong>
+            <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(28, minmax(0, 1fr)); align-items: center; gap: 3px; height: 34px;">
+              <sc-for list="{{barsA}}" as="ba" hint-placeholder-count="28">
+                <span style="height: {{ba.h}}; border-radius: 2px; background: {{ba.c}};"></span>
+              </sc-for>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; background: #111c19; border: 1px solid #263c35;">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+              <span style="padding: 1px 7px; border-radius: 4px; background: #263c35; color: #eaf2ee; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 700;">TAKE B</span>
+              <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9db6ab;">{{takeBMeta}}</span>
+            </div>
+            <strong style="font-size: 13.5px;">{{takeBTitle}}</strong>
+            <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(28, minmax(0, 1fr)); align-items: center; gap: 3px; height: 34px;">
+              <sc-for list="{{barsB}}" as="bb" hint-placeholder-count="28">
+                <span style="height: {{bb.h}}; border-radius: 2px; background: {{bb.c}};"></span>
+              </sc-for>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SONG & MUSIC STRUCTURE + LYRICS / ABC SCORE WORKSPACE -->
+      <sc-if value="{{isSongOrMusic}}" hint-placeholder-val="{{true}}">
+        <div style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <h2 style="margin: 0; font-size: 16px; font-weight: 700;">Producer Section Map &amp; Draft</h2>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 11.5px; font-weight: 600;">118 BPM · 44 Bars · Fits 90s</span>
+            </div>
+            <div role="group" aria-label="Draft view" style="display: inline-flex; gap: 3px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}};">
+              <button type="button" onClick="{{pickLyricsTab}}" aria-pressed="{{isLyricsTab}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{lyricsBtnBg}}; color: {{lyricsBtnColor}}; font-size: 12.5px; font-weight: 700;">Lyrics / Cues</button>
+              <button type="button" onClick="{{pickScoreTab}}" aria-pressed="{{isScoreTab}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{scoreBtnBg}}; color: {{scoreBtnColor}}; font-size: 12.5px; font-weight: 700;">YuE2 ABC Score</button>
+            </div>
+          </div>
+
+          <!-- Section Bar Timeline (`song_brief.py`) -->
+          <div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;">
+            <sc-for list="{{sections}}" as="sec" hint-placeholder-count="5">
+              <div style="display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{sec.border}};">
+                <strong style="font-size: 12.5px; color: {{t.text}};">{{sec.name}}</strong>
+                <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; color: {{t.muted}};">{{sec.bars}} · {{sec.time}}</span>
+              </div>
+            </sc-for>
+          </div>
+
+          <textarea rows="8" style="width: 100%; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}}; color: {{t.text}}; font-family: {{draftFont}}; font-size: 13.5px; line-height: 1.55;">{{draftContent}}</textarea>
+        </div>
+      </sc-if>
+
+      <!-- SOUND EFFECTS UNIFIED SOUND LIBRARY SHELF -->
+      <sc-if value="{{isSFX}}" hint-placeholder-val="{{false}}">
+        <div style="display: flex; flex-direction: column; gap: 12px; padding: 15px; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div>
+              <h2 style="margin: 0; font-size: 16px; font-weight: 700;">Unified Sound Library (`.h3-workspace/audio_sounds`)</h2>
+              <span style="font-size: 12.5px; color: {{t.muted}};">Directly addressable in Soundstage `&lt;sound name="..."&gt;`, Storyboard &amp; Media Library</span>
+            </div>
+            <button type="button" style="min-height: 34px; padding: 0 13px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">+ Save Take A to Sound Library</button>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px;">
+            <sc-for list="{{soundCards}}" as="sc" hint-placeholder-count="4">
+              <div style="display: flex; flex-direction: column; gap: 7px; padding: 12px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.raised}};">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <strong style="font-size: 13.5px;">{{sc.name}}</strong>
+                  <span style="padding: 2px 7px; border-radius: 999px; background: {{sc.roleBg}}; color: {{sc.roleColor}}; font-size: 11px; font-weight: 700;">{{sc.role}}</span>
+                </div>
+                <span style="font-size: 12px; color: {{t.muted}};">{{sc.desc}}</span>
+                <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 2px;">
+                  <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: {{t.muted}};">{{sc.len}}</span>
+                  <button type="button" style="min-height: 26px; padding: 0 9px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.ink}}; font-size: 11.5px; font-weight: 600;">Copy `&lt;sound&gt;` tag</button>
+                </div>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+      </sc-if>
+
+    </section>
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"initialMode":{"editor":"enum","options":["song","music","sfx"],"default":"song","section":"Mode"},"$preview":{"width":1440,"height":1040}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      themeOverride: null,
+      modeOverride: null,
+      musicEngine: 'music3',
+      draftTab: 'lyrics',
+      sfxRole: 'bed'
+    };
+  }
+
+  getTokens(dark) {
+    if (dark) {
+      return {
+        bg: '#111b18', surface: '#192522', raised: '#20332d', line: '#31453e', dash: '#4a6b5f',
+        text: '#eaf2ee', muted: '#a6bdb3', accent: '#66d8bb', accentInk: '#07241d',
+        soft: '#1c3a32', ink: '#8ee6cf', screen: '#090f0d', screenLine: '#243831',
+        bedBg: '#182e47', bedInk: '#9ec9ff', cueBg: '#3f3112', cueInk: '#fde7b0'
+      };
+    }
+    return {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#eaf1ee', line: '#d4dfd9', dash: '#9cb5aa',
+      text: '#182421', muted: '#485a54', accent: '#076e5d', accentInk: '#ffffff',
+      soft: '#dff0ea', ink: '#065547', screen: '#0b1210', screenLine: '#263c35',
+      bedBg: '#e6effa', bedInk: '#154985', cueBg: '#fbf1dc', cueInk: '#6e4700'
+    };
+  }
+
+  renderVals() {
+    const dark = (this.state.themeOverride || this.props.theme || 'light') === 'dark';
+    const mode = this.state.modeOverride || this.props.initialMode || 'song';
+    const t = this.getTokens(dark);
+    const isSong = mode === 'song';
+    const isMusic = mode === 'music';
+    const isSFX = mode === 'sfx';
+
+    const meDefs = [
+      { id: 'music3', label: 'Music 3', desc: 'MiniMax Music 3 (INT8 / FP16) · Rich studio vocals & cinematic instrumental cues up to 300s.' },
+      { id: 'yue2', label: 'YuE2', desc: 'YuE2 3B · Explicit ABC melody/chord score composition + audio up to 900s.' },
+      { id: 'stable_audio', label: 'Stable Audio 3', desc: 'Stable Audio 3 Medium · Crisp short stems, stingers & ambient textures up to 47s.' }
+    ];
+    const curMe = meDefs.find((m) => m.id === this.state.musicEngine) || meDefs[0];
+
+    const heightsA = [22, 38, 55, 70, 62, 48, 76, 88, 64, 52, 40, 68, 84, 92, 74, 58, 44, 60, 78, 66, 50, 42, 56, 70, 52, 36, 26, 18];
+    const heightsB = [18, 30, 46, 58, 52, 66, 74, 60, 48, 56, 72, 80, 68, 54, 42, 50, 64, 76, 62, 48, 38, 52, 62, 46, 34, 24, 18, 14];
+
+    const isScore = this.state.draftTab === 'score';
+
+    return {
+      t,
+      isSong,
+      isMusic,
+      isSFX,
+      isSongOrMusic: isSong || isMusic,
+      songTabBg: isSong ? t.surface : 'transparent',
+      songTabColor: isSong ? t.ink : t.muted,
+      songTabWeight: isSong ? '700' : '600',
+      songTabShadow: isSong ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
+      musicTabBg: isMusic ? t.surface : 'transparent',
+      musicTabColor: isMusic ? t.ink : t.muted,
+      musicTabWeight: isMusic ? '700' : '600',
+      musicTabShadow: isMusic ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
+      sfxTabBg: isSFX ? t.surface : 'transparent',
+      sfxTabColor: isSFX ? t.ink : t.muted,
+      sfxTabWeight: isSFX ? '700' : '600',
+      sfxTabShadow: isSFX ? '0 1px 2px rgba(0,0,0,0.08)' : 'none',
+      pickSong: () => this.setState({ modeOverride: 'song' }),
+      pickMusic: () => this.setState({ modeOverride: 'music' }),
+      pickSFX: () => this.setState({ modeOverride: 'sfx' }),
+      toggleTheme: () => this.setState({ themeOverride: dark ? 'light' : 'dark' }),
+      activeBadgeText: isSFX ? 'Stable Audio 3 · audio-tools-venv' : (curMe.label + ' · ComfyUI :8188'),
+      primaryLabel: isSFX ? 'Generate 4 SFX' : (isMusic ? 'Generate Underscore' : 'Generate Song'),
+      musicEngines: meDefs.map((m) => {
+        const active = m.id === this.state.musicEngine;
+        return {
+          ...m,
+          pressed: active ? 'true' : 'false',
+          bg: active ? t.surface : 'transparent',
+          color: active ? t.ink : t.muted,
+          weight: active ? '700' : '600',
+          shadow: active ? '0 1px 2px rgba(0,0,0,0.07)' : 'none',
+          pick: () => this.setState({ musicEngine: m.id })
+        };
+      }),
+      musicEngineDesc: curMe.desc,
+      briefPromptHeading: isMusic ? 'Instrumental underscore brief' : 'Song idea & production style',
+      briefPromptValue: isMusic
+        ? 'Restrained neo-classical cello and warm analog felt piano pulse, nocturnal maritime tension, clean midrange headroom for dialogue.'
+        : 'Midnight synth-pop drive along coastal highway, warm Juno pads, tight gated snare, intimate alto vocals building into an anthemic chorus.',
+      durationVal: isMusic ? '35s loop' : '90s max',
+      isBedRole: this.state.sfxRole === 'bed' ? 'true' : 'false',
+      isCueRole: this.state.sfxRole === 'cue' ? 'true' : 'false',
+      bedRoleBg: this.state.sfxRole === 'bed' ? t.surface : 'transparent',
+      bedRoleColor: this.state.sfxRole === 'bed' ? t.ink : t.muted,
+      cueRoleBg: this.state.sfxRole === 'cue' ? t.surface : 'transparent',
+      cueRoleColor: this.state.sfxRole === 'cue' ? t.ink : t.muted,
+      pickRoleBed: () => this.setState({ sfxRole: 'bed' }),
+      pickRoleCue: () => this.setState({ sfxRole: 'cue' }),
+      stageHeading: isSFX ? 'Foley & Bed Audition · Take A / B' : 'A/B Take Comparison Deck',
+      stageTechChip: isSFX ? '48 kHz Stereo · Peak -1.0 dBFS' : 'MP3 320 kbps + Score Sidecar',
+      takeATitle: isSFX ? 'harbor_rain_tin_roof_v1.wav' : (isMusic ? 'Coastal_Underscore_35s_Ducked.mp3' : 'Sodium_Lights_Alto_TakeA.mp3'),
+      takeAMeta: isSFX ? 'Seed 7712 · 24.0s' : 'Music 3 · Seed 3104 · 01:26',
+      takeBTitle: isSFX ? 'harbor_rain_tin_roof_v2.wav' : (isMusic ? 'Coastal_Underscore_YuE2_Score.mp3' : 'Sodium_Lights_YuE2_TakeB.mp3'),
+      takeBMeta: isSFX ? 'Seed 7713 · 24.0s' : 'YuE2 Full · Seed 8821 · 01:29',
+      barsA: heightsA.map((pct, i) => ({ h: Math.round((pct / 100) * 32) + 'px', c: i < 14 ? '#66d8bb' : '#2d4b42' })),
+      barsB: heightsB.map((pct) => ({ h: Math.round((pct / 100) * 32) + 'px', c: '#2d4b42' })),
+      isLyricsTab: !isScore ? 'true' : 'false',
+      isScoreTab: isScore ? 'true' : 'false',
+      lyricsBtnBg: !isScore ? t.surface : 'transparent',
+      lyricsBtnColor: !isScore ? t.ink : t.muted,
+      scoreBtnBg: isScore ? t.surface : 'transparent',
+      scoreBtnColor: isScore ? t.ink : t.muted,
+      pickLyricsTab: () => this.setState({ draftTab: 'lyrics' }),
+      pickScoreTab: () => this.setState({ draftTab: 'score' }),
+      draftFont: isScore ? "'IBM Plex Mono', ui-monospace, monospace" : 'inherit',
+      draftContent: isScore
+        ? 'X:1\nT:Sodium Lights\nM:4/4\nL:1/8\nQ:1/4=118\nK:F#m\n|: "F#m7" c2 BA F2 E2 | "Dmaj7" A2 GF E4 | "A" E2 FG A2 B2 | "E" B6 z2 :|'
+        : '[Intro - Warm Juno arpeggio, 4 bars]\n\n[Verse 1]\nSalt on the windshield, milepost forty-nine\nHarbor cranes blinking in an amber line\nYou tuned the dial past the weather band\nStatic turning into contraband\n\n[Chorus]\nUnder sodium lights we outrun the tide\nTwo headlights cutting through the coastal divide',
+      sections: [
+        { name: 'Intro', bars: '4 bars', time: '0:00–0:08', border: t.dash },
+        { name: 'Verse 1', bars: '8 bars', time: '0:08–0:24', border: t.line },
+        { name: 'Chorus', bars: '8 bars', time: '0:24–0:41', border: t.accent },
+        { name: 'Verse 2', bars: '16 bars', time: '0:41–1:13', border: t.line },
+        { name: 'Outro', bars: '8 bars', time: '1:13–1:28', border: t.line }
+      ],
+      soundCards: [
+        { name: 'harbor_rain_tin_roof', role: 'Bed · Loop', desc: 'Steady coastal rain + low distant foghorn', len: '24.0s · 48 kHz', roleBg: t.bedBg, roleColor: t.bedInk },
+        { name: 'airlock_latch_heavy', role: 'One-Shot Cue', desc: 'Pneumatic seal release + metallic clunk', len: '2.8s · 48 kHz', roleBg: t.cueBg, roleColor: t.cueInk },
+        { name: ' diner_midnight_murmur', role: 'Bed · Loop', desc: 'Soft espresso steam, cutlery & rain glass', len: '32.0s · 48 kHz', roleBg: t.bedBg, roleColor: t.bedInk },
+        { name: 'rotary_phone_bell', role: 'One-Shot Cue', desc: 'Vintage brass twin-bell ring in wood room', len: '3.4s · 48 kHz', roleBg: t.cueBg, roleColor: t.cueInk }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -62,6 +62,7 @@ PAGE_MODULES = (
     "h3_ui/ltx/page.py",
     "h3_ui/image/page.py",
     "h3_ui/song/page.py",
+    "h3_ui/audio/page.py",
     "h3_ui/media/page.py",
     "h3_ui/remake_page.py",
     "h3_ui/storyboard/page.py",

@@ -76,7 +76,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
-                "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings")
+                "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
@@ -469,6 +469,8 @@ def install_dubbing_page(
             "separators": list(pipeline.SEPARATOR_MODELS), "default_separator": DEFAULT_SEPARATOR,
             "gemini_models": list(GEMINI_PROMPT_MODELS), "default_gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
             "voice_modes": list(pipeline.VOICE_MODES), "presets": list(pipeline.VOICE_PRESETS),
+            "tts_engines": [{"key": "drama3", "label": "Drama 3"}, {"key": "breeze_tts2", "label": "Breeze-TTS-2"}],
+            "default_tts_engine": "drama3",
             "timings": [{"key": key, "label": label, "desc": desc} for key, label, desc in TIMINGS],
             "projects": projects.names(runtime()), "project_keys": PROJECT_KEYS,
         }
@@ -854,13 +856,18 @@ def install_dubbing_page(
             raise H3Error("Pick a line first.")
         callback = handlers.preview_new_take if fresh else handlers.preview_line
         values = [session_id, ",".join(str(index + 1) for index in sorted(set(indices))), *dub_settings(body)]
+        if body.get("tts_engine"):
+            values.append(str(body["tts_engine"]))
         return start(request, LINES, session_id, "take" if fresh else "preview", callback, values,
                      reader(1, audio_index=0), session_id=session_id)
 
     def dub_inputs(session_id, body):
-        return [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
-                float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
-                str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
+        inputs = [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
+                  float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
+                  str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
+        if body.get("tts_engine"):
+            inputs.append(str(body["tts_engine"]))
+        return inputs
 
     @app.post(f"{API}/dub", include_in_schema=False)
     @guarded

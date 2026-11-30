@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Audio Studio</title>
+  <link rel="stylesheet" href="/page-common/audio_kit.css">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="audio-studio" class="studio-shell">
+  <header class="topbar" aria-label="Unified Audio Studio">
+    <div class="brand">
+      <span class="brand-badge" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
+      </span>
+      <div>
+        <h1>Audio Studio</h1>
+        <p class="sub" id="studio-subtitle">Unified Speech, Voice Design, Song, Music, SFX, Transcribe &amp; Word Align</p>
+      </div>
+    </div>
+
+    <nav class="mode-strip" role="group" aria-label="Audio function" id="mode-strip"></nav>
+
+    <div class="runtime-pill" id="runtime-pill" title="Active speech engine and serving runtime"></div>
+
+    <div class="actions">
+      <button type="button" class="btn" id="btn-interrupt">Interrupt</button>
+      <button type="button" class="btn primary" id="btn-primary">
+        <span id="btn-primary-label">Synthesize Speech</span>
+        <kbd aria-hidden="true">Ctrl ↵</kbd>
+      </button>
+    </div>
+  </header>
+
+  <p id="run-banner" class="status-banner" role="status" hidden></p>
+
+  <!-- Embedded Shared Song / Music Studio Frame when mode === 'song' or 'music' -->
+  <section id="song-embed-wrap" class="song-embed-wrap" hidden>
+    <div id="music-duck-bar" class="card duck-bar" hidden>
+      <div class="row between">
+        <div>
+          <strong>Instrumental Underscore &amp; Speech-Activity Ducking (`h3_app/audio/music.py`)</strong>
+          <span class="muted small">Generate instrumental cues below (Music 3 or YuE2), or preview 6 dB speech-ducked underscore over any clip.</span>
+        </div>
+        <div class="row gap-sm">
+          <input type="text" id="duck-speech-path" class="field compact-field" placeholder="Speech WAV/MP3 path…">
+          <input type="text" id="duck-music-path" class="field compact-field" placeholder="Music WAV/MP3 path…">
+          <button type="button" class="btn primary compact" id="btn-duck-mix">Mix &amp; Duck (-6 dB)</button>
+        </div>
+      </div>
+    </div>
+    <iframe id="song-frame" class="song-frame" src="/song/" title="Song and Music Studio"></iframe>
+  </section>
+
+  <!-- Main Two-Column Unified Studio Workarea -->
+  <main id="studio-workarea" class="workarea">
+    <aside class="inspector" id="inspector-rail">
+
+      <!-- TTS INSPECTOR -->
+      <section class="card mode-panel" data-mode="tts">
+        <div class="row between">
+          <span class="eyebrow">Speech Engine</span>
+          <span class="badge warn" id="breeze-license-badge">HF · Research / Non-Comm</span>
+        </div>
+        <div class="seg three" id="tts-engine-seg" role="group" aria-label="Speech engine"></div>
+
+        <div class="stack tight top-rule" id="breeze-runtime-box">
+          <div class="row between">
+            <span class="eyebrow">Breeze-TTS-2 Runtime</span>
+            <span class="muted small mono" id="breeze-runtime-note"></span>
+          </div>
+          <div class="seg three" id="breeze-backend-seg" role="group" aria-label="Breeze-TTS-2 backend"></div>
+        </div>
+
+        <div class="stack tight top-rule">
+          <div class="row between">
+            <label class="eyebrow" for="tts-voice-select">Unified Voice Library / Clone</label>
+            <button type="button" class="link-btn" id="btn-open-voice-modal">Browse modal</button>
+          </div>
+          <select id="tts-voice-select" class="field"></select>
+          <div class="row gap-sm">
+            <label class="btn compact upload-label">
+              Upload ref clip
+              <input type="file" id="tts-ref-upload" accept="audio/*,video/*" hidden>
+            </label>
+            <input type="text" id="tts-ref-path" class="field mono" placeholder="Or custom reference audio path…">
+          </div>
+          <label class="stack tight">
+            <span class="small muted">Verbatim reference transcript (`ref_text` · blank = auto-Qwen3-ASR)</span>
+            <input type="text" id="tts-ref-transcript" class="field" placeholder="Exact spoken words in reference clip…">
+          </label>
+        </div>
+
+        <label class="stack tight top-rule">
+          <div class="row between">
+            <span class="eyebrow">Voice Direction (`instructions`)</span>
+            <span class="small ink">Same language as speech</span>
+          </div>
+          <textarea id="tts-instructions" class="field" rows="2" placeholder="e.g. Speak with quiet urgency and restrained tension, slowing before the final clause."></textarea>
+        </label>
+
+        <div class="grid-two">
+          <label class="stack tight">
+            <span class="eyebrow">Speech &amp; Tag Language</span>
+            <select id="tts-language" class="field">
+              <option value="en">English `(...)`</option>
+              <option value="zh">简体中文 `[...]`</option>
+            </select>
+          </label>
+          <label class="stack tight">
+            <span class="eyebrow">Guidance (`1–10`)</span>
+            <input type="number" id="tts-guidance" class="field mono" min="0.5" max="10" step="0.5" value="2.5">
+          </label>
+        </div>
+
+        <label class="check-row">
+          <span>Compute word-level alignment (`Qwen3-ForcedAligner`)</span>
+          <input type="checkbox" id="tts-align-check" checked>
+        </label>
+      </section>
+
+      <!-- VOICE DESIGN INSPECTOR -->
+      <section class="card mode-panel" data-mode="voice_design" hidden>
+        <span class="eyebrow">Voice Design Engine</span>
+        <div class="seg three" id="vd-engine-seg" role="group" aria-label="Voice Design engine"></div>
+
+        <label class="stack tight">
+          <span class="eyebrow">Voice Persona Description (`instructions`)</span>
+          <textarea id="vd-description" class="field" rows="4" placeholder="Late-30s bilingual host, grounded warm alto, crisp studio diction, calm steady cadence."></textarea>
+        </label>
+
+        <label class="stack tight">
+          <span class="eyebrow">Audition Preview Script (saved as `transcript`)</span>
+          <textarea id="vd-preview-text" class="field" rows="3" placeholder="Welcome back to Night Signal. Tonight we trace how submarine cables link every ocean basin."></textarea>
+        </label>
+
+        <div class="grid-two">
+          <label class="stack tight">
+            <span class="eyebrow">Audition Takes</span>
+            <select id="vd-count" class="field">
+              <option value="4">4 takes</option>
+              <option value="2" selected>2 takes</option>
+              <option value="1">1 take</option>
+            </select>
+          </label>
+          <label class="stack tight">
+            <span class="eyebrow">Target Group</span>
+            <input type="text" id="vd-group" class="field" value="Global">
+          </label>
+        </div>
+      </section>
+
+      <!-- SOUND EFFECTS INSPECTOR -->
+      <section class="card mode-panel" data-mode="sfx" hidden>
+        <div class="row between">
+          <span class="eyebrow">Stable Audio 3 Medium</span>
+          <span class="badge soft">1–47s WAV</span>
+        </div>
+        <label class="stack tight">
+          <span class="eyebrow">Foley / Ambience Description</span>
+          <textarea id="sfx-description" class="field" rows="4" placeholder="Heavy coastal rain pattering against a tin roof, distant low foghorn, stereo close-mic droplets, no music."></textarea>
+        </label>
+        <div class="grid-two">
+          <label class="stack tight">
+            <span class="eyebrow">Duration (1–47s)</span>
+            <input type="number" id="sfx-duration" class="field mono" min="1" max="47" value="8">
+          </label>
+          <label class="stack tight">
+            <span class="eyebrow">Sound Role</span>
+            <select id="sfx-role" class="field">
+              <option value="cue">One-Shot Cue (Foley)</option>
+              <option value="bed">Ambient Bed (Loop)</option>
+            </select>
+          </label>
+        </div>
+        <label class="stack tight">
+          <span class="eyebrow">Batch Variations</span>
+          <select id="sfx-variations" class="field">
+            <option value="1">1 variation</option>
+            <option value="2" selected>2 variations</option>
+            <option value="4">4 variations</option>
+          </select>
+        </label>
+      </section>
+
+      <!-- TRANSCRIBE INSPECTOR -->
+      <section class="card mode-panel" data-mode="transcribe" hidden>
+        <span class="eyebrow">Source Audio / Video</span>
+        <div class="row gap-sm">
+          <label class="btn compact upload-label">
+            Upload media
+            <input type="file" id="tr-upload" accept="audio/*,video/*" hidden>
+          </label>
+          <input type="text" id="tr-source-path" class="field mono" placeholder="Path to audio or video file…">
+        </div>
+        <label class="stack tight">
+          <span class="eyebrow">ASR &amp; Diarization Engine</span>
+          <select id="tr-engine" class="field"></select>
+        </label>
+        <label class="stack tight">
+          <span class="eyebrow">Vocal / Stem Isolation Pre-Pass</span>
+          <select id="tr-stems" class="field"></select>
+        </label>
+        <label class="check-row">
+          <span>Include ForcedAligner word timestamps</span>
+          <input type="checkbox" id="tr-align-words" checked>
+        </label>
+      </section>
+
+      <!-- WORD ALIGN INSPECTOR -->
+      <section class="card mode-panel" data-mode="align" hidden>
+        <span class="eyebrow">Forced Alignment (`Qwen3-ForcedAligner-0.6B`)</span>
+        <div class="row gap-sm">
+          <label class="btn compact upload-label">
+            Upload audio
+            <input type="file" id="al-upload" accept="audio/*,video/*" hidden>
+          </label>
+          <input type="text" id="al-source-path" class="field mono" placeholder="Path to audio clip…">
+        </div>
+        <label class="check-row">
+          <span>Refine boundaries with Desert Ant Align 4.2.1 (when available)</span>
+          <input type="checkbox" id="al-refine">
+        </label>
+        <p class="small muted">Exports frame-ready WebVTT (`&lt;c&gt;` word tags), SRT, and JSON using the same alignment service shared by Dubbing, Soundstage, and Storyboard.</p>
+      </section>
+
+    </aside>
+
+    <!-- RIGHT MAIN STAGE -->
+    <section class="stage-column">
+      <div class="card">
+        <div class="row between wrap">
+          <div class="row gap-sm">
+            <h2 id="stage-title">Active Audio Stage</h2>
+            <span class="badge soft mono" id="stage-meta">Ready</span>
+          </div>
+          <div class="row gap-sm wrap">
+            <span class="small muted">Open in:</span>
+            <button type="button" class="btn compact" data-open-task="TTS">Soundstage</button>
+            <button type="button" class="btn compact" data-open-task="Dub">Dubbing</button>
+            <button type="button" class="btn compact" data-open-task="Storyboard">Storyboard</button>
+            <button type="button" class="btn compact" data-open-task="Remake">Remake</button>
+          </div>
+        </div>
+
+        <div class="h3-ak-stage">
+          <audio id="stage-audio" controls preload="metadata" style="width:100%"></audio>
+          <div id="stage-word-sync" class="h3-ak-words"></div>
+        </div>
+      </div>
+
+      <!-- TTS SCRIPT + OFFICIAL 34 TAGS + DRAMA3->BREEZE ADAPTER PREVIEW -->
+      <div class="card mode-stage" data-stage="tts">
+        <div class="row between wrap">
+          <h2>Speech Script &amp; Official Breeze-TTS-2 Audio Tags</h2>
+          <button type="button" class="btn compact" id="btn-adapt-drama3">Auto-Adapt Drama 3 Cues → Breeze-TTS-2</button>
+        </div>
+        <div id="tts-tagbar"></div>
+        <textarea id="tts-text" class="field script-box" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
+      </div>
+
+      <!-- VOICE DESIGN CANDIDATES + UNIFIED VOICE LIBRARY -->
+      <div class="card mode-stage" data-stage="voice_design" hidden>
+        <h2>Audition Candidates &amp; Unified Voice Library</h2>
+        <div id="vd-candidates" class="cards-grid"></div>
+        <div class="top-rule stack">
+          <div class="row between">
+            <strong>Saved Voices (shared with Soundstage, Dubbing, Storyboard &amp; H3)</strong>
+            <span class="small muted" id="voices-count-label"></span>
+          </div>
+          <div id="saved-voices-grid" class="cards-grid"></div>
+        </div>
+      </div>
+
+      <!-- SFX RESULTS + UNIFIED SOUND LIBRARY -->
+      <div class="card mode-stage" data-stage="sfx" hidden>
+        <h2>Generated Foley / Beds &amp; Unified Sound Library</h2>
+        <div id="sfx-results" class="cards-grid"></div>
+        <div class="top-rule stack">
+          <strong>Saved Sounds (shared with Soundstage `&lt;sound&gt;` &amp; Storyboard)</strong>
+          <div id="saved-sounds-grid" class="cards-grid"></div>
+        </div>
+      </div>
+
+      <!-- TRANSCRIBE RESULTS -->
+      <div class="card mode-stage" data-stage="transcribe" hidden>
+        <div class="row between wrap">
+          <h2>Transcript &amp; Speaker Segments</h2>
+          <div class="row gap-sm">
+            <button type="button" class="btn compact" id="btn-send-to-align">Open in Word Align →</button>
+            <button type="button" class="btn compact" id="btn-dl-tr-srt">Download .SRT</button>
+            <button type="button" class="btn compact" id="btn-dl-tr-vtt">Download .VTT</button>
+          </div>
+        </div>
+        <textarea id="tr-output-text" class="field script-box" rows="8" placeholder="Transcription output appears here…"></textarea>
+      </div>
+
+      <!-- WORD ALIGNMENT WORKSPACE -->
+      <div class="card mode-stage" data-stage="align" hidden>
+        <div class="row between wrap">
+          <h2>Reference Transcript &amp; Word-Level Export</h2>
+          <div class="row gap-sm">
+            <button type="button" class="btn compact" id="btn-dl-al-vtt">Export WebVTT (`&lt;c&gt;`)</button>
+            <button type="button" class="btn compact" id="btn-dl-al-srt">Export SRT</button>
+            <button type="button" class="btn compact" id="btn-dl-al-json">Export Word JSON</button>
+          </div>
+        </div>
+        <textarea id="al-transcript" class="field script-box" rows="6" placeholder="Paste or edit the exact transcript lines to align against the audio…"></textarea>
+      </div>
+
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast" hidden role="status"></div>
+<script src="/page-common/common.js"></script>
+<script src="/page-common/audio_kit.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

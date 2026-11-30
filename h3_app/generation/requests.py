@@ -109,6 +109,9 @@ class Drama3Request:
     title: str = ""
     # Previous project mix, for migrating older merged takes to line-sized cached takes.
     previous_result: str = ""
+    # Speech synthesis engine ("drama3" or "breeze_tts2") and optional LLM writer config for Breeze script adaptation.
+    tts_engine: str = "drama3"
+    writer_config: dict | None = None
 
 
 

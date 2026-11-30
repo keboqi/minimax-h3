@@ -33,6 +33,7 @@ PROMPT_SYSTEM_FILES: dict[str, str] = {
     "Drama 3 guided voices": "prompt_drama3_guided_voices.txt",
     "Drama 3 guided direction": "prompt_drama3_guided_direction.txt",
     "Drama 3 guided sound": "prompt_drama3_guided_sound.txt",
+    "Breeze script adapt": "prompt_breeze_script_adapt.txt",
 }
 
 

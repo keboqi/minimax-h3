@@ -1,0 +1,294 @@
+"""Unified Speech (TTS) service and `LineSpeaker` protocol for Breeze-TTS-2, Drama 3, and Qwen3-TTS."""
+
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import contextvars
+from dataclasses import dataclass
+from pathlib import Path
+import threading
+from typing import Any, Callable, Iterator
+import uuid
+
+import numpy as np
+
+from h3_app.drama3.phonemes import strip_notes
+from h3_app.drama3.serving import generate as drama_generate
+from h3_app.drama3.serving.server import SpeechRequestError
+from h3_app.drama3.serving.speech import LineSpeaker as Drama3LineSpeaker, SpokenLine, run_blocking
+from h3_app.errors import H3Error
+from h3_app.generation.results import GenerationUpdate
+from h3_app.jobs import CURRENT_JOB
+from h3_app import voice_design as qwen_voice_design
+
+from . import pcm
+from .breeze_tags import detect_speech_language, normalize_breeze_tags, strip_breeze_tags
+from .serving import BreezeServingSettings, load_breeze_settings, resolve_breeze_server
+
+ENGINE_BREEZE_TTS2 = "breeze_tts2"
+ENGINE_DRAMA3 = "drama3"
+ENGINE_QWEN3_TTS = "qwen3_tts"
+
+SPEECH_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("Breeze-TTS-2", ENGINE_BREEZE_TTS2),
+    ("Drama 3", ENGINE_DRAMA3),
+    ("Qwen3-TTS", ENGINE_QWEN3_TTS),
+)
+DUBBING_SPEECH_ENGINES: tuple[tuple[str, str], ...] = (
+    ("Drama 3", ENGINE_DRAMA3),
+    ("Breeze-TTS-2", ENGINE_BREEZE_TTS2),
+)
+
+
+def normalize_speech_engine(raw: str | None, *, default: str = ENGINE_DRAMA3) -> str:
+    val = str(raw or "").strip().lower()
+    if val in {"breeze_tts2", "breeze-tts-2", "breeze", "breezeblue/breeze-tts-2"}:
+        return ENGINE_BREEZE_TTS2
+    if val in {"qwen3_tts", "qwen3-tts", "qwen", "qwen3-tts voicedesign"}:
+        return ENGINE_QWEN3_TTS
+    if val in {"drama3", "drama 3", "fishaudio/drama-3"}:
+        return ENGINE_DRAMA3
+    return default
+
+
+class BreezeLineSpeaker:
+    """`LineSpeaker`-compatible batch speaker backed by Breeze-TTS-2 (`vLLM-Omni`, `SGLang-Omni`, or `ComfyUI`)."""
+
+    def __init__(self, runtime, settings: BreezeServingSettings | None = None):
+        self.runtime = runtime
+        self.settings = settings or load_breeze_settings()
+        self.server = resolve_breeze_server(runtime, self.settings)
+        self.label = f"Breeze-TTS-2 ({self.server.label})"
+
+    @property
+    def take_engine_id(self) -> str:
+        return self.server.take_engine_id
+
+    def reference(self, path: str | Path) -> Path:
+        return self.server.stage_reference(path)
+
+    @staticmethod
+    def budget(text: str) -> int:
+        clean = strip_breeze_tags(strip_notes(str(text or "")))
+        return max(128, min(3000, drama_generate.frame_budget(clean or ".", 2400)))
+
+    def ready(self, free_gpu: Callable[[], None], hf_token: str | None = None) -> Iterator[GenerationUpdate]:
+        def _prepare(report: Callable[[str], None]):
+            self.server.ensure_ready(free_gpu, progress=report, hf_token=hf_token)
+
+        yield from run_blocking(f"Preparing {self.label}", _prepare)
+
+    def speak(
+        self,
+        lines: list[tuple[Any, str, Path | None, str]],
+        *,
+        sampling: dict[str, Any],
+        parallel: int,
+        thread_prefix: str = "breeze-lines",
+        keep_going: bool = False,
+        line_instructions: dict[Any, str] | None = None,
+    ) -> Iterator[list[SpokenLine]]:
+        max_workers = max(1, min(int(parallel or 1), getattr(self.server, "max_workers", 1), max(1, len(lines))))
+        stopped = threading.Event()
+
+        def synthesize(item) -> SpokenLine:
+            key, raw_text, reference, transcript = item
+            clean_text = normalize_breeze_tags(strip_notes(str(raw_text or "")))
+            per_line_sampling = dict(sampling or {})
+            if line_instructions and key in line_instructions and line_instructions[key]:
+                per_line_sampling["instructions"] = line_instructions[key]
+            try:
+                attempt = drama_generate.best_take(
+                    self.server,
+                    text=clean_text,
+                    reference=reference,
+                    transcript=strip_notes(str(transcript or "")),
+                    max_new_tokens=self.budget(clean_text),
+                    sampling=per_line_sampling,
+                    attempts=2,
+                    stopped=stopped,
+                )
+            except (SpeechRequestError, ValueError) as exc:
+                if not keep_going or (isinstance(exc, SpeechRequestError) and not exc.rejected_line):
+                    raise
+                return SpokenLine(
+                    key,
+                    b"",
+                    np.zeros(0, dtype=np.float32),
+                    0,
+                    f"generation failed: {exc}",
+                    no_audio=isinstance(exc, SpeechRequestError) and exc.no_audio,
+                )
+            problem = "" if attempt.check.ok else attempt.check.reason
+            return SpokenLine(key, attempt.wav, attempt.samples, attempt.rate, problem)
+
+        pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_prefix)
+        try:
+            pending = {pool.submit(contextvars.copy_context().run, synthesize, item): item for item in lines}
+            while pending:
+                finished, _ = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                job = CURRENT_JOB.get()
+                if job is not None and job.cancelled.is_set():
+                    stopped.set()
+                    for future in pending:
+                        future.cancel()
+                    job.check()
+                for future in finished:
+                    pending.pop(future, None)
+                completed: list[SpokenLine] = []
+                error: Exception | None = None
+                for future in finished:
+                    try:
+                        completed.append(future.result())
+                    except Exception as exc:
+                        if error is None:
+                            error = exc
+                yield completed
+                if error is not None:
+                    stopped.set()
+                    raise error
+        finally:
+            stopped.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+def create_line_speaker(runtime, engine: str | None = None):
+    """Return a `LineSpeaker` instance for either `drama3` or `breeze_tts2`."""
+    resolved = normalize_speech_engine(engine, default=ENGINE_DRAMA3)
+    if resolved == ENGINE_BREEZE_TTS2:
+        return BreezeLineSpeaker(runtime)
+    return Drama3LineSpeaker(runtime)
+
+
+@dataclass(frozen=True)
+class SingleSpeechResult:
+    audio_path: Path
+    sample_rate: int
+    duration_seconds: float
+    engine: str
+    backend_label: str
+    spoken_text: str
+    words: list[dict[str, Any]]
+
+
+def synthesize_single_speech(
+    text: str,
+    runtime,
+    *,
+    engine: str = ENGINE_BREEZE_TTS2,
+    instructions: str = "",
+    reference_audio: str | Path | None = None,
+    reference_transcript: str = "",
+    language: str = "Auto",
+    guidance_scale: float = 2.5,
+    temperature: float = 0.9,
+    top_p: float = 0.95,
+    top_k: int = 50,
+    seed: int = -1,
+    align_output: bool = False,
+    free_gpu: Callable[[], None],
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> SingleSpeechResult:
+    """Synthesize a standalone clip in `/audio/#tts` across Breeze-TTS-2, Drama 3, or Qwen3-TTS."""
+    cleaned_input = str(text or "").strip()
+    if not cleaned_input:
+        raise H3Error("Enter speech text before generating audio.")
+
+    resolved_engine = normalize_speech_engine(engine, default=ENGINE_BREEZE_TTS2)
+    output_dir = Path(runtime.output_dir) / "audio"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / f"{resolved_engine}_{uuid.uuid4().hex[:12]}.wav"
+
+    if resolved_engine == ENGINE_QWEN3_TTS:
+        desc = str(instructions or "Clear, natural studio voice with balanced pacing.").strip()
+        qwen_lang = "Chinese" if detect_speech_language(cleaned_input, language) == "zh" else (
+            "English" if str(language).lower().startswith("en") else "Auto"
+        )
+        plain_spoken = strip_breeze_tags(strip_notes(cleaned_input))
+        report("Synthesizing with Qwen3-TTS")
+        clip_path, _transcript = qwen_voice_design.generate_reference(
+            desc, plain_spoken, qwen_lang, runtime, free_gpu=free_gpu, hf_token=hf_token
+        )
+        samples = pcm.load_audio_file(clip_path, 24000, stereo=False)
+        pcm.write_wav(samples, 24000, target)
+        clip_path.unlink(missing_ok=True)
+        backend_label = "audio-tools-venv"
+        spoken_clean = plain_spoken
+        rate = 24000
+    else:
+        speaker = create_line_speaker(runtime, resolved_engine)
+        for update in speaker.ready(free_gpu, hf_token=hf_token):
+            if getattr(update, "status", ""):
+                report(str(update.status))
+
+        staged_ref: Path | None = None
+        if reference_audio and str(reference_audio).strip():
+            staged_ref = speaker.reference(reference_audio)
+
+        if resolved_engine == ENGINE_BREEZE_TTS2:
+            lang_code = detect_speech_language(cleaned_input, language)
+            formatted_text = normalize_breeze_tags(cleaned_input, lang_code)
+            spoken_clean = strip_breeze_tags(formatted_text)
+        else:
+            formatted_text = cleaned_input
+            if instructions.strip() and "[" not in formatted_text:
+                formatted_text = f"[{instructions.strip()}] {formatted_text}"
+            spoken_clean = strip_breeze_tags(strip_notes(cleaned_input))
+
+        sampling: dict[str, Any] = {
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "top_k": int(top_k),
+            "guidance_scale": float(guidance_scale),
+        }
+        if int(seed) >= 0:
+            sampling["seed"] = int(seed)
+        if instructions.strip():
+            sampling["instructions"] = instructions.strip()
+
+        report(f"Generating speech with {speaker.label}")
+        spoken_result: SpokenLine | None = None
+        for batch in speaker.speak(
+            [("single", formatted_text, staged_ref, str(reference_transcript or ""))],
+            sampling=sampling,
+            parallel=1,
+            keep_going=False,
+        ):
+            for item in batch:
+                spoken_result = item
+        if spoken_result is None or spoken_result.samples.size == 0:
+            raise H3Error(f"{speaker.label} produced no audio.")
+        samples = spoken_result.samples
+        rate = spoken_result.rate
+        pcm.write_wav(samples, rate, target)
+        backend_label = speaker.label
+
+    words: list[dict[str, Any]] = []
+    if align_output and spoken_clean.strip():
+        try:
+            from .align import align_audio_words
+
+            report("Aligning word-level timestamps")
+            aligned = align_audio_words(
+                target,
+                spoken_clean,
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            )
+            words = aligned.words
+        except Exception:
+            words = []
+
+    duration = float(len(samples)) / float(rate) if rate > 0 else 0.0
+    return SingleSpeechResult(
+        audio_path=target,
+        sample_rate=rate,
+        duration_seconds=round(duration, 3),
+        engine=resolved_engine,
+        backend_label=backend_label,
+        spoken_text=spoken_clean,
+        words=words,
+    )

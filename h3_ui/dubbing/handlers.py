@@ -685,16 +685,17 @@ class DubbingHandlers:
     # -- Generation ---------------------------------------------------------
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
-                     background_volume=100, keep_original=True, regenerate="", word_timing=True):
+                     background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3"):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
         return pipeline.DubRequest(
             session_id, voice_mode=voice_mode, preset=preset, timing=timing, parallel=int(parallel),
             max_speed=float(max_speed), speech_volume=float(speech_volume),
             background_volume=float(background_volume), keep_original_track=bool(keep_original),
-            regenerate=fresh, word_timing=bool(word_timing))
+            regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or "drama3"))
 
-    def _preview(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, *, fresh: bool):
+    def _preview(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, *, fresh: bool,
+                 tts_engine="drama3"):
         # Remove the previous player's audio immediately, including on failure.
         yield None, "Generating a fresh translated preview…" if fresh else "Preparing a saved translated take…"
         try:
@@ -703,7 +704,8 @@ class DubbingHandlers:
             if not indices:
                 raise H3Error("Click a line in the table, or enter its number, to preview it.")
             request = self._dub_request(session_id, voice_mode, preset, timing, max_speed, parallel,
-                                   regenerate=",".join(str(index + 1) for index in indices) if fresh else "")
+                                   regenerate=",".join(str(index + 1) for index in indices) if fresh else "",
+                                   tts_engine=tts_engine)
             selected = indices if fresh else indices[:1]
             for index in selected:
                 for update in self._gpu(lambda **kw: pipeline.preview_line(request, index, **kw)):
@@ -732,23 +734,25 @@ class DubbingHandlers:
         except Exception as exc:
             return gr.skip(), self._failed(exc)
 
-    def preview_line(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel):
+    def preview_line(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, tts_engine="drama3"):
         """Preview the selected line's fitted audio from its saved take; only a line without one is voiced."""
-        yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, fresh=False)
+        yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
+                                 fresh=False, tts_engine=tts_engine)
 
-    def preview_new_take(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel):
+    def preview_new_take(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, tts_engine="drama3"):
         """Generate fresh takes of every listed line and preview the first; the dub uses the saved takes."""
-        yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, fresh=True)
+        yield from self._preview(session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel,
+                                 fresh=True, tts_engine=tts_engine)
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
-                     keep_original, regenerate, word_timing=True):
+                     keep_original, regenerate, word_timing=True, tts_engine="drama3"):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,
                "Generating dub…", None,
                gr.update(interactive=False), None, "")
         try:
             request = self._dub_request(session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume,
-                                   background_volume, keep_original, regenerate, word_timing)
+                                   background_volume, keep_original, regenerate, word_timing, tts_engine=tts_engine)
             for update in self._gpu(lambda **kw: pipeline.dub(request, **kw)):
                 if isinstance(update, pipeline.Dub):
                     video = str(update.video) if update.video else None

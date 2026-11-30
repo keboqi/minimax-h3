@@ -171,6 +171,7 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "MOSS-Image": ("moss_image_",),
         "Fibo 2.0": ("fibo2_",),
         "Drama 3": ("drama3_",),
+        "Breeze-TTS-2": ("breeze_tts2_",),
         AUDIO_TOOLS_FAMILY: (),
         "SeedVR2": ("seedvr2_",),
     }

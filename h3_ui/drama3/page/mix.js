@@ -392,7 +392,19 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       ["retries", "Retries per chunk", "0 keeps the first take. Retries only near-silent audio."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],
     ];
-    $("speech-settings").replaceChildren(...sliders.map(([key, label, hint]) => {
+    $("speech-settings").replaceChildren(
+      ...(state.boot.tts_engines ? [h("div", {class: "slider-row"},
+        h("span", {class: "label"}, "Speech engine"),
+        h("div", {class: "seg", role: "group", "aria-label": "Speech engine"},
+          ...state.boot.tts_engines.map((eng) => h("button", {
+            type: "button",
+            "aria-pressed": String((settings.tts_engine || "drama3") === eng.id),
+            onclick: () => saveSettings({tts_engine: eng.id}),
+          }, eng.label))),
+        h("span", {class: "hint"}, (settings.tts_engine || "drama3") === "breeze_tts2"
+          ? "Breeze-TTS-2: LLM auto-adapts Drama 3 cues into Voice Direction + Clone + official EN/ZH audio tags."
+          : "Drama 3: native multi-speaker bracket cues and phoneme overrides."))] : []),
+      ...sliders.map(([key, label, hint]) => {
       const [min, max, step] = state.boot.ranges[key];
       // The server keeps values inside their range; show what it kept.
       const commit = async (value) => {

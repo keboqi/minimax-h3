@@ -21,6 +21,8 @@ LTX_FRAME = ('<iframe class="h3-video-frame" src="/ltx/" title="LTX 2.5" '
              'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 SONG_FRAME = ('<iframe class="h3-video-frame" src="/song/" title="Song" '
               'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
+AUDIO_FRAME = ('<iframe class="h3-video-frame" src="/audio/" title="Audio" '
+               'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 MEDIA_FRAME = ('<iframe class="h3-video-frame" src="/media/" title="Media" '
                'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 SYSTEM_FRAME = ('<iframe class="h3-video-frame" src="/system/" title="System" '
@@ -95,7 +97,7 @@ FORMAT_LAYOUT_OUTPUTS = (
 # Soundstage and Dubbing have no H3 output; their tasks keep the H3 settings on Video.
 FORMAT_FOR_TASK = {"Video": "Video", "Image": "Image", "Audio / Music": "Audio", "Remake": "Video", "Storyboard": "Video",
                    "TTS": "Video", "Dub": "Video"}
-TASK_LABELS = {"TTS": "Soundstage", "Audio / Music": "Song", "Dub": "Dubbing"}
+TASK_LABELS = {"TTS": "Soundstage", "Audio / Music": "Audio", "Dub": "Dubbing"}
 
 
 _ENGINE_IDS = frozenset(engine.id for engine in ENGINES)
@@ -189,9 +191,9 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
                     ltx25 = gr.Group(elem_classes=["h3-engine-view"], visible=False)
                 with gr.Tab("Qwen Image 2.1", id="qwen"):
                     qwen = gr.Group(elem_classes=["h3-engine-view"])
-                with gr.Tab("Song", id="song"):
-                    # Everything people do happens on the page at /song/ (song/page.py), outside Gradio.
-                    gr.HTML(SONG_FRAME)
+                with gr.Tab("Audio", id="song"):
+                    # Everything people do happens on the Unified Audio page at /audio/ (audio/page.py).
+                    gr.HTML(AUDIO_FRAME)
                 with gr.Tab("MiniMax Music 3", id="music"):
                     # The Gradio views stay built but unseen: their job callbacks run the page's takes, and
                     # they keep the published API endpoints.

@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
+from h3_app.audio.pcm import extract_mono_wav, read_wav_slice, write_wav
 from h3_app.errors import H3Error
 from h3_app.media_tools import (
     BT709_SETPARAMS,
@@ -280,3 +281,27 @@ def trim_source(video: str | Path, output: Path, *, start: float, frames: int, w
         raise H3Error(f"The source only has {available} frames after the start time; {frames} are needed.")
     partial.replace(output)
     return output
+
+
+def extract_selection_audio(
+    video: str | Path,
+    output: Path,
+    *,
+    start: float = 0.0,
+    end: float | None = None,
+    sample_rate: int = 24000,
+) -> Path:
+    """Extract a mono WAV slice of a Remake source clip via the unified `h3_app.audio.pcm` toolkit."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="h3-remake-audio-") as tmp:
+        full_wav = extract_mono_wav(video, Path(tmp) / "source.wav", sample_rate=sample_rate)
+        if start <= 0.0 and end is None:
+            output.write_bytes(full_wav.read_bytes())
+            return output
+        clip = read_wav_slice(
+            full_wav,
+            max(0.0, float(start)),
+            float(end) if end is not None else 1e9,
+            target_rate=sample_rate,
+        )
+        return write_wav(clip, sample_rate, output)

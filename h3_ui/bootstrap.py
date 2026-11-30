@@ -371,6 +371,10 @@ def build_ui(
             services, engine_views, engine_handlers, library=remake_library,
         )
         demo.h3_routes = (*demo.h3_routes, partial(install_song_page, pages=song_pages))
+        from .audio import AudioPageState, install_audio_page
+
+        audio_pages = AudioPageState.from_bootstrap(services)
+        demo.h3_routes = (*demo.h3_routes, partial(install_audio_page, pages=audio_pages))
         ltx_pages = LtxPageState.from_bootstrap(
             services, engine_views["ltx"], engine_handlers["ltx"], library=remake_library,
         )

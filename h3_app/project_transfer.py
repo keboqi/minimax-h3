@@ -63,6 +63,7 @@ _APP_PAGE_SUFFIXES = (
     "/image",
     "/ltx",
     "/song",
+    "/audio",
     "/system",
     "/comfyui",
 )

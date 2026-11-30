@@ -91,6 +91,7 @@ function settings(app) {
             }[s.voice_mode] || ""}</span>
           </div>
           <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
+          ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
         </div>
       </div>
       <div class="sec">
@@ -217,7 +218,7 @@ export function bindDub(app) {
       app.startRun("dub", {session: app.session.id, voice_mode: s.voice_mode, preset: s.preset, timing: selectedTiming(app),
         max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
         background_volume: s.background_volume, keep_original: s.keep_original, regenerate: s.regenerate,
-        word_timing: s.word_timing});
+        word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3"});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "dub", session: app.session.id})).message);

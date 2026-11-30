@@ -205,6 +205,7 @@ class DubRequest:
     regenerate: tuple[int, ...] = ()
     # Time every subtitle word with Qwen3's aligner; unchanged lines reuse their takes and timing.
     word_timing: bool = True
+    tts_engine: str = "drama3"
 
 
 @dataclass
@@ -1094,6 +1095,7 @@ def _timing_cache(session: sessions.Session) -> Path:
 def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Session, *, runtime, free_gpu,
                 hf_token=None) -> Iterator[str]:
     """Fill each line's ``take`` (mono at RATE), reusing saved takes unless regeneration was asked."""
+    from h3_app.audio.tts import ENGINE_DRAMA3, create_line_speaker, normalize_speech_engine
     from h3_app.drama3.serving import audio, takes as take_store
     from h3_app.drama3.serving.generate import FRAMES_PER_SECOND
     from h3_app.drama3.serving.planner import expected_seconds
@@ -1101,7 +1103,8 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
 
     temperature, top_p, top_k = VOICE_PRESETS.get(request.preset, VOICE_PRESETS["Balance"])
     sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k}
-    speaker = LineSpeaker(runtime)
+    resolved_tts = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
+    speaker = LineSpeaker(runtime) if resolved_tts == ENGINE_DRAMA3 else create_line_speaker(runtime, resolved_tts)
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)

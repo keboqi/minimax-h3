@@ -52,6 +52,7 @@ PROMPT_FILES = (
     "prompt_drama3_guided_sound.txt",
     "prompt_moss_image.txt",
     "prompt_remake.txt",
+    "prompt_breeze_script_adapt.txt",
 )
 ACCEL_DEST = COMFY / "custom_nodes" / "H3Acceleration" / "__init__.py"
 
