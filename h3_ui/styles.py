@@ -189,7 +189,7 @@ body:has(.h3-workspace), .gradio-container:has(.h3-workspace) { background: #f2f
    Brand, Create tasks, the other main tabs, then status; the Create tab itself is
    hidden because the tasks open it, and the engine bridge stays out of sight because
    each multi-engine page renders its own engine switcher on the mode line. */
-div.h3-workspace.column { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; column-gap: 12px; row-gap: var(--layout-gap); align-content: start; }
+div.h3-workspace.column { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; column-gap: 12px; row-gap: var(--layout-gap); align-content: start; }
 .h3-workspace > *, .h3-workspace #h3-main-tabs > * { grid-column: 1 / -1; min-width: 0; }
 .h3-workspace::before { content: ""; grid-row: 1; grid-column: 1 / -1; margin: -12px -16px 4px; background: var(--h3-surface); border-bottom: 1px solid var(--h3-border); }
 .h3-workspace .h3-workspace-header, .h3-workspace #h3-main-tabs { display: contents !important; }
@@ -199,6 +199,14 @@ div.h3-workspace.column { display: grid; grid-template-columns: auto auto minmax
 .h3-workspace #h3-main-tabs > .tab-wrapper { grid-column: 3; align-items: stretch; overflow-x: auto; scrollbar-width: none; }
 .h3-workspace #h3-main-tabs > .tab-wrapper::-webkit-scrollbar { display: none; }
 .h3-workspace .h3-workspace-header > .h3-header-status { grid-column: 4; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px; font-size: 12px; }
+.h3-workspace .h3-workspace-header > .h3-theme-switch { grid-column: 5; justify-content: flex-end; }
+.h3-workspace .h3-theme-toggle { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid var(--h3-border); border-radius: 9px; background: var(--h3-surface); color: var(--h3-muted); cursor: pointer; transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+.h3-workspace .h3-theme-toggle:hover { background: var(--h3-muted-surface); color: var(--h3-text); border-color: var(--h3-accent); }
+.h3-workspace .h3-theme-toggle:focus-visible { outline: 2px solid var(--h3-focus); outline-offset: 2px; }
+.h3-workspace .h3-theme-toggle .h3-icon-sun { display: none; }
+.h3-workspace .h3-theme-toggle .h3-icon-moon { display: block; }
+.dark .h3-workspace .h3-theme-toggle .h3-icon-sun { display: block; }
+.dark .h3-workspace .h3-theme-toggle .h3-icon-moon { display: none; }
 .h3-workspace .h3-workspace-header > .h3-engine-bar { display: none !important; }
 .h3-workspace .h3-hero { display: flex; align-items: center; gap: 10px; padding: 0; }
 .h3-workspace .h3-brand-mark { display: grid; place-items: center; width: 32px; height: 32px; flex-shrink: 0; border-radius: 9px; background: #087f6c; color: white; font-size: 13px; font-weight: 750; letter-spacing: -.04em; }
@@ -790,25 +798,28 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .h3-workspace .h3-drama3-stage-side:nth-last-child(1) { left: 100%; }
 /* Narrower windows stack the bar's parts; each row scrolls sideways instead of wrapping. */
 @media (max-width: 1480px) {
-  div.h3-workspace.column:where(:has(#h3-main-tabs [data-tab-id="models"])) { grid-template-columns: auto minmax(0, 1fr) auto; }
+  div.h3-workspace.column:where(:has(#h3-main-tabs [data-tab-id="models"])) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
   .h3-workspace:where(:has(#h3-main-tabs [data-tab-id="models"]))::before { grid-row: 1 / span 2; }
   .h3-workspace:where(:has(#h3-main-tabs [data-tab-id="models"])) #h3-main-tabs > .tab-wrapper { grid-column: 2; overflow-x: auto; }
   .h3-workspace:where(:has(#h3-main-tabs [data-tab-id="models"])) .h3-workspace-header > .h3-header-status { grid-column: 3; }
+  .h3-workspace:where(:has(#h3-main-tabs [data-tab-id="models"])) .h3-workspace-header > .h3-theme-switch { grid-column: 4; }
   .h3-workspace:where(:has(#h3-main-tabs [data-tab-id="models"])) .h3-workspace-header > .h3-task-picker { grid-row: 2; grid-column: 1 / -1; margin: 0 0 4px; min-height: 48px; overflow-x: auto; }
 }
 @media (max-width: 1380px) {
-  div.h3-workspace.column { grid-template-columns: auto minmax(0, 1fr) auto; }
+  div.h3-workspace.column { grid-template-columns: auto minmax(0, 1fr) auto auto; }
   .h3-workspace::before { grid-row: 1 / span 2; }
   .h3-workspace #h3-main-tabs > .tab-wrapper { grid-column: 2; overflow-x: auto; }
   .h3-workspace .h3-workspace-header > .h3-header-status { grid-column: 3; }
+  .h3-workspace .h3-workspace-header > .h3-theme-switch { grid-column: 4; }
   .h3-workspace .h3-workspace-header > .h3-task-picker { grid-row: 2; grid-column: 1 / -1; margin: 0 0 4px; min-height: 48px; overflow-x: auto; }
 }
 @media (max-width: 767px) {
-  div.h3-workspace.column { grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; }
+  div.h3-workspace.column { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 10px; }
   .h3-workspace::before { grid-row: 1 / span 3; margin: -12px -6px 4px; }
   .h3-workspace .h3-workspace-header > *, .h3-workspace #h3-main-tabs > .tab-wrapper { margin: 0; min-height: 44px; }
   .h3-workspace .h3-workspace-header > .block:has(.h3-hero) { grid-row: 1; grid-column: 1; margin-top: -12px; min-height: 56px; }
-  .h3-workspace .h3-workspace-header > .h3-header-status { grid-row: 1; grid-column: 2; margin-top: -12px; min-height: 56px; max-width: 180px; font-size: 11px; }
+  .h3-workspace .h3-workspace-header > .h3-header-status { grid-row: 1; grid-column: 2; margin-top: -12px; min-height: 56px; max-width: 150px; font-size: 11px; }
+  .h3-workspace .h3-workspace-header > .h3-theme-switch { grid-row: 1; grid-column: 3; margin-top: -12px; min-height: 56px; }
   .h3-workspace .h3-header-status p { white-space: normal; text-align: right; }
   .h3-workspace #h3-main-tabs > .tab-wrapper { grid-row: 2; grid-column: 1 / -1; }
   .h3-workspace #h3-main-tabs > .tab-wrapper::before { display: none; }

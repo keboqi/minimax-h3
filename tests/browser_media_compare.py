@@ -140,8 +140,18 @@ def run():
 
             page.get_by_role("button", name=re.compile(r"^Image\b")).click()
             compare("png")
-            expect(page.get_by_role("slider", name="Comparison image A / B")).to_have_value("50")
+            img_range = page.get_by_role("slider", name="Comparison image A / B")
+            expect(img_range).to_have_value("50")
             expect(slider).to_have_count(0)
+            page.get_by_role("button", name="Fullscreen", exact=True).click()
+            expect(page.locator(":fullscreen .image-slider")).to_be_visible()
+            img_a = page.locator(":fullscreen .image-slider .over img")
+            img_b = page.locator(":fullscreen .image-slider > img")
+            assert img_a.bounding_box() == img_b.bounding_box()
+            img_range.press("ArrowRight")
+            expect(img_range).to_have_value("51")
+            page.get_by_role("button", name="Exit fullscreen").click()
+            expect(page.locator(":fullscreen .image-slider")).to_have_count(0)
         browser.close()
 
 

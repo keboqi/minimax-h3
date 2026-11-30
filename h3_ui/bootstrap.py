@@ -147,6 +147,52 @@ TASK_OPENS_CREATE_JS = """
 }
 """
 
+THEME_TOGGLE_JS = """
+() => {
+  if (window.h3ThemeToggleBound) return;
+  window.h3ThemeToggleBound = true;
+  const STORAGE_KEY = "h3_studio_theme";
+  const apply = (dark, persist = false) => {
+    document.body.classList.toggle("dark", dark);
+    document.documentElement.classList.toggle("dark", dark);
+    const btn = document.getElementById("h3-theme-toggle");
+    if (btn) {
+      btn.setAttribute("aria-pressed", String(dark));
+      btn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+      btn.title = dark ? "Switch to light theme" : "Switch to dark theme";
+      btn.dataset.theme = dark ? "dark" : "light";
+    }
+    if (persist) {
+      try { localStorage.setItem(STORAGE_KEY, dark ? "dark" : "light"); } catch {}
+    }
+  };
+  const params = new URLSearchParams(window.location.search);
+  const queryTheme = params.get("__theme");
+  let saved = null;
+  try { saved = localStorage.getItem(STORAGE_KEY); } catch {}
+  if (queryTheme === "dark" || queryTheme === "light") {
+    apply(queryTheme === "dark", false);
+  } else if (saved === "dark" || saved === "light") {
+    apply(saved === "dark", false);
+  } else {
+    const initial = document.body.classList.contains("dark") || document.documentElement.classList.contains("dark");
+    apply(initial, false);
+  }
+  document.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("#h3-theme-toggle");
+    if (!btn) return;
+    const isDark = document.body.classList.contains("dark");
+    apply(!isDark, true);
+  });
+  new MutationObserver(() => {
+    const btn = document.getElementById("h3-theme-toggle");
+    if (!btn) return;
+    const dark = document.body.classList.contains("dark");
+    if (btn.dataset.theme !== (dark ? "dark" : "light")) apply(dark, false);
+  }).observe(document.body, {attributes: true, attributeFilter: ["class"]});
+}
+"""
+
 
 def build_ui(
     catalog: BootstrapCatalog,
@@ -175,6 +221,23 @@ def build_ui(
             summary_root = gr.Column(scale=0, min_width=0, elem_classes=["h3-header-status"])
             with summary_root:
                 system_summary = gr.HTML(initial_summary)
+            gr.HTML(
+                '<button type="button" id="h3-theme-toggle" class="h3-theme-toggle" '
+                'aria-label="Switch to dark theme" aria-pressed="false" title="Switch to dark theme">'
+                '<svg class="h3-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" '
+                'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+                '<circle cx="12" cy="12" r="4"></circle>'
+                '<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>'
+                '</svg>'
+                '<svg class="h3-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" '
+                'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+                '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>'
+                '</svg>'
+                '</button>',
+                scale=0,
+                min_width=0,
+                elem_classes=["h3-theme-switch"],
+            )
             engine_root = gr.Column(scale=0, min_width=0, elem_classes=["h3-engine-bar"])
         app_views = create_app_views(
             summary_root=summary_root,
@@ -515,6 +578,7 @@ def build_ui(
         )
         demo.load(None, js=GENERATE_SHORTCUT_JS, api_name=False)
         demo.load(None, js=TASK_OPENS_CREATE_JS, api_name=False)
+        demo.load(None, js=THEME_TOGGLE_JS, api_name=False)
         demo.load(None, js=REFERENCE_TAG_JS, api_name=False)
         load_result_view_scripts(demo)
         if build_models is not None and app_views.models is not None:

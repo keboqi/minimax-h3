@@ -15,7 +15,6 @@
   const app = {
     boot: null, mode: "Video", query: "", favorite: false, engine: "", sort: "newest", limit: 48,
     counts: {Video: 0, Image: 0, Audio: 0}, view: "browse", compareZoom: "fit", diffOnly: false,
-    themeOverride: null,
     items: [], selected: null, item: null, tab: "details", stage: "audio", batch: null,
     pair: {kind: null, a: null, b: null}, pairMessage: null,
     runs: {}, seen: {}, baselined: false, polling: false, results: null,
@@ -1000,8 +999,48 @@
     return slider;
   };
 
-  const imageSlider = (a, b) => comparisonSlider(
-    h("img", {src: a.url, alt: `A · ${a.name}`}), h("img", {src: b.url, alt: `B · ${b.name}`}), "image");
+  const bindCompareFullscreen = (viewer, button, reportError) => {
+    if (app.results?.bindFullscreen) {
+      return app.results.bindFullscreen(viewer, button, reportError);
+    }
+    if (!button || !document.fullscreenEnabled || !viewer?.requestFullscreen) return null;
+    const active = () => document.fullscreenElement === viewer;
+    const update = () => { button.textContent = active() ? "Exit fullscreen" : "Fullscreen"; };
+    button.hidden = false;
+    update();
+    viewer.addEventListener("fullscreenchange", update);
+    button.addEventListener("click", async () => {
+      try {
+        if (!active()) await viewer.requestFullscreen();
+        else await document.exitFullscreen();
+      } catch {
+        reportError("Could not change fullscreen mode.");
+      }
+    });
+    return null;
+  };
+
+  const imageSlider = (a, b) => {
+    const imgA = h("img", {src: a.url, alt: `A · ${a.name}`});
+    const imgB = h("img", {src: b.url, alt: `B · ${b.name}`});
+    const slider = comparisonSlider(imgA, imgB, "image");
+    slider.classList.add("image-slider");
+    imgA.addEventListener("load", () => {
+      if (!imgA.naturalWidth || !imgA.naturalHeight) return;
+      slider.style.setProperty("--image-ratio", imgA.naturalWidth / imgA.naturalHeight);
+      queueFit();
+    });
+    const caption = h("span", {class: "small muted mono grow", text: `A · ${a.name}  vs  B · ${b.name}`});
+    const fullscreen = h("button", {type: "button", class: "btn", "data-fullscreen": true, hidden: true, text: "Fullscreen"});
+    const state = h("p", {class: "small muted", role: "status", "aria-live": "polite", hidden: true});
+    const viewer = h("div", {class: "stack", "data-fullscreen-pair": true}, slider,
+      h("div", {class: "row tight"}, caption, fullscreen), state);
+    bindCompareFullscreen(viewer, fullscreen, (message) => {
+      state.hidden = false;
+      state.textContent = message;
+    });
+    return viewer;
+  };
 
   const videoPair = (left, right) => {
     const a = h("video", {preload: "metadata", playsInline: true, "aria-label": `A · ${left.name}`});
@@ -1096,7 +1135,7 @@
     const viewer = h("div", {class: "stack", "data-fullscreen-pair": true}, slider,
       h("div", {class: "row tight"}, play, h("label", {class: "inline small grow"}, "Comparison time", seek),
         h("label", {class: "inline small"}, "Audio", audio), fullscreen), state);
-    app.results?.bindFullscreen(viewer, fullscreen, (message) => { state.textContent = message; });
+    bindCompareFullscreen(viewer, fullscreen, (message) => { state.textContent = message; });
     a.src = left.url;
     b.src = right.url;
     return viewer;
@@ -1354,8 +1393,7 @@
     return dark;
   };
   const applyTheme = () => {
-    const dark = app.themeOverride ? app.themeOverride === "dark" : detectParentDark();
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.dataset.theme = detectParentDark() ? "dark" : "light";
   };
 
   // Event Bindings ------------------------------------------------------------
@@ -1395,11 +1433,6 @@
       await loadItems({reset: true});
     }));
     $("refresh").addEventListener("click", guard(() => loadItems({reset: true})));
-    $("theme-toggle").addEventListener("click", () => {
-      const currentlyDark = document.documentElement.dataset.theme === "dark";
-      app.themeOverride = currentlyDark ? "light" : "dark";
-      applyTheme();
-    });
     $("more").addEventListener("click", guard(async () => { app.limit += app.boot.page_size; await loadItems(); }));
 
     // Workspace View Switcher
@@ -1673,10 +1706,7 @@
     applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
     try {
-      new MutationObserver(() => {
-        app.themeOverride = null;
-        applyTheme();
-      }).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
+      new MutationObserver(applyTheme).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
     } catch { /* Framed by another origin. */ }
     new MutationObserver(queueFit).observe(document.body, {
       subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"],
