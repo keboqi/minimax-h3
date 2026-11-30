@@ -159,13 +159,20 @@ def video_frame_total(path: str | Path) -> int:
         raise H3Error(f"Couldn't count the frames of {Path(path).name}.") from exc
 
 
-def still(source: str | Path, seconds: float, output: Path, *, width: int = 640) -> Path:
-    """One frame as a small JPEG, for the Fit preview."""
+def still(source: str | Path, seconds: float | None, output: Path, *, width: int = 640) -> Path:
+    """One frame as a small JPEG. Pass None to extract the final decoded video frame."""
     color = probe_video_color(source)
     target = f"'min({width},iw)':-2"
     scaled = still_scale_filter(target, jpeg=True, **color) if color else f"scale={target}"
+    seek = [] if seconds is None else ["-ss", f"{max(0.0, float(seconds)):.3f}"]
+    # Overwrite the same JPEG for each frame so the result follows the video end,
+    # even when the audio runs longer or the frame rate varies.
+    frames = ["-fps_mode", "passthrough", "-update", "1"] if seconds is None else ["-frames:v", "1"]
+    failure = (
+        "Couldn't read the final frame of the clip" if seconds is None
+        else f"No frame at {seconds:.2f} seconds of the clip"
+    )
     return _ffmpeg(
-        ["-ss", f"{max(0.0, float(seconds)):.3f}", "-i", str(source),
-         "-frames:v", "1", "-vf", scaled, "-q:v", "3"],
-        output, f"No frame at {float(seconds):.2f} seconds of the clip", timeout=60,
+        [*seek, "-i", str(source), "-map", "0:v:0", *frames, "-vf", scaled, "-q:v", "3"],
+        output, failure, timeout=60,
     )

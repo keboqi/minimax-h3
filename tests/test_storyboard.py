@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from h3_app import storyboard as sb
 from h3_app.catalog import UI_DEFAULTS
@@ -727,6 +727,30 @@ class StoryboardRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(H3Error, "Prompt unchanged"):
             handlers.enhance("a", storyboard_id, scene_id, settings)
         self.assertEqual(self.service.load("a", storyboard_id)["scenes"][0]["prompt"], "Better prompt")
+
+    def test_continuation_rewrite_uses_the_take_in_use_and_drafts_use_written_context(self):
+        from dataclasses import replace
+
+        enhance = Mock(return_value=("Better prompt", "Prompt enhanced."))
+        with patch.object(self.handlers, "services", replace(self.handlers.services, enhance_prompt=enhance)):
+            storyboard_id = self.make(sb.FLOW, sb.CUT)
+            scenes = self.service.load("a", storyboard_id)["scenes"]
+            self.handlers.enhance("a", storyboard_id, scenes[1]["id"])
+            self.assertIn("prompt 1", enhance.call_args.kwargs["continuation_context"])
+            self.assertIsNone(enhance.call_args.kwargs["continuation_media"])
+            self.handlers.enhance("a", storyboard_id, scenes[2]["id"])
+            self.assertNotIn("continuation_context", enhance.call_args.kwargs)
+
+            list(self.handlers.generate_scene(storyboard_id, scenes[0]["id"]))
+            list(self.handlers.generate_scene(storyboard_id, scenes[0]["id"]))
+            board = self.service.load("a", storyboard_id)
+            first = board["scenes"][0]
+            self.assertNotEqual(first["in_use"], first["takes"][-1])
+            video = Path(board["takes"][first["in_use"]]["video"])
+            self.handlers.enhance("a", storyboard_id, scenes[1]["id"])
+            self.assertEqual(enhance.call_args.kwargs["continuation_media"], video)
+            self.assertIn("continues directly", enhance.call_args.kwargs["continuation_context"])
+            self.assertIsNone(enhance.call_args.kwargs["ref_video_1"])
 
     def test_scene_media_is_copied_once_and_matched_by_name_afterwards(self):
         storyboard_id = self.make()

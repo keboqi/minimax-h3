@@ -1,5 +1,7 @@
 """Storyboard scenes from Media: model rules, preparing the clip with ffmpeg, continuing it, the graph and page."""
 
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -9,12 +11,17 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from h3_app import storyboard as sb
-from h3_app.catalog import H3_CONTINUATION_PREFIX_NODE, H3_ENCODE_AV_TAIL_NODE, H3_LOAD_AV_LATENT_NODE, H3_TAIL_FRAMES
+from h3_app.catalog import (
+    DEFAULT_GEMINI_PROMPT_MODEL, H3_CONTINUATION_PREFIX_NODE, H3_ENCODE_AV_TAIL_NODE, H3_LOAD_AV_LATENT_NODE,
+    H3_TAIL_FRAMES,
+)
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate
+from h3_app.prompt_writers import h3 as h3_writer
 from h3_app.workflows import h3
 from h3_app.workspace_store import WorkspaceStore
 from h3_ui.storyboard import handlers as handlers_module
@@ -126,6 +133,75 @@ class MediaSceneServiceTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def test_continuation_rewrite_sends_trimmed_media_in_the_writers_supported_format(self):
+        source = self.root / "three-colors.mp4"
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=160x96:r=24:d=1",
+             "-f", "lavfi", "-i", "color=lime:s=160x96:r=24:d=1",
+             "-f", "lavfi", "-i", "color=blue:s=160x96:r=24:d=2", "-filter_complex", "concat=n=3:v=1:a=0",
+             "-c:v", "libx264", str(source)], check=True,
+        )
+        self.service.set_scene_video("a", self.storyboard_id, self.media_id, source)
+        board = self.service.update_scene("a", self.storyboard_id, self.media_id, video_out=2.0)
+        scene_id = board["scenes"][1]["id"]
+        self.assertTrue(sb.flows_from_previous(board, 1))
+        system_prompt = self.root / "prompt.txt"
+        system_prompt.write_text("Write an H3 prompt.", encoding="utf-8")
+        self.handlers.services = replace(
+            self.handlers.services, enhance_prompt=partial(
+                h3_writer.enhance_h3_prompt, runtime=SimpleNamespace(prompt_system_path=system_prompt),
+            ),
+        )
+
+        def assert_green_frame(path):
+            with Image.open(path) as image:
+                red, green, blue = image.getpixel((0, 0))
+            self.assertGreater(green, 200)
+            self.assertLess(max(red, blue), 30)
+
+        with patch.object(h3_writer.gemini, "Session") as session:
+            client = session.return_value.__enter__.return_value
+            client.file_part.side_effect = lambda path: {"frames": probe(path, "stream=nb_read_frames")}
+            client.generate.return_value = {"candidates": [{"content": {"parts": [{"text": "Gemini rewrite"}]}}]}
+            self.handlers.enhance("a", self.storyboard_id, scene_id, {
+                "gemini_api_key": "test-key", "gemini_prompt_model": DEFAULT_GEMINI_PROMPT_MODEL,
+            })
+            parts = client.generate.call_args.args[1]
+            self.assertIn("continues directly", parts[0]["text"])
+            self.assertIn("preceding storyboard scene's video", parts[1]["text"])
+            self.assertEqual(parts[2], {"frames": "48"})
+
+        encode_image = h3_writer.openai_compatible.image_part
+
+        def image_part(path):
+            assert_green_frame(path)
+            return encode_image(path)
+
+        with (
+            patch.object(h3_writer.openai_compatible, "complete", return_value="OpenAI rewrite") as complete,
+            patch.object(h3_writer.openai_compatible, "image_part", side_effect=image_part) as image,
+        ):
+            self.handlers.enhance("a", self.storyboard_id, scene_id, {
+                "prompt_writer_backend": "OpenAI-compatible", "openai_api_key": "test-key",
+            })
+            parts = complete.call_args.args[3]
+            self.assertIn("continues directly", parts[0]["text"])
+            self.assertIn("final frame of the preceding storyboard scene", parts[1]["text"])
+            self.assertEqual(parts[2]["type"], "image_url")
+            self.assertFalse(image.call_args.args[0].exists())
+
+        def rewrite_local(**kwargs):
+            assert_green_frame(kwargs["first_frame"])
+            self.assertEqual(kwargs["task"], "i2av")
+            self.assertIn("continues directly", kwargs["prompt"])
+            return "Local rewrite", "Enhanced"
+
+        with patch.object(h3_writer, "rewrite_local_h3_prompt", side_effect=rewrite_local):
+            self.handlers.enhance("a", self.storyboard_id, scene_id, {"prompt_writer_backend": "Local MiniMax-H3 8B"})
+        board = self.service.load("a", self.storyboard_id)
+        self.assertIsNone(board["scenes"][0]["in_use"])
+        self.assertEqual(board["scenes"][1]["prompt"], "Local rewrite")
 
     def fake_take(self, values, graph, outputs):
         self.graphs.append(graph)

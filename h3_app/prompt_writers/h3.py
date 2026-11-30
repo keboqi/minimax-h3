@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -57,6 +58,7 @@ def _enhance_h3_prompt_with_gemini(
     image_frames: int = DEFAULT_IMAGE_FRAMES,
     *,
     runtime: RuntimeConfig,
+    continuation_media: Path | None = None,
 ) -> tuple[str, str]:
     """Generate or enhance an H3 prompt from the active text and media inputs."""
     try:
@@ -82,6 +84,8 @@ def _enhance_h3_prompt_with_gemini(
             (ref_video_1, ref_video_2, ref_video_3),
             (ref_audio_1, ref_audio_2, ref_audio_3),
         )
+        if continuation_media is not None:
+            media.append(("the preceding storyboard scene's video (continuation context)", continuation_media))
         rough_prompt = str(prompt or "").strip()
         if not rough_prompt and not media:
             raise H3Error("Enter a prompt or upload media before enhancing.")
@@ -158,6 +162,7 @@ def _enhance_h3_prompt_with_openai(
     openai_base_url: str | None = None,
     *,
     runtime: RuntimeConfig,
+    continuation_media: Path | None = None,
 ) -> tuple[str, str]:
     """Generate or enhance an H3 prompt through an OpenAI-compatible chat API."""
     try:
@@ -182,6 +187,8 @@ def _enhance_h3_prompt_with_openai(
             (ref_video_1, ref_video_2, ref_video_3),
             (ref_audio_1, ref_audio_2, ref_audio_3),
         )
+        if continuation_media is not None:
+            media.append(("the final frame of the preceding storyboard scene (continuation context)", continuation_media))
         rough_prompt = str(prompt or "").strip()
         if not rough_prompt and not media:
             raise H3Error("Enter a prompt or upload an image before enhancing.")
@@ -312,6 +319,8 @@ def enhance_h3_prompt(
     openai_base_url: str | None = None,
     *,
     runtime: RuntimeConfig,
+    continuation_context: str = "",
+    continuation_media: Path | None = None,
 ) -> tuple[str, str]:
     """Dispatch H3 prompt enhancement to the selected prompt-writer backend."""
     original_prompt = str(prompt or "")
@@ -339,15 +348,18 @@ def enhance_h3_prompt(
         )
     except H3Error as exc:
         return original_prompt, f"Prompt enhancement failed: {exc}"
-    if voice_context:
-        prompt = voice_context + "\n\nUser prompt:\n" + original_prompt
+    context = "\n\n".join(filter(None, (voice_context, continuation_context)))
+    if context:
+        prompt = context + "\n\nUser prompt:\n" + original_prompt
 
     def finish(result):
-        enhanced, status = result
-        if not voice_context:
+        if not context:
             return result
+        enhanced, status = result
         if enhanced == prompt or "failed" in status.lower():
             return original_prompt, status
+        if not voice_context:
+            return result
         actual_tags = set(re.findall(r"<Audio\s+(\d+)>", enhanced, flags=re.IGNORECASE))
         if required_tags - actual_tags or actual_tags - allowed_tags:
             return original_prompt, (
@@ -386,6 +398,7 @@ def enhance_h3_prompt(
                 result_format,
                 image_frames,
                 runtime=runtime,
+                continuation_media=continuation_media,
             )
         )
     if backend == "OpenAI-compatible":
@@ -419,6 +432,7 @@ def enhance_h3_prompt(
                 openai_model,
                 openai_base_url,
                 runtime=runtime,
+                continuation_media=continuation_media,
             )
         )
     if backend != "Local MiniMax-H3 8B":
@@ -438,6 +452,12 @@ def enhance_h3_prompt(
                 "The local 8B writer was trained for whole-second durations; "
                 "choose an integer duration from 4 to 15 seconds."
             )
+        if continuation_context and mode in {"Text to video", "First / last frame"}:
+            if continuation_media is not None:
+                first_image = continuation_media
+                mode = "First / last frame"
+            elif first_image is None and last_image is None:
+                mode = "Text to video"
         task = local_prompt_task(mode, first_image, last_image)
         resolution = local_prompt_resolution(width, height, task)
         return finish(

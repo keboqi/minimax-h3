@@ -6,6 +6,8 @@ import json
 import logging
 import random
 import struct
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from time import monotonic
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +22,7 @@ from h3_app.generation.construct_graph import StoryboardGraph
 from h3_app.jobs import CURRENT_JOB, JobCancelled
 from h3_app.llm import decisions, gemini
 from h3_app.staging import stage_file
-from h3_app.storyboard import subtitles
+from h3_app.storyboard import clip, subtitles
 from h3_app.storyboard.text import parse_scenes
 from h3_app.storyboard.writer import rewrite_story
 from h3_ui.job_admission import require_owner
@@ -92,6 +94,38 @@ def latent_prefix_frames(path: Path) -> int:
     return int(header.get("__metadata__", {}).get("h3_prefix_frames", 0))
 
 
+def _continuation_writer_inputs(board, index, backend, directory: Path) -> dict[str, Any]:
+    previous = board["scenes"][index - 1]
+    take = sb.active_take(board, previous)
+    video = Path(take["video"]) if take and take.get("video") else None
+    if sb.is_media(previous) and (
+        not video or not video.is_file() or take["inputs"] != sb.scene_inputs(board, index - 1)
+    ):
+        source = previous.get("video")
+        video = None
+        if source and Path(source).is_file():
+            start, end = sb.video_range(previous)
+            width, height = sb.canvas(board["profile"])
+            video = clip.conform(
+                source, directory / "previous-scene.mp4", start=start, end=end,
+                fit=previous.get("fit", sb.RESIZE), width=width, height=height,
+                has_audio=bool((previous.get("video_info") or {}).get("audio")),
+            )
+
+    context = (
+        "This storyboard scene continues directly from the preceding scene through an inherited opening overlap. "
+        "Carry forward the subjects, positions, camera, and ongoing action at the preceding scene's ending. "
+        "Then develop the new action requested below. Do not replay the preceding scene or add a cut at the join. "
+        "The preceding scene is context for the rewrite only. Do not assign it a generation reference label."
+    )
+    media = None
+    if video and video.is_file():
+        media = video if backend == "Gemini" else clip.still(video, None, directory / "previous-scene.jpg")
+    elif previous.get("prompt", "").strip():
+        context += "\n\nPreceding scene's written prompt (no video available):\n" + previous["prompt"].strip()
+    return {"continuation_context": context, "continuation_media": media}
+
+
 class StoryboardHandlers(StoryboardApiHandlers):
     def __init__(self, services: StoryboardServices):
         self.services = services
@@ -147,19 +181,26 @@ class StoryboardHandlers(StoryboardApiHandlers):
         # The MiniMax H3 tab's choices win; the page's fill what it left blank.
         for chosen in (writer or {}, self.settings.get(owner, {}).get("writer") or {}):
             settings.update({name: value for name, value in chosen.items() if value not in (None, "")})
-        prompt, status = self.services.enhance_prompt(
-            prompt=values["prompt"], backend=settings["prompt_writer_backend"],
-            local_base_model=settings["local_prompt_base_model"],
-            local_max_new_tokens=settings["local_prompt_max_tokens"],
-            local_temperature=settings["local_prompt_temperature"], local_top_p=settings["local_prompt_top_p"],
-            local_greedy=settings["local_prompt_greedy"], local_seed=settings["local_prompt_seed"],
-            gemini_model=settings["gemini_prompt_model"], gemini_api_key=settings["gemini_api_key"],
-            openai_api_key=settings["openai_api_key"], mode=values["mode"],
-            first_image=values["first_image"], last_image=values["last_image"],
-            **{key: values[key] for key in REFERENCE_FIELDS},
-            duration=values["duration"], width=values["width"], height=values["height"],
-            openai_model=settings["openai_model"], openai_base_url=settings["openai_base_url"],
-        )
+        backend = settings["prompt_writer_backend"]
+        with ExitStack() as stack:
+            continuation = {}
+            if sb.flows_from_previous(board, index):
+                directory = Path(stack.enter_context(TemporaryDirectory(prefix="storyboard-rewrite-")))
+                continuation = _continuation_writer_inputs(board, index, backend, directory)
+            prompt, status = self.services.enhance_prompt(
+                prompt=values["prompt"], backend=backend,
+                local_base_model=settings["local_prompt_base_model"],
+                local_max_new_tokens=settings["local_prompt_max_tokens"],
+                local_temperature=settings["local_prompt_temperature"], local_top_p=settings["local_prompt_top_p"],
+                local_greedy=settings["local_prompt_greedy"], local_seed=settings["local_prompt_seed"],
+                gemini_model=settings["gemini_prompt_model"], gemini_api_key=settings["gemini_api_key"],
+                openai_api_key=settings["openai_api_key"], mode=values["mode"],
+                first_image=values["first_image"], last_image=values["last_image"],
+                **{key: values[key] for key in REFERENCE_FIELDS},
+                duration=values["duration"], width=values["width"], height=values["height"],
+                openai_model=settings["openai_model"], openai_base_url=settings["openai_base_url"],
+                **continuation,
+            )
         # The writer reports failures in its status and hands back the original prompt.
         if "failed" in str(status).lower() or not str(prompt).strip():
             raise H3Error(f"Prompt unchanged. {status or 'The prompt writer returned nothing.'}")
