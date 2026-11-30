@@ -230,13 +230,12 @@ cd minimax-h3
 bash run_h3.sh
 ```
 
-The launcher reuses an active Python 3.12 environment. On hosts whose default
-Python has another version (including Lightning/Conda environments on Python
-3.14), it uses `uv` to provision an isolated Python 3.12 environment at `h3/.venv`
-and reuses it on later launches. Missing `uv` is bootstrapped into `h3/.bootstrap`.
-Setup, ComfyUI, and Gradio use that interpreter; the host Conda environment is
-left intact. Direct `setup_h3.py` invocations require Python 3.12 and fail early
-with a launcher hint if the interpreter is incompatible.
+The launcher reuses an active Python 3.12 environment. If the host Python is
+marked externally managed (as on Ubuntu) or uses another version, the launcher
+provisions Python 3.12 at `h3/.venv` and reuses it on later launches. On Linux
+it can bootstrap a missing `uv` into `h3/.bootstrap` without system pip.
+Setup, ComfyUI, and Gradio all use the selected interpreter. Run
+`setup_h3.py` directly from a writable Python 3.12 environment.
 
 Video saving opens an actual encoder session before choosing NVENC. GPUs without
 NVENC, including [H100/H200](https://docs.nvidia.com/dynamo/v1.4.0/multimodal/video-decode-gpu-requirements),

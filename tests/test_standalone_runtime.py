@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import NamedTuple
 import unittest
 from unittest.mock import patch
@@ -24,6 +25,7 @@ class StandaloneRuntimeTests(unittest.TestCase):
     def test_active_python312_is_reused_without_installing_anything(self):
         with (
             patch.object(runtime.sys, "version_info", Version(3, 12)),
+            patch.object(runtime, "externally_managed_python", return_value=False),
             patch.object(runtime, "run") as run,
             TemporaryDirectory() as directory,
         ):
@@ -79,27 +81,38 @@ class StandaloneRuntimeTests(unittest.TestCase):
             self.assertEqual(valuable.read_text(), "existing installation")
             run.assert_not_called()
 
-    def test_missing_uv_bootstraps_into_local_cache(self):
+    def test_system_python312_without_uv_bootstraps_without_pip(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            cached = root / ".bootstrap/uv" / ("uv.exe" if os.name == "nt" else "uv")
+            stdlib = Path(directory)
+            (stdlib / "EXTERNALLY-MANAGED").touch()
+            root = stdlib / "h3"
+            cached = root / ".bootstrap/uv/uv"
 
-            def install(*args):
-                if "pip" in args:
+            def install(*args, env=None):
+                if args[0] == "sh":
+                    self.assertEqual(args[1].read_bytes(), b"fixture installer")
+                    self.assertEqual(env["UV_UNMANAGED_INSTALL"], str(cached.parent))
                     cached.parent.mkdir(parents=True)
                     cached.touch()
 
             with (
-                patch.object(runtime.sys, "version_info", Version(3, 14)),
+                patch.object(runtime.sys, "version_info", Version(3, 12)),
+                patch.object(runtime.sys, "prefix", sys.base_prefix),
+                patch.object(runtime.sysconfig, "get_path", return_value=str(stdlib)),
+                patch.object(runtime, "os", SimpleNamespace(name="posix", environ=os.environ)),
                 patch.object(runtime.shutil, "which", return_value=None),
                 patch.object(runtime, "python_version", return_value="3.12"),
+                patch.object(runtime, "urlopen", return_value=io.BytesIO(b"fixture installer")) as download,
                 patch.object(runtime, "run", side_effect=install) as run,
                 contextlib.redirect_stderr(io.StringIO()),
             ):
-                runtime.ensure_python312(root)
-                run.assert_any_call(sys.executable, "-m", "pip", "install", "--upgrade",
-                                    "--target", root / ".bootstrap", "uv>=0.8")
-                run.assert_any_call(str(cached), "venv", "--python", "3.12", "--seed", root / ".venv")
+                selected = runtime.ensure_python312(root)
+                self.assertEqual(selected, root / ".venv/bin/python3")
+                download.assert_called_once_with("https://astral.sh/uv/install.sh", timeout=60)
+                self.assertEqual(run.call_count, 2)
+                run.assert_called_with(str(cached), "venv", "--python", "3.12", "--seed", root / ".venv")
+                self.assertEqual(runtime.ensure_uv(root), str(cached))
+                self.assertEqual(run.call_count, 2)
 
     def test_failed_python_probe_is_unusable(self):
         for error in (OSError(), subprocess.TimeoutExpired("python", 15)):

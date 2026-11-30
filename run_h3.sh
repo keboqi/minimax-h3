@@ -417,6 +417,9 @@ command -v "$PYTHON_BIN" >/dev/null 2>&1 || die "python3 is required"
 ensure_repo_integrity
 [[ -f "$SCRIPT_DIR/h3_runtime.py" ]] || die "Missing h3_runtime.py; update the repository"
 PYTHON_BIN="$("$PYTHON_BIN" "$SCRIPT_DIR/h3_runtime.py" --install-dir "$INSTALL_DIR")"
+if [[ -x "$INSTALL_DIR/.bootstrap/uv/uv" ]] && ! command -v uv >/dev/null 2>&1; then
+  export PATH="$INSTALL_DIR/.bootstrap/uv:$PATH"
+fi
 # Keep setup, pip subprocesses, ComfyUI and Gradio on the same interpreter.
 if [[ "$PYTHON_BIN" == */.venv/bin/python3 ]]; then
   export VIRTUAL_ENV="$(dirname -- "$(dirname -- "$PYTHON_BIN")")"

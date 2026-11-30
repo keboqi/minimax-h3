@@ -8,6 +8,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
+from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 
 
 def python_version(executable: Path) -> str | None:
@@ -21,13 +24,44 @@ def python_version(executable: Path) -> str | None:
         return None
 
 
-def run(*args: str | Path) -> None:
+def run(*args: str | Path, env: dict[str, str] | None = None) -> None:
     # stdout contains only the selected interpreter for the Bash launcher.
-    subprocess.run([str(arg) for arg in args], check=True, stdout=sys.stderr)
+    subprocess.run([str(arg) for arg in args], check=True, stdout=sys.stderr, env=env)
+
+
+def externally_managed_python() -> bool:
+    return (
+        sys.prefix == sys.base_prefix
+        and (Path(sysconfig.get_path("stdlib")) / "EXTERNALLY-MANAGED").is_file()
+    )
+
+
+def ensure_uv(install_dir: Path) -> str:
+    uv = shutil.which("uv")
+    if uv:
+        return uv
+
+    bootstrap = install_dir / ".bootstrap"
+    cached_uv = bootstrap / "uv" / ("uv.exe" if os.name == "nt" else "uv")
+    if not cached_uv.is_file():
+        bootstrap.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            run(sys.executable, "-m", "pip", "install", "--upgrade", "--target", bootstrap, "uv>=0.8")
+        else:
+            print("[h3-run] Installing uv into the local bootstrap cache", file=sys.stderr)
+            with TemporaryDirectory(dir=bootstrap) as directory:
+                installer = Path(directory) / "install.sh"
+                with urlopen("https://astral.sh/uv/install.sh", timeout=60) as response:
+                    with installer.open("wb") as output:
+                        shutil.copyfileobj(response, output)
+                run("sh", installer, env={**os.environ, "UV_UNMANAGED_INSTALL": str(cached_uv.parent)})
+    if not cached_uv.is_file():
+        raise RuntimeError("uv bootstrap did not produce an executable; install uv and rerun.")
+    return str(cached_uv)
 
 
 def ensure_python312(install_dir: Path) -> Path:
-    if sys.version_info[:2] == (3, 12):
+    if sys.version_info[:2] == (3, 12) and not externally_managed_python():
         return Path(sys.executable)
 
     environment = install_dir / ".venv"
@@ -42,19 +76,9 @@ def ensure_python312(install_dir: Path) -> Path:
         return python
 
     install_dir.mkdir(parents=True, exist_ok=True)
-    uv = shutil.which("uv")
-    if not uv:
-        bootstrap = install_dir / ".bootstrap"
-        cached_uv = bootstrap / "uv" / ("uv.exe" if os.name == "nt" else "uv")
-        if not cached_uv.is_file():
-            run(sys.executable, "-m", "pip", "install", "--upgrade", "--target", bootstrap, "uv>=0.8")
-        if not cached_uv.is_file():
-            raise RuntimeError("uv bootstrap did not produce an executable; install uv and rerun.")
-        uv = str(cached_uv)
-
+    uv = ensure_uv(install_dir)
     print(
-        f"[h3-run] Python {sys.version_info.major}.{sys.version_info.minor} is incompatible "
-        f"with the pinned GPU wheels; creating Python 3.12 environment at {environment}",
+        f"[h3-run] Creating a local Python 3.12 environment at {environment}",
         file=sys.stderr,
     )
     run(uv, "venv", "--python", "3.12", "--seed", environment)
