@@ -49,6 +49,7 @@ def enhance_moss_image_prompt(
             f"TARGET CANVAS: {int(width)}x{int(height)}\n"
             f"DELIVERABLE: {rewrite_mode}\nUSER REQUEST:\n{request}"
         ),
+        json_output=True,
     )
     if status.startswith("Prompt enhancement failed:"):
         return reply, status

@@ -29,6 +29,69 @@ from h3_prompt_rewriter import task_for_inputs as local_prompt_task
 from . import common
 
 
+_INJECTED_CONTEXT_SEPARATOR = "\n\nUser prompt:\n"
+
+
+def _split_writer_context(prompt: str) -> tuple[str, str]:
+    """Separate application-supplied context (voice slots, continuation) from untrusted user text."""
+    text = str(prompt or "")
+    if _INJECTED_CONTEXT_SEPARATOR in text:
+        prefix, user_part = text.split(_INJECTED_CONTEXT_SEPARATOR, 1)
+        if prefix.strip():
+            return prefix.strip(), user_part.strip()
+    return "", text.strip()
+
+
+def _prepare_h3_hosted_request(
+    *,
+    prompt: str,
+    mode: str,
+    first_image: Any,
+    last_image: Any,
+    ref_images: tuple[Any, ...],
+    ref_videos: tuple[Any, ...],
+    ref_audios: tuple[Any, ...],
+    duration: float,
+    width: int,
+    height: int,
+    result_format: str,
+    image_frames: int,
+    runtime: RuntimeConfig,
+    continuation_media: Path | None,
+    continuation_label: str,
+    empty_input_error: str,
+    empty_fallback: str,
+) -> tuple[str, list[tuple[str, Path]], str]:
+    system_prompt = common.read_h3_system_prompt(runtime.prompt_system_path, mode=mode)
+    media = common.active_prompt_media(
+        mode, first_image, last_image, ref_images, ref_videos, ref_audios,
+    )
+    if continuation_media is not None:
+        media.append((continuation_label, continuation_media))
+    writer_context, rough_prompt = _split_writer_context(prompt)
+    if not rough_prompt and not media:
+        raise H3Error(empty_input_error)
+
+    normalized_result = normalize_result_format(result_format)
+    timing_request = (
+        f"Requested image frames: {validate_image_frame_count(image_frames)}"
+        if normalized_result == "Image"
+        else f"Requested duration: {float(duration):.2f} seconds"
+    )
+    header_lines = [
+        "Create the final MiniMax H3 prompt from the following user request.",
+        f"UI mode: {mode}",
+        f"Result format: {normalized_result}",
+        timing_request,
+    ]
+    if normalized_result != "Audio":
+        header_lines.append(f"Requested output: {int(width)}x{int(height)}")
+    if writer_context:
+        header_lines.append(f"Writer context:\n{writer_context}")
+    header_lines.append(f"User text:\n{rough_prompt or empty_fallback}")
+    return system_prompt, media, "\n".join(header_lines)
+
+
 def _enhance_h3_prompt_with_gemini(
     prompt: str,
     model: str,
@@ -65,50 +128,29 @@ def _enhance_h3_prompt_with_gemini(
         if model not in GEMINI_PROMPT_MODELS:
             raise H3Error(f"Unsupported Gemini prompt model: {model}")
         key = gemini.api_key(temporary_api_key)
-        system_prompt = common.read_system_prompt(runtime.prompt_system_path, "MiniMax H3")
-        media = common.active_prompt_media(
-            mode,
-            first_image,
-            last_image,
-            (
-                ref_image_1,
-                ref_image_2,
-                ref_image_3,
-                ref_image_4,
-                ref_image_5,
-                ref_image_6,
-                ref_image_7,
-                ref_image_8,
-                ref_image_9,
+        system_prompt, media, request_text = _prepare_h3_hosted_request(
+            prompt=prompt,
+            mode=mode,
+            first_image=first_image,
+            last_image=last_image,
+            ref_images=(
+                ref_image_1, ref_image_2, ref_image_3, ref_image_4, ref_image_5,
+                ref_image_6, ref_image_7, ref_image_8, ref_image_9,
             ),
-            (ref_video_1, ref_video_2, ref_video_3),
-            (ref_audio_1, ref_audio_2, ref_audio_3),
+            ref_videos=(ref_video_1, ref_video_2, ref_video_3),
+            ref_audios=(ref_audio_1, ref_audio_2, ref_audio_3),
+            duration=duration,
+            width=width,
+            height=height,
+            result_format=result_format,
+            image_frames=image_frames,
+            runtime=runtime,
+            continuation_media=continuation_media,
+            continuation_label="the preceding storyboard scene's video (continuation context)",
+            empty_input_error="Enter a prompt or upload media before enhancing.",
+            empty_fallback="(No text supplied; infer only from the media.)",
         )
-        if continuation_media is not None:
-            media.append(("the preceding storyboard scene's video (continuation context)", continuation_media))
-        rough_prompt = str(prompt or "").strip()
-        if not rough_prompt and not media:
-            raise H3Error("Enter a prompt or upload media before enhancing.")
-
-        normalized_result = normalize_result_format(result_format)
-        timing_request = (
-            f"Requested image frames: {validate_image_frame_count(image_frames)}"
-            if normalized_result == "Image"
-            else f"Requested duration: {float(duration):.2f} seconds"
-        )
-        requested_width = 32 if normalized_result == "Audio" else int(width)
-        requested_height = 32 if normalized_result == "Audio" else int(height)
-        parts: list[dict[str, Any]] = [
-            {
-                "text": (
-                    "Create the final MiniMax H3 prompt from the following user request.\n"
-                    f"UI mode: {mode}\nResult format: {normalized_result}\n"
-                    f"{timing_request}\n"
-                    f"Requested output: {requested_width}x{requested_height}\n"
-                    f"User text:\n{rough_prompt or '(No text supplied; infer only from the media.)'}"
-                )
-            }
-        ]
+        parts: list[dict[str, Any]] = [{"text": request_text}]
         with gemini.Session(key) as session:
             for label, path in media:
                 parts.append({"text": f"The next uploaded file is {label}."})
@@ -168,31 +210,28 @@ def _enhance_h3_prompt_with_openai(
     try:
         openai_model = openai_compatible.model(openai_model)
         key = openai_compatible.api_key(temporary_api_key, openai_base_url)
-        system_prompt = common.read_system_prompt(runtime.prompt_system_path, "MiniMax H3")
-        media = common.active_prompt_media(
-            mode,
-            first_image,
-            last_image,
-            (
-                ref_image_1,
-                ref_image_2,
-                ref_image_3,
-                ref_image_4,
-                ref_image_5,
-                ref_image_6,
-                ref_image_7,
-                ref_image_8,
-                ref_image_9,
+        system_prompt, media, request_text = _prepare_h3_hosted_request(
+            prompt=prompt,
+            mode=mode,
+            first_image=first_image,
+            last_image=last_image,
+            ref_images=(
+                ref_image_1, ref_image_2, ref_image_3, ref_image_4, ref_image_5,
+                ref_image_6, ref_image_7, ref_image_8, ref_image_9,
             ),
-            (ref_video_1, ref_video_2, ref_video_3),
-            (ref_audio_1, ref_audio_2, ref_audio_3),
+            ref_videos=(ref_video_1, ref_video_2, ref_video_3),
+            ref_audios=(ref_audio_1, ref_audio_2, ref_audio_3),
+            duration=duration,
+            width=width,
+            height=height,
+            result_format=result_format,
+            image_frames=image_frames,
+            runtime=runtime,
+            continuation_media=continuation_media,
+            continuation_label="the final frame of the preceding storyboard scene (continuation context)",
+            empty_input_error="Enter a prompt or upload an image before enhancing.",
+            empty_fallback="(No text supplied; infer only from the images.)",
         )
-        if continuation_media is not None:
-            media.append(("the final frame of the preceding storyboard scene (continuation context)", continuation_media))
-        rough_prompt = str(prompt or "").strip()
-        if not rough_prompt and not media:
-            raise H3Error("Enter a prompt or upload an image before enhancing.")
-
         unsupported = [label for label, path in media if not openai_compatible.is_image(path)]
         if unsupported:
             raise H3Error(
@@ -201,27 +240,7 @@ def _enhance_h3_prompt_with_openai(
                 + ", ".join(unsupported)
                 + ")."
             )
-
-        normalized_result = normalize_result_format(result_format)
-        timing_request = (
-            f"Requested image frames: {validate_image_frame_count(image_frames)}"
-            if normalized_result == "Image"
-            else f"Requested duration: {float(duration):.2f} seconds"
-        )
-        requested_width = 32 if normalized_result == "Audio" else int(width)
-        requested_height = 32 if normalized_result == "Audio" else int(height)
-        content: list[dict[str, Any]] = [
-            {
-                "type": "text",
-                "text": (
-                    "Create the final MiniMax H3 prompt from the following user request.\n"
-                    f"UI mode: {mode}\nResult format: {normalized_result}\n"
-                    f"{timing_request}\n"
-                    f"Requested output: {requested_width}x{requested_height}\n"
-                    f"User text:\n{rough_prompt or '(No text supplied; infer only from the images.)'}"
-                ),
-            }
-        ]
+        content: list[dict[str, Any]] = [{"type": "text", "text": request_text}]
         for label, path in media:
             content.extend(
                 (

@@ -25,12 +25,12 @@ from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.llm import decisions, gemini, media_type, repair_json, strip_code_fence
-from h3_app.prompt_writers.common import read_system_prompt
+from h3_app.prompt_writers.common import read_h3_system_prompt
 
 VALID_AREAS = frozenset({"prompt", "visual", "motion", "audio", "reference", "timing", "advice"})
 VALID_SEVERITIES = frozenset({"major", "minor"})
 
-TAKE_REVIEW_INSTRUCTIONS = """Take review and prompt fine-tuning task (overrides Section 31 output packaging):
+TAKE_REVIEW_INSTRUCTIONS = """Take review and prompt fine-tuning task:
 You are reviewing an ALREADY-GENERATED MiniMax H3 video take (including its synchronized audio track)
 against the generation prompt, any attached reference media (first/last frames, reference pictures,
 reference videos, reference audios / voice-timbre clips), and optional user advice.
@@ -522,7 +522,9 @@ def review_take_with_gemini(
         raise H3Error(f"{take_input.take_path.name} is not a video file.")
 
     key = gemini.api_key(api_key)
-    guidelines = read_system_prompt(runtime.prompt_system_path, "MiniMax H3")
+    guidelines = read_h3_system_prompt(
+        runtime.prompt_system_path, mode=take_input.mode, include_output_packaging=False
+    )
     system_prompt = guidelines + "\n\n" + TAKE_REVIEW_INSTRUCTIONS
 
     attached_refs = [

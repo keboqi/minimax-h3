@@ -188,6 +188,27 @@ def drama3_writer_context(
     return allowed, "\n".join(parts)
 
 
+_DRAMA3_ADVANCED_BLOCK_RE = re.compile(
+    r"<!--\s*DRAMA3_ADVANCED_START\s*-->.*?<!--\s*DRAMA3_ADVANCED_END\s*-->\s*",
+    re.DOTALL,
+)
+_DRAMA3_ADVANCED_TAG_RE = re.compile(r"<!--\s*DRAMA3_ADVANCED_(?:START|END)\s*-->\n?")
+
+
+def read_drama3_system_prompt(
+    system_path: Path, *, script_mode: str = DRAMA3_SCRIPT_BASIC
+) -> str:
+    """Read ``prompt_drama3.txt``, omitting Advanced XML staging rules & examples in Basic mode."""
+    raw = common.read_system_prompt(system_path, "Drama 3")
+    if "<!-- DRAMA3_ADVANCED_START -->" not in raw:
+        return raw
+    if str(script_mode or "").strip().startswith("Advanced"):
+        cleaned = _DRAMA3_ADVANCED_TAG_RE.sub("", raw)
+    else:
+        cleaned = _DRAMA3_ADVANCED_BLOCK_RE.sub("", raw)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
 def drama3_full_prompt(
     text: str,
     voices: Iterable[tuple[int, str]] = (),
@@ -210,7 +231,9 @@ def drama3_full_prompt(
         sound_context=sound_context,
         text=original,
     )
-    system_prompt = runtime.prompt_systems["Drama 3"].read_text(encoding="utf-8").strip()
+    system_prompt = read_drama3_system_prompt(
+        runtime.prompt_systems["Drama 3"], script_mode=script_mode
+    )
     # Same wording as the built-in request, so pasted replies follow the same contract.
     request = (f"Create the final Drama 3 prompt from the following user input.\n"
                f"{context}\nUser text:\n{original}")
@@ -518,22 +541,33 @@ def enhance_drama3_text(
                 prompt=request_text, model=model, temporary_api_key=temporary_api_key,
                 target="Drama 3 guided", system_path=system_path, backend=backend,
                 openai_api_key=openai_api_key, openai_model=openai_model, openai_base_url=openai_base_url,
-                media_values=(), context="", request_text=request_text),
+                media_values=(), context="", request_text=request_text, json_output=True),
             model_label=openai_model if backend == "OpenAI-compatible" else model,
             max_batch_lines=max_batch_lines, smart=workflow == DRAMA3_WORKFLOW_SMART, smart_budget=smart_budget)
     else:
+        drama3_path = Path(runtime.prompt_systems["Drama 3"])
+        try:
+            drama3_system = (
+                read_drama3_system_prompt(drama3_path, script_mode=script_mode)
+                if drama3_path.is_file()
+                else None
+            )
+        except H3Error:
+            drama3_system = None
         script, status = common.write_prompt(
             prompt=original,
             model=model,
             temporary_api_key=temporary_api_key,
             target="Drama 3",
-            system_path=runtime.prompt_systems["Drama 3"],
+            system_path=drama3_path,
             backend=backend,
             openai_api_key=openai_api_key,
             openai_model=openai_model,
             openai_base_url=openai_base_url,
             media_values=(),
             context=context,
+            json_output=True,
+            system_prompt_override=drama3_system,
         )
     if status.startswith(DRAMA3_PROMPT_FAILED):
         return result(original, status)

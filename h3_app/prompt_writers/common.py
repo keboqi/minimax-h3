@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Iterable
 
 import requests
@@ -70,13 +71,101 @@ def active_prompt_media(
     return media
 
 
+_SYSTEM_PROMPT_CACHE: dict[Path, tuple[int, int, str]] = {}
+
+
 def read_system_prompt(system_path: Path, target: str) -> str:
     if not system_path.is_file():
         raise H3Error(f"Missing {target} system prompt: {system_path}")
-    system_prompt = system_path.read_text(encoding="utf-8").strip()
+    resolved = system_path.resolve()
+    stat = resolved.stat()
+    cached = _SYSTEM_PROMPT_CACHE.get(resolved)
+    if cached is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size):
+        system_prompt = cached[2]
+    else:
+        system_prompt = resolved.read_text(encoding="utf-8").strip()
+        if system_prompt:
+            _SYSTEM_PROMPT_CACHE[resolved] = (stat.st_mtime_ns, stat.st_size, system_prompt)
     if not system_prompt:
         raise H3Error(f"{target} system prompt is empty.")
     return system_prompt
+
+
+_H3_SECTION_RE = re.compile(
+    r"<!--\s*H3_SECTION:\s*([A-Z0-9_]+)_START\s*-->\s*(.*?)\s*<!--\s*H3_SECTION:\s*\1_END\s*-->",
+    re.DOTALL,
+)
+
+
+def read_h3_system_prompt(
+    system_path: Path,
+    *,
+    mode: str | None = None,
+    include_output_packaging: bool = True,
+) -> str:
+    """Read ``prompts/prompt.txt`` and return only the sections relevant to ``mode`` and task.
+
+    Custom plain-text prompt files without ``<!-- H3_SECTION: ... -->`` markers are returned
+    unchanged so user-customized guidelines and test fixtures continue to work as-is.
+    """
+    raw = read_system_prompt(system_path, "MiniMax H3")
+    if "<!-- H3_SECTION:" not in raw:
+        return raw
+    sections = {match.group(1): match.group(2).strip() for match in _H3_SECTION_RE.finditer(raw)}
+    if "CORE" not in sections:
+        return re.sub(r"<!--\s*H3_SECTION:[^>]*-->\s*", "", raw).strip()
+
+    normalized_mode = str(mode or "").strip()
+    selected = ["CORE"]
+    if normalized_mode == "Text to video":
+        if include_output_packaging:
+            selected.append("OUTPUT_RAW")
+        selected.append("EXAMPLES_T2VA")
+    elif normalized_mode == "First / last frame":
+        selected.append("BASE_MODE")
+        if include_output_packaging:
+            selected.append("OUTPUT_RAW")
+        selected.append("EXAMPLES_FL2VA")
+    elif normalized_mode == "Reference media":
+        selected.append("REF2VA")
+        if include_output_packaging:
+            selected.append("OUTPUT_RAW")
+        selected.append("EXAMPLES_REF2VA")
+    else:
+        selected.extend(("BASE_MODE", "REF2VA"))
+        if include_output_packaging:
+            selected.append("OUTPUT_RAW")
+        selected.extend(("EXAMPLES_T2VA", "EXAMPLES_FL2VA", "EXAMPLES_REF2VA"))
+
+    return "\n\n---\n\n".join(sections[key] for key in selected if sections.get(key))
+
+
+def _format_user_request(
+    target: str,
+    rough_prompt: str,
+    context: str,
+    request_text: str | None,
+    *,
+    empty_fallback: str = "(No text supplied; infer only from the images.)",
+) -> str:
+    extra_context = str(context or "").strip()
+    if request_text is not None:
+        return f"{request_text}\n\n{extra_context}" if extra_context else request_text
+    context_block = f"{context}\n" if context else ""
+    return (
+        f"Create the final {target} prompt from the following user input.\n"
+        f"{context_block}User text:\n"
+        f"{rough_prompt or empty_fallback}"
+    )
+
+
+def _media_noun(path: Path) -> str:
+    mime = media_type(Path(path))
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("audio/"):
+        return "audio"
+    return "image"
 
 
 def media_paths(media_values: Iterable[tuple[str, Any]]) -> list[tuple[str, Path]]:
@@ -102,13 +191,16 @@ def write_prompt(
     openai_api_key: str = "",
     openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
     openai_base_url: str | None = None,
-    temperature: float = 0.6,
+    temperature: float | None = None,
     request_text: str | None = None,
+    json_output: bool = False,
+    system_prompt_override: str | None = None,
 ) -> tuple[str, str]:
-    """Generate a model-specific prompt from text and optional image inputs.
+    """Generate a model-specific prompt from text and optional media inputs.
 
     ``request_text`` replaces the generic wrapper when a writer prompt expects
-    the request in its own format, such as FLUX 3's TARGET CANVAS line.
+    the request in its own format, such as FLUX 3's TARGET CANVAS line; any
+    non-empty ``context`` (e.g. validation retry feedback) is appended cleanly.
     """
     if backend == "OpenAI-compatible":
         return write_prompt_openai(
@@ -121,6 +213,9 @@ def write_prompt(
             system_path=system_path,
             media_values=media_values,
             context=context,
+            temperature=temperature,
+            json_output=json_output,
+            system_prompt_override=system_prompt_override,
         )
     if backend != "Gemini":
         return str(prompt or ""), f"Prompt enhancement failed: unsupported backend {backend!r}."
@@ -128,30 +223,36 @@ def write_prompt(
         if model not in GEMINI_PROMPT_MODELS:
             raise H3Error(f"Unsupported Gemini prompt model: {model}")
         key = gemini.api_key(temporary_api_key)
-        system_prompt = read_system_prompt(system_path, target)
+        system_prompt = (
+            system_prompt_override.strip()
+            if system_prompt_override is not None
+            else read_system_prompt(system_path, target)
+        )
+        if not system_prompt:
+            raise H3Error(f"{target} system prompt is empty.")
         media = media_paths(media_values)
         rough_prompt = str(prompt or "").strip()
         if not rough_prompt and not media:
             raise H3Error("Enter a prompt or upload an image before enhancing.")
         parts: list[dict[str, Any]] = [
-            {
-                "text": request_text if request_text is not None else (
-                    f"Create the final {target} prompt from the following user input.\n"
-                    f"{context}\nUser text:\n"
-                    f"{rough_prompt or '(No text supplied; infer only from the images.)'}"
-                )
-            }
+            {"text": _format_user_request(target, rough_prompt, context, request_text)}
         ]
+        gen_config: dict[str, Any] = {
+            "temperature": 0.6 if temperature is None else float(temperature),
+            "maxOutputTokens": 16384,
+        }
+        if json_output:
+            gen_config["responseMimeType"] = "application/json"
         with gemini.Session(key) as session:
             for label, path in media:
-                noun = "video" if media_type(Path(path)).startswith("video/") else "image"
+                noun = _media_noun(path)
                 parts.append({"text": f"The next uploaded {noun} is {label}."})
                 parts.append(session.file_part(path))
             payload = session.generate(
                 model,
                 parts,
                 system_prompt=system_prompt,
-                generation_config={"temperature": float(temperature), "maxOutputTokens": 16384},
+                generation_config=gen_config,
             )
         enhanced = strip_code_fence(gemini.reply_text(payload))
         if not enhanced:
@@ -177,12 +278,21 @@ def write_prompt_openai(
     system_path: Path,
     media_values: Iterable[tuple[str, Any]],
     context: str,
+    temperature: float | None = None,
+    json_output: bool = False,
+    system_prompt_override: str | None = None,
 ) -> tuple[str, str]:
     """Use the OpenAI-compatible endpoint with a target-specific prompt and images."""
     try:
         model = openai_compatible.model(model)
         key = openai_compatible.api_key(temporary_api_key, temporary_url)
-        system_prompt = read_system_prompt(system_path, target)
+        system_prompt = (
+            system_prompt_override.strip()
+            if system_prompt_override is not None
+            else read_system_prompt(system_path, target)
+        )
+        if not system_prompt:
+            raise H3Error(f"{target} system prompt is empty.")
         media = media_paths(media_values)
         if not all(openai_compatible.is_image(path) for _label, path in media):
             raise H3Error("OpenAI-compatible prompt enhancement supports images only.")
@@ -192,18 +302,24 @@ def write_prompt_openai(
 
         content: list[dict[str, Any]] = [{
             "type": "text",
-            "text": request_text if request_text is not None else (
-                f"Create the final {target} prompt from the following user input.\n"
-                f"{context}\nUser text:\n"
-                f"{rough_prompt or '(No text supplied; infer only from the images.)'}"
-            ),
+            "text": _format_user_request(target, rough_prompt, context, request_text),
         }]
         for label, path in media:
             content.extend((
                 {"type": "text", "text": f"The next uploaded image is {label}."},
                 openai_compatible.image_part(path),
             ))
-        enhanced = strip_code_fence(openai_compatible.complete(key, model, system_prompt, content, temporary_url))
+        enhanced = strip_code_fence(
+            openai_compatible.complete(
+                key,
+                model,
+                system_prompt,
+                content,
+                temporary_url,
+                temperature=temperature,
+                json_output=json_output,
+            )
+        )
         if not enhanced:
             raise H3Error("The OpenAI-compatible model returned no enhanced prompt.")
         return (

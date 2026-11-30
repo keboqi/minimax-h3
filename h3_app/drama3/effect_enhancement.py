@@ -141,10 +141,16 @@ def request_text(shots, token):
 
 
 def prompt_path(runtime):
+    systems = getattr(runtime, "prompt_systems", {})
+    if "Sound Stage effects" in systems:
+        return systems["Sound Stage effects"]
     return runtime.script_dir / "prompts" / "prompt_soundstage_effects.txt"
 
 
 def shot_prompt_path(runtime):
+    systems = getattr(runtime, "prompt_systems", {})
+    if "Sound Stage shot effects" in systems:
+        return systems["Sound Stage shot effects"]
     return runtime.script_dir / "prompts" / "prompt_soundstage_shot_effects.txt"
 
 
@@ -180,6 +186,7 @@ def _invoke_writer(request, writer, system_path, target, *, media_values=(), con
         backend=backend, openai_api_key=openai_key, openai_model=openai_model,
         openai_base_url=openai_url, target=target, system_path=system_path,
         media_values=list(media_values), context=context, temperature=0.3,
+        json_output=True,
     )
     if status.startswith("Prompt enhancement failed"):
         raise H3Error(status)

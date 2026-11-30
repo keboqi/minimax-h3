@@ -24,7 +24,9 @@ FLUX3_SAMPLING_SHIFT = math.log(16.0)
 
 
 def upsampler_system(path=UPSAMPLER_SYSTEM_PATH):
-    return Path(path).read_text(encoding="utf-8").strip()
+    from h3_app.prompt_writers.common import read_system_prompt
+
+    return read_system_prompt(Path(path), "FLUX 3 Image Klein")
 
 
 def flux3_model_keys(model_choice, expand_prompt, upsampler_choice=DEFAULT_FLUX3_UPSAMPLER):

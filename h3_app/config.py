@@ -10,6 +10,32 @@ from typing import Mapping
 from .h3_image import h3_image_prompt_path
 
 
+PROMPT_SYSTEM_FILES: dict[str, str] = {
+    "MiniMax H3": "prompt.txt",
+    "MiniMax H3 Image": "prompt_h3_image_t2i.txt",
+    "MiniMax H3 Image edit": "prompt_h3_image_edit.txt",
+    "MiniMax Music 3": "prompt_music3.txt",
+    "LTX-2.5": "prompt_ltx25.txt",
+    "Qwen Image 2.1": "prompt_qwen_image21.txt",
+    "YuE2": "prompt_yue2.txt",
+    "FLUX 3 Image Klein": "prompt_flux3_t2i.txt",
+    "FLUX 3 Image Klein edit": "prompt_flux3_i2i.txt",
+    "MOSS-Image": "prompt_moss_image.txt",
+    "Viggle Remake": "prompt_remake.txt",
+    "Drama 3": "prompt_drama3.txt",
+    "Drama 3 direction": "prompt_drama3_direction.txt",
+    "Drama 3 visuals": "prompt_drama3_visuals.txt",
+    "Sound Stage effects": "prompt_soundstage_effects.txt",
+    "Sound Stage shot effects": "prompt_soundstage_shot_effects.txt",
+    "Drama 3 guided plan": "prompt_drama3_guided_plan.txt",
+    "Drama 3 guided preserve": "prompt_drama3_guided_preserve.txt",
+    "Drama 3 guided brief": "prompt_drama3_guided_brief.txt",
+    "Drama 3 guided voices": "prompt_drama3_guided_voices.txt",
+    "Drama 3 guided direction": "prompt_drama3_guided_direction.txt",
+    "Drama 3 guided sound": "prompt_drama3_guided_sound.txt",
+}
+
+
 @dataclass(frozen=True)
 class RuntimeConfig:
     script_dir: Path
@@ -62,22 +88,15 @@ class RuntimeConfig:
 
     @property
     def prompt_systems(self):
-        return {
-            "MiniMax H3": self.prompt_system_path,
-            "MiniMax H3 Image": h3_image_prompt_path(root=self.script_dir),
-            "MiniMax H3 Image edit": h3_image_prompt_path(True, root=self.script_dir),
-            "MiniMax Music 3": self.script_dir / "prompts" / "prompt_music3.txt",
-            "LTX-2.5": self.script_dir / "prompts" / "prompt_ltx25.txt",
-            "Qwen Image 2.1": self.script_dir / "prompts" / "prompt_qwen_image21.txt",
-            "YuE2": self.script_dir / "prompts" / "prompt_yue2.txt",
-            "FLUX 3 Image Klein": self.script_dir / "prompts" / "prompt_flux3_t2i.txt",
-            "FLUX 3 Image Klein edit": self.script_dir / "prompts" / "prompt_flux3_i2i.txt",
-            "MOSS-Image": self.script_dir / "prompts" / "prompt_moss_image.txt",
-            "Viggle Remake": self.script_dir / "prompts" / "prompt_remake.txt",
-            "Drama 3": self.script_dir / "prompts" / "prompt_drama3.txt",
-            "Drama 3 direction": self.script_dir / "prompts" / "prompt_drama3_direction.txt",
-            "Drama 3 visuals": self.script_dir / "prompts" / "prompt_drama3_visuals.txt",
+        prompts_dir = self.script_dir / "prompts"
+        systems = {
+            target: prompts_dir / filename
+            for target, filename in PROMPT_SYSTEM_FILES.items()
         }
+        systems["MiniMax H3"] = self.prompt_system_path
+        systems["MiniMax H3 Image"] = h3_image_prompt_path(root=self.script_dir)
+        systems["MiniMax H3 Image edit"] = h3_image_prompt_path(True, root=self.script_dir)
+        return systems
 
     @classmethod
     def from_environment(cls, script_dir: Path, env: Mapping[str, str] | None = None):

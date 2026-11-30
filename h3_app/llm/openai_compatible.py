@@ -72,9 +72,10 @@ def image_part(path: Path) -> dict[str, Any]:
 
 
 def complete(key: str, model_name: str, system_prompt: str, content: list[dict[str, Any]],
-             temporary_url: str | None = None) -> str:
+             temporary_url: str | None = None, *, temperature: float | None = None,
+             json_output: bool = False) -> str:
     """The assistant's reply text. Client errors become H3Error with the same message."""
-    from openai import NotFoundError, OpenAI, OpenAIError
+    from openai import BadRequestError, NotFoundError, OpenAI, OpenAIError
 
     base_url = endpoint(temporary_url)
     azure = (urlparse(base_url).hostname or "").endswith(".azure.com")
@@ -82,15 +83,31 @@ def complete(key: str, model_name: str, system_prompt: str, content: list[dict[s
         # Router names such as openai/gpt-6.1-sol are bare model IDs on OpenAI's own API,
         # and Azure deployment names cannot contain a slash.
         model_name = model_name.removeprefix("openai/")
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": content},
+    ]
+    extra: dict[str, Any] = {}
+    if temperature is not None:
+        extra["temperature"] = float(temperature)
+    if json_output:
+        extra["response_format"] = {"type": "json_object"}
     try:
         client = OpenAI(base_url=base_url, api_key=key, timeout=600.0)
-        completion = client.chat.completions.create(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": content},
-            ],
-        )
+        try:
+            completion = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                **extra,
+            )
+        except BadRequestError:
+            if not extra:
+                raise
+            # Reasoning models or custom compatible routers may reject temperature or response_format.
+            completion = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+            )
         return str(completion.choices[0].message.content or "")
     except NotFoundError as exc:
         if azure and "DeploymentNotFound" in str(exc):

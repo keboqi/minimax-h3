@@ -8,7 +8,7 @@ import re
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.llm import gemini, openai_compatible, strip_code_fence
-from h3_app.prompt_writers.common import read_system_prompt
+from h3_app.prompt_writers.common import read_h3_system_prompt
 
 from .model import FRAMES, REFERENCES, SCENE_SECONDS, TEXT
 from .text import SEPARATOR_LINE, join_scenes
@@ -56,8 +56,10 @@ def rewrite_story(story, connect, seconds, count, *, backend, gemini_prompt_mode
     count = int(count)
     if not 2 <= count <= 24:
         raise H3Error("Choose between 2 and 24 scenes.")
-    # Read the same deployed file as the MiniMax H3 tab's hosted prompt writers.
-    guidelines = read_system_prompt(runtime.prompt_system_path, "MiniMax H3")
+    # Load only the T2VA-relevant H3 guidelines without raw single-clip output packaging.
+    guidelines = read_h3_system_prompt(
+        runtime.prompt_system_path, mode="Text to video", include_output_packaging=False
+    )
     system_prompt = guidelines + "\n\n" + STORYBOARD_INSTRUCTIONS
     connection = "flowing continuous sequence" if connect == "flow" else "separate shots joined by cuts"
     content = (f"Write exactly {count} scenes as a {connection}. A scene is usually about "

@@ -348,7 +348,7 @@ def plan_shots(settings, minimum, model, temporary_api_key, backend, openai_api_
                                      openai_api_key=openai_api_key, openai_model=openai_model,
                                      openai_base_url=openai_base_url, target="Sound Stage shot plan",
                                      system_path=runtime.prompt_systems["Drama 3 visuals"], media_values=[],
-                                     context=context, temperature=0.3)
+                                     context=context, temperature=0.3, json_output=True)
         if status.startswith("Prompt enhancement failed"):
             raise H3Error(status)
         try:

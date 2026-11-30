@@ -38,8 +38,14 @@ class StoryboardWriterTests(unittest.TestCase):
         self.assertIn("usually about 10 seconds", call.args[1][0]["text"])
         self.assertIn("whole\nnumber of seconds from 5 to 15", call.kwargs["system_prompt"])
         self.assertIn("flowing continuous sequence", call.args[1][0]["text"])
-        guidelines = self.settings()["runtime"].prompt_system_path.read_text(encoding="utf-8").strip()
+        guidelines = writer.read_h3_system_prompt(
+            self.settings()["runtime"].prompt_system_path,
+            mode="Text to video",
+            include_output_packaging=False,
+        )
         self.assertTrue(call.kwargs["system_prompt"].startswith(guidelines + "\n\n"))
+        self.assertNotIn("Full-Reference Mode (Ref2VA)", call.kwargs["system_prompt"])
+        self.assertNotIn("Return the **raw production-ready MiniMax H3 prompt only**", call.kwargs["system_prompt"])
         self.assertIn("Apply the MiniMax H3 guidelines above to EACH scene", call.kwargs["system_prompt"])
 
     def test_openai_uses_selected_model_and_endpoint(self):
@@ -50,7 +56,11 @@ class StoryboardWriterTests(unittest.TestCase):
         self.assertEqual(complete.call_args.args[:2], ("openai-key", "custom-model"))
         self.assertEqual(complete.call_args.args[4], "https://example.test/v1")
         self.assertIn("separate shots joined by cuts", complete.call_args.args[3][0]["text"])
-        guidelines = self.settings()["runtime"].prompt_system_path.read_text(encoding="utf-8").strip()
+        guidelines = writer.read_h3_system_prompt(
+            self.settings()["runtime"].prompt_system_path,
+            mode="Text to video",
+            include_output_packaging=False,
+        )
         self.assertTrue(complete.call_args.args[2].startswith(guidelines + "\n\n"))
 
     def test_missing_or_empty_guidelines_fail_before_calling_the_writer(self):
