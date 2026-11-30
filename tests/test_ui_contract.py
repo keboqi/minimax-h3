@@ -631,7 +631,7 @@ class UiContractTests(unittest.TestCase):
         self.assertTrue(updates[1]["visible"])
         self.assertFalse(updates[2]["visible"])
         self.assertTrue(updates[5]["visible"])
-        self.assertEqual(updates[7]["value"], _catalog.KANDINSKY_IMAGESR_4X)
+        self.assertEqual(updates[7]["value"], _catalog.KANDINSKY_IMAGESR_PRUNED_4X)
         self.assertEqual(updates[7]["choices"], [
             _catalog.SEEDVR2_UPSCALE,
             *_catalog.RELAYVSR_OPTIONS,

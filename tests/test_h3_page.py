@@ -257,7 +257,7 @@ class H3PageTests(unittest.TestCase):
                     try:
                         self.ok(self.client.post(f"{API}/input-upscale", json={"slots": ["First frame", "Last frame"]}))
                         self.assertTrue(started.wait(3))
-                        self.assertEqual(accept.call_args.args[2][1], "Kandinsky ImageSR 4x")
+                        self.assertEqual(accept.call_args.args[2][1], "Kandinsky ImageSR Prune 2.7B 4x")
                         if action == "empty":
                             self.ok(self.client.post(f"{API}/empty"))
                         elif action == "remove":

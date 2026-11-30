@@ -14,7 +14,7 @@ from h3_app.catalog import (
     LTX25_TILED_UPSCALE,
     H3_REFINEMENT,
     H3_REGENERATE_MODELS,
-    KANDINSKY_IMAGESR_4X,
+    KANDINSKY_IMAGESR_PRUNED_4X,
     KANDINSKY_IMAGESR_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     RECAVSR_4X,
@@ -197,7 +197,7 @@ def bind_gallery_view(
                     [seedvr_option, *RELAYVSR_OPTIONS, *KANDINSKY_IMAGESR_OPTIONS, LTX25_CQ_IMAGE_ENHANCER]
                     if value == "Image" else video_postprocess_options
                 ),
-                value=KANDINSKY_IMAGESR_4X if value == "Image" else RECAVSR_4X,
+                value=KANDINSKY_IMAGESR_PRUNED_4X if value == "Image" else RECAVSR_4X,
             ),
             gr.update(
                 value=(

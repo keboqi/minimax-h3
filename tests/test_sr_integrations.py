@@ -4,14 +4,16 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
+from h3_app import kandinsky_imagesr_worker as imagesr_worker
 from h3_app.catalog import (
     DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
+    KANDINSKY_IMAGESR_PRUNED_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
     POSTPROCESS_OPTIONS,
@@ -271,6 +273,32 @@ class KandinskyVSRTests(unittest.TestCase):
 
 
 class KandinskyImageSRTests(unittest.TestCase):
+    def test_pruned_download_reuses_the_original_vae_and_keeps_checkpoints_separate(self):
+        def fake_snapshot(repo_id, *, revision, allow_patterns, local_dir):
+            for name in allow_patterns:
+                path = Path(local_dir) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+
+        hub = SimpleNamespace(snapshot_download=Mock(side_effect=fake_snapshot))
+        with tempfile.TemporaryDirectory() as directory, patch.dict("sys.modules", huggingface_hub=hub):
+            root = Path(directory)
+            imagesr_worker.download(directory)
+            self.assertTrue(imagesr_worker.weights_ready(root))
+            self.assertFalse(imagesr_worker.weights_ready(root, pruned=False))
+            vae, pruned = hub.snapshot_download.call_args_list
+            self.assertEqual(vae.args[0], imagesr_worker.KANDINSKY_IMAGESR_ID)
+            self.assertEqual(vae.kwargs["allow_patterns"], list(imagesr_worker.VAE_FILES))
+            self.assertEqual(pruned.args[0], imagesr_worker.PRUNED_ID)
+            self.assertEqual(pruned.kwargs["revision"], imagesr_worker.PRUNED_REVISION)
+            self.assertIn(imagesr_worker.PRUNED_TRANSFORMER, pruned.kwargs["allow_patterns"])
+            self.assertNotEqual(vae.kwargs["local_dir"], pruned.kwargs["local_dir"])
+
+            imagesr_worker.download(directory, pruned=False)
+            self.assertTrue(imagesr_worker.weights_ready(root, pruned=False))
+            imagesr_worker.download(directory)
+            self.assertEqual(hub.snapshot_download.call_count, 3)
+
     def test_h3_input_upscale_replaces_selected_slots_with_fixed_scale_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -298,6 +326,7 @@ class KandinskyImageSRTests(unittest.TestCase):
                 [call.kwargs["force_offload"] for call in services.run_kandinsky_imagesr.call_args_list],
                 [True, False],
             )
+            self.assertTrue(all(call.kwargs["pruned"] for call in services.run_kandinsky_imagesr.call_args_list))
             services.input_image_upscale_dimensions.assert_not_called()
 
     def test_image_methods_and_fields(self):
@@ -326,11 +355,12 @@ class KandinskyImageSRTests(unittest.TestCase):
 
             for option, factor in KANDINSKY_IMAGESR_OPTIONS.items():
                 with self.subTest(option=option):
-                    def fake_run(*, input_path, output_path, upscale_factor, creativity, force_offload):
+                    def fake_run(*, input_path, output_path, upscale_factor, creativity, force_offload, pruned):
                         self.assertEqual(input_path, source)
                         self.assertEqual(upscale_factor, factor)
                         self.assertEqual(creativity, 6)
                         self.assertFalse(force_offload)
+                        self.assertEqual(pruned, option in KANDINSKY_IMAGESR_PRUNED_OPTIONS)
                         Image.new("RGB", (64 * factor, 48 * factor)).save(output_path)
                         return {"output": str(output_path), "width": 64 * factor, "height": 48 * factor}
 

@@ -23,6 +23,7 @@ from h3_app.catalog import (
     INPUT_IMAGE_KANDINSKY_OPTIONS,
     KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
     KANDINSKY_IMAGESR_OPTIONS,
+    KANDINSKY_IMAGESR_PRUNED_OPTIONS,
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
     LAYER_DECOMPOSITION,
@@ -838,6 +839,7 @@ class MediaController:
                     source_width, source_height = ImageOps.exif_transpose(still).size
                 check_kandinsky_imagesr_size(option, source_width, source_height)
                 scale_by = KANDINSKY_IMAGESR_OPTIONS[option]
+                pruned = option in KANDINSKY_IMAGESR_PRUNED_OPTIONS
                 target_width, target_height = source_width * scale_by, source_height * scale_by
                 yield self.gallery_media_progress_result(
                     f"Running {option} (creativity {creativity_level}) on `{source.name}`"
@@ -851,6 +853,7 @@ class MediaController:
                     output_path=result,
                     upscale_factor=scale_by,
                     creativity=creativity_level,
+                    pruned=pruned,
                     force_offload=bool(force_offload),
                 )
                 out_w = int((reply or {}).get("width") or target_width)
@@ -864,7 +867,11 @@ class MediaController:
                             "source": source.name,
                             "source_resolution": f"{source_width}×{source_height}",
                             "target_resolution": f"{out_w}×{out_h}",
-                            "model": "Kandinsky ImageSR 2.0",
+                            "model": (
+                                "Kandinsky ImageSR 2.0 Prune 2.7B"
+                                if pruned
+                                else "Kandinsky ImageSR 2.0"
+                            ),
                             "method": option,
                             "creativity": creativity_level,
                         },
@@ -1305,6 +1312,7 @@ class MediaController:
                         output_path=output,
                         upscale_factor=KANDINSKY_IMAGESR_OPTIONS[model_choice],
                         creativity=KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+                        pruned=model_choice in KANDINSKY_IMAGESR_PRUNED_OPTIONS,
                         force_offload=bool(force_offload) and index == 0,
                     )
                     results[slot_key] = output
