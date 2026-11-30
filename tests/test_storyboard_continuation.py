@@ -540,12 +540,31 @@ class EncodeTailTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "last 73"):
             self.nodes["H3EncodeAVTail"]().encode(frames[:60], self.VideoVAE(), audio_vae, 32, 32, 73)
 
-    def test_wave_starts_where_the_tail_does(self):
+    def test_wave_right_aligns_tail_with_no_trailing_silence(self):
         rate = 32000
-        wave = torch.arange(100 * rate // 24, dtype=torch.float32).repeat(2, 1).unsqueeze(0)
+        # Uncut 100-frame clip: 73-frame tail -> 122 ticks right-aligned to the clip's end.
+        total_samples = round(100 * rate / 24)
+        wave = (torch.arange(total_samples, dtype=torch.float32) + 1.0).repeat(2, 1).unsqueeze(0)
         cut = self.nodes["h3_tail_wave"]({"waveform": wave, "sample_rate": rate}, 100, 73, 122)
-        self.assertEqual(float(cut[0, 0]), 27 * rate / 24)
         self.assertEqual(tuple(cut.shape), (2, 122 * 800))
+        self.assertEqual(float(cut[0, -1]), float(total_samples))
+        # The 39-frame / 65-tick overlap starts at tick 57 = frame (100 - 39) = 61 exactly.
+        self.assertEqual(float(cut[0, 57 * 800]), float(round(61 * rate / 24) + 1))
+
+        # Standalone 73-frame cut_tail clip: grid slack (267 samples) pads at tick 0, never at tick 121.
+        tail_samples = round(73 * rate / 24)
+        tail_wave = (torch.arange(tail_samples, dtype=torch.float32) + 1.0).repeat(2, 1).unsqueeze(0)
+        tail_cut = self.nodes["h3_tail_wave"]({"waveform": tail_wave, "sample_rate": rate}, 73, 73, 122)
+        self.assertEqual(tuple(tail_cut.shape), (2, 122 * 800))
+        self.assertEqual(float(tail_cut[0, 0]), 0.0)
+        self.assertEqual(float(tail_cut[0, 57 * 800]), float(round(34 * rate / 24) + 1))
+        self.assertEqual(float(tail_cut[0, -1]), float(tail_samples))
+
+        # A genuinely short source audio track stays synced to video rather than shifting late.
+        short_wave = (torch.arange(tail_samples - 1600, dtype=torch.float32) + 1.0).repeat(2, 1).unsqueeze(0)
+        short_cut = self.nodes["h3_tail_wave"]({"waveform": short_wave, "sample_rate": rate}, 73, 73, 122)
+        self.assertEqual(float(short_cut[0, 57 * 800]), float(round(34 * rate / 24) + 1))
+        self.assertEqual(float(short_cut[0, -1]), 0.0)
 
 
 if __name__ == "__main__":

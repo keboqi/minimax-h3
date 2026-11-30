@@ -2686,22 +2686,30 @@ def h3_tail_pixels(images, frames, width, height):
 
 
 def h3_tail_wave(audio, total_frames, frames, ticks):
-    """The stereo 32 kHz soundtrack under the tail, padded to exactly ``ticks`` audio latents."""
+    """The stereo 32 kHz soundtrack ending with the tail, right-aligned to ``ticks`` audio latents."""
     rate, frame_samples = 32000, 800  # H3 audio: 40 latent frames/sec at 32 kHz.
-    length = ticks * frame_samples
-    wave = torch.zeros(2, length)
-    if audio is not None:
-        source_rate = int(audio["sample_rate"])
-        wave = audio["waveform"][0].float()
-        wave = wave.repeat(2, 1) if wave.shape[0] == 1 else wave[:2]
-        start = round((total_frames - frames) * source_rate / H3_VIDEO_FPS)
-        wave = wave[:, start:start + round(frames * source_rate / H3_VIDEO_FPS)]
-        if source_rate != rate:
-            import comfy.audio
+    length = int(ticks) * frame_samples
+    if audio is None or length <= 0:
+        return torch.zeros(2, max(0, length))
+    source_rate = int(audio["sample_rate"])
+    wave = audio["waveform"][0].float()
+    wave = wave.repeat(2, 1) if wave.shape[0] == 1 else wave[:2]
+    end = round(int(total_frames) * source_rate / H3_VIDEO_FPS)
+    if wave.shape[1] < end:
+        wave = F.pad(wave, (0, end - wave.shape[1]))
+    # Right-align to the tail's end so the last conditioning tick carries real audio up to the
+    # continuation boundary (no trailing zero silence) and the 39-frame / 65-tick overlap stays exact.
+    need = round(length * source_rate / rate)
+    start = max(0, end - need)
+    wave = wave[:, start:end]
+    if source_rate != rate:
+        import comfy.audio
 
-            wave = comfy.audio.resample(wave, source_rate, rate)
+        wave = comfy.audio.resample(wave, source_rate, rate)
     # Exact latent frames here: VAE.encode would centre-crop and shift the sound.
-    return F.pad(wave, (0, max(0, length - wave.shape[1])))[:, :length]
+    if wave.shape[1] < length:
+        return F.pad(wave, (length - wave.shape[1], 0))
+    return wave[:, -length:]
 
 
 class H3EncodeAVTail:

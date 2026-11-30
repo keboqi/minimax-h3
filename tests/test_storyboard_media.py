@@ -270,6 +270,72 @@ class MediaSceneServiceTests(unittest.TestCase):
         joined = self.service.render(document, self.root / "joined.mp4")
         self.assertEqual(probe(joined, "stream=width,height,nb_read_frames"), f"320,192,{96 + 72 - 39}")
 
+    def test_render_trims_aac_padding_and_crossfades_audio_across_media_continuation(self):
+        import av
+        import numpy as np
+
+        # Scene 1: 4.0 s uploaded clip (48 kHz continuous 440 Hz tone) -> conformed 96 frames.
+        source = self.root / "tone_s1.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "color=c=#336699:s=320x192:r=30:d=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", str(source)],
+            check=True,
+        )
+        self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))
+
+        # Scene 2: 3.0 s continuing H3-style clip (32 kHz AAC, 72 frames, 39-frame overlap) at higher gain
+        # so we can verify both zero silence dropout and a smooth 250 ms crossfade at t = 3.75..4.00 s.
+        def tone_take(_values, graph, outputs):
+            video = self.runtime.output_dir / f"{graph.output_prefix}_00001_.mp4"
+            video.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error",
+                 "-f", "lavfi", "-i", "color=c=#336699:s=320x192:r=24:d=3",
+                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=32000:duration=3,volume=3.0",
+                 "-frames:v", "72", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", str(video)],
+                check=True,
+            )
+            latent = f"{graph.latent_output_prefix}_00001_.safetensors"
+            write_latent(self.runtime.output_dir / latent, 39)
+            outputs["latent"] = latent
+            yield GenerationUpdate(str(video), "Completed")
+
+        handlers = StoryboardHandlers(StoryboardServices(
+            service=lambda: self.service, generate_take=tone_take,
+            request_defaults=lambda: dict(PROFILE_VALUES), publish=lambda path, metadata: None,
+        ))
+        with patch.object(handlers_module, "stage_file", return_value="h3_gradio/storyboard_tails/tail.mp4"):
+            list(handlers.generate_remaining(self.storyboard_id, SimpleNamespace()))
+
+        joined = self.service.render(self.board(), self.root / "joined_audio.mp4")
+        wav_path = self.root / "joined_audio.wav"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(joined), "-c:a", "pcm_f32le", str(wav_path)], check=True)
+        with av.open(str(wav_path)) as container:
+            stream = container.streams.audio[0]
+            sr = stream.rate
+            samples = np.concatenate([frame.to_ndarray() for frame in container.decode(stream)], axis=-1).reshape(-1, 2).T
+
+        expected_seconds = (96 + 72 - 39) / 24.0
+        self.assertAlmostEqual(samples.shape[1] / sr, expected_seconds, delta=0.025)
+
+        def rms(start_s, end_s):
+            seg = samples[0, int(start_s * sr):int(end_s * sr)]
+            return float(np.sqrt(np.mean(seg ** 2)))
+
+        # No AAC trailing-silence dropout anywhere across the join (t = 3.70..4.10 s).
+        for ms in range(3700, 4100, 5):
+            self.assertGreater(rms(ms / 1000.0, (ms + 5) / 1000.0), 0.04, f"silence dropout near {ms} ms")
+
+        # Level ramps smoothly inside the 250 ms crossfade [3.75, 4.00) instead of hard-stepping at 4.00 s.
+        before = rms(3.40, 3.65)
+        mid = rms(3.84, 3.92)
+        after = rms(4.10, 4.35)
+        self.assertGreater(after, before * 2.0)
+        self.assertGreater(mid, before * 1.25)
+        self.assertLess(mid, after * 0.98)
+
     def test_payload_carries_the_clip_canvas_fit_and_preview_frames(self):
         source = make_video(self.root / "clip.mp4", seconds=4)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))

@@ -321,7 +321,6 @@ class StoryboardService:
         inputs = model.scene_inputs(board, index)
         start, end = model.video_range(scene)
         width, height = model.canvas(board["profile"])
-        frames = model.video_frames(scene)
         take_id = model.new_id()
         prefix = self.output_path(self.take_prefix(storyboard_id, scene["id"], take_id))
         prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +329,10 @@ class StoryboardService:
         try:
             clip.conform(scene["video"], video, start=start, end=end, fit=scene.get("fit", model.RESIZE),
                          width=width, height=height, has_audio=bool((scene.get("video_info") or {}).get("audio")))
-            tail_path = str(clip.cut_tail(video, tail, frames=frames)) if frames >= model.TAIL_FRAMES else None
+            actual_frames = clip.video_frame_total(video)
+            if actual_frames < 1:
+                raise H3Error("Couldn't read any video frames from this clip.")
+            tail_path = str(clip.cut_tail(video, tail, frames=actual_frames)) if actual_frames >= model.TAIL_FRAMES else None
         except Exception:
             video.unlink(missing_ok=True)
             tail.unlink(missing_ok=True)
@@ -1064,8 +1066,19 @@ class StoryboardService:
             model.is_media(scene) or ((take := model.active_take(board, scene)) and not take.get("latent"))
             for scene in board["scenes"]
         )
-        sound = f",aresample={clip.AUDIO_RATE},aformat=channel_layouts=stereo" if mixed else ""
-        arguments, chains, videos, sounds = [], [], "", ""
+        audio_norm = (
+            f"aresample={clip.AUDIO_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            if mixed
+            else "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+        )
+        # Real audio (48 kHz) into H3's BigVGAN overlap (32 kHz) has uncorrelated waveform phase, so a
+        # 250 ms equal-power crossfade (qsin) smooths the timbre/bandwidth shift without a volume dip or
+        # extended phasing. Latent-to-latent joins share the same decoder and only need a 50 ms de-click.
+        blend_audio_fade = 6 / model.FPS
+        flow_audio_fade = 0.05
+        arguments, chains, videos = [], [], ""
+        joined_audio = None
+        prev_kept_frames = 0
         translations = translations or {}
         take_lines = [subtitles.with_translation(subtitles.take_lines(board["takes"][scene["in_use"]]),
                                                  translations.get(scene["in_use"]))
@@ -1095,9 +1108,11 @@ class StoryboardService:
             if len(parts) > 1:
                 chains.append(source + f"split={len(parts)}" + "".join(f"[s{part}]" for part in parts))
                 source = None
-            total = clip.video_frame_total(item["video"]) if hand_off or with_subtitles else None
+            total = clip.video_frame_total(item["video"])
             if hand_off and total <= hand_off:
                 raise H3Error(f"Scene {index + 1}'s clip is shorter than the overlap the next scene continues.")
+            if start and total <= start:
+                raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
             chains.append(cut(
                 source or f"[sb{index}]", f"b{index}", start,
                 total - hand_off if hand_off else None, norm=clip_norm,
@@ -1112,15 +1127,34 @@ class StoryboardService:
             if hand_off:
                 chains.append(cut(f"[st{index}]", f"t{index}", total - hand_off, norm=clip_norm))
             videos += f"[b{index}]"
-            chains.append(f"[{index}:a]atrim=start={start / model.FPS:.6f},asetpts=PTS-STARTPTS{sound}[a{index}]")
-            sounds += f"[a{index}]"
+            fade = 0.0
+            if index > 0 and start > 0 and prev_kept_frames > 0:
+                target_fade = blend_audio_fade if item.get("blend") else flow_audio_fade
+                fade = min(target_fade, start / model.FPS, prev_kept_frames / model.FPS)
+            audio_start = max(0.0, start / model.FPS - fade)
+            audio_end = total / model.FPS
+            # Trim every clip's audio to its exact video span (discarding AAC trailing padding)
+            # and crossfade continuing scenes across the end of their shared overlap.
+            chains.append(
+                f"[{index}:a]{audio_norm}apad,atrim=start={audio_start:.6f}:end={audio_end:.6f},"
+                f"asetpts=PTS-STARTPTS[a{index}]"
+            )
+            if joined_audio is None:
+                joined_audio = f"a{index}"
+            elif fade > 0:
+                curve = "qsin" if item.get("blend") else "hsin"
+                chains.append(f"[{joined_audio}][a{index}]acrossfade=d={fade:.6f}:c1={curve}:c2={curve}[aj{index}]")
+                joined_audio = f"aj{index}"
+            else:
+                chains.append(f"[{joined_audio}][a{index}]concat=n=2:v=0:a=1[aj{index}]")
+                joined_audio = f"aj{index}"
+            prev_kept_frames = max(0, total - start)
             if with_subtitles:
                 captions.extend(subtitles.shifted_lines(take_lines[index], start / model.FPS, total / model.FPS,
                                                         (elapsed_frames - start) / model.FPS))
                 elapsed_frames += total - start
         count = videos.count("[")
-        graph = (";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
-                 f";{sounds}concat=n={len(clips)}:v=0:a=1[a]")
+        graph = ";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
         srt_text = subtitles.subtitle_text(captions, web=False)
         has_translations = any(line.get("translation") for line in captions)
         if burn_subtitles and not srt_text:
@@ -1159,7 +1193,7 @@ class StoryboardService:
             try:
                 process = run_media_process(
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,
-                     "-filter_complex", graph, "-map", "[burned]" if burn_subtitles else "[v]", "-map", "[a]", *tracks,
+                     "-filter_complex", graph, "-map", "[burned]" if burn_subtitles else "[v]", "-map", f"[{joined_audio}]", *tracks,
                      "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
                      *BT709_VUI_ARGS,
                      "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(partial.resolve())],
