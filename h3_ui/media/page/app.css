@@ -115,17 +115,18 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 280px; overflow: auto; border-
 .slot .slot-name { flex: 1; min-width: 0; font: 12px "IBM Plex Mono", ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .slot .slot-thumb { aspect-ratio: 16 / 9; border-radius: 6px; overflow: hidden; background: var(--bg); border: 1px dashed var(--dash); }
 .slot .slot-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
-.slider { position: relative; overflow: hidden; border-radius: 8px; background: var(--screen); user-select: none; }
+.slider { --split: 50%; position: relative; overflow: hidden; border-radius: 8px; background: var(--screen); user-select: none; }
 .slider img { display: block; width: 100%; max-height: 560px; object-fit: contain; }
-.slider .over { position: absolute; inset: 0; overflow: hidden; }
+.slider .over { position: absolute; inset: 0; clip-path: inset(0 calc(100% - var(--split)) 0 0); }
 .slider .over img { height: 100%; }
-.slider .handle { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ffffff; pointer-events: none; }
+.slider .handle { position: absolute; top: 0; bottom: 0; left: var(--split); width: 2px; margin-left: -1px; background: #ffffff; pointer-events: none; }
 .slider input[type="range"] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: ew-resize; }
+.slider:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .slider .tag { position: absolute; top: 8px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .62); color: #ffffff; font-size: 11px; }
-.pairs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.pairs figure { margin: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.pairs figcaption { font: 12px "IBM Plex Mono", ui-monospace, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pairs video { width: 100%; border-radius: 8px; background: var(--screen); }
+.video-slider { --video-ratio: 1.77778; align-self: center; width: min(100%, calc(560px * var(--video-ratio))); aspect-ratio: var(--video-ratio); }
+.video-slider video { display: block; width: 100%; height: 100%; object-fit: contain; background: var(--screen); }
+.video-slider > video { position: absolute; inset: 0; }
+[data-fullscreen-pair]:fullscreen > .video-slider { flex: 1; min-height: 0; width: 100%; aspect-ratio: auto; }
 
 .inspector { flex: 1 1 380px; max-width: 520px; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .inspector-empty { padding: 32px 16px; text-align: center; }
@@ -278,5 +279,5 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 280px; overflow: auto; border-
 
 @media (max-width: 767px) {
   .inspector { max-width: none; }
-  .slots, .pairs { grid-template-columns: minmax(0, 1fr); }
+  .slots { grid-template-columns: minmax(0, 1fr); }
 }

@@ -557,25 +557,29 @@
     renderTray();
     renderGrid();
   };
-  const imageSlider = (a, b) => {
-    const over = h("div", {class: "over"}, h("img", {src: a.url, alt: `A · ${a.name}`}));
-    const handle = h("span", {class: "handle"});
-    const range = h("input", {type: "range", min: "0", max: "100", value: "50", "aria-label": "Comparison image A / B"});
-    const place = () => {
-      over.style.clipPath = `inset(0 ${100 - Number(range.value)}% 0 0)`;
-      handle.style.left = `${range.value}%`;
-    };
-    range.addEventListener("input", place);
-    place();
-    return h("div", {class: "slider"}, h("img", {src: b.url, alt: `B · ${b.name}`}), over, handle,
+  const comparisonSlider = (a, b, kind) => {
+    const range = h("input", {type: "range", min: "0", max: "100", value: "50", "aria-label": `Comparison ${kind} A / B`});
+    const slider = h("div", {class: "slider"}, b, h("div", {class: "over"}, a),
+      h("span", {class: "handle", "aria-hidden": "true"}),
       h("span", {class: "tag", style: "left: 8px", text: "A"}), h("span", {class: "tag", style: "right: 8px", text: "B"}), range);
+    range.addEventListener("input", () => slider.style.setProperty("--split", `${range.value}%`));
+    return slider;
   };
+  const imageSlider = (a, b) => comparisonSlider(
+    h("img", {src: a.url, alt: `A · ${a.name}`}), h("img", {src: b.url, alt: `B · ${b.name}`}), "image");
   const videoPair = (left, right) => {
-    const a = h("video", {preload: "metadata", playsInline: true}), b = h("video", {preload: "metadata", playsInline: true});
-    a.src = left.url; b.src = right.url;
+    const a = h("video", {preload: "metadata", playsInline: true, "aria-label": `A · ${left.name}`});
+    const b = h("video", {preload: "metadata", playsInline: true, "aria-label": `B · ${right.name}`});
+    const slider = comparisonSlider(a, b, "video");
+    slider.classList.add("video-slider");
+    a.addEventListener("resize", () => {
+      if (!a.videoWidth || !a.videoHeight) return;
+      slider.style.setProperty("--video-ratio", a.videoWidth / a.videoHeight);
+      queueFit();
+    });
     const play = h("button", {type: "button", class: "btn", text: "Play both"});
     const seek = h("input", {type: "range", min: "0", max: "0", step: "0.01", value: "0", class: "grow"});
-    const audio = h("select", {class: "field"}, h("option", {value: "mute", text: "Muted"}),
+    const audio = h("select", {class: "field", "aria-label": "Comparison audio"}, h("option", {value: "mute", text: "Muted"}),
       h("option", {value: "a", text: "A only"}), h("option", {value: "b", text: "B only"}));
     const state = h("p", {class: "small muted", role: "status", "aria-live": "polite", text: "Loading media timing…"});
     const fullscreen = h("button", {type: "button", class: "btn", "data-fullscreen": true, hidden: true, text: "Fullscreen"});
@@ -603,12 +607,12 @@
       seek.value = a.currentTime;
       syncing = false;
     });
-    const viewer = h("div", {class: "stack", "data-fullscreen-pair": true},
-      h("div", {class: "pairs", "data-compare-pictures": true}, h("figure", {}, h("figcaption", {text: `A · ${left.name}`}), a),
-        h("figure", {}, h("figcaption", {text: `B · ${right.name}`}), b)),
+    const viewer = h("div", {class: "stack", "data-fullscreen-pair": true}, slider,
       h("div", {class: "row tight"}, play, h("label", {class: "inline small grow"}, "Comparison time", seek),
         h("label", {class: "inline small"}, "Audio", audio), fullscreen), state);
     app.results?.bindFullscreen(viewer, fullscreen, (message) => { state.textContent = message; });
+    a.src = left.url;
+    b.src = right.url;
     return viewer;
   };
   const compare = () => {

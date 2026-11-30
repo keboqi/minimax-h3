@@ -11,6 +11,46 @@ from h3_app import model_service
 
 
 class HfCacheCleanupTests(unittest.TestCase):
+    def test_kandinsky_vsr_clean_install_and_reuse(self):
+        keys = h3_models.KANDINSKY_VSR_MODEL_KEYS
+        specs = [h3_models.MODEL_SPECS[key] for key in keys]
+        weights = b"x" * (h3_models.MIN_VALID_MODEL_BYTES + 1)
+        contents = {
+            spec.filename: b"{}" if spec.filename.endswith(".json") else weights
+            for spec in specs
+        }
+        files = {
+            name: SimpleNamespace(size=len(content), blob_id=name, lfs=None)
+            for name, content in contents.items()
+        }
+
+        def download(*, filename, local_files_only=False, cache_dir=None, **_kwargs):
+            if local_files_only:
+                raise FileNotFoundError("not in the shared cache")
+            cached = Path(cache_dir) / "blob"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(contents[filename])
+            return str(cached)
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(h3_models, "_fetch_repo", return_value=(specs[0].revision, files)),
+            patch("huggingface_hub.hf_hub_download", side_effect=download) as hub,
+        ):
+            root = Path(directory) / "models"
+            manifest = root / "manifest.json"
+            sync_args = dict(root=root, manifest_path=manifest, model_keys=keys)
+            h3_models.sync_models(**sync_args, token="test")
+            for spec in specs:
+                target = root / spec.folder / spec.local_name
+                self.assertEqual(target.read_bytes(), contents[spec.filename])
+            self.assertFalse(list(root.rglob("*.partial")))
+            self.assertEqual(h3_models.stale_model_keys(**sync_args), [])
+
+            hub.reset_mock()
+            h3_models.sync_models(**sync_args, token="test")
+            hub.assert_not_called()
+
     def test_concurrent_downloads_use_private_caches_before_cleanup(self):
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

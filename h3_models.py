@@ -101,6 +101,10 @@ class ModelSpec:
     def local_name(self) -> str:
         return self.local_filename or Path(self.filename).name
 
+    @property
+    def minimum_size(self) -> int:
+        return 1 if self.local_name.endswith(".json") else MIN_VALID_MODEL_BYTES + 1
+
 
 MODEL_SPECS: dict[str, ModelSpec] = {
     **{
@@ -1608,7 +1612,7 @@ def model_file_matches_manifest(
         size = path.stat().st_size
     except OSError:
         return False
-    if size <= MIN_VALID_MODEL_BYTES:
+    if size < spec.minimum_size:
         return False
 
     files = manifest.get("files", {})
@@ -1708,9 +1712,8 @@ def _plan_model(
     spec: ModelSpec,
     log_prefix: str,
 ) -> dict[str, Any]:
-    dest_dir = root / spec.folder
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / spec.local_name
+    dest = root / spec.folder / spec.local_name
+    dest.parent.mkdir(parents=True, exist_ok=True)
     manifest_key = model_manifest_key(spec)
     old = manifest.setdefault("files", {}).get(manifest_key, {})
 
@@ -1720,7 +1723,7 @@ def _plan_model(
             raise RuntimeError(f"Cannot verify pinned model {key}: {repo_result}") from repo_result
         if spec.revision and spec.expected_sha256:
             _verify_pinned_model(dest, spec)
-        if dest.is_file() and dest.stat().st_size > MIN_VALID_MODEL_BYTES:
+        if dest.is_file() and dest.stat().st_size >= spec.minimum_size:
             print(
                 f"{log_prefix} WARNING remote check failed for {key}; "
                 f"reusing {dest}: {repo_result}",
@@ -1756,7 +1759,7 @@ def _plan_model(
             f"{sha256 or 'missing'} != {spec.expected_sha256}"
         )
 
-    valid = dest.is_file() and dest.stat().st_size > MIN_VALID_MODEL_BYTES
+    valid = dest.is_file() and dest.stat().st_size >= spec.minimum_size
     size_ok = size is None or (valid and dest.stat().st_size == int(size))
     identity_ok = old.get("remote_identity") == identity and (
         spec.revision is None or model_file_matches_manifest(root, manifest, spec)
