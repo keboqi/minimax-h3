@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Callable
 
 import gradio as gr
@@ -69,6 +70,9 @@ class PromptController:
         fl2va_audio_3: Any = None,
         openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
         openai_base_url: str | None = None,
+        *,
+        continuation_context: str = "",
+        continuation_media: Path | None = None,
     ) -> tuple[str, str]:
         lease = (
             JOBS.maintenance("prompt-enhance")
@@ -117,6 +121,8 @@ class PromptController:
                 openai_model=openai_model,
                 openai_base_url=openai_base_url,
                 runtime=self.services._runtime_config(),
+                continuation_context=continuation_context,
+                continuation_media=continuation_media,
             )
 
     def prompt_writer_backend_visibility(self, backend: str) -> tuple[Any, Any, Any]:
