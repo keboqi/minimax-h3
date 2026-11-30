@@ -71,7 +71,8 @@ UPLOAD_SUFFIXES = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | {".m4v"}
 DEFAULT_SEPARATOR = "Balanced (BS-Roformer)"
 UPLOAD_DAYS = 14
 # Never kept with a project: API keys. Edited lines and speaker voices live in the session itself.
-PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipeline", "moss_backend", "translate", "translator",
+PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipeline", "moss_backend", "moss_model",
+                "translate", "translator",
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
@@ -461,6 +462,8 @@ def install_dubbing_page(
             "moss_pipeline": pipeline.PIPELINE_MOSS,
             "moss_backends": [{"key": key, "label": "Python" if key == moss.BACKEND_PYTHON else "SGLang-Omni"}
                               for key in moss.backends()],
+            "moss_models": [{"key": key, "label": model.label} for key, model in moss.MODELS.items()],
+            "default_moss_model": moss.DEFAULT_MODEL,
             "translators": [{"key": pipeline.TRANSLATOR_HYMT, "label": "Hy-MT2 1.8B"},
                             {"key": pipeline.TRANSLATOR_GEMINI, "label": "Gemini"}],
             "separators": list(pipeline.SEPARATOR_MODELS), "default_separator": DEFAULT_SEPARATOR,
@@ -789,7 +792,8 @@ def install_dubbing_page(
                   project,
                   body.get("manual_reply") or "", body.get("style") or pipeline.DEFAULT_STYLE,
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
-                  bool(body.get("readings", False)), str(body.get("moss_backend") or "")]
+                  bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
+                  str(body.get("moss_model") or "")]
         read_frame = reader(3, session_index=0)
 
         def read_analysis(run, update):

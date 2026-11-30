@@ -188,6 +188,7 @@ class AnalyzeRequest:
     shorten_lines: bool = False
     readings: bool = False
     moss_backend: str = ""
+    moss_model: str = ""
 
 
 @dataclass(frozen=True)
@@ -429,7 +430,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         found = yield from blocking(
             "Finding speakers and transcribing with MOSS",
             lambda report: moss.transcribe(runtime, speech, duration=duration, free_gpu=free_gpu,
-                                           hf_token=hf_token, report=report, backend=request.moss_backend))
+                                           hf_token=hf_token, report=report, backend=request.moss_backend,
+                                           model=request.moss_model))
         found = moss_lines(found)
         if not found:
             raise H3Error("No speech was found in this source.")
@@ -536,7 +538,7 @@ def _transcript_key(request: AnalyzeRequest) -> str:
     if request.pipeline == PIPELINE_LOCAL and request.refine_timestamps:
         settings.update(refinement=refinement.REVISION, language=_language(request.source_language))
     if request.pipeline == PIPELINE_MOSS:
-        settings.update(model=f"{moss.MODEL_REPO}@{moss.MODEL_REVISION[:12]}")
+        settings.update(model=moss.resolve_model(request.moss_model).identity)
         backend = moss.resolve_backend(request.moss_backend)
         if backend != moss.BACKEND_SGLANG:
             settings["backend"] = backend

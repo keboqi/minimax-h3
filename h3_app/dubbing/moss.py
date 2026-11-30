@@ -3,7 +3,7 @@
 SGLang runs in Drama 3's environment as a second managed server on its own port.
 Like Drama 3's server, it sleeps after analysis by moving its CUDA state to host
 RAM. The next analysis wakes it in seconds, and an unload stops it.
-The Python backend loads the same checkpoint for one recording at a time.
+The Python backend loads the selected checkpoint for one recording at a time.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 MODEL_REPO = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
 MODEL_REVISION = "704aa4a9c304e8520be88901e0d1960158ef5b15"
+DEFAULT_MODEL = "official"
 DOWNLOAD_GB = 1.9
 MAX_SECONDS = 90 * 60
 BACKEND_SGLANG = "sglang"
@@ -36,6 +37,31 @@ SEGMENT_START = re.compile(r"\[(?P<start>\d+(?:\.\d+)?)\]\s*\[(?P<speaker>S\d+)\
 TRAILING_END = re.compile(r"\[(?P<end>\d+(?:\.\d+)?)\]\s*$")
 TIMESTAMP = re.compile(r"\[\d+(?:\.\d+)?\]")
 SPEAKER_PREFIX = re.compile(r"^\s*\[(?P<speaker>S\d+)\]\s*", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class MossModel:
+    label: str
+    repo: str
+    revision: str
+
+    @property
+    def identity(self) -> str:
+        return f"{self.repo}@{self.revision[:12]}"
+
+
+MODELS = {
+    DEFAULT_MODEL: MossModel("Official (OpenMOSS)", MODEL_REPO, MODEL_REVISION),
+    "ja-nsfw": MossModel("Japanese (JA-NSFW)", "jaykwok/MOSS-Transcribe-Diarize-JA-NSFW",
+                        "0c8efd2309272acca77fb1cccc22b490fbd55957"),
+}
+
+
+def resolve_model(model: str = "") -> MossModel:
+    selected = model or DEFAULT_MODEL
+    if selected not in MODELS:
+        raise H3Error(f"Unknown MOSS model: {selected}.")
+    return MODELS[selected]
 
 
 @dataclass(frozen=True)
@@ -54,9 +80,10 @@ class MossSettings:
     start_timeout: float = 1800.0
     request_timeout: float = 3600.0
     sleep_mode: str = "auto"
+    model: MossModel = MODELS[DEFAULT_MODEL]
 
     @classmethod
-    def from_environment(cls, runtime) -> "MossSettings":
+    def from_environment(cls, runtime, model: MossModel = MODELS[DEFAULT_MODEL]) -> "MossSettings":
         env = os.environ
         drama3_data = Path(env.get("H3_DRAMA3_SGLANG_DATA") or runtime.comfy_dir.parent / "drama3-serving")
         return cls(
@@ -66,6 +93,7 @@ class MossSettings:
             port=int(env.get("H3_MOSS_SGLANG_PORT", "8097")),
             memory_gib=float(env.get("H3_MOSS_SGLANG_MEMORY_GIB", "19")),
             sleep_mode=env.get("H3_MOSS_SGLANG_SLEEP", env.get("H3_DRAMA3_SGLANG_SLEEP", "auto")).lower(),
+            model=model,
         )
 
     def memory_fraction(self, free_mib: float | None) -> float:
@@ -85,7 +113,7 @@ class MossSettings:
 
     @property
     def model_dir(self) -> Path:
-        return model_dir(self.model_root)
+        return model_dir(self.model_root, self.model)
 
     @property
     def media_dir(self) -> Path:
@@ -185,25 +213,25 @@ def reply_lines(reply: dict, duration: float | None = None) -> list[dict]:
     return lines or parse_transcript(reply.get("text", ""), duration)
 
 
-def model_dir(root: Path) -> Path:
-    return root / f"{MODEL_REPO.replace('/', '--')}--{MODEL_REVISION[:12]}"
+def model_dir(root: Path, model: MossModel = MODELS[DEFAULT_MODEL]) -> Path:
+    return root / f"{model.repo.replace('/', '--')}--{model.revision[:12]}"
 
 
 def model_root(runtime) -> Path:
     return Path(os.getenv("H3_MOSS_SGLANG_MODELS") or runtime.comfy_dir / "models" / "dubbing" / "moss")
 
 
-def ensure_model(target: Path, *, token=None, log=print) -> Path:
-    """Download the pinned checkpoint shared by both backends."""
+def ensure_model(target: Path, *, model: MossModel = MODELS[DEFAULT_MODEL], token=None, log=print) -> Path:
+    """Download the selected pinned checkpoint for either backend."""
     marker = target / ".h3-complete"
     if marker.is_file():
         return target
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     from huggingface_hub import snapshot_download
 
-    log(f"[MOSS] Downloading {MODEL_REPO}@{MODEL_REVISION[:12]} (~{DOWNLOAD_GB:.0f} GB, first use only).")
-    snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir=target, token=token)
-    marker.write_text(MODEL_REVISION, encoding="utf-8")
+    log(f"[MOSS] Downloading {model.identity} (~{DOWNLOAD_GB:.0f} GB, first use only).")
+    snapshot_download(model.repo, revision=model.revision, local_dir=target, token=token)
+    marker.write_text(model.revision, encoding="utf-8")
     persist_caches()
     return target
 
@@ -285,11 +313,12 @@ def resolve_backend(backend: str = "") -> str:
 
 
 def transcribe(runtime, audio: Path, *, duration: float, free_gpu: Callable[[], None], hf_token=None,
-               report: Callable[[str], None] = lambda _message: None, backend: str = "") -> list[dict]:
+               report: Callable[[str], None] = lambda _message: None, backend: str = "", model: str = "") -> list[dict]:
     """Return timed speaker lines from the selected backend."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
     selected = resolve_backend(backend)
+    checkpoint = resolve_model(model)
     if duration > MAX_SECONDS:
         raise H3Error(f"MOSS transcribes up to {MAX_SECONDS // 60} minutes at once; this source runs "
                       f"{duration / 60:.0f}. Use Qwen3-ASR or Gemini, or trim the source.")
@@ -297,14 +326,14 @@ def transcribe(runtime, audio: Path, *, duration: float, free_gpu: Callable[[], 
         from . import moss_python
 
         raw = moss_python.transcribe(runtime, audio, duration=duration, free_gpu=free_gpu,
-                                     hf_token=hf_token, report=report)
+                                     hf_token=hf_token, report=report, model=checkpoint)
         return parse_transcript(raw, duration)
-    settings = MossSettings.from_environment(runtime)
-    server = shared_server(settings)
+    settings = MossSettings.from_environment(runtime, checkpoint)
     report("Preparing the SGLang-Omni environment (first use installs it)")
     environment.prepare(settings.venv)
-    report("Downloading MOSS-Transcribe-Diarize (first use only)")
-    ensure_model(settings.model_dir, token=hf_token)
+    report(f"Preparing MOSS model · {checkpoint.label} (downloads on first use)")
+    ensure_model(settings.model_dir, model=checkpoint, token=hf_token)
+    server = shared_server(settings)
     _make_room(settings)
     server.ensure_ready(free_gpu, report)
     report("Finding speakers and transcribing with MOSS")

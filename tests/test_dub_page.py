@@ -261,8 +261,8 @@ class WorkshopPageTests(PageTests):
         analyzed = self.session([{"start": 0, "end": 1, "speaker": "speaker1", "source": "Hi", "translation": "Salut"}])
 
         def analyze(*values):
-            # Rewrite and the Gemini prompt options reach the handler.
-            self.assertEqual(values[-4:], (True, False, True, ""))
+            # Rewrite and the Gemini prompt options reach the handler, with MOSS options omitted.
+            self.assertEqual(values[-5:], (True, False, True, "", ""))
             yield None, None, None, "Transcribing with Gemini", None
             yield analyzed.id, {}, [], "Found 1 line(s).", None
 
@@ -477,19 +477,23 @@ class StudioPageTests(PageTests):
                 export.assert_called_once_with({"video": str(video), "subtitles": str(subtitles),
                                                 "mode": "both", "lip_sync": lip_sync})
 
-    def test_analysis_page_offers_and_forwards_moss_python(self):
+    def test_analysis_page_offers_and_forwards_moss_backend_and_model(self):
         boot = self.client.get(f"{API}/boot").json()
         self.assertEqual(boot["moss_pipeline"], pipeline.PIPELINE_MOSS)
         self.assertIn({"key": "python", "label": "Python"}, boot["moss_backends"])
         self.assertIn("moss_backend", boot["project_keys"])
+        self.assertEqual(boot["default_moss_model"], "official")
+        self.assertIn({"key": "ja-nsfw", "label": "Japanese (JA-NSFW)"}, boot["moss_models"])
+        self.assertIn("moss_model", boot["project_keys"])
 
         def analyze(*values):
-            self.assertEqual((values[4], values[-1]), (pipeline.PIPELINE_MOSS, "python"))
+            self.assertEqual((values[4], *values[-2:]), (pipeline.PIPELINE_MOSS, "python", "ja-nsfw"))
             yield None, None, None, "Finding speakers and transcribing with MOSS", None
 
         with patch.object(self.handlers, "analyze_source", analyze):
             self.client.post(f"{API}/analyze", json={"source": str(self.media), "pipeline": pipeline.PIPELINE_MOSS,
-                                                     "moss_backend": "python"}).raise_for_status()
+                                                     "moss_backend": "python",
+                                                     "moss_model": "ja-nsfw"}).raise_for_status()
             self.assertIsNone(self.wait("analyze")["error"])
 
     def test_studio_shares_from_workshop_only(self):

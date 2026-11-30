@@ -13,6 +13,8 @@ const selectedPipeline = (app) => (app.boot.pipelines.find((p) => p.key === app.
   || app.boot.pipelines[0]).key;
 const selectedMossBackend = (app) => (app.boot.moss_backends.find((b) => b.key === app.settings.moss_backend)
   || app.boot.moss_backends[0]).key;
+const selectedMossModel = (app) => app.boot.moss_models.find((m) => m.key === app.settings.moss_model)?.key
+  || app.boot.default_moss_model;
 const gemini = (app) => app.boot.translators[1].key;
 
 function fileCard(source, {replace = true} = {}) {
@@ -181,6 +183,10 @@ function transcription(app) {
         </button>`).join("")}
       </div>
       ${pipe === app.boot.moss_pipeline ? `
+        <label class="field inline">MOSS model
+          <select data-setting="moss_model">${app.boot.moss_models.map((m) => `
+            <option value="${esc(m.key)}" ${m.key === selectedMossModel(app) ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
+        </label>
         <label class="field inline">MOSS backend
           <select data-setting="moss_backend">${app.boot.moss_backends.map((b) => `
             <option value="${esc(b.key)}" ${b.key === selectedMossBackend(app) ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
@@ -340,11 +346,18 @@ async function loadRecent(app) {
   }
 }
 
+function selectSource(app, source) {
+  if (app.source && app.source.path !== source?.path) {
+    app.settings.moss_model = app.boot.default_moss_model;
+  }
+  app.source = source;
+}
+
 async function upload(app, file) {
   if (!file) return;
   toast(`Uploading ${file.name}…`);
   try {
-    app.source = (await api.upload(file)).source;
+    selectSource(app, (await api.upload(file)).source);
     toast(`${file.name} is ready to analyze.`);
     app.render();
   } catch (error) {
@@ -357,6 +370,7 @@ export function analyzeBody(app, extra = {}) {
   const same = s.target_language === app.boot.same;
   const style = same && s.rewrite ? s.rewrite_style : s.style;
   return {...s, style, pipeline: selectedPipeline(app), moss_backend: selectedMossBackend(app),
+    moss_model: selectedMossModel(app),
     source: app.source?.path || null,
     api_key: app.apiKey, manual_reply: app.manualReply,
     rewrite_by_hand: same && s.rewrite && s.rewrite_by_hand,
@@ -381,7 +395,7 @@ export function bindSource(app) {
       if (app.sourceTab === "sessions") app.recentLoaded = false;
       app.render();
     } else if (action === "replace-file") {
-      app.source = null;
+      selectSource(app, null);
       app.sourceTab = "upload";
       app.render();
     } else if (action === "refresh-media") {
@@ -393,7 +407,7 @@ export function bindSource(app) {
       app.project = null;
       await app.refresh();
       if (app.session) {
-        app.source = app.session.source;
+        selectSource(app, app.session.source);
         s.target_language = app.session.target_language || s.target_language;
         s.rewrite = app.session.rewrite;
         if (app.session.rewrite_style) s.rewrite_style = app.session.rewrite_style;
@@ -477,7 +491,7 @@ export function bindSource(app) {
       const path = event.target.value;
       if (!path) return;
       try {
-        app.source = (await api.get("source", {path})).source;
+        selectSource(app, (await api.get("source", {path})).source);
         app.render();
       } catch (error) {
         toast(error.message, {error: true});

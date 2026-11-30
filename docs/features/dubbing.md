@@ -108,6 +108,9 @@ audible.
   settings below. MOSS-Transcribe-Diarize transcribes the whole recording (up to
   90 minutes) in one pass with speaker labels and timestamps; long turns are
   split into subtitle-sized lines at sentence ends, and Hy-MT2 translates them.
+  **MOSS model** defaults to **Official (OpenMOSS)**. Choose **Japanese (JA-NSFW)**
+  for a Japanese adult recording. New recordings start with the official model.
+  [Japanese checkpoint](https://huggingface.co/jaykwok/MOSS-Transcribe-Diarize-JA-NSFW?not-for-all-audiences=true)
   Choose **Python** under **MOSS backend** for short clips. It runs one
   recording at a time directly with Transformers. **SGLang-Omni** is the
   default on Linux and is suited to longer recordings. Windows uses Python.
@@ -553,7 +556,7 @@ choice.
 - Speech uses Drama 3 on SGLang-Omni, so dubbing requires Linux, like Soundstage.
   Transcription with Qwen3-ASR, MOSS (Python) or Gemini, translation and
   downloads have no such limit.
-- Both MOSS backends share the checkpoint in `ComfyUI/models/dubbing/moss`.
+- Both MOSS backends share the downloaded checkpoints in `ComfyUI/models/dubbing/moss`.
   Python requires a CUDA GPU. Modal's GPU image includes the Transformers
   environment. Local installs prepare it on first use in
   `h3/moss-python-venv` (`H3_MOSS_PYTHON_VENV`). It loads the

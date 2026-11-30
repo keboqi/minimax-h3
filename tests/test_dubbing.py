@@ -332,6 +332,20 @@ class WorkerHelperTests(unittest.TestCase):
         self.assertEqual((flag("--asr.engine.max_running_requests"), flag("--asr.engine.cuda_graph_max_bs")),
                          ("1", "1"))
 
+    def test_switching_moss_models_restarts_sglang_with_the_selected_checkpoint(self):
+        runtime = runtime_for(Path("/tmp/h3"))
+        official = moss.MossSettings.from_environment(runtime)
+        japanese = moss.MossSettings.from_environment(runtime, moss.resolve_model("ja-nsfw"))
+        self.assertNotEqual(official.model_dir, japanese.model_dir)
+        with patch.object(moss, "_SERVER", None), patch.object(moss.MossServer, "stop") as stop:
+            first = moss.shared_server(official)
+            second = moss.shared_server(japanese)
+            self.assertIsNot(first, second)
+            self.assertIs(second, moss.shared_server(japanese))
+            stop.assert_called_once()
+        with patch.object(moss, "gpu_memory", return_value=None):
+            self.assertEqual(second.command()[3], str(japanese.model_dir))
+
     def test_other_jobs_sleep_moss_and_unload_stops_it(self):
         with patch.object(moss, "release_all") as release, patch.object(moss, "stop_all") as stop:
             moss.release_for_job(moss.FAMILY)
@@ -372,7 +386,9 @@ class WorkerHelperTests(unittest.TestCase):
             lines = moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu)
             self.assertEqual(lines, [{"start": 0.2, "end": 1.6, "speaker": "S02", "text": "Hello."}])
             python.assert_called_once_with(runtime, audio, duration=2.0, free_gpu=free_gpu,
-                                           hf_token=None, report=unittest.mock.ANY)
+                                           hf_token=None, report=unittest.mock.ANY, model=moss.resolve_model())
+            moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, model="ja-nsfw")
+            self.assertEqual(python.call_args.kwargs["model"], moss.resolve_model("ja-nsfw"))
             with self.assertRaisesRegex(H3Error, "requires Linux"):
                 moss.transcribe(runtime, audio, duration=2.0, free_gpu=free_gpu, backend=moss.BACKEND_SGLANG)
             server.assert_not_called()
@@ -381,11 +397,16 @@ class WorkerHelperTests(unittest.TestCase):
         request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS)
         python_request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS,
                                                  moss_backend=moss.BACKEND_PYTHON)
+        japanese_request = pipeline.AnalyzeRequest("speech.wav", pipeline=pipeline.PIPELINE_MOSS,
+                                                   moss_model="ja-nsfw")
         with patch.object(moss, "supported", return_value=True):
             old_key = json.loads(pipeline._transcript_key(request))
             self.assertNotIn("backend", old_key)
+            self.assertEqual(old_key["model"], f"{moss.MODEL_REPO}@{moss.MODEL_REVISION[:12]}")
             self.assertEqual(json.loads(pipeline._transcript_key(python_request)),
                              {**old_key, "backend": moss.BACKEND_PYTHON})
+            self.assertEqual(json.loads(pipeline._transcript_key(japanese_request)),
+                             {**old_key, "model": moss.resolve_model("ja-nsfw").identity})
         with patch.object(moss, "supported", return_value=False):
             self.assertEqual(pipeline._transcript_key(request), pipeline._transcript_key(python_request))
 

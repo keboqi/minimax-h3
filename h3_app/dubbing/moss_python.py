@@ -31,7 +31,7 @@ def _make_room(duration: float, free_gpu) -> None:
         release()
 
 
-def transcribe(runtime, audio: Path, *, duration: float, free_gpu, hf_token, report) -> str:
+def transcribe(runtime, audio: Path, *, duration: float, free_gpu, hf_token, report, model: moss.MossModel) -> str:
     venv = Path(os.getenv("H3_MOSS_PYTHON_VENV") or runtime.script_dir / "h3" / "moss-python-venv")
     logs = tools.log_dir(runtime)
     with TemporaryDirectory(prefix="moss-python-", dir=logs) as temp:
@@ -41,8 +41,8 @@ def transcribe(runtime, audio: Path, *, duration: float, free_gpu, hf_token, rep
             venv, log, name=LABEL, label=LABEL, fingerprint=moss_python_fingerprint(),
             ready_marker=MOSS_PYTHON_READY_MARKER, install_commands=moss_python_install_commands,
             timeout=2400, report=report)
-        report("Downloading MOSS-Transcribe-Diarize (first use only)")
-        checkpoint = moss.ensure_model(moss.model_dir(moss.model_root(runtime)), token=hf_token)
+        report(f"Preparing MOSS model · {model.label} (downloads on first use)")
+        checkpoint = moss.ensure_model(moss.model_dir(moss.model_root(runtime), model), model=model, token=hf_token)
         _make_room(duration, free_gpu)
         result = work / "transcript.txt"
         # Keep the checkpoint's usual budget for short clips and allow more for long transcripts.
