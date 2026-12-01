@@ -90,6 +90,7 @@ from h3_app.catalog import (
     H3_LATENT_UPSCALE_METHODS,
     H3_LATENT_UPSCALE_STANDARD,
     IMAGE_EXTENSIONS,
+    MEDIA_IMAGE_EXTENSIONS,
     IMAGE_VAE_CHOICES,
     INPUT_IMAGE_FRAME_PRESETS,
     INPUT_IMAGE_UPSCALE_SLOTS,
@@ -195,6 +196,7 @@ MEDIA = MediaController(MediaServices(
     probe_video_metadata=lambda *args, **kwargs: probe_video_metadata(*args, **kwargs),
     write_snapshot=lambda *args, **kwargs: write_snapshot(*args, **kwargs),
     run_kandinsky_imagesr=lambda **kwargs: _run_kandinsky_imagesr(**kwargs),
+    run_unlimited_svg=lambda **kwargs: _run_unlimited_svg(**kwargs),
 ))
 
 
@@ -203,6 +205,18 @@ def _run_kandinsky_imagesr(**kwargs):
     from h3_models import resolve_hf_token
 
     return kandinsky_imagesr.run(
+        **kwargs,
+        runtime=_runtime_config(),
+        free_gpu=free_comfy_vram,
+        hf_token=resolve_hf_token(),
+    )
+
+
+def _run_unlimited_svg(**kwargs):
+    from h3_app import unlimited_svg
+    from h3_models import resolve_hf_token
+
+    return unlimited_svg.run(
         **kwargs,
         runtime=_runtime_config(),
         free_gpu=free_comfy_vram,
@@ -266,7 +280,7 @@ def build_server(demo: gr.Blocks, allowed_paths: list[str]) -> FastAPI:
             LTX25_WORKFLOWS,
             LTX25_WORKFLOW_TEMPLATE_DIR,
             VIDEO_EXTENSIONS,
-            IMAGE_EXTENSIONS,
+            MEDIA_IMAGE_EXTENSIONS,
             AUDIO_EXTENSIONS,
             css,
             GALLERY_THUMBNAILS_DIR,

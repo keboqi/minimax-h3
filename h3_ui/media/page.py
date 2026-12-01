@@ -26,13 +26,21 @@ from fastapi.responses import FileResponse, Response
 
 import h3_models as models
 from h3_app import catalog
-from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, LAYER_DECOMPOSITION, VIDEO_EXTENSIONS
+from h3_app.catalog import (
+    AUDIO_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    LAYER_DECOMPOSITION,
+    MEDIA_IMAGE_EXTENSIONS,
+    UNLIMITED_SVG,
+    VIDEO_EXTENSIONS,
+)
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, JobCancelled
 from h3_app.layered_images import (
     layer_project_path, project_lock, read_layer_png, read_layer_project, save_layer_project,
 )
 from h3_app.provenance import read_snapshot
+from h3_app.unlimited_svg import validate_unlimited_svg_temperature
 from h3_app.workflows.ming_layers import (
     DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS, layer_prompt,
 )
@@ -52,7 +60,7 @@ KINDS = ("Video", "Image", "Audio")
 PAGE_SIZE = 48
 IMPORT_LIMIT = 100  # Files in one Add media batch.
 SORTS = (("Newest first", "newest"), ("Oldest first", "oldest"), ("Name", "name"))
-EXTENSIONS = {"Video": VIDEO_EXTENSIONS, "Image": IMAGE_EXTENSIONS, "Audio": AUDIO_EXTENSIONS}
+EXTENSIONS = {"Video": VIDEO_EXTENSIONS, "Image": MEDIA_IMAGE_EXTENSIONS, "Audio": AUDIO_EXTENSIONS}
 NOUNS = {"Video": "video", "Image": "image", "Audio": "audio"}
 SCAN, DOWNLOAD, ENHANCE = "scan", "download", "enhance"
 BUSY = {SCAN: "A historical scan is already running.", DOWNLOAD: "A download is already running.",
@@ -64,6 +72,7 @@ IMAGE_METHODS = (
     *catalog.KANDINSKY_IMAGESR_OPTIONS,
     catalog.LTX25_CQ_IMAGE_ENHANCER,
     LAYER_DECOMPOSITION,
+    UNLIMITED_SVG,
 )
 LTX_OPTIONS = {catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE} | set(catalog.LTX25_SAME_RESOLUTION_OPTIONS)
 METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. "
@@ -104,11 +113,13 @@ def method_fields(value: str) -> dict[str, Any]:
         or value in catalog.KANDINSKY_IMAGESR_OPTIONS
     )
     return {
-        "seed": grouped or value == LAYER_DECOMPOSITION,
+        "seed": grouped or value in (LAYER_DECOMPOSITION, UNLIMITED_SVG),
         "layers": value == LAYER_DECOMPOSITION,
+        "svg": value == UNLIMITED_SVG,
         "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
         "ltx_model": grouped and value in LTX_OPTIONS,
         "creativity": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
+        "temperature": value == UNLIMITED_SVG,
         "prompt": grouped and prompt,
         "prompt_hint": hint,
         "resolution": ai and value not in catalog.LTX25_SAME_RESOLUTION_OPTIONS and not fixed_scale,
@@ -276,6 +287,7 @@ def _extract_structured_metadata(
         add_param("Sampling", " · ".join(step_parts))
 
     add_param("Creativity", lookup("creativity"))
+    add_param("Temperature", lookup("temperature"))
     add_param("Language", lookup("target_lang", "target_language", "language"))
     if layered:
         try:
@@ -434,6 +446,7 @@ class MediaPageState:
                 "engine": str(media_meta.get("family") or meta.get("family") or ""),
                 "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
                 "layered": is_layered,
+                "svg": mode == "Image" and resolved.suffix.lower() == ".svg",
                 "thumb": f"/media-previews/{Path(thumb).name}?v={version}",
             })
         status = f"{page.total} matching assets · {page.status}" + (
@@ -485,6 +498,8 @@ class MediaPageState:
                                     indent=2, ensure_ascii=False),
             )
         found["views"] = self.views(file, mode, snapshot)
+        if mode == "Image" and file.suffix.lower() == ".svg":
+            found["svg"] = True
         project = layer_project_path(file.resolve())
         is_layered = mode == "Image" and project.is_file() and not project.is_symlink()
         if is_layered:
@@ -726,8 +741,10 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         return found
 
     def serve(file: Path, download: bool) -> FileResponse:
-        return FileResponse(file, filename=file.name if download else None,
-                            headers={"Cache-Control": "private, max-age=3600"})
+        headers = {"Cache-Control": "private, max-age=3600"}
+        if file.suffix.lower() == ".svg" and not download:
+            headers["Content-Security-Policy"] = "sandbox"
+        return FileResponse(file, filename=file.name if download else None, headers=headers)
 
     def checked(request: Request, action: Callable[[], Path], download: bool = False) -> FileResponse:
         try:
@@ -886,7 +903,10 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         destinations = services.set_as()
         if destinations is None:
             raise H3Error("Set as isn't available here.")
-        path = str(pages.managed(str(body.get("path") or ""), "Image"))
+        managed = pages.managed(str(body.get("path") or ""), "Image")
+        if managed.suffix.lower() not in IMAGE_EXTENSIONS:
+            raise H3Error("SVG files cannot be sent to raster studio inputs; choose a PNG, JPG, or WebP image.")
+        path = str(managed)
         return {"message": plain(destinations.queue(owner, str(body.get("name") or ""), path))}
 
     # Deletion --------------------------------------------------------------------------
@@ -1071,6 +1091,11 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             if not 0 <= creativity <= 8:
                 raise H3Error("Creativity must be between 0 and 8.")
             prompt_value = str(creativity)
+        if method == UNLIMITED_SVG:
+            temperature = validate_unlimited_svg_temperature(
+                body.get("temperature", catalog.UNLIMITED_SVG_DEFAULT_TEMPERATURE)
+            )
+            prompt_value = f"{temperature:g}"
         settings = [method, seed,
                   choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
                          services.seedvr2_default or models.DEFAULT_SEEDVR2_MODEL),
@@ -1115,7 +1140,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
         def work(run: MediaRun):
             if not run.batch_paths:
                 run.result, detail = process(run, paths[0])
-                if method == LAYER_DECOMPOSITION and run.result is None:
+                if method in (LAYER_DECOMPOSITION, UNLIMITED_SVG) and run.result is None:
                     raise H3Error(detail)
                 return
 

@@ -20,6 +20,7 @@ from h3_app.catalog import (
     RECAVSR_4X,
     RECAVSR_OPTIONS,
     RELAYVSR_OPTIONS,
+    UNLIMITED_SVG,
 )
 from .job_bindings import bind_gpu_action, owned_generation, owned_interrupt
 from .media_view import GalleryView
@@ -194,7 +195,7 @@ def bind_gallery_view(
             gr.update(value=False),
             gr.update(
                 choices=(
-                    [seedvr_option, *RELAYVSR_OPTIONS, *KANDINSKY_IMAGESR_OPTIONS, LTX25_CQ_IMAGE_ENHANCER]
+                    [seedvr_option, *RELAYVSR_OPTIONS, *KANDINSKY_IMAGESR_OPTIONS, LTX25_CQ_IMAGE_ENHANCER, UNLIMITED_SVG]
                     if value == "Image" else video_postprocess_options
                 ),
                 value=KANDINSKY_IMAGESR_4X if value == "Image" else RECAVSR_4X,
@@ -282,7 +283,10 @@ def bind_gallery_view(
     view.postprocess.change(
         lambda value: (
             gr.update(visible=(
-                value in ai_options or value == LTX25_CQ_IMAGE_ENHANCER or value in KANDINSKY_IMAGESR_OPTIONS
+                value in ai_options
+                or value == LTX25_CQ_IMAGE_ENHANCER
+                or value in KANDINSKY_IMAGESR_OPTIONS
+                or value == UNLIMITED_SVG
             ) and value != H3_REFINEMENT),
             gr.update(visible=value == seedvr_option),
             gr.update(

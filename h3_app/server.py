@@ -240,13 +240,16 @@ def build_server(
     @app.get("/media-previews/{filename}", include_in_schema=False)
     def media_preview(filename: str) -> FileResponse:
         root = config.thumbnail_dir
-        if root is None or not re.fullmatch(r"[a-zA-Z0-9_-]+\.(jpg|png)", filename):
+        if root is None or not re.fullmatch(r"[a-zA-Z0-9_-]+\.(jpg|png|svg)", filename):
             raise HTTPException(status_code=404, detail="Preview not found")
         root = root.resolve()
         candidate = (root / filename).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             raise HTTPException(status_code=404, detail="Preview not found")
-        return FileResponse(candidate, headers={"Cache-Control": "private, max-age=60"})
+        headers = {"Cache-Control": "private, max-age=60"}
+        if candidate.suffix.lower() == ".svg":
+            headers["Content-Security-Policy"] = "sandbox"
+        return FileResponse(candidate, headers=headers)
 
     @app.get("/video-posters", include_in_schema=False)
     def video_poster(path: str) -> FileResponse:
@@ -331,10 +334,13 @@ def build_server(
             or not candidate.is_file()
         ):
             raise HTTPException(status_code=404, detail="Media not found")
+        headers = {"Cache-Control": "private, max-age=60"} if not download else {}
+        if candidate.suffix.lower() == ".svg" and not download:
+            headers["Content-Security-Policy"] = "sandbox"
         return FileResponse(
             candidate,
             filename=candidate.name if download else None,
-            headers={"Cache-Control": "private, max-age=60"} if not download else None,
+            headers=headers or None,
         )
 
     @app.api_route(

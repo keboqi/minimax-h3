@@ -30,15 +30,19 @@ from h3_app.catalog import (
     LTX25_CQ_IMAGE_ENHANCER,
     LTX25_POSTPROCESS_MODELS,
     LTX25_SAME_RESOLUTION_OPTIONS,
+    MEDIA_IMAGE_EXTENSIONS,
     POSTPROCESS_OPTIONS,
     RECAVSR_OPTIONS,
     RELAYVSR_OPTIONS,
     SEEDVR2_UPSCALE,
+    UNLIMITED_SVG,
+    UNLIMITED_SVG_DEFAULT_TEMPERATURE,
     UPSCALE_RESOLUTION_PRESETS,
     VIDEO_EXTENSIONS,
 )
 from h3_app.errors import H3Error
 from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
+from h3_app.unlimited_svg import validate_unlimited_svg_temperature
 from h3_app.workflows.kandinsky_vsr import check_kandinsky_vsr_size, kandinsky_vsr_model_keys
 from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 from h3_app.workflows.relayvsr import (
@@ -107,6 +111,7 @@ class MediaServices:
     probe_video_metadata: Callable[..., Any]
     write_snapshot: Callable[..., Any]
     run_kandinsky_imagesr: Callable[..., Any] | None = None
+    run_unlimited_svg: Callable[..., Any] | None = None
 
 
 class MediaController:
@@ -217,7 +222,7 @@ class MediaController:
         source = Path(uploaded_media).expanduser().resolve()
         extensions = {
             "Video": VIDEO_EXTENSIONS,
-            "Image": IMAGE_EXTENSIONS,
+            "Image": MEDIA_IMAGE_EXTENSIONS,
             "Audio": AUDIO_EXTENSIONS,
         }[media_mode]
         if not source.is_file() or source.suffix.lower() not in extensions:
@@ -801,6 +806,7 @@ class MediaController:
         progress=gr.Progress(track_tqdm=False),
         *,
         creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
+        temperature: float = UNLIMITED_SVG_DEFAULT_TEMPERATURE,
         layer_settings: str = "",
     ):
         """Enhance one selected gallery still and retain its original."""
@@ -808,10 +814,65 @@ class MediaController:
         try:
             if not selected_image:
                 raise H3Error("Select a gallery image first.")
+            source = self.managed_gallery_image_path(selected_image)
+            if source.suffix.lower() not in IMAGE_EXTENSIONS:
+                raise H3Error("Select a raster image (PNG, JPG, or WebP) to process.")
             if option == LAYER_DECOMPOSITION:
-                source = self.managed_gallery_image_path(selected_image)
                 yield from self._decompose_gallery_image(
                     source, layer_settings, seed, force_offload, request, progress,
+                )
+                return
+            if option == UNLIMITED_SVG:
+                from PIL import Image, ImageOps
+
+                if self.services.run_unlimited_svg is None:
+                    raise H3Error("Unlimited-SVG worker is not configured.")
+                checked_temp = validate_unlimited_svg_temperature(temperature)
+                actual_seed = int(seed)
+                if actual_seed < 0 and checked_temp > 0.0:
+                    actual_seed = random.randrange(0, 2**63 - 1)
+                with Image.open(source) as still:
+                    source_width, source_height = ImageOps.exif_transpose(still).size
+                mode_note = "greedy" if checked_temp == 0.0 else f"temp {checked_temp:g}"
+                yield self.gallery_media_progress_result(
+                    f"Converting `{source.name}` to SVG with {UNLIMITED_SVG} ({mode_note})"
+                )
+                output_token = uuid.uuid4().hex
+                output_dir = (self._runtime().output_dir / "h3" / "input_upscale").resolve()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                result = output_dir / f"unlimited_svg_{output_token}_gallery.svg"
+                reply = self.services.run_unlimited_svg(
+                    input_path=source,
+                    output_path=result,
+                    temperature=checked_temp,
+                    seed=actual_seed,
+                    force_offload=bool(force_offload),
+                )
+                out_w = int((reply or {}).get("width") or source_width)
+                out_h = int((reply or {}).get("height") or source_height)
+                self.services.write_snapshot(
+                    result,
+                    {
+                        "source_asset_ids": [uuid.uuid5(uuid.NAMESPACE_URL, source.resolve().as_uri()).hex],
+                        "family": UNLIMITED_SVG,
+                        "settings": {
+                            "source": source.name,
+                            "source_resolution": f"{source_width}×{source_height}",
+                            "target_resolution": f"{out_w}×{out_h}",
+                            "model": "baidu/Unlimited-SVG",
+                            "method": UNLIMITED_SVG,
+                            "temperature": checked_temp,
+                            "seed": actual_seed if checked_temp > 0.0 else "deterministic",
+                        },
+                    },
+                )
+                progress(1, desc="Complete")
+                yield self.gallery_media_processed_result(
+                    "Image",
+                    result,
+                    UNLIMITED_SVG,
+                    time.monotonic() - started,
+                    request,
                 )
                 return
             cq_image = option == LTX25_CQ_IMAGE_ENHANCER
@@ -825,7 +886,6 @@ class MediaController:
                 raise H3Error(
                     f"Unsupported image enhancement method: {option}"
                 )
-            source = self.managed_gallery_image_path(selected_image)
             if kandinsky_img:
                 from PIL import Image, ImageOps
 
@@ -1057,6 +1117,9 @@ class MediaController:
             creativity = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY
             if option in KANDINSKY_IMAGESR_OPTIONS and str(ltx25_prompt or "").strip().isdigit():
                 creativity = int(str(ltx25_prompt).strip())
+            temperature = UNLIMITED_SVG_DEFAULT_TEMPERATURE
+            if option == UNLIMITED_SVG and str(ltx25_prompt or "").strip():
+                temperature = validate_unlimited_svg_temperature(str(ltx25_prompt).strip())
             yield from self.postprocess_selected_gallery_image(
                 selected_media,
                 option,
@@ -1067,6 +1130,7 @@ class MediaController:
                 request,
                 progress,
                 creativity=creativity,
+                temperature=temperature,
                 layer_settings=ltx25_prompt if option == LAYER_DECOMPOSITION else "",
             )
             return

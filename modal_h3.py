@@ -78,6 +78,7 @@ DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
 MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
 KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
+UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
@@ -170,6 +171,9 @@ from h3_requirements import (  # noqa: E402
     KANDINSKY_IMAGESR_READY_MARKER,
     kandinsky_imagesr_fingerprint,
     kandinsky_imagesr_install_commands,
+    UNLIMITED_SVG_READY_MARKER,
+    unlimited_svg_fingerprint,
+    unlimited_svg_install_commands,
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
@@ -825,6 +829,14 @@ image = image.run_commands(
     f"{(KANDINSKY_IMAGESR_VENV / KANDINSKY_IMAGESR_READY_MARKER).as_posix()}",
 )
 
+# Baidu Unlimited-SVG requires transformers==4.46.3, so it runs in an isolated
+# environment beside ComfyUI. Model weights download lazily on first use.
+image = image.run_commands(
+    *(shlex.join(command) for command in unlimited_svg_install_commands(UNLIMITED_SVG_VENV)),
+    f"echo {unlimited_svg_fingerprint()} > "
+    f"{(UNLIMITED_SVG_VENV / UNLIMITED_SVG_READY_MARKER).as_posix()}",
+)
+
 if IS_LOCAL:
     for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
         image = image.add_local_file(
@@ -1007,6 +1019,7 @@ def service_env() -> dict[str, str]:
             "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
             "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
+            "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_BREEZE_OMNI_VENV": BREEZE_OMNI_VENV.as_posix(),

@@ -93,6 +93,33 @@ KANDINSKY_IMAGESR_SMOKE = (
     "assert torch.version.cuda, 'Kandinsky ImageSR installed CPU-only Torch'; "
     "assert callable(KandinskyImageSRPipeline.from_pretrained) and callable(save_png)"
 )
+# Baidu Unlimited-SVG (DeepSeek-OCR / MoE) requires transformers==4.46.3 and
+# tokenizers==0.20.3, so it runs in its own isolated venv beside ComfyUI.
+UNLIMITED_SVG_HF_REPO = "baidu/Unlimited-SVG"
+UNLIMITED_SVG_HF_REVISION = "b75458ab68df9088cbb3ad64db7ea59ac6d062d6"
+UNLIMITED_SVG_READY_MARKER = "h3-unlimited-svg-ready.txt"
+UNLIMITED_SVG_PYTHON = "3.12"
+UNLIMITED_SVG_REQUIREMENTS = (
+    f"torch=={TORCH_VERSION}",
+    f"torchvision=={TORCHVISION_VERSION}",
+    "transformers==4.46.3",
+    "tokenizers==0.20.3",
+    "safetensors>=0.8",
+    "Pillow>=10.0,<14",
+    "einops>=0.8.2",
+    "addict>=2.4.0",
+    "easydict>=1.14",
+    "accelerate>=1.0",
+    "requests>=2.32",
+    "huggingface-hub==0.36.0",
+    "hf-xet>=1.1",
+)
+UNLIMITED_SVG_SMOKE = (
+    "import torch, torchvision, transformers, tokenizers, safetensors, einops, addict, easydict, accelerate, huggingface_hub; "
+    "from PIL import Image, ImageOps; "
+    "assert torch.version.cuda, 'Unlimited-SVG installed CPU-only Torch'; "
+    "assert transformers.__version__ == '4.46.3'"
+)
 # Drama 3 backend, isolated from ComfyUI's Torch stack.
 DRAMA3_SGLANG_TORCH_BACKEND = "cu130"
 DRAMA3_SGLANG_PYTHON = "3.12"
@@ -761,6 +788,34 @@ def kandinsky_imagesr_install_commands(venv: str | Path, uv: str | list[str] = "
     ]
 
 
+def unlimited_svg_fingerprint() -> str:
+    """Match first-use installs and the prebuilt Modal Unlimited-SVG environment."""
+    import hashlib
+
+    pins = "|".join((
+        UNLIMITED_SVG_PYTHON,
+        UNLIMITED_SVG_HF_REPO,
+        UNLIMITED_SVG_HF_REVISION,
+        *UNLIMITED_SVG_REQUIREMENTS,
+        TORCH_INDEX,
+        UNLIMITED_SVG_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def unlimited_svg_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install Baidu Unlimited-SVG in an isolated transformers==4.46.3 venv."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", UNLIMITED_SVG_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", *UNLIMITED_SVG_REQUIREMENTS],
+        [python, "-c", UNLIMITED_SVG_SMOKE],
+    ]
+
+
 def breeze_omni_fingerprint() -> str:
     """Fingerprint for the isolated vLLM-Omni Breeze-TTS-2 serving environment."""
     import hashlib
@@ -881,6 +936,10 @@ def selftest() -> None:
     sr_cmds = kandinsky_imagesr_install_commands(Path("/opt/h3/kandinsky-imagesr-venv"))
     assert sr_cmds[0][:2] == ["uv", "venv"]
     assert any(f"git+{KANDINSKY_IMAGESR_REPO}@{KANDINSKY_IMAGESR_REF}" in cmd for cmd in sr_cmds)
+    assert len(unlimited_svg_fingerprint()) == 64
+    svg_cmds = unlimited_svg_install_commands(Path("/opt/h3/unlimited-svg-venv"))
+    assert svg_cmds[0][:2] == ["uv", "venv"]
+    assert any("transformers==4.46.3" in cmd for cmd in svg_cmds)
     assert len(breeze_omni_fingerprint()) == 64
     breeze_cmds = breeze_omni_install_commands(Path("/opt/h3/breeze-omni-venv"))
     assert breeze_cmds[0][:2] == ["uv", "venv"]

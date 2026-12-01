@@ -688,6 +688,66 @@ class MediaPageTests(unittest.TestCase):
         self.assertLess(manage_start, dialog_start)
         self.assertGreater(empty_btn, upkeep_start)
 
+    def test_unlimited_svg_single_and_batch_and_svg_serving(self):
+        first = self.controller.add("Image", "diagram.png")
+        second = self.controller.add("Image", "photo.png")
+        svg_item = self.controller.add("Image", "unlimited_svg_1_gallery.svg")
+        svg_item.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100"/></svg>',
+            encoding="utf-8",
+        )
+
+        # Single image enhance with temperature
+        self.ok(self.client.post(f"{API}/enhance", json={
+            "mode": "Image",
+            "path": str(first),
+            "method": catalog.UNLIMITED_SVG,
+            "temperature": 0.3,
+            "seed": 7,
+            "force_offload": True,
+        }))
+        run = self.wait("enhance")
+        self.assertIsNone(run["error"])
+        self.assertEqual(self.enhanced[-1]["option"], catalog.UNLIMITED_SVG)
+        self.assertEqual(self.enhanced[-1]["ltx25_prompt"], "0.3")
+        self.assertEqual(self.enhanced[-1]["seed"], 7)
+
+        # Invalid temperature is rejected upfront
+        self.refused(self.client.post(f"{API}/enhance", json={
+            "mode": "Image",
+            "path": str(first),
+            "method": catalog.UNLIMITED_SVG,
+            "temperature": 1.5,
+        }), "between 0.0 and 1.0")
+
+        # Batch of multiple selected images
+        before = len(self.enhanced)
+        self.ok(self.client.post(f"{API}/enhance", json={
+            "mode": "Image",
+            "paths": [str(first), str(second)],
+            "method": catalog.UNLIMITED_SVG,
+            "temperature": 0.0,
+        }))
+        batch_run = self.wait("enhance")
+        self.assertTrue(batch_run["batch"])
+        self.assertIn("2 of 2 completed", batch_run["status"])
+        self.assertEqual(len(self.enhanced) - before, 2)
+        self.assertEqual(
+            [c["option"] for c in self.enhanced[before:]],
+            [catalog.UNLIMITED_SVG, catalog.UNLIMITED_SVG],
+        )
+
+        # SVG item describes as svg, serves inline with sandbox CSP, and refuses Set as
+        described = self.ok(self.client.get(f"{API}/item", params={"mode": "Image", "path": str(svg_item)}))
+        self.assertTrue(described.get("svg"))
+        inline = self.client.get(f"{API}/file", params={"mode": "Image", "path": str(svg_item)})
+        self.assertEqual(inline.status_code, 200)
+        self.assertEqual(inline.headers.get("content-security-policy"), "sandbox")
+        self.refused(self.client.post(f"{API}/set-as", json={
+            "path": str(svg_item),
+            "name": "LTX · First frame",
+        }), "SVG files cannot be sent")
+
 
 if __name__ == "__main__":
     unittest.main()

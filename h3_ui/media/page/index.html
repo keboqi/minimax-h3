@@ -346,6 +346,10 @@
             <input class="field num" type="number" id="creativity" value="4" min="0" max="8" step="1">
             <span>Level 4 is the calibrated default; lower values preserve fine text and detail.</span>
           </label>
+          <label class="stack small muted" id="temperature-box" hidden>Temperature (0.0–1.0)
+            <input class="field num" type="number" id="temperature" value="0" min="0" max="1" step="0.1">
+            <span>0 uses greedy decoding (best for CAD, charts, and diagrams); 0.5–0.8 adds stroke variety for photos.</span>
+          </label>
         </div>
         <label class="stack small muted" id="prompt-box">Scene prompt
           <textarea class="field" id="prompt" rows="3" placeholder="Describe the source scene and desired fine detail"></textarea>

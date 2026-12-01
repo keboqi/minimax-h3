@@ -3,12 +3,12 @@
 from pathlib import Path
 import time
 
-from .catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from .catalog import AUDIO_EXTENSIONS, MEDIA_IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from . import gallery_store
 from .provenance import SNAPSHOT_LISTENERS
 
 MEDIA_EXTENSIONS = {
-    "Image": IMAGE_EXTENSIONS,
+    "Image": MEDIA_IMAGE_EXTENSIONS,
     "Video": VIDEO_EXTENSIONS,
     "Audio": AUDIO_EXTENSIONS,
 }

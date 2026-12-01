@@ -15,7 +15,14 @@ from threading import Lock
 from types import EllipsisType
 from urllib.parse import quote
 
-from h3_app.catalog import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, LAYER_DECOMPOSITION, LAYER_STAGING, VIDEO_EXTENSIONS
+from h3_app.catalog import (
+    AUDIO_EXTENSIONS,
+    LAYER_DECOMPOSITION,
+    LAYER_STAGING,
+    MEDIA_IMAGE_EXTENSIONS,
+    UNLIMITED_SVG,
+    VIDEO_EXTENSIONS,
+)
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.processes import run_media_process
@@ -136,7 +143,7 @@ def managed_image_path(
     roots = (runtime.output_dir.resolve(), runtime.outputs_dir.resolve())
     thumbnail_root = runtime.gallery_thumbnails_dir.resolve()
     if (
-        resolved.suffix.lower() not in IMAGE_EXTENSIONS
+        resolved.suffix.lower() not in MEDIA_IMAGE_EXTENSIONS
         or ".processing" in resolved.parts
         or resolved.parent.name == LAYER_STAGING
         or resolved.is_relative_to(thumbnail_root)
@@ -249,7 +256,7 @@ def gallery_image_paths(
 ) -> list[Path]:
     """Return generated images, optionally limited to the newest entries."""
     return _gallery_paths(
-        IMAGE_EXTENSIONS,
+        MEDIA_IMAGE_EXTENSIONS,
         limit=runtime.gallery_limit if limit is Ellipsis else limit,
         runtime=runtime,
         exclude_thumbnails=True,
@@ -311,16 +318,21 @@ def gallery_audio_thumbnail_path(audio: str | Path, *, runtime: RuntimeConfig) -
 
 
 def gallery_image_thumbnail(image: Path, *, runtime: RuntimeConfig) -> Path | None:
-    """Create a cached, bounded JPEG preview without serving the source image."""
+    """Create a cached, bounded preview without serving the source image."""
     temporary: Path | None = None
     try:
-        from PIL import Image, ImageOps
-
         source_mtime = image.stat().st_mtime
         thumbnail = gallery_image_thumbnail_path(image, runtime=runtime)
         if thumbnail.is_file() and thumbnail.stat().st_mtime >= source_mtime:
             return thumbnail
         runtime.gallery_thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        if image.suffix.lower() == ".svg":
+            temporary = thumbnail.with_name(f"{thumbnail.stem}.{uuid.uuid4().hex}.tmp.svg")
+            shutil.copyfile(image, temporary)
+            temporary.replace(thumbnail)
+            return thumbnail
+        from PIL import Image, ImageOps
+
         temporary = thumbnail.with_name(f"{thumbnail.stem}.{uuid.uuid4().hex}.tmp.jpg")
         with Image.open(image) as opened:
             opened.draft("RGB", (480, 480))
@@ -343,10 +355,10 @@ def gallery_image_thumbnail(image: Path, *, runtime: RuntimeConfig) -> Path | No
 
 
 def gallery_image_thumbnail_path(image: str | Path, *, runtime: RuntimeConfig) -> Path:
-    cache_key = hashlib.sha256(str(Path(image).resolve()).encode("utf-8")).hexdigest()[
-        :24
-    ]
-    return runtime.gallery_thumbnails_dir / f"image-{cache_key}.jpg"
+    resolved = Path(image).resolve()
+    cache_key = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+    suffix = ".svg" if resolved.suffix.lower() == ".svg" else ".jpg"
+    return runtime.gallery_thumbnails_dir / f"image-{cache_key}{suffix}"
 
 
 def gallery_placeholder_path(media: str | Path, *, kind: str, runtime: RuntimeConfig) -> Path:
@@ -500,8 +512,44 @@ def gallery_resolution_text(video: Path, *, runtime: RuntimeConfig) -> str:
     )
 
 
+def _svg_dimensions(svg_path: Path) -> tuple[int, int] | None:
+    import re
+    from xml.etree import ElementTree
+
+    try:
+        root = ElementTree.fromstring(svg_path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, ElementTree.ParseError):
+        return None
+
+    def _px(raw: str | None) -> int | None:
+        if not raw:
+            return None
+        match = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(?:px)?\s*$", str(raw))
+        if not match:
+            return None
+        val = round(float(match.group(1)))
+        return val if val > 0 else None
+
+    w, h = _px(root.attrib.get("width")), _px(root.attrib.get("height"))
+    if w and h:
+        return w, h
+    view_box = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+    if view_box:
+        parts = re.split(r"[\s,]+", view_box.strip())
+        if len(parts) == 4:
+            try:
+                vw, vh = round(float(parts[2])), round(float(parts[3]))
+                if vw > 0 and vh > 0:
+                    return vw, vh
+            except ValueError:
+                pass
+    return None
+
+
 def gallery_image_resolution(image: Path) -> tuple[int, int] | None:
     """Read an image's display dimensions, honoring EXIF orientation."""
+    if image.suffix.lower() == ".svg":
+        return _svg_dimensions(image)
     try:
         from PIL import Image
 
@@ -543,6 +591,8 @@ def generated_image_family(image: str | Path, *, runtime: RuntimeConfig) -> str:
             return "Ming-Image 0.2 Design"
         if resolved.name.lower().startswith("ming_layers_"):
             return LAYER_DECOMPOSITION
+        if resolved.name.lower().startswith("unlimited_svg_"):
+            return UNLIMITED_SVG
         if resolved.name.lower().startswith("nemotron_image_"):
             return "Nemotron-Labs-Image 30B"
         if resolved.name.lower().startswith("gpt_image_"):

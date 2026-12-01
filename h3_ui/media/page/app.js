@@ -383,6 +383,7 @@
     $("download").href = item.download;
     $("download").setAttribute("download", item.name);
     $("download-label").textContent = item.layered ? "Download composite PNG"
+      : item.svg ? "Download SVG"
       : item.mode === "Image" ? "Download original image"
         : item.mode === "Audio" ? "Download audio" : "Download video";
 
@@ -390,7 +391,7 @@
     const comparable = item.mode !== "Audio" && Boolean(item.asset_id);
     $("add-a").hidden = $("add-b").hidden = item.mode === "Audio";
     $("add-a").disabled = $("add-b").disabled = !comparable;
-    $("set-as").hidden = item.mode !== "Image" || !app.boot.set_as.length;
+    $("set-as").hidden = item.mode !== "Image" || Boolean(item.svg) || !app.boot.set_as.length;
 
     // Structured Overview: Prompt, Parameters, Tag Chips, Lineage & Collapsible Raw JSON
     const promptText = String(item.prompt || "").trim();
@@ -498,8 +499,11 @@
     const method = $("method").value, fields = app.boot.enhance.fields[method] || {};
     $("method-help").textContent = fields.layers
       ? "Ming-Image 0.1 Design-Layer creates editable transparent layers. Model weights download on first use."
-      : app.boot.enhance.method_help;
+      : fields.svg
+        ? "Baidu Unlimited-SVG redraws the selected image into an editable SVG vector file. Model weights download on first use."
+        : app.boot.enhance.method_help;
     $("enhance-run").textContent = fields.layers ? "Configure layers"
+      : fields.svg ? (app.batch ? `Convert ${app.batch.size} images to SVG` : "Convert selected image to SVG")
       : app.batch ? `Enhance ${app.batch.size} ${NOUN[app.mode]}s`
         : app.mode === "Image" ? "Enhance selected image" : "Enhance selected media";
     $("enhance-copy").textContent = app.batch ? "Each processed copy joins the library linked to its source."
@@ -508,6 +512,7 @@
     $("seedvr2-box").hidden = !fields.seedvr2;
     $("ltx-box").hidden = !fields.ltx_model;
     $("creativity-box").hidden = !fields.creativity;
+    $("temperature-box").hidden = !fields.temperature;
     $("prompt-box").hidden = !fields.prompt;
     $("prompt-help").textContent = fields.prompt_hint || "";
     $("seed-box").hidden = !fields.seed || fields.layers;
@@ -532,6 +537,7 @@
         seed: Number($("seed").value || -1),
         seedvr2_model: $("seedvr2").value, ltx_model: $("ltx").value,
         creativity: Number($("creativity").value ?? 4),
+        temperature: Number($("temperature").value || 0),
         prompt: $("prompt").value, force_offload: $("offload").checked, resolution: $("resolution").value,
       });
       takeRuns(answer.runs);
