@@ -87,14 +87,17 @@ class BreezeLineSpeaker:
         thread_prefix: str = "breeze-lines",
         keep_going: bool = False,
         line_instructions: dict[Any, str] | None = None,
+        line_seeds: dict[Any, int] | None = None,
     ) -> Iterator[list[SpokenLine]]:
         max_workers = max(1, min(int(parallel or 1), getattr(self.server, "max_workers", 1), max(1, len(lines))))
         stopped = threading.Event()
 
         def synthesize(item) -> SpokenLine:
             key, raw_text, reference, transcript = item
-            clean_text = normalize_breeze_tags(strip_notes(str(raw_text or "")))
+            clean_text = normalize_breeze_tags(strip_notes(str(raw_text or "")), drop_unknown_brackets=True)
             per_line_sampling = dict(sampling or {})
+            if line_seeds and key in line_seeds:
+                per_line_sampling["seed"] = line_seeds[key]
             if line_instructions and key in line_instructions and line_instructions[key]:
                 per_line_sampling["instructions"] = line_instructions[key]
             try:
@@ -235,7 +238,7 @@ def synthesize_single_speech(
 
         if resolved_engine == ENGINE_BREEZE_TTS2:
             lang_code = detect_speech_language(cleaned_input, language)
-            formatted_text = normalize_breeze_tags(cleaned_input, lang_code)
+            formatted_text = normalize_breeze_tags(strip_notes(cleaned_input), lang_code, drop_unknown_brackets=True)
             spoken_clean = strip_breeze_tags(formatted_text)
             sampling: dict[str, Any] = {
                 "temperature": float(temperature),

@@ -79,16 +79,16 @@
   };
 
   const ASR_ENGINE_COPY = {
-    qwen3: ["Qwen3-ASR", "Fast · Clean speech", "Crisp single-speaker or quiet dialogue transcription."],
-    moss: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
-    nemotron: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
+    qwen3_asr: ["Qwen3-ASR", "Fast · Clean speech", "Crisp single-speaker or quiet dialogue transcription."],
+    moss_diarize: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
+    nemotron_asr: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
   };
 
   const STEM_LABELS = {
     off: "Off",
-    mdx: "Fast Clean",
-    roformer: "Studio Vocals",
-    corrnet: "Split Overlap",
+    "Fast (UVR-MDX-NET)": "Fast",
+    "Balanced (BS-Roformer)": "Balanced",
+    "Quality (Mel-Band-Roformer)": "Quality",
   };
 
   let boot = null;
@@ -162,20 +162,25 @@
   };
 
   // Stage & Session Takes -----------------------------------------------------
+  const songDisplayTakes = () => [...(songState?.takes?.items || [])].reverse().map((tk) => ({
+    id: `song_${tk.index}`,
+    songIndex: tk.index,
+    kind: activeMode,
+    title: `Take ${tk.number}${tk.note ? ` · ${tk.note.slice(0, 22)}` : ""}`,
+    meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
+    audio_url: tk.url,
+    audio_path: tk.path,
+    seed: tk.seed,
+    words: [],
+  }));
+
+  const activeMusicTake = () => smEngineOverride !== "stable_audio"
+    ? songState?.takes?.items?.[songState.takes.a]
+    : null;
+
   const allDisplayTakes = () => {
     if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
-      const items = songState.takes?.items || [];
-      return [...items].reverse().map((tk) => ({
-        id: `song_${tk.index}`,
-        songIndex: tk.index,
-        kind: activeMode,
-        title: `Take ${tk.number}${tk.note ? ` · ${tk.note.slice(0, 22)}` : ""}`,
-        meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
-        audio_url: tk.url,
-        audio_path: "",
-        seed: tk.seed,
-        words: [],
-      }));
+      return songDisplayTakes();
     }
     return boot?.state?.recent_takes || [];
   };
@@ -300,7 +305,7 @@
                   boot.state.ui.take_a = tk.id;
                   api.post("/state", {ui: {take_a: tk.id}}).catch(() => {});
                 }
-                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path || ""});
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.kind === "tts" ? tk.audio_path : ""});
                 renderSessionTakes();
               }),
             }),
@@ -317,7 +322,7 @@
                   boot.state.ui.take_b = tk.id;
                   api.post("/state", {ui: {take_b: tk.id}}).catch(() => {});
                 }
-                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path || ""});
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.kind === "tts" ? tk.audio_path : ""});
                 renderSessionTakes();
               }),
             }),
@@ -384,7 +389,7 @@
     } else if (activeMode === "sfx") {
       pillLabel.textContent = "Stable Audio 3 · Ready";
     } else if (activeMode === "transcribe") {
-      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3;
+      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3_asr;
       pillLabel.textContent = `${cur[0]} · Ready`;
     } else {
       pillLabel.textContent = "Forced Aligner · Ready";
@@ -484,7 +489,7 @@
       $("runtime-info-badge").textContent = "Resident Worker";
       $("runtime-info-desc").textContent = "Stable Audio 3 Medium (1–47s stereo) · Auto-unloads when other GPU jobs need VRAM.";
     } else if (activeMode === "transcribe") {
-      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3;
+      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3_asr;
       titleEl.textContent = "Transcription runtime";
       $("runtime-info-badge").textContent = cur[0];
       $("runtime-info-desc").textContent = `${cur[1]} · ${cur[2]}`;
@@ -828,6 +833,7 @@
     const qwenTip = $("tts-qwen-script-tip");
 
     $("btn-adapt-drama3").hidden = !isBreeze;
+    $("tts-writer-settings").hidden = !isBreeze;
     if (!isBreeze) {
       $("tts-adapt-banner").hidden = true;
       $("btn-undo-adapt").hidden = true;
@@ -1252,8 +1258,10 @@
       $("sm-song-check").hidden = true;
     }
 
-    // Auto-populate ducking music path hint with active song take label when in Music mode
     if (isMusic) {
+      if (!$("duck-music-path").value) {
+        $("duck-music-label").textContent = activeMusicTake()?.name || "Active music take (or choose clip)";
+      }
       renderSessionTakes();
     }
   };
@@ -1702,7 +1710,7 @@
         engine: boot.state.transcribe.engine,
         language: $("tr-language").value,
         stem_separation: boot.state.transcribe.stem_separation,
-        align_words: $("tr-align-words").checked,
+        align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
       });
       await pollRun("transcribe", run.id, (res) => {
         $("an-transcript-box").value = res.text || "";
@@ -1980,6 +1988,26 @@
     $("btn-open-library-hub").addEventListener("click", () => openLibraryHub("voices"));
 
     // Non-destructive Drama 3 Cue Adaptation Preview + Undo
+    const renderWriterFields = () => {
+      $("tts-writer-fields").replaceChildren(...boot.writer.filter((field) => field.name !== "review").map((field) => {
+        const change = guard(async (event) => {
+          const value = field.kind === "bool" ? event.target.checked : event.target.value;
+          boot.writer = (await api.post("/writer", {[field.name]: value})).writer;
+          if (field.name === "backend") renderWriterFields();
+        });
+        const input = field.kind === "choice"
+          ? h("select", {class: "field", onchange: change},
+              ...field.choices.map(([label, value]) => h("option", {value, text: label})))
+          : h("input", {class: "field", type: field.kind === "bool" ? "checkbox" : field.kind,
+              placeholder: field.placeholder || "", onchange: change});
+        if (field.kind === "bool") input.checked = Boolean(field.value);
+        else if (field.kind !== "password") input.value = field.value;
+        return h("label", {class: "stack"}, h("span", {text: field.label}), input,
+          field.hint && h("small", {class: "muted", text: field.hint}));
+      }));
+    };
+    renderWriterFields();
+
     $("btn-adapt-drama3").addEventListener("click", guard(async () => {
       const raw = $("tts-text").value.trim();
       if (!raw) return toast("Enter a line with [delivery cues] or <whisper> tags first.", true);
@@ -2116,13 +2144,28 @@
       [...ev.target.files].forEach((f) => fd.append("files", f));
       applySongAnswer(await songApi.post("/references/upload", fd, {form: true}));
     }));
-    $("btn-sm-ref-library").addEventListener("click", guard(async () => {
+    let imageSearch = 0;
+    const loadReferenceImages = guard(async () => {
+      const search = ++imageSearch;
+      const query = encodeURIComponent($("sm-image-query").value);
+      const {items} = await songApi.request("GET", `/library?query=${query}&limit=60`);
+      if (search !== imageSearch) return;
+      $("sm-image-results").replaceChildren(...items.map((item) => h("button", {
+        type: "button", class: "btn", title: item.caption,
+        onclick: guard(async () => {
+          applySongAnswer(await songApi.post("/references/library", {source: item.path}));
+          $("sm-image-library").close();
+          toast("Added image from Media library.");
+        }),
+      }, h("img", {src: item.thumb, alt: item.caption || "Reference image", loading: "lazy"}))));
+      if (!items.length) $("sm-image-results").textContent = "No pictures match.";
+    });
+    $("sm-image-query").addEventListener("input", loadReferenceImages);
+    $("btn-sm-ref-library").addEventListener("click", () => {
       if (!songBoot) return;
-      const {items} = await songApi.request("GET", "/library?limit=24");
-      if (!items?.length) return toast("No images in Media library yet.", true);
-      applySongAnswer(await songApi.post("/references/library", {source: items[0].path}));
-      toast("Added image from Media library.");
-    }));
+      $("sm-image-library").showModal();
+      loadReferenceImages();
+    });
 
     // Music Dialogue Ducking Controls
     const refreshDuckDepth = () => {
@@ -2150,7 +2193,7 @@
       AudioKit.openMediaClipModal({
         kind: "audio",
         title: "Choose Music Cue",
-        sessionTakes: boot.state.recent_takes || [],
+        sessionTakes: [...songDisplayTakes(), ...(boot.state.recent_takes || [])],
         onPick: (c) => {
           $("duck-music-path").value = c.path;
           $("duck-music-label").textContent = c.name;
@@ -2175,19 +2218,29 @@
       $("duck-music-path").value = up.path;
       $("duck-music-label").textContent = up.name;
     }));
+    let mixing = false;
     $("btn-duck-mix").addEventListener("click", guard(async () => {
-      const res = await api.post("/music/duck", {
-        speech_path: $("duck-speech-path").value.trim(),
-        music_path: $("duck-music-path").value.trim(),
-        duck_depth_db: duckDepthDb,
-      });
-      if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
-      setStageAudio(res.audio_url, `Ducked -${res.duck_depth_db} dB`, [], {
-        title: `Ducked Mix (-${res.duck_depth_db} dB)`,
-        pathHint: res.audio_path,
-      });
-      renderSessionTakes();
-      toast("Mixed dialogue with ducked instrumental underscore.");
+      if (mixing) return;
+      mixing = true;
+      $("btn-duck-mix").disabled = true;
+      try {
+        const {run} = await api.post("/music/duck", {
+          speech_path: $("duck-speech-path").value.trim(),
+          music_path: $("duck-music-path").value.trim() || activeMusicTake()?.path || "",
+          duck_depth_db: duckDepthDb,
+        });
+        await pollRun("music_duck", run.id, (res) => {
+          if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
+          setStageAudio(res.audio_url, `Ducked -${res.duck_depth_db} dB`, [], {
+            title: `Ducked Mix (-${res.duck_depth_db} dB)`,
+          });
+          renderSessionTakes();
+          toast("Mixed dialogue with ducked instrumental underscore.");
+        });
+      } finally {
+        mixing = false;
+        $("btn-duck-mix").disabled = false;
+      }
     }));
 
     // SFX Controls
@@ -2223,6 +2276,9 @@
 
     // Shared Source Clip + Transcribe & Word Align Controls
     const renderAnalyzeControls = () => {
+      const engine = boot.state.transcribe.engine;
+      $("tr-language").disabled = engine !== "qwen3_asr";
+      $("tr-align-words").disabled = engine === "moss_diarize";
       seg(
         $("tr-stems-seg"),
         boot.stem_modes.map((m) => [STEM_LABELS[m.id] || m.label, m.id]),
@@ -2325,6 +2381,10 @@
 
     $("btn-primary").addEventListener("click", runPrimary);
     $("btn-interrupt").addEventListener("click", guard(async () => {
+      if (activeMode === "music" && mixing) {
+        toast((await api.post("/interrupt", {kind: "music_duck"})).message);
+        return;
+      }
       if ((activeMode === "song" || activeMode === "music") && songBoot && smEngineOverride !== "stable_audio") {
         const ans = await songApi.post("/interrupt");
         if (ans.message) toast(ans.message);

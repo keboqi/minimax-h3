@@ -36,6 +36,8 @@ from h3_app.audio.serving import (
     save_breeze_settings,
 )
 from h3_app.config import RuntimeConfig
+from h3_app.generation.requests import Drama3Request
+from h3_app.llm.gemini import owner_context
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES as DRAMA3_BACKEND_CHOICES,
     COMFY_EXPERTS_CHOICES as DRAMA3_COMFY_EXPERTS_CHOICES,
@@ -75,6 +77,7 @@ class AudioPageServices:
     free_gpu: Callable[[], None]
     hf_token: Callable[[], str | None] = lambda: None
     interrupt: Callable[..., str] | None = None
+    generation_services: Callable[[], Any] | None = None
 
 
 class AudioRun(Run):
@@ -123,6 +126,7 @@ class AudioPageState(OwnerPageState):
                 free_gpu=free_gpu_fn,
                 hf_token=_hf_token,
                 interrupt=app_services.interrupt,
+                generation_services=app_services.engine_deps.generation_services,
             )
         )
 
@@ -243,6 +247,17 @@ class AudioPageState(OwnerPageState):
         out["recent_takes"] = kept[:MAX_SESSION_TAKES]
         return out
 
+    def may_read_media(self, owner: str, path: Path) -> bool:
+        runtime = self.services.runtime()
+        public_roots = (Path(runtime.output_dir).resolve(), Path(runtime.outputs_dir).resolve())
+        return self.may_read(owner, path) or any(path.is_relative_to(root) for root in public_roots)
+
+    def require_media(self, owner: str, path: Any) -> Path:
+        target = Path(str(path or "")).resolve()
+        if not self.may_read_media(owner, target) or not target.is_file():
+            raise H3Error("Choose an accessible media clip.")
+        return target
+
     def media_url_for(self, path: Path | str, owner: str | None = None) -> str:
         resolved = Path(path).resolve()
         if owner:
@@ -325,6 +340,7 @@ class AudioPageState(OwnerPageState):
         seen: set[Path] = set()
         found: list[tuple[float, Path]] = []
         for folder in roots:
+            folder = folder.resolve()
             if not folder.is_dir():
                 continue
             try:
@@ -335,7 +351,7 @@ class AudioPageState(OwnerPageState):
                 if not file.is_file() or file.suffix.lower() not in allowed_exts:
                     continue
                 resolved = file.resolve()
-                if resolved in seen:
+                if resolved in seen or not resolved.is_relative_to(folder):
                     continue
                 if needle and needle not in file.name.lower():
                     continue
@@ -445,10 +461,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="File not found") from exc
         target = Path(path).resolve()
-        runtime = pages.services.runtime()
-        public_roots = (Path(runtime.output_dir).resolve(), Path(runtime.outputs_dir).resolve())
-        allowed = pages.may_read(owner, target) or any(target.is_relative_to(r) for r in public_roots)
-        if not allowed or not target.is_file():
+        if not pages.may_read_media(owner, target) or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
         return FileResponse(target, filename=target.name if download else None)
 
@@ -519,7 +532,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/serving/breeze")
     @guarded
     def update_breeze_serving(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         existing = load_breeze_settings()
         updated = save_breeze_settings(
             BreezeServingSettings(
@@ -543,7 +556,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/serving/drama3")
     @guarded
     def update_drama3_serving(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         _saved, status_md = apply_drama3_settings_update(
             str(body.get("backend") or ""),
             str(body.get("model") or ""),
@@ -584,16 +597,11 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     def save_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
         runtime = pages.services.runtime()
-        source_path = Path(str(body.get("audio_path") or "")).resolve()
-        public_roots = (Path(runtime.output_dir).resolve(), Path(runtime.outputs_dir).resolve())
-        if not source_path.is_file():
-            raise H3Error("Choose an audio clip to save as a voice.")
+        source_path = pages.require_media(owner, body.get("audio_path"))
         start_sec = body.get("start")
         end_sec = body.get("end")
         audio_to_save: str | Path = source_path
         if start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
-            if not (pages.may_read(owner, source_path) or any(source_path.is_relative_to(r) for r in public_roots)):
-                raise H3Error("Cannot access the selected source audio.")
             rate = 24000
             samples = audio_pcm.load_audio_file(source_path, rate, stereo=False)
             first = max(0, min(len(samples), int(round(float(start_sec) * rate))))
@@ -628,7 +636,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/update")
     @guarded
     def update_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         updated = audio_library.update_voice(
             key=str(body.get("key") or ""),
@@ -646,7 +654,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/copy")
     @guarded
     def copy_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         copied = audio_library.copy_voice(
             key=str(body.get("key") or ""),
@@ -662,7 +670,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/groups")
     @guarded
     def create_voice_group_route(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         group = audio_library.create_voice_group(str(body.get("name") or ""), runtime)
         return {
@@ -674,7 +682,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/groups/delete")
     @guarded
     def delete_voice_group_route(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         audio_library.delete_voice_group(str(body.get("group") or ""), runtime)
         return {
@@ -685,7 +693,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/delete")
     @guarded
     def remove_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         audio_library.delete_voice(str(body.get("key") or ""), runtime)
         return {
@@ -711,11 +719,11 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/sounds/save")
     @guarded
     def save_sound_route(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner = owner_of(request)
         runtime = pages.services.runtime()
         preset = audio_library.save_sound_preset(
             name=str(body.get("name") or ""),
-            audio=str(body.get("audio_path") or ""),
+            audio=pages.require_media(owner, body.get("audio_path")),
             description=str(body.get("description") or ""),
             duration=float(body.get("duration") or 5),
             runtime=runtime,
@@ -728,7 +736,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/sounds/delete")
     @guarded
     def remove_sound_route(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner_of(request)
         runtime = pages.services.runtime()
         audio_library.delete_sound_preset(str(body.get("name") or ""), runtime)
         return {"sounds": [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]}
@@ -751,13 +759,14 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     lines_in.append({"id": str(idx), "speaker": spk.strip(), "text": rest.strip()})
                 else:
                     lines_in.append({"id": str(idx), "speaker": "Narrator", "text": ln})
-        adapted = breeze_script.adapt_drama3_lines_for_breeze(
-            lines_in,
-            runtime=pages.services.runtime(),
-            writer_config=state.get("writer"),
-            language_hint=str(body.get("language") or ""),
-            use_llm=bool(body.get("use_llm", True)),
-        )
+        with owner_context(owner):
+            adapted = breeze_script.adapt_drama3_lines_for_breeze(
+                lines_in,
+                runtime=pages.services.runtime(),
+                writer_config=state.get("writer"),
+                language_hint=str(body.get("language") or ""),
+                use_llm=bool(body.get("use_llm", True)),
+            )
         return {
             "items": [
                 {
@@ -860,6 +869,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     ref_transcript = preset.transcript
                     voice_label = preset.name
                 elif ref_path:
+                    ref_path = str(pages.require_media(owner, ref_path))
                     voice_label = Path(ref_path).stem[:24]
                 if ref_path and not ref_transcript:
                     run.status = "Transcribing reference clip…"
@@ -945,17 +955,27 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "drama3_voice", run):
+                engine = str(body.get("engine") or audio_vd.ENGINE_BREEZE)
+                count = int(body.get("count") or 2)
+                generation = pages.services.generation_services
+                drama3_options = {}
+                if engine == audio_vd.ENGINE_DRAMA3 and generation is not None:
+                    drama3_options = {
+                        "services": generation(),
+                        "drama3_request": Drama3Request("", parallel=max(1, min(4, count))),
+                    }
                 candidates = audio_vd.design_voice_candidates(
                     str(body.get("description") or ""),
                     str(body.get("preview_text") or ""),
                     runtime,
-                    engine=str(body.get("engine") or audio_vd.ENGINE_BREEZE),
+                    engine=engine,
                     language=str(body.get("language") or "Auto"),
-                    count=int(body.get("count") or 2),
+                    count=count,
                     guidance_scale=float(body.get("guidance_scale") or 3.0),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
+                    **drama3_options,
                 )
                 run.payload = {
                     "candidates": [
@@ -1041,7 +1061,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "dubbing_analyze", run):
-                src_str = str(body.get("source_path") or "")
+                src_str = str(pages.require_media(owner, body.get("source_path")))
                 res = audio_transcribe.transcribe_audio(
                     src_str,
                     runtime,
@@ -1053,7 +1073,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
                 )
-                src_url = pages.media_url_for(src_str, owner=owner) if src_str and Path(src_str).is_file() else ""
+                src_url = pages.media_url_for(src_str)
                 run.payload = {
                     "source_path": src_str,
                     "source_url": src_url,
@@ -1083,7 +1103,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
 
         def work(_run: Run):
             with _claim_audio_job(owner, "dubbing_words", run):
-                src_str = str(body.get("source_path") or "")
+                src_str = str(pages.require_media(owner, body.get("source_path")))
                 res = audio_align.align_audio_words(
                     src_str,
                     str(body.get("transcript") or ""),
@@ -1094,7 +1114,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
                 )
-                src_url = pages.media_url_for(src_str, owner=owner) if src_str and Path(src_str).is_file() else ""
+                src_url = pages.media_url_for(src_str)
                 run.payload = {
                     "source_path": src_str,
                     "source_url": src_url,
@@ -1116,33 +1136,40 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     def start_music_duck_mix(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
         runtime = pages.services.runtime()
-        speech_path = Path(str(body.get("speech_path") or ""))
-        music_path = Path(str(body.get("music_path") or ""))
-        if not speech_path.is_file() or not music_path.is_file():
-            raise H3Error("Choose both a speech clip and a music track to mix ducked underscore.")
-        depth_db = abs(float(body.get("duck_depth_db") or 6.0))
-        out_path = Path(runtime.output_dir) / "audio" / f"ducked_mix_{uuid.uuid4().hex[:10]}.mp3"
-        mixed = audio_music.mix_underscore_bed(
-            speech_path,
-            music_path,
-            out_path,
-            volume_percent=float(body.get("volume_percent") or 24.0),
-            ducking=bool(body.get("ducking", True)),
-            duck_depth_db=depth_db,
-        )
-        recent = pages.record_take(
-            owner,
-            kind="music",
-            title=f"Ducked Mix · {speech_path.stem[:18]}",
-            meta=f"Underscore -{depth_db:g} dB",
-            audio_path=mixed,
-        )
-        return {
-            "audio_path": str(mixed),
-            "audio_url": pages.media_url_for(mixed, owner=owner),
-            "duck_depth_db": depth_db,
-            "recent_takes": recent,
-        }
+        speech_path = pages.require_media(owner, body.get("speech_path"))
+        music_path = pages.require_media(owner, body.get("music_path"))
+        run = AudioRun(owner, "music_duck", status="Mixing dialogue and music")
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "audio_music_duck", run) as job:
+                depth_db = abs(float(body.get("duck_depth_db") or 6.0))
+                out_path = Path(runtime.output_dir) / "audio" / f"ducked_mix_{uuid.uuid4().hex[:10]}.mp3"
+                mixed = audio_music.mix_underscore_bed(
+                    speech_path,
+                    music_path,
+                    out_path,
+                    volume_percent=float(body.get("volume_percent", 24.0)),
+                    ducking=bool(body.get("ducking", True)),
+                    duck_depth_db=depth_db,
+                )
+                job.check()
+                recent = pages.record_take(
+                    owner,
+                    kind="music",
+                    title=f"Ducked Mix · {speech_path.stem[:18]}",
+                    meta=f"Underscore -{depth_db:g} dB",
+                    audio_path=mixed,
+                )
+                run.payload = {
+                    "audio_path": str(mixed),
+                    "audio_url": pages.media_url_for(mixed, owner=owner),
+                    "duck_depth_db": depth_db,
+                    "recent_takes": recent,
+                }
+                run.status = "Ducked mix ready."
+
+        pages.runs["music_duck"].start(run, work)
+        return {"run": run.public()}
 
     @app.get(f"{API}/runs/{{kind}}/{{run_id}}")
     @guarded
@@ -1169,6 +1196,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     "sfx": "drama3_sound",
                     "transcribe": "dubbing_analyze",
                     "align": "dubbing_words",
+                    "music_duck": "audio_music_duck",
                 }
                 msg = interrupt_active_run(
                     request,

@@ -48,6 +48,7 @@
     tab: "runtime",
     backend: null,
     drama3: null,
+    breeze: null,
     drama3Error: null,
     geminiKey: null,
     projects: {projects: [], counts: {}},
@@ -197,6 +198,30 @@
     // Tab counts
     $("tab-projects-count").textContent = String(pCount);
     $("tab-models-count").textContent = `${m.present_count ?? 0}/${m.total_count ?? 0}`;
+  };
+
+  const refreshBreezeFields = () => {
+    const backend = $("breeze-backend").value;
+    $("breeze-model-wrap").hidden = backend !== "comfyui";
+    $("breeze-omni-wrap").hidden = backend === "comfyui";
+    $("breeze-omni-url").required = backend === "sglang_omni";
+  };
+
+  const renderBreezeSettings = () => {
+    const b = app.breeze;
+    $("breeze-serving-form").hidden = !b;
+    if (!b) return;
+    for (const [id, choices, value] of [
+      ["breeze-backend", b.backends, b.backend],
+      ["breeze-model", b.comfy_models, b.comfy_model],
+    ]) {
+      $(id).replaceChildren(...choices.map(({key, label}) => h("option", {value: key, text: label})));
+      $(id).value = value;
+    }
+    $("breeze-omni-url").value = b.omni_url;
+    $("breeze-omni-port").value = b.omni_port;
+    $("breeze-sleep").value = b.sleep_mode;
+    refreshBreezeFields();
   };
 
   const renderRuntimeTab = () => {
@@ -956,6 +981,20 @@
       saveDrama3(d.backend, event.target.value, d.comfy_experts);
     });
 
+    $("breeze-backend").addEventListener("change", refreshBreezeFields);
+    $("breeze-serving-form").addEventListener("submit", guard(async (event) => {
+      event.preventDefault();
+      Object.assign(app.breeze, await post("/breeze", {
+        backend: $("breeze-backend").value,
+        comfy_model: $("breeze-model").value,
+        omni_url: $("breeze-omni-url").value.trim(),
+        omni_port: Number($("breeze-omni-port").value),
+        sleep_mode: $("breeze-sleep").value,
+      }));
+      renderBreezeSettings();
+      toast("Breeze serving settings saved.");
+    }));
+
     $("gemini-key-form").addEventListener("submit", guard(async (event) => {
       event.preventDefault();
       const input = $("gemini-key-input");
@@ -1156,6 +1195,8 @@
       const boot = await request("GET", "/boot");
       app.backend = boot.backend;
       app.drama3 = boot.drama3;
+      app.breeze = boot.breeze_tts2;
+      renderBreezeSettings();
       app.geminiKey = boot.gemini_key;
       app.projects = boot.projects;
       app.models = boot.models;

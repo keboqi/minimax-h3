@@ -484,3 +484,7 @@ html[data-theme="light"] .status-banner.is-error {
   .inspector { max-width: none; width: 100%; }
   .grid-three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+#sm-image-library { width: min(46rem, 90vw); max-height: 85vh; overflow: auto; }
+#sm-image-results { margin-top: .75rem; }
+#sm-image-results img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }

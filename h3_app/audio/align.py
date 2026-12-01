@@ -53,6 +53,8 @@ def align_audio_words(
     src = Path(audio_path)
     if not src.is_file():
         raise H3Error(f"Audio file not found: {src}")
+    report = report or (lambda _message: None)
+    language = "" if language.strip().lower() in {"auto", "auto-detect"} else language.strip()
     lines = _clean_alignment_lines(transcript_or_lines)
 
     with tempfile.TemporaryDirectory(prefix="unified-align-") as tmp:
@@ -66,9 +68,10 @@ def align_audio_words(
             payload: dict[str, Any] = {
                 "clips": [{"audio": str(wav_path), "text": lines[0], "duration": duration}],
             }
-            if language and language.lower() not in {"auto", "auto-detect"}:
-                payload["language"] = language
+            if language:
+                payload["clips"][0]["language"] = language
             reply = dub_tools.run("align_words", payload, runtime, free_gpu=free_gpu, hf_token=hf_token, report=report)
+            detected_language = (reply.get("languages") or [language])[0]
             errors = reply.get("errors") or []
             word_lists = reply.get("words") or [[]]
             if errors and errors[0]:
@@ -86,12 +89,13 @@ def align_audio_words(
         else:
             reply = dub_tools.run(
                 "align_lines",
-                {"audio": str(wav_path), "lines": lines},
+                {"audio": str(wav_path), "lines": lines, "language": language},
                 runtime,
                 free_gpu=free_gpu,
                 hf_token=hf_token,
                 report=report,
             )
+            detected_language = reply.get("language") or language
             bounds = reply.get("bounds") or []
             per_line_words = reply.get("words") or [[] for _ in lines]
             line_entries = []
@@ -111,18 +115,24 @@ def align_audio_words(
                 words.extend(lw)
 
         did_refine = False
-        if refine_boundaries and line_entries:
-            try:
-                from h3_app.dubbing import refinement
+        if refine_boundaries:
+            from h3_app.dubbing import refinement, tools_worker
 
-                if getattr(refinement, "available", lambda: False)():
-                    refined_segments = refinement.refine_segments(wav_path, line_entries)
-                    if refined_segments:
-                        line_entries = list(refined_segments)
-                        words = [w for seg in line_entries for w in (seg.get("words") or [])]
-                        did_refine = True
-            except Exception:
-                did_refine = False
+            language_code = refinement.language_code(detected_language)
+            if not words or not language_code:
+                raise H3Error("Boundary refinement requires word timing in a supported language.")
+            groups = [dict(line, lines=[line], language_code=language_code)
+                      for line in line_entries if line["words"]]
+            root = tools_worker.models_root(dub_tools.models_dir(runtime))
+            results = refinement.refine(wav_path, groups, root, timeout=runtime.generation_timeout, report=report)
+            try:
+                for group, result in zip(groups, results, strict=True):
+                    refined_lines, evidence = refinement.apply_group(group, result, duration)
+                    line_entries[group["index"]] = {**refined_lines[0], "words": evidence["words"]}
+            except (ValueError, KeyError, TypeError) as exc:
+                raise H3Error(f"Boundary refinement failed: {exc}") from exc
+            words = [word for line in line_entries for word in line["words"]]
+            did_refine = True
 
     return WordAlignmentResult(
         duration_seconds=duration,

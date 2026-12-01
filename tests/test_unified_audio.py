@@ -179,6 +179,19 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             )
             self.assertNotIn("guidance_scale", payload)
 
+    def test_unsuccessful_omni_wake_leaves_server_asleep(self):
+        from types import SimpleNamespace
+
+        server = OmniBreezeServer(None, BreezeServingSettings())
+        server.sleeping = True
+        with patch("requests.post", side_effect=[SimpleNamespace(status_code=404),
+                                                 SimpleNamespace(status_code=503)]):
+            self.assertFalse(server.wake())
+            self.assertTrue(server.sleeping)
+        with patch("requests.post", return_value=SimpleNamespace(status_code=200)):
+            self.assertTrue(server.wake())
+            self.assertFalse(server.sleeping)
+
     def test_breeze_provisioning_wired_into_requirements_setup_and_modal(self):
         import h3_requirements
 
@@ -272,7 +285,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("comfy_models", boot["drama3_serving"])
             self.assertIn("experts_choices", boot["drama3_serving"])
 
-            sample_wav = root / "sample_voice.wav"
+            sample_wav = runtime.output_dir / "sample_voice.wav"
             audio_pcm.write_wav(np.linspace(-0.2, 0.2, 24000, dtype=np.float32), 24000, sample_wav)
             sliced = audio_pcm.read_wav_slice(sample_wav, 0.0, 0.1, target_rate=24000)
             self.assertEqual(len(sliced), 2400)
@@ -337,6 +350,14 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             uploaded = upload_res.json()
             stream_res = client.get(uploaded["url"])
             self.assertEqual(stream_res.status_code, 200)
+            other_owner = TestClient(app)
+            self.assertEqual(other_owner.get(uploaded["url"]).status_code, 404)
+            denied = other_owner.post("/audio/api/voices/save", json={
+                "name": "Private clip",
+                "audio_path": uploaded["path"],
+                "transcript": "Private recording.",
+            })
+            self.assertEqual(denied.status_code, 400)
 
             # Media clip listing returns uploaded & output clips without raw path entry
             media_res = client.get("/audio/api/media?kind=audio")
@@ -356,7 +377,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(len(audio_library.list_voices(runtime)), 2)
 
             # Session take A/B tracking and cleanup
-            owner_id = next(iter(p.name for p in (root / "pages").iterdir()))
+            owner_id = Path(uploaded["path"]).parent.parent.name
             takes_a = state.record_take(
                 owner_id, kind="tts", title="Take 1", meta="Breeze-TTS-2", audio_path=sample_wav, duration_seconds=1.0,
             )
@@ -538,6 +559,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 440, 24000, dtype=np.float32))).astype(np.float32)
             tone_wav = audio_pcm.encode_wav(tone, 24000)
             seen_jobs: list[tuple[str, str]] = []
+            voice_seeds = set()
 
             class _FakeBreezeServer:
                 label = "FakeBreeze"
@@ -555,7 +577,9 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 def payload(self, **kwargs):
                     return kwargs
 
-                def speech(self, _payload):
+                def speech(self, payload):
+                    if "seed" in payload["sampling"]:
+                        voice_seeds.add(payload["sampling"]["seed"])
                     return tone_wav
 
             # 1. /audio/api/tts succeeds for Breeze-TTS-2 across both vLLM-Omni and ComfyUI settings.
@@ -594,6 +618,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 self.assertTrue(vd_done["done"])
                 cands = vd_done["payload"]["candidates"]
                 self.assertEqual(len(cands), 2)
+                self.assertEqual({c["seed"] for c in cands}, voice_seeds)
                 self.assertTrue(all(c["audio_url"] for c in cands))
                 self.assertEqual(client.get(cands[0]["audio_url"]).status_code, 200)
                 # Voice Design auditions must not auto-save generated takes to Global or any group.
@@ -601,6 +626,33 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
 
             self.assertIn("audio_tts", [fam for fam, _ in seen_jobs])
             self.assertIn("drama3_voice", [fam for fam, _ in seen_jobs])
+
+            with patch("h3_app.audio.voice_design.drama3_vd.generate_drama3_references") as design:
+                from h3_app.drama3.voice_design import DesignResult
+
+                services = object()
+                state.services = AudioPageServices(
+                    root=lambda: root / "pages", runtime=lambda: runtime,
+                    free_gpu=lambda: None, generation_services=lambda: services,
+                )
+                candidate = Path(vd_done["payload"]["candidates"][0]["audio_path"])
+                design.return_value = iter([DesignResult(0, str(candidate), "Welcome.")])
+                started = client.post("/audio/api/voice-design", json={
+                    "engine": "Drama 3", "description": "A steady voice.", "preview_text": "Welcome.", "count": 1,
+                })
+                result = _poll_until_done(client, "voice_design", started.json()["run"]["id"])
+                self.assertIsNone(result["error"])
+                self.assertEqual(result["payload"]["candidates"][0]["engine"], "Drama 3")
+                self.assertIs(design.call_args.args[3], services)
+
+            with patch("h3_app.audio.music.mix_underscore_bed", return_value=candidate) as mix:
+                started = client.post("/audio/api/music/duck", json={
+                    "speech_path": str(candidate), "music_path": str(candidate), "volume_percent": 0,
+                })
+                result = _poll_until_done(client, "music_duck", started.json()["run"]["id"])
+                self.assertIsNone(result["error"])
+                self.assertEqual(mix.call_args.kwargs["volume_percent"], 0)
+                self.assertEqual(client.get(result["payload"]["audio_url"]).status_code, 200)
 
             # 3. Backend errors settle cleanly (active=False, done=True) and preserve the error message.
             class _FailingBreezeServer(_FakeBreezeServer):
@@ -619,6 +671,78 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 self.assertTrue(failed_run["done"])
                 self.assertEqual(failed_run["status"], "Stopped.")
                 self.assertEqual(failed_run["error"], "ComfyUI-Breeze-TTS-2 is not installed.")
+
+
+class AudioTranscribeBackendTests(unittest.TestCase):
+    def test_alignment_refinement_updates_words_and_line_bounds(self):
+        from types import SimpleNamespace
+
+        from h3_app.dubbing import refinement
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.wav"
+            source.touch()
+            runtime = SimpleNamespace(generation_timeout=30)
+            word = {"text": "Hello", "start": 0.2, "end": 0.8}
+            refined = {**word, "start": 0.18, "end": 0.82}
+            with patch.object(audio_pcm, "extract_mono_wav", return_value=source), \
+                 patch.object(audio_pcm, "load_audio_file", return_value=np.ones(16000)), \
+                 patch.object(audio_align.dub_tools, "models_dir", return_value=root), \
+                 patch.object(audio_align.dub_tools, "run",
+                              return_value={"words": [[word]], "languages": ["English"]}), \
+                 patch.object(refinement, "refine", return_value=[{"words": [refined]}]) as refine:
+                result = audio_align.align_audio_words(
+                    source, "Hello", runtime, refine_boundaries=True, free_gpu=lambda: None,
+                )
+            self.assertEqual(refine.call_args.args[1][0]["language_code"], "en")
+            self.assertTrue(result.refined)
+            self.assertEqual(result.words, [refined])
+            self.assertEqual(result.lines[0]["start"], refined["start"])
+            self.assertEqual(result.lines[0]["end"], refined["end"])
+
+    def test_diarization_and_separation_follow_worker_contracts(self):
+        from types import SimpleNamespace
+
+        from h3_app.audio import transcribe
+        from h3_app.dubbing import moss, nemotron
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = SimpleNamespace(output_dir=root)
+            source = audio_pcm.write_wav(np.ones(16000, dtype=np.float32), 16000, root / "source.wav")
+            turn = {"start": 0.1, "end": 0.8, "speaker": "S01"}
+            word = {**turn, "text": "Hello"}
+
+            def extract(_source, target, **_kwargs):
+                target.write_bytes(source.read_bytes())
+                return target
+
+            def separate(op, payload, _runtime, **kwargs):
+                self.assertEqual(op, "separate")
+                self.assertEqual(payload["input"], str(source))
+                self.assertEqual(payload["model"], "Fast (UVR-MDX-NET)")
+                kwargs["report"]("Separating")
+                out = Path(payload["output_dir"])
+                return {stem: str(extract(source, out / f"{stem}.wav")) for stem in ("vocals", "backing")}
+
+            with patch.object(audio_pcm, "extract_mono_wav", side_effect=extract), \
+                 patch.object(transcribe.dub_tools, "run", side_effect=separate), \
+                 patch.object(moss, "transcribe", return_value=[word]) as call_moss, \
+                 patch.object(nemotron, "transcribe",
+                              return_value={"segments": [{**turn, "source": "Hello"}], "words": [word]}) as call_nemotron:
+                for engine in (transcribe.ASR_MOSS_DIARIZE, transcribe.ASR_NEMOTRON):
+                    result = transcribe.transcribe_audio(
+                        source, runtime, engine=engine, stem_separation="Fast (UVR-MDX-NET)", free_gpu=lambda: None,
+                    )
+                    self.assertEqual(result.text, "S01: Hello")
+                    self.assertEqual(result.background_path.name, "backing.wav")
+                    if engine == transcribe.ASR_NEMOTRON:
+                        self.assertEqual(result.words, [word])
+                for call in (call_moss, call_nemotron):
+                    self.assertIs(call.call_args.args[0], runtime)
+                    self.assertEqual(call.call_args.args[1].name, "vocals_16k.wav")
+                    self.assertEqual(call.call_args.kwargs["duration"], 1)
 
 
 if __name__ == "__main__":

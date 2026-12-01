@@ -85,5 +85,6 @@ def bind_dubbing_api(actions, *, gpu=True):
     bind_gpu_action(gr.Button(visible=False).click, owned_generation(analyze, FAMILY_ANALYZE),
                     inputs=analyze_inputs, outputs=analyze_outputs, api_name="dub_analyze_source",
                     show_progress="hidden")
-    bind_gpu_action(gr.Button(visible=False).click, owned_generation(actions.generate_dub, FAMILY_DUB),
+    generate = partial(actions.generate_dub, tts_engine="drama3")
+    bind_gpu_action(gr.Button(visible=False).click, owned_generation(generate, FAMILY_DUB),
                     inputs=dub_inputs, outputs=dub_outputs, api_name="dub_generate", show_progress="hidden")

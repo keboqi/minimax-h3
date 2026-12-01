@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
+import uuid
+import wave
 from typing import Any, Callable
 
 from h3_app.dubbing import tools as dub_tools
@@ -62,6 +64,7 @@ def transcribe_audio(
     if not src.is_file():
         raise H3Error(f"Audio or video file not found: {src}")
 
+    report = report or (lambda _message: None)
     vocals_out: Path | None = None
     bg_out: Path | None = None
     lang_arg = "" if str(language or "").strip().lower() in {"", "auto", "auto-detect"} else str(language).strip()
@@ -72,16 +75,15 @@ def transcribe_audio(
         asr_input = mono_16k
 
         if stem_separation and stem_separation.lower() != "off":
-            if report:
-                report(f"Separating vocals ({stem_separation})")
-            stems_dir = Path(runtime.output_dir) / "audio" / "stems"
+            report(f"Separating vocals ({stem_separation})")
+            stems_dir = Path(runtime.output_dir) / "audio" / "stems" / uuid.uuid4().hex
             stems_dir.mkdir(parents=True, exist_ok=True)
             sep_reply = dub_tools.run(
                 "separate",
                 {
-                    "audio": str(src),
+                    "input": str(src),
                     "output_dir": str(stems_dir),
-                    "quality": stem_separation,
+                    "model": stem_separation,
                 },
                 runtime,
                 free_gpu=free_gpu,
@@ -90,68 +92,32 @@ def transcribe_audio(
             )
             if sep_reply.get("vocals") and Path(sep_reply["vocals"]).is_file():
                 vocals_out = Path(sep_reply["vocals"])
-                asr_input = vocals_out
-            if sep_reply.get("background") and Path(sep_reply["background"]).is_file():
-                bg_out = Path(sep_reply["background"])
+                asr_input = pcm.extract_mono_wav(vocals_out, tmp_dir / "vocals_16k.wav", sample_rate=16000)
+            if sep_reply.get("backing") and Path(sep_reply["backing"]).is_file():
+                bg_out = Path(sep_reply["backing"])
 
-        if engine == ASR_NEMOTRON:
-            from h3_app.dubbing import nemotron
+        if engine in {ASR_NEMOTRON, ASR_MOSS_DIARIZE}:
+            from h3_app.dubbing import moss, nemotron
 
-            if report:
+            with wave.open(str(asr_input), "rb") as source:
+                duration = source.getnframes() / source.getframerate()
+            if engine == ASR_NEMOTRON:
                 report("Transcribing overlapping speakers with Nemotron 3.5 30B")
-            nem_reply = nemotron.transcribe(
-                asr_input,
-                runtime,
-                free_gpu=free_gpu,
-                hf_token=hf_token,
-                report=report or (lambda _m: None),
-            )
-            segments = list(nem_reply.get("segments") or [])
-            words = [w for seg in segments for w in (seg.get("words") or [])]
-            full_text = "\n".join(
-                f"{seg.get('speaker', 'Speaker')}: {seg.get('text', '')}".strip(": ")
-                for seg in segments
-                if seg.get("text")
-            )
-            return TranscriptionResult(
-                text=full_text,
-                language=str(nem_reply.get("language") or lang_arg or ""),
-                segments=segments,
-                words=words,
-                engine=ASR_NEMOTRON,
-                vocals_path=vocals_out,
-                background_path=bg_out,
-            )
-
-        if engine == ASR_MOSS_DIARIZE:
-            from h3_app.dubbing import moss
-
-            if report:
+                reply = nemotron.transcribe(
+                    runtime, asr_input, duration=duration, free_gpu=free_gpu, hf_token=hf_token, report=report,
+                )
+                segments = [{**segment, "text": segment["source"]} for segment in reply["segments"]]
+                words = reply["words"] if align_words else []
+            else:
                 report("Transcribing & diarizing speakers with MOSS")
-            moss_reply = moss.transcribe(
-                asr_input,
-                runtime,
-                language=lang_arg or None,
-                free_gpu=free_gpu,
-                hf_token=hf_token,
-                report=report or (lambda _m: None),
-            )
-            segments = list(moss_reply.get("segments") or [])
-            words = [w for seg in segments for w in (seg.get("words") or [])]
+                segments = moss.transcribe(
+                    runtime, asr_input, duration=duration, free_gpu=free_gpu, hf_token=hf_token, report=report,
+                )
+                words = []
             full_text = "\n".join(
-                f"{seg.get('speaker', 'Speaker')}: {seg.get('text', '')}".strip(": ")
-                for seg in segments
-                if seg.get("text")
+                f"{seg.get('speaker', 'Speaker')}: {seg['text']}" for seg in segments if seg.get("text")
             )
-            return TranscriptionResult(
-                text=full_text,
-                language=str(moss_reply.get("language") or lang_arg or ""),
-                segments=segments,
-                words=words,
-                engine=ASR_MOSS_DIARIZE,
-                vocals_path=vocals_out,
-                background_path=bg_out,
-            )
+            return TranscriptionResult(full_text, "", segments, words, engine, vocals_out, bg_out)
 
         # Default: Qwen3-ASR 1.7B + OmniVAD (+ Qwen3-ForcedAligner when align_words=True)
         reply = dub_tools.run(

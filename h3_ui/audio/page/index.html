@@ -643,6 +643,11 @@
         </div>
 
         <!-- Non-Destructive Drama 3 Cue Adaptation Preview Banner -->
+        <details id="tts-writer-settings" class="stack">
+          <summary>Adaptation writer settings</summary>
+          <div id="tts-writer-fields" class="stack"></div>
+        </details>
+
         <div id="tts-adapt-banner" class="suggestion-banner" role="region" aria-label="Suggested cue adaptation" hidden>
           <div class="row between wrap">
             <strong class="small ink">Suggested Breeze-TTS-2 adaptation (direction separated from vocal cues)</strong>
@@ -786,6 +791,14 @@
   </main>
 </div>
 
+<dialog id="sm-image-library" class="card" aria-label="Choose a reference image">
+  <div class="row between">
+    <h2>Choose a reference image</h2>
+    <form method="dialog"><button class="btn">Close</button></form>
+  </div>
+  <input class="field" id="sm-image-query" type="search" placeholder="Search images" aria-label="Search images">
+  <div id="sm-image-results" class="cards-grid"></div>
+</dialog>
 <div id="toast" class="toast" hidden role="status"></div>
 <script src="/page-common/common.js"></script>
 <script src="/page-common/audio_kit.js"></script>

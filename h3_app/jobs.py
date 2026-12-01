@@ -24,7 +24,9 @@ class JobCancelled(RuntimeError):
 
 
 def request_requires_gpu(family, values):
-    """Resource policy for the shared image entry points and their retained retries."""
+    """Resource policy for jobs that can run without the shared GPU."""
+    if family == "audio_music_duck":
+        return False
     if family == "image":
         from .hosted_image import API_IMAGE_ENGINES
 

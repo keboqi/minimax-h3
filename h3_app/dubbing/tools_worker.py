@@ -526,14 +526,20 @@ class Worker:
     def align_lines(self, request: dict) -> dict:
         """Align the supplied script, rather than an ASR paraphrase, to a tidied take."""
         model = self._asr(True)
-        language = model.transcribe(audio=request["audio"], return_time_stamps=False)[0].language
+        requested = str(request.get("language") or "").strip()
+        language = alignment_language(requested)
+        if language is None:
+            raise ValueError(f"Word alignment does not support language: {requested}")
+        if not language:
+            language = model.transcribe(audio=request["audio"], return_time_stamps=False)[0].language
         if not language or "," in language:
             raise ValueError("Cannot align an unknown or mixed language take")
         result = model.forced_aligner.align(audio=request["audio"],
                                             text=" ".join(request["lines"]), language=language)[0]
         items = [{"text": item.text, "start": item.start_time, "end": item.end_time} for item in result]
         words = aligned_line_words(request["lines"], items)
-        return {"bounds": [(line[0]["start"], line[-1]["end"]) for line in words], "words": words}
+        return {"bounds": [(line[0]["start"], line[-1]["end"]) for line in words], "words": words,
+                "language": language}
 
     def align_words(self, request: dict) -> dict:
         """Word timing for many short clips, each with its own text; None where a clip cannot be aligned."""
@@ -541,6 +547,7 @@ class Worker:
         clips = list(request.get("clips") or [])
         out: list[list[dict] | None] = [None] * len(clips)
         errors = [""] * len(clips)
+        resolved_languages = [""] * len(clips)
         for first in range(0, len(clips), ASR_BATCH):
             batch = list(range(first, min(first + ASR_BATCH, len(clips))))
             self.progress(f"Timing words in clips {first + 1}-{batch[-1] + 1} of {len(clips)}")
@@ -572,6 +579,7 @@ class Worker:
             for (position, _), result in zip(detect, detected):
                 languages[position] = str(getattr(result, "language", "") or "")
             for index, language in zip(batch, languages):
+                resolved_languages[index] = language
                 if not language or "," in language:
                     errors[index] = errors[index] or f"Cannot align unknown or mixed language ({language or 'not detected'})"
             ready = [(index, language) for index, language in zip(batch, languages)
@@ -627,7 +635,7 @@ class Worker:
                             errors[index] = f"Word alignment failed: {exc}; padded retry: {padded_error}"
                     except Exception as exc:
                         errors[index] = f"Word alignment failed: {exc}"
-        return {"words": out, "errors": errors}
+        return {"words": out, "errors": errors, "languages": resolved_languages}
 
     @staticmethod
     def _speech_spans(audio_16k, duration: float) -> list[tuple[float, float]]:

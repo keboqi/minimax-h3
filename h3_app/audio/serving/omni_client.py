@@ -168,7 +168,8 @@ class OmniBreezeServer:
         if self.settings.omni_url.strip() or self.settings.backend == BACKEND_SGLANG_OMNI:
             if self.healthy():
                 if self.sleeping:
-                    self.wake()
+                    if not self.wake():
+                        raise H3Error(f"Could not wake {self.label} at {self.base_url}.")
                 return
             if self.settings.backend == BACKEND_SGLANG_OMNI and not self.settings.omni_url.strip():
                 raise H3Error(
@@ -183,7 +184,7 @@ class OmniBreezeServer:
                     print("[breeze-serving] Waking vLLM-Omni Breeze-TTS-2 from host RAM", flush=True)
                     progress("Waking vLLM-Omni Breeze-TTS-2 from host RAM")
                     self.wake()
-                if self.healthy():
+                if not self.sleeping and self.healthy():
                     return
                 print("[breeze-serving] Stopping unresponsive vLLM-Omni Breeze-TTS-2 before restart", flush=True)
                 self.stop()
@@ -266,17 +267,20 @@ class OmniBreezeServer:
             self.stop()
             raise H3Error("Timed out waiting for vLLM-Omni Breeze-TTS-2 to become ready.")
 
-    def wake(self) -> None:
+    def wake(self) -> bool:
         try:
             resp = requests.post(f"{self.base_url}/v1/omni/wakeup", json={"stage_ids": [0, 1]}, timeout=30.0)
             if resp.status_code == 404:
-                requests.post(f"{self.base_url}/wake_up", timeout=30.0)
-            self.sleeping = False
+                resp = requests.post(f"{self.base_url}/wake_up", timeout=30.0)
         except requests.RequestException:
-            self.sleeping = False
+            return False
+        if not 200 <= resp.status_code < 300:
+            return False
+        self.sleeping = False
+        return True
 
     def release(self) -> None:
-        if not self.running():
+        if not self.running() or self.sleeping:
             return
         if self.settings.sleep_mode == "auto":
             try:

@@ -193,6 +193,14 @@ class SystemPageTests(unittest.TestCase):
         self.assertIn("gemini_key", self.boot)
         self.assertEqual(self.ok(self.client.get(f"{API}/backend"))["backend"]["gpu"], "NVIDIA H100 80GB HBM3")
 
+    def test_breeze_serving_form_and_omni_settings_round_trip(self):
+        page = self.client.get("/system/")
+        self.assertIn('id="breeze-serving-form"', page.text)
+        settings = {"backend": "sglang_omni", "omni_url": "http://localhost:8200", "omni_port": 8201}
+        self.ok(self.client.post(f"{API}/breeze", json=settings))
+        saved = self.ok(self.client.get(f"{API}/boot"))["breeze_tts2"]
+        self.assertEqual({name: saved[name] for name in settings}, settings)
+
     # 4. VRAM unload ------------------------------------------------------------
     def test_unload_runs_in_studio_and_is_rejected_in_cpu_workshop(self):
         self.ok(self.client.post(f"{API}/unload"))

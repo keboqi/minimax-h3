@@ -386,7 +386,7 @@ class SongPageState(OwnerPageState):
             return {"index": position, "number": take["number"], "label": take_label(take),
                     "time": _clock(take["seconds"]) if take.get("seconds") else "",
                     "seed": take.get("seed"), "has_score": bool(take.get("score")),
-                    "note": first[0] if first else "", "name": Path(path).name,
+                    "note": first[0] if first else "", "name": Path(path).name, "path": path,
                     "url": f"{API}/file?path={_quote(path)}", "review": media_review.public(path)}
 
         count = len(takes)

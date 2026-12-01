@@ -658,7 +658,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
 
         if not isinstance(body, dict):
             raise H3Error("Invalid Breeze-TTS-2 request body.")
-        del request
+        _owner(request)
         existing = load_breeze_settings()
         saved = save_breeze_settings(
             BreezeServingSettings(

@@ -77,7 +77,10 @@ def design_voice_candidates(
         }
         results: list[VoiceDesignCandidate | None] = [None] * takes_count
         report(f"Auditioning {takes_count} Breeze-TTS-2 voice candidate(s) ({lang_code})")
-        for batch in speaker.speak(lines, sampling=sampling, parallel=takes_count, keep_going=True):
+        for batch in speaker.speak(
+            lines, sampling=sampling, parallel=takes_count, keep_going=True,
+            line_seeds=dict(enumerate(seeds)),
+        ):
             for spoken in batch:
                 idx = int(spoken.key)
                 if spoken.samples.size > 0 and not spoken.problem:
@@ -93,7 +96,9 @@ def design_voice_candidates(
             for r in results
         ]
 
-    if engine == ENGINE_DRAMA3 and services is not None and drama3_request is not None:
+    if engine == ENGINE_DRAMA3:
+        if services is None or drama3_request is None:
+            raise H3Error("Drama 3 Voice Design is unavailable in this workspace.")
         briefs = {idx: (desc, text) for idx in range(takes_count)}
         drama_out: dict[int, VoiceDesignCandidate] = {}
         for update in drama3_vd.generate_drama3_references(

@@ -1849,11 +1849,15 @@ class WorkerRoomTests(unittest.TestCase):
 
     def test_other_engines_go_only_when_still_short(self):
         worker, free_gpu = self.Worker(set()), unittest.mock.Mock()
-        with self.memory(3000, 3000, 3000), patch("h3_app.drama3.serving.server.release_all") as release,                 patch.object(tools.audio_tools, "stop") as stop_voice_design:
+        with self.memory(3000, 3000, 3000, 3000), \
+             patch("h3_app.drama3.serving.server.release_all") as release, \
+             patch.object(tools.audio_tools, "stop") as stop_voice_design, \
+             patch("h3_app.audio.serving.omni_client.release_breeze_for_job") as release_breeze:
             tools._make_room("transcribe", worker, free_gpu)
         free_gpu.assert_called_once()
         stop_voice_design.assert_called_once()
         release.assert_called_once()
+        release_breeze.assert_called_once()
 
     def test_a_loaded_model_needs_no_room(self):
         worker = self.Worker({"translator"})
@@ -1903,6 +1907,37 @@ class DubRenderTests(Workspace):
         self.assertEqual(len(result.player.lines), 2)
         self.assertTrue(all(line["translation_spoken"] for line in result.player.lines))
         self.assertEqual(len(sessions.load(self.runtime, session.id).segments), 1)
+
+    def test_breeze_preview_adapts_cues_and_uses_supported_sampling(self):
+        from h3_app.audio.tts import BreezeLineSpeaker
+        from h3_app.drama3.serving.speech import SpokenLine
+
+        session = self.analyze(self.make_video(), separate=True)
+        target = "[hushed, uneasy] Hello again."
+        sessions.update_segments(self.runtime, session.id, [
+            {**session.segments[0], "translation": target}, *session.segments[1:],
+        ])
+
+        def speak(lines, *, sampling, line_instructions, **_kwargs):
+            key, text, *_ = lines[0]
+            self.assertEqual(text, "Hello again.")
+            self.assertIn("hushed, uneasy", line_instructions[key])
+            self.assertEqual(sampling["temperature"], 1.5)
+            self.assertEqual(sampling["top_k"], 30)
+            take = (.2 * np.sin(np.arange(pipeline.RATE // 2) / 20)).astype(np.float32)
+            yield [SpokenLine(key, b"wav", take, pipeline.RATE, "")]
+
+        speaker = unittest.mock.Mock(spec=BreezeLineSpeaker)
+        speaker.reference.side_effect = Path
+        speaker.budget.return_value = 256
+        speaker.ready.return_value = iter(())
+        speaker.speak.side_effect = speak
+        request = pipeline.DubRequest(session.id, preset="Expressive", tts_engine="breeze_tts2")
+        with patch("h3_app.audio.tts.create_line_speaker", return_value=speaker), \
+             patch("h3_app.drama3.serving.takes.save_take"), patch.object(pipeline.tools, "stop"):
+            results = list(pipeline.preview_line(request, 0, runtime=self.runtime, free_gpu=lambda: None))
+        self.assertIsInstance(results[-1], pipeline.LinePreview)
+        speaker.speak.assert_called_once()
 
     def test_partial_dub_exposes_failed_lines_in_result_review_and_saved_alignment(self):
         from h3_app.drama3.serving.speech import LineSpeaker, SpokenLine

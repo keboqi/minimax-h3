@@ -1095,7 +1095,7 @@ def _timing_cache(session: sessions.Session) -> Path:
 def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Session, *, runtime, free_gpu,
                 hf_token=None) -> Iterator[str]:
     """Fill each line's ``take`` (mono at RATE), reusing saved takes unless regeneration was asked."""
-    from h3_app.audio.tts import ENGINE_DRAMA3, create_line_speaker, normalize_speech_engine
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, create_line_speaker, normalize_speech_engine
     from h3_app.drama3.serving import audio, takes as take_store
     from h3_app.drama3.serving.generate import FRAMES_PER_SECOND
     from h3_app.drama3.serving.planner import expected_seconds
@@ -1103,8 +1103,16 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
 
     temperature, top_p, top_k = VOICE_PRESETS.get(request.preset, VOICE_PRESETS["Balance"])
     sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k}
-    resolved_tts = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
-    speaker = LineSpeaker(runtime) if resolved_tts == ENGINE_DRAMA3 else create_line_speaker(runtime, resolved_tts)
+    resolved_tts = normalize_speech_engine(request.tts_engine)
+    is_breeze = resolved_tts == ENGINE_BREEZE_TTS2
+    speaker = create_line_speaker(runtime, resolved_tts) if is_breeze else LineSpeaker(runtime)
+    breeze_lines = {}
+    if is_breeze:
+        from h3_app.audio.breeze_script import adapt_line_deterministic
+
+        sampling.update(temperature=min(1.5, temperature), top_k=top_k or 50)
+        breeze_lines = {line.index: adapt_line_deterministic(line.segment["translation"])
+                        for line in planned}
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
@@ -1112,9 +1120,12 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     staged: dict[Path, Path] = {}
     for line in planned:
         staged.setdefault(line.reference, speaker.reference(line.reference))
-        content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=line.segment["translation"],
+        adapted = breeze_lines.get(line.index)
+        text = adapted.text if adapted else line.segment["translation"]
+        line_sampling = {**sampling, "instructions": adapted.instructions} if adapted else sampling
+        content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
                                       reference=staged[line.reference].stem, transcript=line.transcript,
-                                      sampling=sampling, max_new_tokens=speaker.budget(line.segment["translation"]),
+                                      sampling=line_sampling, max_new_tokens=speaker.budget(text),
                                       engine=getattr(speaker, "take_engine_id", None))
         occurrence = occurrences.get(content, 0)
         occurrences[content] = occurrence + 1
@@ -1124,8 +1135,8 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         saved = None if line.index in forced or previous_problem else take_store.load_take(store, line.key)
         if saved is not None:
             try:
-                check = audio.check_take(saved[0], saved[1], expected_seconds(line.segment["translation"]),
-                                         max_seconds=speaker.budget(line.segment["translation"]) / FRAMES_PER_SECOND)
+                check = audio.check_take(saved[0], saved[1], expected_seconds(text),
+                                         max_seconds=speaker.budget(text) / FRAMES_PER_SECOND)
                 if check.ok:
                     line.take = _resample(audio.tidy_take(*saved), saved[1], RATE)
             except ValueError:
@@ -1143,13 +1154,20 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
 
     started, done = time.monotonic(), 0
     outcomes: dict[int, tuple[dict, str]] = {}
-    lines = [(line, line.segment["translation"], staged[line.reference], line.transcript) for line in pending]
+    pending_by_index = {line.index: line for line in pending}
+    if breeze_lines:
+        lines = [(line.index, breeze_lines[line.index].text, staged[line.reference], line.transcript)
+                 for line in pending]
+        speaker_options = {"line_instructions": {idx: adapted.instructions for idx, adapted in breeze_lines.items()}}
+    else:
+        lines = [(line, line.segment["translation"], staged[line.reference], line.transcript) for line in pending]
+        speaker_options = {}
     try:
         with closing(speaker.speak(lines, sampling=sampling, parallel=request.parallel,
-                                   thread_prefix="dub-sglang", keep_going=True)) as batches:
+                                   thread_prefix="dub-sglang", keep_going=True, **speaker_options)) as batches:
             for batch in batches:
                 for spoken in batch:
-                    line = spoken.key
+                    line = pending_by_index[spoken.key] if breeze_lines else spoken.key
                     problem = spoken.problem
                     if spoken.no_audio:
                         problem = KEPT_ORIGINAL

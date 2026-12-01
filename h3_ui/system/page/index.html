@@ -112,10 +112,11 @@
         </details>
       </section>
 
-      <!-- Right: Drama 3 serving -->
+      <!-- Right: Speech serving -->
       <section class="panel aside-col">
         <div class="panel-head-col">
-          <h2>Drama 3 serving</h2>
+          <h2>Speech serving</h2>
+          <h3>Drama 3</h3>
           <p class="muted small">Choose the global Drama 3 engine and checkpoint used across Soundstage, Voice Design, and Dubbing.</p>
         </div>
 
@@ -138,6 +139,19 @@
           <p class="small" id="drama3-summary-text"></p>
           <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
         </div>
+
+        <form id="breeze-serving-form" class="stack-8">
+          <h3>Breeze-TTS-2</h3>
+          <label>Serving backend <select class="field" id="breeze-backend"></select></label>
+          <label id="breeze-model-wrap">ComfyUI checkpoint <select class="field" id="breeze-model"></select></label>
+          <div class="stack-8" id="breeze-omni-wrap">
+            <label>Omni endpoint URL <input class="field" id="breeze-omni-url" type="url" placeholder="http://127.0.0.1:8099"></label>
+            <label>Managed Omni port <input class="field" id="breeze-omni-port" type="number" min="1024" max="65535" required></label>
+            <label>Sleep mode <select class="field" id="breeze-sleep"><option value="auto">Auto</option><option value="off">Off</option></select></label>
+            <p class="small">Leave the URL blank for local vLLM-Omni. SGLang-Omni requires an endpoint URL.</p>
+          </div>
+          <button class="btn" type="submit">Save Breeze settings</button>
+        </form>
       </section>
     </div>
 
