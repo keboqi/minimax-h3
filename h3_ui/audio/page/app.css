@@ -326,6 +326,7 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
   padding: 10px 12px; border: 1px solid var(--dash);
   border-radius: 10px; background: var(--raised);
 }
+.voice-select-row select { flex: 1 1 0; min-width: 0; }
 .drop-slot {
   display: flex; flex-direction: column; gap: 9px;
   padding: 11px 12px; border: 1px dashed var(--dash);

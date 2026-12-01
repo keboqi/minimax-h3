@@ -375,6 +375,25 @@
     draw();
   };
 
+  const LIBRARY_CHANNEL = "h3_voice_library";
+  const notifyLibraryChanged = (source = "audio") => {
+    try {
+      const ch = new BroadcastChannel(LIBRARY_CHANNEL);
+      ch.postMessage({type: "changed", source, at: Date.now()});
+      ch.close();
+    } catch { /* BroadcastChannel unavailable */ }
+  };
+
+  const onLibraryChanged = (handler) => {
+    if (typeof handler !== "function") return () => {};
+    let ch = null;
+    try {
+      ch = new BroadcastChannel(LIBRARY_CHANNEL);
+      ch.addEventListener("message", (ev) => handler(ev.data || {}));
+    } catch { /* ignore */ }
+    return () => { try { ch?.close(); } catch { /* ignore */ } };
+  };
+
   /**
    * Shared Voice & Sound Library Modal usable across `/audio/`, Soundstage, Dubbing, Storyboard, and H3.
    */
@@ -385,24 +404,52 @@
     onSelect,
     onSelectSound,
     onDesignNew,
+    onChanged,
   } = {}) => {
+    const postJson = async (path, body) => {
+      const res = await fetch(`${apiBase}${path}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || data?.detail || `Request failed (${res.status})`);
+      return data;
+    };
+
     const [voicesResp, soundsResp] = await Promise.all([
       fetch(`${apiBase}/voices`, {credentials: "same-origin"}),
       fetch(`${apiBase}/sounds`, {credentials: "same-origin"}).catch(() => null),
     ]);
     const voicesData = voicesResp.ok ? await voicesResp.json() : {};
     const soundsData = soundsResp && soundsResp.ok ? await soundsResp.json() : {};
-    const voices = voicesData?.voices || [];
-    const groups = ["All", ...(voicesData?.groups || []).filter((g) => g !== "All")];
-    const sounds = soundsData?.sounds || [];
+    let voices = voicesData?.voices || [];
+    let rawGroups = voicesData?.groups || ["Global"];
+    let sounds = soundsData?.sounds || [];
+    const stamp = Date.now();
+
+    const groupsList = () => ["All", ...rawGroups.filter((g) => g !== "All")];
+
+    if (onChanged) onChanged({voices, groups: rawGroups, sounds});
 
     let tab = initialTab === "sounds" ? "sounds" : "voices";
     let groupFilter = "All";
     let query = "";
+    let editingKey = null;
 
     const backdrop = makeEl("div", {class: "h3-ak-modal-backdrop"});
     const close = () => backdrop.remove();
     backdrop.addEventListener("click", (ev) => { if (ev.target === backdrop) close(); });
+
+    const statusLine = makeEl("p", {
+      style: "font-size:12px;color:var(--warn-ink,#6e4700);margin:0;",
+      hidden: true,
+    });
+    const setStatus = (msg = "") => {
+      statusLine.textContent = msg;
+      statusLine.hidden = !msg;
+    };
 
     const listWrap = makeEl("div", {style: "display:flex;flex-direction:column;gap:8px;"});
     const filterWrap = makeEl("div", {style: "display:flex;flex-wrap:wrap;gap:6px;align-items:center;"});
@@ -411,7 +458,7 @@
     const searchInput = makeEl("input", {
       type: "search",
       class: "field",
-      placeholder: "Filter by name, description, or spoken line…",
+      placeholder: "Filter by name, group, description, or transcript…",
       style: "flex:1 1 200px;min-height:36px;",
       oninput: (ev) => {
         query = (ev.target.value || "").trim().toLowerCase();
@@ -419,32 +466,57 @@
       },
     });
 
+    const syncChange = (next = {}) => {
+      if (Array.isArray(next.voices)) voices = next.voices;
+      if (Array.isArray(next.groups)) rawGroups = next.groups;
+      if (Array.isArray(next.sounds)) sounds = next.sounds;
+      if (groupFilter !== "All" && !rawGroups.includes(groupFilter)) groupFilter = "All";
+      if (onChanged) onChanged({voices, groups: rawGroups, sounds});
+      notifyLibraryChanged("modal");
+      renderTabsAndGroups();
+      renderRows();
+    };
+
     const renderTabsAndGroups = () => {
+      const groups = groupsList();
       const showSoundsTab = Boolean(onSelectSound || initialTab === "sounds" || sounds.length);
       tabWrap.replaceChildren(
         makeEl("button", {
           type: "button",
           "aria-pressed": String(tab === "voices"),
           text: `Voices (${voices.length})`,
-          onclick: () => { tab = "voices"; renderTabsAndGroups(); renderRows(); },
+          onclick: () => { tab = "voices"; setStatus(""); renderTabsAndGroups(); renderRows(); },
         }),
         showSoundsTab ? makeEl("button", {
           type: "button",
           "aria-pressed": String(tab === "sounds"),
           text: `Sounds & Beds (${sounds.length})`,
-          onclick: () => { tab = "sounds"; renderTabsAndGroups(); renderRows(); },
+          onclick: () => { tab = "sounds"; setStatus(""); renderTabsAndGroups(); renderRows(); },
         }) : null,
       );
 
       filterWrap.replaceChildren(searchInput);
       if (tab === "voices" && groups.length > 1) {
-        const groupBar = makeEl("div", {class: "seg"}, groups.slice(0, 5).map((g) => makeEl("button", {
-          type: "button",
-          "aria-pressed": String(groupFilter === g),
-          text: g,
-          onclick: () => { groupFilter = g; renderTabsAndGroups(); renderRows(); },
-        })));
-        filterWrap.append(groupBar);
+        if (groups.length <= 5) {
+          const groupBar = makeEl("div", {class: "seg"}, groups.map((g) => makeEl("button", {
+            type: "button",
+            "aria-pressed": String(groupFilter === g),
+            text: g,
+            onclick: () => { groupFilter = g; renderTabsAndGroups(); renderRows(); },
+          })));
+          filterWrap.append(groupBar);
+        } else {
+          const groupSelect = makeEl("select", {
+            class: "field compact-select",
+            "aria-label": "Voice group",
+            onchange: (ev) => { groupFilter = ev.target.value; renderRows(); },
+          }, groups.map((g) => makeEl("option", {
+            value: g,
+            selected: g === groupFilter,
+            text: g === "All" ? `All groups (${rawGroups.length})` : g,
+          })));
+          filterWrap.append(groupSelect);
+        }
       }
     };
 
@@ -459,7 +531,9 @@
         });
         if (!filtered.length) {
           listWrap.append(makeEl("p", {
-            text: voices.length ? "No voices match your filter." : "No saved voices yet. Design or clone a voice in Audio Studio first.",
+            text: voices.length
+              ? "No voices match your filter."
+              : "No saved voices yet. Save voices in Soundstage or design one in Audio Studio.",
             style: "font-size:13px;color:var(--muted,#4a5c56);margin:6px 0;",
           }));
           return;
@@ -468,12 +542,13 @@
           const previewAudio = makeEl("audio", {
             controls: true,
             preload: "none",
-            src: `${apiBase}/voices/audio?key=${encodeURIComponent(v.key)}`,
+            src: `${apiBase}/voices/audio?key=${encodeURIComponent(v.key)}&t=${stamp}`,
             style: "height:32px;max-width:200px;",
           });
-          listWrap.append(makeEl("div", {class: "h3-ak-modal-row"}, [
+          const isEditing = editingKey === v.key;
+          const rowChildren = [
             makeEl("div", {style: "display:flex;flex-direction:column;gap:2px;min-width:170px;flex:1;"}, [
-              makeEl("div", {style: "display:flex;align-items:center;gap:7px;"}, [
+              makeEl("div", {style: "display:flex;align-items:center;gap:7px;flex-wrap:wrap;"}, [
                 makeEl("strong", {text: v.name, style: "font-size:14px;"}),
                 makeEl("span", {class: "badge soft", text: v.group || "Global"}),
               ]),
@@ -483,16 +558,98 @@
               }),
             ]),
             previewAudio,
-            onSelect ? makeEl("button", {
-              type: "button",
-              class: "btn primary compact",
-              text: callerLabel && callerLabel !== "Studio" ? `Use in ${callerLabel}` : "Use Voice",
-              onclick: () => {
-                close();
-                onSelect(v);
-              },
-            }) : null,
-          ]));
+            makeEl("div", {style: "display:flex;gap:5px;flex-wrap:wrap;align-items:center;"}, [
+              makeEl("button", {
+                type: "button",
+                class: "btn compact",
+                text: isEditing ? "Cancel" : "Edit",
+                onclick: () => {
+                  editingKey = isEditing ? null : v.key;
+                  setStatus("");
+                  renderRows();
+                },
+              }),
+              onSelect ? makeEl("button", {
+                type: "button",
+                class: "btn primary compact",
+                text: callerLabel && callerLabel !== "Studio" ? `Use in ${callerLabel}` : "Use Voice",
+                onclick: () => {
+                  close();
+                  onSelect(v);
+                },
+              }) : null,
+            ]),
+          ];
+          const rowEl = makeEl("div", {class: "h3-ak-modal-row"}, rowChildren);
+          listWrap.append(rowEl);
+
+          if (isEditing) {
+            const nameEl = makeEl("input", {type: "text", class: "field", value: v.name, placeholder: "Voice name"});
+            const descEl = makeEl("input", {type: "text", class: "field", value: v.description || "", placeholder: "Voice description"});
+            const transEl = makeEl("input", {type: "text", class: "field", value: v.transcript || "", placeholder: "Exact clip transcript"});
+            const otherGroups = rawGroups.filter((g) => g !== (v.group || "Global"));
+            const copySel = otherGroups.length
+              ? makeEl("select", {class: "field compact-select"}, otherGroups.map((g) => makeEl("option", {value: g, text: g})))
+              : null;
+
+            const editor = makeEl("div", {
+              style: "display:flex;flex-direction:column;gap:6px;padding:9px 11px;border-radius:8px;border:1px solid var(--dash,#a2bbb0);background:var(--surface,#ffffff);",
+            }, [
+              makeEl("div", {style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:6px;"}, [
+                nameEl, descEl, transEl,
+              ]),
+              makeEl("div", {style: "display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;align-items:center;"}, [
+                makeEl("div", {style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center;"}, [
+                  makeEl("button", {
+                    type: "button",
+                    class: "btn primary compact",
+                    text: "Save changes",
+                    onclick: async () => {
+                      try {
+                        setStatus("");
+                        const res = await postJson("/voices/update", {
+                          key: v.key,
+                          name: nameEl.value,
+                          description: descEl.value,
+                          transcript: transEl.value,
+                        });
+                        editingKey = null;
+                        syncChange(res);
+                      } catch (err) { setStatus(err.message); }
+                    },
+                  }),
+                  copySel,
+                  copySel ? makeEl("button", {
+                    type: "button",
+                    class: "btn compact",
+                    text: "Copy to group",
+                    onclick: async () => {
+                      try {
+                        setStatus("");
+                        const res = await postJson("/voices/copy", {key: v.key, group: copySel.value});
+                        syncChange(res);
+                      } catch (err) { setStatus(err.message); }
+                    },
+                  }) : null,
+                ]),
+                makeEl("button", {
+                  type: "button",
+                  class: "btn quiet compact",
+                  text: "Delete",
+                  onclick: async () => {
+                    if (!confirm(`Delete saved voice "${v.name}" from ${v.group || "Global"}? This also removes it from Soundstage.`)) return;
+                    try {
+                      setStatus("");
+                      const res = await postJson("/voices/delete", {key: v.key});
+                      editingKey = null;
+                      syncChange(res);
+                    } catch (err) { setStatus(err.message); }
+                  },
+                }),
+              ]),
+            ]);
+            listWrap.append(editor);
+          }
         }
       } else {
         const filtered = sounds.filter((s) => {
@@ -510,7 +667,7 @@
           const previewAudio = makeEl("audio", {
             controls: true,
             preload: "none",
-            src: `${apiBase}/sounds/audio?name=${encodeURIComponent(s.name)}`,
+            src: `${apiBase}/sounds/audio?name=${encodeURIComponent(s.name)}&t=${stamp}`,
             style: "height:32px;max-width:200px;",
           });
           listWrap.append(makeEl("div", {class: "h3-ak-modal-row"}, [
@@ -539,7 +696,7 @@
     renderTabsAndGroups();
     renderRows();
 
-    const footerLeft = makeEl("div", {style: "display:flex;gap:8px;flex-wrap:wrap;"}, [
+    const footerLeft = makeEl("div", {style: "display:flex;gap:8px;flex-wrap:wrap;align-items:center;"}, [
       onDesignNew ? makeEl("button", {
         type: "button",
         class: "btn compact",
@@ -549,6 +706,10 @@
           onDesignNew();
         },
       }) : null,
+      makeEl("span", {
+        text: "Shared with Soundstage Voice Library",
+        style: "font-size:11.5px;color:var(--muted,#4a5c56);",
+      }),
     ]);
 
     const modal = makeEl("div", {class: "h3-ak-modal", role: "dialog", "aria-label": "Voice and Sound Library"}, [
@@ -557,8 +718,9 @@
         tabWrap,
       ]),
       filterWrap,
+      statusLine,
       listWrap,
-      makeEl("div", {style: "display:flex;align-items:center;justify-content:space-between;padding-top:8px;border-top:1px solid var(--line,#d6e1dc);"}, [
+      makeEl("div", {style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--line,#d6e1dc);"}, [
         footerLeft,
         makeEl("button", {type: "button", class: "btn compact", text: "Close", onclick: close}),
       ]),
@@ -700,5 +862,7 @@
     renderDrama3TagBar,
     openVoicePickerModal,
     openMediaClipModal,
+    notifyLibraryChanged,
+    onLibraryChanged,
   };
 })();

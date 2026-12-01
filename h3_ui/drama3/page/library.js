@@ -36,6 +36,14 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     renderLibrary();
   }
 
+  const notifySharedLibrary = () => {
+    try {
+      const ch = new BroadcastChannel("h3_voice_library");
+      ch.postMessage({type: "changed", source: "soundstage", at: Date.now()});
+      ch.close();
+    } catch { /* BroadcastChannel unavailable */ }
+  };
+
   /** A library change also changed the project when it used that voice: show both. */
   async function libraryCall(path, body) {
     try {
@@ -48,6 +56,7 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
       await loadLibrary(state.project.cast_settings.speaker_group);
       await refreshLibrary();
       if (state.screen === "cast") renderSlotEditor(true);
+      notifySharedLibrary();
       return data;
     } catch (error) {
       toast(error.message);

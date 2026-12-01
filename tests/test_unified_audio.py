@@ -254,6 +254,35 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(save_res.status_code, 200)
             self.assertEqual(len(audio_library.list_voices(runtime)), 1)
 
+            # Shared with Soundstage Voice Library: create group, update, copy, stream no-cache, and read via drama3.speakers
+            from h3_app.drama3 import speakers as drama3_speakers
+
+            grp_res = client.post("/audio/api/voices/groups", json={"name": "Night Signal"})
+            self.assertEqual(grp_res.status_code, 200)
+            self.assertIn("Night Signal", drama3_speakers.list_groups(runtime))
+
+            clara_key = save_res.json()["saved"]["key"]
+            upd_res = client.post("/audio/api/voices/update", json={
+                "key": clara_key,
+                "name": "Clara Lin",
+                "description": "Grounded documentary alto",
+                "transcript": "Testing unified voice registry.",
+            })
+            self.assertEqual(upd_res.status_code, 200)
+            self.assertEqual(drama3_speakers.load_speaker(clara_key, runtime).description, "Grounded documentary alto")
+
+            copy_res = client.post("/audio/api/voices/copy", json={"key": clara_key, "group": "Night Signal"})
+            self.assertEqual(copy_res.status_code, 200)
+            self.assertEqual(len(drama3_speakers.list_speakers(runtime, "Night Signal")), 1)
+
+            voice_audio_res = client.get(f"/audio/api/voices/audio?key={clara_key}")
+            self.assertEqual(voice_audio_res.status_code, 200)
+            self.assertEqual(voice_audio_res.headers.get("cache-control"), "no-cache")
+
+            del_grp_res = client.post("/audio/api/voices/groups/delete", json={"group": "Night Signal"})
+            self.assertEqual(del_grp_res.status_code, 200)
+            self.assertNotIn("Night Signal", drama3_speakers.list_groups(runtime))
+
             srv_res = client.post("/audio/api/serving/breeze", json={"backend": BACKEND_COMFYUI, "sleep_mode": "off"})
             self.assertEqual(srv_res.status_code, 200)
             self.assertEqual(srv_res.json()["backend"], BACKEND_COMFYUI)

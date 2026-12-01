@@ -1084,8 +1084,17 @@ export function startWorkspace() {
     castCall(`/project/slot/use-saved?kind=${kind}&slot=${slot}`, {method: "POST", body: {key}});
   }
 
+  const notifySharedLibrary = () => {
+    try {
+      const ch = new BroadcastChannel("h3_voice_library");
+      ch.postMessage({type: "changed", source: "soundstage", at: Date.now()});
+      ch.close();
+    } catch { /* BroadcastChannel unavailable */ }
+  };
+
   function saveToLibrary(kind, slot) {
     castCall(`/project/slot/save?kind=${kind}&slot=${slot}`, {method: "POST", body: {}}).then(() => {
+      notifySharedLibrary();
       loadLibrary(state.project.cast_settings.speaker_group).then(() => renderSlotEditor(true));
     });
   }
@@ -1163,6 +1172,7 @@ export function startWorkspace() {
     try {
       const data = await api("/library/groups", {method: "POST", body: {name: name.trim()}});
       library = {...(library || {}), groups: data.groups};
+      notifySharedLibrary();
       await saveCastSettings({speaker_group: data.group});
     } catch (error) {
       toast(error.message);
@@ -1328,7 +1338,24 @@ export function startWorkspace() {
       if (!event.target.closest("#examples")) $("examples").open = false;
       if (!event.target.closest("#auto-menu")) $("auto-menu").open = false;
     });
-    document.addEventListener("visibilitychange", () => { if (document.hidden) { flushScript(); flushSlots(); } });
+    const refreshExternalLibrary = () => {
+      const group = state.project?.cast_settings?.speaker_group;
+      if (!group) return;
+      loadLibrary(group).then((loaded) => {
+        if (loaded && state.screen === "cast") renderCast();
+        if ($("library-dialog")?.open) refreshLibrary();
+      });
+    };
+    try {
+      const libChannel = new BroadcastChannel("h3_voice_library");
+      libChannel.addEventListener("message", (ev) => {
+        if (ev.data?.source !== "soundstage") refreshExternalLibrary();
+      });
+    } catch { /* BroadcastChannel unavailable */ }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) { flushScript(); flushSlots(); }
+      else refreshExternalLibrary();
+    });
     document.addEventListener("keydown", (event) => {
       if (!PLAYER_SCREENS.includes(state.screen) || event.target.closest("input, select, textarea, button") || !state.project?.result) return;
       if (event.key === " ") { event.preventDefault(); if (mix.paused) mix.play(); else mix.pause(); }

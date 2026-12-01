@@ -563,7 +563,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             preset = audio_library.load_voice(key, pages.services.runtime())
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(preset.audio)
+        return FileResponse(preset.audio, headers={"Cache-Control": "no-cache"})
 
     @app.post(f"{API}/voices/save")
     @guarded
@@ -589,10 +589,18 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             slice_dest = pages.uploads(owner) / f"voice_turn_{uuid.uuid4().hex[:10]}.wav"
             audio_pcm.write_wav(samples[first:last], rate, slice_dest)
             audio_to_save = slice_dest
+        transcript = str(body.get("transcript") or "").strip()
+        if not transcript and bool(body.get("auto_transcribe", False)):
+            transcript = audio_transcribe.transcribe_reference_clip(
+                audio_to_save,
+                runtime,
+                free_gpu=pages.services.free_gpu,
+                hf_token=pages.services.hf_token(),
+            )
         preset = audio_library.save_voice(
             name=str(body.get("name") or ""),
             audio=str(audio_to_save),
-            transcript=str(body.get("transcript") or ""),
+            transcript=transcript,
             runtime=runtime,
             description=str(body.get("description") or ""),
             group=str(body.get("group") or "Global"),
@@ -603,13 +611,73 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             "groups": audio_library.list_voice_groups(runtime),
         }
 
+    @app.post(f"{API}/voices/update")
+    @guarded
+    def update_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        runtime = pages.services.runtime()
+        updated = audio_library.update_voice(
+            key=str(body.get("key") or ""),
+            name=str(body.get("name") or ""),
+            transcript=str(body.get("transcript") or ""),
+            description=str(body.get("description") or ""),
+            runtime=runtime,
+        )
+        return {
+            "saved": audio_library.serialize_voice(updated),
+            "voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)],
+            "groups": audio_library.list_voice_groups(runtime),
+        }
+
+    @app.post(f"{API}/voices/copy")
+    @guarded
+    def copy_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        runtime = pages.services.runtime()
+        copied = audio_library.copy_voice(
+            key=str(body.get("key") or ""),
+            group=str(body.get("group") or "Global"),
+            runtime=runtime,
+        )
+        return {
+            "saved": audio_library.serialize_voice(copied),
+            "voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)],
+            "groups": audio_library.list_voice_groups(runtime),
+        }
+
+    @app.post(f"{API}/voices/groups")
+    @guarded
+    def create_voice_group_route(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        runtime = pages.services.runtime()
+        group = audio_library.create_voice_group(str(body.get("name") or ""), runtime)
+        return {
+            "group": group,
+            "groups": audio_library.list_voice_groups(runtime),
+            "voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)],
+        }
+
+    @app.post(f"{API}/voices/groups/delete")
+    @guarded
+    def delete_voice_group_route(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        runtime = pages.services.runtime()
+        audio_library.delete_voice_group(str(body.get("group") or ""), runtime)
+        return {
+            "groups": audio_library.list_voice_groups(runtime),
+            "voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)],
+        }
+
     @app.post(f"{API}/voices/delete")
     @guarded
     def remove_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
         del request
         runtime = pages.services.runtime()
         audio_library.delete_voice(str(body.get("key") or ""), runtime)
-        return {"voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)]}
+        return {
+            "voices": [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)],
+            "groups": audio_library.list_voice_groups(runtime),
+        }
 
     @app.get(f"{API}/sounds")
     @guarded
@@ -624,7 +692,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             preset = audio_library.load_sound_preset(name, pages.services.runtime())
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return FileResponse(preset.audio)
+        return FileResponse(preset.audio, headers={"Cache-Control": "no-cache"})
 
     @app.post(f"{API}/sounds/save")
     @guarded

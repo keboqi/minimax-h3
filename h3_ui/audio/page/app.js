@@ -102,6 +102,8 @@
 
   let activeMode = "tts";
   let ttsSourceTab = "saved";
+  let ttsVoiceGroupFilter = "All";
+  let lastLibrarySyncAt = 0;
   let duckDepthDb = 6;
   let analyzeView = "turns";
   let pendingAdapt = null;
@@ -494,36 +496,98 @@
     queueFit();
   };
 
-  // Voices & Sounds Rendering -------------------------------------------------
-  const refreshVoicePreview = () => {
+  // Voices & Sounds Rendering (Shared with Soundstage Voice Library) ----------
+  const refreshVoicePreview = (bustCache = false) => {
     const key = $("tts-voice-select").value;
     const prev = $("tts-voice-preview");
+    const metaEl = $("tts-voice-meta");
+    const voice = (boot?.voices || []).find((v) => v.key === key);
     if (key) {
-      prev.src = `/audio/api/voices/audio?key=${encodeURIComponent(key)}`;
+      const nextSrc = `/audio/api/voices/audio?key=${encodeURIComponent(key)}${bustCache ? `&t=${Date.now()}` : ""}`;
+      if (bustCache || !prev.src.includes(encodeURIComponent(key))) prev.src = nextSrc;
       prev.hidden = false;
+      if (metaEl && voice) {
+        const detail = voice.description || (voice.transcript ? `"${voice.transcript}"` : "");
+        metaEl.textContent = detail ? `${voice.group || "Global"} · ${detail}` : `${voice.group || "Global"}`;
+        metaEl.hidden = false;
+      } else if (metaEl) {
+        metaEl.hidden = true;
+      }
     } else {
       prev.hidden = true;
+      if (metaEl) metaEl.hidden = true;
     }
   };
 
-  const renderVoices = (voices = []) => {
+  const renderVoices = (voices = [], groups = null, {bustCache = false} = {}) => {
+    if (Array.isArray(groups) && boot) boot.voice_groups = groups;
+    const allGroups = Array.from(new Set([
+      "Global",
+      ...(boot?.voice_groups || []),
+      ...voices.map((v) => v.group || "Global"),
+    ]));
+    if (ttsVoiceGroupFilter !== "All" && !allGroups.includes(ttsVoiceGroupFilter)) {
+      ttsVoiceGroupFilter = "All";
+    }
+
+    const groupRow = $("tts-voice-group-row");
+    const groupSelect = $("tts-voice-group");
+    if (groupRow && groupSelect) {
+      groupRow.hidden = allGroups.length <= 1;
+      groupSelect.replaceChildren(
+        h("option", {value: "All", selected: ttsVoiceGroupFilter === "All", text: `All groups (${voices.length})`}),
+        ...allGroups.map((g) => {
+          const count = voices.filter((v) => (v.group || "Global") === g).length;
+          return h("option", {value: g, selected: ttsVoiceGroupFilter === g, text: `${g} (${count})`});
+        }),
+      );
+    }
+
+    const visibleVoices = ttsVoiceGroupFilter === "All"
+      ? voices
+      : voices.filter((v) => (v.group || "Global") === ttsVoiceGroupFilter);
+
     const select = $("tts-voice-select");
     const prevVal = select.value || boot?.state?.tts?.voice_key || "";
-    select.replaceChildren(
-      h("option", {value: "", text: voices.length ? "Choose a saved voice…" : "No saved voices yet — click Browse or + Design"}),
-      ...voices.map((v) => h("option", {
+    const options = [
+      h("option", {
+        value: "",
+        text: visibleVoices.length
+          ? "Choose a saved voice…"
+          : voices.length
+            ? `No saved voices in ${ttsVoiceGroupFilter}`
+            : "No saved voices yet — save in Soundstage or + Design",
+      }),
+    ];
+    if (ttsVoiceGroupFilter === "All" && allGroups.length > 1) {
+      for (const grp of allGroups) {
+        const members = visibleVoices.filter((v) => (v.group || "Global") === grp);
+        if (!members.length) continue;
+        options.push(h("optgroup", {label: grp}, ...members.map((v) => h("option", {
+          value: v.key,
+          selected: v.key === prevVal,
+          text: v.name,
+        }))));
+      }
+    } else {
+      options.push(...visibleVoices.map((v) => h("option", {
         value: v.key,
         selected: v.key === prevVal,
-        text: `${v.group && v.group !== "Global" ? `${v.group} · ` : ""}${v.name}`,
-      })),
-    );
-    if (!select.value && voices.length) select.value = voices[0].key;
-    refreshVoicePreview();
+        text: v.name,
+      })));
+    }
+    select.replaceChildren(...options);
+    if (!select.value && visibleVoices.length) select.value = visibleVoices[0].key;
+    refreshVoicePreview(bustCache);
 
-    $("voices-count-label").textContent = `${voices.length} saved`;
+    const stamp = Date.now();
+    $("voices-count-label").textContent = `${voices.length} saved · Shared with Soundstage`;
     const grid = $("saved-voices-grid");
     if (!voices.length) {
-      grid.replaceChildren(h("p", {class: "small muted", text: "Audition candidates above and save your favorites here."}));
+      grid.replaceChildren(h("p", {
+        class: "small muted",
+        text: "Audition candidates above or save speakers in Soundstage — both share this Voice Library.",
+      }));
       return;
     }
     grid.replaceChildren(...voices.map((v) => h("div", {class: "take-card"},
@@ -532,7 +596,7 @@
         h("span", {class: "badge soft", text: v.group || "Global"}),
       ),
       h("span", {class: "small muted", text: v.description || v.transcript || ""}),
-      h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}`, class: "mini-audio"}),
+      h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}&t=${stamp}`, class: "mini-audio"}),
       h("div", {class: "row between"},
         h("button", {
           type: "button", class: "btn compact", text: "Use in TTS",
@@ -541,6 +605,8 @@
               boot.state.tts.engine = "breeze_tts2";
               toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
             }
+            ttsVoiceGroupFilter = "All";
+            renderVoices(boot.voices, boot.voice_groups);
             select.value = v.key;
             ttsSourceTab = "saved";
             refreshVoicePreview();
@@ -553,11 +619,35 @@
           onclick: guard(async () => {
             const res = await api.post("/voices/delete", {key: v.key});
             boot.voices = res.voices;
-            renderVoices(boot.voices);
+            if (res.groups) boot.voice_groups = res.groups;
+            renderVoices(boot.voices, boot.voice_groups);
+            AudioKit.notifyLibraryChanged("audio");
           }),
         }),
       ),
     )));
+  };
+
+  const refreshSharedLibrary = async ({force = false} = {}) => {
+    if (!boot) return;
+    const now = Date.now();
+    if (!force && now - lastLibrarySyncAt < 800) return;
+    lastLibrarySyncAt = now;
+    try {
+      const [voicesRes, soundsRes] = await Promise.all([
+        api.request("GET", "/voices"),
+        api.request("GET", "/sounds").catch(() => null),
+      ]);
+      if (voicesRes && Array.isArray(voicesRes.voices)) {
+        boot.voices = voicesRes.voices;
+        if (Array.isArray(voicesRes.groups)) boot.voice_groups = voicesRes.groups;
+        renderVoices(boot.voices, boot.voice_groups, {bustCache: force});
+      }
+      if (soundsRes && Array.isArray(soundsRes.sounds)) {
+        boot.sounds = soundsRes.sounds;
+        renderSounds(boot.sounds);
+      }
+    } catch { /* transient network error while hidden */ }
   };
 
   const renderSounds = (sounds = []) => {
@@ -590,6 +680,7 @@
             const res = await api.post("/sounds/delete", {name: s.name});
             boot.sounds = res.sounds;
             renderSounds(boot.sounds);
+            AudioKit.notifyLibraryChanged("audio");
           }),
         }),
       ),
@@ -619,6 +710,7 @@
       (val) => {
         ttsSourceTab = val;
         refreshTtsSourceTabs();
+        if (val === "saved") refreshSharedLibrary();
         queueFit();
       },
     );
@@ -927,6 +1019,7 @@
     $("tts-ref-label").textContent = name || (path ? path.split(/[\\/]/).pop() : "No reference clip chosen");
     $("tts-ref-hint").textContent = path ? "Reference audio attached" : "Drop or choose a clean 4–15s vocal sample";
     $("btn-clear-tts-ref").hidden = !path;
+    $("btn-save-clone-voice").hidden = !path;
     if (url) setStageAudio(url, "Reference clip", [], {title: name || "Reference clip"});
   };
 
@@ -1274,8 +1367,10 @@
                 group: "Global",
               });
               boot.voices = saved.voices;
-              renderVoices(boot.voices);
-              toast(`Saved "${saved.saved.name}" to Voice Library.`);
+              if (saved.groups) boot.voice_groups = saved.groups;
+              renderVoices(boot.voices, boot.voice_groups);
+              AudioKit.notifyLibraryChanged("audio");
+              toast(`Saved "${saved.saved.name}" to shared Voice Library.`);
             }),
           }) : null,
         ),
@@ -1360,6 +1455,9 @@
 
     refreshRuntimePill();
     renderRuntimeControls();
+    if (activeMode === "tts" || activeMode === "voice_design" || activeMode === "sfx") {
+      refreshSharedLibrary();
+    }
     renderSessionTakes();
     const {a} = currentStageSlots();
     if (a) {
@@ -1478,8 +1576,10 @@
                   group: $("vd-group").value || "Global",
                 });
                 boot.voices = saved.voices;
-                renderVoices(boot.voices);
-                toast("Saved to Voice Library.");
+                if (saved.groups) boot.voice_groups = saved.groups;
+                renderVoices(boot.voices, boot.voice_groups);
+                AudioKit.notifyLibraryChanged("audio");
+                toast("Saved to shared Voice Library.");
               }),
             }),
           ),
@@ -1552,7 +1652,8 @@
                 });
                 boot.sounds = saved.sounds;
                 renderSounds(boot.sounds);
-                toast("Saved to Sound Library.");
+                AudioKit.notifyLibraryChanged("audio");
+                toast("Saved to shared Sound Library.");
               }),
             }),
           ),
@@ -1749,8 +1850,41 @@
       $(id).addEventListener("change", refreshTtsFinetune);
     });
     $("tts-text").addEventListener("input", refreshScriptStats);
-    $("tts-voice-select").addEventListener("change", refreshVoicePreview);
+    $("tts-voice-group").addEventListener("change", (ev) => {
+      ttsVoiceGroupFilter = ev.target.value || "All";
+      renderVoices(boot.voices, boot.voice_groups);
+    });
+    $("tts-voice-select").addEventListener("change", () => {
+      boot.state.tts.voice_key = $("tts-voice-select").value;
+      refreshVoicePreview();
+      api.post("/state", {tts: {voice_key: boot.state.tts.voice_key}}).catch(() => {});
+    });
     $("btn-jump-design").addEventListener("click", () => switchMode("voice_design"));
+    $("btn-save-clone-voice").addEventListener("click", guard(async () => {
+      const refPath = $("tts-ref-path").value.trim();
+      if (!refPath) return toast("Attach a reference audio clip first.", true);
+      const defaultName = ($("tts-ref-label").textContent || "Cloned Voice").replace(/\.[^.]+$/, "").slice(0, 48);
+      const name = prompt("Name this voice for the shared Voice Library (used by Audio Studio & Soundstage):", defaultName);
+      if (!name || !name.trim()) return;
+      const saved = await api.post("/voices/save", {
+        name: name.trim(),
+        audio_path: refPath,
+        transcript: $("tts-ref-transcript").value.trim(),
+        description: $("tts-instructions").value.trim(),
+        group: ttsVoiceGroupFilter !== "All" ? ttsVoiceGroupFilter : "Global",
+        auto_transcribe: true,
+      });
+      boot.voices = saved.voices;
+      if (saved.groups) boot.voice_groups = saved.groups;
+      boot.state.tts.voice_key = saved.saved.key;
+      ttsSourceTab = "saved";
+      renderVoices(boot.voices, boot.voice_groups, {bustCache: true});
+      $("tts-voice-select").value = saved.saved.key;
+      refreshVoicePreview(true);
+      refreshTtsSourceTabs();
+      AudioKit.notifyLibraryChanged("audio");
+      toast(`Saved "${saved.saved.name}" to shared Voice Library.`);
+    }));
 
     // Voice Design trait chips
     $("vd-trait-chips").replaceChildren(...[
@@ -1771,12 +1905,22 @@
       AudioKit.openVoicePickerModal({
         apiBase: "/audio/api",
         initialTab,
+        onChanged: ({voices, groups, sounds}) => {
+          if (Array.isArray(voices)) boot.voices = voices;
+          if (Array.isArray(groups)) boot.voice_groups = groups;
+          if (Array.isArray(sounds)) boot.sounds = sounds;
+          renderVoices(boot.voices, boot.voice_groups, {bustCache: true});
+          renderSounds(boot.sounds);
+        },
         onSelect: (v) => {
           if (boot.state.tts.engine === "qwen3_tts") {
             boot.state.tts.engine = "breeze_tts2";
             toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
           }
+          ttsVoiceGroupFilter = "All";
+          renderVoices(boot.voices, boot.voice_groups);
           $("tts-voice-select").value = v.key;
+          boot.state.tts.voice_key = v.key;
           ttsSourceTab = "saved";
           refreshVoicePreview();
           refreshTtsForEngine();
@@ -2129,8 +2273,15 @@
     });
 
     // Global Run, Interrupt, Cross-Workspace Links & Ctrl+Enter
-    renderVoices(boot.voices);
+    renderVoices(boot.voices, boot.voice_groups);
     renderSounds(boot.sounds);
+
+    // Live sync with Soundstage Voice Library across tabs/iframes
+    AudioKit.onLibraryChanged(() => refreshSharedLibrary({force: true}));
+    window.addEventListener("focus", () => refreshSharedLibrary());
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) refreshSharedLibrary();
+    });
 
     $("btn-primary").addEventListener("click", runPrimary);
     $("btn-interrupt").addEventListener("click", guard(async () => {

@@ -116,14 +116,20 @@
           </div>
           <div class="seg three" id="tts-source-seg" role="group" aria-label="Voice source"></div>
 
-          <!-- Sub-panel: Saved Voice -->
+          <!-- Sub-panel: Saved Voice (Shared with Soundstage Voice Library) -->
           <div id="tts-source-saved" class="stack tight">
             <div class="slot-card">
-              <div class="row between gap-sm">
-                <select id="tts-voice-select" class="field" aria-label="Saved voice"></select>
+              <div class="row between gap-sm" id="tts-voice-group-row" hidden>
+                <span class="small muted">Library group</span>
+                <select id="tts-voice-group" class="field compact-select" aria-label="Voice library group"></select>
+              </div>
+              <div class="row between gap-sm voice-select-row">
+                <select id="tts-voice-select" class="field grow" aria-label="Saved voice"></select>
                 <button type="button" class="btn compact" id="btn-open-voice-modal">Browse</button>
               </div>
+              <p id="tts-voice-meta" class="small muted" hidden></p>
               <audio id="tts-voice-preview" controls preload="none" class="mini-audio" hidden></audio>
+              <span class="small muted">Shared with Soundstage Voice Library</span>
             </div>
           </div>
 
@@ -154,6 +160,7 @@
               </div>
               <input type="text" id="tts-ref-transcript" class="field" placeholder="Exact spoken words in the clip…">
             </label>
+            <button type="button" class="btn soft-btn compact" id="btn-save-clone-voice" hidden>Save clip to Voice Library</button>
           </div>
 
           <!-- Sub-panel: Neutral Preset / Auto Voice -->
