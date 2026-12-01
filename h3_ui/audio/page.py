@@ -1,7 +1,7 @@
 """Unified Audio Studio page (`/audio/`) and its JSON REST API.
 
 Unifies TTS, Voice Design, Song, Music (Instrumental Underscore), Sound Effects (SFX),
-Transcribe (ASR & Diarization & Stems), and Word-Level Alignment onto `h3_app/audio/*`,
+Transcribe (ASR, Diarization & Stems), and Word-Level Alignment onto `h3_app/audio/*`,
 with zero duplicated backend or player code.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Callable
 from urllib.parse import quote
 import uuid
@@ -22,6 +23,7 @@ from h3_app.audio import breeze_script
 from h3_app.audio import breeze_tags
 from h3_app.audio import library as audio_library
 from h3_app.audio import music as audio_music
+from h3_app.audio import pcm as audio_pcm
 from h3_app.audio import sfx as audio_sfx
 from h3_app.audio import transcribe as audio_transcribe
 from h3_app.audio import tts as audio_tts
@@ -51,7 +53,10 @@ API = f"{ROUTE}/api"
 
 MODES = ("tts", "voice_design", "song", "music", "sfx", "transcribe", "align")
 RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "music_duck")
-UPLOAD_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus", ".webm", ".mp4", ".mov", ".mkv"})
+AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"})
+VIDEO_EXTS = frozenset({".webm", ".mp4", ".mov", ".mkv"})
+UPLOAD_EXTENSIONS = AUDIO_EXTS | VIDEO_EXTS
+MAX_SESSION_TAKES = 24
 
 
 @dataclass(frozen=True)
@@ -130,8 +135,10 @@ class AudioPageState(OwnerPageState):
             "mode": "tts",
             "tts": {
                 "engine": audio_tts.ENGINE_BREEZE_TTS2,
+                "voice_source": "saved",
                 "voice_key": "",
                 "reference_path": "",
+                "reference_name": "",
                 "reference_transcript": "",
                 "instructions": "",
                 "language": "en",
@@ -149,6 +156,13 @@ class AudioPageState(OwnerPageState):
                 "count": 2,
                 "group": "Global",
             },
+            "music": {
+                "speech_path": "",
+                "speech_name": "",
+                "music_path": "",
+                "music_name": "",
+                "duck_depth_db": 6.0,
+            },
             "sfx": {
                 "description": "",
                 "duration": 8,
@@ -161,11 +175,18 @@ class AudioPageState(OwnerPageState):
                 "language": "Auto",
                 "align_words": True,
                 "source_path": "",
+                "source_name": "",
             },
             "align": {
                 "source_path": "",
+                "source_name": "",
                 "transcript": "",
                 "refine_boundaries": False,
+            },
+            "ui": {
+                "take_a": "",
+                "take_b": "",
+                "fine_open": False,
             },
             "writer": writer_defaults(),
             "recent_takes": [],
@@ -176,7 +197,7 @@ class AudioPageState(OwnerPageState):
         out = dict(defaults)
         if raw.get("mode") in MODES:
             out["mode"] = raw["mode"]
-        for section in ("tts", "voice_design", "sfx", "transcribe", "align"):
+        for section in ("tts", "voice_design", "music", "sfx", "transcribe", "align", "ui"):
             merged = dict(defaults[section])
             if isinstance(raw.get(section), dict):
                 merged.update(raw[section])
@@ -186,14 +207,128 @@ class AudioPageState(OwnerPageState):
             writer.update(raw["writer"])
         out["writer"] = writer
         takes = raw.get("recent_takes")
-        out["recent_takes"] = list(takes[:24]) if isinstance(takes, list) else []
+        kept: list[dict[str, Any]] = []
+        if isinstance(takes, list):
+            for item in takes:
+                if isinstance(item, dict) and item.get("audio_path") and Path(str(item["audio_path"])).is_file():
+                    kept.append(dict(item))
+        out["recent_takes"] = kept[:MAX_SESSION_TAKES]
         return out
 
-    def media_url_for(self, path: Path, owner: str | None = None) -> str:
+    def media_url_for(self, path: Path | str, owner: str | None = None) -> str:
         resolved = Path(path).resolve()
         if owner:
             self.grant(owner, resolved)
         return f"{API}/file?path={quote(str(resolved))}"
+
+    def serialize_takes(self, owner: str, takes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        for item in takes:
+            audio_path = str(item.get("audio_path") or "")
+            if not audio_path or not Path(audio_path).is_file():
+                continue
+            result.append({
+                **item,
+                "audio_url": self.media_url_for(audio_path, owner=owner),
+            })
+        return result
+
+    def record_take(
+        self,
+        owner: str,
+        *,
+        kind: str,
+        title: str,
+        meta: str,
+        audio_path: Path | str,
+        duration_seconds: float = 0.0,
+        seed: int | None = None,
+        words: list[dict[str, Any]] | None = None,
+        draft: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        resolved = str(Path(audio_path).resolve())
+        entry = {
+            "id": uuid.uuid4().hex[:10],
+            "kind": kind,
+            "title": title,
+            "meta": meta,
+            "audio_path": resolved,
+            "name": Path(resolved).name,
+            "duration_seconds": round(float(duration_seconds or 0.0), 2),
+            "seed": seed,
+            "words": list(words or []),
+            "draft": dict(draft or {}),
+            "created_at": round(time.time(), 2),
+        }
+        with self.lock:
+            current = self.load(owner)
+            existing = [t for t in current["recent_takes"] if t.get("audio_path") != resolved]
+            prev_a = current["ui"].get("take_a") or (existing[0]["id"] if existing else "")
+            current["recent_takes"] = [entry, *existing][:MAX_SESSION_TAKES]
+            current["ui"]["take_a"] = entry["id"]
+            if prev_a and prev_a != entry["id"]:
+                current["ui"]["take_b"] = prev_a
+            self.save(owner, current)
+            return self.serialize_takes(owner, current["recent_takes"])
+
+    def list_media_clips(
+        self,
+        owner: str,
+        *,
+        kind: str = "all",
+        query: str = "",
+        limit: int = 48,
+    ) -> list[dict[str, Any]]:
+        runtime = self.services.runtime()
+        wanted_kind = str(kind or "all").lower()
+        allowed_exts = (
+            AUDIO_EXTS if wanted_kind == "audio"
+            else VIDEO_EXTS if wanted_kind == "video"
+            else UPLOAD_EXTENSIONS
+        )
+        needle = str(query or "").strip().lower()
+        max_items = max(1, min(int(limit or 48), 120))
+
+        roots = [
+            self.uploads(owner),
+            Path(runtime.outputs_dir),
+            Path(runtime.output_dir),
+        ]
+        seen: set[Path] = set()
+        found: list[tuple[float, Path]] = []
+        for folder in roots:
+            if not folder.is_dir():
+                continue
+            try:
+                candidates = list(folder.rglob("*"))
+            except OSError:
+                continue
+            for file in candidates:
+                if not file.is_file() or file.suffix.lower() not in allowed_exts:
+                    continue
+                resolved = file.resolve()
+                if resolved in seen:
+                    continue
+                if needle and needle not in file.name.lower():
+                    continue
+                seen.add(resolved)
+                try:
+                    mtime = resolved.stat().st_mtime
+                except OSError:
+                    continue
+                found.append((mtime, resolved))
+
+        found.sort(key=lambda pair: pair[0], reverse=True)
+        items: list[dict[str, Any]] = []
+        for _mtime, path in found[:max_items]:
+            suffix = path.suffix.lower()
+            items.append({
+                "name": path.name,
+                "path": str(path),
+                "url": self.media_url_for(path, owner=owner),
+                "kind": "video" if suffix in VIDEO_EXTS else "audio",
+            })
+        return items
 
     def boot_payload(self, owner: str) -> dict[str, Any]:
         runtime = self.services.runtime()
@@ -202,10 +337,12 @@ class AudioPageState(OwnerPageState):
         drama_cfg = load_drama3_settings()
         voices = [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)]
         sounds = [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]
+        public_state = {k: v for k, v in state.items() if k != "writer"}
+        public_state["recent_takes"] = self.serialize_takes(owner, state["recent_takes"])
         return {
             "workshop": is_cpu_only(),
             "modes": MODES,
-            "state": {k: v for k, v in state.items() if k != "writer"},
+            "state": public_state,
             "writer": writer_rows(state["writer"]),
             "speech_engines": [{"label": label, "id": eid} for label, eid in audio_tts.SPEECH_ENGINE_CHOICES],
             "voice_design_engines": list(audio_vd.UNIFIED_VOICE_DESIGN_ENGINES),
@@ -258,7 +395,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
 
     @app.get(f"{API}/file")
-    def stream_audio_file(request: Request, path: str):
+    def stream_audio_file(request: Request, path: str, download: bool = False):
         try:
             owner = owner_of(request)
         except ValueError as exc:
@@ -269,33 +406,70 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         allowed = pages.may_read(owner, target) or any(target.is_relative_to(r) for r in public_roots)
         if not allowed or not target.is_file():
             raise HTTPException(status_code=404, detail="File not found")
-        return FileResponse(target)
+        return FileResponse(target, filename=target.name if download else None)
 
     @app.get(f"{API}/boot")
     @guarded
     def boot(request: Request):
         return pages.boot_payload(owner_of(request))
 
+    @app.get(f"{API}/media")
+    @guarded
+    def list_media(request: Request, kind: str = "all", query: str = "", limit: int = 48):
+        owner = owner_of(request)
+        return {"items": pages.list_media_clips(owner, kind=kind, query=query, limit=limit)}
+
     @app.post(f"{API}/state")
     @guarded
     def update_state(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
-        current = pages.load(owner)
-        if body.get("mode") in MODES:
-            current["mode"] = body["mode"]
-        for key in ("tts", "voice_design", "sfx", "transcribe", "align"):
-            if isinstance(body.get(key), dict):
-                current[key] = {**current.get(key, {}), **body[key]}
-        pages.save(owner, current)
-        return {"ok": True, "mode": current["mode"]}
+        with pages.lock:
+            current = pages.load(owner)
+            if body.get("mode") in MODES:
+                current["mode"] = body["mode"]
+            for key in ("tts", "voice_design", "music", "sfx", "transcribe", "align", "ui"):
+                if isinstance(body.get(key), dict):
+                    current[key] = {**current.get(key, {}), **body[key]}
+            pages.save(owner, current)
+        return {"ok": True, "mode": current["mode"], "ui": current["ui"]}
+
+    @app.post(f"{API}/takes/delete")
+    @guarded
+    def delete_session_take(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        take_id = str(body.get("id") or "")
+        with pages.lock:
+            current = pages.load(owner)
+            current["recent_takes"] = [t for t in current["recent_takes"] if t.get("id") != take_id]
+            for slot in ("take_a", "take_b"):
+                if current["ui"].get(slot) == take_id:
+                    current["ui"][slot] = ""
+            pages.save(owner, current)
+            return {
+                "recent_takes": pages.serialize_takes(owner, current["recent_takes"]),
+                "ui": current["ui"],
+            }
+
+    @app.post(f"{API}/takes/clear")
+    @guarded
+    def clear_session_takes(request: Request):
+        owner = owner_of(request)
+        with pages.lock:
+            current = pages.load(owner)
+            current["recent_takes"] = []
+            current["ui"]["take_a"] = ""
+            current["ui"]["take_b"] = ""
+            pages.save(owner, current)
+        return {"recent_takes": [], "ui": current["ui"]}
 
     @app.post(f"{API}/writer")
     @guarded
     def update_writer(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
-        current = pages.load(owner)
-        change_writer(current["writer"], body)
-        pages.save(owner, current)
+        with pages.lock:
+            current = pages.load(owner)
+            change_writer(current["writer"], body)
+            pages.save(owner, current)
         return {"writer": writer_rows(current["writer"])}
 
     @app.post(f"{API}/serving/breeze")
@@ -348,11 +522,30 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.post(f"{API}/voices/save")
     @guarded
     def save_voice_preset(request: Request, body: dict[str, Any] = Body(default={})):
-        del request
+        owner = owner_of(request)
         runtime = pages.services.runtime()
+        source_path = Path(str(body.get("audio_path") or "")).resolve()
+        public_roots = (Path(runtime.output_dir).resolve(), Path(runtime.outputs_dir).resolve())
+        if not source_path.is_file():
+            raise H3Error("Choose an audio clip to save as a voice.")
+        start_sec = body.get("start")
+        end_sec = body.get("end")
+        audio_to_save: str | Path = source_path
+        if start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
+            if not (pages.may_read(owner, source_path) or any(source_path.is_relative_to(r) for r in public_roots)):
+                raise H3Error("Cannot access the selected source audio.")
+            rate = 24000
+            samples = audio_pcm.load_audio_file(source_path, rate, stereo=False)
+            first = max(0, min(len(samples), int(round(float(start_sec) * rate))))
+            last = max(first, min(len(samples), int(round(float(end_sec) * rate))))
+            if last - first < int(0.4 * rate):
+                raise H3Error("Select a speaker segment at least 0.4 seconds long.")
+            slice_dest = pages.uploads(owner) / f"voice_turn_{uuid.uuid4().hex[:10]}.wav"
+            audio_pcm.write_wav(samples[first:last], rate, slice_dest)
+            audio_to_save = slice_dest
         preset = audio_library.save_voice(
             name=str(body.get("name") or ""),
-            audio=str(body.get("audio_path") or ""),
+            audio=str(audio_to_save),
             transcript=str(body.get("transcript") or ""),
             runtime=runtime,
             description=str(body.get("description") or ""),
@@ -451,6 +644,68 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             ]
         }
 
+    @app.post(f"{API}/align/format")
+    @guarded
+    def format_adjusted_alignment(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        raw_lines = body.get("lines")
+        raw_words = body.get("words")
+        lines: list[dict[str, Any]] = []
+        if isinstance(raw_lines, list) and raw_lines:
+            for item in raw_lines:
+                if not isinstance(item, dict):
+                    continue
+                ws = [
+                    {
+                        "text": str(w.get("text") or ""),
+                        "start": round(max(0.0, float(w.get("start") or 0.0)), 3),
+                        "end": round(max(float(w.get("start") or 0.0) + 0.02, float(w.get("end") or 0.0)), 3),
+                    }
+                    for w in (item.get("words") or [])
+                    if isinstance(w, dict) and str(w.get("text") or "").strip()
+                ]
+                start = ws[0]["start"] if ws else float(item.get("start") or 0.0)
+                end = ws[-1]["end"] if ws else max(start + 0.2, float(item.get("end") or start + 0.5))
+                lines.append({
+                    "speaker": item.get("speaker") or "",
+                    "text": str(item.get("text") or " ".join(w["text"] for w in ws)).strip(),
+                    "start": start,
+                    "end": end,
+                    "words": ws,
+                })
+        elif isinstance(raw_words, list) and raw_words:
+            ws = [
+                {
+                    "text": str(w.get("text") or ""),
+                    "start": round(max(0.0, float(w.get("start") or 0.0)), 3),
+                    "end": round(max(float(w.get("start") or 0.0) + 0.02, float(w.get("end") or 0.0)), 3),
+                }
+                for w in raw_words
+                if isinstance(w, dict) and str(w.get("text") or "").strip()
+            ]
+            if ws:
+                lines.append({
+                    "text": " ".join(w["text"] for w in ws),
+                    "start": ws[0]["start"],
+                    "end": ws[-1]["end"],
+                    "words": ws,
+                })
+        flat_words = [w for ln in lines for w in (ln.get("words") or [])]
+        duration = max((float(ln.get("end") or 0.0) for ln in lines), default=float(body.get("duration_seconds") or 0.0))
+        aligned = audio_align.WordAlignmentResult(
+            duration_seconds=duration,
+            lines=lines,
+            words=flat_words,
+            refined=bool(body.get("refined", False)),
+        )
+        return {
+            "lines": lines,
+            "words": flat_words,
+            "vtt": audio_align.format_vtt(lines, include_word_tags=True) if lines else "",
+            "srt": audio_align.format_srt(lines) if lines else "",
+            "json": audio_align.format_alignment_json(aligned),
+        }
+
     @app.post(f"{API}/tts")
     @guarded
     def start_tts(request: Request, body: dict[str, Any] = Body(default={})):
@@ -466,19 +721,24 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                 voice_key = str(body.get("voice_key") or "").strip()
                 ref_path = str(body.get("reference_path") or "").strip()
                 ref_transcript = str(body.get("reference_transcript") or "").strip()
+                voice_label = "Preset"
                 if voice_key:
                     preset = audio_library.load_voice(voice_key, runtime)
                     ref_path = str(preset.audio)
                     ref_transcript = preset.transcript
-                elif ref_path and not ref_transcript:
-                    run.status = "Auto-transcribing reference audio clip…"
-                    ref_transcript = audio_transcribe.transcribe_reference_clip(
-                        ref_path,
-                        runtime,
-                        free_gpu=pages.services.free_gpu,
-                        hf_token=pages.services.hf_token(),
-                        report=lambda m: setattr(run, "status", m),
-                    )
+                    voice_label = preset.name
+                elif ref_path:
+                    voice_label = Path(ref_path).stem[:24]
+                    if not ref_transcript:
+                        run.status = "Transcribing reference clip…"
+                        ref_transcript = audio_transcribe.transcribe_reference_clip(
+                            ref_path,
+                            runtime,
+                            free_gpu=pages.services.free_gpu,
+                            hf_token=pages.services.hf_token(),
+                            report=lambda m: setattr(run, "status", m),
+                        )
+                seed_val = int(body.get("seed") if body.get("seed") is not None else -1)
                 res = audio_tts.synthesize_single_speech(
                     str(body.get("text") or ""),
                     runtime,
@@ -489,11 +749,29 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     language=str(body.get("language") or "Auto"),
                     guidance_scale=float(body.get("guidance_scale") or 2.5),
                     temperature=float(body.get("temperature") or 0.9),
-                    seed=int(body.get("seed") if body.get("seed") is not None else -1),
+                    seed=seed_val,
                     align_output=bool(body.get("align_output", True)),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
+                )
+                recent = pages.record_take(
+                    owner,
+                    kind="tts",
+                    title=f"{voice_label} · Speech",
+                    meta=res.backend_label,
+                    audio_path=res.audio_path,
+                    duration_seconds=res.duration_seconds,
+                    seed=seed_val if seed_val >= 0 else None,
+                    words=res.words,
+                    draft={
+                        "engine": res.engine,
+                        "voice_key": voice_key,
+                        "instructions": str(body.get("instructions") or ""),
+                        "language": str(body.get("language") or "en"),
+                        "text": str(body.get("text") or ""),
+                        "guidance_scale": float(body.get("guidance_scale") or 2.5),
+                    },
                 )
                 run.payload = {
                     "audio_path": str(res.audio_path),
@@ -505,6 +783,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     "spoken_text": res.spoken_text,
                     "reference_transcript": ref_transcript,
                     "words": res.words,
+                    "recent_takes": recent,
                 }
                 run.status = f"Generated {res.duration_seconds:.2f}s ({res.backend_label})"
 
@@ -560,22 +839,36 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         owner = owner_of(request)
         if pages.active_run(owner, "sfx") is not None:
             raise H3Error("Sound effect generation is already running.")
-        run = AudioRun(owner, "sfx", status="Queued Stable Audio 3…")
+        run = AudioRun(owner, "sfx", status="Queued sound generation…")
         runtime = pages.services.runtime()
 
         def work(_run: Run):
             with JOBS.claim("drama3_sound", owner=owner) as job:
                 run.job_id = job.id
-                run.status = "Generating sound effects with Stable Audio 3 Medium…"
+                run.status = "Generating stereo sound takes…"
+                desc = str(body.get("description") or "")
+                role = str(body.get("role") or "cue")
                 takes = audio_sfx.generate_sfx_takes(
-                    str(body.get("description") or ""),
+                    desc,
                     float(body.get("duration") or 5),
                     variations=int(body.get("variations") or 2),
-                    role=str(body.get("role") or "cue"),
+                    role=role,
                     runtime=runtime,
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),
                 )
+                recent: list[dict[str, Any]] = []
+                for idx, t in enumerate(takes):
+                    if t.audio_path is not None:
+                        recent = pages.record_take(
+                            owner,
+                            kind="sfx",
+                            title=f"{(desc[:26].strip() or 'Sound Effect')} · v{idx + 1}",
+                            meta="Ambient Bed" if t.role == "bed" else "One-Shot Cue",
+                            audio_path=t.audio_path,
+                            duration_seconds=t.duration_seconds,
+                            draft={"description": desc, "duration": t.duration_seconds, "role": t.role},
+                        )
                 run.payload = {
                     "takes": [
                         {
@@ -587,7 +880,8 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                             "error": t.error,
                         }
                         for t in takes
-                    ]
+                    ],
+                    "recent_takes": recent,
                 }
                 run.status = f"Generated {sum(1 for t in takes if t.audio_path)} sound clip(s)"
 
@@ -606,8 +900,9 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         def work(_run: Run):
             with JOBS.claim("dubbing_analyze", owner=owner) as job:
                 run.job_id = job.id
+                src_str = str(body.get("source_path") or "")
                 res = audio_transcribe.transcribe_audio(
-                    str(body.get("source_path") or ""),
+                    src_str,
                     runtime,
                     engine=str(body.get("engine") or audio_transcribe.ASR_QWEN3),
                     language=str(body.get("language") or ""),
@@ -617,7 +912,10 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
                 )
+                src_url = pages.media_url_for(src_str, owner=owner) if src_str and Path(src_str).is_file() else ""
                 run.payload = {
+                    "source_path": src_str,
+                    "source_url": src_url,
                     "text": res.text,
                     "language": res.language,
                     "engine": res.engine,
@@ -639,14 +937,15 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         owner = owner_of(request)
         if pages.active_run(owner, "align") is not None:
             raise H3Error("Word alignment is already running.")
-        run = AudioRun(owner, "align", status="Queued ForcedAligner…")
+        run = AudioRun(owner, "align", status="Queued word alignment…")
         runtime = pages.services.runtime()
 
         def work(_run: Run):
             with JOBS.claim("dubbing_words", owner=owner) as job:
                 run.job_id = job.id
+                src_str = str(body.get("source_path") or "")
                 res = audio_align.align_audio_words(
-                    str(body.get("source_path") or ""),
+                    src_str,
                     str(body.get("transcript") or ""),
                     runtime,
                     language=str(body.get("language") or ""),
@@ -655,7 +954,10 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     hf_token=pages.services.hf_token(),
                     report=lambda m: setattr(run, "status", m),
                 )
+                src_url = pages.media_url_for(src_str, owner=owner) if src_str and Path(src_str).is_file() else ""
                 run.payload = {
+                    "source_path": src_str,
+                    "source_url": src_url,
                     "duration_seconds": res.duration_seconds,
                     "refined": res.refined,
                     "lines": res.lines,
@@ -677,7 +979,8 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         speech_path = Path(str(body.get("speech_path") or ""))
         music_path = Path(str(body.get("music_path") or ""))
         if not speech_path.is_file() or not music_path.is_file():
-            raise H3Error("Select both a speech clip and an instrumental music cue to preview ducking.")
+            raise H3Error("Choose both a speech clip and a music track to mix ducked underscore.")
+        depth_db = abs(float(body.get("duck_depth_db") or 6.0))
         out_path = Path(runtime.output_dir) / "audio" / f"ducked_mix_{uuid.uuid4().hex[:10]}.mp3"
         mixed = audio_music.mix_underscore_bed(
             speech_path,
@@ -685,8 +988,21 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             out_path,
             volume_percent=float(body.get("volume_percent") or 24.0),
             ducking=bool(body.get("ducking", True)),
+            duck_depth_db=depth_db,
         )
-        return {"audio_path": str(mixed), "audio_url": pages.media_url_for(mixed, owner=owner)}
+        recent = pages.record_take(
+            owner,
+            kind="music",
+            title=f"Ducked Mix · {speech_path.stem[:18]}",
+            meta=f"Underscore -{depth_db:g} dB",
+            audio_path=mixed,
+        )
+        return {
+            "audio_path": str(mixed),
+            "audio_url": pages.media_url_for(mixed, owner=owner),
+            "duck_depth_db": depth_db,
+            "recent_takes": recent,
+        }
 
     @app.get(f"{API}/runs/{{kind}}/{{run_id}}")
     @guarded

@@ -1,9 +1,10 @@
 "use strict";
 (() => {
-  const {$, h, createToast, createClient, seg, openStudio} = window.H3PageCommon;
+  const {$, h, createToast, createClient, seg, openStudio, openSystem} = window.H3PageCommon;
   const AudioKit = window.H3AudioKit;
   const {toast, guard} = createToast();
   const api = createClient("/audio/api");
+  const songApi = createClient("/song/api");
 
   const MODE_OPTIONS = [
     ["TTS", "tts"],
@@ -16,30 +17,133 @@
   ];
 
   const PRIMARY_LABELS = {
-    tts: "Synthesize Speech",
+    tts: "Synthesize",
     voice_design: "Audition Voices",
+    song: "Generate Song",
+    music: "Generate Music",
     sfx: "Generate SFX",
-    transcribe: "Transcribe Audio",
-    align: "Run Word Align",
+    transcribe: "Transcribe",
+    align: "Align Words",
+  };
+
+  const EMPTY_STAGE_COPY = {
+    tts: [
+      "No speech takes yet",
+      "Choose a voice on the left, enter or paste lines below, and press Synthesize to audition and compare takes here.",
+    ],
+    voice_design: [
+      "No voice auditions yet",
+      "Describe the voice persona on the left and press Audition Voices to compare candidates.",
+    ],
+    song: [
+      "No song takes yet",
+      "Describe your song idea on the left and press Write the song, or press Generate Song directly.",
+    ],
+    music: [
+      "No underscore takes yet",
+      "Describe the instrumental mood on the left, or mix a speech clip over music using Duck beneath dialogue.",
+    ],
+    sfx: [
+      "No sound takes yet",
+      "Describe the foley cue or ambient bed on the left and press Generate SFX.",
+    ],
+    transcribe: [
+      "Ready to transcribe",
+      "Choose an audio or video clip on the left and press Transcribe to label speakers and timestamps.",
+    ],
+    align: [
+      "Ready for word alignment",
+      "Choose an audio clip on the left, paste or edit the transcript below, and press Align Words.",
+    ],
+  };
+
+  const TTS_ENGINE_COPY = {
+    breeze_tts2: {
+      tagline: "EN & ZH · Expressive",
+      summary: "Natural direction steering, zero-shot voice cloning, voice design, and 34 inline vocal cues.",
+    },
+    drama3: {
+      tagline: "Dialogue & Cast",
+      summary: "Expressive character dialogue with bracket delivery notes and multi-speaker timing.",
+    },
+    qwen3_tts: {
+      tagline: "11 Languages",
+      summary: "Lightweight multilingual speech and voice design for fast everyday synthesis.",
+    },
+  };
+
+  const ASR_ENGINE_COPY = {
+    qwen3: ["Qwen3-ASR", "Fast · Clean speech", "Crisp single-speaker or quiet dialogue transcription."],
+    moss: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
+    nemotron: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
+  };
+
+  const STEM_LABELS = {
+    off: "Off",
+    mdx: "Fast Clean",
+    roformer: "Studio Vocals",
+    corrnet: "Split Overlap",
   };
 
   let boot = null;
+  let songBoot = null;
+  let songState = null;
+  let songRuns = {};
+  let songPolling = false;
+  let smEngineOverride = null; // "stable_audio" when using Stable Audio 3 inside Song/Music
+  let smDraftTab = "lyrics";
+  let smSaveTimer = null;
+
   let activeMode = "tts";
+  let ttsSourceTab = "saved";
+  let duckDepthDb = 6;
+  let analyzeView = "turns";
+  let pendingAdapt = null;
+  let previousTtsSnap = null;
+
+  let activeSlot = "A";
+  let unbindSync = null;
+  let unbindWave = null;
+
+  // Stem solo state for Transcribe results
+  let transcribeStems = {vocals: "", background: "", full: ""};
+  let activeStemSolo = "vocals";
+
+  // Aligned lines & selected word for micro-timing nudges
+  let alignedLines = [];
+  let selectedWordRef = null; // {lineIdx, wordIdx}
   let lastTranscriptExport = {srt: "", vtt: ""};
   let lastAlignExport = {srt: "", vtt: "", json: ""};
-  let unbindSync = null;
 
-  const syncThemeFromShell = () => {
+  // Theme & iframe height sync ------------------------------------------------
+  const applyTheme = (explicit = null) => {
+    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
     try {
-      const saved = localStorage.getItem("h3_studio_theme");
-      if (saved === "dark" || saved === "light") {
-        document.documentElement.setAttribute("data-theme", saved);
+      const saved = explicit || localStorage.getItem("h3_studio_theme");
+      if (saved === "dark" || saved === "light") dark = saved === "dark";
+      else if (window.parent !== window && window.parent.document?.body) {
+        dark = window.parent.document.body.classList.contains("dark");
       }
-    } catch { /* ignore */ }
+    } catch { /* cross-origin frame */ }
+    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  };
+
+  const fitFrame = () => {
+    let frame = null;
+    try { frame = window.frameElement; } catch { /* ignore */ }
+    if (!frame) return;
+    const height = Math.max(880, document.body.scrollHeight + 24);
+    if (Math.abs(frame.offsetHeight - height) > 4) frame.style.height = `${height}px`;
+  };
+  let fitQueued = false;
+  const queueFit = () => {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(() => { fitQueued = false; fitFrame(); });
   };
 
   const downloadText = (filename, content, mime = "text/plain;charset=utf-8") => {
-    if (!content) return toast("Run generation first to export.", true);
+    if (!content) return toast("Run transcription or word alignment first to export.", true);
     const blob = new Blob([content], {type: mime});
     const url = URL.createObjectURL(blob);
     const a = h("a", {href: url, download: filename});
@@ -49,43 +153,283 @@
     URL.revokeObjectURL(url);
   };
 
-  const setStageAudio = (url, label, words = [], pathHint = "") => {
+  // Stage & Session Takes -----------------------------------------------------
+  const allDisplayTakes = () => {
+    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
+      const items = songState.takes?.items || [];
+      return [...items].reverse().map((tk) => ({
+        id: `song_${tk.index}`,
+        songIndex: tk.index,
+        kind: activeMode,
+        title: `Take ${tk.number}${tk.note ? ` · ${tk.note.slice(0, 22)}` : ""}`,
+        meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
+        audio_url: tk.url,
+        audio_path: "",
+        seed: tk.seed,
+        words: [],
+      }));
+    }
+    return boot?.state?.recent_takes || [];
+  };
+
+  const currentStageSlots = () => {
+    const list = allDisplayTakes();
+    if (!list.length) return {a: null, b: null};
+    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
+      const items = songState.takes?.items || [];
+      const aTake = songState.takes?.a !== null && songState.takes?.a !== undefined ? items[songState.takes.a] : null;
+      const bTake = songState.takes?.b !== null && songState.takes?.b !== undefined ? items[songState.takes.b] : null;
+      const wrap = (tk) => tk && ({
+        id: `song_${tk.index}`,
+        songIndex: tk.index,
+        title: `Take ${tk.number}`,
+        meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
+        audio_url: tk.url,
+        seed: tk.seed,
+        words: [],
+      });
+      return {a: wrap(aTake) || list[0], b: wrap(bTake) || list[1] || null};
+    }
+    const ui = boot?.state?.ui || {};
+    const a = list.find((t) => t.id === ui.take_a) || list[0];
+    const b = list.find((t) => t.id === ui.take_b && t.id !== a?.id) || list.find((t) => t.id !== a?.id) || null;
+    return {a, b};
+  };
+
+  const setStageAudio = (url, label, words = [], {title = "Active Take", pathHint = "", selectedWordIndex = -1} = {}) => {
+    const emptyEl = $("stage-empty");
+    const loadedEl = $("stage-loaded");
     const audioEl = $("stage-audio");
-    if (url) audioEl.src = url;
+    if (!url && (!words || !words.length)) {
+      const [emptyTitle, emptySub] = EMPTY_STAGE_COPY[activeMode] || EMPTY_STAGE_COPY.tts;
+      $("stage-empty-title").textContent = emptyTitle;
+      $("stage-empty-sub").textContent = emptySub;
+      emptyEl.hidden = false;
+      loadedEl.hidden = true;
+      return;
+    }
+    emptyEl.hidden = true;
+    loadedEl.hidden = false;
+    $("stage-track-title").textContent = title || "Active Take";
     $("stage-meta").textContent = label || "Ready";
-    if (pathHint) $("duck-speech-path").value = pathHint;
+    if (url && audioEl.src !== new URL(url, location.href).href) {
+      audioEl.src = url;
+    }
+    if (pathHint && !$("duck-speech-path").value) {
+      $("duck-speech-path").value = pathHint;
+      $("duck-speech-label").textContent = title || pathHint.split(/[\\/]/).pop();
+    }
+    if (unbindWave) unbindWave();
+    unbindWave = AudioKit.bindWaveformBars($("stage-wave"), audioEl, title + label);
     if (unbindSync) unbindSync();
-    unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, words);
+    unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, words, {
+      selectedIndex: selectedWordIndex,
+      onWordClick: (_w, flatIdx) => selectWordByFlatIndex(flatIdx),
+    });
+  };
+
+  const renderSessionTakes = () => {
+    const takes = allDisplayTakes();
+    const {a, b} = currentStageSlots();
+    const wrap = $("session-takes-wrap");
+    const grid = $("session-takes-grid");
+    const abSeg = $("ab-slot-seg");
+
+    $("stage-summary").textContent = takes.length
+      ? `${takes.length} take${takes.length === 1 ? "" : "s"} · Click to play A or compare B`
+      : "No takes in this session yet";
+
+    if (a && b) {
+      abSeg.hidden = false;
+      seg(
+        abSeg,
+        [[`A · ${a.title.slice(0, 18)}`, "A"], [`B · ${b.title.slice(0, 18)}`, "B"]],
+        activeSlot,
+        (picked) => {
+          activeSlot = picked;
+          const chosen = picked === "B" ? b : a;
+          if (chosen) {
+            setStageAudio(chosen.audio_url, chosen.meta, chosen.words || [], {
+              title: chosen.title,
+              pathHint: chosen.audio_path || "",
+            });
+          }
+          renderSessionTakes();
+        },
+      );
+    } else {
+      abSeg.hidden = true;
+      activeSlot = "A";
+    }
+
+    if (!takes.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    grid.replaceChildren(...takes.slice(0, 6).map((tk) => {
+      const isA = a && tk.id === a.id;
+      const isB = b && tk.id === b.id;
+      return h("div", {class: `take-card${isA ? " is-slot-a" : ""}`},
+        h("div", {class: "row between gap-xs"},
+          h("strong", {class: "small", text: tk.title}),
+          isA ? h("span", {class: "badge soft mono", text: "Slot A"})
+            : isB ? h("span", {class: "badge soft mono", text: "Slot B"}) : null,
+        ),
+        h("span", {class: "small muted", text: tk.meta || "Ready"}),
+        h("div", {class: "row between gap-xs"},
+          h("div", {class: "row gap-xs"},
+            h("button", {
+              type: "button",
+              class: "btn compact",
+              text: "Play A",
+              onclick: guard(async () => {
+                activeSlot = "A";
+                if (tk.songIndex !== undefined && songState) {
+                  const ans = await songApi.post("/takes/select", {a: tk.songIndex});
+                  applySongAnswer(ans);
+                } else {
+                  boot.state.ui.take_a = tk.id;
+                  api.post("/state", {ui: {take_a: tk.id}}).catch(() => {});
+                }
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path || ""});
+                renderSessionTakes();
+              }),
+            }),
+            h("button", {
+              type: "button",
+              class: "btn compact",
+              text: "Set B",
+              onclick: guard(async () => {
+                activeSlot = "B";
+                if (tk.songIndex !== undefined && songState) {
+                  const ans = await songApi.post("/takes/select", {b: tk.songIndex});
+                  applySongAnswer(ans);
+                } else {
+                  boot.state.ui.take_b = tk.id;
+                  api.post("/state", {ui: {take_b: tk.id}}).catch(() => {});
+                }
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path || ""});
+                renderSessionTakes();
+              }),
+            }),
+          ),
+          h("div", {class: "row gap-xs"},
+            tk.seed !== null && tk.seed !== undefined ? h("button", {
+              type: "button",
+              class: "btn compact",
+              text: "Seed",
+              title: `Reuse seed ${tk.seed}`,
+              onclick: guard(async () => {
+                if (tk.songIndex !== undefined && songState) {
+                  applySongAnswer(await songApi.post("/takes/use-seed", {index: tk.songIndex}));
+                } else {
+                  $("tts-seed").value = String(tk.seed);
+                  refreshFinetuneSummary();
+                }
+                toast(`Next take will reuse seed ${tk.seed}.`);
+              }),
+            }) : null,
+            tk.audio_url ? h("a", {
+              class: "btn compact",
+              href: `${tk.audio_url}${tk.audio_url.includes("?") ? "&" : "?"}download=true`,
+              download: tk.name || "take.wav",
+              text: "Save",
+            }) : null,
+          ),
+        ),
+      );
+    }));
+  };
+
+  // Runtime Pill & Header Popover ---------------------------------------------
+  const refreshRuntimePill = () => {
+    if (!boot) return;
+    const pillLabel = $("runtime-pill-label");
+    if (activeMode === "tts" || activeMode === "voice_design") {
+      const eng = activeMode === "tts" ? boot.state.tts.engine : "breeze_tts2";
+      if (eng === "breeze_tts2") {
+        pillLabel.textContent = `Breeze-TTS-2 · ${boot.breeze_serving.backend_label}`;
+        $("breeze-license-badge").hidden = false;
+      } else if (eng === "drama3") {
+        pillLabel.textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
+        $("breeze-license-badge").hidden = true;
+      } else {
+        pillLabel.textContent = "Qwen3-TTS · Ready";
+        $("breeze-license-badge").hidden = true;
+      }
+    } else if (activeMode === "song" || activeMode === "music") {
+      if (smEngineOverride === "stable_audio" || !songState) {
+        pillLabel.textContent = "Stable Audio 3 · Ready";
+      } else {
+        pillLabel.textContent = `${songState.label || "Music 3"} · Ready`;
+      }
+      $("breeze-license-badge").hidden = true;
+    } else if (activeMode === "sfx") {
+      pillLabel.textContent = "Stable Audio 3 · Ready";
+      $("breeze-license-badge").hidden = true;
+    } else if (activeMode === "transcribe") {
+      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3;
+      pillLabel.textContent = `${cur[0]} · Ready`;
+      $("breeze-license-badge").hidden = true;
+    } else {
+      pillLabel.textContent = "Forced Aligner · Ready";
+      $("breeze-license-badge").hidden = true;
+    }
+  };
+
+  // Voices & Sounds Rendering -------------------------------------------------
+  const refreshVoicePreview = () => {
+    const key = $("tts-voice-select").value;
+    const prev = $("tts-voice-preview");
+    if (key) {
+      prev.src = `/audio/api/voices/audio?key=${encodeURIComponent(key)}`;
+      prev.hidden = false;
+    } else {
+      prev.hidden = true;
+    }
   };
 
   const renderVoices = (voices = []) => {
     const select = $("tts-voice-select");
+    const prevVal = select.value || boot?.state?.tts?.voice_key || "";
     select.replaceChildren(
-      h("option", {value: "", text: "Custom / Plain / Reference file below"}),
+      h("option", {value: "", text: voices.length ? "Choose a saved voice…" : "No saved voices yet — click Browse or + Design"}),
       ...voices.map((v) => h("option", {
         value: v.key,
-        text: `${v.group !== "Global" ? v.group + " / " : ""}${v.name}`,
+        selected: v.key === prevVal,
+        text: `${v.group && v.group !== "Global" ? `${v.group} · ` : ""}${v.name}`,
       })),
     );
+    if (!select.value && voices.length) select.value = voices[0].key;
+    refreshVoicePreview();
+
     $("voices-count-label").textContent = `${voices.length} saved`;
     const grid = $("saved-voices-grid");
+    if (!voices.length) {
+      grid.replaceChildren(h("p", {class: "small muted", text: "Audition candidates above and save your favorites here."}));
+      return;
+    }
     grid.replaceChildren(...voices.map((v) => h("div", {class: "take-card"},
       h("div", {class: "row between"},
         h("strong", {text: v.name}),
-        h("span", {class: "badge soft", text: v.group}),
+        h("span", {class: "badge soft", text: v.group || "Global"}),
       ),
-      h("span", {class: "small muted", text: v.description || v.transcript}),
-      h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}`, style: "width:100%;height:32px"}),
+      h("span", {class: "small muted", text: v.description || v.transcript || ""}),
+      h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}`, class: "mini-audio"}),
       h("div", {class: "row between"},
         h("button", {
           type: "button", class: "btn compact", text: "Use in TTS",
           onclick: () => {
             select.value = v.key;
+            ttsSourceTab = "saved";
+            refreshTtsSourceTabs();
+            refreshVoicePreview();
             switchMode("tts");
           },
         }),
         h("button", {
-          type: "button", class: "btn compact", text: "Delete",
+          type: "button", class: "btn quiet compact", text: "Delete",
           onclick: guard(async () => {
             const res = await api.post("/voices/delete", {key: v.key});
             boot.voices = res.voices;
@@ -97,67 +441,571 @@
   };
 
   const renderSounds = (sounds = []) => {
+    $("sounds-count-label").textContent = `${sounds.length} saved`;
     const grid = $("saved-sounds-grid");
+    if (!sounds.length) {
+      grid.replaceChildren(h("p", {class: "small muted", text: "Saved ambient beds and foley cues appear here for reuse across Studio."}));
+      return;
+    }
     grid.replaceChildren(...sounds.map((s) => h("div", {class: "take-card"},
       h("div", {class: "row between"},
         h("strong", {text: s.name}),
         h("span", {class: "badge soft mono", text: `${s.duration}s`}),
       ),
-      h("span", {class: "small muted", text: s.description}),
-      h("audio", {controls: true, preload: "none", src: `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, style: "width:100%;height:32px"}),
-      h("button", {
-        type: "button", class: "btn compact", text: "Delete",
-        onclick: guard(async () => {
-          const res = await api.post("/sounds/delete", {name: s.name});
-          boot.sounds = res.sounds;
-          renderSounds(boot.sounds);
+      h("span", {class: "small muted", text: s.description || ""}),
+      h("audio", {controls: true, preload: "none", src: `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, class: "mini-audio"}),
+      h("div", {class: "row between"},
+        h("button", {
+          type: "button", class: "btn compact", text: "Play on Stage",
+          onclick: () => setStageAudio(
+            `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`,
+            `${s.duration}s · Saved Sound`,
+            [],
+            {title: s.name},
+          ),
         }),
-      }),
+        h("button", {
+          type: "button", class: "btn quiet compact", text: "Delete",
+          onclick: guard(async () => {
+            const res = await api.post("/sounds/delete", {name: s.name});
+            boot.sounds = res.sounds;
+            renderSounds(boot.sounds);
+          }),
+        }),
+      ),
     )));
   };
 
-  const refreshRuntimePill = () => {
-    if (!boot) return;
-    const eng = boot.state.tts.engine;
-    if (eng === "breeze_tts2") {
-      $("runtime-pill").textContent = `Breeze-TTS-2 · ${boot.breeze_serving.backend_label}`;
-      $("breeze-license-badge").hidden = false;
-      $("breeze-runtime-box").hidden = false;
-      $("breeze-runtime-note").textContent = boot.breeze_serving.active_model_label;
-    } else if (eng === "drama3") {
-      $("runtime-pill").textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
-      $("breeze-license-badge").hidden = true;
-      $("breeze-runtime-box").hidden = true;
-    } else {
-      $("runtime-pill").textContent = "Qwen3-TTS · audio-tools-venv";
-      $("breeze-license-badge").hidden = true;
-      $("breeze-runtime-box").hidden = true;
+  // TTS Progressive Controls --------------------------------------------------
+  const refreshTtsSourceTabs = () => {
+    seg(
+      $("tts-source-seg"),
+      [["Saved Voice", "saved"], ["Clone Audio", "clone"], ["Preset", "preset"]],
+      ttsSourceTab,
+      (val) => {
+        ttsSourceTab = val;
+        refreshTtsSourceTabs();
+      },
+    );
+    $("tts-source-saved").hidden = ttsSourceTab !== "saved";
+    $("tts-source-clone").hidden = ttsSourceTab !== "clone";
+    $("tts-source-preset").hidden = ttsSourceTab !== "preset";
+  };
+
+  const refreshTtsEngineMeta = () => {
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
+    const info = TTS_ENGINE_COPY[eng] || TTS_ENGINE_COPY.breeze_tts2;
+    $("tts-engine-tagline").textContent = info.tagline;
+    $("tts-engine-summary").textContent = info.summary;
+  };
+
+  const refreshLanguageAndCues = () => {
+    const lang = boot?.state?.tts?.language === "zh" ? "zh" : "en";
+    seg(
+      $("tts-lang-seg"),
+      [["English", "en"], ["简体中文", "zh"]],
+      lang,
+      (picked) => {
+        boot.state.tts.language = picked;
+        refreshLanguageAndCues();
+      },
+    );
+    $("tts-direction-note").textContent = lang === "zh" ? "Optional · matches Chinese" : "Optional · matches English";
+
+    const starters = lang === "zh"
+      ? [
+          ["压低而紧迫", "以压低而紧迫的语气诉说，带着克制的不安，在句末略微放慢。"],
+          ["温暖纪录片", "沉稳温暖的纪录片叙述口吻，吐字清晰，停顿自然从容。"],
+          ["干练播报", "清晰利落的播报语态，节奏均匀，富有亲和力。"],
+        ]
+      : [
+          ["Quiet urgency", "Speak with quiet urgency and restrained tension, slowing before the final clause."],
+          ["Warm documentary", "Calm, grounded documentary cadence with warm resonance and unhurried pauses."],
+          ["Crisp broadcast", "Clear studio delivery with bright articulation and steady pace."],
+        ];
+    $("tts-tone-starters").replaceChildren(...starters.map(([label, text]) => h("button", {
+      type: "button",
+      class: "chip-btn",
+      text: label,
+      onclick: () => { $("tts-instructions").value = text; },
+    })));
+
+    AudioKit.renderBreezeTagBar($("tts-tagbar"), {
+      language: lang,
+      catalog: boot?.breeze_tags || null,
+      onInsert: (tag, l) => {
+        AudioKit.insertAtCursor($("tts-text"), tag, l);
+        refreshScriptStats();
+      },
+    });
+  };
+
+  const refreshFinetuneSummary = () => {
+    const g = $("tts-guidance").value || "2.5";
+    const s = Number($("tts-seed").value ?? -1);
+    const sync = $("tts-align-check").checked;
+    $("tts-finetune-summary").textContent = `${g} · ${s < 0 ? "Auto seed" : `Seed ${s}`} · ${sync ? "Sync on" : "Sync off"}`;
+  };
+
+  const refreshScriptStats = () => {
+    const txt = ($("tts-text").value || "").trim();
+    if (!txt) {
+      $("tts-script-stats").textContent = "0 characters";
+      return;
+    }
+    const estSec = Math.max(1, Math.round(txt.length / 15));
+    $("tts-script-stats").textContent = `${txt.length} characters · ~${estSec}s estimated`;
+  };
+
+  // Clip Attachment Helpers (Clone, Ducking, Transcribe & Align) --------------
+  const setCloneClip = ({name, path, url}) => {
+    $("tts-ref-path").value = path || "";
+    $("tts-ref-label").textContent = name || (path ? path.split(/[\\/]/).pop() : "No reference clip chosen");
+    $("tts-ref-hint").textContent = path ? "Reference audio attached" : "Drop or choose a clean 4–15s vocal sample";
+    $("btn-clear-tts-ref").hidden = !path;
+    if (url) setStageAudio(url, "Reference clip", [], {title: name || "Reference clip"});
+  };
+
+  const setAnalyzeClip = ({name, path, url}) => {
+    $("an-source-path").value = path || "";
+    const display = name || (path ? path.split(/[\\/]/).pop() : "No clip selected");
+    $("an-source-label").textContent = display;
+    $("an-source-hint").textContent = path ? "Ready for transcription & word alignment" : "Upload, pick from Media, or use your active stage take";
+    $("btn-an-clear").hidden = !path;
+    if (url) {
+      transcribeStems = {vocals: "", background: "", full: url};
+      $("stem-solo-seg").hidden = true;
+      setStageAudio(url, "Source clip", [], {title: display});
     }
   };
 
+  // Native Song & Music Integration (/song/api + Stable Audio 3) --------------
+  const applySongAnswer = (ans) => {
+    if (!ans) return;
+    if (ans.state) songState = ans.state;
+    if (ans.runs) songRuns = ans.runs;
+    renderSongMusicUI();
+    if (Object.values(songRuns).some((r) => r?.active)) pollSongRuns();
+  };
+
+  const pollSongRuns = async () => {
+    if (songPolling || !songBoot) return;
+    songPolling = true;
+    const banner = $("run-banner");
+    try {
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const ans = await songApi.request("GET", "/run?state=true");
+        applySongAnswer(ans);
+        const activeRun = Object.values(songRuns).find((r) => r?.active);
+        if (activeRun) {
+          banner.hidden = false;
+          banner.textContent = activeRun.status || "Working…";
+        } else {
+          banner.hidden = true;
+          const {a} = currentStageSlots();
+          if (a && (activeMode === "song" || activeMode === "music")) {
+            setStageAudio(a.audio_url, a.meta, [], {title: a.title});
+          }
+          renderSessionTakes();
+          break;
+        }
+      }
+    } catch (err) {
+      banner.hidden = true;
+      toast(err.message, true);
+    } finally {
+      songPolling = false;
+    }
+  };
+
+  const parseLyricStructure = (text = "") => {
+    const matches = [...String(text).matchAll(/^\s*\[([^\]]+)\]/gm)];
+    return matches.map((m) => m[1].trim()).slice(0, 8);
+  };
+
+  const renderSongMusicUI = () => {
+    const isMusic = activeMode === "music";
+    const isStable = smEngineOverride === "stable_audio" || !songBoot;
+    $("sm-song-controls").hidden = isMusic || isStable;
+    $("sm-duck-box").hidden = !isMusic;
+    $("sm-desc-label").textContent = isMusic ? "Underscore mood & instrumentation" : "Song idea & style";
+
+    const engineChoices = songBoot
+      ? [
+          ...songBoot.engines.map((e) => [e.label.replace("MiniMax ", ""), e.id]),
+          ["Stable Audio 3", "stable_audio"],
+        ]
+      : [["Stable Audio 3", "stable_audio"]];
+    const currentEngine = isStable ? "stable_audio" : (songState?.engine || "music");
+
+    seg($("sm-engine-seg"), engineChoices, currentEngine, guard(async (picked) => {
+      if (picked === "stable_audio") {
+        smEngineOverride = "stable_audio";
+        renderSongMusicUI();
+        refreshRuntimePill();
+        return;
+      }
+      smEngineOverride = null;
+      applySongAnswer(await songApi.post("/settings", {action: "engine", changes: {engine: picked}}));
+      refreshRuntimePill();
+    }));
+
+    if (isStable) {
+      $("sm-model-range").textContent = "Up to 47s";
+      $("sm-engine-desc").textContent = "Crisp short instrumental stems, ambient beds, and stingers up to 47 seconds.";
+      $("sm-duration").max = "47";
+      if (Number($("sm-duration").value) > 47) $("sm-duration").value = "30";
+      seg($("sm-duration-presets"), [["15s", 15], ["30s", 30], ["45s", 45], ["47s", 47]], Number($("sm-duration").value), (sec) => {
+        $("sm-duration").value = String(sec);
+        renderSongMusicUI();
+      });
+      $("tab-sm-score").hidden = true;
+      $("sm-song-check").hidden = true;
+      return;
+    }
+
+    const engMeta = songBoot.engines.find((e) => e.id === songState.engine);
+    $("sm-model-range").textContent = songState.engine === "yue2" ? "Score + up to 15m" : "Up to 5m";
+    $("sm-engine-desc").textContent = engMeta?.description || "Studio vocals, structured arrangements, and instrumental underscores.";
+    $("sm-readiness-note").textContent = songState.readiness?.message || "";
+
+    if (document.activeElement !== $("sm-description")) {
+      $("sm-description").value = songState.draft?.description || "";
+    }
+    if (document.activeElement !== $("sm-lyrics")) {
+      $("sm-lyrics").value = songState.draft?.lyrics || "";
+    }
+    if (document.activeElement !== $("sm-abc")) {
+      $("sm-abc").value = songState.draft?.abc || "";
+    }
+
+    // Starters
+    const starters = songBoot.starters?.[songState.engine] || [];
+    $("sm-starters").replaceChildren(...starters.map((idea) => h("button", {
+      type: "button",
+      class: "asr-card",
+      text: idea,
+      onclick: guard(async () => {
+        $("sm-description").value = idea;
+        applySongAnswer(await songApi.post("/draft", {engine: songState.engine, changes: {description: idea}}));
+      }),
+    })));
+
+    // Vocals & Language
+    const vocalsSpec = songState.brief?.vocals;
+    if (vocalsSpec) {
+      $("sm-vocals").replaceChildren(...vocalsSpec.choices.map(([lbl, val]) => h("option", {
+        value: val, selected: val === vocalsSpec.value, text: lbl,
+      })));
+    }
+    const langSpec = songState.brief?.language;
+    if (langSpec) {
+      $("sm-language").replaceChildren(...langSpec.choices.map(([lbl, val]) => h("option", {
+        value: val, selected: val === langSpec.value, text: lbl,
+      })));
+    }
+
+    // Mood images (Music 3 only)
+    const refsBox = $("sm-refs-box");
+    refsBox.hidden = songState.engine !== "music";
+    if (songState.engine === "music") {
+      const refs = songState.draft?.references || [];
+      $("sm-refs-list").replaceChildren(...refs.map((ref, idx) => h("div", {class: "ref-pic-row"},
+        h("div", {class: "row gap-sm"},
+          h("img", {src: ref.url, alt: ref.detail || "Mood image"}),
+          h("span", {class: "small", text: ref.detail || "Reference image"}),
+        ),
+        h("button", {
+          type: "button", class: "btn quiet compact", text: "Remove",
+          onclick: guard(async () => applySongAnswer(await songApi.post("/references/remove", {index: idx}))),
+        }),
+      )));
+    }
+
+    // Duration presets
+    const durSpec = songState.brief?.duration;
+    if (durSpec && document.activeElement !== $("sm-duration")) {
+      $("sm-duration").max = String(durSpec.maximum || 300);
+      $("sm-duration").value = String(durSpec.value || 90);
+    }
+    const presets = songBoot.durations?.[songState.engine] || [[30, "30s"], [60, "1m"], [120, "2m"], [180, "3m"]];
+    seg(
+      $("sm-duration-presets"),
+      presets.map(([sec, lbl]) => [lbl, sec]),
+      Number(durSpec?.value || 90),
+      guard(async (sec) => {
+        $("sm-duration").value = String(sec);
+        if (durSpec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[durSpec.name]: sec}}));
+      }),
+    );
+
+    // Score tab & Undo & Suggestion banner
+    const hasScoreTab = songState.engine === "yue2";
+    $("tab-sm-score").hidden = !hasScoreTab;
+    if (!hasScoreTab && smDraftTab === "score") smDraftTab = "lyrics";
+    $("tab-sm-lyrics").setAttribute("aria-pressed", String(smDraftTab === "lyrics"));
+    $("tab-sm-score").setAttribute("aria-pressed", String(smDraftTab === "score"));
+    $("sm-lyrics-pane").hidden = smDraftTab !== "lyrics";
+    $("sm-score-pane").hidden = smDraftTab !== "score";
+
+    $("btn-sm-undo").hidden = !songState.undo;
+    const suggestion = songRuns.write?.suggestion;
+    $("sm-suggestion-banner").hidden = !suggestion;
+    if (suggestion) {
+      $("sm-suggestion-preview").textContent = `${suggestion.description || ""}\n\n${suggestion.lyrics || ""}`.trim();
+    }
+
+    // Structure pills & section inserts
+    const sections = parseLyricStructure($("sm-lyrics").value);
+    $("sm-structure-pills").replaceChildren(...sections.map((sec) => h("span", {class: "badge soft", text: sec})));
+    $("sm-section-inserts").replaceChildren(...(songBoot.sections || ["Verse", "Chorus", "Bridge", "Instrumental"]).map((sec) => h("button", {
+      type: "button",
+      class: "chip-btn",
+      text: `+ ${sec}`,
+      onclick: () => {
+        const box = $("sm-lyrics");
+        const cur = box.value.replace(/\s+$/, "");
+        box.value = `${cur ? `${cur}\n\n` : ""}[${sec}]\n`;
+        box.dispatchEvent(new Event("input", {bubbles: true}));
+      },
+    })));
+
+    if (songState.check) {
+      const plainCheck = songState.check.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      $("sm-song-check").textContent = plainCheck;
+      $("sm-song-check").hidden = !plainCheck;
+    } else {
+      $("sm-song-check").hidden = true;
+    }
+
+    // Auto-populate ducking music path hint with active song take label when in Music mode
+    if (isMusic) {
+      renderSessionTakes();
+    }
+  };
+
+  // Transcribe & Word Align Turns + Word Timing Inspector ---------------------
+  const flattenAlignedWords = () => {
+    const out = [];
+    alignedLines.forEach((ln, lineIdx) => {
+      (ln.words || []).forEach((w, wordIdx) => {
+        out.push({...w, lineIdx, wordIdx});
+      });
+    });
+    return out;
+  };
+
+  const selectWordByFlatIndex = (flatIdx) => {
+    const all = flattenAlignedWords();
+    const picked = all[flatIdx];
+    if (!picked) return;
+    selectedWordRef = {lineIdx: picked.lineIdx, wordIdx: picked.wordIdx};
+    refreshWordInspector();
+    renderAnalyzeTurns();
+  };
+
+  const refreshWordInspector = () => {
+    const minusS = $("btn-nudge-start-minus");
+    const plusS = $("btn-nudge-start-plus");
+    const minusE = $("btn-nudge-end-minus");
+    const plusE = $("btn-nudge-end-plus");
+
+    if (!selectedWordRef || !alignedLines[selectedWordRef.lineIdx]?.words?.[selectedWordRef.wordIdx]) {
+      $("al-active-word").textContent = "Click any aligned word to nudge";
+      $("al-active-frame").textContent = "24 fps";
+      $("al-word-start").value = "";
+      $("al-word-end").value = "";
+      minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = true;
+      return;
+    }
+    const w = alignedLines[selectedWordRef.lineIdx].words[selectedWordRef.wordIdx];
+    const s = Number(w.start || 0);
+    const e = Number(w.end || s + 0.1);
+    $("al-active-word").textContent = `Selected: "${w.text}"`;
+    $("al-active-frame").textContent = `f${Math.round(s * 24)}–f${Math.round(e * 24)}`;
+    $("al-word-start").value = `${s.toFixed(2)}s`;
+    $("al-word-end").value = `${e.toFixed(2)}s`;
+    minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = false;
+  };
+
+  const nudgeSelectedWord = guard(async (field, deltaSec) => {
+    if (!selectedWordRef) return;
+    const line = alignedLines[selectedWordRef.lineIdx];
+    const word = line?.words?.[selectedWordRef.wordIdx];
+    if (!word) return;
+    if (field === "start") {
+      word.start = Math.max(0, Number((Number(word.start || 0) + deltaSec).toFixed(3)));
+      if (word.end <= word.start + 0.02) word.end = Number((word.start + 0.04).toFixed(3));
+    } else {
+      word.end = Math.max(Number(word.start || 0) + 0.02, Number((Number(word.end || 0) + deltaSec).toFixed(3)));
+    }
+    const formatted = await api.post("/align/format", {lines: alignedLines});
+    alignedLines = formatted.lines || alignedLines;
+    lastAlignExport = {srt: formatted.srt || "", vtt: formatted.vtt || "", json: formatted.json || ""};
+    lastTranscriptExport = {srt: formatted.srt || "", vtt: formatted.vtt || ""};
+    refreshWordInspector();
+    renderAnalyzeTurns();
+    const flatWords = flattenAlignedWords();
+    const flatIdx = flatWords.findIndex((item) => item.lineIdx === selectedWordRef.lineIdx && item.wordIdx === selectedWordRef.wordIdx);
+    const audioEl = $("stage-audio");
+    if (unbindSync) unbindSync();
+    unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, flatWords, {
+      selectedIndex: flatIdx,
+      onWordClick: (_w, idx) => selectWordByFlatIndex(idx),
+    });
+  });
+
+  const renderAnalyzeTurns = () => {
+    seg(
+      $("an-view-seg"),
+      [["Speaker Turns", "turns"], ["Edit Text", "text"]],
+      analyzeView,
+      (v) => {
+        analyzeView = v;
+        renderAnalyzeTurns();
+      },
+    );
+    $("an-turns-view").hidden = analyzeView !== "turns";
+    $("an-text-view").hidden = analyzeView !== "text";
+    $("btn-send-to-align").hidden = activeMode === "align";
+    $("an-stage-heading").textContent = activeMode === "align" ? "Aligned Words & Utterances" : "Speaker Turns & Transcript";
+
+    const box = $("an-turns-view");
+    if (!alignedLines.length) {
+      box.replaceChildren(h("p", {
+        class: "small muted",
+        text: activeMode === "align"
+          ? "Switch to Edit Text to paste reference lines, or run Align Words to inspect word-by-word timing pills here."
+          : "Run Transcribe to view diarized speaker turns, word durations, and one-click voice saving here.",
+      }));
+      return;
+    }
+
+    box.replaceChildren(...alignedLines.map((ln, lineIdx) => {
+      const speakerName = ln.speaker || `Turn ${lineIdx + 1}`;
+      const startSec = Number(ln.start || 0);
+      const endSec = Number(ln.end || startSec);
+      const words = ln.words || [];
+      return h("div", {class: "turn-card"},
+        h("div", {class: "row between wrap"},
+          h("div", {class: "row gap-sm"},
+            h("span", {class: `speaker-pill${lineIdx % 2 === 1 ? " alt" : ""}`, text: speakerName}),
+            h("span", {class: "mono small muted", text: `${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s`}),
+          ),
+          $("an-source-path").value && endSec - startSec >= 0.5 ? h("button", {
+            type: "button",
+            class: "btn compact",
+            text: "Save as Voice",
+            onclick: guard(async () => {
+              const saved = await api.post("/voices/save", {
+                name: `${speakerName} (${startSec.toFixed(0)}s)`,
+                audio_path: $("an-source-path").value,
+                start: startSec,
+                end: endSec,
+                transcript: ln.text || words.map((w) => w.text).join(" "),
+                description: `Extracted from ${$("an-source-label").textContent}`,
+                group: "Global",
+              });
+              boot.voices = saved.voices;
+              renderVoices(boot.voices);
+              toast(`Saved "${saved.saved.name}" to Voice Library.`);
+            }),
+          }) : null,
+        ),
+        words.length
+          ? h("div", {class: "chip-row"}, words.map((w, wordIdx) => {
+              const isSelected = selectedWordRef && selectedWordRef.lineIdx === lineIdx && selectedWordRef.wordIdx === wordIdx;
+              const durMs = Math.max(10, Math.round((Number(w.end || 0) - Number(w.start || 0)) * 1000));
+              return h("button", {
+                type: "button",
+                class: `word-pill${isSelected ? " is-selected" : ""}`,
+                onclick: () => {
+                  selectedWordRef = {lineIdx, wordIdx};
+                  const audioEl = $("stage-audio");
+                  if (audioEl && Number.isFinite(Number(w.start))) {
+                    audioEl.currentTime = Number(w.start);
+                    audioEl.play().catch(() => {});
+                  }
+                  if (activeMode !== "align") switchMode("align");
+                  refreshWordInspector();
+                  renderAnalyzeTurns();
+                },
+              },
+              h("span", {text: String(w.text || "")}),
+              h("span", {class: "mono word-ms", text: `${durMs}ms`}));
+            }))
+          : h("p", {class: "small", text: ln.text || ""}),
+      );
+    }));
+  };
+
+  // Mode Switching (Single 7-Pill Header, Zero Iframes) -----------------------
   const switchMode = (mode, pushHash = true) => {
     activeMode = MODE_OPTIONS.some(([, id]) => id === mode) ? mode : "tts";
     if (pushHash) history.replaceState(null, "", `#${activeMode}`);
     seg($("mode-strip"), MODE_OPTIONS, activeMode, (picked) => switchMode(picked));
 
+    $("btn-primary-label").textContent = PRIMARY_LABELS[activeMode] || "Run";
+
     const isSongOrMusic = activeMode === "song" || activeMode === "music";
-    $("song-embed-wrap").hidden = !isSongOrMusic;
-    $("music-duck-bar").hidden = activeMode !== "music";
-    $("studio-workarea").hidden = isSongOrMusic;
-    $("btn-primary").hidden = isSongOrMusic;
-    if (!isSongOrMusic) {
-      $("btn-primary-label").textContent = PRIMARY_LABELS[activeMode] || "Run";
-    }
+    const isAnalyze = activeMode === "transcribe" || activeMode === "align";
 
     document.querySelectorAll(".mode-panel").forEach((el) => {
-      el.hidden = el.getAttribute("data-mode") !== activeMode;
+      const m = el.getAttribute("data-mode");
+      if (m === "song_music") el.hidden = !isSongOrMusic;
+      else if (m === "analyze") el.hidden = !isAnalyze;
+      else el.hidden = m !== activeMode;
     });
+
     document.querySelectorAll(".mode-stage").forEach((el) => {
-      el.hidden = el.getAttribute("data-stage") !== activeMode;
+      const s = el.getAttribute("data-stage");
+      if (s === "song_music") el.hidden = !isSongOrMusic;
+      else if (s === "analyze") el.hidden = !isAnalyze;
+      else el.hidden = s !== activeMode;
     });
+
+    $("tr-settings-card").hidden = activeMode !== "transcribe";
+    $("al-settings-card").hidden = activeMode !== "align";
+    $("an-stems-box").hidden = activeMode !== "transcribe";
+    $("stem-solo-seg").hidden = !(isAnalyze && transcribeStems.vocals);
+
+    if (isSongOrMusic && songState && smEngineOverride !== "stable_audio") {
+      const useSpec = songState.brief?.use;
+      const vocalsSpec = songState.brief?.vocals;
+      const patch = {};
+      if (activeMode === "music") {
+        if (useSpec && useSpec.value !== "Background music") patch[useSpec.name] = "Background music";
+        if (vocalsSpec && vocalsSpec.value === "Auto") patch[vocalsSpec.name] = "Instrumental";
+      } else if (activeMode === "song") {
+        if (useSpec && useSpec.value === "Background music") patch[useSpec.name] = "Full song";
+      }
+      if (Object.keys(patch).length) {
+        songApi.post("/settings", {action: "edit", changes: patch}).then(applySongAnswer).catch(() => {});
+      }
+      renderSongMusicUI();
+    }
+
+    if (isAnalyze) {
+      if (activeMode === "align" && !alignedLines.length) analyzeView = "text";
+      renderAnalyzeTurns();
+      refreshWordInspector();
+    }
+
+    refreshRuntimePill();
+    renderSessionTakes();
+    const {a} = currentStageSlots();
+    if (a) {
+      setStageAudio(a.audio_url, a.meta, a.words || [], {title: a.title, pathHint: a.audio_path || ""});
+    } else if ($("stage-loaded").hidden) {
+      setStageAudio("", "", []);
+    }
+
     api.post("/state", {mode: activeMode}).catch(() => {});
+    queueFit();
   };
 
+  // Run Polling & Primary Execution -------------------------------------------
   const pollRun = async (kind, runId, onDone) => {
     const banner = $("run-banner");
     banner.hidden = false;
@@ -170,24 +1018,28 @@
           throw new Error(run.error);
         }
         banner.textContent = run.status || "Done.";
-        setTimeout(() => { banner.hidden = true; }, 3500);
+        setTimeout(() => { banner.hidden = true; }, 3200);
         if (onDone) onDone(run.payload || {});
         return;
       }
-      await new Promise((r) => setTimeout(r, 1100));
+      await new Promise((r) => setTimeout(r, 1000));
     }
   };
 
   const runPrimary = guard(async () => {
     if (activeMode === "tts") {
+      const voiceKey = ttsSourceTab === "saved" ? $("tts-voice-select").value : "";
+      const refPath = ttsSourceTab === "clone" ? $("tts-ref-path").value.trim() : "";
       const payload = {
         engine: boot.state.tts.engine,
-        voice_key: $("tts-voice-select").value,
-        reference_path: $("tts-ref-path").value.trim(),
-        reference_transcript: $("tts-ref-transcript").value.trim(),
+        voice_key: voiceKey,
+        reference_path: refPath,
+        reference_transcript: ttsSourceTab === "clone" ? $("tts-ref-transcript").value.trim() : "",
         instructions: $("tts-instructions").value.trim(),
-        language: $("tts-language").value,
+        language: boot.state.tts.language || "en",
         guidance_scale: Number($("tts-guidance").value || 2.5),
+        temperature: Number($("tts-temperature").value || 0.9),
+        seed: Number($("tts-seed").value ?? -1),
         align_output: $("tts-align-check").checked,
         text: $("tts-text").value,
       };
@@ -196,7 +1048,15 @@
         if (res.reference_transcript && !$("tts-ref-transcript").value) {
           $("tts-ref-transcript").value = res.reference_transcript;
         }
-        setStageAudio(res.audio_url, `${res.backend_label} · ${res.duration_seconds}s`, res.words || [], res.audio_path);
+        if (res.recent_takes) {
+          boot.state.recent_takes = res.recent_takes;
+          if (res.recent_takes[0]) boot.state.ui.take_a = res.recent_takes[0].id;
+        }
+        setStageAudio(res.audio_url, `${res.backend_label} · ${res.duration_seconds}s`, res.words || [], {
+          title: res.recent_takes?.[0]?.title || "Speech Take",
+          pathHint: res.audio_path,
+        });
+        renderSessionTakes();
       });
     } else if (activeMode === "voice_design") {
       const {run} = await api.post("/voice-design", {
@@ -206,16 +1066,23 @@
         count: Number($("vd-count").value || 2),
       });
       await pollRun("voice_design", run.id, (res) => {
+        const firstOk = (res.candidates || []).find((c) => c.audio_url);
+        if (firstOk) {
+          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1"});
+        }
         const box = $("vd-candidates");
         box.replaceChildren(...(res.candidates || []).map((c, idx) => h("div", {class: "take-card"},
-          h("strong", {text: `Candidate ${idx + 1} · ${c.engine}`}),
+          h("div", {class: "row between"},
+            h("strong", {text: `Candidate ${idx + 1}`}),
+            h("span", {class: "badge soft", text: c.engine}),
+          ),
           c.error
             ? h("span", {class: "small muted", text: c.error})
-            : h("audio", {controls: true, src: c.audio_url, style: "width:100%;height:32px"}),
-          c.audio_path && h("div", {class: "row gap-sm"},
+            : h("audio", {controls: true, src: c.audio_url, class: "mini-audio"}),
+          c.audio_path && h("div", {class: "row gap-xs"},
             h("input", {type: "text", class: "field", placeholder: "Voice name…", id: `cand-name-${idx}`}),
             h("button", {
-              type: "button", class: "btn primary compact", text: "Save",
+              type: "button", class: "btn primary compact", text: "Save Voice",
               onclick: guard(async () => {
                 const nameInput = document.getElementById(`cand-name-${idx}`);
                 const saved = await api.post("/voices/save", {
@@ -227,114 +1094,219 @@
                 });
                 boot.voices = saved.voices;
                 renderVoices(boot.voices);
-                toast("Saved to Unified Voice Library.");
+                toast("Saved to Voice Library.");
               }),
             }),
           ),
         )));
       });
+    } else if (activeMode === "song" || activeMode === "music") {
+      if (smEngineOverride === "stable_audio" || !songBoot) {
+        const prompt = $("sm-description").value.trim();
+        const {run} = await api.post("/sfx", {
+          description: activeMode === "music" ? `Instrumental underscore, no vocals: ${prompt}` : prompt,
+          duration: Math.min(47, Math.max(1, Number($("sm-duration").value || 30))),
+          role: "bed",
+          variations: 2,
+        });
+        await pollRun("sfx", run.id, (res) => {
+          if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
+          const first = (res.takes || []).find((t) => t.audio_url);
+          if (first) {
+            if (first.audio_path) {
+              $("duck-music-path").value = first.audio_path;
+              $("duck-music-label").textContent = "Stable Audio 3 stem";
+            }
+            setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Underscore Stem"});
+          }
+          renderSessionTakes();
+        });
+        return;
+      }
+      await songApi.post("/draft", {
+        engine: songState.engine,
+        changes: {
+          description: $("sm-description").value,
+          lyrics: $("sm-lyrics").value,
+          abc: $("sm-abc").value,
+        },
+      });
+      applySongAnswer(await songApi.post("/generate"));
     } else if (activeMode === "sfx") {
       const {run} = await api.post("/sfx", {
         description: $("sfx-description").value,
         duration: Number($("sfx-duration").value || 8),
-        role: $("sfx-role").value,
+        role: boot.state.sfx.role || "cue",
         variations: Number($("sfx-variations").value || 2),
       });
       await pollRun("sfx", run.id, (res) => {
+        if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
         const first = (res.takes || []).find((t) => t.audio_url);
-        if (first) setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, []);
+        if (first) {
+          setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Variation 1"});
+        }
+        renderSessionTakes();
         const box = $("sfx-results");
         box.replaceChildren(...(res.takes || []).map((t, idx) => h("div", {class: "take-card"},
           h("div", {class: "row between"},
             h("strong", {text: `Variation ${idx + 1}`}),
-            h("span", {class: "badge soft", text: t.role}),
+            h("span", {class: "badge soft", text: t.role === "bed" ? "Ambient Bed" : "One-Shot Cue"}),
           ),
-          t.audio_url ? h("audio", {controls: true, src: t.audio_url, style: "width:100%;height:32px"}) : h("span", {text: t.error}),
-          t.audio_path && h("div", {class: "row gap-sm"},
+          t.audio_url ? h("audio", {controls: true, src: t.audio_url, class: "mini-audio"}) : h("span", {class: "small muted", text: t.error}),
+          t.audio_path && h("div", {class: "row gap-xs"},
             h("input", {type: "text", class: "field", placeholder: "Sound name…", id: `sfx-name-${idx}`}),
             h("button", {
               type: "button", class: "btn primary compact", text: "Save",
               onclick: guard(async () => {
                 const nameEl = document.getElementById(`sfx-name-${idx}`);
                 const saved = await api.post("/sounds/save", {
-                  name: nameEl?.value || `sfx_${idx + 1}`,
+                  name: nameEl?.value || `sound_${idx + 1}`,
                   audio_path: t.audio_path,
                   description: t.description,
                   duration: t.duration_seconds,
                 });
                 boot.sounds = saved.sounds;
                 renderSounds(boot.sounds);
-                toast("Saved to Unified Sound Library.");
+                toast("Saved to Sound Library.");
               }),
             }),
           ),
         )));
       });
     } else if (activeMode === "transcribe") {
+      const srcPath = $("an-source-path").value.trim();
+      if (!srcPath) return toast("Choose or upload an audio or video clip first.", true);
       const {run} = await api.post("/transcribe", {
-        source_path: $("tr-source-path").value.trim(),
-        engine: $("tr-engine").value,
-        stem_separation: $("tr-stems").value,
+        source_path: srcPath,
+        engine: boot.state.transcribe.engine,
+        language: $("tr-language").value,
+        stem_separation: boot.state.transcribe.stem_separation,
         align_words: $("tr-align-words").checked,
       });
       await pollRun("transcribe", run.id, (res) => {
-        $("tr-output-text").value = res.text || "";
+        $("an-transcript-box").value = res.text || "";
+        alignedLines = Array.isArray(res.segments) ? res.segments : [];
+        selectedWordRef = null;
+        analyzeView = alignedLines.length ? "turns" : "text";
         lastTranscriptExport = {srt: res.srt || "", vtt: res.vtt || ""};
-        setStageAudio(res.vocals_url || "", `${res.engine} · ${res.language || "detected"}`, res.words || []);
+        transcribeStems = {
+          vocals: res.vocals_url || "",
+          background: res.background_url || "",
+          full: res.source_url || "",
+        };
+        activeStemSolo = res.vocals_url ? "vocals" : "full";
+        refreshStemSoloBar();
+        const playUrl = res.vocals_url || res.source_url || "";
+        setStageAudio(playUrl, `${res.engine} · ${res.language || "detected"}`, res.words || [], {
+          title: $("an-source-label").textContent || "Transcribed Clip",
+        });
+        renderAnalyzeTurns();
       });
     } else if (activeMode === "align") {
+      const srcPath = $("an-source-path").value.trim();
+      if (!srcPath) return toast("Choose or upload an audio clip first.", true);
       const {run} = await api.post("/align", {
-        source_path: $("al-source-path").value.trim(),
-        transcript: $("al-transcript").value,
+        source_path: srcPath,
+        transcript: $("an-transcript-box").value,
         refine_boundaries: $("al-refine").checked,
       });
       await pollRun("align", run.id, (res) => {
+        alignedLines = Array.isArray(res.lines) ? res.lines : [];
+        selectedWordRef = alignedLines[0]?.words?.length ? {lineIdx: 0, wordIdx: 0} : null;
+        analyzeView = alignedLines.length ? "turns" : "text";
         lastAlignExport = {srt: res.srt || "", vtt: res.vtt || "", json: res.json || ""};
-        setStageAudio("", `Aligned ${res.words?.length || 0} words (${res.duration_seconds}s)`, res.words || []);
+        setStageAudio(res.source_url || "", `Aligned ${res.words?.length || 0} words (${res.duration_seconds}s)`, res.words || [], {
+          title: $("an-source-label").textContent || "Aligned Clip",
+          selectedWordIndex: selectedWordRef ? 0 : -1,
+        });
+        refreshWordInspector();
+        renderAnalyzeTurns();
       });
     }
   });
 
-  const wireUpload = (inputId, targetFieldId) => {
-    $(inputId).addEventListener("change", guard(async (ev) => {
-      const file = ev.target.files?.[0];
+  const refreshStemSoloBar = () => {
+    const bar = $("stem-solo-seg");
+    if (!transcribeStems.vocals) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const opts = [
+      ["Vocals Solo", "vocals"],
+      ...(transcribeStems.background ? [["Background", "background"]] : []),
+      ...(transcribeStems.full ? [["Full Mix", "full"]] : []),
+    ];
+    seg(bar, opts, activeStemSolo, (picked) => {
+      activeStemSolo = picked;
+      const url = transcribeStems[picked];
+      if (url) $("stage-audio").src = url;
+      refreshStemSoloBar();
+    });
+  };
+
+  // Initialization & Event Wiring ---------------------------------------------
+  const wireDropZone = (zoneId, onFile) => {
+    const zone = $(zoneId);
+    if (!zone) return;
+    zone.addEventListener("dragover", (ev) => { ev.preventDefault(); zone.classList.add("is-over"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("is-over"));
+    zone.addEventListener("drop", guard(async (ev) => {
+      ev.preventDefault();
+      zone.classList.remove("is-over");
+      const file = ev.dataTransfer?.files?.[0];
       if (!file) return;
       const fd = new FormData();
       fd.append("file", file);
-      const uploaded = await api.post("/upload", fd, {form: true});
-      $(targetFieldId).value = uploaded.path;
-      if (uploaded.url) setStageAudio(uploaded.url, uploaded.name, []);
-      toast(`Uploaded ${uploaded.name}`);
+      const up = await api.post("/upload", fd, {form: true});
+      onFile(up);
+      toast(`Attached ${up.name}`);
     }));
   };
 
   const init = guard(async () => {
-    syncThemeFromShell();
-    boot = await api.request("GET", "/boot");
+    applyTheme();
+    if (window.frameElement) document.documentElement.dataset.framed = "true";
+    try {
+      new MutationObserver(() => applyTheme()).observe(window.parent.document.body, {attributes: true, attributeFilter: ["class"]});
+    } catch { /* standalone */ }
+    new MutationObserver(queueFit).observe(document.body, {subtree: true, childList: true, attributes: true, attributeFilter: ["hidden"]});
+    window.addEventListener("resize", queueFit);
 
-    seg(
-      $("tts-engine-seg"),
-      boot.speech_engines.map((e) => [e.label, e.id]),
-      boot.state.tts.engine,
-      (val) => {
-        boot.state.tts.engine = val;
-        refreshRuntimePill();
-        seg($("tts-engine-seg"), boot.speech_engines.map((e) => [e.label, e.id]), val, () => {});
-        initControls();
-      },
-    );
+    const [audioBoot, maybeSongBoot] = await Promise.all([
+      api.request("GET", "/boot"),
+      songApi.request("GET", "/boot").catch(() => null),
+    ]);
+    boot = audioBoot;
+    if (maybeSongBoot) {
+      songBoot = maybeSongBoot;
+      songState = maybeSongBoot.state;
+      songRuns = maybeSongBoot.runs || {};
+    }
 
-    const initControls = () => {
-      seg(
-        $("tts-engine-seg"),
-        boot.speech_engines.map((e) => [e.label, e.id]),
-        boot.state.tts.engine,
-        (val) => {
-          boot.state.tts.engine = val;
-          refreshRuntimePill();
-          initControls();
-        },
-      );
+    // Header theme & popovers
+    $("btn-theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      try { localStorage.setItem("h3_studio_theme", next); } catch { /* ignore */ }
+      applyTheme(next);
+    });
+
+    const togglePopover = (btn, panel) => {
+      const open = panel.hidden;
+      panel.hidden = !open;
+      btn.setAttribute("aria-expanded", String(open));
+      queueFit();
+    };
+    $("btn-runtime-pill").addEventListener("click", () => togglePopover($("btn-runtime-pill"), $("runtime-popover")));
+    $("btn-close-runtime").addEventListener("click", () => {
+      $("runtime-popover").hidden = true;
+      $("btn-runtime-pill").setAttribute("aria-expanded", "false");
+    });
+    $("btn-open-system").addEventListener("click", () => openSystem((msg) => toast(msg)));
+    $("btn-use-in-toggle").addEventListener("click", () => togglePopover($("btn-use-in-toggle"), $("use-in-tray")));
+
+    // Runtime popover controls
+    const renderRuntimeControls = () => {
       seg(
         $("breeze-backend-seg"),
         [
@@ -344,11 +1316,38 @@
         ],
         boot.breeze_serving.backend,
         guard(async (backend) => {
-          const updated = await api.post("/serving/breeze", {backend});
-          Object.assign(boot.breeze_serving, updated);
+          Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {backend}));
+          renderRuntimeControls();
           refreshRuntimePill();
-          initControls();
         }),
+      );
+      const comfyModels = boot.breeze_serving.comfy_models || [];
+      $("breeze-comfy-model").replaceChildren(...comfyModels.map((m) => h("option", {
+        value: m.id, selected: m.id === boot.breeze_serving.comfy_model, text: m.label,
+      })));
+      $("breeze-sleep-mode").value = boot.breeze_serving.sleep_mode || "ram";
+    };
+    renderRuntimeControls();
+    $("breeze-comfy-model").addEventListener("change", guard(async (ev) => {
+      Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {comfy_model: ev.target.value}));
+      refreshRuntimePill();
+    }));
+    $("breeze-sleep-mode").addEventListener("change", guard(async (ev) => {
+      Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {sleep_mode: ev.target.value}));
+    }));
+
+    // Speech & Voice Design engine controls
+    const renderEngineSegs = () => {
+      seg(
+        $("tts-engine-seg"),
+        boot.speech_engines.map((e) => [e.label, e.id]),
+        boot.state.tts.engine,
+        (val) => {
+          boot.state.tts.engine = val;
+          refreshTtsEngineMeta();
+          refreshRuntimePill();
+          renderEngineSegs();
+        },
       );
       seg(
         $("vd-engine-seg"),
@@ -356,84 +1355,421 @@
         boot.state.voice_design.engine,
         (val) => {
           boot.state.voice_design.engine = val;
-          initControls();
+          renderEngineSegs();
         },
       );
     };
-    initControls();
-    refreshRuntimePill();
+    renderEngineSegs();
+    refreshTtsEngineMeta();
+    refreshTtsSourceTabs();
+    refreshLanguageAndCues();
 
-    $("tr-engine").replaceChildren(...boot.asr_engines.map((e) => h("option", {value: e.id, text: e.label})));
-    $("tr-stems").replaceChildren(...boot.stem_modes.map((m) => h("option", {value: m.id, text: m.label})));
+    // Hydrate saved TTS fields
+    $("tts-instructions").value = boot.state.tts.instructions || "";
+    $("tts-text").value = boot.state.tts.text || "";
+    $("tts-guidance").value = String(boot.state.tts.guidance_scale ?? 2.5);
+    $("tts-temperature").value = String(boot.state.tts.temperature ?? 0.9);
+    $("tts-seed").value = String(boot.state.tts.seed ?? -1);
+    $("tts-align-check").checked = Boolean(boot.state.tts.align_output ?? true);
+    refreshFinetuneSummary();
+    refreshScriptStats();
 
-    const refreshTagBar = () => {
-      AudioKit.renderBreezeTagBar($("tts-tagbar"), {
-        language: $("tts-language").value,
-        onInsert: (tag, lang) => {
-          const box = $("tts-text");
-          const sep = lang === "zh" ? "" : " ";
-          box.value = (box.value.trim() + sep + tag).trim();
-          box.focus();
-        },
-      });
-    };
-    $("tts-language").addEventListener("change", refreshTagBar);
-    refreshTagBar();
+    $("btn-tts-finetune").addEventListener("click", () => {
+      const body = $("tts-finetune-body");
+      body.hidden = !body.hidden;
+      $("btn-tts-finetune").setAttribute("aria-expanded", String(!body.hidden));
+      queueFit();
+    });
+    ["tts-guidance", "tts-seed", "tts-align-check"].forEach((id) => {
+      $(id).addEventListener("change", refreshFinetuneSummary);
+    });
+    $("tts-text").addEventListener("input", refreshScriptStats);
+    $("tts-voice-select").addEventListener("change", refreshVoicePreview);
+    $("btn-jump-design").addEventListener("click", () => switchMode("voice_design"));
 
-    renderVoices(boot.voices);
-    renderSounds(boot.sounds);
+    // Voice Design trait chips
+    $("vd-trait-chips").replaceChildren(...[
+      "Warm baritone", "Bilingual EN/ZH", "Close studio mic", "Measured pace", "Subtle rasp",
+    ].map((trait) => h("button", {
+      type: "button",
+      class: "chip-btn",
+      text: `+ ${trait}`,
+      onclick: () => {
+        const box = $("vd-description");
+        const cur = box.value.trim().replace(/\.$/, "");
+        box.value = cur ? `${cur}, ${trait.toLowerCase()}.` : `${trait}.`;
+      },
+    })));
 
-    $("btn-open-voice-modal").addEventListener("click", () => {
+    // Voice & Sound Library Modal triggers
+    const openLibraryHub = (initialTab = "voices") => {
       AudioKit.openVoicePickerModal({
         apiBase: "/audio/api",
-        onSelect: (v) => { $("tts-voice-select").value = v.key; },
+        initialTab,
+        onSelect: (v) => {
+          $("tts-voice-select").value = v.key;
+          ttsSourceTab = "saved";
+          refreshTtsSourceTabs();
+          refreshVoicePreview();
+          switchMode("tts");
+        },
+        onSelectSound: (s) => {
+          setStageAudio(`/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, `${s.duration}s · Sound Library`, [], {
+            title: s.name,
+          });
+        },
+        onDesignNew: () => switchMode("voice_design"),
       });
-    });
+    };
+    $("btn-open-voice-modal").addEventListener("click", () => openLibraryHub("voices"));
+    $("btn-vd-manage-voices").addEventListener("click", () => openLibraryHub("voices"));
+    $("btn-sfx-open-library").addEventListener("click", () => openLibraryHub("sounds"));
+    $("btn-open-library-hub").addEventListener("click", () => openLibraryHub("voices"));
 
+    // Non-destructive Drama 3 Cue Adaptation Preview + Undo
     $("btn-adapt-drama3").addEventListener("click", guard(async () => {
       const raw = $("tts-text").value.trim();
-      if (!raw) return toast("Enter a Drama 3 line with [delivery cues] first.", true);
+      if (!raw) return toast("Enter a line with [delivery cues] or <whisper> tags first.", true);
       const res = await api.post("/breeze-adapt", {
         script: raw,
-        language: $("tts-language").value,
+        language: boot.state.tts.language || "en",
       });
-      const first = res.items?.[0];
-      if (first) {
-        $("tts-instructions").value = first.instructions;
-        $("tts-text").value = first.text;
-        $("tts-language").value = first.language;
-        refreshTagBar();
-        toast(`Adapted (${first.source_mode}): Voice Direction + ${first.language} tags.`);
-      }
+      const items = res.items || [];
+      if (!items.length) return;
+      pendingAdapt = {
+        instructions: items[0].instructions || $("tts-instructions").value,
+        text: items.map((it) => (items.length > 1 && it.speaker ? `${it.speaker}: ${it.text}` : it.text)).join("\n"),
+        language: items[0].language || boot.state.tts.language || "en",
+      };
+      $("adapt-preview-dir").textContent = pendingAdapt.instructions || "(No extra direction needed)";
+      $("adapt-preview-text").textContent = pendingAdapt.text;
+      $("tts-adapt-banner").hidden = false;
+      queueFit();
     }));
 
+    $("btn-accept-adapt").addEventListener("click", () => {
+      if (!pendingAdapt) return;
+      previousTtsSnap = {
+        instructions: $("tts-instructions").value,
+        text: $("tts-text").value,
+        language: boot.state.tts.language,
+      };
+      $("tts-instructions").value = pendingAdapt.instructions;
+      $("tts-text").value = pendingAdapt.text;
+      boot.state.tts.language = pendingAdapt.language;
+      pendingAdapt = null;
+      $("tts-adapt-banner").hidden = true;
+      $("btn-undo-adapt").hidden = false;
+      refreshLanguageAndCues();
+      refreshScriptStats();
+      toast("Applied Breeze-TTS-2 direction and vocal cues.");
+    });
+
+    $("btn-keep-adapt").addEventListener("click", () => {
+      pendingAdapt = null;
+      $("tts-adapt-banner").hidden = true;
+    });
+
+    $("btn-undo-adapt").addEventListener("click", () => {
+      if (!previousTtsSnap) return;
+      $("tts-instructions").value = previousTtsSnap.instructions;
+      $("tts-text").value = previousTtsSnap.text;
+      boot.state.tts.language = previousTtsSnap.language;
+      previousTtsSnap = null;
+      $("btn-undo-adapt").hidden = true;
+      refreshLanguageAndCues();
+      refreshScriptStats();
+    });
+
+    // Clone Audio Media & Upload Pickers
+    $("tts-ref-upload").addEventListener("change", guard(async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      setCloneClip(await api.post("/upload", fd, {form: true}));
+    }));
+    $("btn-tts-ref-media").addEventListener("click", () => {
+      AudioKit.openMediaClipModal({
+        kind: "audio",
+        title: "Choose Reference Voice Clip",
+        sessionTakes: boot.state.recent_takes || [],
+        onPick: setCloneClip,
+      });
+    });
+    $("btn-tts-ref-stage").addEventListener("click", () => {
+      const {a} = currentStageSlots();
+      if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
+      setCloneClip({name: a.title, path: a.audio_path, url: a.audio_url});
+    });
+    $("btn-clear-tts-ref").addEventListener("click", () => setCloneClip({name: "", path: "", url: ""}));
+    wireDropZone("tts-clone-drop", setCloneClip);
+
+    // Native Song & Music Bindings
+    const queueSongDraftSave = () => {
+      if (!songBoot || !songState || smEngineOverride === "stable_audio") return;
+      clearTimeout(smSaveTimer);
+      smSaveTimer = setTimeout(() => {
+        songApi.post("/draft", {
+          engine: songState.engine,
+          changes: {
+            description: $("sm-description").value,
+            lyrics: $("sm-lyrics").value,
+            abc: $("sm-abc").value,
+          },
+        }).then(applySongAnswer).catch(() => {});
+      }, 450);
+    };
+    ["sm-description", "sm-lyrics", "sm-abc"].forEach((id) => $(id).addEventListener("input", queueSongDraftSave));
+    $("sm-vocals").addEventListener("change", guard(async (ev) => {
+      const spec = songState?.brief?.vocals;
+      if (spec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: ev.target.value}}));
+    }));
+    $("sm-language").addEventListener("change", guard(async (ev) => {
+      const spec = songState?.brief?.language;
+      if (spec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: ev.target.value}}));
+    }));
+    $("sm-duration").addEventListener("change", guard(async (ev) => {
+      const sec = Number(ev.target.value);
+      const spec = songState?.brief?.duration;
+      if (Number.isFinite(sec) && spec && smEngineOverride !== "stable_audio") {
+        applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: sec}}));
+      }
+    }));
+    $("btn-sm-clear").addEventListener("click", guard(async () => {
+      $("sm-description").value = "";
+      $("sm-lyrics").value = "";
+      $("sm-abc").value = "";
+      if (songBoot && smEngineOverride !== "stable_audio") applySongAnswer(await songApi.post("/empty"));
+    }));
+    $("btn-sm-write").addEventListener("click", guard(async () => {
+      if (!songBoot) return;
+      await songApi.post("/draft", {engine: songState.engine, changes: {description: $("sm-description").value, lyrics: $("sm-lyrics").value}});
+      applySongAnswer(await songApi.post("/write"));
+    }));
+    $("btn-sm-write-gen").addEventListener("click", guard(async () => {
+      if (!songBoot) return;
+      await songApi.post("/draft", {engine: songState.engine, changes: {description: $("sm-description").value, lyrics: $("sm-lyrics").value}});
+      applySongAnswer(await songApi.post("/write-generate"));
+    }));
+    $("btn-sm-accept").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/accept"))));
+    $("btn-sm-keep").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/keep"))));
+    $("btn-sm-undo").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/undo"))));
+    $("tab-sm-lyrics").addEventListener("click", () => { smDraftTab = "lyrics"; renderSongMusicUI(); });
+    $("tab-sm-score").addEventListener("click", () => { smDraftTab = "score"; renderSongMusicUI(); });
+    $("sm-ref-upload").addEventListener("change", guard(async (ev) => {
+      if (!ev.target.files?.length || !songBoot) return;
+      const fd = new FormData();
+      [...ev.target.files].forEach((f) => fd.append("files", f));
+      applySongAnswer(await songApi.post("/references/upload", fd, {form: true}));
+    }));
+    $("btn-sm-ref-library").addEventListener("click", guard(async () => {
+      if (!songBoot) return;
+      const {items} = await songApi.request("GET", "/library?limit=24");
+      if (!items?.length) return toast("No images in Media library yet.", true);
+      applySongAnswer(await songApi.post("/references/library", {source: items[0].path}));
+      toast("Added image from Media library.");
+    }));
+
+    // Music Dialogue Ducking Controls
+    const refreshDuckDepth = () => {
+      $("duck-depth-badge").textContent = `Auto -${duckDepthDb} dB`;
+      seg(
+        $("duck-depth-seg"),
+        [["-4 dB", 4], ["-6 dB", 6], ["-9 dB", 9]],
+        duckDepthDb,
+        (d) => { duckDepthDb = d; refreshDuckDepth(); },
+      );
+    };
+    refreshDuckDepth();
+    $("btn-duck-pick-speech").addEventListener("click", () => {
+      AudioKit.openMediaClipModal({
+        kind: "audio",
+        title: "Choose Speech Clip",
+        sessionTakes: boot.state.recent_takes || [],
+        onPick: (c) => {
+          $("duck-speech-path").value = c.path;
+          $("duck-speech-label").textContent = c.name;
+        },
+      });
+    });
+    $("btn-duck-pick-music").addEventListener("click", () => {
+      AudioKit.openMediaClipModal({
+        kind: "audio",
+        title: "Choose Music Cue",
+        sessionTakes: boot.state.recent_takes || [],
+        onPick: (c) => {
+          $("duck-music-path").value = c.path;
+          $("duck-music-label").textContent = c.name;
+        },
+      });
+    });
+    $("duck-speech-upload").addEventListener("change", guard(async (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const fd = new FormData();
+      fd.append("file", f);
+      const up = await api.post("/upload", fd, {form: true});
+      $("duck-speech-path").value = up.path;
+      $("duck-speech-label").textContent = up.name;
+    }));
+    $("duck-music-upload").addEventListener("change", guard(async (ev) => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const fd = new FormData();
+      fd.append("file", f);
+      const up = await api.post("/upload", fd, {form: true});
+      $("duck-music-path").value = up.path;
+      $("duck-music-label").textContent = up.name;
+    }));
     $("btn-duck-mix").addEventListener("click", guard(async () => {
       const res = await api.post("/music/duck", {
         speech_path: $("duck-speech-path").value.trim(),
         music_path: $("duck-music-path").value.trim(),
+        duck_depth_db: duckDepthDb,
       });
-      toast("Mixed speech + ducked instrumental underscore.");
-      window.open(res.audio_url, "_blank");
+      if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
+      setStageAudio(res.audio_url, `Ducked -${res.duck_depth_db} dB`, [], {
+        title: `Ducked Mix (-${res.duck_depth_db} dB)`,
+        pathHint: res.audio_path,
+      });
+      renderSessionTakes();
+      toast("Mixed dialogue with ducked instrumental underscore.");
     }));
 
-    $("btn-send-to-align").addEventListener("click", () => {
-      $("al-source-path").value = $("tr-source-path").value;
-      $("al-transcript").value = $("tr-output-text").value;
+    // SFX Controls
+    const renderSfxControls = () => {
+      seg(
+        $("sfx-role-seg"),
+        [["Ambient Bed (Loop)", "bed"], ["One-Shot Cue", "cue"]],
+        boot.state.sfx.role || "cue",
+        (role) => {
+          boot.state.sfx.role = role;
+          renderSfxControls();
+        },
+      );
+      seg(
+        $("sfx-len-presets"),
+        [["4s", 4], ["8s", 8], ["16s", 16], ["30s", 30]],
+        Number($("sfx-duration").value || 8),
+        (sec) => {
+          $("sfx-duration").value = String(sec);
+          renderSfxControls();
+        },
+      );
+    };
+    renderSfxControls();
+    $("sfx-starters").replaceChildren(...[
+      ["Coastal rain", "Heavy coastal rain pattering on a tin roof, distant low harbor foghorn, crisp droplets, no music."],
+      ["Gravel footsteps", "Four unhurried footsteps crunching on wet coastal gravel, clean close stereo foley."],
+      ["Airlock latch", "Heavy steel bulkhead latch release followed by a short pneumatic pressure hiss."],
+    ].map(([lbl, prompt]) => h("button", {
+      type: "button", class: "chip-btn", text: lbl,
+      onclick: () => { $("sfx-description").value = prompt; },
+    })));
+
+    // Shared Source Clip + Transcribe & Word Align Controls
+    const renderAnalyzeControls = () => {
+      seg(
+        $("tr-stems-seg"),
+        boot.stem_modes.map((m) => [STEM_LABELS[m.id] || m.label, m.id]),
+        boot.state.transcribe.stem_separation || "off",
+        (id) => {
+          boot.state.transcribe.stem_separation = id;
+          renderAnalyzeControls();
+        },
+      );
+      $("tr-engine-cards").replaceChildren(...boot.asr_engines.map((e) => {
+        const [title, tag, desc] = ASR_ENGINE_COPY[e.id] || [e.label, "Ready", ""];
+        const active = boot.state.transcribe.engine === e.id;
+        return h("button", {
+          type: "button",
+          class: "asr-card",
+          "aria-pressed": String(active),
+          onclick: () => {
+            boot.state.transcribe.engine = e.id;
+            renderAnalyzeControls();
+            refreshRuntimePill();
+          },
+        },
+        h("div", {class: "row between", style: "width:100%"},
+          h("strong", {class: "small", text: title}),
+          h("span", {class: "small ink", text: tag}),
+        ),
+        desc ? h("span", {class: "small muted", text: desc}) : null);
+      }));
+    };
+    renderAnalyzeControls();
+
+    $("an-upload").addEventListener("change", guard(async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      const fd = new FormData();
+      fd.append("file", file);
+      setAnalyzeClip(await api.post("/upload", fd, {form: true}));
+    }));
+    $("btn-an-media").addEventListener("click", () => {
+      AudioKit.openMediaClipModal({
+        kind: "all",
+        title: "Choose Audio or Video Clip",
+        sessionTakes: boot.state.recent_takes || [],
+        onPick: setAnalyzeClip,
+      });
+    });
+    $("btn-an-stage").addEventListener("click", () => {
+      const {a} = currentStageSlots();
+      if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
+      setAnalyzeClip({name: a.title, path: a.audio_path, url: a.audio_url});
+    });
+    $("btn-an-clear").addEventListener("click", () => setAnalyzeClip({name: "", path: "", url: ""}));
+    wireDropZone("an-source-drop", setAnalyzeClip);
+
+    // Word Timing Nudges & Exports
+    $("btn-nudge-start-minus").addEventListener("click", () => nudgeSelectedWord("start", -0.02));
+    $("btn-nudge-start-plus").addEventListener("click", () => nudgeSelectedWord("start", 0.02));
+    $("btn-nudge-end-minus").addEventListener("click", () => nudgeSelectedWord("end", -0.02));
+    $("btn-nudge-end-plus").addEventListener("click", () => nudgeSelectedWord("end", 0.02));
+
+    $("btn-send-to-align").addEventListener("click", () => switchMode("align"));
+    $("btn-stage-to-align").addEventListener("click", () => {
+      const {a} = currentStageSlots();
+      if (a && a.audio_path) setAnalyzeClip({name: a.title, path: a.audio_path, url: a.audio_url});
+      if (!$("an-transcript-box").value && $("tts-text").value) {
+        $("an-transcript-box").value = $("tts-text").value;
+      }
       switchMode("align");
     });
+    $("btn-stage-to-music").addEventListener("click", () => {
+      const {a} = currentStageSlots();
+      if (a && a.audio_path) {
+        $("duck-speech-path").value = a.audio_path;
+        $("duck-speech-label").textContent = a.title;
+      }
+      switchMode("music");
+    });
 
-    $("btn-dl-tr-srt").addEventListener("click", () => downloadText("transcript.srt", lastTranscriptExport.srt));
-    $("btn-dl-tr-vtt").addEventListener("click", () => downloadText("transcript.vtt", lastTranscriptExport.vtt));
-    $("btn-dl-al-vtt").addEventListener("click", () => downloadText("aligned_words.vtt", lastAlignExport.vtt));
-    $("btn-dl-al-srt").addEventListener("click", () => downloadText("aligned.srt", lastAlignExport.srt));
-    $("btn-dl-al-json").addEventListener("click", () => downloadText("aligned_words.json", lastAlignExport.json, "application/json"));
+    $("btn-export-srt").addEventListener("click", () => {
+      downloadText("captions.srt", activeMode === "align" ? (lastAlignExport.srt || lastTranscriptExport.srt) : (lastTranscriptExport.srt || lastAlignExport.srt));
+    });
+    $("btn-export-vtt").addEventListener("click", () => {
+      downloadText("captions.vtt", activeMode === "align" ? (lastAlignExport.vtt || lastTranscriptExport.vtt) : (lastTranscriptExport.vtt || lastAlignExport.vtt));
+    });
+    $("btn-export-json").addEventListener("click", () => {
+      downloadText("aligned_words.json", lastAlignExport.json, "application/json");
+    });
 
-    wireUpload("tts-ref-upload", "tts-ref-path");
-    wireUpload("tr-upload", "tr-source-path");
-    wireUpload("al-upload", "al-source-path");
+    // Global Run, Interrupt, Cross-Workspace Links & Ctrl+Enter
+    renderVoices(boot.voices);
+    renderSounds(boot.sounds);
 
     $("btn-primary").addEventListener("click", runPrimary);
     $("btn-interrupt").addEventListener("click", guard(async () => {
+      if ((activeMode === "song" || activeMode === "music") && songBoot && smEngineOverride !== "stable_audio") {
+        const ans = await songApi.post("/interrupt");
+        if (ans.message) toast(ans.message);
+        applySongAnswer(ans);
+        return;
+      }
       const res = await api.post("/interrupt", {kind: activeMode});
       toast(res.message);
     }));
@@ -441,9 +1777,12 @@
     document.querySelectorAll("[data-open-task]").forEach((btn) => {
       btn.addEventListener("click", () => openStudio(btn.getAttribute("data-open-task")));
     });
+    document.querySelectorAll("[data-open-video]").forEach((btn) => {
+      btn.addEventListener("click", () => openStudio("Video", btn.getAttribute("data-open-video")));
+    });
 
     document.addEventListener("keydown", (ev) => {
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && !$("btn-primary").hidden) {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter" && !ev.repeat) {
         ev.preventDefault();
         runPrimary();
       }

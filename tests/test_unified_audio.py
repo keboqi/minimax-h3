@@ -194,17 +194,33 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             index_res = client.get("/audio/")
             self.assertEqual(index_res.status_code, 200)
             self.assertIn("Audio Studio", index_res.text)
+            # Single-header unified shell: no nested /song/ iframe or leaked backend paths/venvs
+            self.assertNotIn("<iframe", index_res.text)
+            self.assertNotIn("h3_app/audio", index_res.text)
+            self.assertNotIn("-venv", index_res.text)
+            self.assertNotIn(".h3-workspace", index_res.text)
+            for required_id in (
+                "runtime-popover",
+                "tts-adapt-banner",
+                "sm-duck-box",
+                "al-word-inspector",
+                "use-in-tray",
+                "stage-empty",
+            ):
+                self.assertIn(required_id, index_res.text)
 
             kit_res = client.get("/page-common/audio_kit.js")
             self.assertEqual(kit_res.status_code, 200)
             self.assertIn("H3AudioKit", kit_res.text)
+            self.assertIn("openMediaClipModal", kit_res.text)
+            self.assertIn("bindWaveformBars", kit_res.text)
 
             boot = client.get("/audio/api/boot").json()
             self.assertEqual(boot["modes"][0], "tts")
             self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
 
             sample_wav = root / "sample_voice.wav"
-            audio_pcm.write_wav(np.linspace(-0.2, 0.2, 4800, dtype=np.float32), 24000, sample_wav)
+            audio_pcm.write_wav(np.linspace(-0.2, 0.2, 24000, dtype=np.float32), 24000, sample_wav)
             sliced = audio_pcm.read_wav_slice(sample_wav, 0.0, 0.1, target_rate=24000)
             self.assertEqual(len(sliced), 2400)
 
@@ -227,8 +243,42 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 files={"file": ("clip.wav", sample_wav.read_bytes(), "audio/wav")},
             )
             self.assertEqual(upload_res.status_code, 200)
-            stream_res = client.get(upload_res.json()["url"])
+            uploaded = upload_res.json()
+            stream_res = client.get(uploaded["url"])
             self.assertEqual(stream_res.status_code, 200)
+
+            # Media clip listing returns uploaded & output clips without raw path entry
+            media_res = client.get("/audio/api/media?kind=audio")
+            self.assertEqual(media_res.status_code, 200)
+            self.assertTrue(any(item["path"] == uploaded["path"] for item in media_res.json()["items"]))
+
+            # Speaker-turn voice slicing from an uploaded clip
+            slice_voice_res = client.post("/audio/api/voices/save", json={
+                "name": "Speaker 1 Turn",
+                "audio_path": uploaded["path"],
+                "start": 0.1,
+                "end": 0.8,
+                "transcript": "Sliced turn words.",
+                "group": "Cast",
+            })
+            self.assertEqual(slice_voice_res.status_code, 200)
+            self.assertEqual(len(audio_library.list_voices(runtime)), 2)
+
+            # Session take A/B tracking and cleanup
+            owner_id = next(iter(p.name for p in (root / "pages").iterdir()))
+            takes_a = state.record_take(
+                owner_id, kind="tts", title="Take 1", meta="Breeze-TTS-2", audio_path=sample_wav, duration_seconds=1.0,
+            )
+            takes_b = state.record_take(
+                owner_id, kind="tts", title="Take 2", meta="Drama 3", audio_path=uploaded["path"], duration_seconds=1.0,
+            )
+            self.assertEqual(len(takes_b), 2)
+            boot_after = client.get("/audio/api/boot").json()
+            self.assertEqual(boot_after["state"]["ui"]["take_a"], takes_b[0]["id"])
+            self.assertEqual(boot_after["state"]["ui"]["take_b"], takes_a[0]["id"])
+            del_take = client.post("/audio/api/takes/delete", json={"id": takes_b[0]["id"]})
+            self.assertEqual(del_take.status_code, 200)
+            self.assertEqual(len(del_take.json()["recent_takes"]), 1)
 
             adapt_res = client.post(
                 "/audio/api/breeze-adapt",
@@ -236,6 +286,21 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             )
             self.assertEqual(adapt_res.status_code, 200)
             self.assertIn("(sighs)", adapt_res.json()["items"][0]["text"])
+
+            # Live word-boundary nudge reformatting endpoint
+            fmt_res = client.post("/audio/api/align/format", json={
+                "lines": [{
+                    "speaker": "Speaker 1",
+                    "text": "Signal locked",
+                    "words": [
+                        {"text": "Signal", "start": 1.02, "end": 1.48},
+                        {"text": "locked", "start": 1.53, "end": 2.18},
+                    ],
+                }],
+            })
+            self.assertEqual(fmt_res.status_code, 200)
+            self.assertIn("<00:00:01.530><c> locked</c>", fmt_res.json()["vtt"])
+            self.assertIn("00:00:01,020 --> 00:00:02,180", fmt_res.json()["srt"])
 
             vtt = audio_align.format_vtt([{
                 "text": "Signal locked",

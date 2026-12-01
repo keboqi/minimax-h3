@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, DEFAULT_OPENAI_PROMPT_MODEL, DEFAULT_PROMPT_WRITER_BACKEND
 from h3_app.drama3.phonemes import strip_notes
 from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
-from h3_app.llm import gemma, repair_json
+from h3_app.llm import gemma, repair_json, strip_code_fence
 from h3_app.prompt_writers import common
 
 from .breeze_tags import (
@@ -343,7 +343,10 @@ def adapt_drama3_lines_for_breeze(
                 json_output=True,
             )
             if reply and not str(status).startswith("Prompt enhancement failed"):
-                repaired = repair_json(reply)
+                try:
+                    repaired = json.loads(strip_code_fence(reply))
+                except ValueError:
+                    repaired = repair_json(reply)
                 raw_list = repaired.get("items") if isinstance(repaired, dict) else repaired
                 if isinstance(raw_list, list):
                     for row in raw_list:

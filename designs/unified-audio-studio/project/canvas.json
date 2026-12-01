@@ -14,8 +14,8 @@
       "x": 0,
       "y": 0,
       "w": 1440,
-      "h": 1060,
-      "title": "01 · Speech (TTS) & Voice Design Studio",
+      "h": 1080,
+      "title": "01 · Speech (TTS) & Voice Design",
       "expand": "fill",
       "is_interactive": true
     },
@@ -23,8 +23,8 @@
       "x": 1520,
       "y": 0,
       "w": 1440,
-      "h": 1040,
-      "title": "02 · Song, Music & Sound Effects Studio",
+      "h": 1080,
+      "title": "02 · Native Song, Music & Sound Effects",
       "expand": "fill",
       "is_interactive": true
     },
@@ -32,8 +32,8 @@
       "x": 3040,
       "y": 0,
       "w": 1440,
-      "h": 1020,
-      "title": "03 · Transcribe, Diarize & Word-Level Align",
+      "h": 1040,
+      "title": "03 · Transcribe, Diarize & Word Align",
       "expand": "fill",
       "is_interactive": true
     },
@@ -41,8 +41,8 @@
       "x": 4560,
       "y": 0,
       "w": 1440,
-      "h": 1000,
-      "title": "04 · Cross-Page Audio Reuse & Omni Serving",
+      "h": 1020,
+      "title": "04 · Voice & Sound Library, Runtime Popover & Handoff",
       "expand": "fill",
       "is_interactive": true
     },
@@ -51,7 +51,7 @@
       "y": 0,
       "w": 390,
       "h": 844,
-      "title": "05 · Mobile Unified Audio Studio",
+      "title": "05 · Mobile Audio Studio",
       "is_interactive": true
     }
   },
@@ -66,7 +66,7 @@
     "hdr_audio_studio": {
       "x": 0,
       "y": -260,
-      "text": "Prism Studio — Unified Audio Workspace & Breeze-TTS-2",
+      "text": "Audio Studio — Creator-First Unified UX Refinement",
       "kind": "title1",
       "maxW": 6470
     }
