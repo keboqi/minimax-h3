@@ -1000,6 +1000,9 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @guarded
     def start_sfx(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
+        take_kind = body.get("take_kind")
+        if take_kind not in ("song", "music"):
+            take_kind = "sfx"
         if pages.active_run(owner, "sfx") is not None:
             raise H3Error("Sound effect generation is already running.")
         run = AudioRun(owner, "sfx", status="Queued sound generation…")
@@ -1024,7 +1027,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     if t.audio_path is not None:
                         recent = pages.record_take(
                             owner,
-                            kind="sfx",
+                            kind=take_kind,
                             title=f"{(desc[:26].strip() or 'Sound Effect')} · v{idx + 1}",
                             meta="Ambient Bed" if t.role == "bed" else "One-Shot Cue",
                             audio_path=t.audio_path,

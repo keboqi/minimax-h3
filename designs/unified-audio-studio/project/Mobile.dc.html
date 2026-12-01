@@ -51,34 +51,6 @@
       </sc-for>
     </nav>
 
-    <!-- Compact Dark Waveform & A/B Player Card -->
-    <section aria-label="Your takes" style="display: flex; flex-direction: column; gap: 10px; padding: 13px; border-radius: 12px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; color: #eaf2ee;">
-      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-        <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
-          <button type="button" aria-label="Play active take" style="width: 44px; height: 44px; flex: 0 0 auto; border: 0; border-radius: 999px; background: #66d8bb; color: #07241d; display: inline-flex; align-items: center; justify-content: center;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>
-          </button>
-          <div style="display: flex; flex-direction: column; min-width: 0;">
-            <strong style="font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{stageTitle}}</strong>
-            <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9fb8ad;">{{stageSub}}</span>
-          </div>
-        </div>
-        <button type="button" onClick="{{swapTake}}" style="min-height: 44px; padding: 0 12px; border: 1px solid #263c35; border-radius: 9px; background: #13201c; color: #8ee6cf; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 700;">{{takeSlotLabel}}</button>
-      </div>
-
-      <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); align-items: center; gap: 3px; height: 34px;">
-        <sc-for list="{{wave}}" as="wb" hint-placeholder-count="24">
-          <span style="height: {{wb.h}}; border-radius: 2px; background: {{wb.c}};"></span>
-        </sc-for>
-      </div>
-
-      <div style="display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 9px; border-radius: 8px; background: #111c19; border: 1px solid #243831; font-size: 12.5px;">
-        <span style="color: #b8f2e3;">signal faded in 1998.</span>
-        <span style="padding: 0 6px; border-radius: 4px; background: #66d8bb; color: #07241d; font-weight: 700;">(sighs)</span>
-        <span style="color: #9fb8ad;">Yet every solstice…</span>
-      </div>
-    </section>
-
     <!-- Creator-First Mobile Composer Card (≥44px controls, zero code paths) -->
     <section aria-label="Voice and script controls" style="display: flex; flex-direction: column; gap: 11px; padding: 14px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}};">
       <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid {{t.dash}}; border-radius: 10px; background: {{t.raised}};">
@@ -89,30 +61,69 @@
         <a href="SharedAudioReuse.dc.html" style="min-height: 44px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.ink}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center;">Change</a>
       </div>
 
+      <sc-if value="{{isSpeech}}" hint-placeholder-val="{{true}}">
       <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600; color: {{t.text}};">
         <span>Voice direction</span>
         <input type="text" value="Quiet urgency, warm presence, unhurried pace" style="min-height: 44px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px;">
       </label>
-
-      <!-- Tap-to-insert vocal cues (≥44px touch targets) -->
-      <div style="display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;">
-        <sc-for list="{{mobileCues}}" as="mc" hint-placeholder-count="4">
-          <button type="button" onClick="{{mc.tap}}" style="flex: 0 0 auto; min-height: 44px; padding: 0 12px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.raised}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12.5px; font-weight: 600;">{{mc.tag}}</button>
-        </sc-for>
-      </div>
+      </sc-if>
 
       <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600; color: {{t.text}};">
-        <span>{{promptLabel}}</span>
-        <textarea rows="3" value="{{mobileScript}}" onInput="{{onScriptInput}}" style="padding: 10px 11px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45;"></textarea>
+        <span style="font-size: 19px; line-height: 1.25;">{{promptLabel}}</span>
+        <textarea rows="4" placeholder="{{promptHint}}" value="{{mobileScript}}" onInput="{{onScriptInput}}" style="padding: 10px 11px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45;"></textarea>
       </label>
+
+      <sc-if value="{{isSpeech}}" hint-placeholder-val="{{true}}">
+        <!-- Append vocal cues to the speech draft -->
+        <div style="display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;">
+          <sc-for list="{{mobileCues}}" as="mc" hint-placeholder-count="4">
+            <button type="button" onClick="{{mc.tap}}" style="flex: 0 0 auto; min-height: 44px; padding: 0 12px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.raised}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12.5px; font-weight: 600;">{{mc.tag}}</button>
+          </sc-for>
+        </div>
+      </sc-if>
 
       <button type="button" style="min-height: 48px; width: 100%; border: 1px solid {{t.accent}}; border-radius: 10px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 15px; font-weight: 700;">{{ctaLabel}}</button>
 
-      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
-        <a href="SharedAudioReuse.dc.html" style="min-height: 44px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">Use in ▾</a>
-        <a href="TranscribeAndAlign.dc.html" style="min-height: 44px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center;">Word Align →</a>
-      </div>
     </section>
+
+    <sc-if value="{{isSpeech}}" hint-placeholder-val="{{true}}">
+      <!-- Compact Dark Waveform & A/B Player Card -->
+      <h2 style="margin: 4px 0 0; font-size: 18px; line-height: 1.25;">Compare speech takes</h2>
+      <section aria-label="Your takes" style="display: flex; flex-direction: column; gap: 10px; padding: 13px; border-radius: 12px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; color: #eaf2ee;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+            <button type="button" aria-label="Play active take" style="width: 44px; height: 44px; flex: 0 0 auto; border: 0; border-radius: 999px; background: #66d8bb; color: #07241d; display: inline-flex; align-items: center; justify-content: center;">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>
+            </button>
+            <div style="display: flex; flex-direction: column; min-width: 0;">
+              <strong style="font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{stageTitle}}</strong>
+              <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9fb8ad;">{{stageSub}}</span>
+            </div>
+          </div>
+          <div role="group" aria-label="Compare takes" style="display: flex; flex: 0 0 auto; gap: 4px;">
+            <sc-for list="{{takeOptions}}" as="take" hint-placeholder-count="2">
+              <button type="button" onClick="{{take.pick}}" aria-pressed="{{take.pressed}}" aria-label="Take {{take.slot}}" style="width: 44px; min-height: 44px; border: 1px solid #365747; border-radius: 8px; background: {{take.bg}}; color: {{take.color}}; font-size: 14px; font-weight: 700;">{{take.slot}}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); align-items: center; gap: 3px; height: 34px;">
+          <sc-for list="{{wave}}" as="wb" hint-placeholder-count="24">
+            <span style="height: {{wb.h}}; border-radius: 2px; background: {{wb.c}};"></span>
+          </sc-for>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; gap: 5px; padding: 7px 9px; border-radius: 8px; background: #111c19; border: 1px solid #243831; font-size: 12.5px;">
+          <span style="color: #b8f2e3;">signal faded in 1998.</span>
+          <span style="padding: 0 6px; border-radius: 4px; background: #66d8bb; color: #07241d; font-weight: 700;">(sighs)</span>
+          <span style="color: #9fb8ad;">Yet every solstice…</span>
+        </div>
+      </section>
+      <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+        <a href="SharedAudioReuse.dc.html" style="min-height: 44px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">Use take in…</a>
+        <a href="TranscribeAndAlign.dc.html" style="min-height: 44px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center;">Align words</a>
+      </div>
+    </sc-if>
 
   </main>
 </div>
@@ -126,7 +137,9 @@ class Component extends DCLogic {
       themeOverride: null,
       mode: 'tts',
       takeSlot: 'A',
-      script: 'We thought the signal faded in 1998. (sighs) Yet every winter solstice, channel four wakes up.'
+      drafts: {
+        tts: 'We thought the signal faded in 1998. (sighs) Yet every winter solstice, channel four wakes up.'
+      }
     };
   }
 
@@ -149,28 +162,40 @@ class Component extends DCLogic {
     const dark = (this.state.themeOverride || this.props.theme || 'light') === 'dark';
     const t = this.getTokens(dark);
     const modes = [
-      { id: 'tts', label: 'TTS', chip: 'Breeze-TTS-2', cta: 'Synthesize', slotHead: 'Who speaks', slotVal: 'Clara Lin · Documentary Alto', prompt: 'Script' },
-      { id: 'design', label: 'Voice Design', chip: 'Breeze-TTS-2', cta: 'Audition Voices', slotHead: 'Target group', slotVal: 'Narrators & Hosts', prompt: 'Describe the voice' },
-      { id: 'song', label: 'Song', chip: 'Music 3', cta: 'Generate Song', slotHead: 'Who sings', slotVal: 'Female lead · 90s max', prompt: 'Song idea & lyrics' },
-      { id: 'music', label: 'Music', chip: 'Music 3 · Ducking', cta: 'Generate Music', slotHead: 'Duck beneath', slotVal: 'Clara Lin · Take 3 (-6 dB)', prompt: 'Underscore mood' },
-      { id: 'sfx', label: 'SFX', chip: 'Stable Audio 3', cta: 'Generate SFX', slotHead: 'Made for', slotVal: 'Ambient Bed · 24s loop', prompt: 'Describe the sound' },
-      { id: 'transcribe', label: 'Transcribe', chip: 'MOSS Diarize', cta: 'Transcribe', slotHead: 'Source clip', slotVal: 'episode04_harbor.mp4', prompt: 'Notes / glossary' },
-      { id: 'align', label: 'Word Align', chip: '24 fps Sync', cta: 'Align Words', slotHead: 'Source clip', slotVal: 'Clara Lin · Take 3', prompt: 'Reference transcript' }
+      { id: 'tts', label: 'Text to speech', chip: 'Breeze-TTS-2', cta: 'Synthesize', slotHead: 'Voice', slotVal: 'Clara Lin · Documentary Alto', prompt: 'Script', hint: 'Enter the words to speak' },
+      { id: 'design', label: 'Voice Design', chip: 'Breeze-TTS-2', cta: 'Audition Voices', slotHead: 'Target group', slotVal: 'Narrators & Hosts', prompt: 'Describe the voice', hint: 'Describe tone, accent, and pace' },
+      { id: 'song', label: 'Song', chip: 'Music 3', cta: 'Generate Song', slotHead: 'Who sings', slotVal: 'Female lead · 90s max', prompt: 'Song idea & lyrics', hint: 'Describe the arrangement and add lyrics' },
+      { id: 'music', label: 'Music', chip: 'Music 3 · Ducking', cta: 'Generate Music', slotHead: 'Duck beneath', slotVal: 'Clara Lin · Take 3 (-6 dB)', prompt: 'Underscore mood', hint: 'Describe the mood and instrumentation' },
+      { id: 'sfx', label: 'SFX', chip: 'Stable Audio 3', cta: 'Generate SFX', slotHead: 'Made for', slotVal: 'Ambient Bed · 24s loop', prompt: 'Describe the sound', hint: 'Describe the sound and how it changes over time' },
+      { id: 'transcribe', label: 'Transcribe', chip: 'MOSS Diarize', cta: 'Transcribe', slotHead: 'Source clip', slotVal: 'episode04_harbor.mp4', prompt: 'Notes / glossary', hint: 'Add names or terms the transcription should recognize' },
+      { id: 'align', label: 'Word Align', chip: '24 fps Sync', cta: 'Align Words', slotHead: 'Source clip', slotVal: 'Clara Lin · Take 3', prompt: 'Reference transcript', hint: 'Paste the transcript to align' }
     ];
     const cur = modes.find((m) => m.id === this.state.mode) || modes[0];
     const heights = [20, 38, 56, 74, 60, 42, 68, 86, 62, 46, 30, 52, 76, 82, 58, 44, 64, 72, 50, 36, 48, 60, 34, 20];
     const isA = this.state.takeSlot === 'A';
+    const draft = this.state.drafts[cur.id] ?? '';
+    const updateDraft = (value) => this.setState({ drafts: { ...this.state.drafts, [cur.id]: value } });
 
     return {
       t,
       activeEngineChip: cur.chip,
       stageTitle: isA ? 'Clara Lin · Quiet Urgency' : 'Clara Lin · Drama 3 Compare',
       stageSub: isA ? '00:03.4 / 00:09.2 · Word-synced' : '00:03.4 / 00:09.5 · Word-synced',
-      takeSlotLabel: isA ? 'Take A' : 'Take B',
-      swapTake: () => this.setState({ takeSlot: isA ? 'B' : 'A' }),
+      isSpeech: cur.id === 'tts',
+      takeOptions: ['A', 'B'].map((slot) => {
+        const active = slot === this.state.takeSlot;
+        return {
+          slot,
+          pressed: active ? 'true' : 'false',
+          bg: active ? '#66d8bb' : '#13201c',
+          color: active ? '#07241d' : '#eaf2ee',
+          pick: () => this.setState({ takeSlot: slot })
+        };
+      }),
       slotHeading: cur.slotHead,
       slotValue: cur.slotVal,
       promptLabel: cur.prompt,
+      promptHint: cur.hint,
       ctaLabel: cur.cta,
       toggleTheme: () => this.setState({ themeOverride: dark ? 'light' : 'dark' }),
       mobileModes: modes.map((m) => {
@@ -187,10 +212,10 @@ class Component extends DCLogic {
       }),
       mobileCues: ['(sighs)', '(whispers)', '(laughs)', '(pause)'].map((tag) => ({
         tag,
-        tap: () => this.setState({ script: (this.state.script.trim() + ' ' + tag).trim() })
+        tap: () => updateDraft((draft.trim() + ' ' + tag).trim())
       })),
-      mobileScript: this.state.script,
-      onScriptInput: (e) => this.setState({ script: e && e.target ? e.target.value : this.state.script }),
+      mobileScript: draft,
+      onScriptInput: (e) => updateDraft(e && e.target ? e.target.value : draft),
       wave: heights.map((pct, i) => ({
         h: Math.round((pct / 100) * 30) + 'px',
         c: i < 10 ? '#66d8bb' : '#2b473e'

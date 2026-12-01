@@ -7,7 +7,7 @@
   const songApi = createClient("/song/api");
 
   const MODE_OPTIONS = [
-    ["TTS", "tts"],
+    ["Text to speech", "tts"],
     ["Voice Design", "voice_design"],
     ["Song", "song"],
     ["Music", "music"],
@@ -29,7 +29,7 @@
   const EMPTY_STAGE_COPY = {
     tts: [
       "No speech takes yet",
-      "Choose a voice on the left, enter or paste lines below, and press Synthesize to audition and compare takes here.",
+      "Choose a voice, enter a script, then select Synthesize. Your takes will appear here.",
     ],
     voice_design: [
       "No voice auditions yet",
@@ -99,6 +99,9 @@
   let smEngineOverride = null; // "stable_audio" when using Stable Audio 3 inside Song/Music
   let smDraftTab = "lyrics";
   let smSaveTimer = null;
+  let songWriterDraftKey = null;
+  const songDrafts = new Map();
+  const songDraftFields = {description: "sm-description", lyrics: "sm-lyrics", abc: "sm-abc"};
 
   let activeMode = "tts";
   let ttsSourceTab = "saved";
@@ -112,6 +115,7 @@
   let activeSlot = "A";
   let unbindSync = null;
   let unbindWave = null;
+  const stageByMode = new Map();
 
   // Stem solo state for Transcribe results
   let transcribeStems = {vocals: "", background: "", full: ""};
@@ -122,6 +126,7 @@
   let selectedWordRef = null; // {lineIdx, wordIdx}
   let lastTranscriptExport = {srt: "", vtt: ""};
   let lastAlignExport = {srt: "", vtt: "", json: ""};
+  const analysisDrafts = {transcribe: "", align: ""};
 
   // Theme & iframe height sync ------------------------------------------------
   const applyTheme = () => {
@@ -182,7 +187,7 @@
     if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
       return songDisplayTakes();
     }
-    return boot?.state?.recent_takes || [];
+    return (boot?.state?.recent_takes || []).filter((take) => take.kind === activeMode);
   };
 
   const currentStageSlots = () => {
@@ -198,6 +203,7 @@
         title: `Take ${tk.number}`,
         meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
         audio_url: tk.url,
+        audio_path: tk.path,
         seed: tk.seed,
         words: [],
       });
@@ -209,32 +215,49 @@
     return {a, b};
   };
 
-  const setStageAudio = (url, label, words = [], {title = "Active Take", pathHint = "", selectedWordIndex = -1} = {}) => {
+  const selectedStageTake = () => {
+    const {a, b} = currentStageSlots();
+    return activeSlot === "B" && b ? b : a;
+  };
+
+  const setStageAudio = (url, label, words = [], {title = "Active Take", pathHint = "", selectedWordIndex = -1, mode = activeMode} = {}) => {
+    stageByMode.set(mode, {url, label, words, title, pathHint, selectedWordIndex});
+    if (mode !== activeMode) return;
     const emptyEl = $("stage-empty");
     const loadedEl = $("stage-loaded");
     const audioEl = $("stage-audio");
-    if (!url && (!words || !words.length)) {
+    const empty = !url && !words?.length;
+    if (unbindWave) unbindWave();
+    if (unbindSync) unbindSync();
+    unbindWave = unbindSync = null;
+    if (url) {
+      if (audioEl.src !== new URL(url, location.href).href) audioEl.src = url;
+    } else if (audioEl.hasAttribute("src")) {
+      audioEl.removeAttribute("src");
+      audioEl.load();
+    }
+    audioEl.hidden = !url;
+    $("stage-actions").hidden = empty;
+    if (empty) {
       const [emptyTitle, emptySub] = EMPTY_STAGE_COPY[activeMode] || EMPTY_STAGE_COPY.tts;
       $("stage-empty-title").textContent = emptyTitle;
       $("stage-empty-sub").textContent = emptySub;
       emptyEl.hidden = false;
       loadedEl.hidden = true;
+      $("use-in-tray").hidden = true;
+      $("btn-use-in-toggle").setAttribute("aria-expanded", "false");
       return;
     }
     emptyEl.hidden = true;
     loadedEl.hidden = false;
     $("stage-track-title").textContent = title || "Active Take";
     $("stage-meta").textContent = label || "Ready";
-    if (url && audioEl.src !== new URL(url, location.href).href) {
-      audioEl.src = url;
-    }
-    if (pathHint && !$("duck-speech-path").value) {
+    if (mode === "tts" && pathHint && !$("duck-speech-path").value) {
       $("duck-speech-path").value = pathHint;
       $("duck-speech-label").textContent = title || pathHint.split(/[\\/]/).pop();
     }
-    if (unbindWave) unbindWave();
-    unbindWave = AudioKit.bindWaveformBars($("stage-wave"), audioEl, title + label);
-    if (unbindSync) unbindSync();
+    $("stage-wave").hidden = !url;
+    if (url) unbindWave = AudioKit.bindWaveformBars($("stage-wave"), audioEl, title + label);
     unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, words, {
       selectedIndex: selectedWordIndex,
       onWordClick: (_w, flatIdx) => selectWordByFlatIndex(flatIdx),
@@ -249,14 +272,14 @@
     const abSeg = $("ab-slot-seg");
 
     $("stage-summary").textContent = takes.length
-      ? `${takes.length} take${takes.length === 1 ? "" : "s"} · Click to play A or compare B`
-      : "No takes in this session yet";
+      ? `${takes.length} take${takes.length === 1 ? "" : "s"}`
+      : "";
 
     if (a && b) {
       abSeg.hidden = false;
       seg(
         abSeg,
-        [[`A · ${a.title.slice(0, 18)}`, "A"], [`B · ${b.title.slice(0, 18)}`, "B"]],
+        [["A", "A"], ["B", "B"]],
         activeSlot,
         (picked) => {
           activeSlot = picked;
@@ -270,6 +293,11 @@
           renderSessionTakes();
         },
       );
+      [a, b].forEach((take, index) => {
+        const label = `Take ${index === 0 ? "A" : "B"} · ${take.title}`;
+        abSeg.children[index].setAttribute("aria-label", label);
+        abSeg.children[index].title = label;
+      });
     } else {
       abSeg.hidden = true;
       activeSlot = "A";
@@ -295,7 +323,7 @@
             h("button", {
               type: "button",
               class: "btn compact",
-              text: "Play A",
+              text: "Set A",
               onclick: guard(async () => {
                 activeSlot = "A";
                 if (tk.songIndex !== undefined && songState) {
@@ -313,6 +341,7 @@
               type: "button",
               class: "btn compact",
               text: "Set B",
+              disabled: Boolean(isA),
               onclick: guard(async () => {
                 activeSlot = "B";
                 if (tk.songIndex !== undefined && songState) {
@@ -1057,11 +1086,19 @@
   };
 
   // Native Song & Music Integration (/song/api + Stable Audio 3) --------------
-  const applySongAnswer = (ans) => {
+  const songDraftKey = (mode = activeMode, engine = smEngineOverride || songState?.engine || "stable_audio") =>
+    `${mode}:${engine}`;
+
+  const readSongDraft = () => Object.fromEntries(
+    Object.entries(songDraftFields).map(([key, id]) => [key, $(id).value]),
+  );
+
+  const applySongAnswer = (ans, draftKey) => {
     if (!ans) return;
     if (ans.state) songState = ans.state;
     if (ans.runs) songRuns = ans.runs;
-    renderSongMusicUI();
+    if (draftKey && ans.state?.draft) songDrafts.set(draftKey, ans.state.draft);
+    if (activeMode === "song" || activeMode === "music") renderSongMusicUI();
     if (Object.values(songRuns).some((r) => r?.active)) pollSongRuns();
   };
 
@@ -1073,7 +1110,9 @@
       while (true) {
         await new Promise((r) => setTimeout(r, 1000));
         const ans = await songApi.request("GET", "/run?state=true");
-        applySongAnswer(ans);
+        const writer = songRuns.write;
+        applySongAnswer(ans, writer?.active && !ans.runs?.write?.active && !ans.runs?.write?.suggestion
+          ? songWriterDraftKey : undefined);
         const activeRun = Object.values(songRuns).find((r) => r?.active);
         if (activeRun) {
           banner.hidden = false;
@@ -1115,6 +1154,17 @@
         ]
       : [["Stable Audio 3", "stable_audio"]];
     const currentEngine = isStable ? "stable_audio" : (songState?.engine || "music");
+    const draftKey = songDraftKey(activeMode, currentEngine);
+    if (!songDrafts.has(draftKey)) {
+      const savedMode = songState?.brief?.use?.value === "Background music" ? "music" : "song";
+      songDrafts.set(draftKey, !isStable && savedMode === activeMode ? songState?.draft || {} : {});
+    }
+    const draft = songDrafts.get(draftKey);
+    for (const [key, id] of Object.entries(songDraftFields)) {
+      const field = $(id);
+      const value = draft[key] || "";
+      if (field.value !== value) field.value = value;
+    }
 
     seg($("sm-engine-seg"), engineChoices, currentEngine, guard(async (picked) => {
       if (picked === "stable_audio") {
@@ -1149,16 +1199,6 @@
     $("sm-engine-desc").textContent = engMeta?.description || "Studio vocals, structured arrangements, and instrumental underscores.";
     $("sm-readiness-note").textContent = songState.readiness?.message || "";
 
-    if (document.activeElement !== $("sm-description")) {
-      $("sm-description").value = songState.draft?.description || "";
-    }
-    if (document.activeElement !== $("sm-lyrics")) {
-      $("sm-lyrics").value = songState.draft?.lyrics || "";
-    }
-    if (document.activeElement !== $("sm-abc")) {
-      $("sm-abc").value = songState.draft?.abc || "";
-    }
-
     // Starters
     const starters = songBoot.starters?.[songState.engine] || [];
     $("sm-starters").replaceChildren(...starters.map((idea) => h("button", {
@@ -1167,7 +1207,9 @@
       text: idea,
       onclick: guard(async () => {
         $("sm-description").value = idea;
-        applySongAnswer(await songApi.post("/draft", {engine: songState.engine, changes: {description: idea}}));
+        const changes = readSongDraft();
+        songDrafts.set(songDraftKey(), changes);
+        applySongAnswer(await songApi.post("/draft", {engine: songState.engine, changes}));
       }),
     })));
 
@@ -1228,8 +1270,9 @@
     $("sm-lyrics-pane").hidden = smDraftTab !== "lyrics";
     $("sm-score-pane").hidden = smDraftTab !== "score";
 
-    $("btn-sm-undo").hidden = !songState.undo;
-    const suggestion = songRuns.write?.suggestion;
+    const ownsWriterDraft = !songWriterDraftKey || songWriterDraftKey === draftKey;
+    $("btn-sm-undo").hidden = !songState.undo || !ownsWriterDraft;
+    const suggestion = ownsWriterDraft ? songRuns.write?.suggestion : null;
     $("sm-suggestion-banner").hidden = !suggestion;
     if (suggestion) {
       $("sm-suggestion-preview").textContent = `${suggestion.description || ""}\n\n${suggestion.lyrics || ""}`.trim();
@@ -1425,11 +1468,23 @@
 
   // Mode Switching (Single 7-Pill Header, Zero Iframes) -----------------------
   const switchMode = (mode, pushHash = true) => {
+    const previousMode = activeMode;
+    if (previousMode === "transcribe" || previousMode === "align") {
+      analysisDrafts[previousMode] = $("an-transcript-box").value;
+    }
     activeMode = MODE_OPTIONS.some(([, id]) => id === mode) ? mode : "tts";
     if (pushHash) history.replaceState(null, "", `#${activeMode}`);
     seg($("mode-strip"), MODE_OPTIONS, activeMode, (picked) => switchMode(picked));
 
     $("btn-primary-label").textContent = PRIMARY_LABELS[activeMode] || "Run";
+    const actionLocation = activeMode === "tts" ? "tts"
+      : activeMode === "voice_design" ? "voice-design" : "default";
+    const primary = $("btn-primary");
+    const primaryTarget = $(`primary-${actionLocation}`);
+    if (primary.parentElement !== primaryTarget) {
+      primaryTarget.append(primary);
+      $(`status-${actionLocation}`).append($("run-banner"));
+    }
 
     const isSongOrMusic = activeMode === "song" || activeMode === "music";
     const isAnalyze = activeMode === "transcribe" || activeMode === "align";
@@ -1451,7 +1506,7 @@
     $("tr-settings-card").hidden = activeMode !== "transcribe";
     $("al-settings-card").hidden = activeMode !== "align";
     $("an-stems-box").hidden = activeMode !== "transcribe";
-    $("stem-solo-seg").hidden = !(isAnalyze && transcribeStems.vocals);
+    $("stem-solo-seg").hidden = !(activeMode === "transcribe" && transcribeStems.vocals);
 
     if (isSongOrMusic && songState && smEngineOverride !== "stable_audio") {
       const useSpec = songState.brief?.use;
@@ -1466,10 +1521,11 @@
       if (Object.keys(patch).length) {
         songApi.post("/settings", {action: "edit", changes: patch}).then(applySongAnswer).catch(() => {});
       }
-      renderSongMusicUI();
     }
+    if (isSongOrMusic) renderSongMusicUI();
 
     if (isAnalyze) {
+      $("an-transcript-box").value = analysisDrafts[activeMode];
       if (activeMode === "align" && !alignedLines.length) analyzeView = "text";
       renderAnalyzeTurns();
       refreshWordInspector();
@@ -1480,11 +1536,21 @@
     if (activeMode === "tts" || activeMode === "voice_design" || activeMode === "sfx") {
       refreshSharedLibrary();
     }
+    if (previousMode !== activeMode) {
+      activeSlot = "A";
+      $("use-in-tray").hidden = true;
+      $("btn-use-in-toggle").setAttribute("aria-expanded", "false");
+    }
+    const stage = stageByMode.get(activeMode);
+    const {b} = currentStageSlots();
+    if (previousMode !== activeMode && b && stage?.url === b.audio_url) activeSlot = "B";
     renderSessionTakes();
-    const {a} = currentStageSlots();
-    if (a) {
-      setStageAudio(a.audio_url, a.meta, a.words || [], {title: a.title, pathHint: a.audio_path || ""});
-    } else if ($("stage-loaded").hidden) {
+    const take = selectedStageTake();
+    if (stage?.url || stage?.words?.length) {
+      setStageAudio(stage.url, stage.label, stage.words, stage);
+    } else if (take) {
+      setStageAudio(take.audio_url, take.meta, take.words || [], {title: take.title, pathHint: take.audio_path || ""});
+    } else {
       setStageAudio("", "", []);
     }
 
@@ -1523,6 +1589,7 @@
   };
 
   const runPrimary = guard(async () => {
+    const runMode = activeMode;
     if (activeMode === "tts") {
       const eng = boot.state.tts.engine || "breeze_tts2";
       const isQwen = eng === "qwen3_tts";
@@ -1566,9 +1633,11 @@
           boot.state.recent_takes = res.recent_takes;
           if (res.recent_takes[0]) boot.state.ui.take_a = res.recent_takes[0].id;
         }
+        if (activeMode === runMode) activeSlot = "A";
         setStageAudio(res.audio_url, `${res.backend_label} · ${res.duration_seconds}s`, res.words || [], {
           title: res.recent_takes?.[0]?.title || "Speech Take",
           pathHint: res.audio_path,
+          mode: runMode,
         });
         renderSessionTakes();
       });
@@ -1582,7 +1651,7 @@
       await pollRun("voice_design", run.id, (res) => {
         const firstOk = (res.candidates || []).find((c) => c.audio_url);
         if (firstOk) {
-          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1"});
+          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1", mode: runMode});
         }
         const box = $("vd-candidates");
         box.replaceChildren(...(res.candidates || []).map((c, idx) => h("div", {class: "take-card"},
@@ -1635,6 +1704,7 @@
           description: activeMode === "music" ? `Instrumental underscore, no vocals: ${prompt}` : prompt,
           duration: Math.min(47, Math.max(1, Number($("sm-duration").value || 30))),
           role: "bed",
+          take_kind: runMode,
           variations: 2,
         });
         await pollRun("sfx", run.id, (res) => {
@@ -1645,20 +1715,14 @@
               $("duck-music-path").value = first.audio_path;
               $("duck-music-label").textContent = "Stable Audio 3 stem";
             }
-            setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Underscore Stem"});
+            setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Underscore Stem", mode: runMode});
           }
           renderSessionTakes();
         });
         return;
       }
-      await songApi.post("/draft", {
-        engine: songState.engine,
-        changes: {
-          description: $("sm-description").value,
-          lyrics: $("sm-lyrics").value,
-          abc: $("sm-abc").value,
-        },
-      });
+      clearTimeout(smSaveTimer);
+      await songApi.post("/draft", {engine: songState.engine, changes: readSongDraft()});
       applySongAnswer(await songApi.post("/generate"));
     } else if (activeMode === "sfx") {
       const {run} = await api.post("/sfx", {
@@ -1671,7 +1735,7 @@
         if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
         const first = (res.takes || []).find((t) => t.audio_url);
         if (first) {
-          setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Variation 1"});
+          setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Variation 1", mode: runMode});
         }
         renderSessionTakes();
         const box = $("sfx-results");
@@ -1713,7 +1777,8 @@
         align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
       });
       await pollRun("transcribe", run.id, (res) => {
-        $("an-transcript-box").value = res.text || "";
+        analysisDrafts.transcribe = res.text || "";
+        if (activeMode === "transcribe") $("an-transcript-box").value = analysisDrafts.transcribe;
         alignedLines = Array.isArray(res.segments) ? res.segments : [];
         selectedWordRef = null;
         analyzeView = alignedLines.length ? "turns" : "text";
@@ -1724,10 +1789,11 @@
           full: res.source_url || "",
         };
         activeStemSolo = res.vocals_url ? "vocals" : "full";
-        refreshStemSoloBar();
+        if (activeMode === "transcribe") refreshStemSoloBar();
         const playUrl = res.vocals_url || res.source_url || "";
         setStageAudio(playUrl, `${res.engine} · ${res.language || "detected"}`, res.words || [], {
           title: $("an-source-label").textContent || "Transcribed Clip",
+          mode: runMode,
         });
         renderAnalyzeTurns();
       });
@@ -1747,6 +1813,7 @@
         setStageAudio(res.source_url || "", `Aligned ${res.words?.length || 0} words (${res.duration_seconds}s)`, res.words || [], {
           title: $("an-source-label").textContent || "Aligned Clip",
           selectedWordIndex: selectedWordRef ? 0 : -1,
+          mode: runMode,
         });
         refreshWordInspector();
         renderAnalyzeTurns();
@@ -2079,7 +2146,7 @@
       });
     });
     $("btn-tts-ref-stage").addEventListener("click", () => {
-      const {a} = currentStageSlots();
+      const a = selectedStageTake();
       if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
       setCloneClip({name: a.title, path: a.audio_path, url: a.audio_url});
     });
@@ -2088,20 +2155,16 @@
 
     // Native Song & Music Bindings
     const queueSongDraftSave = () => {
-      if (!songBoot || !songState || smEngineOverride === "stable_audio") return;
+      const changes = readSongDraft();
+      songDrafts.set(songDraftKey(), changes);
       clearTimeout(smSaveTimer);
+      if (!songBoot || !songState || smEngineOverride === "stable_audio") return;
+      const engine = songState.engine;
       smSaveTimer = setTimeout(() => {
-        songApi.post("/draft", {
-          engine: songState.engine,
-          changes: {
-            description: $("sm-description").value,
-            lyrics: $("sm-lyrics").value,
-            abc: $("sm-abc").value,
-          },
-        }).then(applySongAnswer).catch(() => {});
+        songApi.post("/draft", {engine, changes}).then(applySongAnswer).catch(() => {});
       }, 450);
     };
-    ["sm-description", "sm-lyrics", "sm-abc"].forEach((id) => $(id).addEventListener("input", queueSongDraftSave));
+    Object.values(songDraftFields).forEach((id) => $(id).addEventListener("input", queueSongDraftSave));
     $("sm-vocals").addEventListener("change", guard(async (ev) => {
       const spec = songState?.brief?.vocals;
       if (spec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: ev.target.value}}));
@@ -2118,24 +2181,32 @@
       }
     }));
     $("btn-sm-clear").addEventListener("click", guard(async () => {
-      $("sm-description").value = "";
-      $("sm-lyrics").value = "";
-      $("sm-abc").value = "";
-      if (songBoot && smEngineOverride !== "stable_audio") applySongAnswer(await songApi.post("/empty"));
+      const draftKey = songDraftKey();
+      clearTimeout(smSaveTimer);
+      songDrafts.set(draftKey, {});
+      renderSongMusicUI();
+      if (songBoot && smEngineOverride !== "stable_audio") applySongAnswer(await songApi.post("/empty"), draftKey);
     }));
-    $("btn-sm-write").addEventListener("click", guard(async () => {
+    const startSongWriter = (path) => guard(async () => {
       if (!songBoot) return;
-      await songApi.post("/draft", {engine: songState.engine, changes: {description: $("sm-description").value, lyrics: $("sm-lyrics").value}});
-      applySongAnswer(await songApi.post("/write"));
+      const draftKey = songDraftKey();
+      clearTimeout(smSaveTimer);
+      await songApi.post("/draft", {engine: songState.engine, changes: readSongDraft()});
+      const answer = await songApi.post(path);
+      songWriterDraftKey = draftKey;
+      applySongAnswer(answer);
+    });
+    $("btn-sm-write").addEventListener("click", startSongWriter("/write"));
+    $("btn-sm-write-gen").addEventListener("click", startSongWriter("/write-generate"));
+    $("btn-sm-accept").addEventListener("click", guard(async () => {
+      const draftKey = songDraftKey();
+      applySongAnswer(await songApi.post("/accept"), draftKey);
     }));
-    $("btn-sm-write-gen").addEventListener("click", guard(async () => {
-      if (!songBoot) return;
-      await songApi.post("/draft", {engine: songState.engine, changes: {description: $("sm-description").value, lyrics: $("sm-lyrics").value}});
-      applySongAnswer(await songApi.post("/write-generate"));
-    }));
-    $("btn-sm-accept").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/accept"))));
     $("btn-sm-keep").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/keep"))));
-    $("btn-sm-undo").addEventListener("click", guard(async () => applySongAnswer(await songApi.post("/undo"))));
+    $("btn-sm-undo").addEventListener("click", guard(async () => {
+      const draftKey = songDraftKey();
+      applySongAnswer(await songApi.post("/undo"), draftKey);
+    }));
     $("tab-sm-lyrics").addEventListener("click", () => { smDraftTab = "lyrics"; renderSongMusicUI(); });
     $("tab-sm-score").addEventListener("click", () => { smDraftTab = "score"; renderSongMusicUI(); });
     $("sm-ref-upload").addEventListener("change", guard(async (ev) => {
@@ -2233,6 +2304,7 @@
           if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
           setStageAudio(res.audio_url, `Ducked -${res.duck_depth_db} dB`, [], {
             title: `Ducked Mix (-${res.duck_depth_db} dB)`,
+            mode: "music",
           });
           renderSessionTakes();
           toast("Mixed dialogue with ducked instrumental underscore.");
@@ -2327,7 +2399,7 @@
       });
     });
     $("btn-an-stage").addEventListener("click", () => {
-      const {a} = currentStageSlots();
+      const a = selectedStageTake() || boot.state.recent_takes.find((take) => take.audio_path);
       if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
       setAnalyzeClip({name: a.title, path: a.audio_path, url: a.audio_url});
     });
@@ -2340,20 +2412,23 @@
     $("btn-nudge-end-minus").addEventListener("click", () => nudgeSelectedWord("end", -0.02));
     $("btn-nudge-end-plus").addEventListener("click", () => nudgeSelectedWord("end", 0.02));
 
-    $("btn-send-to-align").addEventListener("click", () => switchMode("align"));
-    $("btn-stage-to-align").addEventListener("click", () => {
-      const {a} = currentStageSlots();
-      if (a && a.audio_path) setAnalyzeClip({name: a.title, path: a.audio_path, url: a.audio_url});
-      if (!$("an-transcript-box").value && $("tts-text").value) {
-        $("an-transcript-box").value = $("tts-text").value;
-      }
+    $("btn-send-to-align").addEventListener("click", () => {
+      if (!analysisDrafts.align) analysisDrafts.align = $("an-transcript-box").value;
       switchMode("align");
     });
+    $("btn-stage-to-align").addEventListener("click", () => {
+      const take = selectedStageTake();
+      if (!analysisDrafts.align && activeMode === "tts") {
+        analysisDrafts.align = take?.draft?.text || $("tts-text").value;
+      }
+      switchMode("align");
+      if (take?.audio_path) setAnalyzeClip({name: take.title, path: take.audio_path, url: take.audio_url});
+    });
     $("btn-stage-to-music").addEventListener("click", () => {
-      const {a} = currentStageSlots();
-      if (a && a.audio_path) {
-        $("duck-speech-path").value = a.audio_path;
-        $("duck-speech-label").textContent = a.title;
+      const take = selectedStageTake();
+      if (take?.audio_path) {
+        $("duck-speech-path").value = take.audio_path;
+        $("duck-speech-label").textContent = take.title;
       }
       switchMode("music");
     });

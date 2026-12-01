@@ -33,7 +33,7 @@
 
     <!-- Single 7-Pill Mode Bar (All modes keep this exact single header) -->
     <nav aria-label="Audio modes" style="display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.raised}};">
-      <button type="button" onClick="{{pickModeTTS}}" aria-pressed="{{isTTSAttr}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ttsTabBg}}; color: {{ttsTabColor}}; font-size: 13px; font-weight: {{ttsTabWeight}}; box-shadow: {{ttsTabShadow}};">TTS</button>
+      <button type="button" onClick="{{pickModeTTS}}" aria-pressed="{{isTTSAttr}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ttsTabBg}}; color: {{ttsTabColor}}; font-size: 13px; font-weight: {{ttsTabWeight}}; box-shadow: {{ttsTabShadow}};">Text to speech</button>
       <button type="button" onClick="{{pickModeDesign}}" aria-pressed="{{isDesignAttr}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{designTabBg}}; color: {{designTabColor}}; font-size: 13px; font-weight: {{designTabWeight}}; box-shadow: {{designTabShadow}};">Voice Design</button>
       <a href="MusicAndSFX.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Song</a>
       <a href="MusicAndSFX.dc.html" style="display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px; border-radius: 7px; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Music</a>
@@ -56,13 +56,6 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
       </button>
 
-      <button type="button" style="min-height: 38px; padding: 0 13px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.muted}}; font-size: 13px; font-weight: 600;">Interrupt</button>
-
-      <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 16px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 700;">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
-        <span>{{primaryActionLabel}}</span>
-        <kbd style="padding: 1px 6px; border-radius: 4px; background: rgba(0,0,0,0.2); font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 500;">Ctrl ↵</kbd>
-      </button>
     </div>
   </header>
 
@@ -92,7 +85,7 @@
   <main style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: {{padGap}}; padding: {{padOuter}}; width: 100%; max-width: 1680px; margin: 0 auto;">
 
     <!-- LEFT INSPECTOR: Calm Progressive Disclosure -->
-    <aside aria-label="Voice and model controls" style="flex: 1 1 370px; max-width: 420px; min-width: 300px; display: flex; flex-direction: column; gap: 12px;">
+    <aside aria-label="Voice and model controls" style="flex: 1 1 340px; max-width: 420px; min-width: min(300px, 100%); display: flex; flex-direction: column; gap: 12px;">
 
       <!-- Card 1: Speech / Voice Design Model -->
       <section style="display: flex; flex-direction: column; gap: 10px; padding: {{cardPad}}; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px;">
@@ -271,6 +264,12 @@
               </select>
             </label>
           </div>
+          <div style="display: flex; justify-content: flex-end; padding-top: 4px;">
+            <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 700;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+              <span>{{primaryActionLabel}}</span>
+            </button>
+          </div>
         </section>
       </sc-if>
 
@@ -279,112 +278,13 @@
     <!-- RIGHT MAIN STAGE: Unified Stage + Session Takes + Script Composer -->
     <section aria-label="Audio stage and script editor" style="flex: 999 1 640px; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
 
-      <!-- Unified Stage & Session Takes Card -->
-      <div style="position: relative; display: flex; flex-direction: column; gap: 12px; padding: {{cardPad}}; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
-        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <h2 style="margin: 0; font-size: 16px; font-weight: 700;">Your takes</h2>
-            <span style="font-size: 12.5px; color: {{t.muted}};">{{takesCountSummary}}</span>
-          </div>
-
-          <!-- Compact Handoff Menu ('Use in ▾') + Empty-state preview toggle -->
-          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
-            <a href="TranscribeAndAlign.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Word Align</a>
-            <a href="MusicAndSFX.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Add Underscore</a>
-            <button type="button" onClick="{{toggleUseInMenu}}" aria-expanded="{{useInOpenAttr}}" style="display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 11px; border: 1px solid {{t.dash}}; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 700;">
-              <span>Use in</span>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
-            </button>
-          </div>
-        </div>
-
-        <!-- Compact 'Use in ▾' Handoff Tray when opened -->
-        <sc-if value="{{useInOpen}}" hint-placeholder-val="{{false}}">
-          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.raised}};">
-            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}};">Send active take to another workspace:</span>
-            <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-              <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Soundstage</a>
-              <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Dubbing</a>
-              <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Storyboard</a>
-              <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Remake</a>
-              <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">H3 Video</a>
-            </div>
-          </div>
-        </sc-if>
-
-        <!-- CALM EMPTY STATE (Toggle via 'stageState' Tweak) -->
-        <sc-if value="{{isStageEmpty}}" hint-placeholder-val="{{false}}">
-          <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 156px; padding: 24px; border-radius: 11px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; text-align: center; color: #eaf2ee;">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#66d8bb" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
-            <strong style="font-size: 15px;">No speech takes yet</strong>
-            <span style="max-width: 440px; font-size: 13px; color: #9fb8ad;">Choose a voice on the left, enter or paste lines below, and press Synthesize to audition and compare takes here.</span>
-          </div>
-        </sc-if>
-
-        <!-- POPULATED WAVEFORM + CLICKABLE WORD-SYNC STAGE -->
-        <sc-if value="{{isStagePopulated}}" hint-placeholder-val="{{true}}">
-          <div style="display: flex; flex-direction: column; gap: 11px; padding: 14px 16px; border-radius: 11px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; color: #eaf2ee;">
-            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
-              <div style="display: flex; align-items: center; gap: 10px;">
-                <button type="button" aria-label="Play or pause active take" style="width: 38px; height: 38px; border: 0; border-radius: 999px; background: #66d8bb; color: #07241d; display: inline-flex; align-items: center; justify-content: center;">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>
-                </button>
-                <div style="display: flex; flex-direction: column;">
-                  <strong style="font-size: 13.5px; color: #eaf2ee;">{{activeTakeTitle}}</strong>
-                  <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9fb8ad;">{{playheadLabel}} / 00:09.18 · {{activeTakeMeta}}</span>
-                </div>
-              </div>
-
-              <!-- A/B Compare Switcher -->
-              <div role="group" aria-label="Compare takes A and B" style="display: inline-flex; gap: 4px; padding: 3px; border-radius: 8px; background: #13201c; border: 1px solid #263c35;">
-                <button type="button" onClick="{{pickTakeA}}" aria-pressed="{{isTakeA}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{takeABg}}; color: {{takeAColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600;">A · Breeze-TTS-2</button>
-                <button type="button" onClick="{{pickTakeB}}" aria-pressed="{{isTakeB}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{takeBBg}}; color: {{takeBColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600;">B · Drama 3</button>
-              </div>
-            </div>
-
-            <!-- Waveform Bars -->
-            <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(48, minmax(0, 1fr)); align-items: center; gap: 3px; height: 54px; padding: 4px 2px;">
-              <sc-for list="{{waveBars}}" as="wb" hint-placeholder-count="48">
-                <span style="height: {{wb.h}}; border-radius: 2px; background: {{wb.color}};"></span>
-              </sc-for>
-            </div>
-
-            <!-- Interactive Click-to-Seek Word-Sync Strip -->
-            <div role="group" aria-label="Click any word to jump playback" style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 8px 10px; border-radius: 8px; background: #111c19; border: 1px solid #243831;">
-              <sc-for list="{{syncedWords}}" as="sw" hint-placeholder-count="12">
-                <button type="button" onClick="{{sw.seek}}" style="min-height: 26px; padding: 2px 7px; border-radius: 5px; background: {{sw.bg}}; color: {{sw.color}}; border: 1px solid {{sw.border}}; font-size: 13px; font-weight: {{sw.weight}};">{{sw.word}}</button>
-              </sc-for>
-            </div>
-          </div>
-
-          <!-- Session Takes Strip (Consistent with /song/) -->
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px;">
-            <sc-for list="{{recentTakes}}" as="tk" hint-placeholder-count="3">
-              <div style="display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border: 1px solid {{tk.border}}; border-radius: 9px; background: {{tk.bg}};">
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-                  <strong style="font-size: 12.5px; color: {{t.text}};">{{tk.title}}</strong>
-                  <span style="padding: 1px 6px; border-radius: 4px; background: {{tk.badgeBg}}; color: {{tk.badgeColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 700;">{{tk.slot}}</span>
-                </div>
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-                  <span style="font-size: 11.5px; color: {{t.muted}};">{{tk.meta}} · {{tk.duration}}</span>
-                  <div style="display: flex; gap: 4px;">
-                    <button type="button" onClick="{{tk.assign}}" style="min-height: 24px; padding: 0 7px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.text}}; font-size: 11px; font-weight: 600;">{{tk.assignLabel}}</button>
-                    <button type="button" style="min-height: 24px; padding: 0 7px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.ink}}; font-size: 11px; font-weight: 600;">Save</button>
-                  </div>
-                </div>
-              </div>
-            </sc-for>
-          </div>
-        </sc-if>
-      </div>
-
       <!-- MODE WORKSPACE 1: Progressive TTS Script & Categorized Cue Composer -->
       <sc-if value="{{isTTS}}" hint-placeholder-val="{{true}}">
         <div style="display: flex; flex-direction: column; gap: 12px; padding: {{cardPad}}; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
           <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
             <div style="display: flex; align-items: center; gap: 10px;">
-              <h2 style="margin: 0; font-size: 16px; font-weight: 700;">Script</h2>
-              <span style="font-size: 12.5px; color: {{t.muted}};">Single passage or `Speaker: line` dialogue</span>
+              <h2 style="margin: 0; font-size: 23px; line-height: 1.2; font-weight: 700;">Speech script</h2>
+              <span style="font-size: 12.5px; color: {{t.muted}};">Use “Speaker: line” for dialogue</span>
             </div>
             <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
               <button type="button" onClick="{{openAdaptPreview}}" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.dash}}; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 600;">Adapt Drama 3 cues</button>
@@ -415,6 +315,11 @@
             </div>
           </sc-if>
 
+          <label style="display: flex; flex-direction: column; gap: 6px;">
+            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);">Speech script</span>
+            <textarea rows="5" value="{{scriptText}}" onInput="{{onScriptInput}}" style="width: 100%; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}}; color: {{t.text}}; font-size: 14.5px; line-height: 1.55; resize: vertical;"></textarea>
+          </label>
+
           <!-- Categorized 34-Cue Palette (Grouped so only 6–8 tags show at a time) -->
           <div style="display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.raised}};">
             <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
@@ -423,7 +328,7 @@
                   <button type="button" onClick="{{cat.pick}}" aria-pressed="{{cat.pressed}}" style="min-height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: {{cat.bg}}; color: {{cat.color}}; font-size: 12px; font-weight: {{cat.weight}};">{{cat.label}}</button>
                 </sc-for>
               </div>
-              <span style="font-size: 11.5px; color: {{t.muted}};">Insert at cursor · {{tagSyntaxNote}}</span>
+              <span style="font-size: 11.5px; color: {{t.muted}};">Appends to script · {{tagSyntaxNote}}</span>
             </div>
 
             <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px;">
@@ -433,15 +338,115 @@
             </div>
           </div>
 
-          <label style="display: flex; flex-direction: column; gap: 6px;">
-            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);">Speech script</span>
-            <textarea rows="5" value="{{scriptText}}" onInput="{{onScriptInput}}" style="width: 100%; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}}; color: {{t.text}}; font-size: 14.5px; line-height: 1.55; resize: vertical;"></textarea>
-          </label>
-
           <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: {{t.muted}};">
             <span>{{scriptStats}}</span>
-            <span>Tip: Click any cue pill above to insert a natural breath, laugh, whisper, or pause.</span>
+            <button type="button" style="display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 700;">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+              <span>{{primaryActionLabel}}</span>
+            </button>
           </div>
+        </div>
+      </sc-if>
+
+      <sc-if value="{{isTTS}}" hint-placeholder-val="{{true}}">
+        <!-- Unified Stage & Session Takes Card -->
+        <div style="position: relative; display: flex; flex-direction: column; gap: 12px; padding: {{cardPad}}; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <h2 style="margin: 0; font-size: 16px; font-weight: 700;">Your takes</h2>
+              <span style="font-size: 12.5px; color: {{t.muted}};">{{takesCountSummary}}</span>
+            </div>
+
+            <sc-if value="{{isStagePopulated}}" hint-placeholder-val="{{true}}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+              <a href="TranscribeAndAlign.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Word Align</a>
+              <a href="MusicAndSFX.dc.html" style="min-height: 30px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Add Underscore</a>
+              <button type="button" onClick="{{toggleUseInMenu}}" aria-expanded="{{useInOpenAttr}}" style="display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 11px; border: 1px solid {{t.dash}}; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; font-size: 12px; font-weight: 700;">
+                <span>Use in</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+              </button>
+            </div>
+            </sc-if>
+          </div>
+
+          <!-- Compact 'Use in ▾' Handoff Tray when opened -->
+          <sc-if value="{{useInOpen}}" hint-placeholder-val="{{false}}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; border: 1px solid {{t.dash}}; border-radius: 9px; background: {{t.raised}};">
+              <span style="font-size: 12px; font-weight: 600; color: {{t.muted}};">Send active take to another workspace:</span>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Soundstage</a>
+                <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Dubbing</a>
+                <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Storyboard</a>
+                <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">Remake</a>
+                <a href="SharedAudioReuse.dc.html" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center;">H3 Video</a>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- CALM EMPTY STATE (Toggle via 'stageState' Tweak) -->
+          <sc-if value="{{isStageEmpty}}" hint-placeholder-val="{{false}}">
+            <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 156px; padding: 24px; border-radius: 11px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; text-align: center; color: #eaf2ee;">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#66d8bb" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
+              <strong style="font-size: 15px;">No speech takes yet</strong>
+              <span style="max-width: 440px; font-size: 13px; color: #9fb8ad;">Choose a voice, enter a script, then select Synthesize. Your takes will appear here.</span>
+            </div>
+          </sc-if>
+
+          <!-- POPULATED WAVEFORM + CLICKABLE WORD-SYNC STAGE -->
+          <sc-if value="{{isStagePopulated}}" hint-placeholder-val="{{true}}">
+            <div style="display: flex; flex-direction: column; gap: 11px; padding: 14px 16px; border-radius: 11px; background: {{t.screen}}; border: 1px solid {{t.screenLine}}; color: #eaf2ee;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <button type="button" aria-label="Play or pause active take" style="width: 38px; height: 38px; border: 0; border-radius: 999px; background: #66d8bb; color: #07241d; display: inline-flex; align-items: center; justify-content: center;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"></path></svg>
+                  </button>
+                  <div style="display: flex; flex-direction: column;">
+                    <strong style="font-size: 13.5px; color: #eaf2ee;">{{activeTakeTitle}}</strong>
+                    <span style="font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11.5px; color: #9fb8ad;">{{playheadLabel}} / 00:09.18 · {{activeTakeMeta}}</span>
+                  </div>
+                </div>
+
+                <!-- A/B Compare Switcher -->
+                <div role="group" aria-label="Compare takes A and B" style="display: inline-flex; gap: 4px; padding: 3px; border-radius: 8px; background: #13201c; border: 1px solid #263c35;">
+                  <button type="button" onClick="{{pickTakeA}}" aria-pressed="{{isTakeA}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{takeABg}}; color: {{takeAColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600;">A · Breeze-TTS-2</button>
+                  <button type="button" onClick="{{pickTakeB}}" aria-pressed="{{isTakeB}}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 5px; background: {{takeBBg}}; color: {{takeBColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600;">B · Drama 3</button>
+                </div>
+              </div>
+
+              <!-- Waveform Bars -->
+              <div aria-hidden="true" style="display: grid; grid-template-columns: repeat(48, minmax(0, 1fr)); align-items: center; gap: 3px; height: 54px; padding: 4px 2px;">
+                <sc-for list="{{waveBars}}" as="wb" hint-placeholder-count="48">
+                  <span style="height: {{wb.h}}; border-radius: 2px; background: {{wb.color}};"></span>
+                </sc-for>
+              </div>
+
+              <!-- Interactive Click-to-Seek Word-Sync Strip -->
+              <div role="group" aria-label="Click any word to jump playback" style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 8px 10px; border-radius: 8px; background: #111c19; border: 1px solid #243831;">
+                <sc-for list="{{syncedWords}}" as="sw" hint-placeholder-count="12">
+                  <button type="button" onClick="{{sw.seek}}" style="min-height: 26px; padding: 2px 7px; border-radius: 5px; background: {{sw.bg}}; color: {{sw.color}}; border: 1px solid {{sw.border}}; font-size: 13px; font-weight: {{sw.weight}};">{{sw.word}}</button>
+                </sc-for>
+              </div>
+            </div>
+
+            <!-- Session Takes Strip (Consistent with /song/) -->
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px;">
+              <sc-for list="{{recentTakes}}" as="tk" hint-placeholder-count="3">
+                <div style="display: flex; flex-direction: column; gap: 5px; padding: 9px 11px; border: 1px solid {{tk.border}}; border-radius: 9px; background: {{tk.bg}};">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                    <strong style="font-size: 12.5px; color: {{t.text}};">{{tk.title}}</strong>
+                    <span style="padding: 1px 6px; border-radius: 4px; background: {{tk.badgeBg}}; color: {{tk.badgeColor}}; font-family: 'IBM Plex Mono', ui-monospace, monospace; font-size: 11px; font-weight: 700;">{{tk.slot}}</span>
+                  </div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                    <span style="font-size: 11.5px; color: {{t.muted}};">{{tk.meta}} · {{tk.duration}}</span>
+                    <div style="display: flex; gap: 4px;">
+                      <button type="button" onClick="{{tk.assign}}" style="min-height: 24px; padding: 0 7px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.text}}; font-size: 11px; font-weight: 600;">{{tk.assignLabel}}</button>
+                      <button type="button" style="min-height: 24px; padding: 0 7px; border: 1px solid {{t.line}}; border-radius: 5px; background: {{t.surface}}; color: {{t.ink}}; font-size: 11px; font-weight: 600;">Save</button>
+                    </div>
+                  </div>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
         </div>
       </sc-if>
 
@@ -806,7 +811,7 @@ class Component extends DCLogic {
         if (isEn) this.setState({ scriptEn: val });
         else this.setState({ scriptZh: val });
       },
-      scriptStats: activeScript.length + ' characters · ~9s estimated · Word sync enabled',
+      scriptStats: activeScript.length + ' characters' + (this.state.alignWords ? ' · Word sync on' : ''),
       designCandidates: [
         { id: 'cand1', name: 'Candidate 1 · Grounded Baritone', defaultLabel: 'Harbor Host Baritone', duration: '00:06.8', note: 'Warm close-mic presence, steady pacing' },
         { id: 'cand2', name: 'Candidate 2 · Crisp Broadcast', defaultLabel: 'Night Signal Lead', duration: '00:06.5', note: 'Brighter articulation, lively rhythm' },

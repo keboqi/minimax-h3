@@ -30,11 +30,13 @@
 
       <button type="button" class="btn" id="btn-interrupt">Interrupt</button>
 
-      <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
-        <span id="btn-primary-label">Synthesize</span>
-        <kbd aria-hidden="true">Ctrl ↵</kbd>
-      </button>
+      <div id="primary-default">
+        <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+          <span id="btn-primary-label">Synthesize</span>
+          <kbd aria-hidden="true">Ctrl ↵</kbd>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -88,7 +90,9 @@
   </section>
 
   <!-- Active Background Run Status Banner -->
-  <p id="run-banner" class="status-banner" role="status" hidden></p>
+  <div id="status-default">
+    <p id="run-banner" class="status-banner" role="status" hidden></p>
+  </div>
 
   <!-- Main Two-Column Unified Studio Workarea -->
   <main id="studio-workarea" class="workarea">
@@ -293,6 +297,8 @@
               <datalist id="vd-group-list"></datalist>
             </label>
           </div>
+          <div class="compose-actions" id="primary-voice-design"></div>
+          <div class="compose-status" id="status-voice-design"></div>
         </section>
       </div>
 
@@ -566,73 +572,11 @@
     <!-- =================================================================== -->
     <section class="stage-column" aria-label="Audio stage and editor">
 
-      <!-- UNIFIED STAGE & SESSION TAKES CARD -->
-      <div class="card stage-card">
-        <div class="row between wrap">
-          <div class="row gap-sm wrap">
-            <h2 id="stage-heading">Your takes</h2>
-            <span class="small muted" id="stage-summary">No takes in this session yet</span>
-          </div>
-
-          <div class="row gap-sm wrap">
-            <!-- Stem Solo Bar when Transcribe produces isolated vocals/background -->
-            <div class="seg compact-seg" id="stem-solo-seg" role="group" aria-label="Audition stem" hidden></div>
-
-            <button type="button" class="btn compact" id="btn-stage-to-align">Word Align</button>
-            <button type="button" class="btn compact" id="btn-stage-to-music">Add Underscore</button>
-            <button type="button" class="btn soft-btn compact" id="btn-use-in-toggle" aria-expanded="false">
-              <span>Use in</span>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
-            </button>
-          </div>
-        </div>
-
-        <!-- Collapsible 'Use in ▾' Handoff Tray -->
-        <div id="use-in-tray" class="handoff-tray" hidden>
-          <span class="small muted">Open or reuse in another workspace:</span>
-          <div class="row gap-xs wrap">
-            <button type="button" class="btn compact" data-open-task="TTS">Soundstage</button>
-            <button type="button" class="btn compact" data-open-task="Dub">Dubbing</button>
-            <button type="button" class="btn compact" data-open-task="Storyboard">Storyboard</button>
-            <button type="button" class="btn compact" data-open-task="Remake">Remake</button>
-            <button type="button" class="btn compact" data-open-video="MiniMax H3">H3 Video</button>
-            <button type="button" class="btn compact" id="btn-open-library-hub">Voice &amp; Sound Library</button>
-          </div>
-        </div>
-
-        <!-- Calm Empty State -->
-        <div id="stage-empty" class="h3-ak-stage-empty">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#66d8bb" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
-          <strong id="stage-empty-title">No speech takes yet</strong>
-          <span id="stage-empty-sub">Choose a voice on the left, enter or paste lines below, and press Synthesize to audition and compare takes here.</span>
-        </div>
-
-        <!-- Loaded Waveform + A/B Compare + Word-Sync Stage -->
-        <div id="stage-loaded" class="h3-ak-stage" hidden>
-          <div class="row between wrap">
-            <div class="row gap-sm">
-              <strong id="stage-track-title" class="stage-track-title">Active Take</strong>
-              <span class="badge soft mono" id="stage-meta">Ready</span>
-            </div>
-            <div class="seg dark-seg" id="ab-slot-seg" role="group" aria-label="Compare takes A and B" hidden></div>
-          </div>
-
-          <audio id="stage-audio" controls preload="metadata" style="width:100%"></audio>
-          <div id="stage-wave" class="h3-ak-wave" title="Click anywhere on waveform to seek"></div>
-          <div id="stage-word-sync" class="h3-ak-words"></div>
-        </div>
-
-        <!-- Session Takes Strip -->
-        <div id="session-takes-wrap" class="stack tight" hidden>
-          <div class="cards-grid compact-takes-grid" id="session-takes-grid"></div>
-        </div>
-      </div>
-
       <!-- MODE WORKSPACE 1: TTS Script & Categorized Cue Composer -->
-      <div class="card mode-stage" data-stage="tts">
+      <div class="card mode-stage speech-composer" data-stage="tts">
         <div class="row between wrap">
           <div class="row gap-sm wrap">
-            <h2>Script</h2>
+            <h2><label for="tts-text">Speech script</label></h2>
             <span class="small muted" id="tts-script-subtitle">Single passage with inline Breeze vocal cues</span>
           </div>
           <div class="row gap-xs wrap">
@@ -668,18 +612,19 @@
           </div>
         </div>
 
-        <div id="tts-tagbar"></div>
-
         <p id="tts-qwen-script-tip" class="inline-tip small muted" hidden>
           Qwen3-TTS speaks plain words without <code>[cues]</code> or <code>&lt;tags&gt;</code> (up to 1,000 characters). Shape timbre, emotion, and pacing in Voice description on the left.
         </p>
 
-        <textarea id="tts-text" class="field script-box" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
+        <textarea id="tts-text" class="field script-box" aria-describedby="tts-script-subtitle tts-script-stats" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
+        <div id="tts-tagbar"></div>
+        <p class="small muted" id="tts-script-hint">Select a cue to insert it at the cursor.</p>
 
-        <div class="row between wrap small muted">
-          <span id="tts-script-stats">0 characters</span>
-          <span id="tts-script-hint">Click any cue above to insert at the cursor.</span>
+        <div class="row between wrap compose-actions">
+          <span class="small muted" id="tts-script-stats">0 characters</span>
+          <div id="primary-tts"></div>
         </div>
+        <div class="compose-status" id="status-tts"></div>
       </div>
 
       <!-- MODE WORKSPACE 2: Voice Design Candidates & Saved Voices -->
@@ -699,6 +644,68 @@
             <span class="small muted" id="voices-count-label"></span>
           </div>
           <div id="saved-voices-grid" class="cards-grid"></div>
+        </div>
+      </div>
+
+      <!-- UNIFIED STAGE & SESSION TAKES CARD -->
+      <div class="card stage-card">
+        <div class="row between wrap">
+          <div class="row gap-sm wrap">
+            <h2 id="stage-heading">Your takes</h2>
+            <span class="small muted" id="stage-summary">No takes in this session yet</span>
+          </div>
+
+          <div class="row gap-sm wrap" id="stage-actions" hidden>
+            <!-- Stem Solo Bar when Transcribe produces isolated vocals/background -->
+            <div class="seg compact-seg" id="stem-solo-seg" role="group" aria-label="Audition stem" hidden></div>
+
+            <button type="button" class="btn compact" id="btn-stage-to-align">Word Align</button>
+            <button type="button" class="btn compact" id="btn-stage-to-music">Add Underscore</button>
+            <button type="button" class="btn soft-btn compact" id="btn-use-in-toggle" aria-expanded="false" aria-controls="use-in-tray">
+              <span>Use in</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Collapsible 'Use in ▾' Handoff Tray -->
+        <div id="use-in-tray" class="handoff-tray" hidden>
+          <span class="small muted">Open or reuse in another workspace:</span>
+          <div class="row gap-xs wrap">
+            <button type="button" class="btn compact" data-open-task="TTS">Soundstage</button>
+            <button type="button" class="btn compact" data-open-task="Dub">Dubbing</button>
+            <button type="button" class="btn compact" data-open-task="Storyboard">Storyboard</button>
+            <button type="button" class="btn compact" data-open-task="Remake">Remake</button>
+            <button type="button" class="btn compact" data-open-video="MiniMax H3">H3 Video</button>
+            <button type="button" class="btn compact" id="btn-open-library-hub">Voice &amp; Sound Library</button>
+          </div>
+        </div>
+
+        <!-- Calm Empty State -->
+        <div id="stage-empty" class="h3-ak-stage-empty">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#66d8bb" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
+          <strong id="stage-empty-title">No speech takes yet</strong>
+          <span id="stage-empty-sub">Choose a voice, enter a script, then select Synthesize. Your takes will appear here.</span>
+        </div>
+
+        <!-- Loaded Waveform + A/B Compare + Word-Sync Stage -->
+        <div id="stage-loaded" class="h3-ak-stage" hidden>
+          <div class="row between wrap">
+            <div class="row gap-sm">
+              <strong id="stage-track-title" class="stage-track-title">Active Take</strong>
+              <span class="badge soft mono" id="stage-meta">Ready</span>
+            </div>
+            <div class="seg dark-seg" id="ab-slot-seg" role="group" aria-label="Compare takes A and B" hidden></div>
+          </div>
+
+          <audio id="stage-audio" controls preload="metadata" style="width:100%"></audio>
+          <div id="stage-wave" class="h3-ak-wave" title="Click anywhere on waveform to seek"></div>
+          <div id="stage-word-sync" class="h3-ak-words"></div>
+        </div>
+
+        <!-- Session Takes Strip -->
+        <div id="session-takes-wrap" class="stack tight" hidden>
+          <div class="cards-grid compact-takes-grid" id="session-takes-grid"></div>
         </div>
       </div>
 
