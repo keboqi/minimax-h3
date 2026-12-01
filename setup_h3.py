@@ -65,6 +65,8 @@ from h3_node_patches import (
 from h3_requirements import (
     H3_AUDIO_T8_REPO,
     H3_AUDIO_T8_REF,
+    BREEZE_TTS2_COMFY_REPO,
+    BREEZE_TTS2_COMFY_REF,
     DRAMA3_REPO,
     DRAMA3_REF,
     RECAVSR_REPO,
@@ -903,6 +905,14 @@ def sync_external_nodes(
             "__init__.py", "h3_t8/nodes.py", "h3_t8/conditioning.py",
             "h3_t8/core.py",
         ),
+    )
+
+    # Breeze-TTS-2 native ComfyUI nodes (uses ComfyUI's existing torch/transformers/safetensors/soundfile stack).
+    sync_git_repo(
+        BREEZE_TTS2_COMFY_REPO,
+        comfy / "custom_nodes" / "ComfyUI-Breeze-TTS-2",
+        ref=BREEZE_TTS2_COMFY_REF,
+        required_paths=("__init__.py", "nodes.py", "loader.py", "runtime.py"),
     )
 
     # ReCaVSR native ComfyUI streaming VSR; triton and opencv are already installed.

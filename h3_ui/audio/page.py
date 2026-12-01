@@ -861,15 +861,15 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     voice_label = preset.name
                 elif ref_path:
                     voice_label = Path(ref_path).stem[:24]
-                    if not ref_transcript:
-                        run.status = "Transcribing reference clip…"
-                        ref_transcript = audio_transcribe.transcribe_reference_clip(
-                            ref_path,
-                            runtime,
-                            free_gpu=pages.services.free_gpu,
-                            hf_token=pages.services.hf_token(),
-                            report=lambda m: setattr(run, "status", m),
-                        )
+                if ref_path and not ref_transcript:
+                    run.status = "Transcribing reference clip…"
+                    ref_transcript = audio_transcribe.transcribe_reference_clip(
+                        ref_path,
+                        runtime,
+                        free_gpu=pages.services.free_gpu,
+                        hf_token=pages.services.hf_token(),
+                        report=lambda m: setattr(run, "status", m),
+                    )
                 seed_val = int(body["seed"]) if body.get("seed") not in (None, "") else -1
                 default_temp = 1.0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.9
                 default_top_p = 0.9 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.95

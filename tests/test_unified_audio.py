@@ -179,6 +179,25 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             )
             self.assertNotIn("guidance_scale", payload)
 
+    def test_breeze_provisioning_wired_into_requirements_setup_and_modal(self):
+        import h3_requirements
+
+        reqs = h3_requirements.BREEZE_OMNI_REQUIREMENTS
+        self.assertTrue(any(r.startswith("vllm==") for r in reqs), reqs)
+        self.assertTrue(any(r.startswith("vllm-omni==") for r in reqs), reqs)
+        self.assertFalse(any("huggingface-hub<2" in r or "<2" in r for r in reqs if "huggingface-hub" in r), reqs)
+
+        root = Path(__file__).resolve().parents[1]
+        setup_src = (root / "setup_h3.py").read_text(encoding="utf-8")
+        self.assertIn("BREEZE_TTS2_COMFY_REPO", setup_src)
+        self.assertIn("ComfyUI-Breeze-TTS-2", setup_src)
+
+        modal_src = (root / "modal_h3.py").read_text(encoding="utf-8")
+        self.assertIn("BREEZE_TTS2_COMFY_REPO", modal_src)
+        self.assertIn("ComfyUI-Breeze-TTS-2", modal_src)
+        self.assertIn("H3_BREEZE_OMNI_VENV", modal_src)
+        self.assertIn("breeze_omni_install_commands", modal_src)
+
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
     def test_audio_page_routes_voices_and_alignment_exports(self):

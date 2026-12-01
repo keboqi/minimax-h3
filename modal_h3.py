@@ -81,6 +81,9 @@ KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
+# Breeze-TTS-2 vLLM-Omni serving: isolated vLLM 0.34 / vLLM-Omni environment in the image, logs/media on the volume.
+BREEZE_OMNI_VENV = ROOT / "breeze-omni-venv"
+BREEZE_OMNI_DATA = DATA / "breeze-serving"
 MODELS = DATA / "models"
 INPUT = DATA / "input"
 OUTPUT = DATA / "output"
@@ -170,6 +173,11 @@ from h3_requirements import (  # noqa: E402
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
+    BREEZE_OMNI_READY_MARKER,
+    breeze_omni_fingerprint,
+    breeze_omni_install_commands,
+    BREEZE_TTS2_COMFY_REPO,
+    BREEZE_TTS2_COMFY_REF,
     PLAYWRIGHT_REQUIREMENT,
     TIMM_REQUIREMENT,
     DEPTH_PRO2_EXTRA_REQUIREMENTS,
@@ -324,6 +332,10 @@ def build(revision: str) -> None:
     _print_git_revision(drama3_dir)
     _clone(H3_AUDIO_T8_REPO, audio_t8_dir, ref=H3_AUDIO_T8_REF)
     _print_git_revision(audio_t8_dir)
+
+    breeze_tts2_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-Breeze-TTS-2"
+    _clone(BREEZE_TTS2_COMFY_REPO, breeze_tts2_dir, ref=BREEZE_TTS2_COMFY_REF)
+    _print_git_revision(breeze_tts2_dir)
 
     recavsr_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-ReCaVSR"
     _clone(RECAVSR_REPO, recavsr_dir, ref=RECAVSR_REF)
@@ -863,6 +875,12 @@ image = image.run_commands(
     f"echo {moss_python_fingerprint()} > {(MOSS_PYTHON_VENV / MOSS_PYTHON_READY_MARKER).as_posix()}",
 )
 
+# Prebuild Breeze-TTS-2's isolated vLLM-Omni environment in its own layer; weights download lazily to the volume.
+image = image.run_commands(
+    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in breeze_omni_install_commands(BREEZE_OMNI_VENV)),
+    f"echo {breeze_omni_fingerprint()} > {(BREEZE_OMNI_VENV / BREEZE_OMNI_READY_MARKER).as_posix()}",
+)
+
 # Local bytecode is rewritten by every test run or import. Mounting it changes the
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
@@ -991,6 +1009,9 @@ def service_env() -> dict[str, str]:
             "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
+            "H3_BREEZE_OMNI_VENV": BREEZE_OMNI_VENV.as_posix(),
+            "H3_BREEZE_OMNI_DATA": BREEZE_OMNI_DATA.as_posix(),
+            "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,

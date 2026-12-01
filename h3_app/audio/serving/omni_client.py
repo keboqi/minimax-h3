@@ -206,11 +206,11 @@ class OmniBreezeServer:
             progress("Checking BreezeBlue/Breeze-TTS-2 weights")
             weights_dir = self._ensure_local_weights(python, log_path, hf_token, progress=progress)
 
-            vllm_bin = python.parent / ("vllm.exe" if os.name == "nt" else "vllm")
+            vllm_omni_bin = python.parent / ("vllm-omni.exe" if os.name == "nt" else "vllm-omni")
             cmd = (
-                [str(vllm_bin), "serve"]
-                if vllm_bin.is_file()
-                else [str(python), "-m", "vllm.entrypoints.cli.main", "serve"]
+                [str(vllm_omni_bin), "serve"]
+                if vllm_omni_bin.is_file()
+                else [str(python), "-m", "vllm_omni.entrypoints.cli.main", "serve"]
             )
             cmd.extend(
                 [
@@ -262,7 +262,9 @@ class OmniBreezeServer:
 
     def wake(self) -> None:
         try:
-            requests.post(f"{self.base_url}/wake_up", timeout=30.0)
+            resp = requests.post(f"{self.base_url}/v1/omni/wakeup", json={"stage_ids": [0, 1]}, timeout=30.0)
+            if resp.status_code == 404:
+                requests.post(f"{self.base_url}/wake_up", timeout=30.0)
             self.sleeping = False
         except requests.RequestException:
             self.sleeping = False
@@ -272,7 +274,13 @@ class OmniBreezeServer:
             return
         if self.settings.sleep_mode == "auto":
             try:
-                resp = requests.post(f"{self.base_url}/sleep", params={"level": 1}, timeout=30.0)
+                resp = requests.post(
+                    f"{self.base_url}/v1/omni/sleep",
+                    json={"stage_ids": [0, 1], "level": 1},
+                    timeout=30.0,
+                )
+                if resp.status_code == 404:
+                    resp = requests.post(f"{self.base_url}/sleep", params={"level": 1}, timeout=30.0)
                 if resp.status_code < 400:
                     self.sleeping = True
                     return

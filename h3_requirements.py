@@ -117,15 +117,17 @@ BREEZE_TTS2_HF_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
 BREEZE_OMNI_READY_MARKER = "h3-breeze-omni-ready.txt"
 BREEZE_OMNI_PYTHON = "3.12"
 BREEZE_OMNI_REQUIREMENTS = (
-    "vllm-omni>=0.2.0",
-    "huggingface-hub>=1.5,<2",
+    "vllm==0.34.0",
+    "vllm-omni==0.34.0",
     "hf-xet>=1.1",
     "soundfile>=0.12.1",
     "requests>=2.32",
 )
 BREEZE_OMNI_SMOKE = (
     "import torch, vllm, vllm_omni, soundfile, hf_xet; "
-    "assert torch.version.cuda, 'Breeze-Omni installed CPU-only Torch'"
+    "from vllm_omni.entrypoints.cli.main import main; "
+    "assert torch.version.cuda, 'Breeze-Omni installed CPU-only Torch'; "
+    "assert callable(main)"
 )
 WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
