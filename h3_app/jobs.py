@@ -607,8 +607,15 @@ class JobCoordinator:
                 job.state = "preparing"
                 job.stage = "Preparing inputs and models" if requires_gpu else "Calling image API"
                 if requires_gpu:
+                    claim_family = job.family
+                    if job.family == "gallery":
+                        from .catalog import UNLIMITED_SVG
+
+                        inputs = job.values() if job.snapshot_json else values or []
+                        if len(inputs) >= 3 and inputs[0] == "Image" and inputs[2] == UNLIMITED_SVG:
+                            claim_family = "unlimited_svg"
                     for hook in list(self.gpu_claim_hooks):
-                        hook(job.family)
+                        hook(claim_family)
                 job.has_gpu = requires_gpu
                 from .llm.gemini import owner_context
 

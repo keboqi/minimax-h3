@@ -248,6 +248,8 @@ class AudioPageState(OwnerPageState):
         return out
 
     def may_read_media(self, owner: str, path: Path) -> bool:
+        if path.suffix.lower() not in UPLOAD_EXTENSIONS:
+            return False
         runtime = self.services.runtime()
         public_roots = (Path(runtime.output_dir).resolve(), Path(runtime.outputs_dir).resolve())
         return self.may_read(owner, path) or any(path.is_relative_to(root) for root in public_roots)
@@ -390,12 +392,18 @@ class AudioPageState(OwnerPageState):
             "is_a100": is_a100(),
         }
 
+    def sound_library(self, owner: str, runtime: RuntimeConfig) -> list[dict]:
+        return [
+            {**audio_library.serialize_sound(sound), "audio_path": self.grant(owner, sound.audio.resolve())}
+            for sound in audio_library.list_sound_presets(runtime)
+        ]
+
     def boot_payload(self, owner: str) -> dict[str, Any]:
         runtime = self.services.runtime()
         state = self.load(owner)
         breeze_cfg = load_breeze_settings()
         voices = [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)]
-        sounds = [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]
+        sounds = self.sound_library(owner, runtime)
         public_state = {k: v for k, v in state.items() if k != "writer"}
         public_state["recent_takes"] = self.serialize_takes(owner, state["recent_takes"])
         return {
@@ -704,9 +712,9 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
     @app.get(f"{API}/sounds")
     @guarded
     def get_sounds(request: Request):
-        del request
+        owner = owner_of(request)
         runtime = pages.services.runtime()
-        return {"sounds": [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]}
+        return {"sounds": pages.sound_library(owner, runtime)}
 
     @app.get(f"{API}/sounds/audio")
     def stream_sound_audio(name: str):
@@ -730,16 +738,16 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         )
         return {
             "saved": audio_library.serialize_sound(preset),
-            "sounds": [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)],
+            "sounds": pages.sound_library(owner, runtime),
         }
 
     @app.post(f"{API}/sounds/delete")
     @guarded
     def remove_sound_route(request: Request, body: dict[str, Any] = Body(default={})):
-        owner_of(request)
+        owner = owner_of(request)
         runtime = pages.services.runtime()
         audio_library.delete_sound_preset(str(body.get("name") or ""), runtime)
-        return {"sounds": [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]}
+        return {"sounds": pages.sound_library(owner, runtime)}
 
     @app.post(f"{API}/breeze-adapt")
     @guarded
@@ -1087,6 +1095,8 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                     "words": res.words,
                     "vtt": audio_align.format_vtt(res.segments, include_word_tags=False) if res.segments else "",
                     "srt": audio_align.format_srt(res.segments) if res.segments else "",
+                    "vocals_path": str(res.vocals_path or ""),
+                    "background_path": str(res.background_path or ""),
                     "vocals_url": pages.media_url_for(res.vocals_path, owner=owner) if res.vocals_path else "",
                     "background_url": pages.media_url_for(res.background_path, owner=owner) if res.background_path else "",
                 }

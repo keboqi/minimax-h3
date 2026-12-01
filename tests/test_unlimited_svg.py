@@ -81,6 +81,24 @@ class UnlimitedSvgWorkerTests(unittest.TestCase):
             with self.assertRaises(H3Error):
                 unlimited_svg.validate_unlimited_svg_temperature(bad)
 
+    def test_gallery_claim_keeps_worker_for_consecutive_svg_conversions(self):
+        import json
+        from h3_app.jobs import Job, JobCoordinator
+
+        jobs = JobCoordinator()
+        jobs.add_gpu_claim_hook(unlimited_svg.release_for_job)
+        inputs = ["Image", "input.png", UNLIMITED_SVG]
+        with patch.object(unlimited_svg, "stop") as stop:
+            with jobs.run("owner", "gallery", values=inputs):
+                pass
+            accepted = Job("owner", "gallery", snapshot_json=json.dumps(inputs))
+            with jobs.run("owner", "gallery", accepted=accepted):
+                pass
+            stop.assert_not_called()
+            with jobs.run("owner", "gallery", values=["Image", "input.png", "Upscale"]):
+                pass
+            stop.assert_called_once()
+
     def test_release_for_job_stops_worker_for_other_families(self):
         with patch.object(unlimited_svg, "stop") as stop:
             unlimited_svg.release_for_job("unlimited_svg")

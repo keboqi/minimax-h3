@@ -333,7 +333,7 @@
                   boot.state.ui.take_a = tk.id;
                   api.post("/state", {ui: {take_a: tk.id}}).catch(() => {});
                 }
-                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.kind === "tts" ? tk.audio_path : ""});
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path});
                 renderSessionTakes();
               }),
             }),
@@ -351,7 +351,7 @@
                   boot.state.ui.take_b = tk.id;
                   api.post("/state", {ui: {take_b: tk.id}}).catch(() => {});
                 }
-                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.kind === "tts" ? tk.audio_path : ""});
+                setStageAudio(tk.audio_url, tk.meta, tk.words || [], {title: tk.title, pathHint: tk.audio_path});
                 renderSessionTakes();
               }),
             }),
@@ -719,7 +719,7 @@
             `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`,
             `${s.duration}s · Saved Sound`,
             [],
-            {title: s.name},
+            {title: s.name, pathHint: s.audio_path},
           ),
         }),
         h("button", {
@@ -1069,7 +1069,7 @@
     $("tts-ref-hint").textContent = path ? "Reference audio attached" : "Drop or choose a clean 4–15s vocal sample";
     $("btn-clear-tts-ref").hidden = !path;
     $("btn-save-clone-voice").hidden = !path;
-    if (url) setStageAudio(url, "Reference clip", [], {title: name || "Reference clip"});
+    if (url) setStageAudio(url, "Reference clip", [], {title: name || "Reference clip", pathHint: path});
   };
 
   const setAnalyzeClip = ({name, path, url}) => {
@@ -1079,9 +1079,9 @@
     $("an-source-hint").textContent = path ? "Ready for transcription & word alignment" : "Upload, pick from Media, or use your active stage take";
     $("btn-an-clear").hidden = !path;
     if (url) {
-      transcribeStems = {vocals: "", background: "", full: url};
+      transcribeStems = {vocals: "", background: "", full: {url, path}};
       $("stem-solo-seg").hidden = true;
-      setStageAudio(url, "Source clip", [], {title: display});
+      setStageAudio(url, "Source clip", [], {title: display, pathHint: path});
     }
   };
 
@@ -1121,7 +1121,7 @@
           banner.hidden = true;
           const {a} = currentStageSlots();
           if (a && (activeMode === "song" || activeMode === "music")) {
-            setStageAudio(a.audio_url, a.meta, [], {title: a.title});
+            setStageAudio(a.audio_url, a.meta, [], {title: a.title, pathHint: a.audio_path});
           }
           renderSessionTakes();
           break;
@@ -1651,7 +1651,7 @@
       await pollRun("voice_design", run.id, (res) => {
         const firstOk = (res.candidates || []).find((c) => c.audio_url);
         if (firstOk) {
-          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1", mode: runMode});
+          setStageAudio(firstOk.audio_url, firstOk.engine, [], {title: "Candidate 1", pathHint: firstOk.audio_path, mode: runMode});
         }
         const box = $("vd-candidates");
         box.replaceChildren(...(res.candidates || []).map((c, idx) => h("div", {class: "take-card"},
@@ -1715,7 +1715,7 @@
               $("duck-music-path").value = first.audio_path;
               $("duck-music-label").textContent = "Stable Audio 3 stem";
             }
-            setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Underscore Stem", mode: runMode});
+            setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Underscore Stem", pathHint: first.audio_path, mode: runMode});
           }
           renderSessionTakes();
         });
@@ -1735,7 +1735,7 @@
         if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
         const first = (res.takes || []).find((t) => t.audio_url);
         if (first) {
-          setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Variation 1", mode: runMode});
+          setStageAudio(first.audio_url, `Stable Audio 3 · ${first.duration_seconds}s`, [], {title: "Variation 1", pathHint: first.audio_path, mode: runMode});
         }
         renderSessionTakes();
         const box = $("sfx-results");
@@ -1784,15 +1784,16 @@
         analyzeView = alignedLines.length ? "turns" : "text";
         lastTranscriptExport = {srt: res.srt || "", vtt: res.vtt || ""};
         transcribeStems = {
-          vocals: res.vocals_url || "",
-          background: res.background_url || "",
-          full: res.source_url || "",
+          vocals: res.vocals_url && {url: res.vocals_url, path: res.vocals_path},
+          background: res.background_url && {url: res.background_url, path: res.background_path},
+          full: {url: res.source_url, path: res.source_path},
         };
         activeStemSolo = res.vocals_url ? "vocals" : "full";
         if (activeMode === "transcribe") refreshStemSoloBar();
         const playUrl = res.vocals_url || res.source_url || "";
         setStageAudio(playUrl, `${res.engine} · ${res.language || "detected"}`, res.words || [], {
           title: $("an-source-label").textContent || "Transcribed Clip",
+          pathHint: transcribeStems[activeStemSolo].path,
           mode: runMode,
         });
         renderAnalyzeTurns();
@@ -1812,6 +1813,7 @@
         lastAlignExport = {srt: res.srt || "", vtt: res.vtt || "", json: res.json || ""};
         setStageAudio(res.source_url || "", `Aligned ${res.words?.length || 0} words (${res.duration_seconds}s)`, res.words || [], {
           title: $("an-source-label").textContent || "Aligned Clip",
+          pathHint: res.source_path,
           selectedWordIndex: selectedWordRef ? 0 : -1,
           mode: runMode,
         });
@@ -1835,8 +1837,11 @@
     ];
     seg(bar, opts, activeStemSolo, (picked) => {
       activeStemSolo = picked;
-      const url = transcribeStems[picked];
-      if (url) $("stage-audio").src = url;
+      const stem = transcribeStems[picked];
+      const stage = stageByMode.get("transcribe");
+      if (stage && stem?.url) {
+        setStageAudio(stem.url, stage.label, stage.words, {...stage, pathHint: stem.path});
+      }
       refreshStemSoloBar();
     });
   };
@@ -2043,7 +2048,7 @@
         },
         onSelectSound: (s) => {
           setStageAudio(`/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, `${s.duration}s · Sound Library`, [], {
-            title: s.name,
+            title: s.name, pathHint: s.audio_path,
           });
         },
         onDesignNew: () => switchMode("voice_design"),
@@ -2146,9 +2151,9 @@
       });
     });
     $("btn-tts-ref-stage").addEventListener("click", () => {
-      const a = selectedStageTake();
-      if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
-      setCloneClip({name: a.title, path: a.audio_path, url: a.audio_url});
+      const stage = stageByMode.get(activeMode);
+      if (!stage?.pathHint) return toast("Generate or upload an audio clip first.", true);
+      setCloneClip({name: stage.title, path: stage.pathHint, url: stage.url});
     });
     $("btn-clear-tts-ref").addEventListener("click", () => setCloneClip({name: "", path: "", url: ""}));
     wireDropZone("tts-clone-drop", setCloneClip);
@@ -2304,6 +2309,7 @@
           if (res.recent_takes) boot.state.recent_takes = res.recent_takes;
           setStageAudio(res.audio_url, `Ducked -${res.duck_depth_db} dB`, [], {
             title: `Ducked Mix (-${res.duck_depth_db} dB)`,
+            pathHint: res.audio_path,
             mode: "music",
           });
           renderSessionTakes();
@@ -2399,9 +2405,9 @@
       });
     });
     $("btn-an-stage").addEventListener("click", () => {
-      const a = selectedStageTake() || boot.state.recent_takes.find((take) => take.audio_path);
-      if (!a || !a.audio_path) return toast("Generate or upload an audio clip first.", true);
-      setAnalyzeClip({name: a.title, path: a.audio_path, url: a.audio_url});
+      const stage = stageByMode.get(activeMode);
+      if (!stage?.pathHint) return toast("Generate or upload an audio clip first.", true);
+      setAnalyzeClip({name: stage.title, path: stage.pathHint, url: stage.url});
     });
     $("btn-an-clear").addEventListener("click", () => setAnalyzeClip({name: "", path: "", url: ""}));
     wireDropZone("an-source-drop", setAnalyzeClip);
@@ -2413,23 +2419,24 @@
     $("btn-nudge-end-plus").addEventListener("click", () => nudgeSelectedWord("end", 0.02));
 
     $("btn-send-to-align").addEventListener("click", () => {
-      if (!analysisDrafts.align) analysisDrafts.align = $("an-transcript-box").value;
+      analysisDrafts.align = $("an-transcript-box").value;
       switchMode("align");
     });
     $("btn-stage-to-align").addEventListener("click", () => {
-      const take = selectedStageTake();
-      if (!analysisDrafts.align && activeMode === "tts") {
+      const stage = stageByMode.get(activeMode);
+      if (!stage?.pathHint) return toast("Choose a clip on stage first.", true);
+      if (activeMode === "tts") {
+        const take = allDisplayTakes().find((item) => item.audio_url === stage.url);
         analysisDrafts.align = take?.draft?.text || $("tts-text").value;
       }
       switchMode("align");
-      if (take?.audio_path) setAnalyzeClip({name: take.title, path: take.audio_path, url: take.audio_url});
+      setAnalyzeClip({name: stage.title, path: stage.pathHint, url: stage.url});
     });
     $("btn-stage-to-music").addEventListener("click", () => {
-      const take = selectedStageTake();
-      if (take?.audio_path) {
-        $("duck-speech-path").value = take.audio_path;
-        $("duck-speech-label").textContent = take.title;
-      }
+      const stage = stageByMode.get(activeMode);
+      if (!stage?.pathHint) return toast("Choose a clip on stage first.", true);
+      $("duck-speech-path").value = stage.pathHint;
+      $("duck-speech-label").textContent = stage.title;
       switchMode("music");
     });
 

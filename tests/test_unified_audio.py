@@ -287,6 +287,12 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
 
             sample_wav = runtime.output_dir / "sample_voice.wav"
             audio_pcm.write_wav(np.linspace(-0.2, 0.2, 24000, dtype=np.float32), 24000, sample_wav)
+            shared_svg = runtime.output_dir / "imported.svg"
+            shared_svg.write_text("<svg/>", encoding="utf-8")
+            for download in (False, True):
+                response = client.get("/audio/api/file", params={"path": str(shared_svg), "download": download})
+                self.assertEqual(response.status_code, 404)
+            self.assertEqual(client.get("/audio/api/file", params={"path": str(sample_wav)}).status_code, 200)
             sliced = audio_pcm.read_wav_slice(sample_wav, 0.0, 0.1, target_rate=24000)
             self.assertEqual(len(sliced), 2400)
 
