@@ -526,10 +526,13 @@ export function startWorkspace() {
       const missing = project.cast.filter((speaker) => !speaker.ready).length;
       if (!result) {
         const usingBreeze = project.settings?.tts_engine === "breeze_tts2";
+        const skipBreezeTranslate = project.settings?.breeze_translate_mode === "skip";
         title.textContent = missing ? `${missing} speaker${missing > 1 ? "s have" : " has"} no voice yet` : "Ready to speak";
         detail.textContent = missing ? "Give them voices in Cast & sounds, then speak."
           : usingBreeze
-            ? "Speak auto-translates the Drama 3 script for Breeze-TTS-2 (voice clone + direction + audio tags), then speaks and mixes."
+            ? (skipBreezeTranslate
+              ? "Speak strips Drama 3 audio tags and sends raw script lines directly to Breeze-TTS-2, then mixes."
+              : "Speak auto-translates the Drama 3 script for Breeze-TTS-2 (voice clone + direction + audio tags), then speaks and mixes.")
             : "Speak renders every line with its speaker's voice, then mixes in the sounds.";
       } else {
         const takes = result.takes;

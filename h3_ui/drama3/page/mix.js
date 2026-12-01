@@ -391,6 +391,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     if (engineControls && state.boot.tts_engines) {
       const translateCfg = state.boot.breeze_translate;
       const mode = settings.breeze_translate_mode || translateCfg?.default_mode || "single";
+      const isSkip = mode === "skip";
       const defaultsByMode = translateCfg?.default_model_by_mode || {
         single: "gemma-4-26b-a4b-it",
         line_by_line: "gemma-4-31b-it",
@@ -434,7 +435,9 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
               onclick: () => switchEngine(eng.id),
             }, eng.label))),
           h("span", {class: "muted small"}, isBreeze
-            ? "Script stays Drama 3 for view & edit. Speaking auto-translates to Breeze-TTS-2 (clone + direction + official EN/ZH audio tags)."
+            ? (isSkip
+              ? "Script stays Drama 3 for view & edit. Speaking strips Drama 3 audio tags and sends raw script lines to Breeze-TTS-2."
+              : "Script stays Drama 3 for view & edit. Speaking auto-translates to Breeze-TTS-2 (clone + direction + official EN/ZH audio tags).")
             : "Drama 3: native multi-speaker bracket cues and phoneme overrides.")),
         ...(isBreeze && translateCfg ? [h("div", {class: "breeze-translate-box"},
           h("div", {class: "field"},
@@ -445,7 +448,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
                 "aria-pressed": String(mode === opt.id),
                 onclick: () => switchMode(opt.id),
               }, opt.label)))),
-          h("label", {class: "field"},
+          ...(isSkip ? [] : [h("label", {class: "field"},
             h("span", {class: "label"}, "Translation LLM"),
             h("select", {
               id: "breeze-translate-model",
@@ -453,10 +456,12 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             }, translateCfg.models.map((modelId) => h("option", {
               value: modelId,
               selected: modelId === activeModel,
-            }, breezeModelLabel(modelId, translateCfg))))),
-          h("span", {class: "muted small"}, mode === "line_by_line"
-            ? "Translates each line individually with surrounding context (uses session/server GEMINI_API_KEY for Gemma/Gemini)."
-            : "Translates all lines in one request for fast, consistent pacing (uses session/server GEMINI_API_KEY for Gemma/Gemini)."))] : []),
+            }, breezeModelLabel(modelId, translateCfg)))))]),
+          h("span", {class: "muted small"}, isSkip
+            ? "Skips LLM translation. Strips Drama 3 audio tags and uses raw script lines for Breeze-TTS-2 generation."
+            : mode === "line_by_line"
+              ? "Translates each line individually with surrounding context (uses session/server GEMINI_API_KEY for Gemma/Gemini)."
+              : "Translates all lines in one request for fast, consistent pacing (uses session/server GEMINI_API_KEY for Gemma/Gemini)."))] : []),
       );
     }
     const presetTable = (isBreeze && state.boot.breeze_presets) ? state.boot.breeze_presets : state.boot.presets;

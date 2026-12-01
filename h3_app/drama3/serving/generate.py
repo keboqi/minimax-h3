@@ -874,9 +874,11 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     """
     from h3_app.audio.breeze_script import (
         TRANSLATE_MODE_LINE_BY_LINE,
+        TRANSLATE_MODE_SKIP,
         adapt_drama3_lines_for_breeze,
         normalize_translate_mode,
         resolve_translate_model,
+        strip_drama3_tags_for_breeze,
     )
     from h3_app.audio.serving import load_breeze_settings, resolve_breeze_server
     from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, normalize_speech_engine
@@ -985,10 +987,15 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     breeze_guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
     if using_breeze:
         reused_prev_translations = 0
+        skip_translate = breeze_translate_mode == TRANSLATE_MODE_SKIP
         if forced or remix_only:
             for chunk in chunks:
                 pchunk = matched_prev.get(chunk.index)
-                if pchunk and (pchunk.get("breeze_text") or pchunk.get("breeze_instructions")):
+                if not pchunk:
+                    continue
+                if skip_translate and forced and str(pchunk.get("take") or "") in forced:
+                    continue
+                if pchunk.get("breeze_text") or pchunk.get("breeze_instructions"):
                     breeze_adapted[chunk.index] = (
                         str(pchunk.get("breeze_instructions") or ""),
                         str(pchunk.get("breeze_text") or chunk.text),
@@ -1012,7 +1019,18 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         else:
             chunks_to_adapt = [c for c in chunks if c.index not in breeze_adapted]
 
-        if chunks_to_adapt:
+        if chunks_to_adapt and skip_translate:
+            for c in chunks_to_adapt:
+                breeze_adapted[c.index] = ("", strip_drama3_tags_for_breeze(c.text))
+            print(
+                f"[breeze-tts2] Skipping auto-translation for {len(chunks_to_adapt)} line(s) (stripped Drama 3 tags)",
+                flush=True,
+            )
+            yield GenerationUpdate(
+                None,
+                f"Skipped auto-translation for {len(chunks_to_adapt)} line(s); stripped Drama 3 tags for Breeze-TTS-2.",
+            )
+        elif chunks_to_adapt:
             cast_hints = {
                 speaker_label(speaker, names): " ".join(str(desc or "").split())
                 for speaker, desc in (getattr(request, "voice_descriptions", ()) or ())
@@ -1287,7 +1305,8 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             "tts_engine": resolved_tts_engine,
             "drama3_model": (breeze_cfg.active_model_label if using_breeze and breeze_cfg is not None else cfg.active_model_key),
             **({"breeze_translate_mode": breeze_translate_mode,
-                "breeze_translate_model": breeze_translate_model,
+                **({"breeze_translate_model": breeze_translate_model}
+                   if breeze_translate_mode != TRANSLATE_MODE_SKIP else {}),
                 "breeze_guidance_scale": breeze_guidance} if using_breeze else {}),
             "temperature": request.temperature,
             "top_p": request.top_p, "top_k": request.top_k, "parallel": request.parallel,

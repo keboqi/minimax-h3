@@ -28,6 +28,7 @@ from h3_app.audio.breeze_script import (
     GEMMA_SINGLE_DEFAULT_MODEL,
     TRANSLATE_MODE_LINE_BY_LINE,
     TRANSLATE_MODE_SINGLE,
+    TRANSLATE_MODE_SKIP,
     resolve_translate_model,
 )
 from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
@@ -297,6 +298,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                          "default_model": GEMMA_SINGLE_DEFAULT_MODEL},
                         {"id": TRANSLATE_MODE_LINE_BY_LINE, "label": "Line by line",
                          "default_model": GEMMA_LINE_BY_LINE_DEFAULT_MODEL},
+                        {"id": TRANSLATE_MODE_SKIP, "label": "Skip"},
                     ],
                     "models": list(BREEZE_TRANSLATE_MODELS),
                     "default_mode": DEFAULT_BREEZE_TRANSLATE_MODE,

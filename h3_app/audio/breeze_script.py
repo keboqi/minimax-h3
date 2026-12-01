@@ -39,7 +39,12 @@ from .breeze_tags import (
 PROMPT_TARGET = "Breeze script adapt"
 TRANSLATE_MODE_SINGLE = "single"
 TRANSLATE_MODE_LINE_BY_LINE = "line_by_line"
-BREEZE_TRANSLATE_MODES: tuple[str, ...] = (TRANSLATE_MODE_SINGLE, TRANSLATE_MODE_LINE_BY_LINE)
+TRANSLATE_MODE_SKIP = "skip"
+BREEZE_TRANSLATE_MODES: tuple[str, ...] = (
+    TRANSLATE_MODE_SINGLE,
+    TRANSLATE_MODE_LINE_BY_LINE,
+    TRANSLATE_MODE_SKIP,
+)
 DEFAULT_BREEZE_TRANSLATE_MODE = TRANSLATE_MODE_SINGLE
 
 GEMMA_SINGLE_DEFAULT_MODEL = "gemma-4-26b-a4b-it"
@@ -60,6 +65,8 @@ BREEZE_TRANSLATE_MODELS: tuple[str, ...] = (
 
 def normalize_translate_mode(raw: str | None) -> str:
     value = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if value in {TRANSLATE_MODE_SKIP, "off", "none", "raw", "disabled", "no_translate"}:
+        return TRANSLATE_MODE_SKIP
     if value in {TRANSLATE_MODE_LINE_BY_LINE, "line", "lines", "per_line"}:
         return TRANSLATE_MODE_LINE_BY_LINE
     return TRANSLATE_MODE_SINGLE
@@ -75,6 +82,7 @@ _SCOPED_OPEN_RE = re.compile(r"<(whisper|soft|emphasis|stress|forceful|fast|slow
 _SCOPED_CLOSE_RE = re.compile(r"</(whisper|soft|emphasis|stress|forceful|fast|slow)>", re.IGNORECASE)
 _PAUSE_RE = re.compile(r"<#\s*(-?\d+(?:\.\d+)?)\s*#>")
 _GENERIC_XML_RE = re.compile(r"<[^>\r\n]+>")
+_OFFICIAL_ZH_TAGS = frozenset(BREEZE_TAGS_ZH.values())
 
 _SCOPED_DIRECTION_EN = {
     "whisper": "dropping into a quiet, conspiratorial whisper",
@@ -170,6 +178,28 @@ def _translate_cue_to_zh(cues: list[str]) -> str:
         if mapped:
             parts.append("、".join(dict.fromkeys(mapped)))
     return "，".join(parts)
+
+
+def strip_drama3_tags_for_breeze(raw_text: str, *, language_hint: str = "") -> str:
+    """Strip Drama 3-specific audio/markup tags while keeping raw spoken text (and native Breeze tags)."""
+    cleaned, _effects = extract_speaker_effects(str(raw_text or ""))
+    cleaned = strip_notes(cleaned)
+    lang = detect_speech_language(cleaned, language_hint)
+
+    cleaned = _PAUSE_RE.sub(" ", cleaned)
+    cleaned = _SCOPED_OPEN_RE.sub(" ", cleaned)
+    cleaned = _SCOPED_CLOSE_RE.sub(" ", cleaned)
+    cleaned = _GENERIC_XML_RE.sub(" ", cleaned)
+
+    def _strip_bracket(match: re.Match[str]) -> str:
+        if lang == "zh" and match.group(0) in _OFFICIAL_ZH_TAGS:
+            return match.group(0)
+        return " "
+
+    spoken = _BRACKET_RE.sub(_strip_bracket, cleaned)
+    spoken = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", spoken)
+    spoken = re.sub(r"[ \t]{2,}", " ", spoken).strip()
+    return spoken or strip_notes(str(raw_text or "")).strip()
 
 
 def adapt_line_deterministic(
@@ -447,6 +477,26 @@ def adapt_drama3_lines_for_breeze(
         return []
 
     resolved_mode = normalize_translate_mode(mode)
+    if resolved_mode == TRANSLATE_MODE_SKIP:
+        out: list[BreezeAdaptedLine] = []
+        for idx, entry in enumerate(items):
+            item_id = str(entry.get("id", idx))
+            speaker = str(entry.get("speaker") or "")
+            raw_text = str(entry.get("text") or "")
+            stripped = strip_drama3_tags_for_breeze(raw_text, language_hint=language_hint)
+            lang = detect_speech_language(stripped, language_hint)
+            out.append(
+                BreezeAdaptedLine(
+                    id=item_id,
+                    speaker=speaker,
+                    language=lang,
+                    instructions="",
+                    text=stripped,
+                    source_mode="skip",
+                )
+            )
+        return out
+
     explicit_model = str(model or "").strip() or None
     cache_model_tag = explicit_model or ""
     translate_every_line = bool(translate_all_lines or explicit_model is not None or resolved_mode == TRANSLATE_MODE_LINE_BY_LINE)
@@ -608,8 +658,10 @@ __all__ = [
     "PROMPT_TARGET",
     "TRANSLATE_MODE_LINE_BY_LINE",
     "TRANSLATE_MODE_SINGLE",
+    "TRANSLATE_MODE_SKIP",
     "adapt_drama3_lines_for_breeze",
     "adapt_line_deterministic",
     "normalize_translate_mode",
     "resolve_translate_model",
+    "strip_drama3_tags_for_breeze",
 ]

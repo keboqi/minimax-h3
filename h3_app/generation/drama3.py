@@ -60,7 +60,7 @@ def validate_drama3(request):
         from h3_app.audio.breeze_script import BREEZE_TRANSLATE_MODES
         mode = str(getattr(request, "breeze_translate_mode", "single") or "single").strip()
         if mode not in BREEZE_TRANSLATE_MODES:
-            raise H3Error("Choose single request or line-by-line auto-translation for Breeze-TTS-2.")
+            raise H3Error("Choose single request, line-by-line, or skip for Breeze-TTS-2 auto-translation.")
         guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
         if not 0.5 <= guidance <= 6.0:
             raise H3Error("Breeze-TTS-2 guidance_scale must be between 0.5 and 6.0.")

@@ -208,6 +208,37 @@ class BreezeAutoTranslateModesTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.kwargs["openai_model"], "gpt-6-luna")
         self.assertEqual(out[0].source_mode, "llm")
 
+    def test_skip_mode_strips_drama3_tags_without_llm_calls(self):
+        items = [
+            {
+                "id": "0",
+                "speaker": "Mia",
+                "text": "<phone_call>[hushed, uneasy] <whisper>Stay quiet</whisper> <#0.5#> [sighs] (laughs) here{hɪr}.</phone_call>",
+                "cast_hint": "Warm contralto",
+            },
+            {
+                "id": "1",
+                "speaker": "林",
+                "text": "[紧张地] <soft>别出声</soft> [sighs] [叹气] 很重{zhòng}。",
+                "cast_hint": "低沉男声",
+            },
+        ]
+        with patch("h3_app.audio.breeze_script.gemma.ask_json") as mocked_gemma, \
+                patch("h3_app.audio.breeze_script.common.write_prompt") as mocked_writer:
+            out = breeze_script.adapt_drama3_lines_for_breeze(
+                items,
+                runtime=self.runtime,
+                mode=breeze_script.TRANSLATE_MODE_SKIP,
+                translate_all_lines=True,
+            )
+        mocked_gemma.assert_not_called()
+        mocked_writer.assert_not_called()
+        self.assertEqual([row.source_mode for row in out], ["skip", "skip"])
+        self.assertEqual(out[0].instructions, "")
+        self.assertEqual(out[0].text, "Stay quiet (laughs) here.")
+        self.assertEqual(out[1].instructions, "")
+        self.assertEqual(out[1].text, "别出声 [叹气] 很重。")
+
 
 class SoundstageBreezeVoiceDesignTests(unittest.TestCase):
     def setUp(self):
@@ -521,6 +552,66 @@ class SoundstageBreezeSpeakEndToEndTests(unittest.TestCase):
             self.assertEqual([c["reused"] for c in tweaked_snap["chunks"]], [False, True])
             self.assertEqual(tweaked_snap["chunks"][1]["take"], first_keys[1])
 
+    def test_speak_with_skip_mode_strips_drama3_tags_and_skips_llm(self):
+        ref_wav = self.root / "mia_skip_ref.wav"
+        tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 220 * 1.2, int(24000 * 1.2)))).astype(np.float32)
+        audio_pcm.write_wav(tone, 24000, ref_wav)
+        out_wav = audio_pcm.encode_wav(tone, 24000)
+
+        sent_payloads: list[dict] = []
+        fake_server = OmniBreezeServer(
+            self.runtime,
+            BreezeServingSettings(backend=BACKEND_VLLM_OMNI, omni_port=8091),
+        )
+
+        def fake_speech(payload: dict) -> bytes:
+            sent_payloads.append(payload)
+            return out_wav
+
+        request = generation_requests.Drama3Request(
+            text="Mia: [softly] <whisper>Keep moving</whisper>, [sighs] (laughs) right now.",
+            voices=((0, str(ref_wav), "Reference clip words."),),
+            temperature=0.9,
+            top_p=0.95,
+            top_k=50,
+            max_frames=2048,
+            parallel=1,
+            retries=0,
+            voice_names=((0, "Mia"),),
+            script_mode="Basic",
+            word_timing=False,
+            title="Skip Scene",
+            tts_engine="breeze_tts2",
+            breeze_translate_mode="skip",
+            breeze_translate_model="gemma-4-26b-a4b-it",
+            breeze_guidance_scale=2.5,
+        )
+        validate_drama3(request)
+
+        def fake_save_mp3(_samples, _rate, target: Path):
+            target.write_bytes(b"ID3FAKE")
+
+        with patch("h3_app.audio.serving.resolve_breeze_server", return_value=fake_server), \
+                patch("h3_app.audio.serving.load_breeze_settings", return_value=fake_server.settings), \
+                patch.object(fake_server, "ensure_ready", return_value=None), \
+                patch.object(fake_server, "speech", side_effect=fake_speech), \
+                patch("h3_app.audio.breeze_script.gemma.ask_json") as mocked_gemma, \
+                patch("h3_app.audio.breeze_script.common.write_prompt") as mocked_writer, \
+                patch.object(drama_audio, "save_mp3", side_effect=fake_save_mp3):
+            updates = list(
+                drama_generate.generate_drama3_served(request, runtime=self.runtime, free_gpu=lambda: None)
+            )
+
+        mocked_gemma.assert_not_called()
+        mocked_writer.assert_not_called()
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(sent_payloads[0]["input"], "Keep moving, (laughs) right now.")
+        self.assertNotIn("instructions", sent_payloads[0])
+        out_path = Path(updates[-1].output["value"])
+        snap = result_settings(out_path)
+        self.assertEqual(snap["breeze_translate_mode"], "skip")
+        self.assertNotIn("breeze_translate_model", snap)
+
     def test_omni_breeze_server_wakes_sleeping_process_before_health_check(self):
         server = OmniBreezeServer(self.runtime, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
         server.process = Mock()
@@ -600,6 +691,7 @@ class SoundstagePageBreezeApiTests(unittest.TestCase):
         boot = self.client.get(f"{API}/boot").json()
         self.assertIn("Breeze-TTS-2", boot["voice_engines"])
         self.assertEqual([e["id"] for e in boot["tts_engines"]], ["drama3", "breeze_tts2"])
+        self.assertEqual([m["id"] for m in boot["breeze_translate"]["modes"]], ["single", "line_by_line", "skip"])
         self.assertEqual(boot["breeze_translate"]["default_mode"], "single")
         self.assertEqual(boot["breeze_translate"]["default_model"], "gemma-4-26b-a4b-it")
         self.assertEqual(boot["breeze_translate"]["default_model_by_mode"]["single"], "gemma-4-26b-a4b-it")
@@ -642,6 +734,18 @@ class SoundstagePageBreezeApiTests(unittest.TestCase):
         self.assertEqual(saved["breeze_translate_mode"], "line_by_line")
         self.assertEqual(saved["breeze_translate_model"], "gemma-4-31b-it")
         self.assertEqual(saved["breeze_guidance_scale"], 3.0)
+
+        # Skip mode is accepted and saved cleanly
+        skip_res = self.client.patch(
+            f"{API}/project/settings", params={"name": "Harbor"}, json={"breeze_translate_mode": "skip"}
+        )
+        self.assertEqual(skip_res.status_code, 200, skip_res.text)
+        self.assertEqual(skip_res.json()["settings"]["breeze_translate_mode"], "skip")
+
+        # Restore line_by_line before speak test below
+        self.client.patch(
+            f"{API}/project/settings", params={"name": "Harbor"}, json={"breeze_translate_mode": "line_by_line"}
+        )
 
         # Invalid choice rejected cleanly
         bad_res = self.client.patch(
