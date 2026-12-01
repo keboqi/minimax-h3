@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Callable
 
@@ -67,7 +68,7 @@ class SingleBundleWorker:
     def models_dir(runtime) -> Path:
         return (runtime.comfy_dir / "models").resolve()
 
-    def prepare(self, runtime, log: Path) -> Path:
+    def prepare(self, runtime, log: Path, *, report: Callable[[str], None] | None = None) -> Path:
         venv = Path(
             os.getenv(self.spec.venv_env_var)
             or runtime.script_dir / "h3" / self.spec.default_venv_dirname
@@ -81,9 +82,18 @@ class SingleBundleWorker:
             ready_marker=self.spec.ready_marker,
             install_commands=self.spec.install_commands,
             timeout=self.spec.setup_timeout,
+            report=report,
         )
 
-    def ensure_weights(self, runtime, python: Path, log: Path, *, hf_token: str | None = None) -> bool:
+    def ensure_weights(
+        self,
+        runtime,
+        python: Path,
+        log: Path,
+        *,
+        hf_token: str | None = None,
+        report: Callable[[str], None] | None = None,
+    ) -> bool:
         """Download once, online; the resident worker itself never touches the Hub."""
         models = self.models_dir(runtime)
         if self.spec.weights_ready(models):
@@ -97,6 +107,7 @@ class SingleBundleWorker:
             timeout=runtime.generation_timeout,
             env=env,
             label=f"{self.spec.label} download",
+            report=report,
         )
         gpu_runtime.persist_caches()
         return True
@@ -121,10 +132,26 @@ class SingleBundleWorker:
         release_hook: Callable[[str], None],
         force_offload: bool = False,
         hf_token: str | None = None,
+        report: Callable[[str], None] | None = None,
     ) -> dict:
         if is_cpu_only():
             raise H3Error(CPU_ONLY_MESSAGE)
         from h3_app.jobs import JOBS
+
+        def emit_console(message: str) -> None:
+            if not message:
+                return
+            try:
+                print(f"[{self.spec.label}] {message}", flush=True)
+            except UnicodeEncodeError:
+                encoding = sys.stdout.encoding or "ascii"
+                safe = message.encode(encoding, errors="replace").decode(encoding)
+                print(f"[{self.spec.label}] {safe}", flush=True)
+
+        def worker_progress(message: str) -> None:
+            emit_console(message)
+            if report is not None:
+                report(message)
 
         JOBS.add_gpu_claim_hook(release_hook)
         with self.slot.lock:
@@ -132,12 +159,13 @@ class SingleBundleWorker:
             worker = self.slot.running()
             if worker is None:
                 setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
-                python = self.prepare(runtime, setup_log)
-                self.ensure_weights(runtime, python, setup_log, hf_token=hf_token)
+                python = self.prepare(runtime, setup_log, report=report)
+                self.ensure_weights(runtime, python, setup_log, hf_token=hf_token, report=report)
                 self.slot.stop()
                 if force_offload:
                     free_gpu()
                 self.make_room(free_gpu)
+                worker_progress(f"Starting {self.spec.label} worker…")
                 self.slot.worker = self.worker_cls(
                     python,
                     self.models_dir(runtime),
@@ -146,7 +174,7 @@ class SingleBundleWorker:
                 worker = self.slot.worker
             elif force_offload:
                 free_gpu()
-            reply = self.slot.request(worker, payload, runtime.generation_timeout)
+            reply = self.slot.request(worker, payload, runtime.generation_timeout, report=worker_progress)
         gpu_runtime.persist_caches()
         return reply
 

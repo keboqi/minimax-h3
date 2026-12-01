@@ -25,15 +25,23 @@ test("a restored speech slot hands alignment the selected recording and its save
   assert.equal(handoff.transcript, restored.draft.text);
 });
 
-test("Song keeps its own selected take and hands off its audio", () => {
+test("Song & Music keeps its own selected take and hands off its audio", () => {
   const items = [
     {index: 0, number: 1, url: "/first.wav", path: "first.wav"},
     {index: 1, number: 2, url: "/second.wav", path: "second.wav"},
   ];
-  const state = {activeMode: "song", songState: {takes: {items, a: 0, b: 1}}, recentTakes: [], ui: {}};
+  const state = {activeMode: "music", songState: {takes: {items, a: 0, b: 1}}, recentTakes: [], ui: {}};
   const selected = selectedStageTake(state, "A");
   assert.equal(selected.audio_url, "/first.wav");
-  const handoff = alignmentHandoff(stage(selected), "song", displayTakes(state), "Current draft");
+  const handoff = alignmentHandoff(stage(selected), "music", displayTakes(state), "Current draft");
   assert.equal(handoff.clip.path, "first.wav");
   assert.equal(handoff.transcript, undefined);
+
+  const stableTakes = [
+    {id: "legacy-song", kind: "song", audio_url: "/legacy.wav", audio_path: "legacy.wav"},
+    {id: "duck-mix", kind: "music", audio_url: "/duck.wav", audio_path: "duck.wav"},
+    {id: "sfx-one", kind: "sfx", audio_url: "/sfx.wav", audio_path: "sfx.wav"},
+  ];
+  const stableState = {activeMode: "music", smEngineOverride: "stable_audio", recentTakes: stableTakes, ui: {}};
+  assert.deepEqual(displayTakes(stableState).map((t) => t.id), ["legacy-song", "duck-mix"]);
 });

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Callable
 
 from h3_app import unlimited_svg_worker as layout
 from h3_app.catalog import (
@@ -94,20 +95,26 @@ def run(
     free_gpu,
     force_offload: bool = False,
     hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+    preview_path: Path | str | None = None,
 ) -> dict:
     """Convert one raster image into an editable SVG via the resident Unlimited-SVG worker."""
     checked_temp = validate_unlimited_svg_temperature(temperature)
+    payload = {
+        "op": "vectorize",
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "temperature": checked_temp,
+        "seed": int(seed),
+    }
+    if preview_path is not None:
+        payload["preview_path"] = str(preview_path)
     return _MANAGER.run_request(
-        {
-            "op": "vectorize",
-            "input_path": str(input_path),
-            "output_path": str(output_path),
-            "temperature": checked_temp,
-            "seed": int(seed),
-        },
+        payload,
         runtime=runtime,
         free_gpu=free_gpu,
         release_hook=release_for_job,
         force_offload=force_offload,
         hf_token=hf_token,
+        report=report,
     )

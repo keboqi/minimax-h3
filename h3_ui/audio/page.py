@@ -1,6 +1,6 @@
 """Unified Audio Studio page (`/audio/`) and its JSON REST API.
 
-Unifies TTS, Voice Design, Song, Music (Instrumental Underscore), Sound Effects (SFX),
+Unifies TTS, Voice Design, Song & Music (vocals and instrumental underscore), Sound Effects (SFX),
 Transcribe (ASR, Diarization & Stems), and Word-Level Alignment onto `h3_app/audio/*`,
 with zero duplicated backend or player code.
 """
@@ -65,8 +65,14 @@ STATIC_TYPES = {
 ROUTE = "/audio"
 API = f"{ROUTE}/api"
 
-MODES = ("tts", "voice_design", "song", "music", "sfx", "transcribe", "align")
+MODES = ("tts", "voice_design", "music", "sfx", "transcribe", "align")
+MODE_ALIASES = {"song": "music"}
 RUN_KINDS = ("tts", "voice_design", "sfx", "transcribe", "align", "music_duck")
+
+
+def _normalize_mode(mode: Any) -> str | None:
+    resolved = MODE_ALIASES.get(str(mode or ""), str(mode or ""))
+    return resolved if resolved in MODES else None
 AUDIO_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"})
 VIDEO_EXTS = frozenset({".webm", ".mp4", ".mov", ".mkv"})
 UPLOAD_EXTENSIONS = AUDIO_EXTS | VIDEO_EXTS
@@ -208,8 +214,8 @@ class AudioPageState(OwnerPageState):
     def _normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         defaults = self._defaults()
         out = dict(defaults)
-        if raw.get("mode") in MODES:
-            out["mode"] = raw["mode"]
+        if (mode := _normalize_mode(raw.get("mode"))) is not None:
+            out["mode"] = mode
         for section in ("tts", "voice_design", "music", "sfx", "transcribe", "align", "ui"):
             merged = dict(defaults[section])
             if isinstance(raw.get(section), dict):
@@ -471,8 +477,8 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         owner = owner_of(request)
         with pages.lock:
             current = pages.load(owner)
-            if body.get("mode") in MODES:
-                current["mode"] = body["mode"]
+            if (mode := _normalize_mode(body.get("mode"))) is not None:
+                current["mode"] = mode
             for key in ("tts", "voice_design", "music", "sfx", "transcribe", "align", "ui"):
                 if isinstance(body.get(key), dict):
                     current[key] = {**current.get(key, {}), **body[key]}

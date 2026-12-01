@@ -111,9 +111,9 @@ class WorkerSlot:
         worker.stop()
         return True
 
-    def request(self, worker: ResidentWorker, payload: dict, timeout: float) -> dict:
+    def request(self, worker: ResidentWorker, payload: dict, timeout: float, *, report=None) -> dict:
         """Send ``payload`` to ``worker``, reaping it as :meth:`reaping` does."""
-        return self.reaping(worker, lambda: worker.request(payload, timeout=timeout))
+        return self.reaping(worker, lambda: worker.request(payload, timeout=timeout, report=report))
 
     def reaping(self, worker: ResidentWorker, action):
         """Run ``action``; cancellation, timeouts and crashes reap ``worker``.

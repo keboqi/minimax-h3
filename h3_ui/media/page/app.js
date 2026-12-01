@@ -310,6 +310,11 @@
         : item.mode === "Audio" ? h("audio", {controls: true, preload: "metadata"})
           : h("video", {controls: true, preload: "metadata", playsInline: true});
       node.src = item.url;
+      if (item.mode === "Image" && item.svg) {
+        node.dataset.svg = "true";
+        node.title = "Click to open fullscreen & zoom";
+        node.addEventListener("click", () => openSvgViewer({url: item.url, title: item.name, live: false}));
+      }
       preview.append(node);
     }
     const holder = $("views");
@@ -387,6 +392,7 @@
         : item.mode === "Audio" ? "Download audio" : "Download video";
 
     $("layers-open").hidden = !item.layered;
+    $("svg-fullscreen").hidden = !item.svg;
     const comparable = item.mode !== "Audio" && Boolean(item.asset_id);
     $("add-a").hidden = $("add-b").hidden = item.mode === "Audio";
     $("add-a").disabled = $("add-b").disabled = !comparable;
@@ -590,6 +596,7 @@
 
   // Long work -----------------------------------------------------------------
   const RUN_STATUS = {scan: "scan-status", download: "download-status", enhance: "enhance-status"};
+  let lastLivePreviewUrl = null;
   const anyActive = () => Object.values(app.runs).some((run) => run?.active);
   const takeRuns = (runs) => {
     app.runs = runs || {};
@@ -611,6 +618,27 @@
     $("batch-progress").hidden = !enhancement?.batch;
     $("batch-stop").hidden = !enhancement?.active;
     $("batch-stop").disabled = Boolean(enhancement?.stopping);
+    const liveUrl = enhancement?.active ? enhancement.preview_url || null : null;
+    if (liveUrl) {
+      $("enhance-live-box").hidden = false;
+      if (liveUrl !== lastLivePreviewUrl) {
+        lastLivePreviewUrl = liveUrl;
+        const probe = new Image();
+        probe.onload = () => {
+          if (lastLivePreviewUrl !== liveUrl) return;
+          $("enhance-live-preview").src = liveUrl;
+          if (svgViewer.live && $("svg-viewer-dialog").open) {
+            updateLiveSvgViewer(liveUrl, enhancement.status);
+          }
+        };
+        probe.src = liveUrl;
+      } else if (svgViewer.live && $("svg-viewer-dialog").open && enhancement?.status) {
+        $("svg-viewer-status").textContent = enhancement.status;
+      }
+    } else {
+      lastLivePreviewUrl = null;
+      $("enhance-live-box").hidden = true;
+    }
     renderEnhanceActions();
     if (app.runs.scan?.active) $("status").textContent = app.runs.scan.status;
     if (anyActive()) poll();
@@ -622,6 +650,9 @@
       if (app.mode !== run.mode) changeMode(run.mode);
       await loadItems({reset: true});
       await select(run.result);
+      if (svgViewer.live && $("svg-viewer-dialog").open && app.item?.svg) {
+        openSvgViewer({url: app.item.url, title: app.item.name, live: false, keepOpen: true});
+      }
       return;
     }
     await loadItems();
@@ -632,7 +663,8 @@
     app.polling = true;
     try {
       while (anyActive()) {
-        await new Promise((resolve) => setTimeout(resolve, 1200));
+        const delay = app.runs.enhance?.active ? 600 : 1200;
+        await new Promise((resolve) => setTimeout(resolve, delay));
         takeRuns((await request("GET", "/run")).runs);
       }
     } catch (error) {
@@ -640,6 +672,192 @@
     } finally {
       app.polling = false;
     }
+  };
+
+  // Fullscreen SVG Zoom & Pan Viewer ------------------------------------------
+  const SVG_MIN_ZOOM = 0.1;
+  const SVG_MAX_ZOOM = 20;
+  const SVG_HINT = "Scroll to zoom · Drag to pan · Double-click to toggle 200%";
+  const svgViewer = {zoom: 1, baseW: 1024, baseH: 1024, live: false, url: "", fitted: true};
+
+  const applySvgZoom = (nextZoom, {anchorX = null, anchorY = null} = {}) => {
+    const vp = $("svg-viewer-viewport");
+    const img = $("svg-viewer-img");
+    const prevZoom = svgViewer.zoom || 1;
+    const clamped = Math.min(SVG_MAX_ZOOM, Math.max(SVG_MIN_ZOOM, nextZoom));
+    const ratio = clamped / prevZoom;
+    const rect = vp.getBoundingClientRect();
+    const cx = anchorX !== null ? anchorX - rect.left : vp.clientWidth / 2;
+    const cy = anchorY !== null ? anchorY - rect.top : vp.clientHeight / 2;
+    const prevScrollLeft = vp.scrollLeft;
+    const prevScrollTop = vp.scrollTop;
+
+    svgViewer.zoom = clamped;
+    img.style.width = `${Math.max(1, Math.round(svgViewer.baseW * clamped))}px`;
+    img.style.height = `${Math.max(1, Math.round(svgViewer.baseH * clamped))}px`;
+    $("svg-zoom-level").textContent = `${Math.round(clamped * 100)}%`;
+
+    if (Math.abs(ratio - 1) > 1e-4) {
+      vp.scrollLeft = Math.max(0, (prevScrollLeft + cx) * ratio - cx);
+      vp.scrollTop = Math.max(0, (prevScrollTop + cy) * ratio - cy);
+    }
+  };
+
+  const fitSvgViewer = () => {
+    const vp = $("svg-viewer-viewport");
+    const availW = Math.max(120, vp.clientWidth - 48);
+    const availH = Math.max(120, vp.clientHeight - 48);
+    const scale = Math.min(availW / svgViewer.baseW, availH / svgViewer.baseH);
+    svgViewer.fitted = true;
+    applySvgZoom(scale);
+    vp.scrollLeft = Math.max(0, (vp.scrollWidth - vp.clientWidth) / 2);
+    vp.scrollTop = Math.max(0, (vp.scrollHeight - vp.clientHeight) / 2);
+  };
+
+  const updateLiveSvgViewer = (url, statusText = "") => {
+    const img = $("svg-viewer-img");
+    svgViewer.url = url;
+    img.src = url;
+    $("svg-viewer-status").textContent = statusText || SVG_HINT;
+  };
+
+  const openSvgViewer = ({url, title, live = false, status = "", keepOpen = false}) => {
+    const dialog = $("svg-viewer-dialog");
+    const img = $("svg-viewer-img");
+    svgViewer.live = Boolean(live);
+    svgViewer.url = url;
+    $("svg-viewer-title").textContent = title || "SVG Viewer";
+    $("svg-viewer-live").hidden = !svgViewer.live;
+    $("svg-viewer-status").textContent = status || SVG_HINT;
+    if (!keepOpen && !dialog.open) dialog.showModal();
+    img.onload = () => {
+      const nw = img.naturalWidth || 1024;
+      const nh = img.naturalHeight || 1024;
+      svgViewer.baseW = nw;
+      svgViewer.baseH = nh;
+      $("svg-viewer-dims").textContent = `${nw} × ${nh}`;
+      if (!keepOpen || svgViewer.fitted) {
+        fitSvgViewer();
+      } else {
+        applySvgZoom(svgViewer.zoom);
+      }
+    };
+    img.src = url;
+  };
+
+  const bindSvgViewer = () => {
+    const dialog = $("svg-viewer-dialog");
+    const vp = $("svg-viewer-viewport");
+    const fsBtn = $("svg-native-fullscreen");
+
+    $("svg-fullscreen").addEventListener("click", () => {
+      if (app.item?.svg) openSvgViewer({url: app.item.url, title: app.item.name, live: false});
+    });
+    const openLiveViewer = () => {
+      const run = app.runs.enhance;
+      if (!lastLivePreviewUrl) return;
+      openSvgViewer({
+        url: lastLivePreviewUrl,
+        title: app.item?.name ? `${app.item.name} → SVG` : "Live SVG drawing",
+        live: true,
+        status: run?.status || "",
+      });
+    };
+    $("enhance-live-fullscreen").addEventListener("click", openLiveViewer);
+    $("enhance-live-preview").addEventListener("click", openLiveViewer);
+
+    $("svg-zoom-in").addEventListener("click", () => { svgViewer.fitted = false; applySvgZoom(svgViewer.zoom * 1.25); });
+    $("svg-zoom-out").addEventListener("click", () => { svgViewer.fitted = false; applySvgZoom(svgViewer.zoom / 1.25); });
+    $("svg-zoom-fit").addEventListener("click", fitSvgViewer);
+    $("svg-zoom-100").addEventListener("click", () => { svgViewer.fitted = false; applySvgZoom(1); });
+    $("svg-viewer-close").addEventListener("click", () => dialog.close());
+
+    $("svg-bg-switch").addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-bg]");
+      if (!button) return;
+      for (const other of $("svg-bg-switch").querySelectorAll("button")) {
+        other.setAttribute("aria-pressed", String(other === button));
+      }
+      vp.dataset.bg = button.dataset.bg;
+    });
+
+    const syncNativeFs = () => {
+      const active = document.fullscreenElement === dialog;
+      fsBtn.setAttribute("aria-pressed", String(active));
+      fsBtn.textContent = active ? "Exit fullscreen" : "Fullscreen";
+      if (dialog.open && svgViewer.fitted) requestAnimationFrame(fitSvgViewer);
+    };
+    fsBtn.hidden = typeof dialog.requestFullscreen !== "function";
+    fsBtn.addEventListener("click", async () => {
+      try {
+        if (document.fullscreenElement === dialog) await document.exitFullscreen();
+        else await dialog.requestFullscreen();
+      } catch { /* Fullscreen may be blocked by browser policy. */ }
+    });
+    document.addEventListener("fullscreenchange", syncNativeFs);
+    dialog.addEventListener("close", () => {
+      svgViewer.live = false;
+      if (document.fullscreenElement === dialog) document.exitFullscreen().catch(() => {});
+    });
+
+    vp.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      svgViewer.fitted = false;
+      const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+      applySvgZoom(svgViewer.zoom * factor, {anchorX: event.clientX, anchorY: event.clientY});
+    }, {passive: false});
+
+    vp.addEventListener("dblclick", (event) => {
+      if (svgViewer.fitted) {
+        svgViewer.fitted = false;
+        applySvgZoom(2, {anchorX: event.clientX, anchorY: event.clientY});
+      } else {
+        fitSvgViewer();
+      }
+    });
+
+    let drag = null;
+    vp.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      drag = {x: event.clientX, y: event.clientY, left: vp.scrollLeft, top: vp.scrollTop};
+      vp.classList.add("dragging");
+      vp.setPointerCapture(event.pointerId);
+    });
+    vp.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      vp.scrollLeft = drag.left - (event.clientX - drag.x);
+      vp.scrollTop = drag.top - (event.clientY - drag.y);
+    });
+    const endDrag = (event) => {
+      if (!drag) return;
+      drag = null;
+      vp.classList.remove("dragging");
+      if (vp.hasPointerCapture(event.pointerId)) vp.releasePointerCapture(event.pointerId);
+    };
+    vp.addEventListener("pointerup", endDrag);
+    vp.addEventListener("pointercancel", endDrag);
+
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "+" || event.key === "=") {
+        event.preventDefault();
+        svgViewer.fitted = false;
+        applySvgZoom(svgViewer.zoom * 1.25);
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        svgViewer.fitted = false;
+        applySvgZoom(svgViewer.zoom / 1.25);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        fitSvgViewer();
+      } else if (event.key === "1") {
+        event.preventDefault();
+        svgViewer.fitted = false;
+        applySvgZoom(1);
+      } else if (event.key.toLowerCase() === "f" && !fsBtn.hidden) {
+        event.preventDefault();
+        fsBtn.click();
+      }
+    });
   };
 
   // Add media & Upkeep Sheet --------------------------------------------------
@@ -875,6 +1093,7 @@
 
     bindCompare();
     bindLayers();
+    bindSvgViewer();
 
     // Set as & Inspector Tabs
     $("set-as-apply").addEventListener("click", guard(async () => {

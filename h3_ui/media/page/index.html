@@ -253,6 +253,10 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 12 12 17 22 12"></polyline><polyline points="2 17 12 22 22 17"></polyline></svg>
               <span>Open layers</span>
             </button>
+            <button type="button" class="btn compact accent-tint" id="svg-fullscreen" aria-haspopup="dialog" hidden>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+              <span>Fullscreen &amp; zoom</span>
+            </button>
             <button type="button" class="btn compact" id="add-a" hidden>Add to compare A</button>
             <button type="button" class="btn compact" id="add-b" hidden>Add to compare B</button>
           </div>
@@ -368,6 +372,18 @@
           <button type="button" class="btn big" id="enhance-stop">Interrupt</button>
         </div>
         <span class="small muted" id="enhance-status" role="status"></span>
+        <div class="live-svg-card" id="enhance-live-box" hidden>
+          <div class="row between">
+            <span class="inline small">
+              <span class="run-dot pulse" aria-hidden="true"></span>
+              <strong>Live SVG drawing</strong>
+            </span>
+            <button type="button" class="btn compact" id="enhance-live-fullscreen">Fullscreen &amp; zoom</button>
+          </div>
+          <div class="live-svg-stage">
+            <img id="enhance-live-preview" alt="Live SVG drawing preview">
+          </div>
+        </div>
       </div>
 
       <!-- Safe Single-Asset Footer (Empty library quarantined in Library Upkeep!) -->
@@ -613,6 +629,43 @@
     <button type="button" class="btn primary big" id="layers-save-export" hidden>Save edits</button>
     <a class="btn primary big" id="layers-download" download>Download OpenRaster</a>
   </section>
+</dialog>
+
+<!-- ======================================================================= -->
+<!-- FULLSCREEN SVG ZOOM & PAN VIEWER                                        -->
+<!-- ======================================================================= -->
+<dialog id="svg-viewer-dialog" class="svg-viewer" aria-labelledby="svg-viewer-title">
+  <header class="svg-viewer-bar">
+    <div class="row tight grow min-zero">
+      <h2 class="mono name svg-viewer-name" id="svg-viewer-title">SVG Viewer</h2>
+      <span class="pill" id="svg-viewer-live" hidden>Live drawing</span>
+    </div>
+    <div class="row tight svg-viewer-controls">
+      <div class="svg-zoom-group" role="group" aria-label="Zoom controls">
+        <button type="button" class="btn compact icon" id="svg-zoom-out" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <span class="mono svg-zoom-readout" id="svg-zoom-level" aria-live="polite">100%</span>
+        <button type="button" class="btn compact icon" id="svg-zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button type="button" class="btn compact" id="svg-zoom-fit" title="Fit to screen (0)">Fit</button>
+        <button type="button" class="btn compact" id="svg-zoom-100" title="Actual size (1)">100%</button>
+      </div>
+      <div class="seg compact-seg" role="group" aria-label="Canvas background" id="svg-bg-switch">
+        <button type="button" data-bg="grid" aria-pressed="true">Grid</button>
+        <button type="button" data-bg="light" aria-pressed="false">Light</button>
+        <button type="button" data-bg="dark" aria-pressed="false">Dark</button>
+      </div>
+      <button type="button" class="btn compact" id="svg-native-fullscreen" aria-pressed="false" title="Toggle browser fullscreen (F)">Fullscreen</button>
+      <button type="button" class="btn compact" id="svg-viewer-close">Close</button>
+    </div>
+  </header>
+  <div class="svg-viewer-viewport" id="svg-viewer-viewport" data-bg="grid">
+    <div class="svg-viewer-canvas" id="svg-viewer-canvas">
+      <img id="svg-viewer-img" alt="SVG preview" draggable="false">
+    </div>
+  </div>
+  <footer class="svg-viewer-foot small muted">
+    <span id="svg-viewer-status">Scroll to zoom · Drag to pan · Double-click to toggle 200%</span>
+    <span class="mono" id="svg-viewer-dims"></span>
+  </footer>
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

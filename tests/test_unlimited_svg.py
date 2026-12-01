@@ -106,6 +106,72 @@ class UnlimitedSvgWorkerTests(unittest.TestCase):
             unlimited_svg.release_for_job("comfy")
             stop.assert_called_once()
 
+    def test_build_live_svg_preview_closes_open_groups_and_trims_partial_tags(self):
+        self.assertEqual(unlimited_svg_worker.build_live_svg_preview("thinking..."), (None, 0))
+        self.assertEqual(unlimited_svg_worker.build_live_svg_preview('<svg viewBox="0 0 100 100"><path d="M0'), (None, 0))
+
+        partial = (
+            'SVG: <svg viewBox="0 0 2048 2048">'
+            '<g fill="#123"><rect width="2048" height="2048" fill="#fff"/>'
+            '<path d="M10 10 L100 100"/>'
+            '<path d="M20 20 L30'
+        )
+        preview, shapes = unlimited_svg_worker.build_live_svg_preview(partial)
+        self.assertIsNotNone(preview)
+        self.assertEqual(shapes, 2)
+        self.assertIn('xmlns="http://www.w3.org/2000/svg"', preview)
+        self.assertTrue(preview.endswith("</g></svg>"))
+        root = ElementTree.fromstring(preview)
+        self.assertTrue(root.tag.endswith("svg"))
+
+        complete, complete_shapes = unlimited_svg_worker.build_live_svg_preview(SAMPLE_SVG)
+        self.assertEqual(complete, SAMPLE_SVG)
+        self.assertEqual(complete_shapes, 1)
+
+    def test_svg_progress_streamer_skips_prompt_and_writes_live_preview(self):
+        tokens = [
+            '<svg viewBox="0 0 100 100">',
+            '<rect width="100" height="100" fill="#fff"/>',
+            '<circle cx="50" cy="50" r="20" fill="#000"/>',
+            '</svg>',
+        ]
+
+        class FakeTokenizer:
+            def decode(self, ids, skip_special_tokens=True):
+                return "".join(tokens[i] for i in ids)
+
+        emitted: list[str] = []
+        delegated: list[object] = []
+
+        class FakeDelegate:
+            def put(self, value):
+                delegated.append(("put", value))
+
+            def end(self):
+                delegated.append(("end", None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            preview_path = Path(tmp) / "live.svg"
+            streamer = unlimited_svg_worker._SvgProgressStreamer(
+                FakeTokenizer(),
+                emitted.append,
+                preview_path=preview_path,
+                interval=0.0,
+                delegate=FakeDelegate(),
+            )
+            streamer.put([99, 98, 97])  # prompt input_ids -> skipped
+            self.assertEqual(emitted, [])
+            for idx in range(len(tokens)):
+                streamer.put([idx])
+            streamer.end()
+
+            self.assertTrue(preview_path.is_file())
+            written = preview_path.read_text(encoding="utf-8")
+            self.assertIn("<circle", written)
+            ElementTree.fromstring(written)
+            self.assertTrue(any("Drawing SVG" in msg and "2 shapes" in msg for msg in emitted))
+            self.assertEqual(delegated[-1], ("end", None))
+
 
 class SvgGalleryStoreTests(unittest.TestCase):
     def test_svg_is_managed_thumbnailed_measured_and_attributed(self):
@@ -209,6 +275,74 @@ class UnlimitedSvgMediaControllerTests(unittest.TestCase):
                 )
             )
             self.assertIn("raster image", str(svg_updates[-1]))
+
+    def test_postprocess_streams_svg_progress_and_cleans_up_live_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = _make_runtime(root)
+            source = runtime.output_dir / "h3" / "sample.png"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (256, 256), (10, 20, 30)).save(source)
+
+            seen_preview_path: list[Path] = []
+
+            def streaming_run(*, input_path, output_path, temperature, seed, force_offload, report=None, preview_path=None):
+                self.assertIsNotNone(report)
+                self.assertIsNotNone(preview_path)
+                p = Path(preview_path)
+                seen_preview_path.append(p)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(SAMPLE_SVG, encoding="utf-8")
+                report("Drawing SVG · 120 tokens · 3 shapes · 40.0 tok/s · 3s")
+                Path(output_path).write_text(SAMPLE_SVG, encoding="utf-8")
+                return {"output": str(output_path), "width": 2048, "height": 2048, "bytes": len(SAMPLE_SVG)}
+
+            services = make_services(
+                _runtime_config=lambda: runtime,
+                run_unlimited_svg=streaming_run,
+            )
+            controller = MediaController(services)
+            controller.gallery_media_progress_result = lambda msg: ("progress", msg)
+            controller.gallery_media_processed_result = lambda mode, path, family, elapsed, req: (
+                "done", mode, Path(path), family,
+            )
+
+            updates = list(
+                controller.postprocess_selected_gallery_media(
+                    "Image",
+                    str(source),
+                    UNLIMITED_SVG,
+                    -1,
+                    "seedvr2",
+                    "ltx",
+                    "0",
+                    False,
+                    "1080p",
+                    SimpleNamespace(),
+                    progress=lambda *a, **kw: None,
+                )
+            )
+            progress_messages = [u[1] for u in updates if u[0] == "progress"]
+            self.assertTrue(any("120 tokens" in msg and "3 shapes" in msg for msg in progress_messages))
+            self.assertEqual(updates[-1][0], "done")
+            self.assertEqual(len(seen_preview_path), 1)
+            self.assertFalse(seen_preview_path[0].exists())
+
+    def test_media_page_markup_includes_live_svg_preview_and_fullscreen_zoom_viewer(self):
+        html = (Path(__file__).resolve().parents[1] / "h3_ui" / "media" / "page" / "index.html").read_text(encoding="utf-8")
+        for element_id in (
+            'id="enhance-live-box"',
+            'id="enhance-live-preview"',
+            'id="enhance-live-fullscreen"',
+            'id="svg-fullscreen"',
+            'id="svg-viewer-dialog"',
+            'id="svg-zoom-in"',
+            'id="svg-zoom-out"',
+            'id="svg-zoom-fit"',
+            'id="svg-zoom-100"',
+            'id="svg-native-fullscreen"',
+        ):
+            self.assertIn(element_id, html)
 
 
 if __name__ == "__main__":

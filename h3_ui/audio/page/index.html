@@ -10,7 +10,7 @@
 <body>
 <div id="audio-studio" class="studio-shell">
 
-  <!-- Single Unified Studio Command Bar (Shared across all 7 modes; zero nested iframes) -->
+  <!-- Single Unified Studio Command Bar (Shared across all 6 modes; zero nested iframes) -->
   <header class="topbar" aria-label="Audio Studio command bar">
     <div class="brand">
       <span class="brand-badge" aria-hidden="true">
@@ -303,7 +303,7 @@
       </div>
 
       <!-- 3. NATIVE SONG & MUSIC INSPECTOR (Shared with /song/api, zero nested iframe) -->
-      <div class="stack mode-panel" id="song-music-inspector" data-mode="song_music" hidden>
+      <div class="stack mode-panel" id="song-music-inspector" data-mode="music" hidden>
         <section class="card">
           <div class="row between">
             <span class="eyebrow">Model</span>
@@ -315,16 +315,16 @@
 
         <section class="card">
           <div class="row between">
-            <label class="small strong" for="sm-description" id="sm-desc-label">Song idea &amp; style</label>
+            <label class="small strong" for="sm-description" id="sm-desc-label">Song or music idea</label>
             <button type="button" class="link-btn" id="btn-sm-clear">Clear</button>
           </div>
-          <textarea id="sm-description" class="field" rows="4" placeholder="Describe the mood, instruments, pace, and vocal feel…"></textarea>
+          <textarea id="sm-description" class="field" rows="4" placeholder="Describe the mood, instruments, pace, and vocal feel (or instrumental underscore)…"></textarea>
           <details class="starter-details">
             <summary>Try a starter idea</summary>
             <div class="stack tight" id="sm-starters"></div>
           </details>
 
-          <!-- Song-only vocal & writer controls -->
+          <!-- Song & arrangement controls (Music 3 & YuE2) -->
           <div id="sm-song-controls" class="stack">
             <div class="grid-two">
               <label class="stack tight">
@@ -336,6 +336,10 @@
                 <select id="sm-language" class="field"></select>
               </label>
             </div>
+            <label class="stack tight" id="sm-use-wrap">
+              <span class="small muted">Made for</span>
+              <select id="sm-use" class="field"></select>
+            </label>
             <div class="row gap-sm" id="sm-writer-btns">
               <button type="button" class="btn soft-btn grow" id="btn-sm-write">Write the song</button>
               <button type="button" class="btn" id="btn-sm-write-gen">Write &amp; generate</button>
@@ -356,54 +360,6 @@
             </div>
           </div>
 
-          <!-- Music-only Dialogue Ducking Picker (Replaces raw file-path inputs) -->
-          <div id="sm-duck-box" class="drop-slot" hidden>
-            <div class="row between">
-              <strong class="small">Duck beneath dialogue</strong>
-              <span class="badge soft" id="duck-depth-badge">Auto -6 dB</span>
-            </div>
-            <span class="small muted">Preview or mix an instrumental underscore beneath any speech take:</span>
-
-            <div class="slot-subcard">
-              <div class="row between gap-sm">
-                <div class="clip-meta">
-                  <span class="eyebrow-mini">Dialogue clip</span>
-                  <strong class="small" id="duck-speech-label">Choose a speech take…</strong>
-                </div>
-                <div class="row gap-xs">
-                  <button type="button" class="btn compact" id="btn-duck-pick-speech">Choose</button>
-                  <label class="btn compact upload-label">
-                    Upload
-                    <input type="file" id="duck-speech-upload" accept="audio/*,video/*" hidden>
-                  </label>
-                </div>
-              </div>
-              <input type="hidden" id="duck-speech-path">
-            </div>
-
-            <div class="slot-subcard">
-              <div class="row between gap-sm">
-                <div class="clip-meta">
-                  <span class="eyebrow-mini">Music cue</span>
-                  <strong class="small" id="duck-music-label">Active music take (or choose clip)</strong>
-                </div>
-                <div class="row gap-xs">
-                  <button type="button" class="btn compact" id="btn-duck-pick-music">Choose</button>
-                  <label class="btn compact upload-label">
-                    Upload
-                    <input type="file" id="duck-music-upload" accept="audio/*,video/*" hidden>
-                  </label>
-                </div>
-              </div>
-              <input type="hidden" id="duck-music-path">
-            </div>
-
-            <div class="row between gap-sm">
-              <div class="seg compact-seg grow" id="duck-depth-seg" role="group" aria-label="Ducking depth"></div>
-              <button type="button" class="btn primary compact" id="btn-duck-mix">Mix Ducked Stem</button>
-            </div>
-          </div>
-
           <!-- Maximum Length Presets -->
           <div class="stack tight top-rule">
             <div class="row between">
@@ -411,6 +367,57 @@
               <input type="number" id="sm-duration" class="field mono compact-num" min="5" max="900" value="90">
             </div>
             <div class="seg four" id="sm-duration-presets" role="group" aria-label="Length presets"></div>
+          </div>
+
+          <!-- Dialogue Ducking Picker (Collapsible inside unified Song & Music mode) -->
+          <div class="top-rule stack tight">
+            <button type="button" class="disclosure-btn" id="btn-sm-duck-toggle" aria-expanded="false" aria-controls="sm-duck-box">
+              <span>Duck beneath dialogue</span>
+              <span class="badge soft" id="duck-depth-badge">Auto -6 dB</span>
+            </button>
+
+            <div id="sm-duck-box" class="drop-slot" hidden>
+              <span class="small muted">Preview or mix an instrumental underscore beneath any speech take:</span>
+
+              <div class="slot-subcard">
+                <div class="row between gap-sm">
+                  <div class="clip-meta">
+                    <span class="eyebrow-mini">Dialogue clip</span>
+                    <strong class="small" id="duck-speech-label">Choose a speech take…</strong>
+                  </div>
+                  <div class="row gap-xs">
+                    <button type="button" class="btn compact" id="btn-duck-pick-speech">Choose</button>
+                    <label class="btn compact upload-label">
+                      Upload
+                      <input type="file" id="duck-speech-upload" accept="audio/*,video/*" hidden>
+                    </label>
+                  </div>
+                </div>
+                <input type="hidden" id="duck-speech-path">
+              </div>
+
+              <div class="slot-subcard">
+                <div class="row between gap-sm">
+                  <div class="clip-meta">
+                    <span class="eyebrow-mini">Music cue</span>
+                    <strong class="small" id="duck-music-label">Active music take (or choose clip)</strong>
+                  </div>
+                  <div class="row gap-xs">
+                    <button type="button" class="btn compact" id="btn-duck-pick-music">Choose</button>
+                    <label class="btn compact upload-label">
+                      Upload
+                      <input type="file" id="duck-music-upload" accept="audio/*,video/*" hidden>
+                    </label>
+                  </div>
+                </div>
+                <input type="hidden" id="duck-music-path">
+              </div>
+
+              <div class="row between gap-sm">
+                <div class="seg compact-seg grow" id="duck-depth-seg" role="group" aria-label="Ducking depth"></div>
+                <button type="button" class="btn primary compact" id="btn-duck-mix">Mix Ducked Stem</button>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -710,7 +717,7 @@
       </div>
 
       <!-- MODE WORKSPACE 3: Native Song & Music Draft + Structure Editor -->
-      <div class="card mode-stage" id="song-music-stage" data-stage="song_music" hidden>
+      <div class="card mode-stage" id="song-music-stage" data-stage="music" hidden>
         <div class="row between wrap">
           <div class="row gap-sm">
             <h2>Draft &amp; Structure</h2>

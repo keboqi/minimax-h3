@@ -255,6 +255,8 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 "tts-drama3-params",
                 "tts-qwen-script-tip",
                 "tts-adapt-banner",
+                "sm-use",
+                "btn-sm-duck-toggle",
                 "sm-duck-box",
                 "al-word-inspector",
                 "use-in-tray",
@@ -275,7 +277,8 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("wrapAtCursor", kit_res.text)
 
             boot = client.get("/audio/api/boot").json()
-            self.assertEqual(boot["modes"][0], "tts")
+            self.assertEqual(boot["modes"], ["tts", "voice_design", "music", "sfx", "transcribe", "align"])
+            self.assertEqual(client.post("/audio/api/state", json={"mode": "song"}).json()["mode"], "music")
             self.assertEqual(boot["state"]["voice_design"]["group"], "")
             self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
             self.assertEqual(len(boot["qwen_languages"]), 11)

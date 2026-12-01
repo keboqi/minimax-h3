@@ -184,11 +184,24 @@ class MediaRun(Run):
     result: str | None = None
     mode: str | None = None
     batch_paths: tuple[str, ...] = ()
+    preview_path: str | None = None
+    preview_rev: int = 0
     stop_requested: Event = field(default_factory=Event, repr=False, compare=False)
 
     def public(self, scene_id=None) -> dict[str, Any]:
-        return {**super().public(scene_id), "result": self.result, "mode": self.mode,
-                "batch": bool(self.batch_paths), "stopping": self.stop_requested.is_set()}
+        preview_url = (
+            f"{API}/enhance/preview?run={self.id}&v={self.preview_rev}"
+            if self.finished_at is None and self.preview_path and Path(self.preview_path).is_file()
+            else None
+        )
+        return {
+            **super().public(scene_id),
+            "result": self.result,
+            "mode": self.mode,
+            "batch": bool(self.batch_paths),
+            "stopping": self.stop_requested.is_set(),
+            **({"preview_url": preview_url} if preview_url else {}),
+        }
 
 
 def media_url(path, mode: str, *, download: bool = False) -> str:

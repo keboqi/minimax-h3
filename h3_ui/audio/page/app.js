@@ -9,8 +9,7 @@
   const MODE_OPTIONS = [
     ["Text to speech", "tts"],
     ["Voice Design", "voice_design"],
-    ["Song", "song"],
-    ["Music", "music"],
+    ["Song & Music", "music"],
     ["Sound Effects", "sfx"],
     ["Transcribe", "transcribe"],
     ["Word Align", "align"],
@@ -19,7 +18,6 @@
   const PRIMARY_LABELS = {
     tts: "Synthesize",
     voice_design: "Audition Voices",
-    song: "Generate Song",
     music: "Generate Music",
     sfx: "Generate SFX",
     transcribe: "Transcribe",
@@ -35,13 +33,9 @@
       "No voice auditions yet",
       "Describe the voice persona on the left and press Audition Voices to compare candidates.",
     ],
-    song: [
-      "No song takes yet",
-      "Describe your song idea on the left and press Write the song, or press Generate Song directly.",
-    ],
     music: [
-      "No underscore takes yet",
-      "Describe the instrumental mood on the left, or mix a speech clip over music using Duck beneath dialogue.",
+      "No song or music takes yet",
+      "Describe a song or instrumental mood on the left, write lyrics or keep it instrumental, then press Generate Music.",
     ],
     sfx: [
       "No sound takes yet",
@@ -371,7 +365,7 @@
       pillLabel.textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
     } else if (speechEng === "qwen3_tts") {
       pillLabel.textContent = "Qwen3-TTS · 1.7B";
-    } else if (activeMode === "song" || activeMode === "music") {
+    } else if (activeMode === "music") {
       if (smEngineOverride === "stable_audio" || !songState) {
         pillLabel.textContent = "Stable Audio 3 · Ready";
       } else {
@@ -466,8 +460,8 @@
       titleEl.textContent = "Qwen3-TTS runtime";
       $("runtime-info-badge").textContent = boot.qwen_serving?.backend_label || "Resident Worker";
       $("runtime-info-desc").textContent = `${boot.qwen_serving?.active_model_label || "Qwen3-TTS 1.7B VoiceDesign (BF16)"} · Stays warm between takes and auto-unloads when other GPU jobs need VRAM.`;
-    } else if (activeMode === "song" || activeMode === "music") {
-      titleEl.textContent = "Music runtime";
+    } else if (activeMode === "music") {
+      titleEl.textContent = "Song & Music runtime";
       if (smEngineOverride === "stable_audio" || !songState) {
         $("runtime-info-badge").textContent = "Resident Worker";
         $("runtime-info-desc").textContent = "Stable Audio 3 Medium (up to 47s stereo) · Auto-unloads for other GPU jobs.";
@@ -859,8 +853,7 @@
   };
 
   // Native Song & Music Integration (/song/api + Stable Audio 3) --------------
-  const songDraftKey = (mode = activeMode, engine = smEngineOverride || songState?.engine || "stable_audio") =>
-    `${mode}:${engine}`;
+  const songDraftKey = (engine = smEngineOverride || songState?.engine || "stable_audio") => engine;
 
   const readSongDraft = () => Object.fromEntries(
     Object.entries(songDraftFields).map(([key, id]) => [key, $(id).value]),
@@ -871,7 +864,7 @@
     if (ans.state) songState = ans.state;
     if (ans.runs) songRuns = ans.runs;
     if (draftKey && ans.state?.draft) songDrafts.set(draftKey, ans.state.draft);
-    if (activeMode === "song" || activeMode === "music") renderSongMusicUI();
+    if (activeMode === "music") renderSongMusicUI();
     if (Object.values(songRuns).some((r) => r?.active)) pollSongRuns();
   };
 
@@ -893,7 +886,7 @@
         } else {
           banner.hidden = true;
           const {a} = currentStageSlots();
-          if (a && (activeMode === "song" || activeMode === "music")) {
+          if (a && activeMode === "music") {
             setStageAudio(a.audio_url, a.meta, [], {title: a.title, pathHint: a.audio_path});
           }
           renderSessionTakes();
@@ -914,11 +907,8 @@
   };
 
   const renderSongMusicUI = () => {
-    const isMusic = activeMode === "music";
     const isStable = smEngineOverride === "stable_audio" || !songBoot;
-    $("sm-song-controls").hidden = isMusic || isStable;
-    $("sm-duck-box").hidden = !isMusic;
-    $("sm-desc-label").textContent = isMusic ? "Underscore mood & instrumentation" : "Song idea & style";
+    $("sm-song-controls").hidden = isStable;
 
     const engineChoices = songBoot
       ? [
@@ -927,10 +917,9 @@
         ]
       : [["Stable Audio 3", "stable_audio"]];
     const currentEngine = isStable ? "stable_audio" : (songState?.engine || "music");
-    const draftKey = songDraftKey(activeMode, currentEngine);
+    const draftKey = songDraftKey(currentEngine);
     if (!songDrafts.has(draftKey)) {
-      const savedMode = songState?.brief?.use?.value === "Background music" ? "music" : "song";
-      songDrafts.set(draftKey, !isStable && savedMode === activeMode ? songState?.draft || {} : {});
+      songDrafts.set(draftKey, !isStable ? songState?.draft || {} : {});
     }
     const draft = songDrafts.get(draftKey);
     for (const [key, id] of Object.entries(songDraftFields)) {
@@ -943,12 +932,14 @@
       if (picked === "stable_audio") {
         smEngineOverride = "stable_audio";
         renderSongMusicUI();
+        renderSessionTakes();
         refreshRuntimePill();
         renderRuntimeControls();
         return;
       }
       smEngineOverride = null;
       applySongAnswer(await songApi.post("/settings", {action: "engine", changes: {engine: picked}}));
+      renderSessionTakes();
       refreshRuntimePill();
       renderRuntimeControls();
     }));
@@ -986,7 +977,7 @@
       }),
     })));
 
-    // Vocals & Language
+    // Vocals, Language & Made for
     const vocalsSpec = songState.brief?.vocals;
     if (vocalsSpec) {
       $("sm-vocals").replaceChildren(...vocalsSpec.choices.map(([lbl, val]) => h("option", {
@@ -997,6 +988,13 @@
     if (langSpec) {
       $("sm-language").replaceChildren(...langSpec.choices.map(([lbl, val]) => h("option", {
         value: val, selected: val === langSpec.value, text: lbl,
+      })));
+    }
+    const useSpec = songState.brief?.use;
+    $("sm-use-wrap").hidden = !useSpec;
+    if (useSpec) {
+      $("sm-use").replaceChildren(...useSpec.choices.map(([lbl, val]) => h("option", {
+        value: val, selected: val === useSpec.value, text: lbl,
       })));
     }
 
@@ -1074,12 +1072,10 @@
       $("sm-song-check").hidden = true;
     }
 
-    if (isMusic) {
-      if (!$("duck-music-path").value) {
-        $("duck-music-label").textContent = activeMusicTake()?.name || "Active music take (or choose clip)";
-      }
-      renderSessionTakes();
+    if (!$("duck-music-path").value) {
+      $("duck-music-label").textContent = activeMusicTake()?.name || "Active music take (or choose clip)";
     }
+    renderSessionTakes();
   };
 
   // Transcribe & Word Align Turns + Word Timing Inspector ---------------------
@@ -1114,13 +1110,14 @@
       });
     },
   });
-  // Mode Switching (Single 7-Pill Header, Zero Iframes) -----------------------
+  // Mode Switching (Single 6-Pill Header, Zero Iframes) -----------------------
   const switchMode = (mode, pushHash = true) => {
     const previousMode = activeMode;
     if (previousMode === "transcribe" || previousMode === "align") {
       analysisDrafts[previousMode] = $("an-transcript-box").value;
     }
-    activeMode = MODE_OPTIONS.some(([, id]) => id === mode) ? mode : "tts";
+    const normalizedMode = mode === "song" ? "music" : mode;
+    activeMode = MODE_OPTIONS.some(([, id]) => id === normalizedMode) ? normalizedMode : "tts";
     if (pushHash) history.replaceState(null, "", `#${activeMode}`);
     seg($("mode-strip"), MODE_OPTIONS, activeMode, (picked) => switchMode(picked));
 
@@ -1134,20 +1131,17 @@
       $(`status-${actionLocation}`).append($("run-banner"));
     }
 
-    const isSongOrMusic = activeMode === "song" || activeMode === "music";
     const isAnalyze = activeMode === "transcribe" || activeMode === "align";
 
     document.querySelectorAll(".mode-panel").forEach((el) => {
       const m = el.getAttribute("data-mode");
-      if (m === "song_music") el.hidden = !isSongOrMusic;
-      else if (m === "analyze") el.hidden = !isAnalyze;
+      if (m === "analyze") el.hidden = !isAnalyze;
       else el.hidden = m !== activeMode;
     });
 
     document.querySelectorAll(".mode-stage").forEach((el) => {
       const s = el.getAttribute("data-stage");
-      if (s === "song_music") el.hidden = !isSongOrMusic;
-      else if (s === "analyze") el.hidden = !isAnalyze;
+      if (s === "analyze") el.hidden = !isAnalyze;
       else el.hidden = s !== activeMode;
     });
 
@@ -1156,21 +1150,7 @@
     $("an-stems-box").hidden = activeMode !== "transcribe";
     $("stem-solo-seg").hidden = !(activeMode === "transcribe" && transcribeStems.vocals);
 
-    if (isSongOrMusic && songState && smEngineOverride !== "stable_audio") {
-      const useSpec = songState.brief?.use;
-      const vocalsSpec = songState.brief?.vocals;
-      const patch = {};
-      if (activeMode === "music") {
-        if (useSpec && useSpec.value !== "Background music") patch[useSpec.name] = "Background music";
-        if (vocalsSpec && vocalsSpec.value === "Auto") patch[vocalsSpec.name] = "Instrumental";
-      } else if (activeMode === "song") {
-        if (useSpec && useSpec.value === "Background music") patch[useSpec.name] = "Full song";
-      }
-      if (Object.keys(patch).length) {
-        songApi.post("/settings", {action: "edit", changes: patch}).then(applySongAnswer).catch(() => {});
-      }
-    }
-    if (isSongOrMusic) renderSongMusicUI();
+    if (activeMode === "music") renderSongMusicUI();
 
     if (isAnalyze) {
       $("an-transcript-box").value = analysisDrafts[activeMode];
@@ -1345,14 +1325,14 @@
           ),
         )));
       });
-    } else if (activeMode === "song" || activeMode === "music") {
+    } else if (activeMode === "music") {
       if (smEngineOverride === "stable_audio" || !songBoot) {
         const prompt = $("sm-description").value.trim();
         const {run} = await api.post("/sfx", {
-          description: activeMode === "music" ? `Instrumental underscore, no vocals: ${prompt}` : prompt,
+          description: prompt,
           duration: Math.min(47, Math.max(1, Number($("sm-duration").value || 30))),
           role: "bed",
-          take_kind: runMode,
+          take_kind: "music",
           variations: 2,
         });
         await pollRun("sfx", run.id, (res) => {
@@ -1826,6 +1806,10 @@
       const spec = songState?.brief?.language;
       if (spec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: ev.target.value}}));
     }));
+    $("sm-use").addEventListener("change", guard(async (ev) => {
+      const spec = songState?.brief?.use;
+      if (spec) applySongAnswer(await songApi.post("/settings", {action: "edit", changes: {[spec.name]: ev.target.value}}));
+    }));
     $("sm-duration").addEventListener("change", guard(async (ev) => {
       const sec = Number(ev.target.value);
       const spec = songState?.brief?.duration;
@@ -1892,6 +1876,12 @@
     });
 
     // Music Dialogue Ducking Controls
+    $("btn-sm-duck-toggle").addEventListener("click", () => {
+      const box = $("sm-duck-box");
+      box.hidden = !box.hidden;
+      $("btn-sm-duck-toggle").setAttribute("aria-expanded", String(!box.hidden));
+      queueFit();
+    });
     const refreshDuckDepth = () => {
       $("duck-depth-badge").textContent = `Auto -${duckDepthDb} dB`;
       seg(
@@ -2082,6 +2072,8 @@
       if (!stage?.pathHint) return toast("Choose a clip on stage first.", true);
       $("duck-speech-path").value = stage.pathHint;
       $("duck-speech-label").textContent = stage.title;
+      $("sm-duck-box").hidden = false;
+      $("btn-sm-duck-toggle").setAttribute("aria-expanded", "true");
       switchMode("music");
     });
 
@@ -2112,13 +2104,14 @@
         toast((await api.post("/interrupt", {kind: "music_duck"})).message);
         return;
       }
-      if ((activeMode === "song" || activeMode === "music") && songBoot && smEngineOverride !== "stable_audio") {
+      if (activeMode === "music" && songBoot && smEngineOverride !== "stable_audio") {
         const ans = await songApi.post("/interrupt");
         if (ans.message) toast(ans.message);
         applySongAnswer(ans);
         return;
       }
-      const res = await api.post("/interrupt", {kind: activeMode});
+      const kind = activeMode === "music" ? "sfx" : activeMode;
+      const res = await api.post("/interrupt", {kind});
       toast(res.message);
     }));
 

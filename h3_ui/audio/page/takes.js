@@ -1,5 +1,7 @@
 "use strict";
 (() => {
+  const isMusicMode = (mode) => mode === "music" || mode === "song";
+
   const songDisplayTakes = (songState, activeMode) => [...(songState?.takes?.items || [])].reverse().map((tk) => ({
     id: `song_${tk.index}`,
     songIndex: tk.index,
@@ -13,8 +15,11 @@
   }));
 
   const displayTakes = ({activeMode, songState, smEngineOverride, recentTakes}) => {
-    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
+    if (isMusicMode(activeMode) && songState && smEngineOverride !== "stable_audio") {
       return songDisplayTakes(songState, activeMode);
+    }
+    if (isMusicMode(activeMode)) {
+      return recentTakes.filter((take) => isMusicMode(take.kind));
     }
     return recentTakes.filter((take) => take.kind === activeMode);
   };
@@ -23,7 +28,7 @@
     const {activeMode, songState, smEngineOverride, ui} = state;
     const list = displayTakes(state);
     if (!list.length) return {a: null, b: null};
-    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
+    if (isMusicMode(activeMode) && songState && smEngineOverride !== "stable_audio") {
       const items = songState.takes?.items || [];
       const aTake = songState.takes?.a !== null && songState.takes?.a !== undefined ? items[songState.takes.a] : null;
       const bTake = songState.takes?.b !== null && songState.takes?.b !== undefined ? items[songState.takes.b] : null;

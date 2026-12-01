@@ -208,8 +208,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
     def start_sfx(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
         take_kind = body.get("take_kind")
-        if take_kind not in ("song", "music"):
-            take_kind = "sfx"
+        take_kind = "music" if take_kind in ("song", "music") else "sfx"
         if pages.active_run(owner, "sfx") is not None:
             raise H3Error("Sound effect generation is already running.")
         run = AudioRun(owner, "sfx", status="Queued sound generation…")

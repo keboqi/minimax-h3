@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextvars
+import inspect
 from pathlib import Path
+import queue
 import random
+import threading
 import time
 from typing import Any, Iterable
 import uuid
@@ -38,7 +42,7 @@ from h3_app.catalog import (
     UPSCALE_RESOLUTION_PRESETS,
 )
 from h3_app.errors import H3Error
-from h3_app.jobs import check_cancelled, record_failure
+from h3_app.jobs import CURRENT_JOB, check_cancelled, record_failure
 from h3_app.kandinsky_imagesr import check_kandinsky_imagesr_size
 from h3_app.layered_images import create_layer_project
 from h3_app.media import history_output_candidates
@@ -418,13 +422,68 @@ class MediaFinishingMixin:
                 output_dir = (self._runtime().output_dir / "h3" / "input_upscale").resolve()
                 output_dir.mkdir(parents=True, exist_ok=True)
                 result = output_dir / f"unlimited_svg_{output_token}_gallery.svg"
-                reply = self.services.run_unlimited_svg(
-                    input_path=source,
-                    output_path=result,
-                    temperature=checked_temp,
-                    seed=actual_seed,
-                    force_offload=bool(force_offload),
+                preview_dir = (self._runtime().thumbnail_root / "live_svg").resolve()
+                preview_path = preview_dir / f"live_{output_token}.svg"
+                runner = self.services.run_unlimited_svg
+                target_fn = getattr(runner, "side_effect", None)
+                inspect_target = target_fn if callable(target_fn) else runner
+                try:
+                    params = inspect.signature(inspect_target).parameters
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                except (TypeError, ValueError):
+                    params, has_varkw = {}, False
+                run_kwargs: dict[str, Any] = {
+                    "input_path": source,
+                    "output_path": result,
+                    "temperature": checked_temp,
+                    "seed": actual_seed,
+                    "force_offload": bool(force_offload),
+                }
+                progress_queue: queue.Queue[str] = queue.Queue()
+                if has_varkw or "report" in params:
+                    run_kwargs["report"] = lambda msg: progress_queue.put(str(msg))
+                if has_varkw or "preview_path" in params:
+                    run_kwargs["preview_path"] = preview_path
+
+                current_job = CURRENT_JOB.get()
+                if current_job is not None:
+                    current_job.live_preview_path = str(preview_path)
+
+                outcome: dict[str, Any] = {}
+                ctx = contextvars.copy_context()
+
+                def _run_svg():
+                    try:
+                        outcome["reply"] = runner(**run_kwargs)
+                    except BaseException as exc:
+                        outcome["error"] = exc
+
+                thread = threading.Thread(
+                    target=lambda: ctx.run(_run_svg),
+                    name="unlimited-svg-run",
+                    daemon=True,
                 )
+                thread.start()
+                try:
+                    while thread.is_alive() or not progress_queue.empty():
+                        latest_msg: str | None = None
+                        try:
+                            latest_msg = progress_queue.get(timeout=0.25)
+                            while True:
+                                latest_msg = progress_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        if latest_msg:
+                            yield self.gallery_media_progress_result(latest_msg)
+                    thread.join()
+                    if "error" in outcome:
+                        raise outcome["error"]
+                    reply = outcome.get("reply")
+                finally:
+                    if current_job is not None:
+                        current_job.live_preview_path = None
+                    preview_path.unlink(missing_ok=True)
+                    preview_path.with_name(f"{preview_path.stem}.tmp.svg").unlink(missing_ok=True)
                 out_w = int((reply or {}).get("width") or source_width)
                 out_h = int((reply or {}).get("height") or source_height)
                 self.services.write_snapshot(

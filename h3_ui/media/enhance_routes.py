@@ -11,8 +11,8 @@ from typing import Any, Callable
 from urllib.parse import quote
 import uuid
 
-from fastapi import Body, FastAPI, File, Form, Request, UploadFile
-from fastapi.responses import Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 
 import h3_models as models
 from h3_app import catalog
@@ -270,6 +270,7 @@ def install_media_work_routes(
                 if run.stop_requested.is_set():
                     job.cancelled.set()
             result, detail = None, "The job produced no output."
+            last_preview_sig: tuple[int, int] | None = None
             try:
                 for update in execute_accepted(job.id, session):
                     status = update[-1] if update else None
@@ -279,10 +280,24 @@ def install_media_work_routes(
                     selected = update[7] if len(update) > 7 else None
                     if isinstance(selected, str) and selected and selected != path:
                         result = selected
+                    preview = getattr(job, "live_preview_path", None)
+                    if preview:
+                        preview_file = Path(preview)
+                        try:
+                            stat = preview_file.stat()
+                        except OSError:
+                            stat = None
+                        if stat is not None and stat.st_size > 0:
+                            sig = (stat.st_mtime_ns, stat.st_size)
+                            if sig != last_preview_sig:
+                                last_preview_sig = sig
+                                run.preview_path = str(preview_file)
+                                run.preview_rev += 1
                     run.revision += 1
             finally:
                 with enhancements.lock:
                     run.job_id = None
+                    run.preview_path = None
             return result, job.error or detail
 
         def work(run: MediaRun):
@@ -343,6 +358,29 @@ def install_media_work_routes(
             session=session_of(request, owner),
         )
         return {"message": plain(message), "runs": run_payloads(owner)}
+
+    @app.get(f"{API}/enhance/preview", include_in_schema=False)
+    def enhance_preview(request: Request):
+        try:
+            owner = owner_of(request)
+        except H3Error as exc:
+            raise HTTPException(status_code=404, detail="Preview not available") from exc
+        with enhancements.lock:
+            run = enhancements.active(owner, ENHANCE)
+            preview = run.preview_path if run is not None else None
+        if not preview:
+            raise HTTPException(status_code=404, detail="Preview not available")
+        file = Path(preview)
+        if not file.is_file():
+            raise HTTPException(status_code=404, detail="Preview not available")
+        return FileResponse(
+            file,
+            media_type="image/svg+xml",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "sandbox",
+            },
+        )
 
     @app.get(f"{API}/run", include_in_schema=False)
     @guarded

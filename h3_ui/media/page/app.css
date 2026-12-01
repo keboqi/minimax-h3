@@ -117,6 +117,58 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-
 
 .run-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 14px; border-color: var(--dash); background: var(--soft); }
 .run-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--accent); flex: none; }
+.run-dot.pulse { animation: h3-pulse 1.3s ease-in-out infinite; }
+@keyframes h3-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.82); } }
+
+/* Live SVG Drawing Preview & Fullscreen Zoom Viewer */
+.live-svg-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--dash); border-radius: 10px; background: var(--bg); }
+.live-svg-stage {
+  display: grid; place-items: center; width: 100%; min-height: 180px; max-height: 360px; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: repeating-conic-gradient(#cdd5d0 0 25%, #eef1ef 0 50%) 0 0 / 16px 16px;
+}
+.live-svg-stage img { display: block; width: 100%; max-height: 356px; object-fit: contain; cursor: zoom-in; }
+#preview img[data-svg="true"] { cursor: zoom-in; }
+
+.svg-viewer {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0;
+  border: 0; border-radius: 0; background: var(--surface); color: var(--text);
+}
+.svg-viewer[open] { display: flex; flex-direction: column; }
+.svg-viewer::backdrop { background: rgba(9, 15, 13, .82); }
+.svg-viewer-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface); flex: none;
+}
+.svg-viewer-name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.svg-viewer-controls { flex-wrap: wrap; }
+.svg-zoom-group { display: inline-flex; align-items: center; gap: 4px; }
+.svg-zoom-readout { min-width: 52px; text-align: center; font-size: 12.5px; font-weight: 600; }
+.svg-viewer-viewport {
+  flex: 1 1 auto; min-height: 0; overflow: auto; position: relative; cursor: grab; user-select: none;
+}
+.svg-viewer-viewport.dragging { cursor: grabbing; }
+.svg-viewer-viewport[data-bg="grid"] {
+  background: repeating-conic-gradient(#c6ceca 0 25%, #e8ecea 0 50%) 0 0 / 20px 20px;
+}
+:root[data-theme="dark"] .svg-viewer-viewport[data-bg="grid"] {
+  background: repeating-conic-gradient(#1f2d28 0 25%, #2b3d37 0 50%) 0 0 / 20px 20px;
+}
+.svg-viewer-viewport[data-bg="light"] { background: #ffffff; }
+.svg-viewer-viewport[data-bg="dark"] { background: #0e1714; }
+.svg-viewer-canvas {
+  display: grid; place-items: center; min-width: 100%; min-height: 100%;
+  width: max-content; height: max-content; padding: 24px;
+}
+.svg-viewer-canvas img {
+  display: block; max-width: none; max-height: none;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .18);
+  pointer-events: none;
+}
+.svg-viewer-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 16px; border-top: 1px solid var(--line); background: var(--bg); flex: none;
+}
 
 /* Browse Catalog & Cards */
 .workarea { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px; }
