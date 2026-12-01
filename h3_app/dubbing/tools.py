@@ -97,6 +97,10 @@ def _make_room(op: str, worker, free_gpu) -> None:
     audio_tools.stop()
     if short():
         release_all()
+    if short():
+        from h3_app.audio.serving.omni_client import release_breeze_for_job
+
+        release_breeze_for_job("align_make_room")
 
 
 def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = None,

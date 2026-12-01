@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable, Mapping, Sequence
@@ -123,13 +124,24 @@ class BreezeAdaptedLine:
     source_mode: str = "rule"  # "llm" | "gemma" | "rule" | "cache"
 
 
-def _cache_dir(runtime) -> Path | None:
+def _legacy_cache_dir(runtime) -> Path | None:
     if runtime is None:
         return None
     outputs = getattr(runtime, "outputs_dir", None) or getattr(runtime, "output_dir", None)
     if outputs is None:
         return None
-    folder = Path(outputs) / ".h3-workspace" / "breeze_script_cache"
+    return Path(outputs).resolve() / ".h3-workspace" / "breeze_script_cache"
+
+
+def _cache_dir(runtime) -> Path | None:
+    workspace = os.getenv("H3_WORKSPACE_DIR")
+    if workspace:
+        folder = Path(workspace).resolve() / "breeze_script_cache"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    folder = _legacy_cache_dir(runtime)
+    if folder is None:
+        return None
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 
@@ -440,6 +452,9 @@ def adapt_drama3_lines_for_breeze(
     translate_every_line = bool(translate_all_lines or explicit_model is not None or resolved_mode == TRANSLATE_MODE_LINE_BY_LINE)
 
     cache_folder = _cache_dir(runtime)
+    legacy_cache_folder = _legacy_cache_dir(runtime)
+    if legacy_cache_folder == cache_folder:
+        legacy_cache_folder = None
     fallbacks: dict[str, BreezeAdaptedLine] = {}
     results: dict[str, BreezeAdaptedLine] = {}
     pending_entries: list[tuple[int, dict[str, Any]]] = []
@@ -477,11 +492,18 @@ def adapt_drama3_lines_for_breeze(
             )
             cpath = cache_folder / f"{ckey}.json"
             cache_paths[item_id] = cpath
-            if cpath.is_file():
+            read_path = cpath if cpath.is_file() else (
+                legacy_cache_folder / f"{ckey}.json"
+                if legacy_cache_folder is not None and (legacy_cache_folder / f"{ckey}.json").is_file()
+                else None
+            )
+            if read_path is not None:
                 try:
-                    cached = json.loads(cpath.read_text(encoding="utf-8"))
+                    cached = json.loads(read_path.read_text(encoding="utf-8"))
                     adapted = _sanitize_llm_item(cached, fb, source_mode="cache")
                     results[item_id] = adapted
+                    if read_path != cpath:
+                        _write_cache_entry(cpath, adapted)
                     continue
                 except (OSError, ValueError, TypeError):
                     pass

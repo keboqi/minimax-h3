@@ -178,11 +178,15 @@ class OmniBreezeServer:
             raise H3Error(f"{self.label} endpoint is not reachable at {self.base_url}.")
 
         with self._lock:
-            if self.running() and self.healthy():
+            if self.running():
                 if self.sleeping:
+                    print("[breeze-serving] Waking vLLM-Omni Breeze-TTS-2 from host RAM", flush=True)
                     progress("Waking vLLM-Omni Breeze-TTS-2 from host RAM")
                     self.wake()
-                return
+                if self.healthy():
+                    return
+                print("[breeze-serving] Stopping unresponsive vLLM-Omni Breeze-TTS-2 before restart", flush=True)
+                self.stop()
 
             if evict:
                 free_gpu()
@@ -233,6 +237,7 @@ class OmniBreezeServer:
             if self.settings.sleep_mode == "auto":
                 env["VLLM_SERVER_DEV_MODE"] = "1"
 
+            print(f"[breeze-serving] Starting vLLM-Omni Breeze-TTS-2 on :{self.settings.omni_port} (log: {log_path})", flush=True)
             progress(f"Starting vLLM-Omni Breeze-TTS-2 on :{self.settings.omni_port}")
             with log_path.open("a", encoding="utf-8") as log_handle:
                 self.process = subprocess.Popen(
@@ -252,6 +257,7 @@ class OmniBreezeServer:
                         tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                         raise H3Error(f"vLLM-Omni Breeze-TTS-2 exited during startup:\n{tail}")
                     if self.healthy():
+                        print(f"[breeze-serving] vLLM-Omni Breeze-TTS-2 ready on :{self.settings.omni_port}", flush=True)
                         return
                     time.sleep(1.0)
             except BaseException:

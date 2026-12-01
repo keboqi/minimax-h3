@@ -906,15 +906,38 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
 
     chunks: list[Chunk] = []
     node_chunks: dict[int, list[Chunk]] = {}
+    forced = set(getattr(request, "regenerate", ()) or ())
+    remix_only = bool(getattr(request, "remix_only", False))
+    prev_settings = result_settings(getattr(request, "previous_result", ""))
+    prev_chunks = prev_settings.get("chunks") or []
     # Explicit remix/regenerate requests still name an older result's chunk keys. Keep that
     # request's boundaries; ordinary Generate upgrades to independently reusable script lines.
-    legacy = bool((getattr(request, "remix_only", False) or getattr(request, "regenerate", ())) and
-                  any(len(chunk.get("lines") or []) > 1 for chunk in
-                      result_settings(getattr(request, "previous_result", "")).get("chunks") or []))
+    legacy = bool((remix_only or forced) and
+                  any(len(chunk.get("lines") or []) > 1 for chunk in prev_chunks))
     for speech_node in speech_nodes:
         planned = plan_turns_chunks(speech_node.turns, start_index=len(chunks), preserve_lines=not legacy)
         node_chunks[id(speech_node)] = planned
         chunks.extend(planned)
+
+    prev_by_occurrence: dict[tuple[str, str, int], dict] = {}
+    prev_seen: dict[tuple[str, str], int] = {}
+    for pchunk in prev_chunks:
+        if not isinstance(pchunk, dict):
+            continue
+        pspk = str(pchunk.get("speaker") or pchunk.get("name") or "")
+        ptxt = str(pchunk.get("text") or "")
+        occ = prev_seen.get((pspk, ptxt), 0)
+        prev_by_occurrence[(pspk, ptxt, occ)] = pchunk
+        prev_seen[(pspk, ptxt)] = occ + 1
+
+    matched_prev: dict[int, dict] = {}
+    cur_seen: dict[tuple[str, str], int] = {}
+    for chunk in chunks:
+        pair = (str(chunk.speaker), str(chunk.text))
+        occ = cur_seen.get(pair, 0)
+        cur_seen[pair] = occ + 1
+        if (pair[0], pair[1], occ) in prev_by_occurrence:
+            matched_prev[chunk.index] = prev_by_occurrence[(pair[0], pair[1], occ)]
 
     if not chunks:
         raise H3Error("Speech text is required.")
@@ -961,52 +984,96 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     )
     breeze_guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
     if using_breeze:
-        cast_hints = {
-            speaker_label(speaker, names): " ".join(str(desc or "").split())
-            for speaker, desc in (getattr(request, "voice_descriptions", ()) or ())
-            if str(desc or "").strip()
-        }
-        adapt_items = [
-            {
-                "id": str(c.index),
-                "speaker": str(c.speaker),
-                "text": c.text,
-                "cast_hint": cast_hints.get(c.speaker, ""),
+        reused_prev_translations = 0
+        if forced or remix_only:
+            for chunk in chunks:
+                pchunk = matched_prev.get(chunk.index)
+                if pchunk and (pchunk.get("breeze_text") or pchunk.get("breeze_instructions")):
+                    breeze_adapted[chunk.index] = (
+                        str(pchunk.get("breeze_instructions") or ""),
+                        str(pchunk.get("breeze_text") or chunk.text),
+                    )
+                    reused_prev_translations += 1
+
+        if forced and matched_prev and any(
+            str(matched_prev.get(c.index, {}).get("take") or "") in forced for c in chunks
+        ):
+            chunks_to_adapt = [
+                c for c in chunks
+                if c.index not in breeze_adapted
+                and str(matched_prev.get(c.index, {}).get("take") or "") in forced
+            ]
+        elif remix_only and matched_prev:
+            chunks_to_adapt = [
+                c for c in chunks
+                if c.index not in breeze_adapted
+                and not str(matched_prev.get(c.index, {}).get("take") or "")
+            ]
+        else:
+            chunks_to_adapt = [c for c in chunks if c.index not in breeze_adapted]
+
+        if chunks_to_adapt:
+            cast_hints = {
+                speaker_label(speaker, names): " ".join(str(desc or "").split())
+                for speaker, desc in (getattr(request, "voice_descriptions", ()) or ())
+                if str(desc or "").strip()
             }
-            for c in chunks
-        ]
-        mode_label = "line by line" if breeze_translate_mode == TRANSLATE_MODE_LINE_BY_LINE else "single request"
-        yield GenerationUpdate(
-            None,
-            f"Auto-translating {len(chunks)} line(s) for Breeze-TTS-2 ({mode_label} · {breeze_translate_model})…",
-        )
-        adapted_rows = yield from _with_heartbeat(
-            f"Auto-translating script for Breeze-TTS-2 ({breeze_translate_model})",
-            lambda report: adapt_drama3_lines_for_breeze(
-                adapt_items,
-                runtime=runtime,
-                writer_config=getattr(request, "writer_config", None),
-                use_llm=True,
-                mode=breeze_translate_mode,
-                model=breeze_translate_model,
-                progress=report,
-                translate_all_lines=True,
-            ),
-        )
-        llm_count = sum(1 for row in adapted_rows if row.source_mode in {"llm", "gemma"})
-        cache_count = sum(1 for row in adapted_rows if row.source_mode == "cache")
-        rule_count = sum(1 for row in adapted_rows if row.source_mode == "rule")
-        parts = []
-        if llm_count:
-            parts.append(f"{llm_count} {breeze_translate_model}")
-        if cache_count:
-            parts.append(f"{cache_count} cached")
-        if rule_count:
-            parts.append(f"{rule_count} rule fallback")
-        detail = f" ({', '.join(parts)})" if parts else ""
-        yield GenerationUpdate(None, f"Translated {len(adapted_rows)} line(s) for Breeze-TTS-2{detail}.")
-        for row in adapted_rows:
-            breeze_adapted[int(row.id)] = (row.instructions, row.text)
+            adapt_items = [
+                {
+                    "id": str(c.index),
+                    "speaker": str(c.speaker),
+                    "text": c.text,
+                    "cast_hint": cast_hints.get(c.speaker, ""),
+                }
+                for c in chunks_to_adapt
+            ]
+            mode_label = "line by line" if breeze_translate_mode == TRANSLATE_MODE_LINE_BY_LINE else "single request"
+            print(
+                f"[breeze-tts2] Auto-translating {len(chunks_to_adapt)} line(s) "
+                f"({mode_label} · {breeze_translate_model})",
+                flush=True,
+            )
+            yield GenerationUpdate(
+                None,
+                f"Auto-translating {len(chunks_to_adapt)} line(s) for Breeze-TTS-2 ({mode_label} · {breeze_translate_model})…",
+            )
+            adapted_rows = yield from _with_heartbeat(
+                f"Auto-translating script for Breeze-TTS-2 ({breeze_translate_model})",
+                lambda report: adapt_drama3_lines_for_breeze(
+                    adapt_items,
+                    runtime=runtime,
+                    writer_config=getattr(request, "writer_config", None),
+                    use_llm=True,
+                    mode=breeze_translate_mode,
+                    model=breeze_translate_model,
+                    progress=report,
+                    translate_all_lines=True,
+                ),
+            )
+            llm_count = sum(1 for row in adapted_rows if row.source_mode in {"llm", "gemma"})
+            cache_count = sum(1 for row in adapted_rows if row.source_mode == "cache")
+            rule_count = sum(1 for row in adapted_rows if row.source_mode == "rule")
+            parts = []
+            if llm_count:
+                parts.append(f"{llm_count} {breeze_translate_model}")
+            if cache_count:
+                parts.append(f"{cache_count} cached")
+            if rule_count:
+                parts.append(f"{rule_count} rule fallback")
+            detail = f" ({', '.join(parts)})" if parts else ""
+            print(f"[breeze-tts2] Translated {len(adapted_rows)} line(s){detail}", flush=True)
+            yield GenerationUpdate(None, f"Translated {len(adapted_rows)} line(s) for Breeze-TTS-2{detail}.")
+            for row in adapted_rows:
+                breeze_adapted[int(row.id)] = (row.instructions, row.text)
+        elif reused_prev_translations:
+            print(
+                f"[breeze-tts2] Reusing saved Breeze translation for {reused_prev_translations} line(s)",
+                flush=True,
+            )
+            yield GenerationUpdate(
+                None,
+                f"Reusing saved Breeze-TTS-2 translation for {reused_prev_translations} line(s).",
+            )
 
     def chunk_sampling(chunk: Chunk) -> dict:
         if not using_breeze:
@@ -1039,20 +1106,35 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         occurrence = occurrences.get(content_key, 0)
         keys[chunk.index] = take_store.occurrence_key(content_key, occurrence)
         occurrences[content_key] = occurrence + 1
-    forced = set(getattr(request, "regenerate", ()) or ())
     store = take_store.takes_root(runtime)
     if getattr(request, "previous_result", "") and not legacy and not using_breeze:
         from .incremental import migrate_lines
         migrate_lines(request.previous_result, store, set(keys.values()), references, sampling, budget,
                       runtime=runtime, free_gpu=free_gpu, hf_token=hf_token, engine=engine_id)
-    if forced and not forced & set(keys.values()):
+    forced_indices: set[int] = {
+        chunk.index for chunk in chunks if keys[chunk.index] in forced
+    }
+    if forced and not forced_indices and using_breeze and matched_prev:
+        forced_indices = {
+            chunk.index
+            for chunk in chunks
+            if str(matched_prev.get(chunk.index, {}).get("take") or "") in forced
+        }
+    if forced and not forced_indices:
         raise H3Error("That line changed since it was generated. Generate speech, then choose the line again.")
     takes: dict[int, Take] = {}
     invalid_cached: dict[int, str] = {}
     for chunk in chunks:
-        if keys[chunk.index] in forced:
+        if chunk.index in forced_indices:
             continue
         saved = take_store.load_take(store, keys[chunk.index])
+        if saved is None and using_breeze and (forced or remix_only) and chunk.index in matched_prev:
+            prev_key = str(matched_prev[chunk.index].get("take") or "")
+            if prev_key and prev_key != keys[chunk.index]:
+                fallback_saved = take_store.load_take(store, prev_key)
+                if fallback_saved is not None:
+                    saved = fallback_saved
+                    keys[chunk.index] = prev_key
         if saved is not None:
             try:
                 check = audio.check_take(*saved, expected_seconds(chunk.text),
@@ -1066,7 +1148,7 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
             takes[chunk.index] = Take(chunk, *saved, attempts=0, check=check)
     reused = len(takes)
     pending_chunks = [chunk for chunk in chunks if chunk.index not in takes]
-    if getattr(request, "remix_only", False) and pending_chunks:
+    if remix_only and pending_chunks:
         if invalid_cached:
             reasons = "; ".join(f"chunk {index + 1}: {reason}" for index, reason in invalid_cached.items())
             raise H3Error(f"Cannot remix failed saved takes ({reasons}). Generate speech to retry these chunks.")
@@ -1083,6 +1165,10 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
 
     if pending_chunks:
         if using_breeze:
+            print(
+                f"[breeze-tts2] Generating {len(pending_chunks)} chunk(s) on {label} ({reused} reused)",
+                flush=True,
+            )
             yield from _with_heartbeat(
                 f"Preparing {label}",
                 lambda report: server.ensure_ready(free_gpu, progress=report, hf_token=hf_token),

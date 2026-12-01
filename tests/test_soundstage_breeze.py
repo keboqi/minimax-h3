@@ -395,6 +395,155 @@ class SoundstageBreezeSpeakEndToEndTests(unittest.TestCase):
         self.assertEqual(view["tts_engine"], "breeze_tts2")
         self.assertEqual(view["takes"][0]["breeze_instructions"], "Whisper tensely with restrained urgency.")
 
+    def test_cache_dir_prefers_h3_workspace_dir_with_legacy_fallback(self):
+        legacy_dir = self.runtime.outputs_dir / ".h3-workspace" / "breeze_script_cache"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        items = [{"id": "0", "speaker": "Mia", "text": "[softly] Stay quiet.", "cast_hint": ""}]
+        ckey = breeze_script._cache_key("Mia", "", "[softly] Stay quiet.", "", mode="single", model="gemma-4-26b-a4b-it")
+        (legacy_dir / f"{ckey}.json").write_text(
+            json.dumps({"id": "0", "language": "en", "instructions": "Whisper softly.", "text": "Stay quiet."}),
+            encoding="utf-8",
+        )
+        ws_dir = self.root / "persisted_ws"
+        with patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(ws_dir)}), \
+                patch("h3_app.audio.breeze_script.gemma.ask_json") as mocked:
+            adapted = breeze_script.adapt_drama3_lines_for_breeze(
+                items,
+                runtime=self.runtime,
+                mode="single",
+                model="gemma-4-26b-a4b-it",
+                translate_all_lines=True,
+            )
+        mocked.assert_not_called()
+        self.assertEqual(adapted[0].source_mode, "cache")
+        self.assertEqual(adapted[0].instructions, "Whisper softly.")
+        self.assertTrue((ws_dir / "breeze_script_cache" / f"{ckey}.json").is_file())
+
+    def test_regenerate_breeze_line_reuses_saved_translation_and_handles_settings_change(self):
+        from dataclasses import replace
+
+        ref_wav = self.root / "mia_regen_ref.wav"
+        tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 220 * 1.2, int(24000 * 1.2)))).astype(np.float32)
+        audio_pcm.write_wav(tone, 24000, ref_wav)
+        out_wav = audio_pcm.encode_wav(tone, 24000)
+
+        sent_payloads: list[dict] = []
+        fake_server = OmniBreezeServer(self.runtime, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
+
+        def fake_speech(payload: dict) -> bytes:
+            sent_payloads.append(payload)
+            return out_wav
+
+        gemma_reply = {
+            "items": [
+                {"id": "0", "language": "en", "instructions": "Speak softly.", "text": "First line."},
+                {"id": "1", "language": "en", "instructions": "Speak steadily.", "text": "Second line."},
+            ]
+        }
+        request = generation_requests.Drama3Request(
+            text="Mia: [softly] First line.\nMia: Second line.",
+            voices=((0, str(ref_wav), "Reference clip words."),),
+            temperature=0.9,
+            top_p=0.95,
+            top_k=50,
+            max_frames=2048,
+            parallel=2,
+            retries=0,
+            voice_names=((0, "Mia"),),
+            script_mode="Basic",
+            word_timing=False,
+            title="Regen Scene",
+            tts_engine="breeze_tts2",
+            breeze_translate_mode="single",
+            breeze_translate_model="gemma-4-26b-a4b-it",
+            breeze_guidance_scale=2.5,
+        )
+
+        def fake_save_mp3(_samples, _rate, target: Path):
+            target.write_bytes(b"ID3FAKE")
+
+        with patch("h3_app.audio.serving.resolve_breeze_server", return_value=fake_server), \
+                patch("h3_app.audio.serving.load_breeze_settings", return_value=fake_server.settings), \
+                patch.object(fake_server, "ensure_ready", return_value=None), \
+                patch.object(fake_server, "speech", side_effect=fake_speech), \
+                patch("h3_app.audio.breeze_script.gemma.ask_json", return_value=gemma_reply) as mocked_gemma, \
+                patch.object(drama_audio, "save_mp3", side_effect=fake_save_mp3):
+            first_updates = list(
+                drama_generate.generate_drama3_served(request, runtime=self.runtime, free_gpu=lambda: None)
+            )
+            self.assertEqual(mocked_gemma.call_count, 1)
+            self.assertEqual(len(sent_payloads), 2)
+            first_out = Path(first_updates[-1].output["value"])
+            first_snap = result_settings(first_out)
+            first_keys = [c["take"] for c in first_snap["chunks"]]
+
+            # Wipe breeze_script_cache so regeneration cannot rely on disk translation cache.
+            cache_dir = breeze_script._cache_dir(self.runtime)
+            for item in cache_dir.glob("*.json"):
+                item.unlink()
+
+            # 1. Regenerating line 0 reuses saved Breeze translations with ZERO LLM calls and 1 speech call.
+            sent_payloads.clear()
+            regen_req = replace(
+                request,
+                regenerate=(first_keys[0],),
+                previous_result=str(first_out),
+                breeze_translate_mode="line_by_line",
+                breeze_translate_model="gemma-4-31b-it",
+            )
+            regen_updates = list(
+                drama_generate.generate_drama3_served(regen_req, runtime=self.runtime, free_gpu=lambda: None)
+            )
+            self.assertEqual(mocked_gemma.call_count, 1)
+            self.assertEqual(len(sent_payloads), 1)
+            self.assertEqual(sent_payloads[0]["input"], "First line.")
+            self.assertEqual(sent_payloads[0]["instructions"], "Speak softly.")
+            regen_out = Path(regen_updates[-1].output["value"])
+            regen_snap = result_settings(regen_out)
+            self.assertEqual([c["reused"] for c in regen_snap["chunks"]], [False, True])
+            self.assertEqual([c["take"] for c in regen_snap["chunks"]], first_keys)
+
+            # 2. Regenerating line 0 after tweaking guidance_scale still regenerates ONLY line 0 and reuses line 1.
+            sent_payloads.clear()
+            tweaked_req = replace(
+                request,
+                regenerate=(first_keys[0],),
+                previous_result=str(regen_out),
+                breeze_guidance_scale=3.2,
+            )
+            tweaked_updates = list(
+                drama_generate.generate_drama3_served(tweaked_req, runtime=self.runtime, free_gpu=lambda: None)
+            )
+            self.assertEqual(mocked_gemma.call_count, 1)
+            self.assertEqual(len(sent_payloads), 1)
+            self.assertEqual(sent_payloads[0]["extra_params"]["guidance_scale"], 3.2)
+            tweaked_snap = result_settings(Path(tweaked_updates[-1].output["value"]))
+            self.assertEqual([c["reused"] for c in tweaked_snap["chunks"]], [False, True])
+            self.assertEqual(tweaked_snap["chunks"][1]["take"], first_keys[1])
+
+    def test_omni_breeze_server_wakes_sleeping_process_before_health_check(self):
+        server = OmniBreezeServer(self.runtime, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
+        server.process = Mock()
+        server.process.poll.return_value = None
+        server.sleeping = True
+        calls: list[str] = []
+
+        def fake_wake():
+            calls.append("wake")
+            server.sleeping = False
+
+        def fake_healthy():
+            calls.append("healthy")
+            return not server.sleeping
+
+        with patch.object(server, "wake", side_effect=fake_wake), \
+                patch.object(server, "healthy", side_effect=fake_healthy), \
+                patch("h3_app.audio.serving.omni_client.is_cpu_only", return_value=False):
+            server.ensure_ready(lambda: None)
+
+        self.assertEqual(calls, ["wake", "healthy"])
+        self.assertFalse(server.sleeping)
+
 
 class SoundstagePageBreezeApiTests(unittest.TestCase):
     def setUp(self):
