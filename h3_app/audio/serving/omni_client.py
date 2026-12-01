@@ -17,6 +17,7 @@ import requests
 
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.errors import H3Error
+from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_requirements import (
@@ -29,7 +30,10 @@ from h3_requirements import (
 
 from .config import BACKEND_SGLANG_OMNI, BreezeServingSettings, load_breeze_settings
 
-COEXISTING_FAMILIES = frozenset({"breeze_tts2", "drama3", "drama3_voice", "dubbing_lines", "dubbing", "audio_tts"})
+COEXISTING_FAMILIES = frozenset({
+    "breeze_tts2", "drama3", "drama3_voice", "drama3_sound", "drama3_prepare",
+    "drama3_preload", "dubbing_lines", "dubbing", "audio_tts",
+})
 
 
 class OmniBreezeServer:
@@ -116,7 +120,13 @@ class OmniBreezeServer:
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
-    def _ensure_local_weights(self, python: Path, log_path: Path, hf_token: str | None) -> Path:
+    def _ensure_local_weights(
+        self,
+        python: Path,
+        log_path: Path,
+        hf_token: str | None,
+        progress: Callable[[str], None] | None = None,
+    ) -> Path:
         target = self.model_dir
         marker = target / ".h3-complete"
         if marker.is_file() and marker.read_text(encoding="utf-8").strip() == BREEZE_TTS2_HF_REVISION:
@@ -131,7 +141,14 @@ class OmniBreezeServer:
         env = {"HF_XET_HIGH_PERFORMANCE": "1", "HF_HUB_OFFLINE": "0", "TRANSFORMERS_OFFLINE": "0"}
         if hf_token:
             env["HF_TOKEN"] = hf_token
-        worker_env.run_process([str(python), "-c", dl_code], log_path, timeout=3600, env=env, label="Breeze-TTS-2 download")
+        worker_env.run_process(
+            [str(python), "-c", dl_code],
+            log_path,
+            timeout=3600,
+            env=env,
+            label="Breeze-TTS-2 download",
+            report=progress,
+        )
         return target
 
     def ensure_ready(
@@ -184,9 +201,10 @@ class OmniBreezeServer:
                 ready_marker=BREEZE_OMNI_READY_MARKER,
                 install_commands=breeze_omni_install_commands,
                 timeout=2400,
+                report=progress,
             )
             progress("Checking BreezeBlue/Breeze-TTS-2 weights")
-            weights_dir = self._ensure_local_weights(python, log_path, hf_token)
+            weights_dir = self._ensure_local_weights(python, log_path, hf_token, progress=progress)
 
             vllm_bin = python.parent / ("vllm.exe" if os.name == "nt" else "vllm")
             cmd = (
@@ -209,25 +227,36 @@ class OmniBreezeServer:
             if self.settings.sleep_mode == "auto":
                 cmd.append("--enable-sleep-mode")
 
-            env = os.environ.copy()
+            env = worker_env.worker_env()
             env["HF_HUB_OFFLINE"] = "1"
             env["TRANSFORMERS_OFFLINE"] = "1"
             if self.settings.sleep_mode == "auto":
                 env["VLLM_SERVER_DEV_MODE"] = "1"
 
             progress(f"Starting vLLM-Omni Breeze-TTS-2 on :{self.settings.omni_port}")
-            log_handle = log_path.open("a", encoding="utf-8")
-            self.process = subprocess.Popen(cmd, stdout=log_handle, stderr=subprocess.STDOUT, env=env)
+            with log_path.open("a", encoding="utf-8") as log_handle:
+                self.process = subprocess.Popen(
+                    cmd,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    **worker_env.popen_flags(),
+                )
             self.sleeping = False
 
             deadline = time.monotonic() + 900.0
-            while time.monotonic() < deadline:
-                if self.process.poll() is not None:
-                    tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                    raise H3Error(f"vLLM-Omni Breeze-TTS-2 exited during startup:\n{tail}")
-                if self.healthy():
-                    return
-                time.sleep(1.0)
+            try:
+                while time.monotonic() < deadline:
+                    check_cancelled()
+                    if self.process.poll() is not None:
+                        tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                        raise H3Error(f"vLLM-Omni Breeze-TTS-2 exited during startup:\n{tail}")
+                    if self.healthy():
+                        return
+                    time.sleep(1.0)
+            except BaseException:
+                self.stop()
+                raise
             self.stop()
             raise H3Error("Timed out waiting for vLLM-Omni Breeze-TTS-2 to become ready.")
 
@@ -287,9 +316,15 @@ class OmniBreezeServer:
             body["ref_text"] = str(transcript or "").strip()
         elif sampling.get("voice"):
             body["voice"] = str(sampling["voice"])
+        seed = sampling.get("seed")
+        if seed is not None and int(seed) >= 0:
+            body["seed"] = int(seed)
+        extra_params: dict[str, Any] = {}
         for key in ("temperature", "top_p", "top_k", "guidance_scale"):
             if key in sampling and sampling[key] is not None:
-                body[key] = sampling[key]
+                extra_params[key] = sampling[key]
+        if extra_params:
+            body["extra_params"] = extra_params
         return body
 
     def speech(self, payload: dict[str, Any]) -> bytes:

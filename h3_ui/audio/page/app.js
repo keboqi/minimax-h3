@@ -1471,20 +1471,29 @@
   };
 
   // Run Polling & Primary Execution -------------------------------------------
+  let bannerHideTimer = null;
+
   const pollRun = async (kind, runId, onDone) => {
     const banner = $("run-banner");
+    clearTimeout(bannerHideTimer);
+    banner.classList.remove("is-error");
     banner.hidden = false;
     while (true) {
       const {run} = await api.request("GET", `/runs/${kind}/${runId}`);
       banner.textContent = run.status || "Working…";
-      if (run.done) {
+      if (!run.active) {
         if (run.error) {
-          banner.hidden = true;
+          banner.classList.add("is-error");
+          banner.textContent = `Stopped: ${run.error}`;
+          bannerHideTimer = setTimeout(() => {
+            banner.hidden = true;
+            banner.classList.remove("is-error");
+          }, 8000);
           throw new Error(run.error);
         }
         banner.textContent = run.status || "Done.";
-        setTimeout(() => { banner.hidden = true; }, 3200);
-        if (onDone) onDone(run.payload || {});
+        bannerHideTimer = setTimeout(() => { banner.hidden = true; }, 3200);
+        if (onDone && run.payload) onDone(run.payload);
         return;
       }
       await new Promise((r) => setTimeout(r, 1000));

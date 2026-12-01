@@ -159,12 +159,25 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
                 reference=ref_wav,
                 transcript="Reference sample.",
                 max_new_tokens=512,
-                sampling={"instructions": "Speak cheerfully.", "guidance_scale": 2.5},
+                sampling={
+                    "instructions": "Speak cheerfully.",
+                    "guidance_scale": 2.5,
+                    "temperature": 0.9,
+                    "top_p": 0.95,
+                    "top_k": 50,
+                    "seed": 42,
+                },
             )
             self.assertEqual(payload["model"], "BreezeBlue/Breeze-TTS-2")
             self.assertEqual(payload["instructions"], "Speak cheerfully.")
             self.assertEqual(payload["ref_text"], "Reference sample.")
             self.assertTrue(payload["ref_audio"].startswith("data:audio/wav;base64,"))
+            self.assertEqual(payload["seed"], 42)
+            self.assertEqual(
+                payload["extra_params"],
+                {"guidance_scale": 2.5, "temperature": 0.9, "top_p": 0.95, "top_k": 50},
+            )
+            self.assertNotIn("guidance_scale", payload)
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
@@ -456,6 +469,134 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                     free_gpu=lambda: None,
                 )
             self.assertEqual(captured_drama["sampling"], {"temperature": 0.7, "top_p": 0.7, "top_k": 30, "seed": 42})
+
+    def test_audio_page_tts_and_voice_design_runs_complete_and_surface_errors(self):
+        import time
+        from h3_app.errors import H3Error
+        from h3_app.jobs import CURRENT_JOB
+
+        def _poll_until_done(client: TestClient, kind: str, run_id: str, timeout: float = 5.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                res = client.get(f"/audio/api/runs/{kind}/{run_id}")
+                self.assertEqual(res.status_code, 200)
+                run = res.json()["run"]
+                if not run["active"]:
+                    return run
+                time.sleep(0.02)
+            self.fail(f"Run {kind}/{run_id} did not finish within {timeout}s")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prev_store = JOBS.store
+            JOBS.store = store = WorkspaceStore(root / "state")
+            self.addCleanup(setattr, JOBS, "store", prev_store)
+
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            state = AudioPageState(
+                AudioPageServices(
+                    root=lambda: root / "pages",
+                    runtime=lambda: runtime,
+                    free_gpu=lambda: None,
+                )
+            )
+            app = FastAPI()
+            install_owner_cookie(app, store)
+            install_audio_page(app, pages=state)
+            client = TestClient(app)
+
+            # Frontend polling must check !run.active rather than an absent run.done field.
+            js_res = client.get("/audio/app.js")
+            self.assertEqual(js_res.status_code, 200)
+            self.assertIn("if (!run.active)", js_res.text)
+            self.assertNotIn("if (run.done)", js_res.text)
+
+            # Fake Breeze server producing a valid 1-second 24 kHz tone so both vLLM-Omni and ComfyUI paths run.
+            tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 440, 24000, dtype=np.float32))).astype(np.float32)
+            tone_wav = audio_pcm.encode_wav(tone, 24000)
+            seen_jobs: list[tuple[str, str]] = []
+
+            class _FakeBreezeServer:
+                label = "FakeBreeze"
+                max_workers = 2
+                take_engine_id = "fake:breeze"
+
+                def ensure_ready(self, *_a, **_kw):
+                    job = CURRENT_JOB.get()
+                    if job is not None:
+                        seen_jobs.append((job.family, job.id))
+
+                def stage_reference(self, path):
+                    return Path(path)
+
+                def payload(self, **kwargs):
+                    return kwargs
+
+                def speech(self, _payload):
+                    return tone_wav
+
+            # 1. /audio/api/tts succeeds for Breeze-TTS-2 across both vLLM-Omni and ComfyUI settings.
+            with patch("h3_app.audio.tts.resolve_breeze_server", return_value=_FakeBreezeServer()):
+                for backend in (BACKEND_VLLM_OMNI, BACKEND_COMFYUI):
+                    save_breeze_settings(BreezeServingSettings(backend=backend), store=store)
+                    started = client.post("/audio/api/tts", json={
+                        "engine": "breeze_tts2",
+                        "text": "Hello from Breeze.",
+                        "instructions": "Warm narrator.",
+                        "language": "en",
+                        "align_output": False,
+                    })
+                    self.assertEqual(started.status_code, 200)
+                    run_id = started.json()["run"]["id"]
+                    finished = _poll_until_done(client, "tts", run_id)
+                    self.assertIsNone(finished["error"])
+                    self.assertFalse(finished["active"])
+                    self.assertTrue(finished["done"])
+                    self.assertIsNotNone(finished["payload"])
+                    self.assertEqual(finished["payload"]["engine"], "breeze_tts2")
+                    audio_res = client.get(finished["payload"]["audio_url"])
+                    self.assertEqual(audio_res.status_code, 200)
+
+                # 2. /audio/api/voice-design succeeds for Breeze-TTS-2 and returns candidate takes.
+                vd_started = client.post("/audio/api/voice-design", json={
+                    "engine": "Breeze-TTS-2",
+                    "description": "Warm documentary baritone.",
+                    "preview_text": "Welcome back to Night Signal.",
+                    "count": 2,
+                })
+                self.assertEqual(vd_started.status_code, 200)
+                vd_done = _poll_until_done(client, "voice_design", vd_started.json()["run"]["id"])
+                self.assertIsNone(vd_done["error"])
+                self.assertFalse(vd_done["active"])
+                self.assertTrue(vd_done["done"])
+                cands = vd_done["payload"]["candidates"]
+                self.assertEqual(len(cands), 2)
+                self.assertTrue(all(c["audio_url"] for c in cands))
+                self.assertEqual(client.get(cands[0]["audio_url"]).status_code, 200)
+
+            self.assertIn("audio_tts", [fam for fam, _ in seen_jobs])
+            self.assertIn("drama3_voice", [fam for fam, _ in seen_jobs])
+
+            # 3. Backend errors settle cleanly (active=False, done=True) and preserve the error message.
+            class _FailingBreezeServer(_FakeBreezeServer):
+                def ensure_ready(self, *_a, **_kw):
+                    raise H3Error("ComfyUI-Breeze-TTS-2 is not installed.")
+
+            with patch("h3_app.audio.tts.resolve_breeze_server", return_value=_FailingBreezeServer()):
+                failed_start = client.post("/audio/api/tts", json={
+                    "engine": "breeze_tts2",
+                    "text": "Hello from Breeze.",
+                    "align_output": False,
+                })
+                self.assertEqual(failed_start.status_code, 200)
+                failed_run = _poll_until_done(client, "tts", failed_start.json()["run"]["id"])
+                self.assertFalse(failed_run["active"])
+                self.assertTrue(failed_run["done"])
+                self.assertEqual(failed_run["status"], "Stopped.")
+                self.assertEqual(failed_run["error"], "ComfyUI-Breeze-TTS-2 is not installed.")
 
 
 if __name__ == "__main__":

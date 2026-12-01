@@ -225,6 +225,15 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
   font-size: 13px;
   font-weight: 600;
 }
+.status-banner.is-error {
+  border-color: #b91c1c;
+  background: rgba(185, 28, 28, 0.14);
+  color: #fca5a5;
+}
+html[data-theme="light"] .status-banner.is-error {
+  background: #fef2f2;
+  color: #991b1b;
+}
 
 /* Main Two-Column Studio Workarea */
 .workarea {

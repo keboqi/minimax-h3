@@ -7,6 +7,7 @@ with zero duplicated backend or player code.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
@@ -44,7 +45,7 @@ from h3_app.drama3.serving.config import (
     sglang_model_choices as drama3_sglang_model_choices,
 )
 from h3_app.errors import H3Error
-from h3_app.jobs import JOBS
+from h3_app.jobs import CURRENT_JOB, JOBS, Job
 from h3_app import voice_design as qwen_voice_design
 from h3_gpu import is_a100, is_cpu_only
 from h3_models import BREEZE_TTS2_COMFY_MODELS
@@ -82,7 +83,20 @@ class AudioRun(Run):
         self.payload: dict[str, Any] | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
-        return {**super().public(scene_id), "payload": self.payload}
+        return {**super().public(scene_id), "done": self.finished_at is not None, "payload": self.payload}
+
+
+@contextmanager
+def _claim_audio_job(owner: str, family: str, run: Run):
+    """Acquire the GPU lease for an Audio Studio run, expose ``run.job_id``, and bind ``CURRENT_JOB``."""
+    job = Job(owner, family)
+    run.job_id = job.id
+    with JOBS.run(owner, family, accepted=job):
+        token = CURRENT_JOB.set(job)
+        try:
+            yield job
+        finally:
+            CURRENT_JOB.reset(token)
 
 
 class AudioPageState(OwnerPageState):
@@ -830,8 +844,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with JOBS.claim("audio_tts", owner=owner) as job:
-                run.job_id = job.id
+            with _claim_audio_job(owner, "audio_tts", run):
                 resolved_engine = audio_tts.normalize_speech_engine(
                     str(body.get("engine") or audio_tts.ENGINE_BREEZE_TTS2),
                     default=audio_tts.ENGINE_BREEZE_TTS2,
@@ -857,14 +870,14 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                             hf_token=pages.services.hf_token(),
                             report=lambda m: setattr(run, "status", m),
                         )
-                seed_val = int(body["seed"]) if body.get("seed") is not None else -1
+                seed_val = int(body["seed"]) if body.get("seed") not in (None, "") else -1
                 default_temp = 1.0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.9
                 default_top_p = 0.9 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.95
                 default_top_k = 0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 50
-                guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") is not None else 2.5
-                temp_val = float(body["temperature"]) if body.get("temperature") is not None else default_temp
-                top_p_val = float(body["top_p"]) if body.get("top_p") is not None else default_top_p
-                top_k_val = int(body["top_k"]) if body.get("top_k") is not None else default_top_k
+                guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") not in (None, "") else 2.5
+                temp_val = float(body["temperature"]) if body.get("temperature") not in (None, "") else default_temp
+                top_p_val = float(body["top_p"]) if body.get("top_p") not in (None, "") else default_top_p
+                top_k_val = int(body["top_k"]) if body.get("top_k") not in (None, "") else default_top_k
                 res = audio_tts.synthesize_single_speech(
                     str(body.get("text") or ""),
                     runtime,
@@ -931,8 +944,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with JOBS.claim("drama3_voice", owner=owner) as job:
-                run.job_id = job.id
+            with _claim_audio_job(owner, "drama3_voice", run):
                 candidates = audio_vd.design_voice_candidates(
                     str(body.get("description") or ""),
                     str(body.get("preview_text") or ""),
@@ -974,8 +986,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with JOBS.claim("drama3_sound", owner=owner) as job:
-                run.job_id = job.id
+            with _claim_audio_job(owner, "drama3_sound", run):
                 run.status = "Generating stereo sound takes…"
                 desc = str(body.get("description") or "")
                 role = str(body.get("role") or "cue")
@@ -1029,8 +1040,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with JOBS.claim("dubbing_analyze", owner=owner) as job:
-                run.job_id = job.id
+            with _claim_audio_job(owner, "dubbing_analyze", run):
                 src_str = str(body.get("source_path") or "")
                 res = audio_transcribe.transcribe_audio(
                     src_str,
@@ -1072,8 +1082,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         runtime = pages.services.runtime()
 
         def work(_run: Run):
-            with JOBS.claim("dubbing_words", owner=owner) as job:
-                run.job_id = job.id
+            with _claim_audio_job(owner, "dubbing_words", run):
                 src_str = str(body.get("source_path") or "")
                 res = audio_align.align_audio_words(
                     src_str,
