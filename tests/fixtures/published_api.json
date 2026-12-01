@@ -152,7 +152,7 @@
     "/upscale_h3_input_images": {
       "parameters": [
         {"parameter_name": "selected_slots", "parameter_has_default": true, "parameter_default": [], "type": "type_55"},
-        {"parameter_name": "model_choice", "parameter_has_default": true, "parameter_default": "Kandinsky ImageSR Prune 2.7B 4x", "type": "input_upscale_model"},
+        {"parameter_name": "model_choice", "parameter_has_default": true, "parameter_default": "Kandinsky ImageSR 4x", "type": "input_upscale_model"},
         {"parameter_name": "seed", "parameter_has_default": true, "parameter_default": -1, "type": "type_12"},
         {"parameter_name": "force_offload", "parameter_has_default": true, "parameter_default": false, "type": "type_6"},
         {"parameter_name": "frame_width", "parameter_has_default": true, "parameter_default": 1920, "type": "type_12"},
@@ -819,8 +819,6 @@
     "input_upscale_model": {
       "type": "string",
       "enum": [
-        "Kandinsky ImageSR Prune 2.7B 4x",
-        "Kandinsky ImageSR Prune 2.7B 2x",
         "Kandinsky ImageSR 4x",
         "Kandinsky ImageSR 2x",
         "7B FP16",

@@ -77,16 +77,16 @@ def prepare(runtime, log: Path) -> Path:
     )
 
 
-def ensure_weights(runtime, python: Path, log: Path, *, pruned: bool = True, hf_token: str | None = None) -> bool:
+def ensure_weights(runtime, python: Path, log: Path, *, hf_token: str | None = None) -> bool:
     """Download once, online; the resident worker itself never touches the Hub. Returns True if downloaded."""
     models = models_dir(runtime)
-    if layout.weights_ready(models, pruned=pruned):
+    if layout.weights_ready(models):
         return False
     env = {"HF_XET_HIGH_PERFORMANCE": "1", **({"HF_TOKEN": hf_token} if hf_token else {})}
     for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         env[key] = "0"
     worker_env.run_process(
-        [str(python), str(WORKER), "download", str(models), "pruned" if pruned else "original"],
+        [str(python), str(WORKER), "download", str(models)],
         log,
         timeout=runtime.generation_timeout,
         env=env,
@@ -150,7 +150,6 @@ def run(
     output_path: Path | str,
     upscale_factor: int,
     creativity: int = KANDINSKY_IMAGESR_DEFAULT_CREATIVITY,
-    pruned: bool = True,
     runtime,
     free_gpu,
     force_offload: bool = False,
@@ -166,13 +165,10 @@ def run(
     with _SLOT.lock:
         logs = log_dir(runtime)
         worker = _SLOT.running()
-        setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
         if worker is None:
+            setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
             python = prepare(runtime, setup_log)
-        else:
-            python = worker.python
-        ensure_weights(runtime, python, setup_log, pruned=pruned, hf_token=hf_token)
-        if worker is None:
+            ensure_weights(runtime, python, setup_log, hf_token=hf_token)
             _SLOT.stop()
             if force_offload:
                 free_gpu()
@@ -193,7 +189,6 @@ def run(
                 "output_path": str(output_path),
                 "upscale_factor": int(upscale_factor),
                 "creativity": int(creativity),
-                "pruned": pruned,
             },
             runtime.generation_timeout,
         )

@@ -185,7 +185,7 @@ class MediaPageTests(unittest.TestCase):
         self.assertEqual(enhance["methods"]["Image"], list(IMAGE_METHODS))
         self.assertEqual(enhance["default_methods"], {
             "Video": "ReCaVSR 4x",
-            "Image": "Kandinsky ImageSR Prune 2.7B 4x",
+            "Image": "Kandinsky ImageSR 4x",
         })
         self.assertEqual(enhance["resolution"], catalog.DEFAULT_UPSCALE_RESOLUTION)
         self.assertEqual(self.boot["set_as"], ["LTX · First frame", "Song · Visual inspiration"])
