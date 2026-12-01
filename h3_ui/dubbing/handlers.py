@@ -19,7 +19,7 @@ from typing import Any, Callable
 import gradio as gr
 
 from h3_app import video_download
-from h3_app.drama3.serving.audio import encode_wav
+from h3_app.audio.pcm import encode_wav
 from h3_app.dubbing import gemini as dub_gemini, pipeline, segments as segment_tools, session as sessions, shares
 from h3_app.dubbing.lip_sync import (
     REPORT_FILE,
@@ -465,7 +465,7 @@ class DubbingHandlers:
 
     def _voice_choices(self):
         """The original voice, then every saved Drama 3 speaker."""
-        from h3_app.drama3 import speakers as drama3_speakers
+        from h3_app.audio import speakers as drama3_speakers
 
         choices = [("Cloned from the original", pipeline.ORIGINAL_VOICE)]
         for entry in drama3_speakers.speaker_names(self._runtime()):

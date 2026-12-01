@@ -493,210 +493,21 @@
   };
 
   // Voices & Sounds Rendering (Shared with Soundstage Voice Library) ----------
-  const refreshVoicePreview = (bustCache = false) => {
-    const key = $("tts-voice-select").value;
-    const prev = $("tts-voice-preview");
-    const metaEl = $("tts-voice-meta");
-    const voice = (boot?.voices || []).find((v) => v.key === key);
-    if (key) {
-      const nextSrc = `/audio/api/voices/audio?key=${encodeURIComponent(key)}${bustCache ? `&t=${Date.now()}` : ""}`;
-      if (bustCache || !prev.src.includes(encodeURIComponent(key))) prev.src = nextSrc;
-      prev.hidden = false;
-      if (metaEl && voice) {
-        const detail = voice.description || (voice.transcript ? `"${voice.transcript}"` : "");
-        metaEl.textContent = detail ? `${voice.group || "Global"} · ${detail}` : `${voice.group || "Global"}`;
-        metaEl.hidden = false;
-      } else if (metaEl) {
-        metaEl.hidden = true;
-      }
-    } else {
-      prev.hidden = true;
-      if (metaEl) metaEl.hidden = true;
-    }
-  };
-
-  const renderVoices = (voices = [], groups = null, {bustCache = false} = {}) => {
-    if (Array.isArray(groups) && boot) boot.voice_groups = groups;
-    const allGroups = Array.from(new Set([
-      "Global",
-      ...(boot?.voice_groups || []),
-      ...voices.map((v) => v.group || "Global"),
-    ]));
-    if (ttsVoiceGroupFilter !== "All" && !allGroups.includes(ttsVoiceGroupFilter)) {
-      ttsVoiceGroupFilter = "All";
-    }
-
-    const groupRow = $("tts-voice-group-row");
-    const groupSelect = $("tts-voice-group");
-    if (groupRow && groupSelect) {
-      groupRow.hidden = allGroups.length <= 1;
-      groupSelect.replaceChildren(
-        h("option", {value: "All", selected: ttsVoiceGroupFilter === "All", text: `All groups (${voices.length})`}),
-        ...allGroups.map((g) => {
-          const count = voices.filter((v) => (v.group || "Global") === g).length;
-          return h("option", {value: g, selected: ttsVoiceGroupFilter === g, text: `${g} (${count})`});
-        }),
-      );
-    }
-
-    const vdGroupSelect = $("vd-group");
-    if (vdGroupSelect) {
-      const savedGroup = String(boot?.state?.voice_design?.group || "").trim();
-      const groupOptions = Array.from(new Set(savedGroup ? [...allGroups, savedGroup] : allGroups));
-      vdGroupSelect.replaceChildren(
-        h("option", {value: "", selected: !savedGroup, text: "None (manual save)"}),
-        ...groupOptions.map((g) => h("option", {value: g, selected: savedGroup === g, text: g})),
-      );
-    }
-    const vdGroupList = $("vd-group-list");
-    if (vdGroupList) {
-      vdGroupList.replaceChildren(...allGroups.map((g) => h("option", {value: g})));
-    }
-
-    const visibleVoices = ttsVoiceGroupFilter === "All"
-      ? voices
-      : voices.filter((v) => (v.group || "Global") === ttsVoiceGroupFilter);
-
-    const select = $("tts-voice-select");
-    const prevVal = select.value || boot?.state?.tts?.voice_key || "";
-    const options = [
-      h("option", {
-        value: "",
-        text: visibleVoices.length
-          ? "Choose a saved voice…"
-          : voices.length
-            ? `No saved voices in ${ttsVoiceGroupFilter}`
-            : "No saved voices yet — save in Soundstage or + Design",
-      }),
-    ];
-    if (ttsVoiceGroupFilter === "All" && allGroups.length > 1) {
-      for (const grp of allGroups) {
-        const members = visibleVoices.filter((v) => (v.group || "Global") === grp);
-        if (!members.length) continue;
-        options.push(h("optgroup", {label: grp}, ...members.map((v) => h("option", {
-          value: v.key,
-          selected: v.key === prevVal,
-          text: v.name,
-        }))));
-      }
-    } else {
-      options.push(...visibleVoices.map((v) => h("option", {
-        value: v.key,
-        selected: v.key === prevVal,
-        text: v.name,
-      })));
-    }
-    select.replaceChildren(...options);
-    if (!select.value && visibleVoices.length) select.value = visibleVoices[0].key;
-    refreshVoicePreview(bustCache);
-
-    const stamp = Date.now();
-    $("voices-count-label").textContent = `${voices.length} saved · Shared with Soundstage`;
-    const grid = $("saved-voices-grid");
-    if (!voices.length) {
-      grid.replaceChildren(h("p", {
-        class: "small muted",
-        text: "Audition candidates above or save speakers in Soundstage — both share this Voice Library.",
-      }));
-      return;
-    }
-    grid.replaceChildren(...voices.map((v) => h("div", {class: "take-card"},
-      h("div", {class: "row between"},
-        h("strong", {text: v.name}),
-        h("span", {class: "badge soft", text: v.group || "Global"}),
-      ),
-      h("span", {class: "small muted", text: v.description || v.transcript || ""}),
-      h("audio", {controls: true, preload: "none", src: `/audio/api/voices/audio?key=${encodeURIComponent(v.key)}&t=${stamp}`, class: "mini-audio"}),
-      h("div", {class: "row between"},
-        h("button", {
-          type: "button", class: "btn compact", text: "Use in TTS",
-          onclick: () => {
-            if (boot.state.tts.engine === "qwen3_tts") {
-              boot.state.tts.engine = "breeze_tts2";
-              toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
-            }
-            ttsVoiceGroupFilter = "All";
-            renderVoices(boot.voices, boot.voice_groups);
-            select.value = v.key;
-            ttsSourceTab = "saved";
-            refreshVoicePreview();
-            refreshTtsForEngine();
-            switchMode("tts");
-          },
-        }),
-        h("button", {
-          type: "button", class: "btn quiet compact", text: "Delete",
-          onclick: guard(async () => {
-            const res = await api.post("/voices/delete", {key: v.key});
-            boot.voices = res.voices;
-            if (res.groups) boot.voice_groups = res.groups;
-            renderVoices(boot.voices, boot.voice_groups);
-            AudioKit.notifyLibraryChanged("audio");
-          }),
-        }),
-      ),
-    )));
-  };
-
-  const refreshSharedLibrary = async ({force = false} = {}) => {
-    if (!boot) return;
-    const now = Date.now();
-    if (!force && now - lastLibrarySyncAt < 800) return;
-    lastLibrarySyncAt = now;
-    try {
-      const [voicesRes, soundsRes] = await Promise.all([
-        api.request("GET", "/voices"),
-        api.request("GET", "/sounds").catch(() => null),
-      ]);
-      if (voicesRes && Array.isArray(voicesRes.voices)) {
-        boot.voices = voicesRes.voices;
-        if (Array.isArray(voicesRes.groups)) boot.voice_groups = voicesRes.groups;
-        renderVoices(boot.voices, boot.voice_groups, {bustCache: force});
-      }
-      if (soundsRes && Array.isArray(soundsRes.sounds)) {
-        boot.sounds = soundsRes.sounds;
-        renderSounds(boot.sounds);
-      }
-    } catch { /* transient network error while hidden */ }
-  };
-
-  const renderSounds = (sounds = []) => {
-    $("sounds-count-label").textContent = `${sounds.length} saved`;
-    const grid = $("saved-sounds-grid");
-    if (!sounds.length) {
-      grid.replaceChildren(h("p", {class: "small muted", text: "Saved ambient beds and foley cues appear here for reuse across Studio."}));
-      return;
-    }
-    grid.replaceChildren(...sounds.map((s) => h("div", {class: "take-card"},
-      h("div", {class: "row between"},
-        h("strong", {text: s.name}),
-        h("span", {class: "badge soft mono", text: `${s.duration}s`}),
-      ),
-      h("span", {class: "small muted", text: s.description || ""}),
-      h("audio", {controls: true, preload: "none", src: `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`, class: "mini-audio"}),
-      h("div", {class: "row between"},
-        h("button", {
-          type: "button", class: "btn compact", text: "Play on Stage",
-          onclick: () => setStageAudio(
-            `/audio/api/sounds/audio?name=${encodeURIComponent(s.name)}`,
-            `${s.duration}s · Saved Sound`,
-            [],
-            {title: s.name, pathHint: s.audio_path},
-          ),
-        }),
-        h("button", {
-          type: "button", class: "btn quiet compact", text: "Delete",
-          onclick: guard(async () => {
-            const res = await api.post("/sounds/delete", {name: s.name});
-            boot.sounds = res.sounds;
-            renderSounds(boot.sounds);
-            AudioKit.notifyLibraryChanged("audio");
-          }),
-        }),
-      ),
-    )));
-  };
-
+  const {
+    refreshVoicePreview,
+    renderVoices,
+    renderSounds,
+    refreshSharedLibrary,
+  } = window.H3AudioLibrary.createVoiceLibrary({
+    $, h, api, toast, guard, AudioKit,
+    getBoot: () => boot,
+    getGroupFilter: () => ttsVoiceGroupFilter,
+    setGroupFilter: (v) => { ttsVoiceGroupFilter = v; },
+    setTtsSourceTab: (v) => { ttsSourceTab = v; },
+    refreshTtsForEngine: (...a) => refreshTtsForEngine(...a),
+    switchMode: (...a) => switchMode(...a),
+    setStageAudio: (...a) => setStageAudio(...a),
+  });
   // TTS Progressive Controls --------------------------------------------------
   const refreshTtsSourceTabs = () => {
     const eng = boot?.state?.tts?.engine || "breeze_tts2";
@@ -1272,162 +1083,37 @@
   };
 
   // Transcribe & Word Align Turns + Word Timing Inspector ---------------------
-  const flattenAlignedWords = () => {
-    const out = [];
-    alignedLines.forEach((ln, lineIdx) => {
-      (ln.words || []).forEach((w, wordIdx) => {
-        out.push({...w, lineIdx, wordIdx});
+  const {
+    flattenAlignedWords,
+    selectWordByFlatIndex,
+    refreshWordInspector,
+    nudgeSelectedWord,
+    renderAnalyzeTurns,
+  } = window.H3AudioAlign.createAlignUI({
+    $, h, seg, api, toast, guard, AudioKit,
+    getBoot: () => boot,
+    getActiveMode: () => activeMode,
+    switchMode: (...a) => switchMode(...a),
+    renderVoices,
+    getAlignedLines: () => alignedLines,
+    setAlignedLines: (v) => { alignedLines = v; },
+    getSelectedWordRef: () => selectedWordRef,
+    setSelectedWordRef: (v) => { selectedWordRef = v; },
+    getAnalyzeView: () => analyzeView,
+    setAnalyzeView: (v) => { analyzeView = v; },
+    setExports: (formatted) => {
+      lastAlignExport = {srt: formatted.srt || "", vtt: formatted.vtt || "", json: formatted.json || ""};
+      lastTranscriptExport = {srt: formatted.srt || "", vtt: formatted.vtt || ""};
+    },
+    rebindSyncStrip: (flatWords, flatIdx, onSelect) => {
+      const audioEl = $("stage-audio");
+      if (unbindSync) unbindSync();
+      unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, flatWords, {
+        selectedIndex: flatIdx,
+        onWordClick: (_w, idx) => onSelect(idx),
       });
-    });
-    return out;
-  };
-
-  const selectWordByFlatIndex = (flatIdx) => {
-    const all = flattenAlignedWords();
-    const picked = all[flatIdx];
-    if (!picked) return;
-    selectedWordRef = {lineIdx: picked.lineIdx, wordIdx: picked.wordIdx};
-    refreshWordInspector();
-    renderAnalyzeTurns();
-  };
-
-  const refreshWordInspector = () => {
-    const minusS = $("btn-nudge-start-minus");
-    const plusS = $("btn-nudge-start-plus");
-    const minusE = $("btn-nudge-end-minus");
-    const plusE = $("btn-nudge-end-plus");
-
-    if (!selectedWordRef || !alignedLines[selectedWordRef.lineIdx]?.words?.[selectedWordRef.wordIdx]) {
-      $("al-active-word").textContent = "Click any aligned word to nudge";
-      $("al-active-frame").textContent = "24 fps";
-      $("al-word-start").value = "";
-      $("al-word-end").value = "";
-      minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = true;
-      return;
-    }
-    const w = alignedLines[selectedWordRef.lineIdx].words[selectedWordRef.wordIdx];
-    const s = Number(w.start || 0);
-    const e = Number(w.end || s + 0.1);
-    $("al-active-word").textContent = `Selected: "${w.text}"`;
-    $("al-active-frame").textContent = `f${Math.round(s * 24)}–f${Math.round(e * 24)}`;
-    $("al-word-start").value = `${s.toFixed(2)}s`;
-    $("al-word-end").value = `${e.toFixed(2)}s`;
-    minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = false;
-  };
-
-  const nudgeSelectedWord = guard(async (field, deltaSec) => {
-    if (!selectedWordRef) return;
-    const line = alignedLines[selectedWordRef.lineIdx];
-    const word = line?.words?.[selectedWordRef.wordIdx];
-    if (!word) return;
-    if (field === "start") {
-      word.start = Math.max(0, Number((Number(word.start || 0) + deltaSec).toFixed(3)));
-      if (word.end <= word.start + 0.02) word.end = Number((word.start + 0.04).toFixed(3));
-    } else {
-      word.end = Math.max(Number(word.start || 0) + 0.02, Number((Number(word.end || 0) + deltaSec).toFixed(3)));
-    }
-    const formatted = await api.post("/align/format", {lines: alignedLines});
-    alignedLines = formatted.lines || alignedLines;
-    lastAlignExport = {srt: formatted.srt || "", vtt: formatted.vtt || "", json: formatted.json || ""};
-    lastTranscriptExport = {srt: formatted.srt || "", vtt: formatted.vtt || ""};
-    refreshWordInspector();
-    renderAnalyzeTurns();
-    const flatWords = flattenAlignedWords();
-    const flatIdx = flatWords.findIndex((item) => item.lineIdx === selectedWordRef.lineIdx && item.wordIdx === selectedWordRef.wordIdx);
-    const audioEl = $("stage-audio");
-    if (unbindSync) unbindSync();
-    unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, flatWords, {
-      selectedIndex: flatIdx,
-      onWordClick: (_w, idx) => selectWordByFlatIndex(idx),
-    });
+    },
   });
-
-  const renderAnalyzeTurns = () => {
-    seg(
-      $("an-view-seg"),
-      [["Speaker Turns", "turns"], ["Edit Text", "text"]],
-      analyzeView,
-      (v) => {
-        analyzeView = v;
-        renderAnalyzeTurns();
-      },
-    );
-    $("an-turns-view").hidden = analyzeView !== "turns";
-    $("an-text-view").hidden = analyzeView !== "text";
-    $("btn-send-to-align").hidden = activeMode === "align";
-    $("an-stage-heading").textContent = activeMode === "align" ? "Aligned Words & Utterances" : "Speaker Turns & Transcript";
-
-    const box = $("an-turns-view");
-    if (!alignedLines.length) {
-      box.replaceChildren(h("p", {
-        class: "small muted",
-        text: activeMode === "align"
-          ? "Switch to Edit Text to paste reference lines, or run Align Words to inspect word-by-word timing pills here."
-          : "Run Transcribe to view diarized speaker turns, word durations, and one-click voice saving here.",
-      }));
-      return;
-    }
-
-    box.replaceChildren(...alignedLines.map((ln, lineIdx) => {
-      const speakerName = ln.speaker || `Turn ${lineIdx + 1}`;
-      const startSec = Number(ln.start || 0);
-      const endSec = Number(ln.end || startSec);
-      const words = ln.words || [];
-      return h("div", {class: "turn-card"},
-        h("div", {class: "row between wrap"},
-          h("div", {class: "row gap-sm"},
-            h("span", {class: `speaker-pill${lineIdx % 2 === 1 ? " alt" : ""}`, text: speakerName}),
-            h("span", {class: "mono small muted", text: `${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s`}),
-          ),
-          $("an-source-path").value && endSec - startSec >= 0.5 ? h("button", {
-            type: "button",
-            class: "btn compact",
-            text: "Save as Voice",
-            onclick: guard(async () => {
-              const saved = await api.post("/voices/save", {
-                name: `${speakerName} (${startSec.toFixed(0)}s)`,
-                audio_path: $("an-source-path").value,
-                start: startSec,
-                end: endSec,
-                transcript: ln.text || words.map((w) => w.text).join(" "),
-                description: `Extracted from ${$("an-source-label").textContent}`,
-                group: "Global",
-              });
-              boot.voices = saved.voices;
-              if (saved.groups) boot.voice_groups = saved.groups;
-              renderVoices(boot.voices, boot.voice_groups);
-              AudioKit.notifyLibraryChanged("audio");
-              toast(`Saved "${saved.saved.name}" to shared Voice Library.`);
-            }),
-          }) : null,
-        ),
-        words.length
-          ? h("div", {class: "chip-row"}, words.map((w, wordIdx) => {
-              const isSelected = selectedWordRef && selectedWordRef.lineIdx === lineIdx && selectedWordRef.wordIdx === wordIdx;
-              const durMs = Math.max(10, Math.round((Number(w.end || 0) - Number(w.start || 0)) * 1000));
-              return h("button", {
-                type: "button",
-                class: `word-pill${isSelected ? " is-selected" : ""}`,
-                onclick: () => {
-                  selectedWordRef = {lineIdx, wordIdx};
-                  const audioEl = $("stage-audio");
-                  if (audioEl && Number.isFinite(Number(w.start))) {
-                    audioEl.currentTime = Number(w.start);
-                    audioEl.play().catch(() => {});
-                  }
-                  if (activeMode !== "align") switchMode("align");
-                  refreshWordInspector();
-                  renderAnalyzeTurns();
-                },
-              },
-              h("span", {text: String(w.text || "")}),
-              h("span", {class: "mono word-ms", text: `${durMs}ms`}));
-            }))
-          : h("p", {class: "small", text: ln.text || ""}),
-      );
-    }));
-  };
-
   // Mode Switching (Single 7-Pill Header, Zero Iframes) -----------------------
   const switchMode = (mode, pushHash = true) => {
     const previousMode = activeMode;

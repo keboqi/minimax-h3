@@ -6,7 +6,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const commonSource = fs.readFileSync(path.join(__dirname, "../h3_ui/page_static/common.js"), "utf8");
-const source = fs.readFileSync(path.join(__dirname, "../h3_ui/storyboard/page/app.js"), "utf8");
+const source = ["posters.js", "panels.js", "app.js"].map((f) => fs.readFileSync(path.join(__dirname, "../h3_ui/storyboard/page", f), "utf8")).join("\n");
 
 for (const kind of ["picture", "video", "upload-take", "library-take"]) {
   test(`a delayed ${kind} upload leaves the newly opened storyboard selected`, async () => {

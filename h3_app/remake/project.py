@@ -28,6 +28,11 @@ OPTION_DEFAULTS = {"mode": "Swap", "pinned": True, "smart": True, "auto_prompts"
 _LOCK = threading.Lock()
 
 
+def project_lock():
+    """Shared lock serializing Remake project folder mutations."""
+    return _LOCK
+
+
 def _copy(source: str | Path, target: Path) -> None:
     """Copy whole or not at all: an existing file is taken to be complete."""
     partial = target.with_name(f"{target.name}.{uuid.uuid4().hex}.partial")

@@ -35,7 +35,7 @@ import wave
 import numpy as np
 
 from h3_app.catalog import VIDEO_EXTENSIONS
-from h3_app.drama3.phonemes import strip_notes
+from h3_app.audio.phonemes import strip_notes
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.media_tools import probe_audio_seconds, run_media_process
@@ -285,7 +285,7 @@ def _to_pcm(source: Path, target: Path, *, channels: int = 2, action: str) -> Pa
 
 
 def _resample(samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
-    from h3_app.drama3.serving.audio import resample_audio
+    from h3_app.audio.pcm import resample_audio
 
     return resample_audio(samples, source_rate, target_rate)
 
@@ -873,7 +873,7 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
           clean: set[int] | None = None,
           chosen_voices: dict[str, str] | None = None) -> list[_Line]:
     """Each line to voice with its reference: a saved voice chosen for its speaker, else a clip of the source."""
-    from h3_app.drama3.speakers import load_speaker
+    from h3_app.audio.speakers import load_speaker
 
     lines = session.segments
     planned = []
@@ -964,7 +964,7 @@ def _stretch(samples: np.ndarray, rate: int, tempo: float, cache: Path | None = 
     With a ``cache`` folder the result is kept there under a hash of the take and the
     tempo, so a later dub that fits the same take the same way skips ffmpeg.
     """
-    from h3_app.drama3.serving.audio import decode_wav
+    from h3_app.audio.pcm import decode_wav
 
     cached = None
     if cache is not None:
@@ -1056,7 +1056,7 @@ def place_takes(planned: list[_Line], lines: list[dict], duration: float, reques
 
         return run(classic)
 
-    from h3_app.drama3.serving.audio import shorten_pauses
+    from h3_app.audio.pcm import shorten_pauses
 
     by_index = {line.index: line for line in with_audio}
     natural = {index: len(line.take) / RATE for index, line in by_index.items()}
@@ -1384,7 +1384,7 @@ def _word_timings(session: sessions.Session, lines: list[dict], spoken: dict[int
     source words already in ``existing`` (the transcriber's own) are used: aligning edited
     lines against cross-talk would time them to the wrong voice.
     """
-    from h3_app.drama3.serving.audio import encode_wav
+    from h3_app.audio.pcm import encode_wav
 
     rate = tools_worker.ASR_RATE
     original = session.path("vocals") or session.path("audio")

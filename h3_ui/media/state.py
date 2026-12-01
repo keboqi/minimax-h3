@@ -1,0 +1,602 @@
+"""The Media page and its JSON API, outside Gradio, as the Song and Image pages are.
+
+Everything the Gradio Media library did, against the same services: browse by type with search,
+favorites, engine and sort; preview the selected item with its Soundstage timeline, dub player or
+illustrated video; tags, favorites and lineage; the settings snapshot; compare two images or two
+videos; Set as an image input; enhance a copy on the GPU; import a file or download a link with
+saved cookies; scan historical media; and delete with a confirmation that names what goes. The
+Gradio view stays built but unseen for the published API and the modules that still read it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import shutil
+import tempfile
+from threading import Event, RLock
+from typing import Any, Callable
+from urllib.parse import quote
+import uuid
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response
+
+import h3_models as models
+from h3_app import catalog
+from h3_app.catalog import (
+    AUDIO_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    LAYER_DECOMPOSITION,
+    MEDIA_IMAGE_EXTENSIONS,
+    UNLIMITED_SVG,
+    VIDEO_EXTENSIONS,
+)
+from h3_app.errors import H3Error
+from h3_app.jobs import JOBS, JobCancelled
+from h3_app.layered_images import (
+    layer_project_path, project_lock, read_layer_png, read_layer_project, save_layer_project,
+)
+from h3_app.provenance import read_snapshot
+from h3_app.unlimited_svg import validate_unlimited_svg_temperature
+from h3_app.workflows.ming_layers import (
+    DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS, layer_prompt,
+)
+
+from ..job_admission import execute_accepted
+from ..library_tools import lineage_steps
+from ..media_actions import DeletionIntent, capture_deletion_intent, deletion_intent_unchanged
+from ..page_fields import plain
+from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of as build_session
+from ..page_runs import Run, Runs, guarded
+
+from .metadata import structured_metadata
+
+STATIC = Path(__file__).with_name("page")
+STATIC_TYPES = {
+    "app.js": "application/javascript",
+    "app.css": "text/css",
+    "compare.js": "application/javascript",
+    "layers.js": "application/javascript",
+}
+ROUTE = "/media"
+API = f"{ROUTE}/api"
+KINDS = ("Video", "Image", "Audio")
+PAGE_SIZE = 48
+IMPORT_LIMIT = 100  # Files in one Add media batch.
+SORTS = (("Newest first", "newest"), ("Oldest first", "oldest"), ("Name", "name"))
+EXTENSIONS = {"Video": VIDEO_EXTENSIONS, "Image": MEDIA_IMAGE_EXTENSIONS, "Audio": AUDIO_EXTENSIONS}
+NOUNS = {"Video": "video", "Image": "image", "Audio": "audio"}
+SCAN, DOWNLOAD, ENHANCE = "scan", "download", "enhance"
+BUSY = {SCAN: "A historical scan is already running.", DOWNLOAD: "A download is already running.",
+        ENHANCE: "An enhancement is already running."}
+# The enhance methods each type offers, as the Gradio view switched them.
+IMAGE_METHODS = (
+    catalog.SEEDVR2_UPSCALE,
+    *catalog.RELAYVSR_OPTIONS,
+    *catalog.KANDINSKY_IMAGESR_OPTIONS,
+    catalog.LTX25_CQ_IMAGE_ENHANCER,
+    LAYER_DECOMPOSITION,
+    UNLIMITED_SVG,
+)
+LTX_OPTIONS = {catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE} | set(catalog.LTX25_SAME_RESOLUTION_OPTIONS)
+METHOD_HELP = ("H3 refinement uses the current Minimax H3 settings, including text encoder, prompt and seed. "
+               "Target resolution is set here.")
+SEEDVR2_HELP = ("Downloaded on first use. 7B INT8 is the default quality/VRAM balance; FP16 favors fidelity, 7B Sharp "
+                "favors stronger detail, and MXFP8/NVFP4 are experimental speed options.")
+
+
+def method_fields(value: str) -> dict[str, Any]:
+    """Which enhance settings a method uses, and the scene prompt's hint, as the Gradio view showed them."""
+    ai = (
+        value in catalog.AI_POSTPROCESS_OPTIONS
+        or value == catalog.LTX25_CQ_IMAGE_ENHANCER
+        or value in catalog.KANDINSKY_IMAGESR_OPTIONS
+    )
+    grouped = ai and value != catalog.H3_REFINEMENT
+    prompt = (value in LTX_OPTIONS | set(catalog.H3_REGENERATE_MODELS)
+              and value not in {catalog.LTX25_CQ_ENHANCER, catalog.LTX25_SDR_TO_HDR})
+    hint = (
+        "Uses the current Minimax H3 native upscale settings: method, upscaler precision, refinement steps and "
+        "LoRA. Preserves source timing and audio." if value == catalog.H3_REFINEMENT else
+        "Experimental H3 refiner + LightX2V, three Euler steps. Describe the source scene. Preserves frames, fps "
+        "and audio; best tested on short 24 fps drafts. Uses the default H3 model profile."
+        if value in catalog.H3_REGENERATE_MODELS else
+        "Describe texture, lighting and sharpness only; named subjects can repeat across tiles. Uses spatial "
+        "tiles and temporal streaming." if value == catalog.LTX25_TILED_UPSCALE else
+        "Describe the source scene; focus restoration instructions are added automatically. Preserves source "
+        "resolution. Uses the finishing model selected here." if value == catalog.LTX25_DEBLUR else
+        "Describe the source scene; compression artifact removal instructions are added automatically. "
+        "Preserves source resolution. Uses the finishing model selected here."
+        if value in catalog.LTX25_RESTORATION_OPTIONS else
+        "Optional but recommended. Uses the finishing model selected here."
+    )
+    fixed_scale = (
+        value in catalog.RELAYVSR_OPTIONS
+        or value in catalog.RECAVSR_OPTIONS
+        or value in catalog.KANDINSKY_VSR_OPTIONS
+        or value in catalog.KANDINSKY_IMAGESR_OPTIONS
+    )
+    return {
+        "seed": grouped or value in (LAYER_DECOMPOSITION, UNLIMITED_SVG),
+        "layers": value == LAYER_DECOMPOSITION,
+        "svg": value == UNLIMITED_SVG,
+        "seedvr2": grouped and value == catalog.SEEDVR2_UPSCALE,
+        "ltx_model": grouped and value in LTX_OPTIONS,
+        "creativity": value in catalog.KANDINSKY_IMAGESR_OPTIONS,
+        "temperature": value == UNLIMITED_SVG,
+        "prompt": grouped and prompt,
+        "prompt_hint": hint,
+        "resolution": ai and value not in catalog.LTX25_SAME_RESOLUTION_OPTIONS and not fixed_scale,
+    }
+
+
+def choice(value, choices, label: str, default):
+    """A dropdown's value as its Gradio control allowed it: one of ``choices``, or the default when unset."""
+    if value in (None, ""):
+        return default
+    if value not in choices:
+        raise H3Error(f"Choose a {label} from the list.")
+    return value
+
+
+def result_css() -> str:
+    """The Gradio app's rules for the dub player, illustrated video and Soundstage view, for this page."""
+    from ..styles import H3_WORKSPACE_CSS as WORKSPACE
+    from ..player_fullscreen import PLAYER_FULLSCREEN_CSS
+
+    start = WORKSPACE.find("/* The dub result player")
+    end = WORKSPACE.find("/* Narrower windows", start)
+    if start < 0 or end < 0:
+        return ""
+    block = WORKSPACE[start:end].rstrip()
+    if block.endswith("}") and block.count("{") < block.count("}"):
+        block = block[:-1]
+    return block.replace(".dark .h3-workspace ", ':root[data-theme="dark"] ').replace(".h3-workspace ", "") + PLAYER_FULLSCREEN_CSS
+
+
+@dataclass(frozen=True)
+class MediaPageServices:
+    """What the page needs from the application.
+
+    ``controller`` is the Media controller the Gradio library used; ``index`` its asset index.
+    """
+
+    controller: Any
+    index: Callable[[], Any]
+    # Download from a URL with saved cookies (the Dubbing handlers), or None.
+    downloads: Any = None
+    # Set as: ``names`` and ``queue(owner, name, path)``, or None.
+    set_as: Callable[[], Any] = lambda: None
+    # GPU enhancement; off on GPU-free deployments.
+    enhance: bool = False
+    # The MiniMax H3 page's values by name, for H3 refinement.
+    h3_values: Callable[[str], dict[str, Any]] | None = None
+    interrupt: Callable[..., str] | None = None
+    seedvr2_default: str | None = None
+
+
+@dataclass
+class MediaRun(Run):
+    """A scan, download or enhancement, and what it left for the page."""
+
+    result: str | None = None
+    mode: str | None = None
+    batch_paths: tuple[str, ...] = ()
+    stop_requested: Event = field(default_factory=Event, repr=False, compare=False)
+
+    def public(self, scene_id=None) -> dict[str, Any]:
+        return {**super().public(scene_id), "result": self.result, "mode": self.mode,
+                "batch": bool(self.batch_paths), "stopping": self.stop_requested.is_set()}
+
+
+def media_url(path, mode: str, *, download: bool = False) -> str:
+    return f"{API}/file?mode={mode}&path={quote(str(path), safe='')}" + ("&download=1" if download else "")
+
+
+class MediaPageState:
+    """The page's server side: listing, selection, annotations and deletion intents per owner."""
+
+    @classmethod
+    def from_bootstrap(
+        cls,
+        services,
+        *,
+        index: Callable[[], Any],
+        set_as: Callable[[], Any],
+        h3_saved: Any,
+        seedvr2_default: str | None,
+    ) -> MediaPageState:
+        from types import SimpleNamespace
+
+        return cls(
+            MediaPageServices(
+                controller=SimpleNamespace(
+                    **{
+                        name: getattr(services, name)
+                        for name in (
+                            "gallery_media_download_path",
+                            "refresh_media_page",
+                            "list_media_paths",
+                            "import_gallery_media",
+                            "delete_selected_gallery_media",
+                            "empty_generated_media_gallery",
+                        )
+                    }
+                ),
+                index=index,
+                downloads=services.dubbing_actions,
+                set_as=set_as,
+                enhance=True,
+                h3_values=lambda owner: h3_saved.request_values(h3_saved.load(owner)),
+                interrupt=services.interrupt,
+                seedvr2_default=seedvr2_default,
+            )
+        )
+
+    def __init__(self, services: MediaPageServices):
+        self.services = services
+        self.lock = RLock()
+        self.intents: dict[str, DeletionIntent] = {}
+
+    @property
+    def controller(self):
+        return self.services.controller
+
+    # Paths --------------------------------------------------------------------
+    def mode_of(self, mode) -> str:
+        if mode not in KINDS:
+            raise H3Error("Choose Video, Image or Audio.")
+        return mode
+
+    def managed(self, path: str, mode: str) -> Path:
+        """The library file ``path``, or why it isn't one."""
+        mode = self.mode_of(mode)
+        if not path:
+            raise H3Error(f"Select {'an' if mode != 'Video' else 'a'} {NOUNS[mode]} in the library first.")
+        try:
+            # The same check the download links make: only managed library files pass.
+            self.controller.gallery_media_download_path(path, mode)
+        except (H3Error, OSError, ValueError) as exc:
+            raise H3Error("This item is unavailable in the current library. Refresh and choose another.") from exc
+        found = Path(path)
+        if not found.is_file():
+            raise H3Error("This item is unavailable in the current library. Refresh and choose another.")
+        return found
+
+    def asset_row(self, path: Path) -> dict[str, Any] | None:
+        with JOBS.store.connect() as db:
+            row = db.execute(
+                "SELECT a.*, COALESCE(n.tags, '[]') AS tags, COALESCE(n.favorite,0) AS favorite "
+                "FROM assets a LEFT JOIN annotations n ON n.asset_id=a.id WHERE a.path=?",
+                (str(path.resolve()),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # Listing --------------------------------------------------------------------
+    def summary(self, mode: str, engine: str) -> dict[str, Any]:
+        counts, engines = self.services.index().summary()
+        choices = list(engines.get(mode, []))
+        return {"counts": {kind: counts.get(kind, 0) for kind in KINDS}, "engines": choices,
+                "engine": engine if engine in choices else ""}
+
+    def items(self, mode: str, query: str, favorite: bool, engine: str, sort: str, limit: int) -> dict[str, Any]:
+        mode = self.mode_of(mode)
+        index = self.services.index()
+        summary = self.summary(mode, engine)
+        limit = max(1, min(int(limit), 2000))
+        sort = sort if sort in {value for _label, value in SORTS} else "newest"
+        matching = index.inventory(mode, query or "", bool(favorite), limit=limit, engine=summary["engine"], sort=sort)
+        page = self.controller.refresh_media_page(mode, limit, paths=matching)
+        rows = {str(Path(row["path"])): row for row in getattr(matching, "records", ())}
+        version = index.versions.get(mode, 0)
+        items = []
+        for path, (thumb, caption) in zip(page.paths, page.items):
+            resolved = Path(path)
+            row = rows.get(str(resolved)) or {}
+            raw_meta = row.get("metadata")
+            if isinstance(raw_meta, str):
+                try:
+                    meta = json.loads(raw_meta)
+                except ValueError:
+                    meta = {}
+            elif isinstance(raw_meta, dict):
+                meta = raw_meta
+            else:
+                meta = {}
+            media_meta = meta.get("_media") if isinstance(meta.get("_media"), dict) else {}
+            raw_tags = row.get("tags")
+            try:
+                parsed_tags = json.loads(raw_tags) if isinstance(raw_tags, str) else list(raw_tags or ())
+            except ValueError:
+                parsed_tags = []
+            is_layered = False
+            if mode == "Image":
+                try:
+                    proj = layer_project_path(resolved.resolve())
+                    is_layered = proj.is_file() and not proj.is_symlink()
+                except OSError:
+                    is_layered = False
+            items.append({
+                "path": str(path), "name": resolved.name, "caption": caption,
+                "favorite": bool(row.get("favorite")),
+                "asset_id": row.get("id"),
+                "engine": str(media_meta.get("family") or meta.get("family") or ""),
+                "tags": [str(tag).strip() for tag in parsed_tags if str(tag).strip()],
+                "layered": is_layered,
+                "svg": mode == "Image" and resolved.suffix.lower() == ".svg",
+                "thumb": f"/media-previews/{Path(thumb).name}?v={version}",
+            })
+        status = f"{page.total} matching assets · {page.status}" + (
+            " · Use Scan historical media to add older or externally created outputs." if page.total == 0 else "")
+        return {"items": items, "total": page.total, "more": page.next_cursor is not None, "status": status,
+                **summary}
+
+    # The selected item -----------------------------------------------------------
+    def describe(self, mode: str, path: str) -> dict[str, Any]:
+        file = self.managed(path, mode)
+        row = self.asset_row(file)
+        snapshot = read_snapshot(file)
+        found: dict[str, Any] = {
+            "path": str(file), "name": file.name, "mode": mode,
+            "url": media_url(file, mode), "download": media_url(file, mode, download=True),
+            "settings": json.dumps(snapshot, indent=2, ensure_ascii=False) if snapshot
+            else "Settings unavailable for this output.",
+            "asset_id": None, "tags": "", "favorite": False, "lineage": [], "identity": None,
+        }
+        sources = []
+        copies = []
+        metadata: dict[str, Any] = {}
+        if row is not None:
+            metadata = json.loads(row["metadata"])
+            sources, copies = JOBS.store.asset_lineage(row["id"])
+            known_targets: dict[str, tuple[str, str]] = {}
+            for candidate_path, _ in [*sources, *copies]:
+                candidate = Path(candidate_path)
+                cand_mode = next((k for k, exts in EXTENSIONS.items() if candidate.suffix.lower() in exts), None)
+                if cand_mode is None:
+                    continue
+                try:
+                    valid = self.managed(str(candidate), cand_mode)
+                    known_targets[valid.name] = (str(valid), cand_mode)
+                except H3Error:
+                    continue
+            lineage_items = []
+            for name, note, current in lineage_steps(row["path"], metadata, sources, copies):
+                step_entry: dict[str, Any] = {"name": name, "note": note, "current": current}
+                if not current and name in known_targets:
+                    step_entry["target_path"], step_entry["target_mode"] = known_targets[name]
+                lineage_items.append(step_entry)
+            found.update(
+                asset_id=row["id"], tags=", ".join(json.loads(row["tags"])), favorite=bool(row["favorite"]),
+                lineage=lineage_items,
+                identity=json.dumps({"asset_id": row["id"], "filename": file.name,
+                                     "settings_and_lineage": {key: value for key, value in metadata.items()
+                                                              if key != "_media"}},
+                                    indent=2, ensure_ascii=False),
+            )
+        found["views"] = self.views(file, mode, snapshot)
+        if mode == "Image" and file.suffix.lower() == ".svg":
+            found["svg"] = True
+        project = layer_project_path(file.resolve())
+        is_layered = mode == "Image" and project.is_file() and not project.is_symlink()
+        if is_layered:
+            found["layered"] = True
+            found["url"] = f"{API}/layers/png?path={quote(str(file), safe='')}"
+            found["download"] = f"{found['url']}&download=1"
+            for source, _ in sources:
+                try:
+                    original = self.managed(source, "Image")
+                except H3Error:
+                    continue
+                if original.resolve() != file.resolve():
+                    found["layer_source"] = {"name": original.name, "url": media_url(original, "Image")}
+                    break
+        prompt, parameters, item_summary = structured_metadata(
+            file, mode, snapshot, metadata, layered=is_layered
+        )
+        found["prompt"] = prompt
+        found["parameters"] = parameters
+        found["summary"] = item_summary
+        return found
+
+    def refresh_image_preview(self, image: Path) -> None:
+        """Invalidate the cached JPEG thumbnail and re-index updated image pixels."""
+        from h3_app import gallery_store
+        from h3_app.media_catalog import get_media_catalog
+
+        resolved = image.resolve()
+        media_catalog = getattr(self.services.index(), "catalog", None) or get_media_catalog()
+        runtime = None
+        if media_catalog is not None:
+            runtime = media_catalog.runtime()
+        else:
+            for provider in (
+                getattr(self.controller, "_runtime", None),
+                getattr(getattr(self.controller, "services", None), "_runtime_config", None),
+            ):
+                if callable(provider):
+                    runtime = provider()
+                    break
+        if runtime is not None:
+            gallery_store.gallery_image_thumbnail_path(resolved, runtime=runtime).unlink(missing_ok=True)
+            gallery_store.gallery_placeholder_path(resolved, kind="Image", runtime=runtime).unlink(missing_ok=True)
+        if media_catalog is not None:
+            metadata = dict(read_snapshot(resolved) or {})
+            row = self.asset_row(resolved)
+            if row is not None:
+                try:
+                    existing = json.loads(row["metadata"])
+                except (TypeError, ValueError):
+                    existing = {}
+                if isinstance(existing, dict):
+                    for key, value in existing.items():
+                        if key != "_media" and key not in metadata:
+                            metadata[key] = value
+            media_catalog.register(resolved, metadata)
+
+    def views(self, item: Path, mode: str, snapshot: dict | None) -> dict[str, Any]:
+        """The Soundstage view, dub player and illustrated video for the selected item, as Media showed them.
+
+        The same views as ``result_view_values``, with their media served by this page for this item only.
+        """
+        from h3_app.drama3.results import DRAMA3_FAMILY
+        from h3_app.dubbing.results import DUB_FAMILY, TRACKS, load_player
+        from h3_ui.drama3.stage_video import ILLUSTRATED_FAMILY, latest_export, stage_video_html
+        from h3_ui.dubbing.player import player_html
+        from ..result_views import soundstage_html
+
+        found = {"soundstage": "", "dub": "", "stage": "", "switch": False}
+        family = (snapshot or {}).get("family")
+        item_query = f"mode={mode}&path={quote(str(item), safe='')}"
+
+        def stage_url(_path) -> str:
+            # The item names its illustrated video, so one address serves it.
+            return f"{API}/stage?{item_query}"
+
+        try:
+            if family == DRAMA3_FAMILY:
+                latest = latest_export(item)
+                found.update(soundstage=soundstage_html(item, snapshot.get("settings") or {}),
+                             stage=stage_video_html(latest, url=stage_url) if latest else "",
+                             switch=latest is not None)
+            elif family == ILLUSTRATED_FAMILY:
+                mix = item.with_name(Path(str((snapshot.get("settings") or {}).get("source") or "")).name)
+                found.update(soundstage=soundstage_html(mix) if mix.name and mix.is_file() else "",
+                             stage=stage_video_html(item, url=stage_url))
+            elif family == DUB_FAMILY and (player := load_player(item)) is not None:
+                urls = {getattr(player, track): f"{API}/track?{item_query}&name={track}"
+                        for track in TRACKS if getattr(player, track, None)}
+                found["dub"] = player_html(player, key=f"media-{player.original.parent.name}", url=urls.__getitem__)
+        except (OSError, TypeError, ValueError, KeyError):
+            return {"soundstage": "", "dub": "", "stage": "", "switch": False}
+        return found
+
+    def track(self, mode: str, path: str, name: str) -> Path:
+        from h3_app.dubbing.results import TRACKS, load_player
+
+        file = self.managed(path, mode)
+        player = load_player(file)
+        location = getattr(player, name, None) if player is not None and name in TRACKS else None
+        if not location or not Path(location).is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return Path(location)
+
+    def stage(self, mode: str, path: str) -> Path:
+        from h3_ui.drama3.stage_video import latest_export
+
+        file = self.managed(path, mode)
+        found = latest_export(file) if mode == "Audio" else file if mode == "Video" else None
+        if not found or not Path(found).is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        return Path(found)
+
+    # Annotations ------------------------------------------------------------------
+    def annotate(self, mode: str, path: str, tags: str | None, favorite: bool | None) -> dict[str, Any]:
+        file = self.managed(path, mode)
+        row = self.asset_row(file)
+        if row is None:
+            raise H3Error("This item isn't in the library index yet. Use Scan historical media first.")
+        current_tags = json.loads(row["tags"])
+        JOBS.store.annotate(
+            row["id"],
+            tags=str(tags).split(",") if tags is not None else current_tags,
+            favorite=bool(row["favorite"]) if favorite is None else bool(favorite),
+        )
+        return self.describe(mode, path)
+
+    # Deletion -------------------------------------------------------------------
+    def prepare_deletion(self, owner: str, mode: str, selected: str | None, action: str) -> str:
+        mode = self.mode_of(mode)
+        paths = tuple(str(path) for path in self.controller.list_media_paths(mode))
+        if action == "selected":
+            if not selected or str(selected) not in paths:
+                raise H3Error("Select an item in this library first.")
+            paths = (str(selected),)
+        elif action != "library":
+            raise H3Error("Choose what to delete.")
+        if not paths:
+            raise H3Error("This library is empty.")
+        names = ", ".join(Path(path).name for path in paths[:3])
+        remainder = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+        intent = capture_deletion_intent(mode, selected, action, paths)
+        with self.lock:
+            self.intents[owner] = intent
+        return (f"Permanently delete {len(paths)} {mode.lower()} item(s) from the generated library? "
+                f"{names}{remainder}. Settings sidecars and previews are removed too.")
+
+    def confirm_deletion(self, owner: str, mode: str, selected: str | None, *, batch_paths=frozenset()) -> str:
+        with self.lock:
+            intent = self.intents.pop(owner, None)
+        if intent is None or intent.mode != mode or intent.selected != selected:
+            raise H3Error("The selection changed. Review the deletion again.")
+        paths = tuple(str(path) for path in self.controller.list_media_paths(mode))
+        current = (str(selected),) if intent.action == "selected" and selected in paths else paths
+        if current != intent.paths:
+            raise H3Error("The library changed. Review the deletion again.")
+        if any(str(Path(path).resolve()) in batch_paths or JOBS.references_path(path) for path in intent.paths):
+            raise H3Error("A queued or active job uses this media. Cancel or finish that job first.")
+        with project_lock:
+            if not deletion_intent_unchanged(intent, current):
+                raise H3Error("The media changed. Review the deletion again.")
+            result = (self.controller.delete_selected_gallery_media(mode, selected, True) if intent.action == "selected"
+                      else self.controller.empty_generated_media_gallery(mode, selected, True))
+        return plain(result[2])
+
+    def cancel_deletion(self, owner: str) -> None:
+        with self.lock:
+            self.intents.pop(owner, None)
+
+    # Import ---------------------------------------------------------------------
+    def import_file(self, upload: Path, filename: str) -> dict[str, Any]:
+        """One uploaded file into the library under its own type, or why not."""
+        name = Path(filename).name
+        suffix = Path(name).suffix.lower()
+        mode = next((kind for kind, extensions in EXTENSIONS.items() if suffix in extensions), None)
+        if mode is None:
+            raise H3Error(f"{name or 'This file'} is not a video, image, or audio file.")
+        named = upload.with_name(name)
+        upload.replace(named)
+        result = self.controller.import_gallery_media(mode, str(named))
+        selected = result[7]
+        if not selected or not isinstance(selected, str):
+            raise H3Error(plain(result[2]))
+        return {"name": name, "mode": mode, "selected": selected, "status": plain(result[2])}
+
+    def import_files(self, uploads: list[tuple[Path, str]], *, tags: str = "") -> dict[str, Any]:
+        """Each uploaded file under its own type; one that fails leaves the others imported."""
+        if not uploads:
+            raise H3Error("Choose a video, image, or audio file.")
+        batch_tags = [tag.strip() for tag in str(tags or "").split(",") if tag.strip()]
+        imported, failed = [], []
+        for upload, filename in uploads:
+            try:
+                entry = self.import_file(upload, filename)
+                if batch_tags:
+                    row = self.asset_row(Path(entry["selected"]))
+                    if row is not None:
+                        existing = json.loads(row["tags"]) if isinstance(row.get("tags"), str) else []
+                        JOBS.store.annotate(
+                            row["id"],
+                            tags=[*existing, *batch_tags],
+                            favorite=bool(row.get("favorite")),
+                        )
+                imported.append(entry)
+            except (H3Error, OSError, ValueError) as exc:
+                failed.append({"name": Path(filename).name, "error": str(exc)})
+        if not imported:
+            raise H3Error(" ".join(item["error"] for item in failed))
+        counts = {}
+        for item in imported:
+            counts[item["mode"]] = counts.get(item["mode"], 0) + 1
+        added = ", ".join(f"{count} {NOUNS[mode]}{'s' if count > 1 and mode != 'Audio' else ''}"
+                          for mode, count in counts.items())
+        status = (imported[0]["status"] if len(imported) == 1 and not failed
+                  else f"Added {len(imported)} file{'s' if len(imported) > 1 else ''} ({added}).")
+        if failed:
+            status += f" Not added: {', '.join(item['name'] for item in failed)}."
+        # The page shows the last file added, under its type.
+        return {"imported": imported, "failed": failed, "status": status,
+                "mode": imported[-1]["mode"], "selected": imported[-1]["selected"]}
+

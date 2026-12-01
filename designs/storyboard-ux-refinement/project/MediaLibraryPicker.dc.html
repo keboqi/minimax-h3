@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Storyboard — Project &amp; Global Media Library Picker</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    a { color: #2dd4bf; text-decoration: none; }
+    :focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+  </style>
+</helmet>
+
+<!-- Dimmed Studio Canvas Backdrop with Centered Dual-Source Media Library Modal -->
+<div style="min-height: 100vh; width: 100%; background: {{t.backdrop}}; color: {{t.text}}; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 28px 20px; font-size: 13.5px; line-height: 1.45;">
+
+  <!-- Modal Container -->
+  <div role="dialog" aria-modal="true" aria-label="Media library picker" style="width: 100%; max-width: 1120px; min-height: 740px; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; box-shadow: 0 24px 60px rgba(0,0,0,0.45); overflow: hidden;">
+
+    <!-- Modal Header -->
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid {{t.line}}; background: {{t.surface}};">
+      <div style="display: flex; flex-direction: column; gap: 2px;">
+        <h1 style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.01em;">Add video as new take · Scene 02</h1>
+        <span style="font-size: 12px; color: {{t.muted}};">Choose from assets already in this storyboard or browse the Global Media Library.</span>
+      </div>
+
+      <!-- Segmented Dual-Source Switcher -->
+      <div role="group" aria-label="Media library source" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}; min-width: 340px;">
+        <button type="button" onClick="{{pickProject}}" aria-pressed="{{isProjectStr}}" style="min-height: 31px; padding: 0 12px; border: 0; border-radius: 6px; background: {{projectTabBg}}; color: {{projectTabColor}}; font-size: 12.5px; font-weight: {{projectTabWeight}}; display: inline-flex; align-items: center; justify-content: center; gap: 6px;">
+          Project Library
+          <span style="padding: 0 6px; border-radius: 999px; background: {{t.surface}}; color: {{t.muted}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px;">5</span>
+        </button>
+        <button type="button" onClick="{{pickGlobal}}" aria-pressed="{{isGlobalStr}}" style="min-height: 31px; padding: 0 12px; border: 0; border-radius: 6px; background: {{globalTabBg}}; color: {{globalTabColor}}; font-size: 12.5px; font-weight: {{globalTabWeight}}; display: inline-flex; align-items: center; justify-content: center; gap: 6px;">
+          Global Media
+          <span style="padding: 0 6px; border-radius: 999px; background: {{t.surface}}; color: {{t.muted}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px;">142</span>
+        </button>
+      </div>
+
+      <a href="Main.dc.html" aria-label="Close media library" style="display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600; text-decoration: none;">Close</a>
+    </div>
+
+    <!-- Search & Filter Toolbar -->
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 11px 20px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}};">
+      <label style="flex: 1 1 280px; display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.control}};">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color: {{t.muted}}; flex: none;"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+        <input type="search" placeholder="{{searchPlaceholder}}" style="width: 100%; border: 0; background: transparent; color: {{t.text}}; font-size: 13px; outline: none;">
+      </label>
+
+      <div style="display: inline-flex; align-items: center; gap: 6px;">
+        <span style="padding: 4px 10px; border-radius: 999px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; color: {{t.accent}}; font-size: 12px; font-weight: 700;">Videos only</span>
+        <sc-if value="{{isGlobal}}" hint-placeholder-val="{{false}}">
+          <button type="button" onClick="{{toggleRemakeOnly}}" aria-pressed="{{remakeOnlyStr}}" style="min-height: 29px; padding: 0 10px; border: 1px solid {{remakeChipBorder}}; border-radius: 999px; background: {{remakeChipBg}}; color: {{remakeChipColor}}; font-size: 12px; font-weight: 600;">Remake outputs</button>
+        </sc-if>
+      </div>
+
+      <span style="font-size: 12px; color: {{t.muted}}; margin-left: auto;">{{statusSummary}}</span>
+    </div>
+
+    <!-- Split Body: Asset Grid (Left) + Preview & Confirm Sidecar (Right) -->
+    <div style="flex: 1 1 auto; display: flex; flex-wrap: wrap; min-height: 0;">
+
+      <!-- Asset Grid -->
+      <div style="flex: 1.55 1 560px; min-width: 0; padding: 16px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px;">
+          <sc-for list="{{items}}" as="it" hint-placeholder-count="5">
+            <button type="button" onClick="{{it.pick}}" aria-pressed="{{it.selectedStr}}" style="padding: 8px; border-radius: 10px; border: {{it.borderWidth}} solid {{it.borderColor}}; background: {{it.cardBg}}; text-align: left; display: flex; flex-direction: column; gap: 8px;">
+              <span style="position: relative; display: block; width: 100%; aspect-ratio: 16 / 10; border-radius: 7px; overflow: hidden; background: {{it.thumbBg}}; border: 1px solid {{t.line}};">
+                <span style="position: absolute; top: 5px; left: 5px; padding: 1px 7px; border-radius: 999px; background: {{it.tagBg}}; color: {{it.tagColor}}; font-size: 10px; font-weight: 700;">{{it.originTag}}</span>
+                <span style="position: absolute; bottom: 5px; right: 5px; padding: 1px 6px; border-radius: 999px; background: rgba(10,15,14,0.84); color: #eef4f1; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 600;">{{it.dur}}</span>
+              </span>
+              <span style="display: flex; flex-direction: column; gap: 3px; min-width: 0; width: 100%;">
+                <strong style="font-size: 12.5px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{it.name}}</strong>
+                <span style="font-size: 11.5px; color: {{t.muted}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{it.usageLine}}</span>
+              </span>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+
+      <!-- Right Preview & Confirmation Sidecar -->
+      <aside aria-label="Selected asset preview" style="flex: 1 1 320px; max-width: 370px; min-width: 0; padding: 16px 18px; border-left: 1px solid {{t.line}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <strong style="font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Selected preview</strong>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{activeItem.tagBg}}; color: {{activeItem.tagColor}}; font-size: 10.5px; font-weight: 700;">{{activeItem.originTag}}</span>
+        </div>
+
+        <!-- Mini Video Preview -->
+        <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 9px; overflow: hidden; background: {{activeItem.thumbBg}}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;">
+          <button type="button" aria-label="Preview selected video" style="width: 44px; height: 44px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.24); background: rgba(10,15,14,0.78); color: #eef4f1; display: inline-flex; align-items: center; justify-content: center;">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20"></polygon></svg>
+          </button>
+          <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; color: #eef4f1; padding: 1px 7px; border-radius: 999px; background: rgba(10,15,14,0.72);">{{activeItem.dur}} · {{activeItem.res}}</span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 3px;">
+          <strong style="font-size: 14px; color: {{t.text}}; word-break: break-word;">{{activeItem.name}}</strong>
+          <span style="font-size: 12px; color: {{t.muted}};">{{activeItem.metaSub}}</span>
+        </div>
+
+        <!-- Metadata Key-Value Grid -->
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; border-radius: 9px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 12px;">
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <span style="font-size: 11px; color: {{t.muted}};">Resolution</span>
+            <strong style="font-family: 'JetBrains Mono', ui-monospace, monospace;">{{activeItem.res}}</strong>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <span style="font-size: 11px; color: {{t.muted}};">Duration</span>
+            <strong style="font-family: 'JetBrains Mono', ui-monospace, monospace;">{{activeItem.dur}}</strong>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <span style="font-size: 11px; color: {{t.muted}};">Audio</span>
+            <strong>Stereo 48 kHz</strong>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <span style="font-size: 11px; color: {{t.muted}};">Tail ready</span>
+            <strong style="color: {{t.done}};">✓ ≥ 73 frames</strong>
+          </div>
+        </div>
+
+        <!-- Where Used / Provenance -->
+        <div style="display: flex; flex-direction: column; gap: 5px;">
+          <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Used in / provenance</span>
+          <div style="padding: 8px 10px; border-radius: 8px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 12px; color: {{t.text}};">
+            {{activeItem.usageLine}}
+          </div>
+        </div>
+
+        <!-- Auto-Conform Note -->
+        <div style="padding: 9px 10px; border-radius: 8px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; font-size: 11.5px; color: {{t.text}};">
+          Conforms on CPU to <strong>1280×720 · 24 fps</strong> and keeps its last 73 frames so Scene 03 can continue seamlessly.
+        </div>
+
+        <div style="margin-top: auto; display: flex; flex-direction: column; gap: 8px;">
+          <a href="Main.dc.html" style="display: inline-flex; align-items: center; justify-content: center; min-height: 38px; padding: 0 14px; border: 1px solid {{t.accent}}; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700; text-decoration: none;">
+            Add as new take in Scene 02
+          </a>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"$preview":{"width":1440,"height":860}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      scope: 'project',
+      selectedId: 'p1',
+      remakeOnly: false,
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'dark') === 'dark';
+    const t = dark ? {
+      backdrop: '#080b0a', surface: '#131a18', raised: '#1a2421', line: '#26342f',
+      text: '#eef4f1', muted: '#9ab0a7', accent: '#2dd4bf', accentInk: '#07221d',
+      accentSoft: 'rgba(45, 212, 191, 0.14)', accentBorder: 'rgba(45, 212, 191, 0.45)',
+      done: '#5eead4', control: '#0e1513',
+      tagRemakeBg: '#22c55e', tagRemakeInk: '#052e16',
+      tagProjBg: '#38bdf8', tagProjInk: '#082f49',
+      tagMutedBg: 'rgba(10,15,14,0.82)', tagMutedInk: '#eef4f1',
+    } : {
+      backdrop: '#dce3e0', surface: '#ffffff', raised: '#e8efec', line: '#d4dfda',
+      text: '#182421', muted: '#485a54', accent: '#0b7a67', accentInk: '#ffffff',
+      accentSoft: '#dff2ec', accentBorder: '#0b7a67',
+      done: '#065f51', control: '#ffffff',
+      tagRemakeBg: '#15803d', tagRemakeInk: '#ffffff',
+      tagProjBg: '#0369a1', tagProjInk: '#ffffff',
+      tagMutedBg: 'rgba(24,36,33,0.85)', tagMutedInk: '#ffffff',
+    };
+
+    const projectData = [
+      { id: 'p1', name: 'pier_rain_ref_motion.mp4', dur: '6.5s', res: '1280×720', originTag: 'Scene 02 Ref', tagBg: t.tagProjBg, tagColor: t.tagProjInk, usageLine: 'Scene 02 (Ref video) · Scene 03 (Ref video)', metaSub: 'Storyboard project asset · Added today', thumbBg: 'linear-gradient(135deg, #132c2a, #1d4e46)' },
+      { id: 'p2', name: 'dockside_warehouse_raw.mp4', dur: '9.0s', res: '1920×1080', originTag: 'Media Clip', tagBg: t.tagMutedBg, tagColor: t.tagMutedInk, usageLine: 'Scene 04 (Media clip)', metaSub: 'Storyboard project asset · Uploaded', thumbBg: 'linear-gradient(135deg, #21242b, #393f4c)' },
+      { id: 'p3', name: 'harbor_fog_establishing.mp4', dur: '8.0s', res: '1280×720', originTag: 'Scene 01 Ref', tagBg: t.tagProjBg, tagColor: t.tagProjInk, usageLine: 'Scene 01 (Ref video)', metaSub: 'Storyboard project asset · Added yesterday', thumbBg: 'linear-gradient(135deg, #102422, #1f4842)' },
+      { id: 'p4', name: 'lantern_swing_test.mp4', dur: '5.0s', res: '1280×720', originTag: 'Scene 05 Ref', tagBg: t.tagProjBg, tagColor: t.tagProjInk, usageLine: 'Scene 05 (Ref video)', metaSub: 'Storyboard project asset · Added yesterday', thumbBg: 'linear-gradient(135deg, #2d2416, #523e1d)' },
+      { id: 'p5', name: 'ferry_wake_loop.mp4', dur: '7.2s', res: '1280×720', originTag: 'Scene 06 Ref', tagBg: t.tagProjBg, tagColor: t.tagProjInk, usageLine: 'Scene 06 (Ref video)', metaSub: 'Storyboard project asset · Added 2 days ago', thumbBg: 'linear-gradient(135deg, #182736, #24465e)' },
+    ];
+
+    const globalData = [
+      { id: 'g1', name: 'remake_scene02_take2_subrange_2s_6s.mp4', dur: '8.0s', res: '1280×720', isRemake: true, originTag: 'Remake · Newest', tagBg: t.tagRemakeBg, tagColor: t.tagRemakeInk, usageLine: 'Remake output · Sub-range 2.0s–6.0s reused', metaSub: 'Saved to Global Media 2 minutes ago', thumbBg: 'linear-gradient(135deg, #12362e, #226658)' },
+      { id: 'g2', name: 'remake_pier_lantern_fix_v2.mp4', dur: '8.0s', res: '1280×720', isRemake: true, originTag: 'Remake', tagBg: t.tagRemakeBg, tagColor: t.tagRemakeInk, usageLine: 'Remake output · Lip-sync & rain pass', metaSub: 'Saved to Global Media 18 minutes ago', thumbBg: 'linear-gradient(135deg, #163038, #245361)' },
+      { id: 'g3', name: 'h3_neon_alley_walk_seed904.mp4', dur: '10.0s', res: '1280×720', isRemake: false, originTag: 'MiniMax H3', tagBg: t.tagMutedBg, tagColor: t.tagMutedInk, usageLine: 'MiniMax H3 · Ref media · Score 86', metaSub: 'Generated today at 14:12', thumbBg: 'linear-gradient(135deg, #251c33, #422f5e)' },
+      { id: 'g4', name: 'h3_ferry_approach_wide.mp4', dur: '8.0s', res: '1280×720', isRemake: false, originTag: 'MiniMax H3', tagBg: t.tagMutedBg, tagColor: t.tagMutedInk, usageLine: 'MiniMax H3 · Text to video · Score 82', metaSub: 'Generated yesterday', thumbBg: 'linear-gradient(135deg, #152530, #244357)' },
+    ];
+
+    const isProject = this.state.scope === 'project';
+    const baseList = isProject
+      ? projectData
+      : (this.state.remakeOnly ? globalData.filter((g) => g.isRemake) : globalData);
+
+    const activeRaw = baseList.find((x) => x.id === this.state.selectedId) || baseList[0];
+
+    const items = baseList.map((it) => {
+      const sel = it.id === activeRaw.id;
+      return {
+        ...it,
+        selectedStr: String(sel),
+        borderWidth: sel ? '2px' : '1px',
+        borderColor: sel ? t.accent : t.line,
+        cardBg: sel ? t.accentSoft : t.control,
+        pick: () => this.setState({ selectedId: it.id }),
+      };
+    });
+
+    return {
+      t,
+      items,
+      activeItem: activeRaw,
+      isGlobal: !isProject,
+      isProjectStr: String(isProject),
+      isGlobalStr: String(!isProject),
+      projectTabBg: isProject ? t.accentSoft : 'transparent',
+      projectTabColor: isProject ? t.accent : t.muted,
+      projectTabWeight: isProject ? '700' : '600',
+      globalTabBg: !isProject ? t.accentSoft : 'transparent',
+      globalTabColor: !isProject ? t.accent : t.muted,
+      globalTabWeight: !isProject ? '700' : '600',
+      searchPlaceholder: isProject ? 'Filter by filename or scene usage…' : 'Search global library by filename, tags or settings…',
+      statusSummary: isProject ? '5 videos in "Neon Harbor Noir"' : (this.state.remakeOnly ? '2 Remake outputs shown' : '142 videos in Global Media'),
+      remakeOnlyStr: String(this.state.remakeOnly),
+      remakeChipBg: this.state.remakeOnly ? t.accentSoft : t.surface,
+      remakeChipBorder: this.state.remakeOnly ? t.accentBorder : t.line,
+      remakeChipColor: this.state.remakeOnly ? t.accent : t.text,
+      pickProject: () => this.setState({ scope: 'project', selectedId: 'p1' }),
+      pickGlobal: () => this.setState({ scope: 'global', selectedId: 'g1' }),
+      toggleRemakeOnly: () => this.setState({ remakeOnly: !this.state.remakeOnly, selectedId: 'g1' }),
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -19,8 +19,6 @@ IMAGE_FRAME = ('<iframe class="h3-video-frame" src="/image/" title="Image" '
                'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 LTX_FRAME = ('<iframe class="h3-video-frame" src="/ltx/" title="LTX 2.5" '
              'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
-SONG_FRAME = ('<iframe class="h3-video-frame" src="/song/" title="Song" '
-              'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 AUDIO_FRAME = ('<iframe class="h3-video-frame" src="/audio/" title="Audio" '
                'allow="fullscreen; clipboard-write" scrolling="no"></iframe>')
 MEDIA_FRAME = ('<iframe class="h3-video-frame" src="/media/" title="Media" '

@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Storyboard — Take Review, Radar &amp; Batch Scoring</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    a { color: #2dd4bf; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    :focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+  </style>
+</helmet>
+
+<div style="min-height: 100vh; width: 100%; background: {{t.bg}}; color: {{t.text}}; display: flex; flex-direction: column; font-size: 13.5px; line-height: 1.45;">
+
+  <!-- Slim Topbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 9px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; color: {{t.text}}; text-decoration: none;">
+      <span style="width: 30px; height: 30px; border-radius: 8px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><polygon points="10 9.5 15 12 10 14.5"></polygon></svg>
+      </span>
+      <strong style="font-size: 14.5px; font-weight: 700;">Storyboard</strong>
+    </a>
+
+    <span style="padding: 4px 10px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.line}}; font-size: 13px; font-weight: 700;">Neon Harbor Noir</span>
+
+    <!-- Live Batch Scoring Status Pill in Topbar / Strip -->
+    <div style="display: inline-flex; align-items: center; gap: 8px; padding: 4px 11px; border-radius: 999px; background: {{t.radarSoft}}; border: 1px solid {{t.radarBorder}}; color: {{t.radarText}}; font-size: 12px; font-weight: 600;">
+      <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.radarSeries}}; display: inline-block;"></span>
+      Batch scoring in-use takes · 4 of 6 complete
+    </div>
+
+    <div style="flex: 1 1 auto;"></div>
+
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600; text-decoration: none;">← Back to Director</a>
+  </header>
+
+  <!-- Compact Timeline Rail Showing Level-Colored Score Badges & Live Batch Progress -->
+  <section aria-label="Timeline score overview" style="display: flex; flex-direction: column; gap: 9px; padding: 10px 20px 12px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+        <h2 style="margin: 0; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}};">Timeline Quality Overview</h2>
+        <div style="display: inline-flex; align-items: center; gap: 8px; font-size: 11px; color: {{t.muted}};">
+          <span style="display: inline-flex; align-items: center; gap: 4px;"><span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.scoreStrongBg}}; display: inline-block;"></span>85+ Strong</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px;"><span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.scoreGoodBg}}; display: inline-block;"></span>70+ Good</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px;"><span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.scoreFairBg}}; display: inline-block;"></span>55+ Fair</span>
+          <span style="display: inline-flex; align-items: center; gap: 4px;"><span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.scoreWeakBg}}; display: inline-block;"></span>&lt;55 Weak</span>
+        </div>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="width: 140px; height: 6px; border-radius: 999px; background: {{t.raised}}; overflow: hidden; border: 1px solid {{t.line}};">
+          <div style="width: 67%; height: 100%; background: {{t.radarSeries}}; border-radius: 999px;"></div>
+        </div>
+        <button type="button" disabled="disabled" style="min-height: 29px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.raised}}; color: {{t.muted}}; font-size: 12px; font-weight: 600;">Scoring in-use (2)…</button>
+      </div>
+    </div>
+
+    <div style="display: flex; align-items: stretch; gap: 8px; overflow-x: auto; padding-bottom: 2px;">
+      <sc-for list="{{stripScenes}}" as="sc" hint-placeholder-count="6">
+        <div style="flex: 0 0 184px; padding: 6px 8px; border-radius: 9px; border: {{sc.borderWidth}} solid {{sc.borderColor}}; background: {{sc.bg}}; display: flex; align-items: center; gap: 9px;">
+          <div style="position: relative; width: 64px; height: 40px; flex: none; border-radius: 5px; background: {{sc.thumbBg}}; border: 1px solid {{t.line}};">
+            <span style="position: absolute; top: 3px; left: 3px; padding: 0 4px; border-radius: 4px; background: rgba(10,15,14,0.84); color: #eef4f1; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 9.5px; font-weight: 700;">{{sc.num}}</span>
+          </div>
+          <div style="min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px;">
+            <strong style="font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{sc.title}}</strong>
+            <span style="font-size: 11px; color: {{t.muted}};">{{sc.sub}}</span>
+          </div>
+          <span style="flex: none; padding: 2px 7px; border-radius: 999px; background: {{sc.scoreBg}}; color: {{sc.scoreInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; font-weight: 700;">{{sc.scoreText}}</span>
+        </div>
+      </sc-for>
+    </div>
+  </section>
+
+  <!-- Balanced Split: Stage & Take Switcher (Left) + Dedicated Review & Radar Workspace (Right) -->
+  <div style="flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: stretch; min-height: 0;">
+
+    <!-- Left Stage -->
+    <main style="flex: 1.15 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 20px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h1 style="margin: 0; font-size: 16.5px; font-weight: 700;">Scene 02 · Pier arrival in the rain</h1>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{t.doneBg}}; color: {{t.done}}; font-size: 11px; font-weight: 600;">✓ Done</span>
+        </div>
+        <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: {{t.muted}};">Comparing Take {{activeTake.num}} of 3</span>
+      </div>
+
+      <!-- Video Preview -->
+      <div style="position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 390px; border-radius: 12px; overflow: hidden; border: 1px solid {{t.line}}; background: #070b0a; display: flex; flex-direction: column; justify-content: space-between; padding: 14px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <span style="padding: 3px 9px; border-radius: 999px; background: rgba(10,15,14,0.8); border: 1px solid rgba(255,255,255,0.14); color: #eef4f1; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px;">Take {{activeTake.num}} · {{activeTake.seedText}}</span>
+          <span style="padding: 3px 10px; border-radius: 999px; background: {{activeTake.scoreBg}}; color: {{activeTake.scoreInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 700;">{{activeTake.badgeFull}}</span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; align-items: center; gap: 8px; color: #b3c3bd;">
+          <button type="button" aria-label="Play take video" style="width: 52px; height: 52px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.22); background: rgba(19, 26, 24, 0.84); color: #eef4f1; display: inline-flex; align-items: center; justify-content: center;">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20"></polygon></svg>
+          </button>
+          <span style="font-size: 12px; color: #9ab0a7;">Watch video + listen to audio while inspecting Gemini Decision dimensions on the right</span>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #eef4f1;">00:04.1</span>
+          <div style="flex: 1 1 auto; height: 5px; border-radius: 999px; background: rgba(255,255,255,0.18); position: relative; overflow: hidden;">
+            <div style="position: absolute; left: 0; top: 0; bottom: 0; width: 52%; background: #2dd4bf;"></div>
+          </div>
+          <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #9ab0a7;">00:08.0</span>
+        </div>
+      </div>
+
+      <!-- Interactive Take Comparison Rail -->
+      <div style="display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.surface}};">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <strong style="font-size: 13px;">Compare takes in Scene 02</strong>
+          <button type="button" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Score unscored takes (1)</button>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;">
+          <sc-for list="{{takes}}" as="tk" hint-placeholder-count="3">
+            <button type="button" onClick="{{tk.pick}}" aria-pressed="{{tk.selectedStr}}" style="padding: 7px; border-radius: 9px; border: {{tk.borderWidth}} solid {{tk.borderColor}}; background: {{tk.cardBg}}; text-align: left; display: flex; flex-direction: column; gap: 6px;">
+              <span style="position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; border-radius: 6px; background: {{tk.thumbBg}}; border: 1px solid {{t.line}};">
+                <sc-if value="{{tk.inUse}}" hint-placeholder-val="{{true}}">
+                  <span style="position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 10px; font-weight: 700;">In use</span>
+                </sc-if>
+                <span style="position: absolute; bottom: 4px; right: 4px; padding: 1px 6px; border-radius: 999px; background: {{tk.scoreBg}}; color: {{tk.scoreInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; font-weight: 700;">{{tk.scoreText}}</span>
+              </span>
+              <span style="display: flex; align-items: center; justify-content: space-between; font-size: 12px;">
+                <strong style="color: {{t.text}};">Take {{tk.num}}</strong>
+                <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: {{t.muted}};">{{tk.seedText}}</span>
+              </span>
+              <span style="font-size: 11px; color: {{t.muted}};">{{tk.summaryLine}}</span>
+            </button>
+          </sc-for>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Inspector: Dedicated Review & Score Tab (No vertical scroll conflict!) -->
+    <aside aria-label="Take review and radar" style="flex: 1 1 500px; max-width: 580px; min-width: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 18px; background: {{t.surface}}; border-left: 1px solid {{t.line}};">
+      <!-- Inspector Tab Header with Review Active -->
+      <div role="tablist" aria-label="Inspector sections" style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}};">
+        <a href="Main.dc.html" style="min-height: 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: {{t.muted}}; font-size: 12px; font-weight: 600; text-decoration: none;">Prompt</a>
+        <a href="Main.dc.html" style="min-height: 30px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border-radius: 6px; color: {{t.muted}}; font-size: 12px; font-weight: 600; text-decoration: none;">Media <span style="padding: 0 5px; border-radius: 999px; background: {{t.surface}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px;">3</span></a>
+        <a href="Main.dc.html" style="min-height: 30px; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; color: {{t.muted}}; font-size: 12px; font-weight: 600; text-decoration: none;">Timing</a>
+        <button type="button" role="tab" aria-selected="true" style="min-height: 30px; border: 0; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 5px;">
+          Review
+          <span style="padding: 0 6px; border-radius: 999px; background: {{activeTake.scoreBg}}; color: {{activeTake.scoreInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 700;">{{activeTake.scoreText}}</span>
+        </button>
+      </div>
+
+      <!-- Gemini Decision 8-Axis Radar Card -->
+      <section aria-label="Gemini Decision score radar" style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.control}};">
+        <div style="flex: 0 0 210px; margin: 0 auto;">
+          <svg viewBox="0 0 240 220" width="210" height="192" role="img" aria-label="8-axis Gemini Decision radar chart for Take {{activeTake.num}}" style="display: block; width: 100%; height: auto;">
+            <circle cx="120" cy="110" r="76" fill="{{t.raised}}" fill-opacity="0.45" stroke="{{t.line}}" stroke-width="1"></circle>
+            <circle cx="120" cy="110" r="57" fill="none" stroke="{{t.line}}" stroke-width="1"></circle>
+            <circle cx="120" cy="110" r="38" fill="none" stroke="{{t.line}}" stroke-width="1"></circle>
+            <circle cx="120" cy="110" r="19" fill="none" stroke="{{t.line}}" stroke-width="1"></circle>
+            <!-- Spokes -->
+            <line x1="120" y1="34" x2="120" y2="186" stroke="{{t.line}}" stroke-width="1"></line>
+            <line x1="44" y1="110" x2="196" y2="110" stroke="{{t.line}}" stroke-width="1"></line>
+            <line x1="66" y1="56" x2="174" y2="164" stroke="{{t.line}}" stroke-width="1"></line>
+            <line x1="174" y1="56" x2="66" y2="164" stroke="{{t.line}}" stroke-width="1"></line>
+            <!-- Score Polygon -->
+            <polygon points="{{activeTake.radarPoints}}" fill="{{t.radarFill}}" stroke="{{t.radarSeries}}" stroke-width="2.2" stroke-linejoin="round"></polygon>
+            <!-- Labels -->
+            <text x="120" y="22" text-anchor="middle" fill="{{t.text}}" font-size="10.5" font-weight="600">Prompt</text>
+            <text x="182" y="54" text-anchor="start" fill="{{t.text}}" font-size="10.5" font-weight="600">Visuals</text>
+            <text x="202" y="114" text-anchor="start" fill="{{t.text}}" font-size="10.5" font-weight="600">Style</text>
+            <text x="182" y="174" text-anchor="start" fill="{{t.text}}" font-size="10.5" font-weight="600">Camera</text>
+            <text x="120" y="204" text-anchor="middle" fill="{{t.text}}" font-size="10.5" font-weight="600">Action</text>
+            <text x="58" y="174" text-anchor="end" fill="{{t.text}}" font-size="10.5" font-weight="600">Cont.</text>
+            <text x="38" y="114" text-anchor="end" fill="{{t.text}}" font-size="10.5" font-weight="600">Audio</text>
+            <text x="58" y="54" text-anchor="end" fill="{{t.text}}" font-size="10.5" font-weight="600">Speech</text>
+          </svg>
+        </div>
+
+        <div style="flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column; gap: 8px;">
+          <div style="display: flex; align-items: baseline; justify-content: space-between; padding-bottom: 6px; border-bottom: 1px solid {{t.line}};">
+            <strong style="font-size: 13.5px;">Take {{activeTake.num}} · {{activeTake.levelLabel}}</strong>
+            <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 15px; font-weight: 700; color: {{activeTake.scoreBg}};">{{activeTake.scoreText}}/100</span>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 10px;">
+            <sc-for list="{{activeTake.dims}}" as="dm" hint-placeholder-count="8">
+              <div style="display: flex; align-items: center; gap: 6px; font-size: 12px;">
+                <span style="width: 7px; height: 7px; border-radius: 999px; background: {{dm.dot}}; flex: none;"></span>
+                <span style="color: {{t.muted}}; flex: 1 1 auto;">{{dm.name}}</span>
+                <strong style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px;">{{dm.val}}</strong>
+              </div>
+            </sc-for>
+          </div>
+        </div>
+      </section>
+
+      <!-- Gemini Video + Audio Review & Prompt Finetuning -->
+      <section aria-label="Gemini review and prompt finetuning" style="display: flex; flex-direction: column; gap: 9px; padding: 12px 14px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.raised}};">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; align-items: center; gap: 7px;">
+            <strong style="font-size: 13px;">Gemini Review &amp; Finetune</strong>
+            <span style="padding: 1px 8px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.muted}}; font-size: 11px; font-weight: 600;">video + audio</span>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: {{t.muted}}; font-weight: 600;">
+            Model
+            <select style="min-height: 26px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.control}}; color: {{t.text}}; font-size: 11.5px;">
+              <option>gemini-3.5-pro</option>
+              <option>gemini-3.5-flash</option>
+            </select>
+          </label>
+        </div>
+
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: {{t.muted}}; font-weight: 600;">
+          Optional advice or fixes to focus on
+          <textarea rows="2" placeholder="Optional advice sent to both Gemini review and Decision scoring..." style="width: 100%; padding: 7px 10px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.control}}; color: {{t.text}}; font-size: 12.5px; resize: vertical;">Keep Mei&#39;s coat texture consistent and align her dialogue with the foghorn beat.</textarea>
+        </label>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 7px;">
+          <button type="button" style="min-height: 30px; padding: 0 11px; border: 1px solid {{t.accent}}; border-radius: 7px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700;">Review &amp; finetune prompt</button>
+          <button type="button" style="min-height: 30px; padding: 0 11px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Score take</button>
+          <span style="font-size: 11.5px; color: {{t.muted}};">Uses Take {{activeTake.num}} + 3 refs</span>
+        </div>
+
+        <!-- Structured Issues + Finetuned Prompt -->
+        <div style="display: flex; flex-direction: column; gap: 8px; padding-top: 9px; border-top: 1px solid {{t.line}};">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.warnBg}}; border: 1px solid {{t.warnLine}}; color: {{t.warn}}; font-size: 11px; font-weight: 700;">Speech sync · Minor</span>
+            <span style="font-size: 12px; color: {{t.text}};">Last two words trail lip closure by ~0.3s at 00:05.8.</span>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 6px; padding: 9px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}};">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 12px;">Finetuned prompt suggestion</strong>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" onClick="{{applyPrompt}}" style="min-height: 26px; padding: 0 10px; border: 1px solid {{t.accent}}; border-radius: 6px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700;">{{applyLabel}}</button>
+                <button type="button" style="min-height: 26px; padding: 0 9px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.raised}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Copy</button>
+              </div>
+            </div>
+            <p style="margin: 0; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; line-height: 1.5; color: {{t.muted}};">Camera: Steady slow dolly-in on &lt;Picture 1&gt; under sodium pier lamp. Action: She glances up at 00:02.0 and delivers &lt;d&gt;[measured, clear] He was supposed to meet us before the ferry docked.&lt;/d&gt; pausing cleanly before the distant foghorn swells at 00:06.5.</p>
+          </div>
+
+          <sc-if value="{{promptApplied}}" hint-placeholder-val="{{false}}">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 8px; background: {{t.doneBg}}; color: {{t.done}}; font-size: 12px; font-weight: 600;">
+              <span>✓ Finetuned prompt applied to Scene 02.</span>
+              <button type="button" onClick="{{undoPrompt}}" style="min-height: 24px; padding: 0 8px; border: 1px solid {{t.accentBorder}}; border-radius: 5px; background: transparent; color: {{t.done}}; font-size: 11.5px; font-weight: 700;">Undo</button>
+            </div>
+          </sc-if>
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"$preview":{"width":1440,"height":940}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      selectedTake: 2,
+      promptApplied: false,
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'dark') === 'dark';
+    const t = dark ? {
+      bg: '#0c100f', surface: '#131a18', raised: '#1a2421', line: '#26342f',
+      text: '#eef4f1', muted: '#9ab0a7', accent: '#2dd4bf', accentInk: '#07221d',
+      accentSoft: 'rgba(45, 212, 191, 0.14)', accentBorder: 'rgba(45, 212, 191, 0.45)',
+      done: '#5eead4', doneBg: '#11332c', warn: '#fbbf24', warnBg: '#33260e', warnLine: '#b45309',
+      control: '#0e1513',
+      radarSeries: '#9085e9', radarFill: 'rgba(144, 133, 233, 0.22)',
+      radarSoft: 'rgba(144, 133, 233, 0.14)', radarBorder: 'rgba(144, 133, 233, 0.45)', radarText: '#c7c1f7',
+      scoreStrongBg: '#22c55e', scoreStrongInk: '#052e16',
+      scoreGoodBg: '#38bdf8', scoreGoodInk: '#082f49',
+      scoreFairBg: '#facc15', scoreFairInk: '#1c1917',
+      scoreWeakBg: '#fb923c', scoreWeakInk: '#1c1917',
+    } : {
+      bg: '#f1f4f2', surface: '#ffffff', raised: '#e8efec', line: '#d4dfda',
+      text: '#182421', muted: '#485a54', accent: '#0b7a67', accentInk: '#ffffff',
+      accentSoft: '#dff2ec', accentBorder: '#0b7a67',
+      done: '#065f51', doneBg: '#d9fbe6', warn: '#8a5600', warnBg: '#fef3c7', warnLine: '#d39a35',
+      control: '#ffffff',
+      radarSeries: '#6250d6', radarFill: 'rgba(98, 80, 214, 0.16)',
+      radarSoft: '#efedfc', radarBorder: '#b5acef', radarText: '#4937b8',
+      scoreStrongBg: '#15803d', scoreStrongInk: '#ffffff',
+      scoreGoodBg: '#0369a1', scoreGoodInk: '#ffffff',
+      scoreFairBg: '#eab308', scoreFairInk: '#182421',
+      scoreWeakBg: '#c2410c', scoreWeakInk: '#ffffff',
+    };
+
+    const stripScenes = [
+      { num: '01', title: 'Ferry horn in fog', sub: 'Take 2 · Strong', scoreText: '91', scoreBg: t.scoreStrongBg, scoreInk: t.scoreStrongInk, active: false, thumbBg: 'linear-gradient(135deg, #102422, #1f4842)' },
+      { num: '02', title: 'Pier arrival in rain', sub: 'Take 2 · Strong', scoreText: '88', scoreBg: t.scoreStrongBg, scoreInk: t.scoreStrongInk, active: true, thumbBg: 'linear-gradient(135deg, #132c2a, #1d4e46)' },
+      { num: '03', title: 'Footsteps behind crates', sub: 'Scoring in background…', scoreText: '…', scoreBg: t.radarSoft, scoreInk: t.radarText, active: false, thumbBg: 'linear-gradient(135deg, #182736, #24465e)' },
+      { num: '04', title: 'Dockside clip', sub: 'Media clip', scoreText: '—', scoreBg: t.raised, scoreInk: t.muted, active: false, thumbBg: 'linear-gradient(135deg, #21242b, #393f4c)' },
+      { num: '05', title: 'Lantern confrontation', sub: 'Take 1 · Fair', scoreText: '66', scoreBg: t.scoreFairBg, scoreInk: t.scoreFairInk, active: false, thumbBg: 'linear-gradient(135deg, #2d2416, #523e1d)' },
+      { num: '06', title: 'Departure into mist', sub: 'Scoring in background…', scoreText: '…', scoreBg: t.radarSoft, scoreInk: t.radarText, active: false, thumbBg: 'linear-gradient(135deg, #152126, #233840)' },
+    ].map((s) => ({
+      ...s,
+      borderWidth: s.active ? '2px' : '1px',
+      borderColor: s.active ? t.accent : t.line,
+      bg: s.active ? t.raised : t.control,
+    }));
+
+    const takeData = [
+      {
+        id: 1, num: 1, inUse: false, seedText: '#110482', scoreText: '68', levelLabel: 'Fair',
+        scoreBg: t.scoreFairBg, scoreInk: t.scoreFairInk, badgeFull: 'Score 68 · Fair',
+        summaryLine: 'Soft focus on face · drift at 00:06',
+        thumbBg: 'linear-gradient(135deg, #242119, #463a21)',
+        radarPoints: '120,56 158,72 174,110 156,146 120,162 84,146 66,110 88,78',
+        dims: [
+          { name: 'Prompt', val: '71', dot: t.muted }, { name: 'Visuals', val: '66', dot: t.warnLine },
+          { name: 'Style', val: '74', dot: t.muted }, { name: 'Camera', val: '69', dot: t.muted },
+          { name: 'Action', val: '68', dot: t.muted }, { name: 'Continuity', val: '64', dot: t.warnLine },
+          { name: 'Audio', val: '72', dot: t.muted }, { name: 'Speech', val: '61', dot: t.warnLine },
+        ],
+      },
+      {
+        id: 2, num: 2, inUse: true, seedText: '#4829104', scoreText: '88', levelLabel: 'Strong',
+        scoreBg: t.scoreStrongBg, scoreInk: t.scoreStrongInk, badgeFull: 'Score 88 · Strong',
+        summaryLine: 'Crisp continuity · slight speech trail',
+        thumbBg: 'linear-gradient(135deg, #132c2a, #1d4e46)',
+        radarPoints: '120,40 169,61 186,110 166,156 120,174 74,156 56,110 80,70',
+        dims: [
+          { name: 'Prompt', val: '92', dot: t.accent }, { name: 'Visuals', val: '90', dot: t.accent },
+          { name: 'Style', val: '88', dot: t.accent }, { name: 'Camera', val: '86', dot: t.accent },
+          { name: 'Action', val: '85', dot: t.accent }, { name: 'Continuity', val: '89', dot: t.accent },
+          { name: 'Audio', val: '84', dot: t.accent }, { name: 'Speech', val: '74', dot: t.warnLine },
+        ],
+      },
+      {
+        id: 3, num: 3, inUse: false, seedText: 'Media', scoreText: '81', levelLabel: 'Good',
+        scoreBg: t.scoreGoodBg, scoreInk: t.scoreGoodInk, badgeFull: 'Score 81 · Good',
+        summaryLine: 'Imported Remake · improved lip-sync',
+        thumbBg: 'linear-gradient(135deg, #182936, #254a63)',
+        radarPoints: '120,46 164,66 180,110 160,150 120,168 78,152 60,110 74,64',
+        dims: [
+          { name: 'Prompt', val: '84', dot: t.accent }, { name: 'Visuals', val: '82', dot: t.accent },
+          { name: 'Style', val: '80', dot: t.accent }, { name: 'Camera', val: '78', dot: t.muted },
+          { name: 'Action', val: '79', dot: t.muted }, { name: 'Continuity', val: '81', dot: t.accent },
+          { name: 'Audio', val: '82', dot: t.accent }, { name: 'Speech', val: '86', dot: t.accent },
+        ],
+      },
+    ];
+
+    const takes = takeData.map((tk) => {
+      const sel = tk.id === this.state.selectedTake;
+      return {
+        ...tk,
+        selectedStr: String(sel),
+        borderWidth: sel ? '2px' : '1px',
+        borderColor: sel ? t.accent : t.line,
+        cardBg: sel ? t.accentSoft : t.control,
+        pick: () => this.setState({ selectedTake: tk.id, promptApplied: false }),
+      };
+    });
+
+    const activeTake = takes.find((tk) => tk.id === this.state.selectedTake) || takes[1];
+
+    return {
+      t,
+      stripScenes,
+      takes,
+      activeTake,
+      promptApplied: this.state.promptApplied,
+      applyLabel: this.state.promptApplied ? 'Applied ✓' : 'Apply to Scene 02',
+      applyPrompt: () => this.setState({ promptApplied: true }),
+      undoPrompt: () => this.setState({ promptApplied: false }),
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from h3_app.drama3.serving.audio import encode_wav
+from h3_app.audio.pcm import encode_wav
 from h3_app.errors import H3Error
 from h3_app.llm import decisions
 from h3_app.media_tools import probe_video_metadata

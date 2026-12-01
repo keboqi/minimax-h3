@@ -48,7 +48,7 @@ class RemakeRun(Run):
         return {**super().public(scene_id), "spliced": self.spliced}
 
 STATIC = Path(__file__).with_name("remake_static")
-STATIC_TYPES = {"app.js": "application/javascript", "helpers.js": "application/javascript", "app.css": "text/css"}
+STATIC_TYPES = {"app.js": "application/javascript", "helpers.js": "application/javascript", "pictures_prompt.js": "application/javascript", "app.css": "text/css"}
 # ``generate_remake``'s positions of the source and the four pictures.
 MEDIA_INDICES = (1, 7, 8, 9, 10)
 RUN_KEY = "remake"

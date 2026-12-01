@@ -43,6 +43,7 @@ _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
 _LOCAL_FILES = (
     "gradio_app.py",
     "h3_models.py",
+    "h3_model_catalog.py",
     "h3_gpu.py",
     "h3_workshop.py",
     "h3_prompt_rewriter.py",

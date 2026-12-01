@@ -59,6 +59,8 @@ STATIC_TYPES = {
     "app.js": "application/javascript",
     "app.css": "text/css",
     "takes.js": "application/javascript",
+    "voice_library.js": "application/javascript",
+    "align_ui.js": "application/javascript",
 }
 ROUTE = "/audio"
 API = f"{ROUTE}/api"

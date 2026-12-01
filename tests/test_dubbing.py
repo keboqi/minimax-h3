@@ -1837,7 +1837,7 @@ class WorkerRoomTests(unittest.TestCase):
 
     def memory(self, *free):
         values = iter(free)
-        return patch("h3_app.drama3.serving.server.gpu_memory", side_effect=lambda: (next(values), 12288.0, ""))
+        return patch("h3_app.gpu_runtime.gpu_memory", side_effect=lambda: (next(values), 12288.0, ""))
 
     def test_idle_tools_models_unload_before_other_engines(self):
         worker, free_gpu = self.Worker({"asr+aligner"}), unittest.mock.Mock()
@@ -1861,7 +1861,7 @@ class WorkerRoomTests(unittest.TestCase):
 
     def test_a_loaded_model_needs_no_room(self):
         worker = self.Worker({"translator"})
-        with patch("h3_app.drama3.serving.server.gpu_memory") as memory:
+        with patch("h3_app.gpu_runtime.gpu_memory") as memory:
             tools._make_room("translate", worker, lambda: None)
         memory.assert_not_called()
 

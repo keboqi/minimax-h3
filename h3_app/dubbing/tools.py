@@ -77,7 +77,7 @@ def _make_room(op: str, worker, free_gpu) -> None:
 
     Nothing is freed when the op's model is already loaded or the GPU has room.
     """
-    from h3_app.drama3.serving.server import gpu_memory, release_all
+    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
 
     needed, prefix = LOAD_HEADROOM_MIB.get(op, 0), OP_MODELS.get(op, "")
     if not needed or any(name.startswith(prefix) for name in worker.loaded):
@@ -96,7 +96,7 @@ def _make_room(op: str, worker, free_gpu) -> None:
     free_gpu()
     audio_tools.stop()
     if short():
-        release_all()
+        release_idle_servers()
     if short():
         from h3_app.audio.serving.omni_client import release_breeze_for_job
 
@@ -108,7 +108,7 @@ def run(op: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = Non
     """Send one request to the resident worker, preparing the environment and GPU room first."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.drama3.serving.server import persist_caches
+    from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
 
     JOBS.add_gpu_claim_hook(release_for_job)

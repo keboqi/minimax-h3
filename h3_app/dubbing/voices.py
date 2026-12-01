@@ -111,7 +111,7 @@ def _native_words(session: sessions.Session, segment: dict) -> list[dict]:
     return found
 
 
-def _trimmed(session: sessions.Session, segment: dict) -> tuple[dict, str]:
+def trim_reference_segment(session: sessions.Session, segment: dict) -> tuple[dict, str]:
     """A long clean clip cut to at most REFERENCE_RANGE's top at a word, ideally a sentence end;
     without native words the whole line is used."""
     if segment["end"] - segment["start"] <= REFERENCE_RANGE[1]:
@@ -125,6 +125,9 @@ def _trimmed(session: sessions.Session, segment: dict) -> tuple[dict, str]:
     kept = kept[:ends[-1] + 1] if ends else kept
     return ({"start": segment["start"], "end": kept[-1]["end"]},
             nemotron.join_words([word["text"] for word in kept]))
+
+
+_trimmed = trim_reference_segment
 
 
 def clean_lines(lines: list[dict], activity: dict[str, list[tuple[float, float]]]) -> set[int]:
@@ -179,7 +182,7 @@ def session_speakers(session: sessions.Session) -> list[str]:
 
 def set_speaker(runtime, session_id: str, speaker: str, *, voice: str, volume: float) -> sessions.Session:
     """Save one speaker's voice and volume; the default voice at 100% clears its entry."""
-    from h3_app.drama3.speakers import load_speaker
+    from h3_app.audio.speakers import load_speaker
 
     session = sessions.load(runtime, session_id)
     if not speaker_settings_available(session):

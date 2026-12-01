@@ -28,16 +28,51 @@ from h3_app.catalog import QWEN_EDIT_SIZE_MANUAL, QWEN_EDIT_SIZE_MATCH
 from h3_app.burned_subtitles import Line, ass_subtitles, word_pieces
 from h3_app.drama3.visual_plan import (ORIENTATIONS, compile_plan, parenthesis_end, plan_art_style, sheet_prompt,
                                       shot_cap, subjects)
-from h3_app.drama3.visuals import FPS, Shot, render_video
+from h3_app.drama3.visuals import (
+    FPS,
+    STILLS_QUALITY,
+    STILLS_RECORD,
+    STILL_METADATA_FIELDS,
+    VIDEO_SIZES,
+    Shot,
+    chosen_shots,
+    claim_plan,
+    keep_stills,
+    kept_portraits,
+    legacy_art_style,
+    match_stills,
+    orientation_of,
+    plan_path,
+    plan_satisfies_limit,
+    plan_shots_for,
+    portrait_keys,
+    portrait_prompts,
+    portrait_version,
+    prompt_key,
+    read_plan,
+    read_stills,
+    rebind_stills,
+    render_video,
+    retime_stills,
+    save_plan,
+    shot_status,
+    still_metadata,
+    stills_dir,
+    stills_shots,
+    write_plan,
+)
 from h3_app.errors import H3Error
 from h3_app.provenance import read_snapshot, write_snapshot
 from h3_ui.drama3.effects_export import EffectScene, capture_frames
 from h3_ui.drama3.result_view import timeline_data
 from h3_ui.drama3.stage_video import ILLUSTRATED_FAMILY
-from h3_ui.drama3.visual_styles import (CUSTOM_STYLE, DEFAULT_STYLE, SETTING_DETAIL, SLIDE_STYLES,
-                                       STYLE_GROUPS, STYLE_PRESETS, STYLE_PREVIEWS, STYLE_USES, _PRESETS,
+from h3_ui.drama3.visual_styles import (CUSTOM_STYLE, DEFAULT_STYLE, PRESETS, SETTING_DETAIL, SLIDE_STYLES,
+                                       STYLE_GROUPS, STYLE_PRESETS, STYLE_PREVIEWS, STYLE_USES,
                                        preset_for, reference_direction)
 from h3_ui.image_controller import GENERATION_OPTIONS, reference_limit, reference_tag
+
+_PRESETS = PRESETS
+_still_metadata = still_metadata
 
 
 # Images finished by an export that failed or was stopped, by export fingerprint:
@@ -94,15 +129,6 @@ def widescreen(engine, captured, orientation="landscape"):
                     **{f"{name}__batch_count": 1 for name in HOSTED_IMAGE_PROVIDERS})
     width, height = _WIDESCREEN.get(engine, (1344, 768))
     _size(engine, captured, *((height, width) if orientation == "portrait" else (width, height)))
-
-
-# The rendered video's size in each frame, so its stills fill it without bars.
-VIDEO_SIZES = {"landscape": (1280, 720), "portrait": (720, 1280)}
-
-
-def orientation_of(value):
-    """A known frame (``landscape`` or ``portrait``); anything else is the original landscape."""
-    return value if value in ORIENTATIONS else "landscape"
 
 
 _OCCLUDED_FACE_STATE = re.compile(
@@ -416,71 +442,6 @@ def _illustrate_shots_serial(controller, engine, shots, captured, use_references
     return images, shot_records, portrait_records
 
 
-def plan_path(audio):
-    """The shot plan saved beside a Sound Stage mix."""
-    audio = Path(audio)
-    return audio.with_name(f".{audio.stem}.visual_plan.json")
-
-
-def write_plan(audio, style, limit, plan):
-    """Save the plan with the art direction chosen when it was made, which only an older plan's own
-    planner-written style depends on, and the Minimum shots it was made for."""
-    path = plan_path(audio)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"style": style, "limit": int(limit), "plan": plan}, ensure_ascii=False),
-                         encoding="utf-8")
-    temporary.replace(path)
-
-
-def plan_satisfies_limit(saved, limit=None) -> bool:
-    """True when ``saved`` was made for ``limit`` or already holds at least ``limit`` shots."""
-    if limit is None:
-        return True
-    target = int(limit)
-    if saved.get("limit") == target:
-        return True
-    shots = (saved.get("plan") or {}).get("shots")
-    return isinstance(shots, list) and len(shots) >= target
-
-
-def read_plan(audio, limit=None):
-    """The plan saved with this mix, or None; with ``limit``, any plan meeting that Minimum shots.
-    The art direction and frame are added when drawing, so any of them use the same plan."""
-    try:
-        saved = json.loads(plan_path(audio).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(saved, dict) or not isinstance(saved.get("plan"), dict):
-        return None
-    if not plan_satisfies_limit(saved, limit):
-        return None
-    return saved
-
-
-# The newest planning run per mix. A run only saves its plan while it is still the newest, so a slow
-# writer's late reply never replaces a plan made or pasted after that run started.
-_PLAN_RUNS: dict[str, int] = {}
-_PLAN_LOCK = Lock()
-_RUN_IDS = count(1)
-
-
-def claim_plan(audio):
-    """Start a planning run for this mix; runs started before it can no longer save."""
-    with _PLAN_LOCK:
-        run = next(_RUN_IDS)
-        _PLAN_RUNS[str(Path(audio))] = run
-    return run
-
-
-def save_plan(audio, style, limit, plan, run):
-    """Save a run's plan unless a newer run started since; True when it was saved."""
-    with _PLAN_LOCK:
-        if _PLAN_RUNS.get(str(Path(audio))) != run:
-            return False
-        write_plan(audio, style, limit, plan)
-        return True
-
-
 def load_mix(deps, result_name):
     """A Sound Stage mix by its file name, and its settings snapshot."""
     if not result_name:
@@ -490,283 +451,6 @@ def load_mix(deps, result_name):
     if snapshot.get("family") != DRAMA3_FAMILY or not audio.is_file():
         raise H3Error("The saved Sound Stage mix could not be found.")
     return audio, snapshot["settings"]
-
-
-STILLS_RECORD = "stills.json"
-STILLS_QUALITY = 92  # JPEG quality of the web copies: close to the drawn image, a fraction of its size.
-STILL_METADATA_FIELDS = ("draft", "characters", "matching", "portrait_versions", "portrait_stale")
-
-
-def stills_dir(audio, root):
-    """Where a mix's stills are kept: under ``root``'s ``.soundstage`` folder, which Media leaves alone."""
-    return Path(root) / ".soundstage" / "stills" / Path(audio).stem
-
-
-def prompt_key(prompt):
-    """A short fingerprint of a portrait prompt: a kept portrait is reused while its prompt is unchanged."""
-    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
-
-
-def portrait_version(path):
-    """Identity of the pixels, independent of PNG metadata or re-encoding."""
-    from PIL import Image
-    with Image.open(path) as image:
-        pixels = image.convert("RGBA")
-        return hashlib.sha256(str(pixels.size).encode() + pixels.tobytes()).hexdigest()[:16]
-
-
-def _keep_portraits(folder, portraits):
-    """Publish immutable portraits, preserving existing names while their pixels match."""
-    from PIL import Image
-
-    kept = {}
-    for key, (image, fingerprint) in (portraits or {}).items():
-        image = Path(image)
-        version = portrait_version(image)
-        name = f"portrait-{fingerprint}-{version}.png"
-        if image.name.startswith("portrait-") and image.suffix.lower() == ".png":
-            target = folder / image.name
-            if image.resolve() == target.resolve() or not target.exists() or portrait_version(target) == version:
-                name = image.name
-        target = folder / name
-        if not target.exists():
-            with Image.open(image) as picture:
-                picture.save(target, "PNG")
-        kept[key] = {"image": name, "prompt": fingerprint, "version": version}
-    return kept
-
-
-def _still_metadata(item, *, folder=None, previous_versions=None):
-    """Keep drawing provenance through checkpoints, partial redraws and mix retiming."""
-    extra = {key: item[key] for key in STILL_METADATA_FIELDS if item.get(key) is not None}
-    if folder is not None and extra.get("draft"):
-        extra["draft"] = str(folder / extra["draft"])
-    if previous_versions is not None and "portrait_versions" not in extra:
-        extra["portrait_versions"] = {name: previous_versions[name] for name in item.get("characters") or []
-                                       if name in previous_versions}
-    return extra
-
-
-def _write_stills_record(folder, record):
-    """Replace the stills record in one step, so a reader never sees half of it."""
-    temporary = folder / f".{record['revision']}.tmp"
-    temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(folder / STILLS_RECORD)
-    return folder / STILLS_RECORD
-
-
-def keep_stills(audio, root, shots, images, details, *, extras=None, total_frames=None, portraits=None,
-                orientation="landscape"):
-    """Keep a web copy of each drawn image with its shot's time on the mix; returns the stills record.
-
-    The record replaces the mix's earlier stills, but an image already among them (a shot drawn
-    before and kept) is copied as it is. It may hold only some of the plan's shots: each image then
-    holds until the next. ``extras`` adds fields to each shot's entry, ``total_frames`` is the mix's
-    length in frames, and ``portraits`` maps character keys to ``(image, prompt fingerprint)`` so a
-    later drawing of some shots matches its characters to the same portraits. ``details`` is what a
-    video rendered from the stills records in its settings snapshot.
-    """
-    from PIL import Image
-
-    folder = stills_dir(audio, root)
-    folder.mkdir(parents=True, exist_ok=True)
-    revision = uuid4().hex[:12]
-    extras = extras or [{} for _ in shots]
-    entries = sorted(zip(shots, images, extras, strict=True), key=lambda entry: entry[0].first)
-    records = []
-    for index, (shot, image, extra) in enumerate(entries):
-        name = f"{revision}-{index + 1:03d}.jpg"
-        image = Path(image)
-        if image.parent.resolve() == folder.resolve():
-            name = image.name  # Reuse immutable web copies while publishing subsequent shots.
-        else:
-            with Image.open(image) as picture:
-                picture.convert("RGB").save(folder / name, "JPEG", quality=STILLS_QUALITY, optimize=True)
-        extra = dict(extra)
-        if extra.get("draft"):
-            draft = Path(extra["draft"])
-            if not draft.is_absolute():
-                draft = folder / draft
-            if draft.is_file():
-                draft_name = f"{revision}-{index + 1:03d}-draft.png"
-                if draft.parent.resolve() == folder.resolve():
-                    draft_name = draft.name
-                elif draft.suffix.lower() == ".png":
-                    copyfile(draft, folder / draft_name)
-                else:
-                    with Image.open(draft) as picture:
-                        picture.save(folder / draft_name, "PNG")
-                extra["draft"] = draft_name
-        records.append({"first_frame": shot.first, "frames": shot.frames, "dissolve": shot.dissolve,
-                        "beat": shot.beat, "prompt": shot.prompt, "image": name,
-                        **({"shot_id": shot.id} if shot.id else {}), **extra})
-    kept = _keep_portraits(folder, portraits)
-    for item in records:
-        versions = item.get("portrait_versions") or {}
-        if versions:
-            item["portrait_stale"] = any((kept.get(name) or {}).get("version") != version
-                                         for name, version in versions.items())
-    record = _write_stills_record(folder, {"revision": revision, "source": Path(audio).name, "fps": FPS,
-                                           "total_frames": total_frames, "shots": records, "portraits": kept,
-                                           "orientation": orientation_of(orientation), "details": details})
-    keep = {item["image"] for item in kept.values()}
-    keep.update(item["image"] for item in records)
-    keep.update(item["draft"] for item in records if item.get("draft"))
-    for old in [*folder.glob("*.jpg"), *folder.glob("*.png")]:
-        if not old.name.startswith(f"{revision}-") and old.name not in keep:
-            old.unlink(missing_ok=True)
-    active_prefixes = tuple(f"{name}." for name in keep)
-    for directory in (folder / ".effect-masks", folder / ".effect-depth"):
-        if directory.is_dir() and not directory.is_symlink():
-            for artifact in directory.iterdir():
-                if artifact.is_file() and not artifact.name.startswith(active_prefixes):
-                    artifact.unlink(missing_ok=True)
-    return record
-
-
-def kept_portraits(record, root, audio):
-    """The record's portraits as ``{key: (path, prompt fingerprint)}``, those whose file still exists."""
-    folder = stills_dir(audio, root)
-    found = {}
-    for key, item in ((record or {}).get("portraits") or {}).items():
-        path = folder / str(item.get("image") or "")
-        if item.get("image") and path.is_file():
-            found[key] = (path, item.get("prompt"))
-    return found
-
-
-def match_stills(shots, record):
-    """Match stable shot identity; only older records may fall back to their clock."""
-    items = (record or {}).get("shots") or []
-    by_time = {(int(item["first_frame"]), int(item["frames"])): item for item in items}
-    legacy = {key: item for key, item in by_time.items() if not item.get("shot_id")}
-    by_id = {item["shot_id"]: item for item in items if item.get("shot_id")}
-    return [(by_id.get(shot.id) or legacy.get((shot.first, shot.frames))) if shot.id
-            else by_time.get((shot.first, shot.frames)) for shot in shots]
-
-
-def rebind_stills(audio, root, shots, *, previous_audio=None, previous_shots=None):
-    """Move existing drawings to a new clock, including a regenerated mix's new file.
-
-    Stable shot IDs preserve partial drawings. Older records are matched against their old
-    plan's times once, before their timestamps are changed. Prompts remain those actually drawn.
-    """
-    previous_audio = previous_audio or audio
-    record = read_stills(previous_audio, root)
-    if record is None:
-        return
-    old_shots = previous_shots if previous_shots is not None else shots
-    old_items = match_stills(old_shots, record)
-    by_id = {shot.id: item for shot, item in zip(old_shots, old_items) if shot.id and item}
-    if len(old_shots) == len(shots):
-        for old_shot, shot, item in zip(old_shots, shots, old_items):
-            if item and not old_shot.id and old_shot.beat == shot.beat:
-                by_id.setdefault(shot.id, item)
-    pairs = []
-    for shot, item in zip(shots, match_stills(shots, record)):
-        item = by_id.get(shot.id) or item
-        if item is not None:
-            pairs.append((shot, item))
-    if not pairs:
-        return
-    total = shots[-1].first + shots[-1].frames
-    same = Path(previous_audio) == Path(audio)
-    if same and record.get("total_frames") == total and all(
-            (item["first_frame"], item["frames"], bool(item["dissolve"]), item.get("shot_id", "")) ==
-            (shot.first, shot.frames, shot.dissolve, shot.id) for shot, item in pairs):
-        return
-    folder = stills_dir(previous_audio, root)
-    images = [folder / item["image"] for _, item in pairs]
-    if not same:
-        destination = stills_dir(audio, root)
-        destination.mkdir(parents=True, exist_ok=True)
-        src_masks = folder / ".effect-masks"
-        mask_files = (
-            [entry for entry in src_masks.iterdir() if not entry.is_symlink() and entry.is_file()]
-            if src_masks.is_dir()
-            else []
-        )
-        dst_masks = destination / ".effect-masks"
-        src_depths = folder / ".effect-depth"
-        depth_files = (
-            [entry for entry in src_depths.iterdir() if not entry.is_symlink() and entry.is_file()]
-            if src_depths.is_dir()
-            else []
-        )
-        dst_depths = destination / ".effect-depth"
-        for index, image in enumerate(images):
-            target = destination / image.name
-            copyfile(image, target)
-            prefix = f"{image.name}."
-            for mask_file in mask_files:
-                if mask_file.name.startswith(prefix):
-                    dst_masks.mkdir(parents=True, exist_ok=True)
-                    copyfile(mask_file, dst_masks / mask_file.name)
-            for depth_file in depth_files:
-                if depth_file.name.startswith(prefix):
-                    dst_depths.mkdir(parents=True, exist_ok=True)
-                    copyfile(depth_file, dst_depths / depth_file.name)
-            images[index] = target
-    drawings = [Shot(shot.first, shot.frames, shot.dissolve, item.get("prompt", ""),
-                     shot.beat, id=shot.id) for shot, item in pairs]
-    extras = [_still_metadata(item, folder=folder) for _, item in pairs]
-    keep_stills(audio, root, drawings, images, record.get("details") or {},
-                extras=extras, total_frames=total, portraits=kept_portraits(record, root, previous_audio),
-                orientation=record.get("orientation", "landscape"))
-
-
-def retime_stills(audio, root, shots):
-    """Give each kept still its plan shot's cut or dissolve, which needs no redrawing.
-
-    A change gives the record a new revision, so a saved video made before it is no longer current.
-    """
-    record = read_stills(audio, root)
-    if record is None:
-        return
-    changed = False
-    for shot, still in zip(shots, match_stills(shots, record)):
-        if still is not None and bool(still.get("dissolve")) != shot.dissolve:
-            still["dissolve"] = shot.dissolve
-            changed = True
-    if changed:
-        _write_stills_record(stills_dir(audio, root), {**record, "revision": uuid4().hex[:12]})
-
-
-def shot_status(shot, still):
-    """``drawn``, ``changed`` (drawn from another prompt) or ``todo`` (nothing drawn for its time)."""
-    if still is None:
-        return "todo"
-    return "drawn" if still.get("prompt") == shot.prompt and not still.get("portrait_stale") else "changed"
-
-
-def read_stills(audio, root):
-    """The mix's stills record, or None when it has none or an image is missing."""
-    folder = stills_dir(audio, root)
-    try:
-        record = json.loads((folder / STILLS_RECORD).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    shots = record.get("shots") if isinstance(record, dict) else None
-    if (not shots or record.get("source") != Path(audio).name
-            or not all((folder / str(shot.get("image") or "")).is_file() for shot in shots)):
-        return None
-    return record
-
-
-def stills_shots(record):
-    """A stills record as the shots and image file names the renderer takes.
-
-    A record may hold only some of the plan's shots: each image holds until the next one, the first
-    from the start of the mix and the last to its end.
-    """
-    items = sorted(record["shots"], key=lambda item: int(item["first_frame"]))
-    starts = [0, *(int(item["first_frame"]) for item in items[1:])]
-    last = int(items[-1]["first_frame"]) + int(items[-1]["frames"])
-    ends = [*starts[1:], max(last, int(record.get("total_frames") or 0))]
-    shots = [Shot(start, end - start, bool(item["dissolve"]) and index > 0, item.get("prompt") or "",
-                  item.get("beat") or "")
-             for index, (item, start, end) in enumerate(zip(items, starts, ends))]
-    return shots, [item["image"] for item in items]
 
 
 def burned_subtitles(audio, size, orientation="landscape") -> str | None:
@@ -815,58 +499,6 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
         "subtitles": subtitles, "effects_revision": scene.revision if scene else None,
         **(music or {})}})
     return video
-
-
-def legacy_art_style(saved, style):
-    """An older plan's planner-written style, while the art direction it was written for is chosen;
-    with another style it would fight it, and new plans have none."""
-    same = (saved.get("style") or "").strip() == (style or "").strip()
-    return plan_art_style(saved["plan"]) if same else None
-
-
-def plan_shots_for(saved, duration, style, orientation="landscape"):
-    """The saved plan's shots as drawing uses them: in the chosen frame and art direction."""
-    return compile_plan(saved["plan"], duration, style, shot_cap(duration, saved["limit"]),
-                        orientation=orientation_of(orientation), art_style=legacy_art_style(saved, style))
-
-
-def portrait_prompts(saved, style, *, with_setting=False):
-    """Each character's portrait prompt, from the saved plan's looks in the chosen art direction.
-    ``with_setting`` gives the prompt portraits were drawn from before SETTING_DETAIL was left out."""
-    art_style = legacy_art_style(saved, style)
-    direction = style if with_setting else reference_direction(style)
-    return {name: sheet_prompt(kind, name, anchor, art_style, direction)
-            for name, (kind, anchor) in subjects(saved["plan"]).items() if kind == "characters"}
-
-
-def portrait_keys(saved, style):
-    """The prompt fingerprints a kept portrait may carry and still be current, by character.
-    Portraits drawn while the prompt still had SETTING_DETAIL stay current, so redrawing one shot
-    of an older project keeps matching the faces already drawn."""
-    old = portrait_prompts(saved, style, with_setting=True)
-    keys = {name: {prompt_key(prompt), prompt_key(old[name])}
-            for name, prompt in portrait_prompts(saved, style).items()}
-    # Before style moved to the front, the sheet body came first and the style line
-    # was unconditional (including "Art style: None" for style-neutral plans).
-    art_style = legacy_art_style(saved, style)
-    for name, (kind, anchor) in subjects(saved["plan"]).items():
-        if kind == "characters":
-            legacy = "\n".join(filter(None, [sheet_prompt(kind, name, anchor, None, ""),
-                                             f"Art style: {art_style}", style]))
-            keys[name].add(prompt_key(legacy))
-    return keys
-
-
-def chosen_shots(shots, stills, only):
-    """The shot indexes a drawing draws: ``all``, ``missing`` (not drawn, or drawn from another
-    prompt), or a list of indexes."""
-    if only in (None, "all"):
-        return list(range(len(shots)))
-    if only == "missing":
-        return [i for i, (shot, still) in enumerate(zip(shots, stills)) if shot_status(shot, still) != "drawn"]
-    if not isinstance(only, list) or not only or not all(type(i) is int and 0 <= i < len(shots) for i in only):
-        raise H3Error("Those shots are not in the current shot plan. Reload the page and try again.")
-    return sorted(set(only))
 
 
 def draw_stills(controller, deps, result_name, engine, style, limit, use_references, orientation, *values,

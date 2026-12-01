@@ -116,6 +116,20 @@ def retained_sessions(runtime):
     return {_current_session(path, data) for path, data in _entries(runtime)}
 
 
+def project_lock():
+    """Shared re-entrant lock serializing named dubbing project mutations."""
+    return _LOCK
+
+
+def session_used_by_other_projects(runtime, session_id: str, *, exclude_name: str) -> bool:
+    """True when another named project besides ``exclude_name`` currently points to ``session_id``."""
+    return any(
+        _current_session(path, data) == session_id
+        for path, data in _entries(runtime)
+        if data.get("name") != exclude_name
+    )
+
+
 def _read_project(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

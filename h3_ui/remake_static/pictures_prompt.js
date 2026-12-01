@@ -1,0 +1,283 @@
+// Picture slot cards, carried-frame row, and 6-section Viggle Remake prompt outline UI.
+import {CROSS, svg, fileUrl} from "./helpers.js";
+
+export function createPicturesAndPromptUI(ctx) {
+  const {
+    state, $, h, button, toast, safely, post,
+    openWindow, windows, clock, playheadPin, emptySlot, selection,
+    uploadPictureFile, afterPictures, measure, quickEdit, setFrame,
+    renderViewer, replacePicture, sendToImage, useLatestFromLibrary,
+    openLibrary, addPicture, changed, autosave, queueCheck,
+  } = ctx;
+
+  // Where each section's header and body sit in the prompt, keyed by name. Each body runs to the next header.
+  const sectionSpans = (text) => {
+    const found = state.boot.sections.map((name) => {
+      const match = new RegExp(`^[ \\t]*${name}[ \\t]*:[ \\t]*`, "m").exec(text);
+      return match ? {name, header: match.index, body: match.index + match[0].length} : null;
+    }).filter(Boolean).sort((a, b) => a.header - b.header);
+    return Object.fromEntries(found.map((span, index) => [span.name, {...span, end: found[index + 1]?.header ?? text.length}]));
+  };
+  const presentSections = (text) => {
+    const spans = sectionSpans(text);
+    return state.boot.sections.filter((name) => spans[name]);
+  };
+
+  const bindSlotDrop = (node, slotIndex) => {
+    node.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      node.classList.add("over");
+    });
+    node.addEventListener("dragleave", () => node.classList.remove("over"));
+    node.addEventListener("drop", (event) => {
+      event.preventDefault();
+      node.classList.remove("over");
+      const file = event.dataTransfer?.files?.[0];
+      if (file) uploadPictureFile(file, slotIndex);
+    });
+  };
+
+  const pictureRow = (slot, index) => {
+    const open = openWindow();
+    const pinTime = slot.pin !== null && slot.pin !== undefined ? clock(open.render[0] + Number(slot.pin)) : "";
+    const pinField = state.pinned ? h("span", {className: "inline tightrow"},
+      h("label", {className: "inline"}, h("span", {className: "small muted"}, "Frame"),
+        h("input", {className: "field tight mono", type: "number", min: 0, value: slot.pin ?? "",
+                    "aria-label": `Picture ${index + 1} frame`,
+                    onchange: (event) => {
+                      slot.pin = event.target.value === "" ? null : Number(event.target.value);
+                      slot.align = null;
+                      afterPictures();
+                      measure(index);
+                    }})),
+      pinTime ? h("span", {className: "small muted mono"}, pinTime) : null,
+      button("Pin here", () => {
+        const windowSpan = open.render[1] - open.render[0];
+        slot.pin = Math.max(0, Math.min(windowSpan - 1, playheadPin()));
+        slot.align = null;
+        afterPictures();
+        measure(index);
+      }, "btn compact", {title: `Set Picture ${index + 1}'s frame pin to the playhead (frame ${playheadPin()})`})) : null;
+    const status = slot.untouched ? ["Not edited", "chip warn"] : slot.align?.state === "shifted" ? ["Shifted", "chip warn"]
+      : slot.align?.state === "lined_up" ? ["Lined up", "chip good"] : ["Edited", "chip"];
+    const editing = state.quick?.index === index;
+    const quickRow = h("div", {className: "quick"},
+      h("input", {className: "field tight", placeholder: "Describe the change", value: slot.quick ?? "",
+                  disabled: Boolean(state.quick), "aria-label": `Quick edit for picture ${index + 1}`,
+                  oninput: (event) => { slot.quick = event.target.value; },
+                  onkeydown: (event) => { if (event.key === "Enter") quickEdit(index); }}),
+      editing
+        ? button("Interrupt", safely(async () => toast((await post("/quick-edit/interrupt")).message)))
+        : button("Quick edit", () => quickEdit(index), slot.untouched ? "btn primary" : "btn",
+          {disabled: Boolean(state.quick)}));
+
+    const img = h("img", {src: fileUrl(slot.path), alt: `Picture ${index + 1}`});
+    const badge = slot.before ? h("span", {className: "peek-badge"}, "Hold: before") : null;
+    const thumbWrap = h("div", {
+      className: "thumb-wrap",
+      title: slot.before
+        ? "Click to seek playhead to this frame · Hold to peek at original before edit"
+        : "Click to seek playhead to this frame · Drop an image here to replace",
+      onclick: () => {
+        if (slot.pin !== null && slot.pin !== undefined) setFrame(open.render[0] + Number(slot.pin), {follow: false});
+      },
+      onpointerdown: () => {
+        if (slot.before) {
+          img.src = fileUrl(slot.before.path);
+          if (badge) badge.textContent = "Original";
+        }
+      },
+      onpointerup: () => {
+        if (slot.before) {
+          img.src = fileUrl(slot.path);
+          if (badge) badge.textContent = "Hold: before";
+        }
+      },
+      onpointerleave: () => {
+        if (slot.before) {
+          img.src = fileUrl(slot.path);
+          if (badge) badge.textContent = "Hold: before";
+        }
+      },
+    }, img, badge);
+
+    const card = h("div", {className: `pic${state.view === "align" && state.alignSlot === index ? " on" : ""}`},
+      thumbWrap,
+      h("div", {className: "body"},
+        h("div", {className: "row tightrow"},
+          h("strong", {className: "small"}, `Picture ${index + 1}`), h("span", {className: status[1]}, status[0]),
+          h("span", {className: "grow"}),
+          button(svg(CROSS), () => {
+            state.slots[index] = null;
+            if (state.alignSlot === index) { state.alignSlot = null; state.view = "source"; renderViewer(); }
+            afterPictures();
+          }, "btn quiet mini", {"aria-label": `Remove picture ${index + 1}`})),
+        quickRow,
+        editing ? h("p", {className: "small muted", id: "quick-status", role: "status"}, state.quick.status) : null,
+        h("div", {className: "row tightrow"}, pinField,
+          slot.before ? button("Undo edit", () => replacePicture(index, slot.before.path, {before: false, untouched: slot.before.untouched}))
+            : null,
+          // Still offered once sent: the frame can go to another model.
+          button("Edit in Image", () => sendToImage(index)),
+          h("a", {className: "btn", href: fileUrl(slot.path), download: `frame-${index + 1}.png`}, "Download frame"),
+          button("Upload edited frame", () => { state.target = index; $("picture-input").click(); }),
+          slot.sent ? button("Use latest from Media", () => useLatestFromLibrary(index), "btn primary") : null,
+          slot.sent ? button("Choose the edited image", () => openLibrary(index), "btn") : null,
+          slot.untouched ? (slot.sent ? null : button("Replace", () => openLibrary(index)))
+            : button("Check alignment", () => {
+              state.alignSlot = index;
+              state.view = "align";
+              setFrame(openWindow().render[0] + (slot.pin ?? 0), {follow: false});
+              renderViewer();
+              renderPictures();
+              measure(index, state.alignView);
+            }))));
+    bindSlotDrop(card, index);
+    return card;
+  };
+
+  const carriedRow = () => {
+    const open = openWindow();
+    const previous = windows()[state.index - 1];
+    const ready = Boolean(open.carried);
+    return h("div", {className: "pic"},
+      ready ? h("img", {src: fileUrl(open.carried), alt: "Last frame of the render before this window"}) : h("div", {className: "wait"}),
+      h("div", {className: "body"},
+        h("strong", {className: "small"}, `Carried from window ${state.index}`),
+        h("p", {className: "small muted"}, !previous?.take ? `Arrives when window ${state.index} has rendered.`
+          : open.hold ? `Its last frame passes on the look. The first ${open.hold} frames here are held from that render, so the two meet in a plain cut.`
+          : "Its last frame passes on the look across the cut."),
+        h("div", {className: "row tightrow"},
+          h("label", {className: "inline check"}, h("input", {type: "checkbox", checked: state.useCarried, onchange: (event) => {
+            state.useCarried = event.target.checked;
+            changed();
+            autosave();
+          }}), "Use the carried frame"),
+          button("Copy to a slot", safely(async () => {
+            const data = await post("/window/carried", {selection: selection(), window: state.index});
+            state.useCarried = false;
+            addPicture(data.path, data.pin);
+          }), "btn", {disabled: !ready || emptySlot() < 0}))));
+  };
+
+  const renderPictures = () => {
+    const active = document.activeElement;
+    const focusLabel = active && $("pictures").contains(active) ? active.getAttribute("aria-label") : null;
+    const selectionStart = focusLabel && typeof active.selectionStart === "number" ? active.selectionStart : null;
+    const selectionEnd = focusLabel && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
+
+    const rows = [];
+    if (state.project && state.index > 0 && state.smart) rows.push(carriedRow());
+    state.slots.forEach((slot, index) => { if (slot) rows.push(pictureRow(slot, index)); });
+    const empty = emptySlot();
+    if (empty >= 0) {
+      const emptyNode = h("div", {className: "empty-slot"},
+        h("span", {}, `Picture ${empty + 1} is empty · drop or paste an image`),
+        h("span", {className: "row tightrow"},
+          button("Upload", () => { state.target = empty; $("picture-input").click(); }),
+          button("From Media", () => openLibrary())));
+      bindSlotDrop(emptyNode, empty);
+      rows.push(emptyNode);
+    }
+    $("pictures").replaceChildren(...rows);
+    if (focusLabel) {
+      const restored = [...$("pictures").querySelectorAll("[aria-label]")].find((el) => el.getAttribute("aria-label") === focusLabel);
+      if (restored && !restored.disabled) {
+        restored.focus();
+        if (selectionStart !== null && typeof restored.setSelectionRange === "function") {
+          try { restored.setSelectionRange(selectionStart, selectionEnd); } catch { /* number inputs don't support setSelectionRange */ }
+        }
+      }
+    }
+    const count = state.slots.filter(Boolean).length;
+    $("pic-count").textContent = `${count} of 4`;
+    $("pinned").checked = state.pinned;
+    $("extract").disabled = empty < 0;
+    $("extract-hint").textContent = empty < 0 ? "All four slots are full" : `Fills Picture ${empty + 1}, pinned here`;
+  };
+
+  const renderPromptMeta = () => {
+    const text = $("prompt").value;
+    const open = openWindow();
+    const present = presentSections(text);
+    const missing = state.boot.sections.filter((name) => !present.includes(name));
+    renderOutline(text);
+    const count = present.length;
+    const written = open.prompt_auto && text === open.prompt;
+    $("origin").textContent = !text.trim() ? "Not written yet" : written ? "Written, replaced on render" : "Typed by you, stays";
+    $("origin").className = text.trim() && !written ? "chip good" : "chip";
+    $("sections").textContent = `${count} of 6 sections`;
+    $("sections").className = count === 6 ? "chip good" : "chip";
+    $("sections").title = missing.length ? `Missing sections: ${missing.join(", ")}` : "All 6 Viggle Remake prompt sections present";
+    $("insert-template").hidden = count === 6;
+    $("prompt-label").textContent = state.project ? `Remake prompt for window ${state.index + 1}` : "Remake prompt";
+    $("request-label").textContent = state.project ? "Edit request, for the whole project" : "Edit request";
+    $("suggestion-box").hidden = !state.suggestion;
+    $("suggestion").textContent = state.suggestion;
+    $("undo").hidden = state.previous === null;
+    const openai = $("writer-backend").value !== "Gemini";
+    $("writer-line").textContent = openai ? "OpenAI-compatible services only see the frames." : "Gemini reads the clip and the frames.";
+    $("writer-gemini-note").hidden = openai;
+    $("writer-key-row").hidden = !openai;
+    $("writer-url-row").hidden = !openai;
+  };
+
+  const focusPrompt = (from, to) => {
+    const area = $("prompt");
+    area.focus({preventScroll: true});
+    area.setSelectionRange(from, to);
+    const lineHeight = parseFloat(getComputedStyle(area).lineHeight) || 18;
+    area.scrollTop = Math.max(0, (area.value.slice(0, from).split("\n").length - 2) * lineHeight);
+    area.scrollIntoView({block: "nearest", behavior: "smooth"});
+  };
+
+  // Adds a missing section where it belongs, before the next one that's there.
+  const addSection = (name) => {
+    const text = $("prompt").value;
+    const spans = sectionSpans(text);
+    const after = state.boot.sections.slice(state.boot.sections.indexOf(name) + 1).find((other) => spans[other]);
+    const block = `${name}:\n`;
+    let updated;
+    let cursor;
+    if (after) {
+      const at = spans[after].header;
+      updated = `${text.slice(0, at)}${block}\n${text.slice(at)}`;
+      cursor = at + block.length;
+    } else {
+      const head = text.trim() ? `${text.trimEnd()}\n\n` : "";
+      updated = `${head}${block}`;
+      cursor = updated.length;
+    }
+    $("prompt").value = updated;
+    renderPromptMeta();
+    queueCheck();
+    autosave();
+    focusPrompt(cursor, cursor);
+  };
+
+  const renderOutline = (text) => {
+    const spans = sectionSpans(text);
+    $("outline").replaceChildren(...state.boot.sections.map((name) => {
+      const span = spans[name];
+      const body = span ? text.slice(span.body, span.end).trim().replace(/\s+/g, " ") : "";
+      const status = !span ? "missing" : body ? "written" : "empty";
+      return h("li", {className: status},
+        h("button", {type: "button",
+                     title: span ? `Select ${name} in the prompt` : `Add ${name} to the prompt`,
+                     onclick: () => (span ? focusPrompt(span.body, span.end) : addSection(name))},
+          h("span", {className: "dot", "aria-hidden": "true"}),
+          h("span", {className: "mono name"}, name),
+          h("span", {className: "excerpt"}, span ? body || "Empty" : "Missing · click to add, or Rewrite fills it")));
+    }));
+  };
+
+  return {
+    sectionSpans,
+    presentSections,
+    renderPictures,
+    renderPromptMeta,
+    focusPrompt,
+    addSection,
+    renderOutline,
+  };
+}

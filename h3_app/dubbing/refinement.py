@@ -79,7 +79,7 @@ def refine(audio: Path, groups: list[dict], root: Path, *, timeout: float, repor
                                    "module": str(package.with_name("node.js")),
                                    "cache": str(root / "align-models")}, ensure_ascii=False), encoding="utf-8")
         _run([node, str(Path(__file__).with_name("refine_timestamps.mjs")), str(job)], timeout=timeout)
-        from h3_app.drama3.serving.server import persist_caches
+        from h3_app.gpu_runtime import persist_caches
 
         persist_caches()
         try:

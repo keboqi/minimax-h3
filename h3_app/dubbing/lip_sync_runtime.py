@@ -84,7 +84,7 @@ def release_for_job(family: str) -> None:
 
 def _make_room(op: str, worker, free_gpu) -> None:
     """Free other loaded lip-sync models, then other GPU engines if VRAM is short."""
-    from h3_app.drama3.serving.server import gpu_memory, release_all
+    from h3_app.gpu_runtime import gpu_memory, release_idle_servers
     from h3_app.dubbing import moss, tools as dubbing_tools
 
     needed, prefix = LOAD_HEADROOM_MIB.get(op, 0), OP_MODELS.get(op, "")
@@ -105,7 +105,7 @@ def _make_room(op: str, worker, free_gpu) -> None:
     dubbing_tools.stop()
     audio_tools.stop()
     if short():
-        release_all()
+        release_idle_servers()
     if short():
         moss.release_all()
 
@@ -122,7 +122,7 @@ def run(
     """Send one lip-sync render request to the resident worker."""
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
-    from h3_app.drama3.serving.server import persist_caches
+    from h3_app.gpu_runtime import persist_caches
     from h3_app.jobs import JOBS
 
     JOBS.add_gpu_claim_hook(release_for_job)

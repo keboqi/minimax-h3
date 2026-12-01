@@ -1,0 +1,184 @@
+"use strict";
+(() => {
+  const createAlignUI = (ctx) => {
+    const {
+      $, h, seg, api, toast, guard, AudioKit,
+      getBoot, getActiveMode, switchMode, renderVoices,
+      getAlignedLines, setAlignedLines,
+      getSelectedWordRef, setSelectedWordRef,
+      getAnalyzeView, setAnalyzeView,
+      setExports, rebindSyncStrip,
+    } = ctx;
+
+    const flattenAlignedWords = () => {
+      const out = [];
+      getAlignedLines().forEach((ln, lineIdx) => {
+        (ln.words || []).forEach((w, wordIdx) => {
+          out.push({...w, lineIdx, wordIdx});
+        });
+      });
+      return out;
+    };
+
+    const selectWordByFlatIndex = (flatIdx) => {
+      const all = flattenAlignedWords();
+      const picked = all[flatIdx];
+      if (!picked) return;
+      setSelectedWordRef({lineIdx: picked.lineIdx, wordIdx: picked.wordIdx});
+      refreshWordInspector();
+      renderAnalyzeTurns();
+    };
+
+    const refreshWordInspector = () => {
+      const minusS = $("btn-nudge-start-minus");
+      const plusS = $("btn-nudge-start-plus");
+      const minusE = $("btn-nudge-end-minus");
+      const plusE = $("btn-nudge-end-plus");
+      const alignedLines = getAlignedLines();
+      const selectedWordRef = getSelectedWordRef();
+
+      if (!selectedWordRef || !alignedLines[selectedWordRef.lineIdx]?.words?.[selectedWordRef.wordIdx]) {
+        $("al-active-word").textContent = "Click any aligned word to nudge";
+        $("al-active-frame").textContent = "24 fps";
+        $("al-word-start").value = "";
+        $("al-word-end").value = "";
+        minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = true;
+        return;
+      }
+      const w = alignedLines[selectedWordRef.lineIdx].words[selectedWordRef.wordIdx];
+      const s = Number(w.start || 0);
+      const e = Number(w.end || s + 0.1);
+      $("al-active-word").textContent = `Selected: "${w.text}"`;
+      $("al-active-frame").textContent = `f${Math.round(s * 24)}–f${Math.round(e * 24)}`;
+      $("al-word-start").value = `${s.toFixed(2)}s`;
+      $("al-word-end").value = `${e.toFixed(2)}s`;
+      minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = false;
+    };
+
+    const nudgeSelectedWord = guard(async (field, deltaSec) => {
+      const selectedWordRef = getSelectedWordRef();
+      const alignedLines = getAlignedLines();
+      if (!selectedWordRef) return;
+      const line = alignedLines[selectedWordRef.lineIdx];
+      const word = line?.words?.[selectedWordRef.wordIdx];
+      if (!word) return;
+      if (field === "start") {
+        word.start = Math.max(0, Number((Number(word.start || 0) + deltaSec).toFixed(3)));
+        if (word.end <= word.start + 0.02) word.end = Number((word.start + 0.04).toFixed(3));
+      } else {
+        word.end = Math.max(Number(word.start || 0) + 0.02, Number((Number(word.end || 0) + deltaSec).toFixed(3)));
+      }
+      const formatted = await api.post("/align/format", {lines: alignedLines});
+      setAlignedLines(formatted.lines || alignedLines);
+      setExports(formatted);
+      refreshWordInspector();
+      renderAnalyzeTurns();
+      const flatWords = flattenAlignedWords();
+      const flatIdx = flatWords.findIndex(
+        (item) => item.lineIdx === selectedWordRef.lineIdx && item.wordIdx === selectedWordRef.wordIdx,
+      );
+      rebindSyncStrip(flatWords, flatIdx, selectWordByFlatIndex);
+    });
+
+    const renderAnalyzeTurns = () => {
+      const activeMode = getActiveMode();
+      const alignedLines = getAlignedLines();
+      const selectedWordRef = getSelectedWordRef();
+      const analyzeView = getAnalyzeView();
+      seg(
+        $("an-view-seg"),
+        [["Speaker Turns", "turns"], ["Edit Text", "text"]],
+        analyzeView,
+        (v) => {
+          setAnalyzeView(v);
+          renderAnalyzeTurns();
+        },
+      );
+      $("an-turns-view").hidden = analyzeView !== "turns";
+      $("an-text-view").hidden = analyzeView !== "text";
+      $("btn-send-to-align").hidden = activeMode === "align";
+      $("an-stage-heading").textContent = activeMode === "align" ? "Aligned Words & Utterances" : "Speaker Turns & Transcript";
+
+      const box = $("an-turns-view");
+      if (!alignedLines.length) {
+        box.replaceChildren(h("p", {
+          class: "small muted",
+          text: activeMode === "align"
+            ? "Switch to Edit Text to paste reference lines, or run Align Words to inspect word-by-word timing pills here."
+            : "Run Transcribe to view diarized speaker turns, word durations, and one-click voice saving here.",
+        }));
+        return;
+      }
+
+      box.replaceChildren(...alignedLines.map((ln, lineIdx) => {
+        const speakerName = ln.speaker || `Turn ${lineIdx + 1}`;
+        const startSec = Number(ln.start || 0);
+        const endSec = Number(ln.end || startSec);
+        const words = ln.words || [];
+        return h("div", {class: "turn-card"},
+          h("div", {class: "row between wrap"},
+            h("div", {class: "row gap-sm"},
+              h("span", {class: `speaker-pill${lineIdx % 2 === 1 ? " alt" : ""}`, text: speakerName}),
+              h("span", {class: "mono small muted", text: `${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s`}),
+            ),
+            $("an-source-path").value && endSec - startSec >= 0.5 ? h("button", {
+              type: "button",
+              class: "btn compact",
+              text: "Save as Voice",
+              onclick: guard(async () => {
+                const boot = getBoot();
+                const saved = await api.post("/voices/save", {
+                  name: `${speakerName} (${startSec.toFixed(0)}s)`,
+                  audio_path: $("an-source-path").value,
+                  start: startSec,
+                  end: endSec,
+                  transcript: ln.text || words.map((w) => w.text).join(" "),
+                  description: `Extracted from ${$("an-source-label").textContent}`,
+                  group: "Global",
+                });
+                boot.voices = saved.voices;
+                if (saved.groups) boot.voice_groups = saved.groups;
+                renderVoices(boot.voices, boot.voice_groups);
+                AudioKit.notifyLibraryChanged("audio");
+                toast(`Saved "${saved.saved.name}" to shared Voice Library.`);
+              }),
+            }) : null,
+          ),
+          words.length
+            ? h("div", {class: "chip-row"}, words.map((w, wordIdx) => {
+                const isSelected = selectedWordRef && selectedWordRef.lineIdx === lineIdx && selectedWordRef.wordIdx === wordIdx;
+                const durMs = Math.max(10, Math.round((Number(w.end || 0) - Number(w.start || 0)) * 1000));
+                return h("button", {
+                  type: "button",
+                  class: `word-pill${isSelected ? " is-selected" : ""}`,
+                  onclick: () => {
+                    setSelectedWordRef({lineIdx, wordIdx});
+                    const audioEl = $("stage-audio");
+                    if (audioEl && Number.isFinite(Number(w.start))) {
+                      audioEl.currentTime = Number(w.start);
+                      audioEl.play().catch(() => {});
+                    }
+                    if (getActiveMode() !== "align") switchMode("align");
+                    refreshWordInspector();
+                    renderAnalyzeTurns();
+                  },
+                },
+                h("span", {text: String(w.text || "")}),
+                h("span", {class: "mono word-ms", text: `${durMs}ms`}));
+              }))
+            : h("p", {class: "small", text: ln.text || ""}),
+        );
+      }));
+    };
+
+    return {
+      flattenAlignedWords,
+      selectWordByFlatIndex,
+      refreshWordInspector,
+      nudgeSelectedWord,
+      renderAnalyzeTurns,
+    };
+  };
+
+  window.H3AudioAlign = {createAlignUI};
+})();

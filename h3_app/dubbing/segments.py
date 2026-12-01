@@ -11,7 +11,7 @@ import math
 import re
 from typing import Any, Iterable
 
-from h3_app.drama3.phonemes import keep_valid_notes
+from h3_app.audio.phonemes import keep_valid_notes
 
 TABLE_HEADERS = ["#", "Start", "End", "Speaker", "Original", "Translation", "Dub"]
 TABLE_TYPES = ["number", "str", "str", "str", "str", "str", "bool"]

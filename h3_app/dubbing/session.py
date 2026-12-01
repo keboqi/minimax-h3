@@ -29,6 +29,11 @@ KEEP_SECONDS = 14 * 24 * 3600
 _LOCK = threading.RLock()
 
 
+def session_lock():
+    """Shared re-entrant lock serializing session directory mutations."""
+    return _LOCK
+
+
 def sessions_dir(runtime) -> Path:
     return workspace_dir(runtime) / "dubbing"
 

@@ -12,7 +12,7 @@ import uuid
 
 import numpy as np
 
-from h3_app.drama3.phonemes import strip_notes
+from h3_app.audio.phonemes import strip_notes
 from h3_app.drama3.serving import generate as drama_generate
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.drama3.serving.speech import LineSpeaker as Drama3LineSpeaker, SpokenLine, run_blocking

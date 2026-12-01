@@ -1,0 +1,85 @@
+"""Shared GPU memory queries, VRAM headroom reclamation, and Modal cache persistence."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+from typing import Callable
+
+
+def persist_caches() -> None:
+    """Commit the Modal volume in the background so compile/model caches outlive the container.
+
+    Writes to a Modal volume are only kept once committed; without this, every
+    container restart or redeploy recompiles from scratch. No-op elsewhere.
+    """
+    name = os.getenv("H3_MODAL_COMMIT_VOLUME")
+    if not name:
+        return
+
+    def commit():
+        try:
+            import modal
+
+            modal.Volume.from_name(name).commit()
+            print("[h3-gpu] Committed caches to the Modal volume.", flush=True)
+        except Exception as exc:  # never fail a job over cache persistence
+            print(f"[h3-gpu] Could not commit caches: {exc}", flush=True)
+
+    threading.Thread(target=commit, name="h3-cache-commit", daemon=True).start()
+
+
+def gpu_memory() -> tuple[float, float, str] | None:
+    """(free MiB, total MiB, holder summary) for GPU 0 from nvidia-smi, or None."""
+    try:
+        query = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits", "-i", "0"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.strip().splitlines()[0]
+        free, total = (float(part) for part in query.split(","))
+        apps = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.strip()
+        return free, total, "; ".join(line.strip() for line in apps.splitlines() if line.strip())
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+_VRAM_RELEASERS: list[Callable[[], None]] = []
+_RELEASERS_LOCK = threading.Lock()
+
+
+def register_vram_releaser(releaser: Callable[[], None]) -> None:
+    """Register an idle GPU server releaser (idempotent by identity)."""
+    with _RELEASERS_LOCK:
+        if releaser not in _VRAM_RELEASERS:
+            _VRAM_RELEASERS.append(releaser)
+
+
+def release_idle_servers() -> None:
+    """Release VRAM held by registered persistent GPU servers (e.g., SGLang-Omni)."""
+    with _RELEASERS_LOCK:
+        releasers = list(_VRAM_RELEASERS)
+    for releaser in releasers:
+        releaser()
+
+
+def make_vram_room(headroom_mib: float, free_gpu: Callable[[], object], *, evict_servers: bool = True) -> bool:
+    """Ensure at least ``headroom_mib`` free VRAM, freeing ComfyUI first and idle servers second."""
+    memory = gpu_memory()
+    if memory is None or memory[0] >= headroom_mib:
+        return True
+    free_gpu()
+    memory = gpu_memory()
+    if memory is not None and memory[0] < headroom_mib:
+        if not evict_servers:
+            return False
+        release_idle_servers()
+    return True

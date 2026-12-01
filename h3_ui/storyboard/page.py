@@ -44,7 +44,7 @@ from .handlers import (
 from .payload import board_payload, file_url, referenced_paths, translation_track_url
 
 STATIC = Path(__file__).with_name("page")
-STATIC_TYPES = {"app.js": "application/javascript", "app.css": "text/css"}
+STATIC_TYPES = {"posters.js": "application/javascript", "panels.js": "application/javascript", "app.js": "application/javascript", "app.css": "text/css"}
 SCENE_FIELDS = ("title", "prompt", "seconds", "link", "overlap", "seed", "takes_per_run", "cast",
                 "video_in", "video_out", "fit")
 INTEGER_FIELDS = ("seconds", "overlap", "seed", "takes_per_run")

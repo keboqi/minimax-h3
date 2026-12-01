@@ -20,7 +20,7 @@ The UI describes the **next run**. Each completed output has an independent **se
 
 | Module | Owns |
 |---|---|
-| setup_h3.py, run_h3.sh, modal_h3.py, Colab notebook | Environment provisioning and deployment lifecycle (including the upgraded CPU-only `workshop` Studio preview via `H3_CPU_ONLY`) |
+| setup_h3.py, run_h3.sh, modal_h3.py, modal_workshop.py, Colab notebook | Environment provisioning and deployment lifecycle (including CPU-only Workshop deployments and `H3_CPU_ONLY` preview) |
 | h3_requirements.py | Dependency compatibility policy shared by setup and Modal |
 | h3_node_patches.py, h3_attention.py, custom_nodes/H3Acceleration/ | Pinned upstream compatibility patches and GPU runtime optimizations |
 | h3_app/config.py | Immutable startup paths, backend mode and transport limits |
@@ -28,10 +28,10 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_app/settings.py, resources.py | Requested/effective settings, presets and output-specific decoder dependencies |
 | h3_app/contracts.py | Stable positional API ordering |
 | h3_app/model_types.py, model_service.py | Model selection, lazy provisioning through `ensure_models`, and TensorRT engine lifecycle |
-| h3_models.py | Model inventory and manifest transactions locked across threads and processes |
-| h3_app/jobs.py | Bounded admission, immutable requests, input leases, durable technical ledgers, exact retries, browser ownership, cancellation and the application GPU lease |
-| h3_app/workspace_store.py, workspace_admin.py | SQLite ownership, technical history, asset annotations, backup/restore |
-| h3_ui/prompt_controller.py, model_controller.py, media_controller.py | The H3 prompt writer, model downloads, and the Media library with its finishing jobs and H3 input-image tools. Their service records hold only the runtime and late-bound ComfyUI, graph and file effects; `application.py` builds one of each (`PROMPTS`, `MODELS`, `MEDIA`) |
+| h3_model_catalog.py, h3_models.py | Declarative model inventory, profile/config schema, and manifest transactions locked across threads and processes |
+| h3_app/jobs.py, gpu_runtime.py | Bounded admission, immutable requests, input leases, durable technical ledgers, exact retries, browser ownership, cancellation, the application GPU lease, and registered VRAM server release |
+| h3_app/workspace_store.py, workspace_admin.py, project_transfer/ | SQLite ownership, technical history, asset annotations, backup/restore, and Soundstage/Storyboard/Dubbing/Remake project archive and peer transfer |
+| h3_ui/prompt_controller.py, model_controller.py, media_controller.py, media/finishing.py | The H3 prompt writer, model downloads, and the Media library with its finishing jobs and H3 input-image tools. Their service records hold only the runtime and late-bound ComfyUI, graph and file effects; `application.py` builds one of each (`PROMPTS`, `MODELS`, `MEDIA`) |
 | h3_app/comfy.py, execution.py | HTTP transport and one submission lifecycle, deadline and websocket owner |
 | h3_app/capabilities.py | Create tasks, engines and their navigation labels |
 | h3_app/workflows/ | Pure H3, LTX, Qwen, Music, YuE2, FLUX 3, MOSS-Image, Fibo 2.0, Drama 3 and finishing graph builders with staged input identities |
@@ -41,11 +41,12 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_app/provenance.py | Atomic sidecars, copied-media provenance and escaped metadata rendering. Listeners in `SNAPSHOT_LISTENERS` hear of each new sidecar; the media catalog registers there, so provenance imports neither the catalog nor the gallery |
 | h3_app/prompt_writers/ | One prompt writer module per engine (h3, ltx, qwen, flux3, moss_image, song, drama3) over `common.py`'s uploaded-media handling and Gemini/OpenAI-compatible request |
 | h3_app/llm/ | Gemini and OpenAI-compatible clients: transient keys, temporary Gemini file uploads, generation |
-| h3_app/workers/ | Isolated uv environments, setup steps with cancellation, and resident JSON-line worker processes |
+| h3_app/workers/ | Isolated uv environments, setup steps with cancellation, resident JSON-line worker processes, and `SingleBundleWorker` VRAM lifecycles (`managed.py`) |
 | prompts/ | Writer system prompts for each engine, read through h3_app/config.py |
 | h3_app/song_brief.py, h3_ui/song_controls.py, song_takes.py | Song planning and checks, Song-specific controls and the session take history for Music 3 and YuE2 |
 | h3_ui/step_cards.py | The guided step strip H3 uses, and the intro and card headings Song uses too |
-| h3_app/drama3/ | Soundstage cast, script lint, speaker and sound libraries, voice design, and Drama 3 on SGLang-Omni in serving/ (environment, planner, takes, mixing, checkpointed sleep). serving/speech.py is the line-speaking interface other features use |
+| h3_app/audio/ | Shared PCM/loudness DSP (`pcm.py`), phonemes, speaker and sound libraries (`speakers.py`, `sounds.py`), and Audio Studio backends (TTS, Breeze-TTS-2, Voice Design, Music, SFX, Transcribe, Align) |
+| h3_app/drama3/ | Soundstage cast, script lint, visual styles/slots/effect regions, stills persistence (`visuals.py`), and Drama 3 on SGLang-Omni in serving/ (environment, planner, takes, mixing, checkpointed sleep). serving/speech.py is the line-speaking interface other features use |
 | h3_app/remake/ | Viggle Remake's run rules in model.py, source trimming, cut detection and joining in media.py, frame alignment in align.py, window planning in windows.py, saved windows in project.py and the window-by-window run in runner.py; `build_remake_graph` lives with the other H3 graphs |
 | h3_app/storyboard/ | Storyboard documents and outdated rules in model.py; shared storage, takes, versions and ffmpeg joining in service.py; hosted story expansion in writer.py and explicit scene separators in text.py |
 | h3_app/audio_tools.py, audio_tools_worker.py, voice_design.py, stable_audio.py | The isolated resident worker for Qwen VoiceDesign and Stable Audio, and its clients |
@@ -58,8 +59,8 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_ui/ltx/page.py, h3_ui/ltx/page/ | The LTX 2.5 standalone page at `/ltx/` and its JSON API |
 | h3_ui/image/page.py, h3_ui/image/page/ | The Image standalone page at `/image/` and its JSON API across MiniMax H3, Qwen Image 2.1, FLUX 3, MOSS-Image, Fibo 2.0 and GPT Image |
 | h3_ui/song/page.py, h3_ui/song/page/ | The Song standalone page at `/song/` and its JSON API for Music 3 and YuE2 |
-| h3_ui/audio/ | The standalone Audio Studio at `/audio/`. The page owns boot, drafts, uploads and take history. Library and run route installers own their respective endpoints. Browser take selection and alignment handoff mapping live in `page/takes.js` |
-| h3_ui/media/ | The Media library at `/media/`. The page owns API registration, selection and job polling. `metadata.py` builds inspector fields, `page/compare.js` handles A/B comparison, and `page/layers.js` owns the decomposition dialog and layer editor |
+| h3_ui/audio/, h3_ui/system/ | The standalone Audio Studio at `/audio/` (boot, drafts, uploads, library/run routes, and `page/*.js` modules) and the System & Project Transfer page at `/system/` |
+| h3_ui/media/ | The Media library at `/media/`: route mounting in `page.py`, asset/project state in `state.py`, enhancement/finishing routes in `enhance_routes.py`, inspector fields in `metadata.py`, A/B comparison in `page/compare.js`, and layer editing in `page/layers.js` |
 | h3_ui/image_workspace.py | Common Image view, model option placement and explicit preference components |
 | h3_ui/image_bindings.py | Common Image mode, reference actions, readiness, queue bindings and prompt review |
 | h3_ui/image_controller.py | Image draft validation and named option adapters to existing model handlers; H3 requests reuse current settings without capturing Video media |
@@ -68,9 +69,9 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_ui/remake_page.py, h3_ui/remake_static/ | The Remake page in its frame and its JSON API, outside Gradio like Storyboard's |
 | h3_ui/drama3/page.py, page_*.py, page/ | The Soundstage page at `/soundstage/` and its JSON API: Script (page_script), Cast & sounds (page_cast), the voice library (page_library), the illustrated video (page_video), and the mix, takes, Auto and speech runs (page.py) |
 | h3_ui/storyboard/ | The Storyboard page (`page/`, plain HTML, CSS and JS) and its JSON API (`page.py`, `payload.py`), outside Gradio; the tab that frames it, the scripted API and the H3 settings capture (`tab.py`); actions in `handlers.py`, whose take runner calls H3 generation with a `StoryboardGraph` that adds the continuation and latent-saving nodes |
-| h3_app/dubbing/ | Dubbing sessions, line helpers, Gemini transcription, the isolated tools worker (separation, OmniVAD + Qwen3-ASR, Hy-MT) and the Drama 3 dub/mix pipeline |
+| h3_app/dubbing/ | Dubbing sessions, line helpers, Gemini transcription, the isolated tools worker (separation, OmniVAD + Qwen3-ASR, Hy-MT), the Drama 3 dub/mix pipeline, and modular lip-sync planning, takes, splicing and rendering (`lip_sync_plan.py`, `lip_sync_takes.py`, `lip_sync_splice.py`, `lip_sync.py`) |
 | h3_app/video_download.py | yt-dlp downloads into Media and the private per-site cookie store |
-| h3_ui/dubbing/ | The Dubbing page (`page.py` and `page/`, served at `/dubbing/` and shown in the tab by `tab.py`, which also keeps the `dub_analyze_source` and `dub_generate` API endpoints) and Media's Download from a URL panel; handlers.py builds `DubbingHandlers` from explicit `DubbingServices` |
+| h3_ui/dubbing/ | The Dubbing page (`page.py`, `page_payloads.py`, `page_lipsync.py`, `page_runs.py` and ES modules in `page/`, served at `/dubbing/` and shown in the tab by `tab.py`, which also keeps the `dub_analyze_source` and `dub_generate` API endpoints) and Media's Download from a URL panel; handlers.py builds `DubbingHandlers` from explicit `DubbingServices` |
 | h3_ui/engines/ | Create engines that own their view, bindings and handlers (FLUX 3, MOSS-Image, Fibo 2.0). Each registers an `EngineFeature` in `FEATURES` and receives `EngineDeps` explicitly; controls.py holds the shared Generate/Interrupt/progress, prompt-writer, resolution-preset and saved-settings helpers |
 | h3_ui/h3/ | The H3 composer: view.py, services.py and sections/ (one dataclass per visible section); layout.py computes resolution, result-format and frame control updates; handlers.py holds `H3Handlers` (batched generation, the default-settings API, settings summaries and result lookup) |
 | h3_ui/events/ | H3 and workspace-wide event registration (generation, prompt, resolution, input upscale, gallery, system, layout) |
@@ -108,7 +109,7 @@ H3 metadata is attached before Gradio copies media into its cache. Gallery metad
 
 ## Compatibility and deployment
 
-gradio_app is a launcher only. Prompt, model and media controllers receive explicit service records; the workspace is the only UI. Application exports are runtime wiring and public API adapters. Tests import pure policies, catalogs and workflow helpers from their owning modules. New domain code imports h3_app modules and receives runtime configuration and named services explicitly. H3Request groups conditioning, sampling, output and finishing inputs. Resolved settings remain the policy authority; capability and model checks take place during preparation.
+gradio_app is a launcher only. Prompt, model and media controllers receive explicit service records; the workspace is the only UI. Application exports are runtime wiring and public API adapters. Tests import pure policies, catalogs and workflow helpers from their owning modules, and `tests/test_import_boundaries.py` enforces that `h3_app` never imports `h3_ui` and features never import private (`_`-prefixed) helpers across package boundaries. New domain code imports h3_app modules and receives runtime configuration and named services explicitly. H3Request groups conditioning, sampling, output and finishing inputs. Resolved settings remain the policy authority; capability and model checks take place during preparation.
 
 Graph builders accept staged paths and explicit output naming tokens. Importing them or generation, media and model services does not construct Gradio components, contact a backend or download models. Graph fixture normalization changes only volatile save-prefix timestamp/UUID suffixes.
 

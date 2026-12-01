@@ -1,0 +1,190 @@
+"""Orchestration entry points for building export plans and exporting/importing archives."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Iterable
+import zipfile
+
+from h3_app.errors import H3Error
+
+from .archive import (
+    _ArchiveSource,
+    _ExportPlan,
+    _is_sha256_hex,
+    _validate_archive,
+    _write_planned_archive,
+)
+from .constants import (
+    CONFLICT_MODES,
+    PROJECT_KINDS,
+    TRANSFER_SCHEMA_VERSION,
+    _MAX_METADATA_BYTES,
+    _PROJECT_TRANSFER_LOCK,
+    normalize_storyboard_takes,
+    serialize_project_transfer,
+)
+from .dubbing import _export_dubbing, _import_dubbing
+from .remake import _export_remake, _import_remake
+from .soundstage import _export_soundstage, _import_soundstage
+from .storyboard import _export_storyboard, _import_storyboard
+
+@serialize_project_transfer
+def build_project_export_plan(
+    kind: str,
+    project_id: str,
+    *,
+    store,
+    runtime,
+    compute_digests: bool = False,
+    storyboard_takes: str = "all",
+) -> _ExportPlan:
+    """Build a project's deterministic virtual archive layout, optionally hashing its entries."""
+    if kind not in PROJECT_KINDS:
+        raise H3Error(f"Unsupported project kind: {kind!r}")
+    takes_mode = normalize_storyboard_takes(storyboard_takes)
+    plan = _ExportPlan(kind, project_id)
+    plan.storyboard_takes = takes_mode if kind == "storyboard" else "all"
+    if kind == "soundstage":
+        if store is None:
+            raise H3Error("Workspace store is unavailable.")
+        plan.display_name = _export_soundstage(plan, project_id, store=store, runtime=runtime)
+    elif kind == "storyboard":
+        if store is None:
+            raise H3Error("Workspace store is unavailable.")
+        plan.display_name = _export_storyboard(
+            plan, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
+        )
+    elif kind == "dubbing":
+        plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
+    else:
+        plan.display_name = _export_remake(plan, project_id, runtime=runtime)
+    if compute_digests:
+        plan.populate_digests()
+    return plan
+
+
+@serialize_project_transfer
+def export_project_archive(
+    kind: str,
+    project_id: str,
+    destination: Path,
+    *,
+    store,
+    runtime,
+    storyboard_takes: str = "all",
+) -> Path:
+    """Export one project and all of its media, sidecars, and presets into a portable zip archive."""
+    plan = build_project_export_plan(
+        kind, project_id, store=store, runtime=runtime, compute_digests=False, storyboard_takes=storyboard_takes
+    )
+    return _write_planned_archive(plan, destination)
+
+
+@serialize_project_transfer
+def export_project_delta_archive(
+    kind: str,
+    project_id: str,
+    destination: Path,
+    *,
+    store,
+    runtime,
+    known_digests: Iterable[str] = (),
+    plan: _ExportPlan | None = None,
+    storyboard_takes: str = "all",
+) -> Path:
+    """Export an incremental delta archive omitting content assets already present in ``known_digests``."""
+    if plan is None:
+        plan = build_project_export_plan(
+            kind, project_id, store=store, runtime=runtime, compute_digests=True, storyboard_takes=storyboard_takes
+        )
+    elif not plan.portable_digest:
+        plan.populate_digests()
+
+    known = {str(d).lower() for d in known_digests if _is_sha256_hex(str(d).lower())}
+    return _write_planned_archive(plan, destination, delta=True, known_digests=known)
+
+
+def import_project_archive(
+    archive_path: Path,
+    *,
+    store,
+    runtime,
+    conflict: str = "rename",
+    owner: str = "imported",
+    deferred_media: list[tuple[Path, dict[str, Any] | None]] | None = None,
+    local_files: dict[str, list[Path]] | None = None,
+) -> dict[str, Any]:
+    """Validate and import a full or incremental delta project archive into the local store and runtime."""
+    if conflict not in CONFLICT_MODES:
+        raise H3Error(f"Unsupported conflict mode: {conflict!r}")
+    archive_path = Path(archive_path)
+    if not archive_path.is_file():
+        raise H3Error("Project archive file was not found.")
+    with _PROJECT_TRANSFER_LOCK, zipfile.ZipFile(archive_path, "r") as archive:
+        _validate_archive(archive)
+        try:
+            if archive.getinfo("manifest.json").file_size > _MAX_METADATA_BYTES:
+                raise H3Error("Archive manifest is too large.")
+            manifest = json.loads(archive.read("manifest.json"))
+        except (KeyError, ValueError) as exc:
+            raise H3Error("Invalid project archive: missing manifest.json.") from exc
+        if not isinstance(manifest, dict):
+            raise H3Error("Invalid project archive manifest.")
+        version = int(manifest.get("schema_version") or 0)
+        if version <= 0 or version > TRANSFER_SCHEMA_VERSION:
+            raise H3Error(f"Project archive schema version {version} requires a newer Prism version.")
+        kind = str(manifest.get("kind") or "")
+        if kind not in PROJECT_KINDS:
+            raise H3Error(f"Unsupported project kind in archive: {kind!r}")
+        source_id = str(manifest.get("id") or "")
+        source_name = str(manifest.get("name") or source_id)
+        src = _ArchiveSource(archive, manifest, local_files=local_files)
+        if kind == "soundstage":
+            if store is None:
+                raise H3Error("Workspace store is unavailable.")
+            return _import_soundstage(
+                src,
+                store=store,
+                runtime=runtime,
+                conflict=conflict,
+                source_id=source_id,
+                source_name=source_name,
+                deferred_media=deferred_media,
+            )
+        if kind == "storyboard":
+            if store is None:
+                raise H3Error("Workspace store is unavailable.")
+            return _import_storyboard(
+                src,
+                store=store,
+                runtime=runtime,
+                conflict=conflict,
+                owner=owner,
+                source_id=source_id,
+                source_name=source_name,
+                manifest=manifest,
+            )
+        if kind == "dubbing":
+            from h3_app.dubbing import projects, session
+            with projects.project_lock(), session.session_lock():
+                return _import_dubbing(
+                    src,
+                    store=store,
+                    runtime=runtime,
+                    conflict=conflict,
+                    source_id=source_id,
+                    source_name=source_name,
+                    deferred_media=deferred_media,
+                )
+        from h3_app.remake import project
+        with project.project_lock():
+            return _import_remake(
+                src,
+                runtime=runtime,
+                conflict=conflict,
+                owner=owner,
+                source_id=source_id,
+                source_name=source_name,
+            )

@@ -2,20 +2,93 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 
+from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, OPENAI_PROMPT_MODELS
 from h3_app.errors import H3Error
-from h3_app.jobs import JOBS
+from h3_app.jobs import JOBS, JobCancelled
 from h3_app.workspace_store import request_owner
 
+from .job_admission import execute_accepted
 from .page_fields import UI_LIMIT
 from .page_runs import Run
+
+SKIP = object()
+
+
+@dataclass
+class PageRun(Run):
+    """A run of a standalone page; ``family`` is its running job's family, which Interrupt names."""
+
+    family: str | None = None
+    stop_requested: bool = False
+
+    def public(self, *args):
+        return {**super().public(*args), "stop_requested": self.stop_requested}
+
+
+def value(update) -> Any:
+    """What a tab handler set a component to, or SKIP when it left it alone."""
+    if isinstance(update, dict) and update.get("__type__") == "update":
+        return update.get("value", SKIP)
+    return update
+
+
+def writer_service(body: Mapping[str, Any]) -> list[Any]:
+    """The writer service inputs: model, Gemini key, backend, OpenAI key, model and base URL."""
+    service = body.get("writer") or {}
+    return [
+        service.get("gemini_prompt_model") or DEFAULT_GEMINI_PROMPT_MODEL,
+        service.get("gemini_api_key") or "",
+        service.get("prompt_writer_backend") or "Gemini",
+        service.get("openai_api_key") or "",
+        service.get("openai_model") or OPENAI_PROMPT_MODELS[0],
+        service.get("openai_base_url") or "",
+    ]
+
+
+def run_job(run: PageRun, owner: str, session, family: str, values: list, callback, **options) -> Iterator:
+    """Accept a job for ``run`` on the usual job path and yield each frame it makes."""
+    if run.stop_requested:
+        raise JobCancelled("Interrupted before job admission.")
+    job = JOBS.accept(owner, family, values, callback=callback, key=uuid.uuid4().hex, **options)
+    run.job_id, run.family = job.id, family
+    yield from execute_accepted(job.id, session)
+
+
+def not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="File not found")
+
+
+@contextmanager
+def found() -> Iterator[None]:
+    """Answer a file request whose project, slot or run can't be read with 404, as a missing file."""
+    try:
+        yield
+    except (H3Error, ValueError, IndexError) as exc:
+        raise not_found() from exc
+
+
+def file_response(
+    path,
+    *,
+    cache: str = "private, max-age=3600",
+    media_type: str | None = None,
+    filename: str | None = None,
+) -> FileResponse:
+    """Serve ``path``, or 404 when it is no file."""
+    if not path or not Path(path).is_file():
+        raise not_found()
+    return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": cache})
 
 COMMON_STATIC = Path(__file__).with_name("page_static")
 COMMON_STATIC_TYPES = {

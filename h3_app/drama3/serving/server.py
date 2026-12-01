@@ -281,43 +281,17 @@ def ensure_model(settings: ServerSettings, *, token=None, log=print, ram: bool =
     return target
 
 
+from h3_app import gpu_runtime
+
+
 def persist_caches() -> None:
-    """Commit the Modal volume in the background so compile caches outlive the container.
-
-    Writes to a Modal volume are only kept once committed; without this, every
-    container restart or redeploy recompiled from scratch. No-op elsewhere.
-    """
-    name = os.getenv("H3_MODAL_COMMIT_VOLUME")
-    if not name:
-        return
-
-    def commit():
-        try:
-            import modal
-
-            modal.Volume.from_name(name).commit()
-            print("[drama3-serving] Committed compile caches to the volume.", flush=True)
-        except Exception as exc:  # never fail a job over cache persistence
-            print(f"[drama3-serving] Could not commit compile caches: {exc}", flush=True)
-
-    threading.Thread(target=commit, name="drama3-cache-commit", daemon=True).start()
+    """Commit the Modal volume in the background so compile caches outlive the container."""
+    gpu_runtime.persist_caches()
 
 
 def gpu_memory():
     """(free MiB, total MiB, holder summary) for GPU 0 from nvidia-smi, or None."""
-    try:
-        query = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits", "-i", "0"],
-            check=True, capture_output=True, text=True, timeout=15,
-        ).stdout.strip().splitlines()[0]
-        free, total = (float(part) for part in query.split(","))
-        apps = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=15,
-        ).stdout.strip()
-        return free, total, "; ".join(line.strip() for line in apps.splitlines() if line.strip())
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return None
+    return gpu_runtime.gpu_memory()
 
 
 def reclaim_audio_tools():
@@ -813,3 +787,6 @@ def stop_all() -> None:
     with _SERVER_LOCK:
         if _SERVER is not None:
             _SERVER.stop()
+
+
+gpu_runtime.register_vram_releaser(lambda: release_all())

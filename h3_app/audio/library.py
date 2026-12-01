@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from h3_app.config import RuntimeConfig
-from h3_app.drama3 import sounds as sound_store
-from h3_app.drama3 import speakers as speaker_store
-from h3_app.drama3.speakers import SpeakerPreset
-from h3_app.drama3.sounds import SoundPreset
+from h3_app.audio import sounds as sound_store
+from h3_app.audio import speakers as speaker_store
+from h3_app.audio.speakers import SpeakerPreset
+from h3_app.audio.sounds import SoundPreset
 
 
 def list_voice_groups(runtime: RuntimeConfig) -> list[str]:

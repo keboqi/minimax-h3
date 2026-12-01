@@ -1,0 +1,56 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-11-29T07:34:00Z"
+  },
+  "title": "Storyboard UI/UX Refinement",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 940,
+      "title": "01 · Refined Director Workspace",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "ReviewAndScoring.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 940,
+      "title": "02 · Take Review, Radar & Batch Scoring",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "MediaLibraryPicker.dc.html": {
+      "x": 3040,
+      "y": 0,
+      "w": 1440,
+      "h": 860,
+      "title": "03 · Project & Global Media Library Picker",
+      "expand": "fill",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "ReviewAndScoring.dc.html",
+    "MediaLibraryPicker.dc.html"
+  ],
+  "notes": {
+    "hdr_storyboard": {
+      "x": 0,
+      "y": -260,
+      "text": "Storyboard UI/UX Refinement",
+      "kind": "title1",
+      "maxW": 4480
+    }
+  },
+  "designSystems": []
+}

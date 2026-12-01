@@ -1,0 +1,350 @@
+"""Layer-project, download/cookie, historical scan, and GPU enhancement routes for the Media page."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import tempfile
+from threading import Event
+from typing import Any, Callable
+from urllib.parse import quote
+import uuid
+
+from fastapi import Body, FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import Response
+
+import h3_models as models
+from h3_app import catalog
+from h3_app.catalog import LAYER_DECOMPOSITION, UNLIMITED_SVG
+from h3_app.errors import H3Error
+from h3_app.jobs import JOBS, JobCancelled
+from h3_app.layered_images import (
+    layer_project_path,
+    project_lock,
+    read_layer_png,
+    read_layer_project,
+    save_layer_project,
+)
+from h3_app.unlimited_svg import validate_unlimited_svg_temperature
+from h3_app.workflows.ming_layers import DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS, layer_prompt
+
+from ..job_admission import execute_accepted
+from ..page_fields import plain
+from ..page_routes import interrupt_active_run, owner_of
+from ..page_runs import Runs, guarded
+from .state import API, DOWNLOAD, ENHANCE, IMAGE_METHODS, MediaPageState, MediaRun, SCAN, choice
+
+
+def install_media_work_routes(
+    app: FastAPI,
+    pages: MediaPageState,
+    runs: dict[str, Runs],
+    session_of: Callable[[Request, str], Any],
+    run_payloads: Callable[[str], dict[str, Any]],
+) -> None:
+    """Install layer-editing, historical scan, URL download/cookies, and GPU enhancement routes."""
+    services = pages.services
+    enhancements = runs[ENHANCE]
+
+    def layered_image(path: str) -> tuple[Path, Path]:
+        image = pages.managed(path, "Image").resolve()
+        project = layer_project_path(image)
+        if not project.is_file() or project.is_symlink():
+            raise H3Error("This image has no layer project.")
+        return image, project
+
+    def project_for(path: str) -> Path:
+        return layered_image(path)[1]
+
+    @app.get(f"{API}/layers", include_in_schema=False)
+    @guarded
+    def read_layers(request: Request, path: str):
+        owner_of(request)
+        with project_lock:
+            return read_layer_project(project_for(path))
+
+    @app.post(f"{API}/layers", include_in_schema=False)
+    @guarded
+    def edit_layers(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        with project_lock:
+            image, project = layered_image(str(body.get("path") or ""))
+            saved = save_layer_project(project, body.get("revision"), body.get("layers"), image=image)
+            pages.refresh_image_preview(image)
+            return saved
+
+    @app.get(f"{API}/layers/png", include_in_schema=False)
+    @guarded
+    def layer_png(request: Request, path: str, layer: int | None = None, download: bool = False):
+        owner_of(request)
+        with project_lock:
+            pixels = read_layer_png(project_for(path), layer)
+        headers = {"Cache-Control": "no-store"}
+        if download:
+            name = Path(path).stem
+            name = f"{name}-composite.png" if layer is None else f"{name}-layer-{layer:02d}.png"
+            headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+        return Response(pixels, media_type="image/png", headers=headers)
+
+    @app.get(f"{API}/layers/ora", include_in_schema=False)
+    @guarded
+    def layer_ora(request: Request, path: str):
+        owner_of(request)
+        with project_lock:
+            project = project_for(path)
+            try:
+                archive = project.read_bytes()
+            except OSError as exc:
+                raise H3Error("This layer project could not be exported.") from exc
+        name = quote(f"{Path(path).stem}.ora", safe="")
+        return Response(archive, media_type="image/openraster", headers={
+            "Cache-Control": "no-store", "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+        })
+
+
+    def start(owner: str, kind: str, work: Callable[[MediaRun], None], status: str, mode: str | None = None,
+              *, batch_paths: tuple[str, ...] = ()):
+        run = MediaRun(owner, kind, kind, status=status, mode=mode, batch_paths=batch_paths)
+        runs[kind].start(run, work)
+        return {"runs": run_payloads(owner)}
+
+    @app.post(f"{API}/scan", include_in_schema=False)
+    @guarded
+    def scan(request: Request):
+        owner = owner_of(request)
+
+        def work(run: MediaRun):
+            for message in services.index().rebuild():
+                run.status = plain(message)
+                run.revision += 1
+
+        return start(owner, SCAN, work, "Scanning historical media…")
+
+    def downloads():
+        if services.downloads is None:
+            raise H3Error("Downloads aren't available here.")
+        return services.downloads
+
+    @app.post(f"{API}/download", include_in_schema=False)
+    @guarded
+    def download(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        actions = downloads()
+        session = session_of(request, owner)
+        url, quality = str(body.get("url") or "").strip(), str(body.get("quality") or "")
+
+        def work(run: MediaRun):
+            for status, path in actions.download_video(url, quality, request=session):
+                run.status = plain(status)
+                if path:
+                    run.result, run.mode = str(path), "Video"
+                run.revision += 1
+            if run.status.startswith("Error:"):
+                raise H3Error(run.status.removeprefix("Error:").strip())
+
+        return start(owner, DOWNLOAD, work, "Starting the download…", "Video")
+
+    @app.post(f"{API}/download/info", include_in_schema=False)
+    @guarded
+    def download_info(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        return {"message": plain(downloads().video_info(str(body.get("url") or "").strip()))}
+
+    @app.post(f"{API}/download/stop", include_in_schema=False)
+    @guarded
+    def download_stop(request: Request):
+        owner = owner_of(request)
+        return {"message": plain(downloads().stop_downloads(session_of(request, owner))),
+                "runs": run_payloads(owner)}
+
+    def cookie_answer(actions, message: str = "") -> dict[str, Any]:
+        """The saved sites after a cookie action, and what the action said."""
+        sites = list(actions.cookie_site_choices().get("choices") or [])
+        return {"message": plain(message), "summary": plain(actions.cookie_sites()),
+                "sites": [site[0] if isinstance(site, (list, tuple)) else site for site in sites]}
+
+    @app.get(f"{API}/cookies", include_in_schema=False)
+    @guarded
+    def cookies(request: Request):
+        owner_of(request)
+        return cookie_answer(downloads())
+
+    @app.post(f"{API}/cookies/curl", include_in_schema=False)
+    @guarded
+    def cookies_curl(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        actions = downloads()
+        message = actions.import_curl_cookies(str(body.get("curl") or ""), str(body.get("domain") or ""))[0]
+        return {**cookie_answer(actions, message), "saved": not plain(message).startswith("Not saved")}
+
+    @app.post(f"{API}/cookies/file", include_in_schema=False)
+    @guarded
+    def cookies_file(request: Request, file: UploadFile = File(...), domain: str = Form("")):
+        owner_of(request)
+        actions = downloads()
+        folder = Path(tempfile.mkdtemp(prefix="h3-media-cookies-"))
+        try:
+            target = folder / "cookies.txt"
+            with target.open("wb") as handle:
+                shutil.copyfileobj(file.file, handle)
+            message = actions.import_cookie_file(str(target), domain)[0]
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        return cookie_answer(actions, message)
+
+    @app.post(f"{API}/cookies/delete", include_in_schema=False)
+    @guarded
+    def cookies_delete(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        actions = downloads()
+        return cookie_answer(actions, actions.delete_cookies(str(body.get("domain") or ""))[0])
+
+    @app.post(f"{API}/enhance", include_in_schema=False)
+    @guarded
+    def enhance(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        if not services.enhance or "gallery" not in JOBS.callbacks:
+            raise H3Error("Enhancing needs the GPU. Open Media in Studio.")
+        mode = pages.mode_of(str(body.get("mode")))
+        if mode == "Audio":
+            raise H3Error("Audio gallery outputs are available for playback and download.")
+        requested = body.get("paths", [str(body.get("path") or "")])
+        if not isinstance(requested, list) or not requested or not all(isinstance(path, str) for path in requested):
+            raise H3Error("Select files of the same media type to enhance.")
+        method = str(body.get("method") or "")
+        allowed = IMAGE_METHODS if mode == "Image" else tuple(catalog.POSTPROCESS_OPTIONS)
+        if method not in allowed:
+            raise H3Error("Choose an enhancement method.")
+        raw_seed = body.get("seed", -1)
+        try:
+            if method == LAYER_DECOMPOSITION and type(raw_seed) not in (int, str):
+                raise ValueError
+            seed = int(raw_seed)
+        except (TypeError, ValueError) as exc:
+            raise H3Error("Seed must be a whole number.") from exc
+        prompt_value = str(body.get("prompt") or "")
+        if method == LAYER_DECOMPOSITION:
+            count = body.get("layer_count", DEFAULT_LAYERS)
+            plan = body.get("layer_plan", "")
+            layer_prompt(count, plan)
+            if not -1 <= seed < 2**63:
+                raise H3Error("Choose a seed from -1 through 9223372036854775807.")
+            prompt_value = json.dumps({"count": count, "plan": plan})
+        if method in catalog.KANDINSKY_IMAGESR_OPTIONS:
+            try:
+                creativity = int(body.get("creativity", catalog.KANDINSKY_IMAGESR_DEFAULT_CREATIVITY))
+            except (TypeError, ValueError) as exc:
+                raise H3Error("Creativity must be a whole number from 0 to 8.") from exc
+            if not 0 <= creativity <= 8:
+                raise H3Error("Creativity must be between 0 and 8.")
+            prompt_value = str(creativity)
+        if method == UNLIMITED_SVG:
+            temperature = validate_unlimited_svg_temperature(
+                body.get("temperature", catalog.UNLIMITED_SVG_DEFAULT_TEMPERATURE)
+            )
+            prompt_value = f"{temperature:g}"
+        settings = [method, seed,
+                  choice(body.get("seedvr2_model"), models.SEEDVR2_MODEL_CHOICES, "SeedVR2 model",
+                         services.seedvr2_default or models.DEFAULT_SEEDVR2_MODEL),
+                  choice(body.get("ltx_model"), models.LTX25_MODEL_CHOICES, "finishing LTX model",
+                         models.DEFAULT_LTX25_MODEL),
+                  prompt_value, bool(body.get("force_offload")),
+                  choice(body.get("resolution"), catalog.UPSCALE_RESOLUTION_PRESETS, "target resolution",
+                         catalog.DEFAULT_UPSCALE_RESOLUTION)]
+        if services.h3_values is not None:
+            from h3_app.refinement import H3_REFINEMENT_FIELDS
+
+            h3 = services.h3_values(owner)
+            settings.extend(h3.get(name) for name in H3_REFINEMENT_FIELDS)
+        session = session_of(request, owner)
+
+        def process(run: MediaRun, path: str, prefix: str = "") -> tuple[str | None, str]:
+            if run.stop_requested.is_set():
+                raise JobCancelled()
+            job = JOBS.accept(owner, "gallery", [mode, path, *settings],
+                              callback=JOBS.callbacks["gallery"], key=uuid.uuid4().hex,
+                              media_indices=(1,), output_indices=(3, 4))
+            with enhancements.lock:
+                run.job_id = job.id
+                if run.stop_requested.is_set():
+                    job.cancelled.set()
+            result, detail = None, "The job produced no output."
+            try:
+                for update in execute_accepted(job.id, session):
+                    status = update[-1] if update else None
+                    if isinstance(status, str) and status:
+                        detail = plain(status)
+                        run.status = prefix + detail
+                    selected = update[7] if len(update) > 7 else None
+                    if isinstance(selected, str) and selected and selected != path:
+                        result = selected
+                    run.revision += 1
+            finally:
+                with enhancements.lock:
+                    run.job_id = None
+            return result, job.error or detail
+
+        def work(run: MediaRun):
+            if not run.batch_paths:
+                run.result, detail = process(run, paths[0])
+                if method in (LAYER_DECOMPOSITION, UNLIMITED_SVG) and run.result is None:
+                    raise H3Error(detail)
+                return
+
+            completed = 0
+            failures = []
+            interrupted = False
+            for number, path in enumerate(paths, 1):
+                name = Path(path).name
+                prefix = f"{number} of {len(paths)} · {name} · "
+                try:
+                    run.status = prefix + "Waiting for processing…"
+                    run.revision += 1
+                    result, detail = process(run, path, prefix)
+                except JobCancelled:
+                    interrupted = True
+                    break
+                except Exception as exc:
+                    result, detail = None, str(exc)
+                if result:
+                    completed += 1
+                else:
+                    failures.append(f"{name} — {detail}")
+            summary = "Batch interrupted." if interrupted else "Batch finished."
+            run.status = f"{summary} {completed} of {len(paths)} completed."
+            if failures:
+                run.status += f" {len(failures)} failed. " + " ".join(failures)
+
+        with enhancements.lock:
+            paths = tuple(dict.fromkeys(str(pages.managed(path, mode).resolve()) for path in requested))
+            batch = paths if len(paths) > 1 else ()
+            status = f"Preparing {len(paths)} items…" if batch else "Waiting for the GPU…"
+            return start(owner, ENHANCE, work, status, mode, batch_paths=batch)
+
+    @app.post(f"{API}/enhance/stop", include_in_schema=False)
+    @guarded
+    def enhance_stop(request: Request):
+        owner = owner_of(request)
+        with enhancements.lock:
+            run = enhancements.active(owner, ENHANCE)
+            if run and run.batch_paths:
+                run.stop_requested.set()
+                job_id = run.job_id
+            else:
+                job_id = None
+        if run and run.batch_paths:
+            if job_id and services.interrupt is not None:
+                services.interrupt(session_of(request, owner), family="gallery", job_id=job_id)
+            return {"message": "Batch interruption requested.", "runs": run_payloads(owner)}
+        message = interrupt_active_run(
+            request, run, "gallery", services.interrupt,
+            starting="The enhancement is still starting. Try again in a moment.",
+            session=session_of(request, owner),
+        )
+        return {"message": plain(message), "runs": run_payloads(owner)}
+
+    @app.get(f"{API}/run", include_in_schema=False)
+    @guarded
+    def read_runs(request: Request):
+        return {"runs": run_payloads(owner_of(request))}

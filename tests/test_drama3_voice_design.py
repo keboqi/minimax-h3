@@ -242,14 +242,15 @@ class ResidentAudioToolsTests(unittest.TestCase):
             patcher = patch.object(audio_tools, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
-        for name in ("persist_caches", "release_all"):
-            patcher = patch(f"h3_app.drama3.serving.server.{name}")
+        for name, target in (("persist_caches", "h3_app.gpu_runtime.persist_caches"),
+                             ("release_all", "h3_app.drama3.serving.server.release_all")):
+            patcher = patch(target)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 
     def gpu(self, *free_mib):
         values = iter(free_mib)
-        return patch("h3_app.drama3.serving.server.gpu_memory",
+        return patch("h3_app.gpu_runtime.gpu_memory",
                      side_effect=lambda: (next(values), 98304.0, ""))
 
     def test_one_worker_serves_both_models_without_freeing_a_roomy_gpu(self):

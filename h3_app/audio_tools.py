@@ -60,7 +60,7 @@ def ensure_weights(model: str, runtime, python: Path, log: Path, *, hf_token: st
         env[key] = "0"
     worker_env.run_process([str(python), str(WORKER), "download", model, str(models)], log,
                            timeout=runtime.generation_timeout, env=env, label=f"{LABEL} download")
-    from h3_app.drama3.serving.server import persist_caches
+    from h3_app.gpu_runtime import persist_caches
 
     persist_caches()  # Commit the downloaded weights when running on Modal's volume.
 
@@ -99,19 +99,9 @@ def _make_room(model: str, free_gpu, *, evict: bool = True) -> bool:
 
     Without ``evict``, SGLang-Omni stays loaded and False reports that the GPU still lacks room.
     """
-    from h3_app.drama3.serving.server import gpu_memory, release_all
+    from h3_app.gpu_runtime import make_vram_room
 
-    needed = LOAD_HEADROOM_MIB[model]
-    memory = gpu_memory()
-    if memory is None or memory[0] >= needed:
-        return True
-    free_gpu()
-    memory = gpu_memory()
-    if memory is not None and memory[0] < needed:
-        if not evict:
-            return False
-        release_all()
-    return True
+    return make_vram_room(LOAD_HEADROOM_MIB[model], free_gpu, evict_servers=evict)
 
 
 def _worker_for(model: str, runtime, *, free_gpu, hf_token: str | None, evict: bool = True):
@@ -142,7 +132,7 @@ def run(model: str, payload: dict, runtime, *, free_gpu, hf_token: str | None = 
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
     from h3_app.jobs import JOBS
-    from h3_app.drama3.serving.server import persist_caches
+    from h3_app.gpu_runtime import persist_caches
 
     JOBS.add_gpu_claim_hook(release_for_job)
     with _SLOT.lock:

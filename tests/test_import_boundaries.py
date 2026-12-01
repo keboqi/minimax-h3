@@ -90,9 +90,30 @@ def peer_page_imports():
     return sorted(set(found))
 
 
+def app_to_ui_imports():
+    """(importer, target_module) where h3_app reaches upward into h3_ui."""
+    found = []
+    for path in sorted((ROOT / "h3_app").rglob("*.py")):
+        module = module_name(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                source = resolve(module, path, node)
+                if source == "h3_ui" or source.startswith("h3_ui."):
+                    found.append((module, source))
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "h3_ui" or alias.name.startswith("h3_ui."):
+                        found.append((module, alias.name))
+    return sorted(set(found))
+
+
 class ImportBoundaryTests(unittest.TestCase):
     def test_no_private_names_cross_feature_boundaries(self):
         self.assertEqual(private_imports(), [])
+
+    def test_h3_app_never_imports_h3_ui(self):
+        self.assertEqual(app_to_ui_imports(), [])
 
     def test_standalone_pages_use_shared_page_infrastructure(self):
         self.assertEqual(peer_page_imports(), [])

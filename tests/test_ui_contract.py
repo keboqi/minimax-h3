@@ -637,6 +637,7 @@ class UiContractTests(unittest.TestCase):
             *_catalog.RELAYVSR_OPTIONS,
             *_catalog.KANDINSKY_IMAGESR_OPTIONS,
             _catalog.LTX25_CQ_IMAGE_ENHANCER,
+            _catalog.UNLIMITED_SVG,
         ])
         self.assertTrue(updates[9]["visible"])
         updates = self.demo.fns[dependency["id"]].fn("Video", filters.copy(), 48, None, mode_event)
@@ -2045,6 +2046,7 @@ class UiContractTests(unittest.TestCase):
                 *_catalog.RELAYVSR_OPTIONS,
                 *_catalog.KANDINSKY_IMAGESR_OPTIONS,
                 _catalog.LTX25_CQ_IMAGE_ENHANCER,
+                _catalog.UNLIMITED_SVG,
             ])
             inventory.reset_mock()
             filtered = event.fn(

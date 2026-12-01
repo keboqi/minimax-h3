@@ -22,7 +22,7 @@ from h3_app.catalog import (
     DEFAULT_PROMPT_WRITER_BACKEND,
     GEMINI_PROMPT_MODELS,
 )
-from h3_app.drama3.phonemes import strip_notes
+from h3_app.audio.phonemes import strip_notes
 from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
 from h3_app.jobs import CURRENT_JOB
 from h3_app.llm import gemma, repair_json, strip_code_fence

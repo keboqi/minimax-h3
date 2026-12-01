@@ -158,13 +158,16 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
 _REFERENCE_DIGESTS: dict[tuple[str, int, int], str] = {}
 
 
-def _reference_digest(source: Path) -> str:
+def reference_digest(source: Path) -> str:
     stat = source.stat()
     key = (str(source.resolve()), stat.st_size, stat.st_mtime_ns)
     digest = _REFERENCE_DIGESTS.get(key)
     if digest is None:
         digest = _REFERENCE_DIGESTS[key] = hashlib.sha256(source.read_bytes()).hexdigest()[:24]
     return digest
+
+
+_reference_digest = reference_digest
 
 
 def stage_reference(path: str, media_dir: Path) -> Path:

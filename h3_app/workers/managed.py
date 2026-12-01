@@ -1,0 +1,154 @@
+"""Declarative single-bundle isolated resident GPU worker manager."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import time
+from typing import Callable
+
+from h3_app import gpu_runtime
+from h3_app.errors import H3Error
+from h3_app.workers import env as worker_env
+from h3_app.workers.resident import RequestFailed, ResidentWorker as BaseResidentWorker, WorkerSlot
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+
+
+@dataclass(frozen=True)
+class SingleBundleWorkerSpec:
+    family: str
+    name: str
+    label: str
+    worker_script: Path
+    venv_env_var: str
+    default_venv_dirname: str
+    log_env_var: str
+    default_log_dirname: str
+    load_headroom_mib: float
+    ready_marker: str
+    fingerprint: Callable[[], str]
+    install_commands: Callable
+    weights_ready: Callable[[Path], bool]
+    setup_timeout: int = 1800
+
+
+class SingleBundleWorker:
+    """Lifecycle manager for an isolated-venv offline GPU worker with one weight bundle."""
+
+    def __init__(self, spec: SingleBundleWorkerSpec, *, worker_cls: type[BaseResidentWorker] | None = None):
+        self.spec = spec
+        self.slot = WorkerSlot()
+        if worker_cls is None:
+            label = spec.label
+            script = spec.worker_script
+
+            class _BoundWorker(BaseResidentWorker):
+                def __init__(self, python: Path, models: Path, log: Path):
+                    super().__init__(
+                        python,
+                        script,
+                        models,
+                        log,
+                        label=label,
+                        env={"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+                    )
+
+            self.worker_cls = _BoundWorker
+        else:
+            self.worker_cls = worker_cls
+
+    def log_dir(self, runtime) -> Path:
+        path = Path(os.getenv(self.spec.log_env_var) or runtime.output_dir / self.spec.default_log_dirname)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def models_dir(runtime) -> Path:
+        return (runtime.comfy_dir / "models").resolve()
+
+    def prepare(self, runtime, log: Path) -> Path:
+        venv = Path(
+            os.getenv(self.spec.venv_env_var)
+            or runtime.script_dir / "h3" / self.spec.default_venv_dirname
+        )
+        return worker_env.prepare_venv(
+            venv,
+            log,
+            name=self.spec.name,
+            label=self.spec.label,
+            fingerprint=self.spec.fingerprint(),
+            ready_marker=self.spec.ready_marker,
+            install_commands=self.spec.install_commands,
+            timeout=self.spec.setup_timeout,
+        )
+
+    def ensure_weights(self, runtime, python: Path, log: Path, *, hf_token: str | None = None) -> bool:
+        """Download once, online; the resident worker itself never touches the Hub."""
+        models = self.models_dir(runtime)
+        if self.spec.weights_ready(models):
+            return False
+        env = {"HF_XET_HIGH_PERFORMANCE": "1", **({"HF_TOKEN": hf_token} if hf_token else {})}
+        for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+            env[key] = "0"
+        worker_env.run_process(
+            [str(python), str(self.spec.worker_script), "download", str(models)],
+            log,
+            timeout=runtime.generation_timeout,
+            env=env,
+            label=f"{self.spec.label} download",
+        )
+        gpu_runtime.persist_caches()
+        return True
+
+    def stop(self) -> bool:
+        return self.slot.stop()
+
+    def loaded_models(self) -> set[str]:
+        with self.slot.lock:
+            worker = self.slot.running()
+            return set(worker.loaded) if worker is not None else set()
+
+    def make_room(self, free_gpu) -> None:
+        gpu_runtime.make_vram_room(self.spec.load_headroom_mib, free_gpu)
+
+    def run_request(
+        self,
+        payload: dict,
+        *,
+        runtime,
+        free_gpu,
+        release_hook: Callable[[str], None],
+        force_offload: bool = False,
+        hf_token: str | None = None,
+    ) -> dict:
+        if is_cpu_only():
+            raise H3Error(CPU_ONLY_MESSAGE)
+        from h3_app.jobs import JOBS
+
+        JOBS.add_gpu_claim_hook(release_hook)
+        with self.slot.lock:
+            logs = self.log_dir(runtime)
+            worker = self.slot.running()
+            if worker is None:
+                setup_log = logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log"
+                python = self.prepare(runtime, setup_log)
+                self.ensure_weights(runtime, python, setup_log, hf_token=hf_token)
+                self.slot.stop()
+                if force_offload:
+                    free_gpu()
+                self.make_room(free_gpu)
+                self.slot.worker = self.worker_cls(
+                    python,
+                    self.models_dir(runtime),
+                    logs / f"worker_{time.strftime('%Y%m%d-%H%M%S')}.log",
+                )
+                worker = self.slot.worker
+            elif force_offload:
+                free_gpu()
+            reply = self.slot.request(worker, payload, runtime.generation_timeout)
+        gpu_runtime.persist_caches()
+        return reply
+
+
+__all__ = ["RequestFailed", "SingleBundleWorker", "SingleBundleWorkerSpec"]

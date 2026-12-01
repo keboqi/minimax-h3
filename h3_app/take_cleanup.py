@@ -168,7 +168,7 @@ def _derive_legacy_dubbing_take_keys(
     from h3_app.drama3.results import result_settings
     from h3_app.drama3.serving import generate as d3_generate, takes as take_store
     from h3_app.drama3.serving.speech import LineSpeaker
-    from h3_app.drama3.speakers import load_speaker
+    from h3_app.audio.speakers import load_speaker
     from h3_app.dubbing import session as dub_sessions, voices as dub_voices
 
     segments = sess_data.get("segments")
@@ -192,7 +192,7 @@ def _derive_legacy_dubbing_take_keys(
                 return None
             cached = digest_cache.get(resolved)
             if cached is None:
-                cached = digest_cache[resolved] = d3_generate._reference_digest(resolved)
+                cached = digest_cache[resolved] = d3_generate.reference_digest(resolved)
             return cached
         except OSError:
             return None
@@ -245,7 +245,7 @@ def _derive_legacy_dubbing_take_keys(
             try:
                 best_clean = dub_voices.nearest_clean(segments, idx, clean_set)
                 if best_clean is not None:
-                    trimmed_seg, trimmed_txt = dub_voices._trimmed(sess_obj, segments[best_clean])
+                    trimmed_seg, trimmed_txt = dub_voices.trim_reference_segment(sess_obj, segments[best_clean])
                     add_clip(segment_clip(trimmed_seg), trimmed_txt)
             except Exception:
                 pass
@@ -459,7 +459,7 @@ def _prune_soundstage_stills(
     output_dir: Path,
 ) -> tuple[int, int]:
     """Delete unreferenced stills images, effect masks/depth caches, and superseded plan dirs."""
-    from h3_ui.drama3 import visuals
+    from h3_app.drama3 import visuals
 
     removed_files = 0
     freed_bytes = 0
@@ -536,7 +536,7 @@ def _prune_soundstage_stills(
 
 def _prune_soundstage_music_mixes(store, runtime) -> tuple[int, int]:
     """Delete cached background-music mixes not referenced by any Soundstage project."""
-    from h3_ui.drama3.page_music import applied_music, desired_music, music_mix_id
+    from h3_app.drama3.music_state import applied_music, desired_music, music_mix_id
 
     music_mixes_dir = Path(runtime.output_dir) / "h3" / ".soundstage" / "music-mixes"
     if not music_mixes_dir.is_dir() or music_mixes_dir.is_symlink():

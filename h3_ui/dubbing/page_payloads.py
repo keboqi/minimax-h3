@@ -1,0 +1,282 @@
+"""Constants, run records, and JSON payload builders for the Dubbing standalone page."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+from html import unescape
+import json
+from pathlib import Path
+import time
+from typing import Any
+from urllib.parse import quote
+
+from h3_app.catalog import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
+from h3_app.dubbing import pipeline, review_checks, session as sessions
+from h3_app.dubbing.lip_sync import (
+    REPORT_FILE,
+    TAKE_ORIGINAL,
+    load_lip_sync_plan,
+    load_lip_sync_takes,
+    load_manual_overrides,
+)
+from h3_app.dubbing.results import TRACKS, load_player, load_result, player_folder
+from h3_app.dubbing.tools import FAMILY_ANALYZE, FAMILY_DUB, FAMILY_LINES, FAMILY_WORDS
+
+from ..page_routes import SKIP, PageRun, value
+from . import presenters
+from .handlers import DubbingHandlers
+
+STATIC = Path(__file__).with_name("page")
+STATIC_TYPES = {name: "application/javascript"
+                for name in ("app.js", "api.js", "source.js", "review.js", "dub.js", "lipsync.js", "lipsync_model.js", "lipsync_views.js", "result.js", "ui.js", "batch.js")}
+ROUTE = "/dubbing"
+API = f"{ROUTE}/api"
+UPLOAD_SUFFIXES = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS | {".m4v"}
+DEFAULT_SEPARATOR = "Balanced (BS-Roformer)"
+UPLOAD_DAYS = 14
+# Never kept with a project: API keys. Edited lines and speaker voices live in the session itself.
+PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipeline", "moss_backend", "moss_model",
+                "translate", "translator",
+                "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
+                "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
+                "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
+                "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings")
+TRANSCRIPTIONS = (
+    (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
+    (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
+    (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
+    (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),
+    (pipeline.PIPELINE_MANUAL, "Gemini by hand", "Paste a chat model's reply. No key."),
+)
+TIMINGS = (
+    (pipeline.TIMING_SMART, "Smart timing", "Uses nearby silence and shorter pauses before speeding up."),
+    (pipeline.TIMING_MATCH, "Match the original", "Starts and ends with each line. Best for lip-sync."),
+    (pipeline.TIMING_NATURAL, "Natural pace", "Keeps each take's own pace; long takes may overlap."),
+)
+ANALYZE, LINES, DUB, WORDS, EXPORT, AUTO = "analyze", "lines", "dub", "words", "export", "auto"
+LIP_SYNC, LIP_SYNC_DETECT = "lip-sync", "lip-sync-detect"
+FAMILIES = {ANALYZE: FAMILY_ANALYZE, LINES: FAMILY_LINES, DUB: FAMILY_DUB, WORDS: FAMILY_WORDS,
+            LIP_SYNC: "dubbing_lip_sync", LIP_SYNC_DETECT: "dubbing_lip_sync_detect"}
+BUSY = {ANALYZE: "An analysis is already running.", LINES: "A line action is already running.",
+        DUB: "This session is already dubbing.", WORDS: "Words are already being aligned.",
+        EXPORT: "An export is already running.", AUTO: "Auto mode is already running.",
+        LIP_SYNC: "This project is already running lip sync.",
+        LIP_SYNC_DETECT: "Face and speaker detection is already running."}
+# Analysis has no session until it finishes: one runs per browser at a time.
+SOURCE_KEY = "source"
+STUDIO_ONLY = "Open this project in Studio to {} on the GPU."
+
+
+@dataclass
+class DubRun(PageRun):
+    """A step of the page: what it is doing, and what it left for the page to fetch."""
+
+    task: str = ""
+    session: str | None = None
+    step: str | None = None
+    audio: bytes | None = None
+    file: str | None = None
+    batch: bool = False
+    dub_video: str | None = None
+    shot_progress: dict[str, dict[str, str]] | None = None
+
+    def public(self, scene_id=None) -> dict[str, Any]:
+        return {**super().public(scene_id), "task": self.task, "session": self.session, "step": self.step,
+                "audio": self.audio is not None, "file": Path(self.file).name if self.file else None,
+                "batch": self.batch, "dub_video": self.dub_video, "shot_progress": self.shot_progress}
+
+
+def _plain(text: str) -> str:
+    return unescape(str(text or ""))
+
+
+def _error(status) -> str | None:
+    """A handler's status line when it says nothing was done."""
+    text = status if isinstance(status, str) else ""
+    for prefix in ("**Error:**", "**Not saved:**", "**Not shared:**", "**Not deleted:**"):
+        if text.startswith(prefix):
+            return text[len(prefix):].strip()
+    return None
+
+
+def _status(status) -> str:
+    text = value(status)
+    return "" if text is SKIP or not isinstance(text, str) else text
+
+
+@lru_cache(maxsize=128)
+def _source_duration(source: Path, _size: int, _modified: int, _changed: int) -> float:
+    from h3_app.media_tools import probe_audio_seconds
+
+    duration = probe_audio_seconds(source)
+    if duration is None:
+        raise ValueError("Source duration unavailable.")
+    return duration
+
+
+def source_info(path) -> dict | None:
+    """The picked file: its name, kind, size and length."""
+    if not path:
+        return None
+    source = Path(path)
+    info = {"path": str(source), "name": source.name, "kind": "Video" if pipeline.is_video(source) else "Audio",
+            "size": None, "seconds": None}
+    try:
+        stat = source.stat()
+    except OSError:
+        return info
+    info["size"] = stat.st_size
+    try:
+        info["seconds"] = _source_duration(source, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    except Exception:
+        pass
+    return info
+
+
+def lines_payload(session: sessions.Session) -> dict:
+    """The board's lines with their flags, as plain text for the page to show."""
+    board = presenters.board_value(session)
+    for item, line in zip(board["lines"], session.segments):
+        item.update(source=line["source"], translation=line["translation"], speakerId=line["speaker"],
+                    label=presenters.speaker_label(line["speaker"]), problem=_plain(item["problem"]),
+                    check=_plain(item["check"]),
+                    timing=_plain(item["timing"]), fit=presenters.fit_note(line),
+                    edited=not pipeline.unchanged(line))
+    for speaker in board["speakers"]:
+        speaker["label"] = _plain(speaker["label"])
+    board.pop("summary", None)
+    return board
+
+
+def readiness_payload(session: sessions.Session) -> dict:
+    lines = session.segments
+    return {
+        "voiced": sum(bool(s["translation"]) and s.get("dub", True) for s in lines),
+        "kept": sum(not s.get("dub", True) for s in lines),
+        "untranslated": sum(not s["translation"] and s.get("dub", True) for s in lines),
+        "speakers": len({s["speaker"] for s in lines}),
+        "failed": sorted(pipeline.take_problems(session)),
+        "rushed": sorted(pipeline.timing_problems(session)),
+        "long": pipeline.long_lines(lines),
+        "issues": presenters.translation_flags(session),
+    }
+
+
+def _version(path) -> str:
+    try:
+        return str(Path(path).stat().st_mtime_ns)
+    except OSError:
+        return "0"
+
+
+def _result_player_html(session_id, output, player) -> str:
+    if player is None:
+        return ""
+    from . import page as _page
+
+    urls = {getattr(player, track): f"{API}/track?session={session_id}&name={track}&v={_version(getattr(player, track))}"
+            for track in TRACKS if getattr(player, track)}
+    return _page.player_html(player, key=Path(output).stem, url=urls.__getitem__)
+
+
+def _lip_sync_payload(sid: str, output_path: str, video: Path | None, out: Path | None) -> dict | None:
+    """Lip-sync availability, latest output, and any uncertain shots for optional review."""
+    if video is None and out is None:
+        return None
+    folder = player_folder(output_path)
+    ready = video is not None and (folder / "alignment.json").is_file() and (folder / "alignment.npz").is_file()
+    output = None
+    if out is not None:
+        ver = _version(out)
+        output = {
+            "name": out.name,
+            "size": out.stat().st_size,
+            "url": f"{API}/output?session={sid}&name={quote(out.name)}&v={ver}",
+            "inline_url": f"{API}/output?session={sid}&name={quote(out.name)}&inline=true&v={ver}",
+        }
+    report = None
+    report_path = folder / REPORT_FILE
+    if report_path.is_file():
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = None
+    return {
+        "video": video.name if video else None,
+        "video_version": _version(video) if video else None,
+        "ready": ready,
+        "output": output,
+        "report": {
+            "total_windows": report.get("total_windows", 0),
+            "cached_windows": report.get("cached_windows", 0),
+            "rendered_windows": report.get("rendered_windows", 0),
+            "skipped_windows": report.get("skipped_windows", 0),
+            "failed_windows": list(report.get("failed_windows") or ()),
+            "uncertain_count": report.get("uncertain_count", 0),
+            "backend": report.get("backend", "none"),
+            "engine": report.get("engine", "h3"),
+        } if isinstance(report, dict) else None,
+    }
+
+
+def result_payload(session: sessions.Session, *, include_player: bool = True) -> dict | None:
+    """The latest finished dub: its player, files and what can still be done to it."""
+    from h3_app.provenance import read_snapshot
+
+    output = session.data.get("last_output")
+    result = load_result(output) if output else None
+    if result is None:
+        return None
+    sid = session.id
+    files = []
+    for kind, path in (("video", result.video), ("audio", result.audio),
+                       *(("subtitles", path) for path in result.subtitles)):
+        if path is None:
+            continue
+        files.append({"kind": kind, "name": path.name, "size": path.stat().st_size,
+                      "label": "Original subtitles" if path.name.endswith(".original.srt") else
+                      {"video": "Dubbed video", "audio": "Dub mix", "subtitles": "Subtitles"}[kind],
+                      "url": f"{API}/output?session={sid}&name={quote(path.name)}&v={_version(path)}"})
+    player = result.player
+    html = _result_player_html(sid, output, player) if include_player or player is None else None
+    cues, timed, failed = 0, 0, []
+    if player is not None:
+        cues = len(player.lines)
+        timed = sum(bool(cue.get("translation_words")) for cue in player.lines)
+        failed = [cue.get("line_number") for cue in player.lines if cue.get("take_problem")]
+    snapshot = read_snapshot(result.audio or result.video or result.lip_sync) or {}
+    settings = snapshot.get("settings") or {}
+    latest_file = Path(output) if Path(output).is_file() else result.lip_sync
+    return {"html": html, "files": files, "label": getattr(player, "target_language", "") or "",
+            "when": time.strftime("%b %d, %H:%M", time.localtime(latest_file.stat().st_mtime)) if latest_file else "",
+            "duration": getattr(player, "duration", 0.0), "separated": getattr(player, "music", None) is not None,
+            "word_timing": bool(getattr(player, "word_timing", False)), "cues": cues, "timed": timed,
+            "failed": failed, "export": bool(result.video and result.translated_subtitles),
+            "lip_sync": _lip_sync_payload(sid, output, result.video, result.lip_sync),
+            "has_video_player": bool(player and player.video),
+            "settings": {key: settings.get(key) for key in ("timing", "preset", "voice_mode", "word_timing")}}
+
+
+def plan_steps(handlers: DubbingHandlers, body: dict) -> list[dict]:
+    """The analysis steps for these settings, as the Analyze card lists them."""
+    target = str(body.get("target_language") or "").strip()
+    same = target == pipeline.SAME_LANGUAGE
+    translate = bool(body.get("translate", True))
+    steps = handlers._plan_steps(bool(body.get("separate", True)), body.get("separator_model") or DEFAULT_SEPARATOR,
+                                 bool(body.get("reuse", True)), body.get("pipeline") or pipeline.PIPELINE_LOCAL,
+                                 translate and not same, body.get("translator") or pipeline.TRANSLATOR_HYMT, target)
+    if same:
+        rewriter = "Gemini" if body.get("translator") == pipeline.TRANSLATOR_GEMINI else "Hy-MT2 (experimental)"
+        steps.append((presenters.TRANSLATION,
+                      f"Rewrite for {body.get('rewrite_style') or pipeline.DEFAULT_REWRITE_STYLE}"
+                      if body.get("rewrite") else "Copy the lines as said",
+                      rewriter if body.get("rewrite") else "No translation"))
+    return [{"key": key, "title": title, "detail": detail} for key, title, detail in steps]
+
+
+def _step(status: str) -> str | None:
+    text = status.lower()
+    if "rewrit" in text or "copying the lines" in text:
+        return presenters.TRANSLATION
+    return presenters.step_for_status(status)
