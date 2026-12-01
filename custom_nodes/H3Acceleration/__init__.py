@@ -2473,7 +2473,6 @@ H3_VIDEO_FPS = 24
 H3_AUDIO_HZ = 40
 H3_CONTINUATION_FRAMES = (22, 39, 56)
 H3_AUDIO_TAIL_PAD_TICKS = 10  # 250 ms > MiniMaxH3AudioVAE.Encoder's ~210 ms non-causal right lookahead.
-H3_AUDIO_EOF_SILENCE_MAX_SAMPLES = 3200  # <= 100 ms at 32 kHz for muxer/apad EOF silence slivers.
 H3_ENCODED_VIDEO_TAIL_FEATHER = (16.0 / 256.0, 32.0 / 256.0)
 
 
@@ -2707,7 +2706,8 @@ def _h3_right_pad_1d(wave, pad):
     if remaining <= 0:
         return wave
     length = wave.shape[-1]
-    if length == 0 or float(wave.abs().amax().item()) < 1e-6:
+    tail_window = wave[:, max(0, length - 160):length]
+    if length == 0 or float(wave.abs().amax().item()) < 1e-6 or float(tail_window.abs().amax().item()) < 1e-4:
         return F.pad(wave, (0, remaining))
     if length < 640:
         out = wave
@@ -2785,36 +2785,25 @@ def h3_tail_wave(audio, total_frames, frames, ticks):
 def h3_prepare_tail_wave_for_vae(wave, pad_ticks=H3_AUDIO_TAIL_PAD_TICKS):
     """Prepare a stereo 32 kHz tail waveform for ``MiniMaxH3AudioVAE.encode``.
 
-    - Heals short trailing muxer/apad EOF silence slivers (<= 100 ms after active sound).
+    - Preserves all in-clip samples (including intentional rests) inside ``wave``.
     - Matches ``VAEDecodeAudio``'s ``std * 5 >= 1`` ceiling on normalized waveforms so loud
       uploaded clips match H3's generative audio level across the continuation point.
-    - Reflect-pads ``pad_ticks`` (250 ms) on the right so ``MiniMaxH3AudioVAE.Encoder``'s
-      symmetric dilated Conv1d stack (~210 ms right lookahead) never convolves the handoff
-      tick with dead silence, while ``pre_block``'s causal attention never reads past ``ticks``.
+    - Synthesizes ``pad_ticks`` (250 ms) of lookahead strictly after the clip ends so
+      ``MiniMaxH3AudioVAE.Encoder``'s symmetric dilated Conv1d stack (~210 ms right lookahead)
+      never convolves an active handoff tick with dead silence, while ``pre_block``'s causal
+      attention never reads past ``ticks``.
     """
     length = wave.shape[-1]
     pad_samples = max(0, int(pad_ticks) * 800)
     if length == 0:
         return F.pad(wave, (0, pad_samples))
 
-    valid = wave
-    max_heal = min(H3_AUDIO_EOF_SILENCE_MAX_SAMPLES, length // 2)
-    if max_heal > 0:
-        peak = wave.abs().amax(dim=0)
-        active = torch.nonzero(peak >= 1e-4, as_tuple=False)
-        if active.numel() > 0:
-            last_active = int(active[-1].item()) + 1
-            trailing_silence = length - last_active
-            if 0 < trailing_silence <= max_heal:
-                window = wave[:, max(0, last_active - H3_AUDIO_EOF_SILENCE_MAX_SAMPLES):last_active]
-                if window.numel() > 0 and float(window.pow(2).mean().sqrt().item()) > 5e-3:
-                    valid = wave[:, :last_active]
+    scaled = wave
+    if scaled.numel() > 1 and float(scaled.abs().amax().item()) <= 4.0:
+        scale = (torch.std(scaled) * 5.0).clamp(min=1.0)
+        scaled = scaled / scale
 
-    if valid.numel() > 1 and float(valid.abs().amax().item()) <= 4.0:
-        scale = (torch.std(valid) * 5.0).clamp(min=1.0)
-        valid = valid / scale
-
-    return _h3_right_pad_1d(valid, (length - valid.shape[-1]) + pad_samples)
+    return _h3_right_pad_1d(scaled, pad_samples)
 
 
 class H3EncodeAVTail:

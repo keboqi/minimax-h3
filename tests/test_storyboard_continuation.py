@@ -16,7 +16,7 @@ import torch
 SOURCE = Path(__file__).resolve().parents[1] / "custom_nodes/H3Acceleration/__init__.py"
 NAMES = {
     "H3_FRAMES_PER_STEP", "H3_VIDEO_FPS", "H3_AUDIO_HZ", "H3_CONTINUATION_FRAMES",
-    "H3_AUDIO_TAIL_PAD_TICKS", "H3_AUDIO_EOF_SILENCE_MAX_SAMPLES", "H3_ENCODED_VIDEO_TAIL_FEATHER",
+    "H3_AUDIO_TAIL_PAD_TICKS", "H3_ENCODED_VIDEO_TAIL_FEATHER",
     "h3_latent_frame_boundaries", "h3_continuation_plan", "h3_av_streams",
     "h3_apply_continuation", "H3ContinuationPrefix", "h3_storyboard_latent_path",
     "H3SaveAVLatent", "H3LoadAVLatent",
@@ -589,18 +589,17 @@ class EncodeTailTests(unittest.TestCase):
         self.assertGreater(unpadded_err, 0.10)
         self.assertLess(padded_err, unpadded_err * 0.25)
 
-        # Heals <= 100 ms conform/apad EOF silence slivers on active audio while capping std <= 0.20.
-        loud_with_apad_gap = (continuous[:, :ticks * 800] * 3.5).clamp(-0.95, 0.95)
-        loud_with_apad_gap[:, -1600:] = 0.0  # 50 ms trailing apad silence
-        healed = self.nodes["h3_prepare_tail_wave_for_vae"](loud_with_apad_gap)
-        self.assertGreater(float(healed[:, ticks * 800 - 1600:ticks * 800].pow(2).mean().sqrt()), 0.05)
-        self.assertLessEqual(float(torch.std(healed[:, :ticks * 800])), 0.205)
+        # Caps loud tracks to std <= 0.20 while preserving intentional short rests (e.g. 50 ms and 15 ms) intact.
+        loud_with_rest = (continuous[:, :ticks * 800] * 3.5).clamp(-0.95, 0.95)
+        loud_with_rest[:, -1600:] = 0.0  # Intentional 50 ms rest after loud sound
+        prepared_rest = self.nodes["h3_prepare_tail_wave_for_vae"](loud_with_rest)
+        self.assertLessEqual(float(torch.std(prepared_rest[:, :ticks * 800])), 0.205)
+        self.assertEqual(float(prepared_rest[:, ticks * 800 - 1600:].abs().amax()), 0.0)
 
-        # Preserves intentional longer trailing silence (> 100 ms).
-        long_pause = continuous[:, :ticks * 800].clone()
-        long_pause[:, -4800:] = 0.0  # 150 ms pause
-        kept_pause = self.nodes["h3_prepare_tail_wave_for_vae"](long_pause)
-        self.assertEqual(float(kept_pause[:, ticks * 800 - 800:ticks * 800].abs().amax()), 0.0)
+        short_rest = (continuous[:, :ticks * 800] * 3.5).clamp(-0.95, 0.95)
+        short_rest[:, -480:] = 0.0  # Intentional 15 ms rest (< 25 ms WSOLA anchor window)
+        prepared_short_rest = self.nodes["h3_prepare_tail_wave_for_vae"](short_rest)
+        self.assertEqual(float(prepared_short_rest[:, ticks * 800 - 480:].abs().amax()), 0.0)
 
     def test_wave_resampling_preserves_right_boundary_energy_and_exact_sample_alignment(self):
         def fake_comfy_resample(waveform, orig_freq, new_freq):

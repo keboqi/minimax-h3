@@ -446,6 +446,28 @@ class MediaSceneServiceTests(unittest.TestCase):
         info = sb.clip.probe(source)
         self.assertEqual((info["width"], info["height"], info["seconds"], info["audio"]), (320, 192, 4.0, True))
 
+        # A video stream delayed after audio start_time reports its timeline end (1.0 + 4.0 = 5.0 s),
+        # keeping all 96 video frames through conform and cut_tail.
+        delayed = self.root / "delayed_video.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-itsoffset", "1.0", "-f", "lavfi", "-i", "testsrc=size=320x192:rate=24:duration=4.0",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=5.0",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(delayed)],
+            check=True,
+        )
+        delayed_info = sb.clip.probe(delayed)
+        self.assertEqual((delayed_info["width"], delayed_info["height"], delayed_info["seconds"], delayed_info["audio"]),
+                         (320, 192, 5.0, True))
+        conformed = sb.clip.conform(
+            delayed, self.root / "delayed_conformed.mp4", start=0.0, end=delayed_info["seconds"],
+            fit=sb.RESIZE, width=320, height=192, has_audio=True,
+        )
+        conformed_frames = sb.clip.video_frame_total(conformed)
+        self.assertEqual(conformed_frames, 96)
+        tail = sb.clip.cut_tail(conformed, self.root / "delayed_tail.mp4", frames=conformed_frames)
+        self.assertEqual(sb.clip.video_frame_total(tail), sb.TAIL_FRAMES)
+
     def test_payload_carries_the_clip_canvas_fit_and_preview_frames(self):
         source = make_video(self.root / "clip.mp4", seconds=4)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))

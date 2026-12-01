@@ -39,31 +39,41 @@ def _run_media(cmd: list[str], *, timeout: int, partial_outputs: tuple[Path, ...
         raise H3Error("FFmpeg/FFprobe isn't installed in this environment.") from exc
 
 
+def _optional_float(value: Any) -> float | None:
+    if value in (None, "", "N/A"):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def probe(path: str | Path) -> dict[str, Any]:
     """Width, height, length in seconds and whether the file has a soundtrack."""
     process = _run_media(
         ["ffprobe", "-v", "error", "-show_entries",
-         "stream=codec_type,width,height,duration:stream_side_data=rotation:format=duration", "-of", "json", str(path)],
+         "stream=codec_type,width,height,start_time,duration:stream_side_data=rotation:format=start_time,duration",
+         "-of", "json", str(path)],
         timeout=60,
     )
     try:
         data = json.loads(process.stdout or "{}")
         streams = data.get("streams") or []
+        fmt = data.get("format") or {}
         video = next(stream for stream in streams if stream.get("codec_type") == "video")
         width, height = int(video["width"]), int(video["height"])
         rotation = next((int(side.get("rotation", 0)) for side in video.get("side_data_list") or []
                          if "rotation" in side), 0)
         if abs(rotation) % 180 == 90:
             width, height = height, width
-        raw_duration = video.get("duration")
+        video_duration = _optional_float(video.get("duration"))
         seconds = 0.0
-        if raw_duration not in (None, "", "N/A"):
-            try:
-                seconds = float(raw_duration)
-            except (TypeError, ValueError):
-                seconds = 0.0
+        if video_duration is not None and video_duration > 0:
+            video_start = _optional_float(video.get("start_time")) or 0.0
+            format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
+            seconds = max(0.0, video_start - format_start) + video_duration
         if seconds <= 0:
-            seconds = float(data["format"]["duration"])
+            seconds = float(fmt["duration"])
     except (StopIteration, KeyError, TypeError, ValueError) as exc:
         raise H3Error(f"{Path(path).name} isn't a video ffmpeg can read.") from exc
     if process.returncode != 0 or width <= 0 or height <= 0 or seconds <= 0:
