@@ -1,9 +1,74 @@
 // The Script step's two views (code and visual) and the estimated timeline that follows them.
 // The timeline and the script locate each other by script line: the preview numbers every line and sound.
 import {effectTrack} from "./effects.js";
+import {normalizeSpeech} from "./jump.js";
 import {readPref, writePref} from "./layout.js";
+import {lineTakes} from "./mix.js";
 
-export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows, onEstimate = () => {}, onJumpToTimeline = () => {}}) {
+const normSoundKey = (value) => String(value || "").trim().toLowerCase();
+const normSoundSlug = (value) => normSoundKey(value).replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+const sameSpeaker = (a, b) => !a || !b || a === b;
+const speechOverlap = (a, b) => Boolean(a && b && (a === b || a.includes(b) || b.includes(a)));
+
+/** Find the ready clip URL for a parsed script sound node, or null when not ready yet. */
+export function matchReadySound(sound, projectSounds) {
+  const ready = (projectSounds || []).filter((item) => item?.ready && item?.clip);
+  if (!ready.length || !sound) return null;
+  const nameKey = normSoundKey(sound.name);
+  const nameSlug = normSoundSlug(sound.name);
+  const descKey = normSoundKey(sound.desc);
+  if (nameKey) {
+    const exact = ready.find((item) => [item.save_name, item.name, item.preset].some((cand) => normSoundKey(cand) === nameKey));
+    if (exact) return exact.clip;
+  }
+  if (nameSlug) {
+    const slug = ready.find((item) => [item.save_name, item.name, item.preset].some((cand) => normSoundSlug(cand) === nameSlug));
+    if (slug) return slug.clip;
+  }
+  if (descKey) {
+    const byDesc = ready.find((item) => normSoundKey(item.description) === descKey);
+    if (byDesc) return byDesc.clip;
+  }
+  return null;
+}
+
+/** Map 1-based script line numbers to their ready take from the latest mix result. */
+export function buildLineTakeMap(root, result, estimate) {
+  const map = new Map();
+  if (!result?.lines?.length || !result?.takes?.length) return map;
+  const takes = lineTakes(result);
+  if (estimate?.actual && estimate.lines?.length === result.lines.length) {
+    for (let i = 0; i < estimate.lines.length; i += 1) {
+      const lineNumber = estimate.lines[i]?.line;
+      if (lineNumber && takes[i] && !map.has(lineNumber)) map.set(lineNumber, takes[i]);
+    }
+    return map;
+  }
+  const parsedLines = [];
+  const walk = (node) => {
+    if (node.type === "line") parsedLines.push(node);
+    else if (node.type === "group") node.children.forEach(walk);
+  };
+  walk(root);
+  const seen = new Map();
+  for (const node of parsedLines) {
+    const targetWords = normalizeSpeech(node.text);
+    if (!targetWords) continue;
+    const occKey = `${node.speaker || ""}\u0000${targetWords}`;
+    const occurrence = seen.get(occKey) || 0;
+    seen.set(occKey, occurrence + 1);
+    const matches = result.lines.flatMap((item, index) => (
+      sameSpeaker(node.speaker, item.speaker) && speechOverlap(normalizeSpeech(item.text), targetWords) ? [index] : []
+    ));
+    const matched = matches[occurrence] ?? matches[0];
+    if (matched !== undefined && takes[matched] && !map.has(node.n)) {
+      map.set(node.n, takes[matched]);
+    }
+  }
+  return map;
+}
+
+export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows, previewAudio = null, takeUrl = null, toast = () => {}, onEstimate = () => {}, onJumpToTimeline = () => {}}) {
   const VIEW_KEY = "h3-soundstage-script-view";
   const CONTAINER = /(<\/?(?:parallel|sequential)\b[^<>]*>)/i;
   // Like the speech parser, a sound tag must open and close on one line; one split over lines is read as speech.
@@ -11,10 +76,13 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
   const PAUSE = /^<#\s*(-?\d+(?:\.\d+)?)\s*#>$/;
   const SPEAKER_TAG = /^<\|speaker:(\d+)\|>\s*/;
   const EDIT_ICON = "M4 20h4L19 9l-4-4L4 16v4z";
+  const PLAY_ICON = "M7 4v16l13-8z";
+  const PAUSE_ICON = "M6 4h4v16H6zM14 4h4v16h-4z";
   const TIMELINE_KEY = "h3-soundstage-timeline";
   let flashTimer = 0, visualTimer = 0, outlineTimer = 0, frame = 0;
   let timelineOpen = readPref(TIMELINE_KEY) === "open";
   let pickedTarget = null;
+  let playingId = null;
 
   state.scriptView = readPref(VIEW_KEY) === "visual" ? "visual" : "code";
   state.scriptLine = 1;
@@ -187,6 +255,22 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     return dots.length ? h("span", {class: "vstage", "aria-hidden": "true"}, dots) : null;
   }
 
+  function playButton({id, url, label, compact = false}) {
+    const size = compact ? 11 : 13;
+    const playing = Boolean(previewAudio && !previewAudio.paused && playingId === id);
+    return h("button", {
+      type: "button",
+      class: `vplay${compact ? " vplay-sound" : ""}${playing ? " playing" : ""}`,
+      "data-play-id": id,
+      "data-play-url": url,
+      "data-play-label": label,
+      "data-play-size": String(size),
+      "aria-pressed": String(playing),
+      "aria-label": playing ? `Pause ${label}` : `Play ${label}`,
+      title: playing ? "Pause" : "Play",
+    }, svg(playing ? PAUSE_ICON : PLAY_ICON, size, true));
+  }
+
   function soundEditButton(sound) {
     return h("button", {
       type: "button", class: "vedit vedit-sound", "data-line": sound.n,
@@ -195,30 +279,50 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     }, svg(EDIT_ICON, 13));
   }
 
-  function cueChip(sound) {
-    return h("div", {class: "vcue-wrap"},
+  function soundActions(sound, ctx) {
+    const url = ctx?.readySoundUrl?.(sound) || null;
+    const play = url ? playButton({
+      id: `sound:${sound.n}:${ctx.nextSoundId()}`,
+      url,
+      label: `sound ${sound.name}`,
+      compact: true,
+    }) : null;
+    return {hasPlay: Boolean(play), node: h("div", {class: "vactions-sound"}, soundEditButton(sound), play)};
+  }
+
+  function cueChip(sound, ctx) {
+    const actions = soundActions(sound, ctx);
+    return h("div", {class: `vcue-wrap${actions.hasPlay ? " has-play" : ""}`},
       h("button", {type: "button", class: `vcue${sound.loop ? " loop" : ""}`, "data-line": sound.n,
                    "data-sound-name": sound.name, "data-sound-loop": String(Boolean(sound.loop)),
                    title: `Line ${sound.n} · double-click to jump to timeline`},
         h("span", {class: "vcue-head"}, svg("M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7", 12),
           h("strong", {}, sound.name), h("span", {class: "vcue-meta"}, sound.meta)),
         sound.desc ? h("span", {class: "vcue-desc"}, sound.desc) : null),
-      soundEditButton(sound));
+      actions.node);
   }
 
-  function lineRow(node, tones, {note = "", cues = []} = {}) {
+  function lineRow(node, tones, {note = "", cues = [], ctx = null} = {}) {
     const tone = tones.get(node.speaker);
     // Words with the delivery cues as chips between them, as the voice will read them.
     const said = (node.parts || [{text: node.text}]).flatMap((part, index) => [
       index ? " " : null, part.cue ? h("span", {class: "vcue-inline"}, part.cue) : part.text]);
+    const url = ctx?.readyLineUrl?.(node) || null;
+    const play = url ? playButton({
+      id: `line:${node.n}`,
+      url,
+      label: `${node.speaker ? `${node.speaker}'s ` : ""}line ${node.n}`,
+    }) : null;
     return h("div", {class: "vrow", "data-row": node.n},
       h("button", {type: "button", class: "vline", "data-line": node.n, title: `Line ${node.n} · double-click to jump to timeline`},
         h("span", {class: "vspeaker", style: {color: tone ? toneColor(tone) : ""}}, node.speaker || ""),
         h("span", {class: "vtext"}, note ? h("span", {class: "vnote"}, note) : null, h("span", {class: "vsaid"}, said)),
         h("span", {class: "vtime"}, timed().length ? clock(startOf(node.n)) : "")),
-      h("button", {type: "button", class: "vedit", "data-line": node.n, "aria-label": `Edit line ${node.n} in code`,
-                   title: "Edit in code"}, svg(EDIT_ICON, 15)),
-      h("div", {class: "vcues"}, cues.map(cueChip)));
+      h("div", {class: "vactions"},
+        h("button", {type: "button", class: "vedit", "data-line": node.n, "aria-label": `Edit line ${node.n} in code`,
+                     title: "Edit in code"}, svg(EDIT_ICON, 15)),
+        play),
+      h("div", {class: "vcues"}, cues.map((cue) => cueChip(cue, ctx))));
   }
 
   function pauseRow(node) {
@@ -226,9 +330,9 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       h("span", {"aria-hidden": "true"}), `${node.seconds} s pause`, h("span", {"aria-hidden": "true"}));
   }
 
-  function soundRow(node) {
+  function soundRow(node, ctx) {
     return h("div", {class: "vrow vrow-sound", "data-row": node.n},
-      h("span", {class: "vline vline-empty"}), h("span"), h("div", {class: "vcues"}, cueChip(node)));
+      h("span", {class: "vline vline-empty"}), h("span"), h("div", {class: "vcues"}, cueChip(node, ctx)));
   }
 
   /** Lines, pauses and sounds in order; a parallel with two or more spoken branches becomes a Together block. */
@@ -236,13 +340,13 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     const out = [];
     for (const node of nodes) {
       if (node.type === "line") {
-        out.push(lineRow(node, tones, {note: ctx.note}));
+        out.push(lineRow(node, tones, {note: ctx.note, ctx}));
         ctx.note = "";
       } else if (node.type === "pause") {
         if (node.seconds > 0) out.push(pauseRow(node));
         else if (node.seconds < 0) ctx.note = `Cuts in ${Math.abs(node.seconds)} s early`;
       } else if (node.type === "sound") {
-        if (!node.loop || !ctx.inScene) out.push(soundRow(node));
+        if (!node.loop || !ctx.inScene) out.push(soundRow(node, ctx));
       } else if (node.kind === "sequential") {
         out.push(...renderNodes(node.children, tones, ctx));
       } else {
@@ -260,8 +364,8 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       // One voice with its sounds: the sounds sit beside that voice's first line.
       const rendered = renderNodes(branches.filter((child) => child.type !== "sound"), tones, ctx);
       const first = rendered.find((element) => element.classList?.contains("vrow") && !element.classList.contains("vrow-sound"));
-      if (first) first.querySelector(".vcues").append(...sounds.map(cueChip));
-      else rendered.push(...sounds.map(soundRow));
+      if (first) first.querySelector(".vcues").append(...sounds.map((sound) => cueChip(sound, ctx)));
+      else rendered.push(...sounds.map((sound) => soundRow(sound, ctx)));
       return rendered;
     }
     const lead = spoken[0];
@@ -279,7 +383,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
         svg("M8 4H5v16h3M16 4h3v16h-3", 14), `Together · ${spoken.length} voices at once`),
       h("div", {class: "vtogether-body"},
         h("div", {class: "vbranches"}, columns),
-        sounds.length ? h("div", {class: "vcues"}, sounds.map(cueChip)) : null))];
+        sounds.length ? h("div", {class: "vcues"}, sounds.map((sound) => cueChip(sound, ctx))) : null))];
   }
 
   function firstLine(node) {
@@ -294,6 +398,67 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     return `${clock(startOf(from))} – ${clock(Math.max(endOf(to), startOf(from)))}`;
   }
 
+  function syncPlayButtons() {
+    const box = $("visual-view");
+    if (!box) return;
+    const active = Boolean(previewAudio && !previewAudio.paused && playingId);
+    for (const button of box.querySelectorAll(".vplay")) {
+      const playing = active && button.dataset.playId === playingId;
+      button.classList.toggle("playing", playing);
+      button.setAttribute("aria-pressed", String(playing));
+      const label = button.dataset.playLabel || "audio";
+      button.setAttribute("aria-label", playing ? `Pause ${label}` : `Play ${label}`);
+      button.title = playing ? "Pause" : "Play";
+      if (button.dataset.playing !== String(playing)) {
+        button.dataset.playing = String(playing);
+        const size = Number(button.dataset.playSize) || 13;
+        button.replaceChildren(svg(playing ? PAUSE_ICON : PLAY_ICON, size, true));
+      }
+    }
+  }
+
+  function stopPreview({clear = false} = {}) {
+    if (!previewAudio) return;
+    previewAudio.pause();
+    if (clear) {
+      playingId = null;
+      previewAudio.removeAttribute("src");
+      delete previewAudio.dataset.playId;
+      delete previewAudio.dataset.playUrl;
+    }
+    syncPlayButtons();
+  }
+
+  function togglePlay(button) {
+    if (!previewAudio) return;
+    const id = button.dataset.playId;
+    const url = button.dataset.playUrl;
+    if (!id || !url) return;
+    if (!previewAudio.paused && playingId === id) {
+      previewAudio.pause();
+      syncPlayButtons();
+      return;
+    }
+    const same = playingId === id && previewAudio.dataset.playUrl === url;
+    if (!same) {
+      previewAudio.src = url;
+      previewAudio.dataset.playUrl = url;
+      previewAudio.dataset.playId = id;
+      playingId = id;
+    } else if (previewAudio.ended) {
+      previewAudio.currentTime = 0;
+    }
+    const playPromise = previewAudio.play();
+    syncPlayButtons();
+    if (playPromise && typeof playPromise.catch === "function") {
+      playPromise.catch((error) => {
+        if (playingId === id) playingId = null;
+        syncPlayButtons();
+        toast(`Could not play audio: ${error.message}`);
+      });
+    }
+  }
+
   function renderVisual() {
     clearTimeout(visualTimer);
     const box = $("visual-view");
@@ -306,6 +471,17 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       box.replaceChildren(h("p", {class: "visual-empty muted"}, "Nothing to show yet. Write a line in Code, or let the writer script it."));
       return;
     }
+    const lineTakesMap = buildLineTakeMap(root, state.project.result, state.estimate);
+    const projectSounds = state.project.sounds || [];
+    let soundSeq = 0;
+    const mediaCtx = {
+      nextSoundId: () => ++soundSeq,
+      readySoundUrl: (sound) => matchReadySound(sound, projectSounds),
+      readyLineUrl: (node) => {
+        const take = lineTakesMap.get(node.n);
+        return take && takeUrl ? takeUrl(take) : null;
+      },
+    };
     const scenes = parts.filter((part) => part.scene).length;
     const anySound = /<sound\b/i.test(text);
     const basic = state.project.script.script_mode !== state.boot.advanced;
@@ -318,7 +494,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       if (!part.scene) {
         const label = !scenes ? "" : index === 0 ? "Opening" : index === parts.length - 1 ? "Closing" : "Between scenes";
         out.push(h("section", {class: "vloose"}, label ? h("span", {class: "vloose-label"}, label) : null,
-          renderNodes(part.nodes, tones, {inScene: false, note: ""})));
+          renderNodes(part.nodes, tones, {...mediaCtx, inScene: false, note: ""})));
         return;
       }
       sceneNumber += 1;
@@ -334,24 +510,28 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
           h("span", {class: "spacer"}),
           range ? h("span", {class: "muted small num"}, range) : null),
         // The scene's beds run under all of it, so they sit across its top.
-        sceneBeds.length ? h("div", {class: "vbeds"}, sceneBeds.map((bed) => h("div", {class: "vbed-wrap"},
-          h("button", {
-            type: "button", class: "vbed", "data-line": bed.n,
-            "data-sound-name": bed.name, "data-sound-loop": "true",
-            title: `Line ${bed.n} · double-click to jump to timeline`,
-            "aria-label": `Bed ${bed.name}, ${bed.meta}, line ${bed.n}${bed.desc ? `: ${bed.desc}` : ""}`,
-          }, h("span", {class: "vbed-head"}, svg("M2 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0", 13), h("strong", {}, bed.name),
-               bed.meta ? h("span", {class: "vbed-meta"}, bed.meta) : null),
-             bed.desc ? h("span", {class: "vbed-desc"}, bed.desc) : null),
-          soundEditButton(bed)))) : null,
+        sceneBeds.length ? h("div", {class: "vbeds"}, sceneBeds.map((bed) => {
+          const actions = soundActions(bed, mediaCtx);
+          return h("div", {class: `vbed-wrap${actions.hasPlay ? " has-play" : ""}`},
+            h("button", {
+              type: "button", class: "vbed", "data-line": bed.n,
+              "data-sound-name": bed.name, "data-sound-loop": "true",
+              title: `Line ${bed.n} · double-click to jump to timeline`,
+              "aria-label": `Bed ${bed.name}, ${bed.meta}, line ${bed.n}${bed.desc ? `: ${bed.desc}` : ""}`,
+            }, h("span", {class: "vbed-head"}, svg("M2 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0", 13), h("strong", {}, bed.name),
+                 bed.meta ? h("span", {class: "vbed-meta"}, bed.meta) : null),
+               bed.desc ? h("span", {class: "vbed-desc"}, bed.desc) : null),
+            actions.node);
+        })) : null,
         h("div", {class: "vscene-body"},
-          h("div", {class: "vscene-rows"}, renderNodes(group.children, tones, {inScene: true, note: ""})))));
+          h("div", {class: "vscene-rows"}, renderNodes(group.children, tones, {...mediaCtx, inScene: true, note: ""})))));
     });
     // Holding the old height while the content is swapped keeps the page from jumping.
     box.style.minHeight = `${box.offsetHeight}px`;
     box.replaceChildren(...out);
     box.style.minHeight = "";
     markPicked();
+    syncPlayButtons();
     updateWindow();
   }
 
@@ -571,6 +751,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     $("visual-hint").hidden = code;
     for (const button of $("script-view").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.view === view));
     if (code) {
+      stopPreview();
       if (state.project) paintEditor();  // A hidden editor can't measure its height, so it is sized when shown.
       placeBand();
       const span = lineSpan(state.scriptLine);
@@ -753,8 +934,15 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     $("script-view").replaceChildren(...[["visual", "Visual", "M3 4h18v6H3zM3 14h12v6H3z"], ["code", "Code", "m8 7-5 5 5 5M16 7l5 5-5 5"]]
       .map(([view, label, icon]) => h("button", {type: "button", "data-view": view, "aria-pressed": String(state.scriptView === view),
                                                  onclick: () => setView(view)}, svg(icon, 15), label)));
+    if (previewAudio) {
+      for (const type of ["play", "pause", "ended", "error"]) {
+        previewAudio.addEventListener(type, syncPlayButtons);
+      }
+    }
     const visual = $("visual-view");
     visual.addEventListener("click", (event) => {
+      const play = event.target.closest(".vplay");
+      if (play) { togglePlay(play); return; }
       const edit = event.target.closest(".vedit");
       if (edit) { editLine(Number(edit.dataset.line)); return; }
       const target = event.target.closest("[data-line]");
@@ -768,7 +956,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       }
     });
     visual.addEventListener("dblclick", (event) => {
-      if (event.target.closest(".vedit")) return;
+      if (event.target.closest(".vedit, .vplay")) return;
       const target = event.target.closest("[data-line]");
       if (!target) return;
       event.preventDefault();
@@ -790,5 +978,5 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     setView(state.scriptView);
   }
 
-  return {bind, painted, renderEstimate, renderVisual, editLine, locate, locateVisual, setView, parse, sections, plain};
+  return {bind, painted, renderEstimate, renderVisual, editLine, locate, locateVisual, setView, parse, sections, plain, stopPreview, togglePlay};
 }

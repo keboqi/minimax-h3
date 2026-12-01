@@ -25,6 +25,7 @@ export function startWorkspace() {
   // The player plays the mix, or its illustrated video, which carries the same soundtrack.
   let mix = mixAudio;
   const takeAudio = $("take-audio");
+  const previewAudio = $("preview-audio");
 
   const state = {boot: null, project: null, picked: 0, filter: "all", run: null, busy: false,
                  screen: "script", saving: null, writing: false, writerResult: null,
@@ -709,14 +710,16 @@ export function startWorkspace() {
     };
     requestAnimationFrame(frame);
   }
-  const players = [mixAudio, mixVideo, takeAudio];
+  const players = [mixAudio, mixVideo, takeAudio, previewAudio].filter(Boolean);
   for (const element of players) {
     // One thing plays at a time.
     element.addEventListener("play", () => {
       for (const other of players) if (other !== element) other.pause();
-      follow();
+      if (element !== previewAudio) follow();
     });
-    for (const event of ["pause", "seeked", "loadedmetadata", "ended"]) element.addEventListener(event, sync);
+    if (element !== previewAudio) {
+      for (const event of ["pause", "seeked", "loadedmetadata", "ended"]) element.addEventListener(event, sync);
+    }
   }
 
   // -- Projects and runs -----------------------------------------------------
@@ -730,6 +733,7 @@ export function startWorkspace() {
     takeAudio.pause();
     takeAudio.removeAttribute("src");
     delete takeAudio.dataset.key;
+    scriptView.stopPreview({clear: true});
     if (result) {
       mixAudio.src = `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`, name)}`;
     } else {
@@ -824,6 +828,7 @@ export function startWorkspace() {
     state.screen = screen;
     if (location.hash !== `#${screen}`) history.replaceState(null, "", `#${screen}`);
     if (!PLAYER_SCREENS.includes(screen)) { mixAudio.pause(); mixVideo.pause(); takeAudio.pause(); }
+    if (screen !== "script") scriptView.stopPreview();
     if (screen !== "cast") flushSlots();
     // Illustrate is about the pictures: show them when there are any.
     if (screen === "illustrate" && visualSource()) state.mediaMode = "video";
@@ -1412,6 +1417,9 @@ export function startWorkspace() {
   });
   const scriptView = createScriptView({
     state, $: (...args) => $(...args), h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows,
+    previewAudio,
+    takeUrl: (take) => `${API}${named(`/take?key=${encodeURIComponent(take.key)}`)}`,
+    toast,
     onEstimate: () => layout.renderScriptOverview(state.project, state.estimate),
     onJumpToTimeline: (info) => jump.jumpToTimeline(info),
   });
