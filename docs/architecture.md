@@ -58,7 +58,8 @@ The UI describes the **next run**. Each completed output has an independent **se
 | h3_ui/ltx/page.py, h3_ui/ltx/page/ | The LTX 2.5 standalone page at `/ltx/` and its JSON API |
 | h3_ui/image/page.py, h3_ui/image/page/ | The Image standalone page at `/image/` and its JSON API across MiniMax H3, Qwen Image 2.1, FLUX 3, MOSS-Image, Fibo 2.0 and GPT Image |
 | h3_ui/song/page.py, h3_ui/song/page/ | The Song standalone page at `/song/` and its JSON API for Music 3 and YuE2 |
-| h3_ui/media/page.py, h3_ui/media/page/ | The Media library standalone page at `/media/` and its JSON API |
+| h3_ui/audio/ | The standalone Audio Studio at `/audio/`. The page owns boot, drafts, uploads and take history. Library and run route installers own their respective endpoints. Browser take selection and alignment handoff mapping live in `page/takes.js` |
+| h3_ui/media/ | The Media library at `/media/`. The page owns API registration, selection and job polling. `metadata.py` builds inspector fields, `page/compare.js` handles A/B comparison, and `page/layers.js` owns the decomposition dialog and layer editor |
 | h3_ui/image_workspace.py | Common Image view, model option placement and explicit preference components |
 | h3_ui/image_bindings.py | Common Image mode, reference actions, readiness, queue bindings and prompt review |
 | h3_ui/image_controller.py | Image draft validation and named option adapters to existing model handlers; H3 requests reuse current settings without capturing Video media |

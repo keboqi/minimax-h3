@@ -420,6 +420,16 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("<00:00:01.530><c> locked</c>", fmt_res.json()["vtt"])
             self.assertIn("00:00:01,020 --> 00:00:02,180", fmt_res.json()["srt"])
 
+            flat_res = client.post("/audio/api/align/format", json={
+                "words": [{"text": "Signal", "start": 1.0254, "end": 1.03}, {"text": " "}],
+            })
+            self.assertEqual(flat_res.status_code, 200)
+            flat_result = flat_res.json()
+            self.assertEqual(flat_result["words"], [{"text": "Signal", "start": 1.025, "end": 1.045}])
+            self.assertIn("00:00:01.025 --> 00:00:01.065\nSignal", flat_result["vtt"])
+            self.assertIn("00:00:01,025 --> 00:00:01,065", flat_result["srt"])
+            self.assertEqual(json.loads(flat_result["json"])["words"], flat_result["words"])
+
             vtt = audio_align.format_vtt([{
                 "text": "Signal locked",
                 "start": 1.0,

@@ -1,0 +1,421 @@
+"""Audio Studio generation and run lifecycle routes."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+import uuid
+
+from fastapi import Body, FastAPI, HTTPException, Request
+
+from h3_app.audio import align as audio_align
+from h3_app.audio import library as audio_library
+from h3_app.audio import music as audio_music
+from h3_app.audio import sfx as audio_sfx
+from h3_app.audio import transcribe as audio_transcribe
+from h3_app.audio import tts as audio_tts
+from h3_app.audio import voice_design as audio_vd
+from h3_app.errors import H3Error
+from h3_app.generation.requests import Drama3Request
+from h3_app.jobs import CURRENT_JOB, JOBS, Job
+
+from ..page_routes import interrupt_active_run, owner_of, session_of
+from ..page_runs import Run, guarded
+
+if TYPE_CHECKING:
+    from .page import AudioPageState
+
+
+class AudioRun(Run):
+    def __init__(self, owner: str, kind: str, *, status: str = "Waiting for the GPU…"):
+        super().__init__(owner, "audio", kind, status=status)
+        self.payload: dict[str, Any] | None = None
+
+    def public(self, scene_id=None) -> dict[str, Any]:
+        return {**super().public(scene_id), "done": self.finished_at is not None, "payload": self.payload}
+
+
+@contextmanager
+def _claim_audio_job(owner: str, family: str, run: Run):
+    """Acquire the GPU lease for an Audio Studio run, expose ``run.job_id``, and bind ``CURRENT_JOB``."""
+    job = Job(owner, family)
+    run.job_id = job.id
+    with JOBS.run(owner, family, accepted=job):
+        token = CURRENT_JOB.set(job)
+        try:
+            yield job
+        finally:
+            CURRENT_JOB.reset(token)
+
+
+def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
+    @app.post(f"{api}/tts")
+    @guarded
+    def start_tts(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "tts") is not None:
+            raise H3Error("A speech synthesis job is already running.")
+        run = AudioRun(owner, "tts", status="Queued speech synthesis…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "audio_tts", run):
+                resolved_engine = audio_tts.normalize_speech_engine(
+                    str(body.get("engine") or audio_tts.ENGINE_BREEZE_TTS2),
+                    default=audio_tts.ENGINE_BREEZE_TTS2,
+                )
+                is_qwen = resolved_engine == audio_tts.ENGINE_QWEN3_TTS
+                voice_key = "" if is_qwen else str(body.get("voice_key") or "").strip()
+                ref_path = "" if is_qwen else str(body.get("reference_path") or "").strip()
+                ref_transcript = "" if is_qwen else str(body.get("reference_transcript") or "").strip()
+                voice_label = "VoiceDesign" if is_qwen else "Preset"
+                if voice_key:
+                    preset = audio_library.load_voice(voice_key, runtime)
+                    ref_path = str(preset.audio)
+                    ref_transcript = preset.transcript
+                    voice_label = preset.name
+                elif ref_path:
+                    ref_path = str(pages.require_media(owner, ref_path))
+                    voice_label = Path(ref_path).stem[:24]
+                if ref_path and not ref_transcript:
+                    run.status = "Transcribing reference clip…"
+                    ref_transcript = audio_transcribe.transcribe_reference_clip(
+                        ref_path,
+                        runtime,
+                        free_gpu=pages.services.free_gpu,
+                        hf_token=pages.services.hf_token(),
+                        report=lambda m: setattr(run, "status", m),
+                    )
+                seed_val = int(body["seed"]) if body.get("seed") not in (None, "") else -1
+                default_temp = 1.0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.9
+                default_top_p = 0.9 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.95
+                default_top_k = 0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 50
+                guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") not in (None, "") else 2.5
+                temp_val = float(body["temperature"]) if body.get("temperature") not in (None, "") else default_temp
+                top_p_val = float(body["top_p"]) if body.get("top_p") not in (None, "") else default_top_p
+                top_k_val = int(body["top_k"]) if body.get("top_k") not in (None, "") else default_top_k
+                res = audio_tts.synthesize_single_speech(
+                    str(body.get("text") or ""),
+                    runtime,
+                    engine=resolved_engine,
+                    instructions=str(body.get("instructions") or ""),
+                    reference_audio=ref_path or None,
+                    reference_transcript=ref_transcript,
+                    language=str(body.get("language") or "Auto"),
+                    guidance_scale=guidance_val,
+                    temperature=temp_val,
+                    top_p=top_p_val,
+                    top_k=top_k_val,
+                    seed=seed_val,
+                    align_output=bool(body.get("align_output", True)),
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                    report=lambda m: setattr(run, "status", m),
+                )
+                recent = pages.record_take(
+                    owner,
+                    kind="tts",
+                    title=f"{voice_label} · Speech",
+                    meta=res.backend_label,
+                    audio_path=res.audio_path,
+                    duration_seconds=res.duration_seconds,
+                    seed=seed_val if seed_val >= 0 else None,
+                    words=res.words,
+                    draft={
+                        "engine": res.engine,
+                        "voice_key": voice_key,
+                        "instructions": str(body.get("instructions") or ""),
+                        "language": str(body.get("language") or ("Auto" if is_qwen else "en")),
+                        "text": str(body.get("text") or ""),
+                        "guidance_scale": guidance_val,
+                        "temperature": temp_val,
+                        "top_p": top_p_val,
+                        "top_k": top_k_val,
+                    },
+                )
+                run.payload = {
+                    "audio_path": str(res.audio_path),
+                    "audio_url": pages.media_url_for(res.audio_path, owner=owner),
+                    "duration_seconds": res.duration_seconds,
+                    "sample_rate": res.sample_rate,
+                    "engine": res.engine,
+                    "backend_label": res.backend_label,
+                    "spoken_text": res.spoken_text,
+                    "reference_transcript": ref_transcript,
+                    "words": res.words,
+                    "recent_takes": recent,
+                }
+                run.status = f"Generated {res.duration_seconds:.2f}s ({res.backend_label})"
+
+        pages.runs["tts"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/voice-design")
+    @guarded
+    def start_voice_design(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "voice_design") is not None:
+            raise H3Error("Voice Design audition is already running.")
+        run = AudioRun(owner, "voice_design", status="Queued Voice Design…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "drama3_voice", run):
+                engine = str(body.get("engine") or audio_vd.ENGINE_BREEZE)
+                count = int(body.get("count") or 2)
+                generation = pages.services.generation_services
+                drama3_options = {}
+                if engine == audio_vd.ENGINE_DRAMA3 and generation is not None:
+                    drama3_options = {
+                        "services": generation(),
+                        "drama3_request": Drama3Request("", parallel=max(1, min(4, count))),
+                    }
+                candidates = audio_vd.design_voice_candidates(
+                    str(body.get("description") or ""),
+                    str(body.get("preview_text") or ""),
+                    runtime,
+                    engine=engine,
+                    language=str(body.get("language") or "Auto"),
+                    count=count,
+                    guidance_scale=float(body.get("guidance_scale") or 3.0),
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                    report=lambda m: setattr(run, "status", m),
+                    **drama3_options,
+                )
+                run.payload = {
+                    "candidates": [
+                        {
+                            "audio_path": str(c.audio_path) if c.audio_path else "",
+                            "audio_url": pages.media_url_for(c.audio_path, owner=owner) if c.audio_path else "",
+                            "transcript": c.transcript,
+                            "seed": c.seed,
+                            "engine": c.engine,
+                            "error": c.error,
+                        }
+                        for c in candidates
+                    ]
+                }
+                ok_count = sum(1 for c in candidates if c.audio_path is not None)
+                run.status = f"Audition ready ({ok_count}/{len(candidates)} candidate takes)"
+
+        pages.runs["voice_design"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/sfx")
+    @guarded
+    def start_sfx(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        take_kind = body.get("take_kind")
+        if take_kind not in ("song", "music"):
+            take_kind = "sfx"
+        if pages.active_run(owner, "sfx") is not None:
+            raise H3Error("Sound effect generation is already running.")
+        run = AudioRun(owner, "sfx", status="Queued sound generation…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "drama3_sound", run):
+                run.status = "Generating stereo sound takes…"
+                desc = str(body.get("description") or "")
+                role = str(body.get("role") or "cue")
+                takes = audio_sfx.generate_sfx_takes(
+                    desc,
+                    float(body.get("duration") or 5),
+                    variations=int(body.get("variations") or 2),
+                    role=role,
+                    runtime=runtime,
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                )
+                recent: list[dict[str, Any]] = []
+                for idx, t in enumerate(takes):
+                    if t.audio_path is not None:
+                        recent = pages.record_take(
+                            owner,
+                            kind=take_kind,
+                            title=f"{(desc[:26].strip() or 'Sound Effect')} · v{idx + 1}",
+                            meta="Ambient Bed" if t.role == "bed" else "One-Shot Cue",
+                            audio_path=t.audio_path,
+                            duration_seconds=t.duration_seconds,
+                            draft={"description": desc, "duration": t.duration_seconds, "role": t.role},
+                        )
+                run.payload = {
+                    "takes": [
+                        {
+                            "audio_path": str(t.audio_path) if t.audio_path else "",
+                            "audio_url": pages.media_url_for(t.audio_path, owner=owner) if t.audio_path else "",
+                            "description": t.description,
+                            "duration_seconds": t.duration_seconds,
+                            "role": t.role,
+                            "error": t.error,
+                        }
+                        for t in takes
+                    ],
+                    "recent_takes": recent,
+                }
+                run.status = f"Generated {sum(1 for t in takes if t.audio_path)} sound clip(s)"
+
+        pages.runs["sfx"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/transcribe")
+    @guarded
+    def start_transcribe(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "transcribe") is not None:
+            raise H3Error("Transcription is already running.")
+        run = AudioRun(owner, "transcribe", status="Queued transcription…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "dubbing_analyze", run):
+                src_str = str(pages.require_media(owner, body.get("source_path")))
+                res = audio_transcribe.transcribe_audio(
+                    src_str,
+                    runtime,
+                    engine=str(body.get("engine") or audio_transcribe.ASR_QWEN3),
+                    language=str(body.get("language") or ""),
+                    align_words=bool(body.get("align_words", True)),
+                    stem_separation=str(body.get("stem_separation") or "off"),
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                    report=lambda m: setattr(run, "status", m),
+                )
+                src_url = pages.media_url_for(src_str)
+                run.payload = {
+                    "source_path": src_str,
+                    "source_url": src_url,
+                    "text": res.text,
+                    "language": res.language,
+                    "engine": res.engine,
+                    "segments": res.segments,
+                    "words": res.words,
+                    "vtt": audio_align.format_vtt(res.segments, include_word_tags=False) if res.segments else "",
+                    "srt": audio_align.format_srt(res.segments) if res.segments else "",
+                    "vocals_path": str(res.vocals_path or ""),
+                    "background_path": str(res.background_path or ""),
+                    "vocals_url": pages.media_url_for(res.vocals_path, owner=owner) if res.vocals_path else "",
+                    "background_url": pages.media_url_for(res.background_path, owner=owner) if res.background_path else "",
+                }
+                run.status = f"Transcribed {len(res.segments)} segment(s)"
+
+        pages.runs["transcribe"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/align")
+    @guarded
+    def start_align(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        if pages.active_run(owner, "align") is not None:
+            raise H3Error("Word alignment is already running.")
+        run = AudioRun(owner, "align", status="Queued word alignment…")
+        runtime = pages.services.runtime()
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "dubbing_words", run):
+                src_str = str(pages.require_media(owner, body.get("source_path")))
+                res = audio_align.align_audio_words(
+                    src_str,
+                    str(body.get("transcript") or ""),
+                    runtime,
+                    language=str(body.get("language") or ""),
+                    refine_boundaries=bool(body.get("refine_boundaries", False)),
+                    free_gpu=pages.services.free_gpu,
+                    hf_token=pages.services.hf_token(),
+                    report=lambda m: setattr(run, "status", m),
+                )
+                src_url = pages.media_url_for(src_str)
+                run.payload = {
+                    "source_path": src_str,
+                    "source_url": src_url,
+                    "duration_seconds": res.duration_seconds,
+                    "refined": res.refined,
+                    "lines": res.lines,
+                    "words": res.words,
+                    "vtt": audio_align.format_vtt(res.lines, include_word_tags=True),
+                    "srt": audio_align.format_srt(res.lines),
+                    "json": audio_align.format_alignment_json(res),
+                }
+                run.status = f"Aligned {len(res.words)} word(s) across {len(res.lines)} line(s)"
+
+        pages.runs["align"].start(run, work)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/music/duck")
+    @guarded
+    def start_music_duck_mix(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        runtime = pages.services.runtime()
+        speech_path = pages.require_media(owner, body.get("speech_path"))
+        music_path = pages.require_media(owner, body.get("music_path"))
+        run = AudioRun(owner, "music_duck", status="Mixing dialogue and music")
+
+        def work(_run: Run):
+            with _claim_audio_job(owner, "audio_music_duck", run) as job:
+                depth_db = abs(float(body.get("duck_depth_db") or 6.0))
+                out_path = Path(runtime.output_dir) / "audio" / f"ducked_mix_{uuid.uuid4().hex[:10]}.mp3"
+                mixed = audio_music.mix_underscore_bed(
+                    speech_path,
+                    music_path,
+                    out_path,
+                    volume_percent=float(body.get("volume_percent", 24.0)),
+                    ducking=bool(body.get("ducking", True)),
+                    duck_depth_db=depth_db,
+                )
+                job.check()
+                recent = pages.record_take(
+                    owner,
+                    kind="music",
+                    title=f"Ducked Mix · {speech_path.stem[:18]}",
+                    meta=f"Underscore -{depth_db:g} dB",
+                    audio_path=mixed,
+                )
+                run.payload = {
+                    "audio_path": str(mixed),
+                    "audio_url": pages.media_url_for(mixed, owner=owner),
+                    "duck_depth_db": depth_db,
+                    "recent_takes": recent,
+                }
+                run.status = "Ducked mix ready."
+
+        pages.runs["music_duck"].start(run, work)
+        return {"run": run.public()}
+
+    @app.get(f"{api}/runs/{{kind}}/{{run_id}}")
+    @guarded
+    def poll_run(request: Request, kind: str, run_id: str):
+        if kind not in pages.runs:
+            raise HTTPException(status_code=404)
+        run = pages.get_run(owner_of(request), kind, run_id)
+        if run is None:
+            raise HTTPException(status_code=404)
+        return {"run": run.public()}
+
+    @app.post(f"{api}/interrupt")
+    @guarded
+    def stop_active(request: Request, body: dict[str, Any] = Body(default={})):
+        owner = owner_of(request)
+        kind = str(body.get("kind") or "")
+        target_kinds = [kind] if kind in pages.runs else list(pages.runs)
+        for k in target_kinds:
+            active = pages.active_run(owner, k)
+            if active is not None:
+                family_map = {
+                    "tts": "audio_tts",
+                    "voice_design": "drama3_voice",
+                    "sfx": "drama3_sound",
+                    "transcribe": "dubbing_analyze",
+                    "align": "dubbing_words",
+                    "music_duck": "audio_music_duck",
+                }
+                msg = interrupt_active_run(
+                    request,
+                    active,
+                    family_map.get(active.kind, "audio_tts"),
+                    pages.services.interrupt,
+                    session=session_of(request),
+                )
+                return {"message": msg}
+        return {"message": "Nothing is running."}

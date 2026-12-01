@@ -12,7 +12,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
+from h3_app.catalog import LAYER_DECOMPOSITION
 from h3_app.jobs import JOBS
+from h3_app.layered_images import create_layer_project
 from h3_app.provenance import write_snapshot
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.media.page import MediaPageServices, MediaPageState, install_media_page
@@ -182,6 +184,31 @@ def run():
             expect(page.locator("#grid .batch-check").first).to_have_text("#1")
             expect(page.locator("#grid .batch-check").nth(1)).to_have_text("#2")
             page.locator("#mode-browse").click()
+
+            # Decomposition closes its dialog while the page polls, then opens the resulting asset.
+            plate = root / "plate.png"
+            Image.new("RGBA", (320, 180), "teal").save(plate)
+            create_layer_project(img_b, [plate], (320, 180))
+            pending = {"id": "layers-fixture", "active": True, "status": "Decomposing…"}
+            finished = {**pending, "active": False, "status": "Layers ready.", "mode": "Image", "result": str(img_b)}
+            page.route("**/media/api/enhance", lambda req: req.fulfill(json={"runs": {"enhance": pending}}))
+            page.route("**/media/api/run", lambda req: req.fulfill(json={"runs": {"enhance": finished}}))
+            page.locator("#grid .card").filter(has_text="draft_pier.png").locator(".card-main").click()
+            page.locator("#tab-enhance").click()
+            page.locator("#method").select_option(LAYER_DECOMPOSITION)
+            page.locator("#enhance-run").click()
+            page.locator("#decompose-run").click()
+            expect(page.locator("#decompose-dialog")).to_be_hidden()
+            expect(page.locator("#item-name")).to_have_text("upscaled_pier.png")
+            page.locator("#layers-open").click()
+            expect(page.locator("#layers-dialog")).to_be_visible()
+            page.locator("#layer-name").fill("Water")
+            page.locator("#layers-save").click()
+            expect(page.locator("#layers-status")).to_have_text("Layer edits saved.")
+            page.locator("#layers-close").click()
+            page.locator("#layers-open").click()
+            expect(page.locator("#layer-name")).to_have_value("Water")
+            page.locator("#layers-close").click()
 
             # Quarantined Upkeep sheet: Empty library is only inside Library upkeep, not single-item manage
             expect(page.locator("#manage #empty-library")).to_have_count(0)

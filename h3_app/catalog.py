@@ -11,7 +11,7 @@ from h3_app.settings import (
     PRESET_MODEL_PROFILES,
     H3_REGENERATE_16, H3_REGENERATE_384,
     PDMD_4STEP as PDMD_4STEP_LORA, DMAD_4STEP as DMAD_4STEP_LORA,
-    PIKA_FLEX, PIKA_FLEX_SIGMAS,
+    PIKA_FLEX, PIKA_FLEX_SIGMAS as PIKA_FLEX_SIGMAS,
     LIGHTX2V_FUSION_4STEP_FULL, LIGHTX2V_FUSION_8STEP_FULL,
     preset_settings,
     preset_vae_settings,
@@ -30,6 +30,7 @@ from h3_models import (
     DEFAULT_SEEDVR2_MODEL,
     PROFILE_LABELS,
     QWEN_IMAGE21_OFFICIAL_TURBO,
+    QWEN_IMAGE21_TURBO_MODES,
     SEEDVR2_MODEL_CHOICES,
 )
 
@@ -275,7 +276,12 @@ QWEN_IMAGE21_DYNAMIC_SCHEDULER = "qwen_image21"
 
 
 QWEN_IMAGE21_PRESETS = {
-    "Fast": ("INT8 ConvRot (lower VRAM)", QWEN_IMAGE21_OFFICIAL_TURBO, 8, "Off"),
+    "Fast": (
+        "INT8 ConvRot (lower VRAM)",
+        QWEN_IMAGE21_OFFICIAL_TURBO,
+        QWEN_IMAGE21_TURBO_MODES[QWEN_IMAGE21_OFFICIAL_TURBO][1],
+        "Off",
+    ),
     "Normal": ("BF16", "Off", 25, "Spectrum (Quality)"),
     "Quality": ("BF16", "Off", 40, "Spectrum (Quality)"),
 }

@@ -167,58 +167,20 @@
   };
 
   // Stage & Session Takes -----------------------------------------------------
-  const songDisplayTakes = () => [...(songState?.takes?.items || [])].reverse().map((tk) => ({
-    id: `song_${tk.index}`,
-    songIndex: tk.index,
-    kind: activeMode,
-    title: `Take ${tk.number}${tk.note ? ` · ${tk.note.slice(0, 22)}` : ""}`,
-    meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
-    audio_url: tk.url,
-    audio_path: tk.path,
-    seed: tk.seed,
-    words: [],
-  }));
-
+  const takes = window.H3AudioTakes;
+  const takeState = () => ({
+    activeMode, songState, smEngineOverride,
+    recentTakes: boot?.state?.recent_takes || [],
+    ui: boot?.state?.ui || {},
+  });
+  const songDisplayTakes = () => takes.songDisplayTakes(songState, activeMode);
   const activeMusicTake = () => smEngineOverride !== "stable_audio"
     ? songState?.takes?.items?.[songState.takes.a]
     : null;
 
-  const allDisplayTakes = () => {
-    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
-      return songDisplayTakes();
-    }
-    return (boot?.state?.recent_takes || []).filter((take) => take.kind === activeMode);
-  };
-
-  const currentStageSlots = () => {
-    const list = allDisplayTakes();
-    if (!list.length) return {a: null, b: null};
-    if ((activeMode === "song" || activeMode === "music") && songState && smEngineOverride !== "stable_audio") {
-      const items = songState.takes?.items || [];
-      const aTake = songState.takes?.a !== null && songState.takes?.a !== undefined ? items[songState.takes.a] : null;
-      const bTake = songState.takes?.b !== null && songState.takes?.b !== undefined ? items[songState.takes.b] : null;
-      const wrap = (tk) => tk && ({
-        id: `song_${tk.index}`,
-        songIndex: tk.index,
-        title: `Take ${tk.number}`,
-        meta: `${songState.label || "Music"}${tk.time ? ` · ${tk.time}` : ""}`,
-        audio_url: tk.url,
-        audio_path: tk.path,
-        seed: tk.seed,
-        words: [],
-      });
-      return {a: wrap(aTake) || list[0], b: wrap(bTake) || list[1] || null};
-    }
-    const ui = boot?.state?.ui || {};
-    const a = list.find((t) => t.id === ui.take_a) || list[0];
-    const b = list.find((t) => t.id === ui.take_b && t.id !== a?.id) || list.find((t) => t.id !== a?.id) || null;
-    return {a, b};
-  };
-
-  const selectedStageTake = () => {
-    const {a, b} = currentStageSlots();
-    return activeSlot === "B" && b ? b : a;
-  };
+  const allDisplayTakes = () => takes.displayTakes(takeState());
+  const currentStageSlots = () => takes.stageSlots(takeState());
+  const selectedStageTake = () => takes.selectedStageTake(takeState(), activeSlot);
 
   const setStageAudio = (url, label, words = [], {title = "Active Take", pathHint = "", selectedWordIndex = -1, mode = activeMode} = {}) => {
     stageByMode.set(mode, {url, label, words, title, pathHint, selectedWordIndex});
@@ -2423,14 +2385,11 @@
       switchMode("align");
     });
     $("btn-stage-to-align").addEventListener("click", () => {
-      const stage = stageByMode.get(activeMode);
-      if (!stage?.pathHint) return toast("Choose a clip on stage first.", true);
-      if (activeMode === "tts") {
-        const take = allDisplayTakes().find((item) => item.audio_url === stage.url);
-        analysisDrafts.align = take?.draft?.text || $("tts-text").value;
-      }
+      const handoff = takes.alignmentHandoff(stageByMode.get(activeMode), activeMode, allDisplayTakes(), $("tts-text").value);
+      if (!handoff) return toast("Choose a clip on stage first.", true);
+      if (handoff.transcript !== undefined) analysisDrafts.align = handoff.transcript;
       switchMode("align");
-      setAnalyzeClip({name: stage.title, path: stage.pathHint, url: stage.url});
+      setAnalyzeClip(handoff.clip);
     });
     $("btn-stage-to-music").addEventListener("click", () => {
       const stage = stageByMode.get(activeMode);

@@ -203,3 +203,60 @@ def format_alignment_json(result: WordAlignmentResult) -> str:
         ensure_ascii=False,
         indent=2,
     )
+
+
+def _normalize_edited_words(words: Sequence[Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "text": str(w.get("text") or ""),
+            "start": round(max(0.0, float(w.get("start") or 0.0)), 3),
+            "end": round(max(float(w.get("start") or 0.0) + 0.02, float(w.get("end") or 0.0)), 3),
+        }
+        for w in words
+        if isinstance(w, dict) and str(w.get("text") or "").strip()
+    ]
+
+
+def format_edited_alignment(body: dict[str, Any]) -> dict[str, Any]:
+    """Normalize edited cues or flat words and format the downloadable alignment."""
+    raw_lines = body.get("lines")
+    raw_words = body.get("words")
+    lines: list[dict[str, Any]] = []
+    if isinstance(raw_lines, list) and raw_lines:
+        for item in raw_lines:
+            if not isinstance(item, dict):
+                continue
+            ws = _normalize_edited_words(item.get("words") or [])
+            start = ws[0]["start"] if ws else float(item.get("start") or 0.0)
+            end = ws[-1]["end"] if ws else max(start + 0.2, float(item.get("end") or start + 0.5))
+            lines.append({
+                "speaker": item.get("speaker") or "",
+                "text": str(item.get("text") or " ".join(w["text"] for w in ws)).strip(),
+                "start": start,
+                "end": end,
+                "words": ws,
+            })
+    elif isinstance(raw_words, list) and raw_words:
+        ws = _normalize_edited_words(raw_words)
+        if ws:
+            lines.append({
+                "text": " ".join(w["text"] for w in ws),
+                "start": ws[0]["start"],
+                "end": ws[-1]["end"],
+                "words": ws,
+            })
+    flat_words = [w for ln in lines for w in (ln.get("words") or [])]
+    duration = max((float(ln.get("end") or 0.0) for ln in lines), default=float(body.get("duration_seconds") or 0.0))
+    aligned = WordAlignmentResult(
+        duration_seconds=duration,
+        lines=lines,
+        words=flat_words,
+        refined=bool(body.get("refined", False)),
+    )
+    return {
+        "lines": lines,
+        "words": flat_words,
+        "vtt": format_vtt(lines, include_word_tags=True) if lines else "",
+        "srt": format_srt(lines) if lines else "",
+        "json": format_alignment_json(aligned),
+    }
