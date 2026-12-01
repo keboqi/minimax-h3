@@ -597,6 +597,49 @@
   // Long work -----------------------------------------------------------------
   const RUN_STATUS = {scan: "scan-status", download: "download-status", enhance: "enhance-status"};
   let lastLivePreviewUrl = null;
+  let livePreviewBlobUrl = null;
+  let livePreviewInFlight = false;
+  let pendingLivePreviewUrl = null;
+
+  const clearLivePreview = () => {
+    lastLivePreviewUrl = null;
+    pendingLivePreviewUrl = null;
+    $("enhance-live-box").hidden = true;
+    if (livePreviewBlobUrl) {
+      URL.revokeObjectURL(livePreviewBlobUrl);
+      livePreviewBlobUrl = null;
+    }
+  };
+
+  const pumpLivePreview = async () => {
+    if (livePreviewInFlight || !pendingLivePreviewUrl) return;
+    const targetUrl = pendingLivePreviewUrl;
+    pendingLivePreviewUrl = null;
+    livePreviewInFlight = true;
+    try {
+      const response = await fetch(targetUrl, {cache: "no-store", credentials: "same-origin"});
+      if (!response.ok) return;
+      const blob = await response.blob();
+      if (!lastLivePreviewUrl) return; // Run finished while fetching.
+      const nextBlobUrl = URL.createObjectURL(blob);
+      const prevBlobUrl = livePreviewBlobUrl;
+      livePreviewBlobUrl = nextBlobUrl;
+      const img = $("enhance-live-preview");
+      img.onload = () => {
+        if (prevBlobUrl && prevBlobUrl !== livePreviewBlobUrl) URL.revokeObjectURL(prevBlobUrl);
+      };
+      img.src = nextBlobUrl;
+      if (svgViewer.live && $("svg-viewer-dialog").open) {
+        updateLiveSvgViewer(nextBlobUrl, app.runs.enhance?.status || "");
+      }
+    } catch {
+      // Transient fetch errors will retry on the next poll tick.
+    } finally {
+      livePreviewInFlight = false;
+      if (pendingLivePreviewUrl && lastLivePreviewUrl) pumpLivePreview();
+    }
+  };
+
   const anyActive = () => Object.values(app.runs).some((run) => run?.active);
   const takeRuns = (runs) => {
     app.runs = runs || {};
@@ -623,20 +666,14 @@
       $("enhance-live-box").hidden = false;
       if (liveUrl !== lastLivePreviewUrl) {
         lastLivePreviewUrl = liveUrl;
-        const probe = new Image();
-        probe.onload = () => {
-          if (lastLivePreviewUrl !== liveUrl) return;
-          $("enhance-live-preview").src = liveUrl;
-          if (svgViewer.live && $("svg-viewer-dialog").open) {
-            updateLiveSvgViewer(liveUrl, enhancement.status);
-          }
-        };
-        probe.src = liveUrl;
+        pendingLivePreviewUrl = liveUrl;
+        pumpLivePreview();
       } else if (svgViewer.live && $("svg-viewer-dialog").open && enhancement?.status) {
         $("svg-viewer-status").textContent = enhancement.status;
       }
+    } else if (lastLivePreviewUrl) {
+      clearLivePreview();
     } else {
-      lastLivePreviewUrl = null;
       $("enhance-live-box").hidden = true;
     }
     renderEnhanceActions();
@@ -755,9 +792,10 @@
     });
     const openLiveViewer = () => {
       const run = app.runs.enhance;
-      if (!lastLivePreviewUrl) return;
+      const src = livePreviewBlobUrl || lastLivePreviewUrl;
+      if (!src) return;
       openSvgViewer({
-        url: lastLivePreviewUrl,
+        url: src,
         title: app.item?.name ? `${app.item.name} → SVG` : "Live SVG drawing",
         live: true,
         status: run?.status || "",
