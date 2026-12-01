@@ -194,13 +194,21 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             index_res = client.get("/audio/")
             self.assertEqual(index_res.status_code, 200)
             self.assertIn("Audio Studio", index_res.text)
-            # Single-header unified shell: no nested /song/ iframe or leaked backend paths/venvs
+            # Single-header unified shell: no nested /song/ iframe, no duplicate theme button, or leaked backend paths/venvs
             self.assertNotIn("<iframe", index_res.text)
+            self.assertNotIn("btn-theme-toggle", index_res.text)
             self.assertNotIn("h3_app/audio", index_res.text)
             self.assertNotIn("-venv", index_res.text)
             self.assertNotIn(".h3-workspace", index_res.text)
             for required_id in (
                 "runtime-popover",
+                "runtime-breeze-controls",
+                "runtime-drama3-controls",
+                "runtime-info-controls",
+                "tts-source-qwen",
+                "tts-lang-select",
+                "tts-drama3-params",
+                "tts-qwen-script-tip",
                 "tts-adapt-banner",
                 "sm-duck-box",
                 "al-word-inspector",
@@ -209,15 +217,27 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             ):
                 self.assertIn(required_id, index_res.text)
 
+            css_res = client.get("/audio/app.css")
+            self.assertEqual(css_res.status_code, 200)
+            self.assertIn('html[data-framed="true"] .studio-shell { min-height: 0; }', css_res.text)
+
             kit_res = client.get("/page-common/audio_kit.js")
             self.assertEqual(kit_res.status_code, 200)
             self.assertIn("H3AudioKit", kit_res.text)
             self.assertIn("openMediaClipModal", kit_res.text)
             self.assertIn("bindWaveformBars", kit_res.text)
+            self.assertIn("renderDrama3TagBar", kit_res.text)
+            self.assertIn("wrapAtCursor", kit_res.text)
 
             boot = client.get("/audio/api/boot").json()
             self.assertEqual(boot["modes"][0], "tts")
             self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
+            self.assertEqual(len(boot["qwen_languages"]), 11)
+            self.assertIn("Japanese", boot["qwen_languages"])
+            self.assertIn("backend_choices", boot["drama3_serving"])
+            self.assertIn("sglang_models", boot["drama3_serving"])
+            self.assertIn("comfy_models", boot["drama3_serving"])
+            self.assertIn("experts_choices", boot["drama3_serving"])
 
             sample_wav = root / "sample_voice.wav"
             audio_pcm.write_wav(np.linspace(-0.2, 0.2, 24000, dtype=np.float32), 24000, sample_wav)
@@ -234,9 +254,18 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertEqual(save_res.status_code, 200)
             self.assertEqual(len(audio_library.list_voices(runtime)), 1)
 
-            srv_res = client.post("/audio/api/serving/breeze", json={"backend": BACKEND_COMFYUI})
+            srv_res = client.post("/audio/api/serving/breeze", json={"backend": BACKEND_COMFYUI, "sleep_mode": "off"})
             self.assertEqual(srv_res.status_code, 200)
             self.assertEqual(srv_res.json()["backend"], BACKEND_COMFYUI)
+            self.assertEqual(srv_res.json()["sleep_mode"], "off")
+
+            drama_srv_res = client.post(
+                "/audio/api/serving/drama3",
+                json={"backend": "comfyui", "comfy_experts": "in RAM"},
+            )
+            self.assertEqual(drama_srv_res.status_code, 200)
+            self.assertEqual(drama_srv_res.json()["backend"], "comfyui")
+            self.assertEqual(drama_srv_res.json()["comfy_experts"], "in RAM")
 
             upload_res = client.post(
                 "/audio/api/upload",
@@ -312,6 +341,92 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 ],
             }])
             self.assertIn("<00:00:01.550><c> locked</c>", vtt)
+
+    def test_synthesize_single_speech_adapts_sampling_and_language_per_model(self):
+        from h3_app.audio import tts as audio_tts
+        from h3_app.drama3.serving.speech import SpokenLine
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+
+            # 1. Qwen3-TTS preserves all 11 explicit languages (e.g. Japanese, French)
+            qwen_ref = root / "qwen_out.wav"
+            audio_pcm.write_wav(np.zeros(2400, dtype=np.float32), 24000, qwen_ref)
+            captured_qwen = {}
+
+            def _fake_qwen(desc, text, lang, _rt, **_kw):
+                captured_qwen["desc"] = desc
+                captured_qwen["text"] = text
+                captured_qwen["lang"] = lang
+                return qwen_ref, text
+
+            with patch("h3_app.audio.tts.qwen_voice_design.generate_reference", side_effect=_fake_qwen):
+                res = audio_tts.synthesize_single_speech(
+                    "こんにちは世界",
+                    runtime,
+                    engine=audio_tts.ENGINE_QWEN3_TTS,
+                    instructions="Calm Japanese narrator",
+                    language="Japanese",
+                    align_output=False,
+                    free_gpu=lambda: None,
+                )
+            self.assertEqual(captured_qwen["lang"], "Japanese")
+            self.assertEqual(res.backend_label, "Qwen3-TTS 1.7B")
+
+            # 2. Drama 3 on SGLang-Omni sends only temperature/top_p/top_k (no guidance_scale/instructions/seed)
+            captured_drama = {}
+
+            class _FakeDramaSglang:
+                label = "SGLang-Omni"
+                settings = object()  # non-None indicates SGLang-Omni
+
+                def ready(self, *_a, **_kw):
+                    return iter(())
+
+                def speak(self, lines, *, sampling, **_kw):
+                    captured_drama["lines"] = lines
+                    captured_drama["sampling"] = dict(sampling)
+                    yield [SpokenLine("single", b"", np.zeros(2400, dtype=np.float32), 44100, "")]
+
+            with patch("h3_app.audio.tts.create_line_speaker", return_value=_FakeDramaSglang()):
+                audio_tts.synthesize_single_speech(
+                    "Channel four wakes up.",
+                    runtime,
+                    engine=audio_tts.ENGINE_DRAMA3,
+                    instructions="hushed, uneasy",
+                    guidance_scale=4.0,
+                    temperature=1.0,
+                    top_p=0.9,
+                    top_k=0,
+                    seed=123,
+                    align_output=False,
+                    free_gpu=lambda: None,
+                )
+            self.assertEqual(captured_drama["sampling"], {"temperature": 1.0, "top_p": 0.9, "top_k": 0})
+            self.assertEqual(captured_drama["lines"][0][1], "[hushed, uneasy] Channel four wakes up.")
+
+            # 3. Drama 3 on ComfyUI includes explicit seed when >= 0
+            class _FakeDramaComfy(_FakeDramaSglang):
+                label = "ComfyUI"
+                settings = None
+
+            with patch("h3_app.audio.tts.create_line_speaker", return_value=_FakeDramaComfy()):
+                audio_tts.synthesize_single_speech(
+                    "Channel four wakes up.",
+                    runtime,
+                    engine=audio_tts.ENGINE_DRAMA3,
+                    temperature=0.7,
+                    top_p=0.7,
+                    top_k=30,
+                    seed=42,
+                    align_output=False,
+                    free_gpu=lambda: None,
+                )
+            self.assertEqual(captured_drama["sampling"], {"temperature": 0.7, "top_p": 0.7, "top_k": 30, "seed": 42})
 
 
 if __name__ == "__main__":

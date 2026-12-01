@@ -35,13 +35,21 @@ from h3_app.audio.serving import (
     save_breeze_settings,
 )
 from h3_app.config import RuntimeConfig
-from h3_app.drama3.serving.config import load_drama3_settings
+from h3_app.drama3.serving.config import (
+    BACKEND_CHOICES as DRAMA3_BACKEND_CHOICES,
+    COMFY_EXPERTS_CHOICES as DRAMA3_COMFY_EXPERTS_CHOICES,
+    apply_drama3_settings_update,
+    comfy_model_choices as drama3_comfy_model_choices,
+    load_drama3_settings,
+    sglang_model_choices as drama3_sglang_model_choices,
+)
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_gpu import is_cpu_only
+from h3_app import voice_design as qwen_voice_design
+from h3_gpu import is_a100, is_cpu_only
 from h3_models import BREEZE_TTS2_COMFY_MODELS
 
-from ..page_fields import change_writer, writer_defaults, writer_rows
+from ..page_fields import change_writer, plain, writer_defaults, writer_rows
 from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -142,8 +150,14 @@ class AudioPageState(OwnerPageState):
                 "reference_transcript": "",
                 "instructions": "",
                 "language": "en",
+                "qwen_language": "Auto",
                 "guidance_scale": 2.5,
                 "temperature": 0.9,
+                "top_p": 0.95,
+                "top_k": 50,
+                "drama3_temperature": 1.0,
+                "drama3_top_p": 0.9,
+                "drama3_top_k": 0,
                 "seed": -1,
                 "align_output": True,
                 "text": "",
@@ -330,11 +344,26 @@ class AudioPageState(OwnerPageState):
             })
         return items
 
+    @staticmethod
+    def _drama3_serving_payload() -> dict[str, Any]:
+        drama_cfg = load_drama3_settings()
+        return {
+            "backend": drama_cfg.backend,
+            "backend_label": drama_cfg.backend_label,
+            "model": drama_cfg.active_model_key,
+            "active_model_label": drama_cfg.active_model_label,
+            "comfy_experts": drama_cfg.comfy_experts,
+            "backend_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_BACKEND_CHOICES],
+            "sglang_models": [{"label": lbl, "id": val} for lbl, val in drama3_sglang_model_choices()],
+            "comfy_models": [{"label": lbl, "id": val} for lbl, val in drama3_comfy_model_choices()],
+            "experts_choices": [{"label": lbl, "id": val} for lbl, val in DRAMA3_COMFY_EXPERTS_CHOICES],
+            "is_a100": is_a100(),
+        }
+
     def boot_payload(self, owner: str) -> dict[str, Any]:
         runtime = self.services.runtime()
         state = self.load(owner)
         breeze_cfg = load_breeze_settings()
-        drama_cfg = load_drama3_settings()
         voices = [audio_library.serialize_voice(v) for v in audio_library.list_voices(runtime)]
         sounds = [audio_library.serialize_sound(s) for s in audio_library.list_sound_presets(runtime)]
         public_state = {k: v for k, v in state.items() if k != "writer"}
@@ -349,6 +378,7 @@ class AudioPageState(OwnerPageState):
             "asr_engines": [{"label": label, "id": eid} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "stem_modes": [{"label": label, "id": mid} for label, mid in audio_transcribe.STEM_MODES],
             "breeze_tags": breeze_tags.tag_catalog_payload(),
+            "qwen_languages": list(qwen_voice_design.LANGUAGES),
             "breeze_serving": {
                 "backend": breeze_cfg.backend,
                 "backend_label": breeze_cfg.backend_label,
@@ -360,10 +390,10 @@ class AudioPageState(OwnerPageState):
                 "backend_choices": [{"label": l, "id": k} for l, k in BREEZE_BACKEND_CHOICES],
                 "comfy_models": [{"label": v, "id": k} for k, v in BREEZE_TTS2_COMFY_MODELS.items()],
             },
-            "drama3_serving": {
-                "backend": drama_cfg.backend,
-                "backend_label": drama_cfg.backend_label,
-                "active_model_label": drama_cfg.active_model_label,
+            "drama3_serving": self._drama3_serving_payload(),
+            "qwen_serving": {
+                "backend_label": "Resident Worker",
+                "active_model_label": "Qwen3-TTS 1.7B VoiceDesign (BF16)",
             },
             "voice_groups": audio_library.list_voice_groups(runtime),
             "voices": voices,
@@ -495,6 +525,22 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             "omni_url": updated.omni_url,
             "sleep_mode": updated.sleep_mode,
         }
+
+    @app.post(f"{API}/serving/drama3")
+    @guarded
+    def update_drama3_serving(request: Request, body: dict[str, Any] = Body(default={})):
+        del request
+        _saved, status_md = apply_drama3_settings_update(
+            str(body.get("backend") or ""),
+            str(body.get("model") or ""),
+            str(body.get("comfy_experts") or ""),
+        )
+        error_marker = "\n\n**Could not apply change:** "
+        error = plain(status_md.split(error_marker, 1)[1]) if error_marker in status_md else None
+        payload = pages._drama3_serving_payload()
+        if error:
+            raise H3Error(error)
+        return payload
 
     @app.post(f"{API}/upload")
     @guarded
@@ -718,10 +764,15 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
         def work(_run: Run):
             with JOBS.claim("audio_tts", owner=owner) as job:
                 run.job_id = job.id
-                voice_key = str(body.get("voice_key") or "").strip()
-                ref_path = str(body.get("reference_path") or "").strip()
-                ref_transcript = str(body.get("reference_transcript") or "").strip()
-                voice_label = "Preset"
+                resolved_engine = audio_tts.normalize_speech_engine(
+                    str(body.get("engine") or audio_tts.ENGINE_BREEZE_TTS2),
+                    default=audio_tts.ENGINE_BREEZE_TTS2,
+                )
+                is_qwen = resolved_engine == audio_tts.ENGINE_QWEN3_TTS
+                voice_key = "" if is_qwen else str(body.get("voice_key") or "").strip()
+                ref_path = "" if is_qwen else str(body.get("reference_path") or "").strip()
+                ref_transcript = "" if is_qwen else str(body.get("reference_transcript") or "").strip()
+                voice_label = "VoiceDesign" if is_qwen else "Preset"
                 if voice_key:
                     preset = audio_library.load_voice(voice_key, runtime)
                     ref_path = str(preset.audio)
@@ -738,17 +789,26 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                             hf_token=pages.services.hf_token(),
                             report=lambda m: setattr(run, "status", m),
                         )
-                seed_val = int(body.get("seed") if body.get("seed") is not None else -1)
+                seed_val = int(body["seed"]) if body.get("seed") is not None else -1
+                default_temp = 1.0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.9
+                default_top_p = 0.9 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 0.95
+                default_top_k = 0 if resolved_engine == audio_tts.ENGINE_DRAMA3 else 50
+                guidance_val = float(body["guidance_scale"]) if body.get("guidance_scale") is not None else 2.5
+                temp_val = float(body["temperature"]) if body.get("temperature") is not None else default_temp
+                top_p_val = float(body["top_p"]) if body.get("top_p") is not None else default_top_p
+                top_k_val = int(body["top_k"]) if body.get("top_k") is not None else default_top_k
                 res = audio_tts.synthesize_single_speech(
                     str(body.get("text") or ""),
                     runtime,
-                    engine=str(body.get("engine") or audio_tts.ENGINE_BREEZE_TTS2),
+                    engine=resolved_engine,
                     instructions=str(body.get("instructions") or ""),
                     reference_audio=ref_path or None,
                     reference_transcript=ref_transcript,
                     language=str(body.get("language") or "Auto"),
-                    guidance_scale=float(body.get("guidance_scale") or 2.5),
-                    temperature=float(body.get("temperature") or 0.9),
+                    guidance_scale=guidance_val,
+                    temperature=temp_val,
+                    top_p=top_p_val,
+                    top_k=top_k_val,
                     seed=seed_val,
                     align_output=bool(body.get("align_output", True)),
                     free_gpu=pages.services.free_gpu,
@@ -768,9 +828,12 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
                         "engine": res.engine,
                         "voice_key": voice_key,
                         "instructions": str(body.get("instructions") or ""),
-                        "language": str(body.get("language") or "en"),
+                        "language": str(body.get("language") or ("Auto" if is_qwen else "en")),
                         "text": str(body.get("text") or ""),
-                        "guidance_scale": float(body.get("guidance_scale") or 2.5),
+                        "guidance_scale": guidance_val,
+                        "temperature": temp_val,
+                        "top_p": top_p_val,
+                        "top_k": top_k_val,
                     },
                 )
                 run.payload = {

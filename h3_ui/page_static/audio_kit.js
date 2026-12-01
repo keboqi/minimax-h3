@@ -38,6 +38,36 @@
     },
   ];
 
+  const DRAMA3_CATEGORIES = [
+    {
+      name: "Audible",
+      kind: "insert",
+      tags: [
+        "[sighs]", "[laughs]", "[chuckles]", "[small laugh]", "[gasps]",
+        "[clears throat]", "[coughs]", "[sniffs]", "[scoffs]", "[groans]",
+        "[shaky breath]", "[inhales]", "[exhales]",
+      ],
+    },
+    {
+      name: "Delivery",
+      kind: "insert",
+      tags: [
+        "[hushed, uneasy]", "[warm, measured]", "[urgent, quiet]", "[soft smile]",
+        "[dry amusement]", "[tight, strained]", "[slow, deliberate]", "[bright, relieved]",
+      ],
+    },
+    {
+      name: "Scoped Tags",
+      kind: "wrap",
+      tags: ["whisper", "soft", "emphasis", "stress", "forceful", "fast", "slow"],
+    },
+    {
+      name: "Pronunciation",
+      kind: "insert",
+      tags: ["{yin2 hang2}", "{SH IH0 V AO1 N}"],
+    },
+  ];
+
   const DEFAULT_WAVE = [
     18, 28, 44, 36, 52, 68, 48, 30, 22, 40, 64, 78, 58, 42, 24, 16,
     38, 60, 74, 84, 62, 46, 32, 20, 14, 34, 56, 72, 66, 48, 36, 26,
@@ -79,6 +109,31 @@
     const nextPos = before.length + inserted.length;
     textarea.focus();
     try { textarea.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+    textarea.dispatchEvent(new Event("input", {bubbles: true}));
+  };
+
+  /**
+   * Wrap selected text with `<tag>...</tag>` (or insert an empty pair and place the caret inside).
+   */
+  const wrapAtCursor = (textarea, tagName) => {
+    if (!textarea) return;
+    const open = `<${tagName}>`;
+    const close = `</${tagName}>`;
+    const val = textarea.value || "";
+    const start = typeof textarea.selectionStart === "number" ? textarea.selectionStart : val.length;
+    const end = typeof textarea.selectionEnd === "number" ? textarea.selectionEnd : val.length;
+    const before = val.slice(0, start);
+    const selected = val.slice(start, end);
+    const after = val.slice(end);
+    const needLeadSpace = before.length > 0 && !/\s$/.test(before);
+    const needTrailSpace = after.length > 0 && !/^\s/.test(after);
+    const lead = needLeadSpace ? " " : "";
+    const trail = needTrailSpace ? " " : "";
+    textarea.value = before + lead + open + selected + close + trail + after;
+    const caretStart = before.length + lead.length + open.length;
+    const caretEnd = caretStart + selected.length;
+    textarea.focus();
+    try { textarea.setSelectionRange(caretStart, caretEnd); } catch { /* ignore */ }
     textarea.dispatchEvent(new Event("input", {bubbles: true}));
   };
 
@@ -248,6 +303,66 @@
           class: "h3-ak-tag",
           text: tag,
           onclick: () => onInsert && onInsert(tag, isZh ? "zh" : "en"),
+        })),
+      );
+
+      container.replaceChildren(
+        makeEl("div", {class: "h3-ak-tagbar-head"}, [catNav, note]),
+        pills,
+      );
+    };
+
+    draw();
+  };
+
+  /**
+   * Render categorized Drama 3 inline `[cues]`, `<scoped>` tags, and `{phoneme}` helpers.
+   */
+  const renderDrama3TagBar = (container, {onInsert, onWrap} = {}) => {
+    if (!container) return;
+    let activeCategory = container.dataset.activeDrama3Cat || "Audible";
+    if (!DRAMA3_CATEGORIES.some((c) => c.name === activeCategory)) activeCategory = "Audible";
+
+    const draw = () => {
+      container.dataset.activeDrama3Cat = activeCategory;
+      container.className = "h3-ak-tagbar";
+      const picked = DRAMA3_CATEGORIES.find((c) => c.name === activeCategory) || DRAMA3_CATEGORIES[0];
+
+      const catNav = makeEl("div", {class: "h3-ak-tag-cats", role: "group", "aria-label": "Drama 3 cue category"},
+        DRAMA3_CATEGORIES.map((cat) => makeEl("button", {
+          type: "button",
+          class: "h3-ak-cat-btn",
+          "aria-pressed": String(cat.name === activeCategory),
+          text: cat.name,
+          onclick: () => {
+            activeCategory = cat.name;
+            draw();
+          },
+        })),
+      );
+
+      const noteText = picked.kind === "wrap"
+        ? "Select phrase to wrap · <tag>words</tag>"
+        : picked.name === "Pronunciation"
+          ? "Place right after a word · pinyin or CMU Arpabet"
+          : "Insert at cursor · Drama 3 uses [...] inline";
+      const note = makeEl("span", {
+        text: noteText,
+        style: "font-size:11.5px;color:var(--muted,#4a5c56);",
+      });
+
+      const pills = makeEl("div", {class: "h3-ak-tag-list"},
+        picked.tags.map((tag) => makeEl("button", {
+          type: "button",
+          class: "h3-ak-tag",
+          text: picked.kind === "wrap" ? `<${tag}>…</${tag}>` : tag,
+          onclick: () => {
+            if (picked.kind === "wrap") {
+              if (onWrap) onWrap(tag);
+            } else if (onInsert) {
+              onInsert(tag, "en");
+            }
+          },
         })),
       );
 
@@ -578,9 +693,11 @@
     QUICK_TAGS_EN,
     QUICK_TAGS_ZH,
     insertAtCursor,
+    wrapAtCursor,
     bindWaveformBars,
     bindWordSyncStrip,
     renderBreezeTagBar,
+    renderDrama3TagBar,
     openVoicePickerModal,
     openMediaClipModal,
   };

@@ -64,12 +64,18 @@
     },
     drama3: {
       tagline: "Dialogue & Cast",
-      summary: "Expressive character dialogue with bracket delivery notes and multi-speaker timing.",
+      summary: "Expressive character dialogue with inline [delivery cues], <scoped> tags, and voice cloning.",
     },
     qwen3_tts: {
-      tagline: "11 Languages",
-      summary: "Lightweight multilingual speech and voice design for fast everyday synthesis.",
+      tagline: "11 Languages · VoiceDesign",
+      summary: "Prompt-driven multilingual voice design for fast everyday synthesis (no reference clip needed).",
     },
+  };
+
+  const DRAMA3_SAMPLING_PRESETS = {
+    Strict: [0.7, 0.7, 30],
+    Balance: [1.0, 0.9, 0],
+    Expressive: [2.0, 1.0, 30],
   };
 
   const ASR_ENGINE_COPY = {
@@ -116,23 +122,23 @@
   let lastAlignExport = {srt: "", vtt: "", json: ""};
 
   // Theme & iframe height sync ------------------------------------------------
-  const applyTheme = (explicit = null) => {
+  const applyTheme = () => {
     let dark = matchMedia("(prefers-color-scheme: dark)").matches;
     try {
-      const saved = explicit || localStorage.getItem("h3_studio_theme");
-      if (saved === "dark" || saved === "light") dark = saved === "dark";
-      else if (window.parent !== window && window.parent.document?.body) {
+      if (window.parent !== window && window.parent.document?.body) {
         dark = window.parent.document.body.classList.contains("dark");
       }
     } catch { /* cross-origin frame */ }
-    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
   };
 
   const fitFrame = () => {
     let frame = null;
     try { frame = window.frameElement; } catch { /* ignore */ }
     if (!frame) return;
-    const height = Math.max(880, document.body.scrollHeight + 24);
+    const shell = $("audio-studio");
+    const contentHeight = shell ? Math.ceil(shell.getBoundingClientRect().height) : document.body.scrollHeight;
+    const height = Math.max(820, contentHeight + 24);
     if (Math.abs(frame.offsetHeight - height) > 4) frame.style.height = `${height}px`;
   };
   let fitQueued = false;
@@ -324,7 +330,9 @@
                 if (tk.songIndex !== undefined && songState) {
                   applySongAnswer(await songApi.post("/takes/use-seed", {index: tk.songIndex}));
                 } else {
-                  $("tts-seed").value = String(tk.seed);
+                  const eng = boot?.state?.tts?.engine || "breeze_tts2";
+                  if (eng === "drama3") $("tts-drama3-seed").value = String(tk.seed);
+                  else $("tts-seed").value = String(tk.seed);
                   refreshFinetuneSummary();
                 }
                 toast(`Next take will reuse seed ${tk.seed}.`);
@@ -343,39 +351,147 @@
   };
 
   // Runtime Pill & Header Popover ---------------------------------------------
+  const activeSpeechEngine = () => {
+    if (!boot) return "breeze_tts2";
+    if (activeMode === "tts") return boot.state.tts.engine || "breeze_tts2";
+    if (activeMode === "voice_design") {
+      const vd = String(boot.state.voice_design.engine || "").toLowerCase();
+      if (vd.includes("breeze")) return "breeze_tts2";
+      if (vd.includes("drama")) return "drama3";
+      return "qwen3_tts";
+    }
+    return null;
+  };
+
   const refreshRuntimePill = () => {
     if (!boot) return;
     const pillLabel = $("runtime-pill-label");
-    if (activeMode === "tts" || activeMode === "voice_design") {
-      const eng = activeMode === "tts" ? boot.state.tts.engine : "breeze_tts2";
-      if (eng === "breeze_tts2") {
-        pillLabel.textContent = `Breeze-TTS-2 · ${boot.breeze_serving.backend_label}`;
-        $("breeze-license-badge").hidden = false;
-      } else if (eng === "drama3") {
-        pillLabel.textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
-        $("breeze-license-badge").hidden = true;
-      } else {
-        pillLabel.textContent = "Qwen3-TTS · Ready";
-        $("breeze-license-badge").hidden = true;
-      }
+    const speechEng = activeSpeechEngine();
+    if (speechEng === "breeze_tts2") {
+      pillLabel.textContent = `Breeze-TTS-2 · ${boot.breeze_serving.backend_label}`;
+    } else if (speechEng === "drama3") {
+      pillLabel.textContent = `Drama 3 · ${boot.drama3_serving.backend_label}`;
+    } else if (speechEng === "qwen3_tts") {
+      pillLabel.textContent = "Qwen3-TTS · 1.7B";
     } else if (activeMode === "song" || activeMode === "music") {
       if (smEngineOverride === "stable_audio" || !songState) {
         pillLabel.textContent = "Stable Audio 3 · Ready";
       } else {
         pillLabel.textContent = `${songState.label || "Music 3"} · Ready`;
       }
-      $("breeze-license-badge").hidden = true;
     } else if (activeMode === "sfx") {
       pillLabel.textContent = "Stable Audio 3 · Ready";
-      $("breeze-license-badge").hidden = true;
     } else if (activeMode === "transcribe") {
       const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3;
       pillLabel.textContent = `${cur[0]} · Ready`;
-      $("breeze-license-badge").hidden = true;
     } else {
       pillLabel.textContent = "Forced Aligner · Ready";
-      $("breeze-license-badge").hidden = true;
     }
+  };
+
+  const renderRuntimeControls = () => {
+    if (!boot) return;
+    const speechEng = activeSpeechEngine();
+    const breezeWrap = $("runtime-breeze-controls");
+    const dramaWrap = $("runtime-drama3-controls");
+    const infoWrap = $("runtime-info-controls");
+    const titleEl = $("runtime-popover-title");
+
+    breezeWrap.hidden = speechEng !== "breeze_tts2";
+    dramaWrap.hidden = speechEng !== "drama3";
+    infoWrap.hidden = speechEng === "breeze_tts2" || speechEng === "drama3";
+
+    if (speechEng === "breeze_tts2") {
+      const b = boot.breeze_serving;
+      titleEl.textContent = "Breeze-TTS-2 runtime";
+      seg(
+        $("breeze-backend-seg"),
+        [
+          ["vLLM-Omni", "vllm_omni"],
+          ["SGLang-Omni", "sglang_omni"],
+          ["ComfyUI", "comfyui"],
+        ],
+        b.backend,
+        guard(async (backend) => {
+          Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {backend}));
+          renderRuntimeControls();
+          refreshRuntimePill();
+        }),
+      );
+      const isComfy = b.backend === "comfyui";
+      const isSglang = b.backend === "sglang_omni";
+      const isVllm = b.backend === "vllm_omni";
+
+      $("breeze-comfy-weights-wrap").hidden = !isComfy;
+      $("breeze-omni-weights-badge").hidden = isComfy;
+      $("breeze-sleep-wrap").hidden = !isVllm;
+      $("breeze-sglang-note").hidden = !isSglang;
+      $("breeze-license-badge").hidden = false;
+
+      const comfyModels = b.comfy_models || [];
+      $("breeze-comfy-model").replaceChildren(...comfyModels.map((m) => h("option", {
+        value: m.id, selected: m.id === b.comfy_model, text: m.label,
+      })));
+      $("breeze-omni-weights-badge").textContent = b.active_model_label || "BF16 — BreezeBlue/Breeze-TTS-2 (~7.5 GB)";
+      $("breeze-sleep-mode").value = b.sleep_mode === "off" ? "off" : "auto";
+      $("breeze-sglang-note").textContent = b.omni_url
+        ? `Endpoint: ${b.omni_url}`
+        : "Set SGLang-Omni endpoint URL in All serving settings →";
+    } else if (speechEng === "drama3") {
+      const d = boot.drama3_serving;
+      titleEl.textContent = "Drama 3 runtime";
+      seg(
+        $("drama3-backend-seg"),
+        [
+          ["SGLang-Omni", "sglang"],
+          ["ComfyUI", "comfyui"],
+        ],
+        d.backend,
+        guard(async (backend) => {
+          Object.assign(boot.drama3_serving, await api.post("/serving/drama3", {backend}));
+          renderRuntimeControls();
+          refreshRuntimePill();
+          refreshTtsFinetune();
+        }),
+      );
+      const isComfy = d.backend === "comfyui";
+      const models = isComfy ? (d.comfy_models || []) : (d.sglang_models || []);
+      $("drama3-model-select").replaceChildren(...models.map((m) => h("option", {
+        value: m.id, selected: m.id === d.model, text: m.label,
+      })));
+      $("drama3-experts-wrap").hidden = !isComfy;
+      const experts = d.experts_choices || [];
+      $("drama3-experts-select").replaceChildren(...experts.map((ex) => h("option", {
+        value: ex.id, selected: ex.id === d.comfy_experts, text: ex.label,
+      })));
+    } else if (speechEng === "qwen3_tts") {
+      titleEl.textContent = "Qwen3-TTS runtime";
+      $("runtime-info-badge").textContent = boot.qwen_serving?.backend_label || "Resident Worker";
+      $("runtime-info-desc").textContent = `${boot.qwen_serving?.active_model_label || "Qwen3-TTS 1.7B VoiceDesign (BF16)"} · Stays warm between takes and auto-unloads when other GPU jobs need VRAM.`;
+    } else if (activeMode === "song" || activeMode === "music") {
+      titleEl.textContent = "Music runtime";
+      if (smEngineOverride === "stable_audio" || !songState) {
+        $("runtime-info-badge").textContent = "Resident Worker";
+        $("runtime-info-desc").textContent = "Stable Audio 3 Medium (up to 47s stereo) · Auto-unloads for other GPU jobs.";
+      } else {
+        $("runtime-info-badge").textContent = "ComfyUI";
+        $("runtime-info-desc").textContent = `${songState.label || "Music 3"} · Managed via ComfyUI model cache.`;
+      }
+    } else if (activeMode === "sfx") {
+      titleEl.textContent = "SFX runtime";
+      $("runtime-info-badge").textContent = "Resident Worker";
+      $("runtime-info-desc").textContent = "Stable Audio 3 Medium (1–47s stereo) · Auto-unloads when other GPU jobs need VRAM.";
+    } else if (activeMode === "transcribe") {
+      const cur = ASR_ENGINE_COPY[boot.state.transcribe.engine] || ASR_ENGINE_COPY.qwen3;
+      titleEl.textContent = "Transcription runtime";
+      $("runtime-info-badge").textContent = cur[0];
+      $("runtime-info-desc").textContent = `${cur[1]} · ${cur[2]}`;
+    } else {
+      titleEl.textContent = "Alignment runtime";
+      $("runtime-info-badge").textContent = "Forced Aligner";
+      $("runtime-info-desc").textContent = "Word-level forced alignment with optional phoneme boundary refinement.";
+    }
+    queueFit();
   };
 
   // Voices & Sounds Rendering -------------------------------------------------
@@ -421,10 +537,14 @@
         h("button", {
           type: "button", class: "btn compact", text: "Use in TTS",
           onclick: () => {
+            if (boot.state.tts.engine === "qwen3_tts") {
+              boot.state.tts.engine = "breeze_tts2";
+              toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
+            }
             select.value = v.key;
             ttsSourceTab = "saved";
-            refreshTtsSourceTabs();
             refreshVoicePreview();
+            refreshTtsForEngine();
             switchMode("tts");
           },
         }),
@@ -478,15 +598,33 @@
 
   // TTS Progressive Controls --------------------------------------------------
   const refreshTtsSourceTabs = () => {
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
+    const isQwen = eng === "qwen3_tts";
+    const isDrama = eng === "drama3";
+
+    $("tts-source-seg").hidden = isQwen;
+    $("tts-source-qwen").hidden = !isQwen;
+
+    if (isQwen) {
+      $("tts-source-saved").hidden = true;
+      $("tts-source-clone").hidden = true;
+      $("tts-source-preset").hidden = true;
+      return;
+    }
+
     seg(
       $("tts-source-seg"),
-      [["Saved Voice", "saved"], ["Clone Audio", "clone"], ["Preset", "preset"]],
+      [["Saved Voice", "saved"], ["Clone Audio", "clone"], [isDrama ? "Auto Voice" : "Preset", "preset"]],
       ttsSourceTab,
       (val) => {
         ttsSourceTab = val;
         refreshTtsSourceTabs();
+        queueFit();
       },
     );
+    $("tts-preset-desc").textContent = isDrama
+      ? "No reference clip — Drama 3 invents a voice matching your delivery direction and inline [cues]."
+      : "Designs a voice from your direction below, or uses a clear default voice if blank.";
     $("tts-source-saved").hidden = ttsSourceTab !== "saved";
     $("tts-source-clone").hidden = ttsSourceTab !== "clone";
     $("tts-source-preset").hidden = ttsSourceTab !== "preset";
@@ -499,62 +637,288 @@
     $("tts-engine-summary").textContent = info.summary;
   };
 
-  const refreshLanguageAndCues = () => {
-    const lang = boot?.state?.tts?.language === "zh" ? "zh" : "en";
-    seg(
-      $("tts-lang-seg"),
-      [["English", "en"], ["简体中文", "zh"]],
-      lang,
-      (picked) => {
-        boot.state.tts.language = picked;
-        refreshLanguageAndCues();
-      },
-    );
-    $("tts-direction-note").textContent = lang === "zh" ? "Optional · matches Chinese" : "Optional · matches English";
-
-    const starters = lang === "zh"
-      ? [
-          ["压低而紧迫", "以压低而紧迫的语气诉说，带着克制的不安，在句末略微放慢。"],
-          ["温暖纪录片", "沉稳温暖的纪录片叙述口吻，吐字清晰，停顿自然从容。"],
-          ["干练播报", "清晰利落的播报语态，节奏均匀，富有亲和力。"],
-        ]
-      : [
-          ["Quiet urgency", "Speak with quiet urgency and restrained tension, slowing before the final clause."],
-          ["Warm documentary", "Calm, grounded documentary cadence with warm resonance and unhurried pauses."],
-          ["Crisp broadcast", "Clear studio delivery with bright articulation and steady pace."],
-        ];
-    $("tts-tone-starters").replaceChildren(...starters.map(([label, text]) => h("button", {
-      type: "button",
-      class: "chip-btn",
-      text: label,
-      onclick: () => { $("tts-instructions").value = text; },
-    })));
-
-    AudioKit.renderBreezeTagBar($("tts-tagbar"), {
-      language: lang,
-      catalog: boot?.breeze_tags || null,
-      onInsert: (tag, l) => {
-        AudioKit.insertAtCursor($("tts-text"), tag, l);
-        refreshScriptStats();
-      },
-    });
+  const activeDrama3Preset = () => {
+    const t = Number($("tts-drama3-temp").value);
+    const p = Number($("tts-drama3-top-p").value);
+    const k = Number($("tts-drama3-top-k").value);
+    return Object.entries(DRAMA3_SAMPLING_PRESETS).find(([, [pt, pp, pk]]) => (
+      Math.abs(pt - t) < 0.001 && Math.abs(pp - p) < 0.001 && pk === k
+    ))?.[0] || "";
   };
 
   const refreshFinetuneSummary = () => {
-    const g = $("tts-guidance").value || "2.5";
-    const s = Number($("tts-seed").value ?? -1);
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
     const sync = $("tts-align-check").checked;
-    $("tts-finetune-summary").textContent = `${g} · ${s < 0 ? "Auto seed" : `Seed ${s}`} · ${sync ? "Sync on" : "Sync off"}`;
+    const syncLabel = sync ? "Sync on" : "Sync off";
+
+    if (eng === "breeze_tts2") {
+      const g = $("tts-guidance").value || "2.5";
+      const s = Number($("tts-seed").value ?? -1);
+      $("tts-finetune-summary").textContent = `CFG ${g} · ${s < 0 ? "Auto seed" : `Seed ${s}`} · ${syncLabel}`;
+    } else if (eng === "drama3") {
+      const preset = activeDrama3Preset();
+      const t = $("tts-drama3-temp").value || "1.0";
+      const p = $("tts-drama3-top-p").value || "0.9";
+      const k = $("tts-drama3-top-k").value || "0";
+      const isComfy = boot?.drama3_serving?.backend === "comfyui";
+      const s = Number($("tts-drama3-seed").value ?? -1);
+      const base = preset || `${t} / ${p} / k${k}`;
+      const seedPart = isComfy && s >= 0 ? ` · Seed ${s}` : "";
+      $("tts-finetune-summary").textContent = `${base}${seedPart} · ${syncLabel}`;
+    } else {
+      $("tts-finetune-summary").textContent = `Default sampling · ${syncLabel}`;
+    }
+  };
+
+  const refreshTtsFinetune = () => {
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
+    const isBreeze = eng === "breeze_tts2";
+    const isDrama = eng === "drama3";
+    const isQwen = eng === "qwen3_tts";
+
+    $("tts-breeze-params").hidden = !isBreeze;
+    $("tts-drama3-params").hidden = !isDrama;
+    $("tts-qwen-params-note").hidden = !isQwen;
+
+    if (isDrama) {
+      const isComfy = boot?.drama3_serving?.backend === "comfyui";
+      $("tts-drama3-seed-wrap").hidden = !isComfy;
+      $("tts-drama3-sglang-seed-note").hidden = isComfy;
+      seg(
+        $("tts-drama3-preset-seg"),
+        Object.keys(DRAMA3_SAMPLING_PRESETS).map((name) => [name, name]),
+        activeDrama3Preset(),
+        (picked) => {
+          const vals = DRAMA3_SAMPLING_PRESETS[picked];
+          if (!vals) return;
+          $("tts-drama3-temp").value = String(vals[0]);
+          $("tts-drama3-top-p").value = String(vals[1]);
+          $("tts-drama3-top-k").value = String(vals[2]);
+          refreshTtsFinetune();
+        },
+      );
+    }
+    refreshFinetuneSummary();
+  };
+
+  const refreshLanguageAndCues = () => {
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
+    const isBreeze = eng === "breeze_tts2";
+    const isDrama = eng === "drama3";
+    const isQwen = eng === "qwen3_tts";
+
+    $("tts-lang-seg").hidden = !isBreeze;
+    $("tts-lang-select").hidden = !isQwen;
+    $("tts-lang-auto-badge").hidden = !isDrama;
+
+    const dirLabel = $("tts-direction-label");
+    const dirNote = $("tts-direction-note");
+    const dirInput = $("tts-instructions");
+    const startersBox = $("tts-tone-starters");
+    const scriptSub = $("tts-script-subtitle");
+    const scriptBox = $("tts-text");
+    const scriptHint = $("tts-script-hint");
+    const tagbar = $("tts-tagbar");
+    const qwenTip = $("tts-qwen-script-tip");
+
+    $("btn-adapt-drama3").hidden = !isBreeze;
+    if (!isBreeze) {
+      $("tts-adapt-banner").hidden = true;
+      $("btn-undo-adapt").hidden = true;
+    } else {
+      $("btn-undo-adapt").hidden = !previousTtsSnap;
+    }
+
+    if (isBreeze) {
+      const lang = boot?.state?.tts?.language === "zh" ? "zh" : "en";
+      seg(
+        $("tts-lang-seg"),
+        [["English", "en"], ["简体中文", "zh"]],
+        lang,
+        (picked) => {
+          boot.state.tts.language = picked;
+          refreshLanguageAndCues();
+          api.post("/state", {tts: {language: picked}}).catch(() => {});
+        },
+      );
+      dirLabel.textContent = "Voice direction";
+      dirNote.textContent = lang === "zh" ? "Optional · matches Chinese" : "Optional · matches English";
+      dirInput.placeholder = lang === "zh"
+        ? "例如：以压低而紧迫的语气诉说，带着克制的不安，在句末略微放慢。"
+        : "e.g. Speak with quiet urgency and restrained tension, slowing before the final clause.";
+
+      const starters = lang === "zh"
+        ? [
+            ["压低而紧迫", "以压低而紧迫的语气诉说，带着克制的不安，在句末略微放慢。"],
+            ["温暖纪录片", "沉稳温暖的纪录片叙述口吻，吐字清晰，停顿自然从容。"],
+            ["干练播报", "清晰利落的播报语态，节奏均匀，富有亲和力。"],
+          ]
+        : [
+            ["Quiet urgency", "Speak with quiet urgency and restrained tension, slowing before the final clause."],
+            ["Warm documentary", "Calm, grounded documentary cadence with warm resonance and unhurried pauses."],
+            ["Crisp broadcast", "Clear studio delivery with bright articulation and steady pace."],
+          ];
+      startersBox.replaceChildren(...starters.map(([label, text]) => h("button", {
+        type: "button",
+        class: "chip-btn",
+        text: label,
+        onclick: () => { dirInput.value = text; },
+      })));
+
+      tagbar.hidden = false;
+      qwenTip.hidden = true;
+      scriptSub.textContent = lang === "zh"
+        ? "Breeze-TTS-2 · 支持 34 种中文 [...] 音效标签"
+        : "Breeze-TTS-2 · Supports 34 inline (...) vocal cues";
+      scriptBox.placeholder = lang === "zh"
+        ? "我们以为信号在一九九八年就消失了。[叹气] 可每到冬至，第四频道总会重新亮起。"
+        : "We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up.";
+      scriptHint.textContent = lang === "zh"
+        ? "点击上方标签插入光标处。"
+        : "Click any cue above to insert at the cursor.";
+
+      AudioKit.renderBreezeTagBar(tagbar, {
+        language: lang,
+        catalog: boot?.breeze_tags || null,
+        onInsert: (tag, l) => {
+          AudioKit.insertAtCursor(scriptBox, tag, l);
+          refreshScriptStats();
+        },
+      });
+    } else if (isDrama) {
+      dirLabel.textContent = "Opening delivery cue";
+      dirNote.textContent = "Optional · used if script has no [...]";
+      dirInput.placeholder = "e.g. hushed, uneasy, speaking close to the mic";
+
+      const starters = [
+        ["Hushed & uneasy", "hushed, uneasy"],
+        ["Warm narrator", "warm, measured narrator"],
+        ["Urgent whisper", "urgent, quiet whisper"],
+        ["Dry amusement", "dry, understated amusement"],
+      ];
+      startersBox.replaceChildren(...starters.map(([label, text]) => h("button", {
+        type: "button",
+        class: "chip-btn",
+        text: label,
+        onclick: () => { dirInput.value = text; },
+      })));
+
+      tagbar.hidden = false;
+      qwenTip.hidden = true;
+      scriptSub.textContent = "Drama 3 · Inline [cues], <scoped> tags & {phonemes}";
+      scriptBox.placeholder = "We thought the signal faded in nineteen ninety-eight, [hushed, uneasy] yet every winter solstice [sighs] <whisper>channel four wakes up.</whisper>";
+      scriptHint.textContent = "Insert [cues] inline · Select text + <tag> to wrap · {pinyin/Arpabet} fixes reading.";
+
+      AudioKit.renderDrama3TagBar(tagbar, {
+        onInsert: (tag, l) => {
+          AudioKit.insertAtCursor(scriptBox, tag, l);
+          refreshScriptStats();
+        },
+        onWrap: (tagName) => {
+          AudioKit.wrapAtCursor(scriptBox, tagName);
+          refreshScriptStats();
+        },
+      });
+    } else {
+      const langs = boot?.qwen_languages || [
+        "Auto", "English", "Chinese", "Japanese", "Korean",
+        "German", "French", "Russian", "Portuguese", "Spanish", "Italian",
+      ];
+      const curLang = langs.includes(boot?.state?.tts?.qwen_language) ? boot.state.tts.qwen_language : "Auto";
+      boot.state.tts.qwen_language = curLang;
+      $("tts-lang-select").replaceChildren(...langs.map((item) => h("option", {
+        value: item, selected: item === curLang, text: item === "Auto" ? "Auto-detect" : item,
+      })));
+
+      dirLabel.textContent = "Voice description";
+      dirNote.textContent = "Defines speaker timbre, age & delivery";
+      dirInput.placeholder = "e.g. Warm late-30s documentary narrator, grounded alto, calm steady cadence, intimate close studio mic.";
+
+      const starters = [
+        ["Warm narrator", "Warm late-30s documentary narrator, grounded alto, clear studio diction, calm steady rhythm."],
+        ["Crisp anchor", "Confident young broadcast voice, bright articulation, energetic yet balanced studio pacing."],
+        ["Intimate storyteller", "Soft-spoken reflective baritone, close microphone intimacy, unhurried pauses."],
+      ];
+      startersBox.replaceChildren(...starters.map(([label, text]) => h("button", {
+        type: "button",
+        class: "chip-btn",
+        text: label,
+        onclick: () => { dirInput.value = text; },
+      })));
+
+      tagbar.hidden = true;
+      tagbar.replaceChildren();
+      qwenTip.hidden = false;
+      scriptSub.textContent = "Qwen3-TTS · Plain spoken text (up to 1,000 chars)";
+      scriptBox.placeholder = "Welcome back to Night Signal. Tonight we trace how undersea cables connect every ocean basin.";
+      scriptHint.textContent = "Plain spoken words only · No [cues] or <tags>.";
+    }
+    refreshScriptStats();
+    queueFit();
   };
 
   const refreshScriptStats = () => {
+    const statsEl = $("tts-script-stats");
     const txt = ($("tts-text").value || "").trim();
+    const eng = boot?.state?.tts?.engine || "breeze_tts2";
+    statsEl.classList.remove("warn-text");
+
     if (!txt) {
-      $("tts-script-stats").textContent = "0 characters";
+      statsEl.textContent = eng === "qwen3_tts" ? "0 / 1,000 characters" : "0 characters";
       return;
     }
     const estSec = Math.max(1, Math.round(txt.length / 15));
-    $("tts-script-stats").textContent = `${txt.length} characters · ~${estSec}s estimated`;
+    if (eng === "qwen3_tts") {
+      const hasMarkup = /[<>[\]]/.test(txt);
+      const tooLong = txt.length > 1000;
+      const warnings = [];
+      if (tooLong) warnings.push("exceeds 1,000-char limit");
+      if (hasMarkup) warnings.push("remove [ ] / < > tags");
+      if (warnings.length) {
+        statsEl.classList.add("warn-text");
+        statsEl.textContent = `${txt.length} / 1,000 characters · ${warnings.join(" · ")}`;
+        return;
+      }
+      statsEl.textContent = `${txt.length} / 1,000 characters · ~${estSec}s estimated`;
+      return;
+    }
+    statsEl.textContent = `${txt.length} characters · ~${estSec}s estimated`;
+  };
+
+  const renderEngineSegs = () => {
+    if (!boot) return;
+    seg(
+      $("tts-engine-seg"),
+      boot.speech_engines.map((e) => [e.label, e.id]),
+      boot.state.tts.engine,
+      (val) => {
+        boot.state.tts.engine = val;
+        refreshTtsForEngine();
+        api.post("/state", {tts: {engine: val}}).catch(() => {});
+      },
+    );
+    seg(
+      $("vd-engine-seg"),
+      boot.voice_design_engines.map((name) => [name.replace(" VoiceDesign", ""), name]),
+      boot.state.voice_design.engine,
+      (val) => {
+        boot.state.voice_design.engine = val;
+        renderEngineSegs();
+        refreshRuntimePill();
+        renderRuntimeControls();
+        api.post("/state", {voice_design: {engine: val}}).catch(() => {});
+      },
+    );
+  };
+
+  const refreshTtsForEngine = () => {
+    renderEngineSegs();
+    refreshTtsEngineMeta();
+    refreshTtsSourceTabs();
+    refreshLanguageAndCues();
+    refreshTtsFinetune();
+    refreshRuntimePill();
+    renderRuntimeControls();
   };
 
   // Clip Attachment Helpers (Clone, Ducking, Transcribe & Align) --------------
@@ -644,11 +1008,13 @@
         smEngineOverride = "stable_audio";
         renderSongMusicUI();
         refreshRuntimePill();
+        renderRuntimeControls();
         return;
       }
       smEngineOverride = null;
       applySongAnswer(await songApi.post("/settings", {action: "engine", changes: {engine: picked}}));
       refreshRuntimePill();
+      renderRuntimeControls();
     }));
 
     if (isStable) {
@@ -993,6 +1359,7 @@
     }
 
     refreshRuntimePill();
+    renderRuntimeControls();
     renderSessionTakes();
     const {a} = currentStageSlots();
     if (a) {
@@ -1028,21 +1395,39 @@
 
   const runPrimary = guard(async () => {
     if (activeMode === "tts") {
-      const voiceKey = ttsSourceTab === "saved" ? $("tts-voice-select").value : "";
-      const refPath = ttsSourceTab === "clone" ? $("tts-ref-path").value.trim() : "";
+      const eng = boot.state.tts.engine || "breeze_tts2";
+      const isQwen = eng === "qwen3_tts";
+      const isDrama = eng === "drama3";
+      const voiceKey = !isQwen && ttsSourceTab === "saved" ? $("tts-voice-select").value : "";
+      const refPath = !isQwen && ttsSourceTab === "clone" ? $("tts-ref-path").value.trim() : "";
+      const refTranscript = !isQwen && ttsSourceTab === "clone" ? $("tts-ref-transcript").value.trim() : "";
       const payload = {
-        engine: boot.state.tts.engine,
+        engine: eng,
         voice_key: voiceKey,
         reference_path: refPath,
-        reference_transcript: ttsSourceTab === "clone" ? $("tts-ref-transcript").value.trim() : "",
+        reference_transcript: refTranscript,
         instructions: $("tts-instructions").value.trim(),
-        language: boot.state.tts.language || "en",
-        guidance_scale: Number($("tts-guidance").value || 2.5),
-        temperature: Number($("tts-temperature").value || 0.9),
-        seed: Number($("tts-seed").value ?? -1),
+        language: isQwen
+          ? (boot.state.tts.qwen_language || "Auto")
+          : isDrama
+            ? "Auto"
+            : (boot.state.tts.language || "en"),
         align_output: $("tts-align-check").checked,
         text: $("tts-text").value,
       };
+      if (isDrama) {
+        const isComfy = boot?.drama3_serving?.backend === "comfyui";
+        payload.temperature = Number($("tts-drama3-temp").value === "" ? 1.0 : $("tts-drama3-temp").value);
+        payload.top_p = Number($("tts-drama3-top-p").value === "" ? 0.9 : $("tts-drama3-top-p").value);
+        payload.top_k = Number($("tts-drama3-top-k").value === "" ? 0 : $("tts-drama3-top-k").value);
+        payload.seed = isComfy ? Number($("tts-drama3-seed").value === "" ? -1 : $("tts-drama3-seed").value) : -1;
+      } else if (!isQwen) {
+        payload.guidance_scale = Number($("tts-guidance").value === "" ? 2.5 : $("tts-guidance").value);
+        payload.temperature = Number($("tts-temperature").value === "" ? 0.9 : $("tts-temperature").value);
+        payload.seed = Number($("tts-seed").value === "" ? -1 : $("tts-seed").value);
+      } else {
+        payload.seed = -1;
+      }
       const {run} = await api.post("/tts", payload);
       await pollRun("tts", run.id, (res) => {
         if (res.reference_transcript && !$("tts-ref-transcript").value) {
@@ -1284,95 +1669,72 @@
       songRuns = maybeSongBoot.runs || {};
     }
 
-    // Header theme & popovers
-    $("btn-theme-toggle").addEventListener("click", () => {
-      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-      try { localStorage.setItem("h3_studio_theme", next); } catch { /* ignore */ }
-      applyTheme(next);
-    });
-
+    // Header popovers
     const togglePopover = (btn, panel) => {
       const open = panel.hidden;
       panel.hidden = !open;
       btn.setAttribute("aria-expanded", String(open));
       queueFit();
     };
-    $("btn-runtime-pill").addEventListener("click", () => togglePopover($("btn-runtime-pill"), $("runtime-popover")));
+    $("btn-runtime-pill").addEventListener("click", () => {
+      renderRuntimeControls();
+      togglePopover($("btn-runtime-pill"), $("runtime-popover"));
+    });
     $("btn-close-runtime").addEventListener("click", () => {
       $("runtime-popover").hidden = true;
       $("btn-runtime-pill").setAttribute("aria-expanded", "false");
+      queueFit();
     });
     $("btn-open-system").addEventListener("click", () => openSystem((msg) => toast(msg)));
     $("btn-use-in-toggle").addEventListener("click", () => togglePopover($("btn-use-in-toggle"), $("use-in-tray")));
 
-    // Runtime popover controls
-    const renderRuntimeControls = () => {
-      seg(
-        $("breeze-backend-seg"),
-        [
-          ["vLLM-Omni", "vllm_omni"],
-          ["SGLang-Omni", "sglang_omni"],
-          ["ComfyUI", "comfyui"],
-        ],
-        boot.breeze_serving.backend,
-        guard(async (backend) => {
-          Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {backend}));
-          renderRuntimeControls();
-          refreshRuntimePill();
-        }),
-      );
-      const comfyModels = boot.breeze_serving.comfy_models || [];
-      $("breeze-comfy-model").replaceChildren(...comfyModels.map((m) => h("option", {
-        value: m.id, selected: m.id === boot.breeze_serving.comfy_model, text: m.label,
-      })));
-      $("breeze-sleep-mode").value = boot.breeze_serving.sleep_mode || "ram";
-    };
-    renderRuntimeControls();
+    // Runtime popover event listeners
     $("breeze-comfy-model").addEventListener("change", guard(async (ev) => {
       Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {comfy_model: ev.target.value}));
+      renderRuntimeControls();
       refreshRuntimePill();
     }));
     $("breeze-sleep-mode").addEventListener("change", guard(async (ev) => {
       Object.assign(boot.breeze_serving, await api.post("/serving/breeze", {sleep_mode: ev.target.value}));
+      renderRuntimeControls();
+    }));
+    $("drama3-model-select").addEventListener("change", guard(async (ev) => {
+      Object.assign(boot.drama3_serving, await api.post("/serving/drama3", {
+        backend: boot.drama3_serving.backend,
+        model: ev.target.value,
+        comfy_experts: boot.drama3_serving.comfy_experts,
+      }));
+      renderRuntimeControls();
+      refreshRuntimePill();
+    }));
+    $("drama3-experts-select").addEventListener("change", guard(async (ev) => {
+      Object.assign(boot.drama3_serving, await api.post("/serving/drama3", {
+        backend: boot.drama3_serving.backend,
+        model: boot.drama3_serving.model,
+        comfy_experts: ev.target.value,
+      }));
+      renderRuntimeControls();
+      refreshRuntimePill();
     }));
 
-    // Speech & Voice Design engine controls
-    const renderEngineSegs = () => {
-      seg(
-        $("tts-engine-seg"),
-        boot.speech_engines.map((e) => [e.label, e.id]),
-        boot.state.tts.engine,
-        (val) => {
-          boot.state.tts.engine = val;
-          refreshTtsEngineMeta();
-          refreshRuntimePill();
-          renderEngineSegs();
-        },
-      );
-      seg(
-        $("vd-engine-seg"),
-        boot.voice_design_engines.map((name) => [name.replace(" VoiceDesign", ""), name]),
-        boot.state.voice_design.engine,
-        (val) => {
-          boot.state.voice_design.engine = val;
-          renderEngineSegs();
-        },
-      );
-    };
-    renderEngineSegs();
-    refreshTtsEngineMeta();
-    refreshTtsSourceTabs();
-    refreshLanguageAndCues();
-
-    // Hydrate saved TTS fields
+    // Hydrate saved TTS fields before rendering adapted UI
+    ttsSourceTab = boot.state.tts.voice_source || "saved";
     $("tts-instructions").value = boot.state.tts.instructions || "";
     $("tts-text").value = boot.state.tts.text || "";
     $("tts-guidance").value = String(boot.state.tts.guidance_scale ?? 2.5);
     $("tts-temperature").value = String(boot.state.tts.temperature ?? 0.9);
     $("tts-seed").value = String(boot.state.tts.seed ?? -1);
+    $("tts-drama3-temp").value = String(boot.state.tts.drama3_temperature ?? 1.0);
+    $("tts-drama3-top-p").value = String(boot.state.tts.drama3_top_p ?? 0.9);
+    $("tts-drama3-top-k").value = String(boot.state.tts.drama3_top_k ?? 0);
+    $("tts-drama3-seed").value = String(boot.state.tts.seed ?? -1);
     $("tts-align-check").checked = Boolean(boot.state.tts.align_output ?? true);
-    refreshFinetuneSummary();
-    refreshScriptStats();
+    refreshTtsForEngine();
+
+    $("tts-lang-select").addEventListener("change", (ev) => {
+      boot.state.tts.qwen_language = ev.target.value;
+      api.post("/state", {tts: {qwen_language: ev.target.value}}).catch(() => {});
+    });
 
     $("btn-tts-finetune").addEventListener("click", () => {
       const body = $("tts-finetune-body");
@@ -1380,8 +1742,11 @@
       $("btn-tts-finetune").setAttribute("aria-expanded", String(!body.hidden));
       queueFit();
     });
-    ["tts-guidance", "tts-seed", "tts-align-check"].forEach((id) => {
+    ["tts-guidance", "tts-temperature", "tts-seed", "tts-drama3-seed", "tts-align-check"].forEach((id) => {
       $(id).addEventListener("change", refreshFinetuneSummary);
+    });
+    ["tts-drama3-temp", "tts-drama3-top-p", "tts-drama3-top-k"].forEach((id) => {
+      $(id).addEventListener("change", refreshTtsFinetune);
     });
     $("tts-text").addEventListener("input", refreshScriptStats);
     $("tts-voice-select").addEventListener("change", refreshVoicePreview);
@@ -1407,10 +1772,14 @@
         apiBase: "/audio/api",
         initialTab,
         onSelect: (v) => {
+          if (boot.state.tts.engine === "qwen3_tts") {
+            boot.state.tts.engine = "breeze_tts2";
+            toast("Switched TTS model to Breeze-TTS-2 for saved voice cloning.");
+          }
           $("tts-voice-select").value = v.key;
           ttsSourceTab = "saved";
-          refreshTtsSourceTabs();
           refreshVoicePreview();
+          refreshTtsForEngine();
           switchMode("tts");
         },
         onSelectSound: (s) => {
@@ -1690,6 +2059,7 @@
             boot.state.transcribe.engine = e.id;
             renderAnalyzeControls();
             refreshRuntimePill();
+            renderRuntimeControls();
           },
         },
         h("div", {class: "row between", style: "width:100%"},

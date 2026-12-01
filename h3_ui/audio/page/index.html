@@ -28,10 +28,6 @@
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
       </button>
 
-      <button type="button" class="btn icon-btn" id="btn-theme-toggle" aria-label="Switch light or dark theme" title="Switch light or dark theme">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
-      </button>
-
       <button type="button" class="btn" id="btn-interrupt">Interrupt</button>
 
       <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
@@ -45,20 +41,45 @@
   <!-- Collapsible Header Runtime & Memory Popover Bar -->
   <section id="runtime-popover" class="runtime-popover" aria-label="Engine runtime and memory settings" hidden>
     <div class="row wrap gap-md">
-      <strong class="small">Engine runtime</strong>
-      <div class="seg" id="breeze-backend-seg" role="group" aria-label="Breeze-TTS-2 serving mode"></div>
-      <label class="inline-field">
-        <span class="small muted">Weights</span>
-        <select id="breeze-comfy-model" class="field compact-select"></select>
-      </label>
-      <label class="inline-field">
-        <span class="small muted">When idle</span>
-        <select id="breeze-sleep-mode" class="field compact-select">
-          <option value="ram">Sleep to RAM automatically</option>
-          <option value="warm">Keep warm on GPU</option>
-        </select>
-      </label>
-      <span class="badge warn" id="breeze-license-badge">Research / Non-Commercial weights</span>
+      <strong class="small" id="runtime-popover-title">Engine runtime</strong>
+
+      <!-- Breeze-TTS-2 runtime controls -->
+      <div class="row wrap gap-md" id="runtime-breeze-controls">
+        <div class="seg" id="breeze-backend-seg" role="group" aria-label="Breeze-TTS-2 serving mode"></div>
+        <label class="inline-field" id="breeze-comfy-weights-wrap">
+          <span class="small muted">Weights</span>
+          <select id="breeze-comfy-model" class="field compact-select"></select>
+        </label>
+        <span class="badge soft" id="breeze-omni-weights-badge" hidden>BF16 (~7.5 GB)</span>
+        <label class="inline-field" id="breeze-sleep-wrap">
+          <span class="small muted">When idle</span>
+          <select id="breeze-sleep-mode" class="field compact-select">
+            <option value="auto">Sleep to RAM automatically</option>
+            <option value="off">Stop when idle</option>
+          </select>
+        </label>
+        <span class="small muted" id="breeze-sglang-note" hidden></span>
+        <span class="badge warn" id="breeze-license-badge">Research / Non-Commercial weights</span>
+      </div>
+
+      <!-- Drama 3 runtime controls -->
+      <div class="row wrap gap-md" id="runtime-drama3-controls" hidden>
+        <div class="seg" id="drama3-backend-seg" role="group" aria-label="Drama 3 serving mode"></div>
+        <label class="inline-field">
+          <span class="small muted">Weights</span>
+          <select id="drama3-model-select" class="field compact-select"></select>
+        </label>
+        <label class="inline-field" id="drama3-experts-wrap" hidden>
+          <span class="small muted">Experts</span>
+          <select id="drama3-experts-select" class="field compact-select"></select>
+        </label>
+      </div>
+
+      <!-- Qwen3-TTS & other modes runtime summary -->
+      <div class="row wrap gap-md" id="runtime-info-controls" hidden>
+        <span class="badge soft" id="runtime-info-badge">Resident Worker</span>
+        <span class="small muted" id="runtime-info-desc"></span>
+      </div>
     </div>
     <div class="row gap-sm">
       <button type="button" class="link-btn" id="btn-open-system">All serving settings →</button>
@@ -135,21 +156,32 @@
             </label>
           </div>
 
-          <!-- Sub-panel: Neutral Preset -->
+          <!-- Sub-panel: Neutral Preset / Auto Voice -->
           <div id="tts-source-preset" class="stack tight" hidden>
-            <p class="small muted">Uses the model's built-in default studio voice, steered by your voice direction below.</p>
+            <p class="small muted" id="tts-preset-desc">Designs a voice from your direction below, or uses a clear default voice if blank.</p>
+          </div>
+
+          <!-- Sub-panel: Qwen3-TTS Prompt-Driven VoiceDesign -->
+          <div id="tts-source-qwen" class="slot-card" hidden>
+            <div class="row between gap-sm">
+              <strong class="small">Prompt-driven Voice Design</strong>
+              <span class="badge soft">No ref clip</span>
+            </div>
+            <p class="small muted">Qwen3-TTS 1.7B generates the speaker directly from your voice description below. To clone a saved voice or audio clip, switch to Breeze-TTS-2 or Drama 3.</p>
           </div>
         </section>
 
         <section class="card">
-          <div class="row between">
+          <div class="row between gap-sm">
             <span class="eyebrow">Delivery &amp; Language</span>
             <div class="seg compact-seg" id="tts-lang-seg" role="group" aria-label="Speech language"></div>
+            <select id="tts-lang-select" class="field compact-select" aria-label="Qwen3-TTS language" hidden></select>
+            <span class="badge soft" id="tts-lang-auto-badge" hidden>Auto-detect</span>
           </div>
 
           <label class="stack tight">
             <div class="row between">
-              <span class="small strong">Voice direction</span>
+              <span class="small strong" id="tts-direction-label">Voice direction</span>
               <span class="small muted" id="tts-direction-note">Optional · matches English</span>
             </div>
             <textarea id="tts-instructions" class="field" rows="2" placeholder="e.g. Speak with quiet urgency and restrained tension, slowing before the final clause."></textarea>
@@ -164,7 +196,8 @@
             </button>
 
             <div id="tts-finetune-body" class="stack" hidden>
-              <div class="grid-three">
+              <!-- Breeze-TTS-2 sampling -->
+              <div id="tts-breeze-params" class="grid-three">
                 <label class="stack tight">
                   <span class="small muted">Guidance (1–10)</span>
                   <input type="number" id="tts-guidance" class="field mono" min="0.5" max="10" step="0.5" value="2.5">
@@ -178,6 +211,34 @@
                   <input type="number" id="tts-seed" class="field mono" value="-1">
                 </label>
               </div>
+
+              <!-- Drama 3 sampling -->
+              <div id="tts-drama3-params" class="stack tight" hidden>
+                <div class="seg three compact-seg" id="tts-drama3-preset-seg" role="group" aria-label="Drama 3 sampling preset"></div>
+                <div class="grid-three">
+                  <label class="stack tight">
+                    <span class="small muted">Temp (0–2)</span>
+                    <input type="number" id="tts-drama3-temp" class="field mono" min="0" max="2" step="0.05" value="1.0">
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Top-p</span>
+                    <input type="number" id="tts-drama3-top-p" class="field mono" min="0.05" max="1" step="0.05" value="0.9">
+                  </label>
+                  <label class="stack tight">
+                    <span class="small muted">Top-k (0=all)</span>
+                    <input type="number" id="tts-drama3-top-k" class="field mono" min="0" max="4096" step="1" value="0">
+                  </label>
+                </div>
+                <label class="row between gap-sm" id="tts-drama3-seed-wrap" hidden>
+                  <span class="small muted">ComfyUI seed (-1 auto)</span>
+                  <input type="number" id="tts-drama3-seed" class="field mono compact-num" value="-1">
+                </label>
+                <p class="small muted" id="tts-drama3-sglang-seed-note">SGLang-Omni generates a fresh take each run (seed is ComfyUI-only).</p>
+              </div>
+
+              <!-- Qwen3-TTS note -->
+              <p class="small muted" id="tts-qwen-params-note" hidden>Qwen3-TTS 1.7B uses built-in VoiceDesign sampling defaults.</p>
+
               <label class="check-row">
                 <span>Sync word timestamps for karaoke &amp; subtitles</span>
                 <input type="checkbox" id="tts-align-check" checked>
@@ -560,14 +621,14 @@
       <!-- MODE WORKSPACE 1: TTS Script & Categorized Cue Composer -->
       <div class="card mode-stage" data-stage="tts">
         <div class="row between wrap">
-          <div class="row gap-sm">
+          <div class="row gap-sm wrap">
             <h2>Script</h2>
-            <span class="small muted">Single passage or `Speaker: line` dialogue</span>
+            <span class="small muted" id="tts-script-subtitle">Single passage with inline Breeze vocal cues</span>
           </div>
           <div class="row gap-xs wrap">
             <button type="button" class="btn compact" id="btn-undo-adapt" hidden>Undo adaptation</button>
             <button type="button" class="btn soft-btn compact" id="btn-adapt-drama3">Adapt Drama 3 cues</button>
-            <button type="button" class="btn compact" data-open-task="TTS">Multi-speaker Soundstage →</button>
+            <button type="button" class="btn compact" id="btn-tts-soundstage" data-open-task="TTS">Multi-speaker Soundstage →</button>
           </div>
         </div>
 
@@ -594,11 +655,15 @@
 
         <div id="tts-tagbar"></div>
 
+        <p id="tts-qwen-script-tip" class="inline-tip small muted" hidden>
+          Qwen3-TTS speaks plain words without <code>[cues]</code> or <code>&lt;tags&gt;</code> (up to 1,000 characters). Shape timbre, emotion, and pacing in Voice description on the left.
+        </p>
+
         <textarea id="tts-text" class="field script-box" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
 
         <div class="row between wrap small muted">
           <span id="tts-script-stats">0 characters</span>
-          <span>Click any cue above to insert at the cursor.</span>
+          <span id="tts-script-hint">Click any cue above to insert at the cursor.</span>
         </div>
       </div>
 

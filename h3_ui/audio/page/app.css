@@ -82,6 +82,7 @@ button:disabled, input:disabled, select:disabled { cursor: not-allowed; opacity:
 h1, h2, h3, p { margin: 0; }
 
 .studio-shell { min-height: 100vh; display: flex; flex-direction: column; }
+html[data-framed="true"] .studio-shell { min-height: 0; }
 
 /* Single Unified Studio Command Bar */
 .topbar {
@@ -293,6 +294,21 @@ h1, h2, h3, p { margin: 0; }
 .badge { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .badge.soft { background: var(--soft); color: var(--ink); }
 .badge.warn { background: var(--warn-bg); color: var(--warn-ink); }
+.warn-text { color: var(--warn-ink); font-weight: 600; }
+.inline-tip {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+}
+.inline-tip code {
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
 
 .field {
   width: 100%; min-height: 36px; padding: 7px 10px;

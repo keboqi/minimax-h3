@@ -202,9 +202,16 @@ def synthesize_single_speech(
 
     if resolved_engine == ENGINE_QWEN3_TTS:
         desc = str(instructions or "Clear, natural studio voice with balanced pacing.").strip()
-        qwen_lang = "Chinese" if detect_speech_language(cleaned_input, language) == "zh" else (
-            "English" if str(language).lower().startswith("en") else "Auto"
-        )
+        lang_lookup = {item.lower(): item for item in qwen_voice_design.LANGUAGES}
+        raw_lang = str(language or "").strip().lower()
+        if raw_lang in lang_lookup:
+            qwen_lang = lang_lookup[raw_lang]
+        elif raw_lang in {"zh", "zh-cn", "zh-hans", "mandarin", "简体中文", "中文"}:
+            qwen_lang = "Chinese"
+        elif raw_lang in {"en", "en-us", "en-gb"}:
+            qwen_lang = "English"
+        else:
+            qwen_lang = "Auto"
         plain_spoken = strip_breeze_tags(strip_notes(cleaned_input))
         report("Synthesizing with Qwen3-TTS")
         clip_path, _transcript = qwen_voice_design.generate_reference(
@@ -213,7 +220,7 @@ def synthesize_single_speech(
         samples = pcm.load_audio_file(clip_path, 24000, stereo=False)
         pcm.write_wav(samples, 24000, target)
         clip_path.unlink(missing_ok=True)
-        backend_label = "audio-tools-venv"
+        backend_label = "Qwen3-TTS 1.7B"
         spoken_clean = plain_spoken
         rate = 24000
     else:
@@ -230,22 +237,29 @@ def synthesize_single_speech(
             lang_code = detect_speech_language(cleaned_input, language)
             formatted_text = normalize_breeze_tags(cleaned_input, lang_code)
             spoken_clean = strip_breeze_tags(formatted_text)
+            sampling: dict[str, Any] = {
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "guidance_scale": float(guidance_scale),
+            }
+            if int(seed) >= 0:
+                sampling["seed"] = int(seed)
+            if instructions.strip():
+                sampling["instructions"] = instructions.strip()
         else:
             formatted_text = cleaned_input
             if instructions.strip() and "[" not in formatted_text:
                 formatted_text = f"[{instructions.strip()}] {formatted_text}"
             spoken_clean = strip_breeze_tags(strip_notes(cleaned_input))
-
-        sampling: dict[str, Any] = {
-            "temperature": float(temperature),
-            "top_p": float(top_p),
-            "top_k": int(top_k),
-            "guidance_scale": float(guidance_scale),
-        }
-        if int(seed) >= 0:
-            sampling["seed"] = int(seed)
-        if instructions.strip():
-            sampling["instructions"] = instructions.strip()
+            sampling = {
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+            }
+            # ComfyUI Drama 3 accepts per-request seed; SGLang-Omni FishOmni rejects it.
+            if int(seed) >= 0 and getattr(speaker, "settings", None) is None:
+                sampling["seed"] = int(seed)
 
         report(f"Generating speech with {speaker.label}")
         spoken_result: SpokenLine | None = None
