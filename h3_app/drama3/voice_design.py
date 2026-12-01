@@ -17,7 +17,8 @@ from h3_app.voice_design import validate_inputs
 
 ENGINE_DRAMA3 = "Drama 3"
 ENGINE_QWEN = "Qwen3-TTS VoiceDesign"
-VOICE_DESIGN_ENGINES = (ENGINE_DRAMA3, ENGINE_QWEN)
+ENGINE_BREEZE = "Breeze-TTS-2"
+VOICE_DESIGN_ENGINES = (ENGINE_DRAMA3, ENGINE_QWEN, ENGINE_BREEZE)
 # Drama 3's reliability rules: speech opens the line; the first cue follows the opening phrase.
 _OPENING = re.compile(r"[,;:.!?，、；：。！？](?=\s*\S)")
 
@@ -97,3 +98,91 @@ def generate_drama3_references(briefs, request, runtime, services, *, free_gpu, 
                    else DesignResult(update.key, None, transcript, str(update.error)))
         else:
             yield update
+
+
+def _breeze_design_temperature(temperature: float) -> float:
+    """Keep Breeze-TTS-2 voice design inside a clean range even if Drama 3's Expressive 2.0 is set."""
+    val = float(temperature)
+    if val > 1.5:
+        return 0.9
+    return max(0.0, val)
+
+
+def generate_breeze_references(
+    briefs,
+    runtime,
+    services=None,
+    *,
+    temperature: float = 0.9,
+    top_p: float = 1.0,
+    top_k: int = 50,
+    guidance_scale: float = 3.0,
+    parallel: int = 1,
+    free_gpu,
+    hf_token=None,
+):
+    """Design ``{key: (description, preview)}`` with Breeze-TTS-2; yield status updates and one ``DesignResult`` each.
+
+    Prepares the configured Breeze-TTS-2 backend once, then synthesizes takes concurrently up to
+    ``parallel`` (parallel on vLLM-Omni/SGLang-Omni, sequential on ComfyUI). Failures stay per voice.
+    """
+    from pathlib import Path
+    from h3_app.audio import pcm as audio_pcm
+    from h3_app.audio.breeze_tags import strip_breeze_tags
+    from h3_app.audio.tts import BreezeLineSpeaker
+
+    validated: dict[object, tuple[str, str]] = {}
+    for key, (description, text) in briefs.items():
+        try:
+            desc, preview, _lang = validate_inputs(description, text, "Auto")
+            clean_preview = strip_breeze_tags(" ".join(preview.split()))
+            if not clean_preview:
+                raise H3Error("Add preview speech text for Breeze-TTS-2 voice design.")
+            validated[key] = (" ".join(desc.split()), clean_preview)
+        except H3Error as exc:
+            yield DesignResult(key, None, "", str(exc))
+    if not validated:
+        return
+
+    if services is not None and getattr(services, "models", None) is not None:
+        services.models.unload_prompt_rewriter()
+
+    speaker = BreezeLineSpeaker(runtime)
+    yield from speaker.ready(free_gpu, hf_token=hf_token)
+
+    folder = Path(runtime.output_dir) / "drama3_voices"
+    folder.mkdir(parents=True, exist_ok=True)
+    lines = [(key, preview, None, "") for key, (_desc, preview) in validated.items()]
+    line_instructions = {key: desc for key, (desc, _preview) in validated.items()}
+    sampling = {
+        "temperature": _breeze_design_temperature(temperature),
+        "top_p": max(0.05, min(1.0, float(top_p))),
+        "guidance_scale": float(guidance_scale),
+    }
+    if int(top_k) > 0:
+        sampling["top_k"] = int(top_k)
+    else:
+        sampling["top_k"] = 50
+
+    total = len(validated)
+    done = 0
+    yield GenerationUpdate(None, f"Designing {total} voice(s) on {speaker.label}…")
+    for batch in speaker.speak(
+        lines,
+        sampling=sampling,
+        parallel=max(1, int(parallel or 1)),
+        thread_prefix="breeze-voice",
+        keep_going=True,
+        line_instructions=line_instructions,
+    ):
+        for spoken in batch:
+            done += 1
+            transcript = validated[spoken.key][1]
+            if spoken.samples.size > 0 and not spoken.problem:
+                target = folder / f"BreezeVoiceDesign_{uuid.uuid4().hex}.wav"
+                audio_pcm.write_wav(spoken.samples, spoken.rate, target)
+                yield DesignResult(spoken.key, str(target), transcript)
+            else:
+                yield DesignResult(spoken.key, None, transcript, spoken.problem or "No audio generated.")
+        if batch:
+            yield GenerationUpdate(None, f"Designed {done}/{total} voice(s) on {speaker.label}.")

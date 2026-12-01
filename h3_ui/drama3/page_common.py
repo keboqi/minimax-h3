@@ -39,8 +39,14 @@ def check_proposal(proposal: dict, expected) -> None:
 
 
 # The Speak step's defaults, for a project saved before a field existed.
-SPEECH_DEFAULTS = {"temperature": 2.0, "top_p": 1.0, "top_k": 30, "max_frames": 8192, "parallel": 16, "retries": 0,
-                   "word_timing": True, "script_mode": "Basic", "text": "", "title": "", "tts_engine": "drama3"}
+SPEECH_DEFAULTS = {
+    "temperature": 2.0, "top_p": 1.0, "top_k": 30, "max_frames": 8192, "parallel": 16, "retries": 0,
+    "word_timing": True, "script_mode": "Basic", "text": "", "title": "",
+    "tts_engine": "drama3",
+    "breeze_translate_mode": "single",
+    "breeze_translate_model": "gemma-4-26b-a4b-it",
+    "breeze_guidance_scale": 2.5,
+}
 
 
 @dataclass

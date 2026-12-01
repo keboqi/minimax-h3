@@ -226,6 +226,12 @@ button.step:hover { background: var(--surface); }
 .warnings { margin: 0; padding: 10px 12px 10px 30px; border-radius: 10px; background: var(--flag-bg); font-size: 13px; color: var(--flag); }
 .inspector-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sound-settings { padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.speech-engine-controls { width: 100%; display: flex; flex-direction: column; gap: 10px; }
+.speech-engine-controls .field { width: 100%; }
+.breeze-translate-box { width: 100%; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: var(--surface-2, var(--bg)); display: flex; flex-direction: column; gap: 8px; }
+.breeze-translate-box select { width: 100%; }
+.breeze-take-meta { width: 100%; }
+.breeze-take-meta p { margin: 0; line-height: 1.45; }
 .music-controls { display: grid; gap: 10px; width: 100%; }
 .music-settings { border-top: 1px solid var(--line); }
 .music-controls output { min-width: 4ch; text-align: right; }

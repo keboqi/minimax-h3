@@ -95,12 +95,14 @@ class _Budget:
         self.day: dict[str, tuple[datetime.date, int]] = {}
         self.resting: dict[str, float] = {}
 
-    def reserve(self, tokens: int) -> tuple[str, list] | None:
+    def reserve(self, tokens: int, models: tuple[str, ...] = MODELS) -> tuple[str, list] | None:
         """A model with room for ``tokens`` and its ledger entry, or None when all are spent."""
         now = time.monotonic()
         today = datetime.date.today()
         with self.lock:
-            for model in MODELS:
+            for model in models:
+                if model not in self.minute:
+                    self.minute[model] = deque()
                 if self.resting.get(model, 0.0) > now:
                     continue
                 window = self.minute[model]
@@ -135,34 +137,62 @@ def _reply_text(payload: dict[str, Any]) -> str:
     return "".join(str(part.get("text", "")) for part in parts if not part.get("thought")).strip()
 
 
-def ask(prompt: str, *, max_output_tokens: int = 512, timeout: float = DEFAULT_TIMEOUT) -> str | None:
+def _ordered_models(preferred: str | None, *, allow_fallback: bool = True) -> tuple[str, ...]:
+    cleaned = str(preferred or "").strip()
+    if not cleaned:
+        return MODELS
+    if not allow_fallback:
+        return (cleaned,)
+    return (cleaned, *(m for m in MODELS if m != cleaned))
+
+
+def ask(
+    prompt: str,
+    *,
+    max_output_tokens: int = 512,
+    timeout: float = DEFAULT_TIMEOUT,
+    model: str | None = None,
+    temperature: float = 0.0,
+    bypass_budget: bool = False,
+    allow_fallback: bool = True,
+) -> str | None:
     """Gemma's reply to one self-contained prompt, or None so the caller falls back.
 
     The instructions travel in the user turn: Gemma on the Gemini API has no system role.
+    When ``model`` is provided, that model is tried first (falling back to the other Gemma
+    models on 404/429/5xx unless ``allow_fallback=False``). ``bypass_budget=True`` skips
+    the small background-check token cap for explicit user-triggered requests.
     """
     key = _api_key() if enabled() else ""
     if not key or not str(prompt or "").strip():
         return None
     tokens = estimate_tokens(prompt) + max_output_tokens
     body = {"contents": [{"role": "user", "parts": [{"text": str(prompt)}]}],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": max_output_tokens}}
+            "generationConfig": {"temperature": float(temperature), "maxOutputTokens": int(max_output_tokens)}}
     deadline = time.monotonic() + timeout
-    for _attempt in MODELS:
+    candidates = _ordered_models(model, allow_fallback=allow_fallback)
+    for candidate in candidates:
         remaining = deadline - time.monotonic()
-        reserved = _BUDGET.reserve(tokens) if remaining >= 1.0 else None
-        if reserved is None:
+        if remaining < 1.0:
             return None
-        model, entry = reserved
+        entry: list | None = None
+        if bypass_budget:
+            chosen = candidate
+        else:
+            reserved = _BUDGET.reserve(tokens, candidates)
+            if reserved is None:
+                return None
+            chosen, entry = reserved
         try:
             response = requests.post(
-                f"{GEMINI_API_ROOT}/v1beta/models/{model}:generateContent",
+                f"{GEMINI_API_ROOT}/v1beta/models/{chosen}:generateContent",
                 headers={"x-goog-api-key": key, "Content-Type": "application/json"},
                 json=body, timeout=remaining,
             )
         except requests.RequestException:
             return None
         if response.status_code in (404, 429) or response.status_code >= 500:
-            _BUDGET.rest(model, MISSING_REST_SECONDS if response.status_code == 404 else BUSY_REST_SECONDS)
+            _BUDGET.rest(chosen, MISSING_REST_SECONDS if response.status_code == 404 else BUSY_REST_SECONDS)
             continue  # the other model has its own quota and deployment
         if not response.ok:
             return None
@@ -171,7 +201,7 @@ def ask(prompt: str, *, max_output_tokens: int = 512, timeout: float = DEFAULT_T
         except ValueError:
             return None
         used = (payload.get("usageMetadata") or {}).get("totalTokenCount")
-        if isinstance(used, int) and used > 0:
+        if entry is not None and isinstance(used, int) and used > 0:
             _BUDGET.settle(entry, used)
         return _reply_text(payload) or None
     return None

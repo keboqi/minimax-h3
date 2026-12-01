@@ -65,27 +65,42 @@ class GenerationHandlers:
         return tuple(sounds)
 
     def generate_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                        tts_engine="drama3", writer_config=None):
+                        tts_engine="drama3", writer_config=None, breeze_translate_mode="single",
+                        breeze_translate_model="", breeze_guidance_scale=2.5, voice_descriptions=()):
         """Inputs: text, then (voice, audio, transcript) per speaker slot, then settings and sound slots.
 
         The parameter list is generated from the slot count; see ``_drama3_signature``.
         Lines with a saved take for the same text, voice and sampling are reused.
         """
-        yield from self._drama3_job(values, progress, publish=publish, tts_engine=tts_engine, writer_config=writer_config)
+        yield from self._drama3_job(
+            values, progress, publish=publish, tts_engine=tts_engine, writer_config=writer_config,
+            breeze_translate_mode=breeze_translate_mode, breeze_translate_model=breeze_translate_model,
+            breeze_guidance_scale=breeze_guidance_scale, voice_descriptions=voice_descriptions,
+        )
 
     def regenerate_drama3_line(self, line, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                               tts_engine="drama3", writer_config=None):
+                               tts_engine="drama3", writer_config=None, breeze_translate_mode="single",
+                               breeze_translate_model="", breeze_guidance_scale=2.5, voice_descriptions=()):
         """Generate one line's take again (``line`` is its take key from the takes table), then remix."""
         if not line:
             raise gr.Error("Choose a line from the takes table first.")
-        yield from self._drama3_job(values, progress, publish=publish, regenerate=(str(line),),
-                                    tts_engine=tts_engine, writer_config=writer_config)
+        yield from self._drama3_job(
+            values, progress, publish=publish, regenerate=(str(line),),
+            tts_engine=tts_engine, writer_config=writer_config,
+            breeze_translate_mode=breeze_translate_mode, breeze_translate_model=breeze_translate_model,
+            breeze_guidance_scale=breeze_guidance_scale, voice_descriptions=voice_descriptions,
+        )
 
     def remix_drama3(self, *values, progress=gr.Progress(track_tqdm=False), publish=True,
-                     tts_engine="drama3", writer_config=None):
+                     tts_engine="drama3", writer_config=None, breeze_translate_mode="single",
+                     breeze_translate_model="", breeze_guidance_scale=2.5, voice_descriptions=()):
         """Rebuild the mix from saved takes, with the current sounds and effects; nothing is generated."""
-        yield from self._drama3_job(values, progress, publish=publish, remix_only=True,
-                                    tts_engine=tts_engine, writer_config=writer_config)
+        yield from self._drama3_job(
+            values, progress, publish=publish, remix_only=True,
+            tts_engine=tts_engine, writer_config=writer_config,
+            breeze_translate_mode=breeze_translate_mode, breeze_translate_model=breeze_translate_model,
+            breeze_guidance_scale=breeze_guidance_scale, voice_descriptions=voice_descriptions,
+        )
 
     def repair_drama3_words(self, output):
         """Refresh subtitle metadata for the existing audio; speech and mix remain unchanged."""
@@ -120,7 +135,7 @@ class GenerationHandlers:
         from h3_app import audio_tools
         from h3_app.drama3.serving.config import BACKEND_COMFYUI, load_drama3_settings
         from h3_app.drama3.serving.generate import preload_served
-        from h3_app.drama3.voice_design import ENGINE_QWEN
+        from h3_app.drama3.voice_design import ENGINE_BREEZE, ENGINE_QWEN
         from h3_models import resolve_hf_token
 
         runtime, hf_token = self._runtime_config(), resolve_hf_token()
@@ -138,9 +153,23 @@ class GenerationHandlers:
             for update in preload_served(runtime=runtime, free_gpu=self.free_comfy_vram, hf_token=hf_token):
                 yield update.status
 
+        def breeze_backend():
+            from h3_app.audio.tts import BreezeLineSpeaker
+
+            speaker = BreezeLineSpeaker(runtime)
+            for update in speaker.ready(self.free_comfy_vram, hf_token=hf_token):
+                if getattr(update, "status", ""):
+                    yield update.status
+
         qwen = voice_engine == ENGINE_QWEN
-        # Drama 3 voice design runs on the active Drama 3 backend, so it loads first then.
-        steps = [("Qwen VoiceDesign", lambda: audio_tool("voice_design")) if qwen else (drama3_label, drama3_backend)]
+        breeze = voice_engine in (ENGINE_BREEZE, "breeze_tts2")
+        # Drama 3 voice design runs on the active Drama 3 backend; Breeze-TTS-2 runs on its serving backend.
+        if qwen:
+            steps = [("Qwen VoiceDesign", lambda: audio_tool("voice_design"))]
+        elif breeze:
+            steps = [("Breeze-TTS-2", breeze_backend)]
+        else:
+            steps = [(drama3_label, drama3_backend)]
         if script_mode == drama3_writer.DRAMA3_SCRIPT_ADVANCED:
             steps.append(("Stable Audio 3 Medium", lambda: audio_tool("stable_audio")))
         if qwen:

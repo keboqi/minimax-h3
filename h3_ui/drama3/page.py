@@ -18,6 +18,19 @@ from typing import Any, Callable
 
 from fastapi import Body, FastAPI, Request
 
+from h3_app.audio.breeze_script import (
+    BREEZE_TRANSLATE_MODES,
+    BREEZE_TRANSLATE_MODELS,
+    DEFAULT_BREEZE_MODEL_BY_MODE,
+    DEFAULT_BREEZE_TRANSLATE_MODE,
+    DEFAULT_BREEZE_TRANSLATE_MODEL,
+    GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
+    GEMMA_SINGLE_DEFAULT_MODEL,
+    TRANSLATE_MODE_LINE_BY_LINE,
+    TRANSLATE_MODE_SINGLE,
+    resolve_translate_model,
+)
+from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
 from h3_app.drama3.results import result_settings
 from h3_app.errors import H3Error
 from h3_app.project_transfer import clear_local_project_history_takes
@@ -52,10 +65,22 @@ STATIC_TYPES.update({f"effect-demo-{kind}.webp": "image/webp" for kind in ("came
 GENERATE, REMIX, REGENERATE = "generate", "remix", "regenerate"
 SETTING_FIELDS = {"temperature": float, "top_p": float, "top_k": int, "word_timing": bool, "parallel": int,
                   "retries": int, "max_frames": int, "auto_save_speakers": bool, "auto_illustrate": bool,
-                  "tts_engine": str}
+                  "tts_engine": str, "breeze_translate_mode": str, "breeze_translate_model": str,
+                  "breeze_guidance_scale": float}
 # The Speak step's slider ranges, which the page draws and saved values are kept inside.
 SETTING_RANGES = {"temperature": (0.0, 2.0, 0.05), "top_p": (0.05, 1.0, 0.05), "top_k": (0, 4096, 1),
-                  "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1)}
+                  "parallel": (1, 32, 1), "retries": (0, 4, 1), "max_frames": (1, 8192, 1),
+                  "breeze_guidance_scale": (0.5, 6.0, 0.1)}
+SETTING_CHOICES = {
+    "tts_engine": (ENGINE_DRAMA3, ENGINE_BREEZE_TTS2),
+    "breeze_translate_mode": BREEZE_TRANSLATE_MODES,
+    "breeze_translate_model": BREEZE_TRANSLATE_MODELS,
+}
+BREEZE_SAMPLING_PRESETS = {
+    "Calm": (0.7, 0.9, 50),
+    "Natural": (0.9, 0.95, 50),
+    "Expressive": (1.1, 1.0, 50),
+}
 RUN_KIND = "speak"
 
 
@@ -101,15 +126,22 @@ def result_payload(path: str | Path | None, settings: dict | None = None) -> dic
                       "speaker": str(chunk.get("name") or f"Speaker {chunk.get('speaker', 0)}"),
                       "text": clean_line(chunk.get("text", "")), "seconds": chunk.get("seconds"),
                       "status": _take_status(chunk), "warnings": list(chunk.get("warnings") or []),
-                      "start": chunk.get("start"), "end": chunk.get("end")})
+                      "start": chunk.get("start"), "end": chunk.get("end"),
+                      **({"breeze_instructions": chunk["breeze_instructions"]} if chunk.get("breeze_instructions") else {}),
+                      **({"breeze_text": chunk["breeze_text"]} if chunk.get("breeze_text") else {})})
     file = Path(path)
     return {**timeline_payload(settings), "file": file.name, "version": file.stat().st_mtime_ns,
-            "title": settings.get("title") or "", "word_timing": bool(settings.get("word_timing")), "takes": takes}
+            "title": settings.get("title") or "", "word_timing": bool(settings.get("word_timing")),
+            **({"tts_engine": settings["tts_engine"]} if settings.get("tts_engine") else {}),
+            **({"breeze_translate_mode": settings["breeze_translate_mode"]} if settings.get("breeze_translate_mode") else {}),
+            **({"breeze_translate_model": settings["breeze_translate_model"]} if settings.get("breeze_translate_model") else {}),
+            "takes": takes}
 
 
 def _preset(data: dict) -> str | None:
     current = tuple(float(speech_value(data, key)) for key in ("temperature", "top_p", "top_k"))
-    return next((name for name, values in DRAMA3_SAMPLING_PRESETS.items()
+    table = BREEZE_SAMPLING_PRESETS if speech_value(data, "tts_engine") == ENGINE_BREEZE_TTS2 else DRAMA3_SAMPLING_PRESETS
+    return next((name for name, values in table.items()
                  if tuple(float(value) for value in values) == current), None)
 
 
@@ -257,10 +289,24 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         owner_of(request)
         return {"gpu": has_gpu(),
                 "background_music": has_gpu() and generate_music is not None,
-                "tts_engines": [{"id": "drama3", "label": "Drama 3"}, {"id": "breeze_tts2", "label": "Breeze-TTS-2"}],
+                "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},
+                                {"id": ENGINE_BREEZE_TTS2, "label": "Breeze-TTS-2"}],
+                "breeze_translate": {
+                    "modes": [
+                        {"id": TRANSLATE_MODE_SINGLE, "label": "Single request (all lines)",
+                         "default_model": GEMMA_SINGLE_DEFAULT_MODEL},
+                        {"id": TRANSLATE_MODE_LINE_BY_LINE, "label": "Line by line",
+                         "default_model": GEMMA_LINE_BY_LINE_DEFAULT_MODEL},
+                    ],
+                    "models": list(BREEZE_TRANSLATE_MODELS),
+                    "default_mode": DEFAULT_BREEZE_TRANSLATE_MODE,
+                    "default_model": DEFAULT_BREEZE_TRANSLATE_MODEL,
+                    "default_model_by_mode": dict(DEFAULT_BREEZE_MODEL_BY_MODE),
+                },
                 "capabilities": {"prepare": True, "library_upload": True, "batch_resume": True, "breeze_tts2": True},
                 "projects": [{"name": name, "generated": generated} for name, generated in store.soundstage_projects()],
                 "presets": {name: list(values) for name, values in DRAMA3_SAMPLING_PRESETS.items()},
+                "breeze_presets": {name: list(values) for name, values in BREEZE_SAMPLING_PRESETS.items()},
                 "ranges": {key: list(bounds) for key, bounds in SETTING_RANGES.items()},
                 "video": video_boot_payload(video_export.engines) if video_export else None,
                 **boot_payload(), **cast_boot_payload()}
@@ -318,7 +364,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         """Keep the speech settings with the project, as Save project in the tab does."""
         owner = owner_of(request)
         with editing(store, name) as data:
-            apply_fields(data, body, SETTING_FIELDS, SETTING_RANGES)
+            apply_fields(data, body, SETTING_FIELDS, SETTING_RANGES, choices=SETTING_CHOICES)
         return payload(owner, name)
 
     @app.post(f"{api}/project/prepare", include_in_schema=False)
@@ -552,14 +598,45 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         # The page publishes after both speech and music have finished. Scripted callers
         # keep the generation handler's normal project publication.
         callback = callbacks[action]
-        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or "drama3")
+        chosen_tts_engine = str((body or {}).get("tts_engine") or speech_value(data, "tts_engine") or ENGINE_DRAMA3)
         raw_writer = (body or {}).get("writer") if isinstance(body, dict) else None
+        translate_mode = str(
+            (body or {}).get("breeze_translate_mode")
+            or speech_value(data, "breeze_translate_mode")
+            or DEFAULT_BREEZE_TRANSLATE_MODE
+        )
+        translate_model = resolve_translate_model(
+            (body or {}).get("breeze_translate_model") or speech_value(data, "breeze_translate_model"),
+            translate_mode,
+        )
+        raw_guidance = (body or {}).get("breeze_guidance_scale") if isinstance(body, dict) else None
+        guidance_scale = float(
+            raw_guidance if raw_guidance is not None else speech_value(data, "breeze_guidance_scale")
+        )
+        voice_descriptions = (
+            tuple(
+                (entry["slot"], entry["description"])
+                for entry in speakers_payload(name, data, clip, runtime_config)
+                if entry["description"].strip()
+            )
+            if chosen_tts_engine == ENGINE_BREEZE_TTS2
+            else ()
+        )
 
         @wraps(callback)
         def render(*values):
-            if chosen_tts_engine == "drama3" and not raw_writer:
+            if chosen_tts_engine == ENGINE_DRAMA3:
                 return callback(*values, publish=False)
-            return callback(*values, publish=False, tts_engine=chosen_tts_engine, writer_config=raw_writer)
+            return callback(
+                *values,
+                publish=False,
+                tts_engine=chosen_tts_engine,
+                writer_config=raw_writer,
+                breeze_translate_mode=translate_mode,
+                breeze_translate_model=translate_model,
+                breeze_guidance_scale=guidance_scale,
+                voice_descriptions=voice_descriptions,
+            )
 
         wrapped = owned_generation(render, "drama3")
         result = None

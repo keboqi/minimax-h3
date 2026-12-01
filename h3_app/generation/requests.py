@@ -109,9 +109,14 @@ class Drama3Request:
     title: str = ""
     # Previous project mix, for migrating older merged takes to line-sized cached takes.
     previous_result: str = ""
-    # Speech synthesis engine ("drama3" or "breeze_tts2") and optional LLM writer config for Breeze script adaptation.
+    # Speech synthesis engine ("drama3" or "breeze_tts2") and Breeze auto-translation options.
     tts_engine: str = "drama3"
     writer_config: dict | None = None
+    breeze_translate_mode: str = "single"
+    breeze_translate_model: str = ""
+    breeze_guidance_scale: float = 2.5
+    # Optional (speaker number, voice description) cast hints for Breeze Voice Direction translation.
+    voice_descriptions: tuple[tuple[int, str], ...] = ()
 
 
 

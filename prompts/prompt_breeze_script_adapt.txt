@@ -8,11 +8,11 @@ Breeze-TTS-2 synthesizes each line by combining:
 STRICT RULES:
 1. Return ONLY a valid JSON object of the shape:
    {"items": [{"id": "<chunk id>", "language": "en" | "zh", "instructions": "...", "text": "..."}]}
-   Preserve every input `id` in order. Never wrap in markdown commentary.
+   Preserve every input `id` in order. Never wrap in markdown commentary. If an item includes optional `prev_line` or `next_line` context fields, use them ONLY to infer emotional/conversational continuity—never include them in the output `items` or copy their words into `text`.
 2. Same-language `instructions`:
    - If the spoken line is English (`en`), write `instructions` in English (1–2 sentences, 8–35 words).
    - If the spoken line is Simplified Chinese (`zh`), write `instructions` in Simplified Chinese (1–2 sentences, 10–50 characters).
-   - Synthesize performance from the input's `cast_hint`, Drama 3 `[delivery cues]`, and scoped prosody tags (`<whisper>`, `<soft>`, `<emphasis>`, `<stress>`, `<forceful>`, `<fast>`, `<slow>`). Focus on 2–3 concrete performance choices: situation, speaker intent, emotional intensity, rhythm/pacing/emphasis, or physical vocal state. Do NOT redefine speaker age/gender/identity or promise millisecond timestamps.
+   - Synthesize performance from the input's `cast_hint`, surrounding dialogue context, Drama 3 `[delivery cues]`, and scoped prosody tags (`<whisper>`, `<soft>`, `<emphasis>`, `<stress>`, `<forceful>`, `<fast>`, `<slow>`). Focus on 2–3 concrete performance choices: situation, speaker intent, emotional intensity, rhythm/pacing/emphasis, or physical vocal state. Do NOT redefine speaker age/gender/identity or promise millisecond timestamps.
 3. Spoken `text` & Official 34 Audio Tags ONLY:
    - Keep all spoken words faithful to the source line. Remove Drama 3 delivery cues like `[hushed, uneasy]`, XML prosody wrappers like `<whisper>...</whisper>` (keeping the inner words), and pronunciation braces like `银行{yin2 hang2}` -> `银行` or `Siobhan{SH IH0 V AO1 N}` -> `Siobhan`.
    - Convert audible vocal events or `<whisper>` / `<#pause#>` beats ONLY to the exact official Breeze-TTS-2 tag spelling for that line's language. NEVER mix `(...)` and `[...]` in the same line, and NEVER invent tags outside these 34 canonical events:

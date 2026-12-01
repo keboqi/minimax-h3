@@ -56,19 +56,37 @@ def validate_drama3(request):
             raise H3Error(f"{name} must be between {low} and {high}.")
     whole_number(request.top_k, 0, 4096, "Top-k")
     whole_number(request.max_frames, 1, MAX_FRAMES, "Maximum audio frames")
+    if str(getattr(request, "tts_engine", "drama3") or "drama3").strip().lower() in {"breeze_tts2", "breeze-tts-2", "breeze"}:
+        from h3_app.audio.breeze_script import BREEZE_TRANSLATE_MODES
+        mode = str(getattr(request, "breeze_translate_mode", "single") or "single").strip()
+        if mode not in BREEZE_TRANSLATE_MODES:
+            raise H3Error("Choose single request or line-by-line auto-translation for Breeze-TTS-2.")
+        guidance = float(getattr(request, "breeze_guidance_scale", 2.5))
+        if not 0.5 <= guidance <= 6.0:
+            raise H3Error("Breeze-TTS-2 guidance_scale must be between 0.5 and 6.0.")
 
 
 def generate_drama3(request, services, runtime, *, progress=no_progress, free_gpu=None):
     """``free_gpu`` releases ComfyUI's VRAM before Drama 3 starts or wakes SGLang-Omni."""
-    timings = StageTimings("Drama 3", time.monotonic(), "Validating request")
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3, normalize_speech_engine
+
+    resolved_engine = normalize_speech_engine(getattr(request, "tts_engine", ENGINE_DRAMA3), default=ENGINE_DRAMA3)
+    stage_title = "Breeze-TTS-2" if resolved_engine == ENGINE_BREEZE_TTS2 else "Drama 3"
+    timings = StageTimings(stage_title, time.monotonic(), "Validating request")
     try:
         validate_drama3(request)
-        from h3_app.drama3.serving.config import load_drama3_settings
         from h3_app.drama3.serving.generate import generate_drama3_served
         from h3_models import resolve_hf_token
 
         services.models.unload_prompt_rewriter()
-        timings.transition(f"{load_drama3_settings().backend_label} Drama 3")
+        if resolved_engine == ENGINE_BREEZE_TTS2:
+            from h3_app.audio.serving import load_breeze_settings
+
+            timings.transition(f"{load_breeze_settings().backend_label} Breeze-TTS-2")
+        else:
+            from h3_app.drama3.serving.config import load_drama3_settings
+
+            timings.transition(f"{load_drama3_settings().backend_label} Drama 3")
         yield from generate_drama3_served(
             request, runtime=runtime, free_gpu=free_gpu or (lambda: None),
             hf_token=resolve_hf_token(), progress=progress,

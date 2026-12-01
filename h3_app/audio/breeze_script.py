@@ -13,11 +13,17 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, DEFAULT_OPENAI_PROMPT_MODEL, DEFAULT_PROMPT_WRITER_BACKEND
+from h3_app.catalog import (
+    DEFAULT_GEMINI_PROMPT_MODEL,
+    DEFAULT_OPENAI_PROMPT_MODEL,
+    DEFAULT_PROMPT_WRITER_BACKEND,
+    GEMINI_PROMPT_MODELS,
+)
 from h3_app.drama3.phonemes import strip_notes
 from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
+from h3_app.jobs import CURRENT_JOB
 from h3_app.llm import gemma, repair_json, strip_code_fence
 from h3_app.prompt_writers import common
 
@@ -30,6 +36,39 @@ from .breeze_tags import (
 )
 
 PROMPT_TARGET = "Breeze script adapt"
+TRANSLATE_MODE_SINGLE = "single"
+TRANSLATE_MODE_LINE_BY_LINE = "line_by_line"
+BREEZE_TRANSLATE_MODES: tuple[str, ...] = (TRANSLATE_MODE_SINGLE, TRANSLATE_MODE_LINE_BY_LINE)
+DEFAULT_BREEZE_TRANSLATE_MODE = TRANSLATE_MODE_SINGLE
+
+GEMMA_SINGLE_DEFAULT_MODEL = "gemma-4-26b-a4b-it"
+GEMMA_LINE_BY_LINE_DEFAULT_MODEL = "gemma-4-31b-it"
+BREEZE_TRANSLATE_OPENAI_MODEL = "openai"
+DEFAULT_BREEZE_TRANSLATE_MODEL = GEMMA_SINGLE_DEFAULT_MODEL
+DEFAULT_BREEZE_MODEL_BY_MODE: dict[str, str] = {
+    TRANSLATE_MODE_SINGLE: GEMMA_SINGLE_DEFAULT_MODEL,
+    TRANSLATE_MODE_LINE_BY_LINE: GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
+}
+BREEZE_TRANSLATE_MODELS: tuple[str, ...] = (
+    GEMMA_SINGLE_DEFAULT_MODEL,
+    GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
+    *GEMINI_PROMPT_MODELS,
+    BREEZE_TRANSLATE_OPENAI_MODEL,
+)
+
+
+def normalize_translate_mode(raw: str | None) -> str:
+    value = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if value in {TRANSLATE_MODE_LINE_BY_LINE, "line", "lines", "per_line"}:
+        return TRANSLATE_MODE_LINE_BY_LINE
+    return TRANSLATE_MODE_SINGLE
+
+
+def resolve_translate_model(raw: str | None, mode: str = DEFAULT_BREEZE_TRANSLATE_MODE) -> str:
+    cleaned = str(raw or "").strip()
+    if cleaned in BREEZE_TRANSLATE_MODELS:
+        return cleaned
+    return DEFAULT_BREEZE_MODEL_BY_MODE.get(normalize_translate_mode(mode), DEFAULT_BREEZE_TRANSLATE_MODEL)
 _BRACKET_RE = re.compile(r"\[([^\[\]\r\n]+)\]")
 _SCOPED_OPEN_RE = re.compile(r"<(whisper|soft|emphasis|stress|forceful|fast|slow)>", re.IGNORECASE)
 _SCOPED_CLOSE_RE = re.compile(r"</(whisper|soft|emphasis|stress|forceful|fast|slow)>", re.IGNORECASE)
@@ -95,8 +134,16 @@ def _cache_dir(runtime) -> Path | None:
     return folder
 
 
-def _cache_key(speaker: str, cast_hint: str, raw_text: str, language_hint: str = "") -> str:
-    payload = json.dumps([speaker, cast_hint, raw_text, language_hint], ensure_ascii=False)
+def _cache_key(
+    speaker: str,
+    cast_hint: str,
+    raw_text: str,
+    language_hint: str = "",
+    *,
+    mode: str = DEFAULT_BREEZE_TRANSLATE_MODE,
+    model: str = "",
+) -> str:
+    payload = json.dumps([speaker, cast_hint, raw_text, language_hint, mode, model], ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
@@ -205,6 +252,8 @@ def adapt_line_deterministic(
 def _sanitize_llm_item(
     raw_item: Mapping[str, Any],
     fallback: BreezeAdaptedLine,
+    *,
+    source_mode: str = "llm",
 ) -> BreezeAdaptedLine:
     lang = detect_speech_language(str(raw_item.get("text") or fallback.text), str(raw_item.get("language") or fallback.language))
     text = normalize_breeze_tags(
@@ -228,8 +277,132 @@ def _sanitize_llm_item(
         language=lang,
         instructions=instructions,
         text=text,
-        source_mode="llm",
+        source_mode=source_mode,
     )
+
+
+def _extract_items_map(repaired: Any) -> dict[str, Mapping[str, Any]]:
+    parsed: dict[str, Mapping[str, Any]] = {}
+    if isinstance(repaired, dict):
+        raw_list = repaired.get("items")
+        if raw_list is None and "id" in repaired and ("text" in repaired or "instructions" in repaired):
+            raw_list = [repaired]
+    else:
+        raw_list = repaired
+    if isinstance(raw_list, list):
+        for row in raw_list:
+            if isinstance(row, Mapping) and "id" in row:
+                parsed[str(row["id"])] = row
+    return parsed
+
+
+def _write_cache_entry(cpath: Path | None, adapted: BreezeAdaptedLine) -> None:
+    if cpath is None:
+        return
+    try:
+        cpath.write_text(
+            json.dumps(
+                {
+                    "id": adapted.id,
+                    "language": adapted.language,
+                    "instructions": adapted.instructions,
+                    "text": adapted.text,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _request_llm_batch(
+    payload_items: list[dict[str, Any]],
+    *,
+    system_path: Path | None,
+    writer_config: Mapping[str, Any] | None,
+    selected_model: str | None,
+    is_single_line: bool = False,
+) -> tuple[dict[str, Mapping[str, Any]], str]:
+    """Run one LLM translation request for ``payload_items``.
+
+    Returns ``(parsed_map_by_id, source_mode)`` where ``source_mode`` is ``"gemma"`` or ``"llm"``.
+    """
+    if not payload_items or system_path is None or not system_path.is_file():
+        return {}, "rule"
+
+    cfg = dict(writer_config or {})
+    backend = str(cfg.get("backend") or cfg.get("prompt_writer_backend") or DEFAULT_PROMPT_WRITER_BACKEND)
+    gemini_model = str(cfg.get("model") or cfg.get("gemini_prompt_model") or DEFAULT_GEMINI_PROMPT_MODEL)
+    gemini_key = str(cfg.get("gemini_api_key") or "")
+    openai_key = str(cfg.get("openai_api_key") or "")
+    openai_model = str(cfg.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL)
+    openai_url = cfg.get("openai_base_url") or None
+    request_json = json.dumps({"items": payload_items}, ensure_ascii=False)
+
+    def _call_gemma(gemma_model: str | None) -> dict[str, Mapping[str, Any]]:
+        try:
+            sys_rules = system_path.read_text(encoding="utf-8")
+            max_tokens = 1024 if is_single_line else max(2048, min(16384, len(payload_items) * 260 + 512))
+            timeout = 45.0 if is_single_line else 120.0
+            with gemma.credentials(gemini_key):
+                gemma_reply = gemma.ask_json(
+                    f"{sys_rules}\n\nInput JSON:\n{request_json}",
+                    model=gemma_model,
+                    max_output_tokens=max_tokens,
+                    timeout=timeout,
+                    temperature=0.3,
+                    bypass_budget=bool(gemma_model),
+                )
+            return _extract_items_map(gemma_reply)
+        except Exception:
+            return {}
+
+    def _call_writer(target_backend: str, target_gemini_model: str) -> dict[str, Mapping[str, Any]]:
+        reply, status = common.write_prompt(
+            prompt=request_json,
+            request_text=request_json,
+            context="",
+            model=target_gemini_model,
+            temporary_api_key=gemini_key,
+            backend=target_backend,
+            openai_api_key=openai_key,
+            openai_model=openai_model,
+            openai_base_url=openai_url,
+            target=PROMPT_TARGET,
+            system_path=system_path,
+            media_values=(),
+            temperature=0.3,
+            json_output=True,
+        )
+        if reply and not str(status).startswith("Prompt enhancement failed"):
+            try:
+                repaired = json.loads(strip_code_fence(reply))
+            except ValueError:
+                repaired = repair_json(reply)
+            return _extract_items_map(repaired)
+        return {}
+
+    if selected_model is not None:
+        if selected_model in gemma.MODELS:
+            parsed = _call_gemma(selected_model)
+            return parsed, "gemma"
+        if selected_model == BREEZE_TRANSLATE_OPENAI_MODEL:
+            parsed = _call_writer("OpenAI-compatible", gemini_model)
+            return parsed, "llm"
+        if selected_model in GEMINI_PROMPT_MODELS:
+            parsed = _call_writer("Gemini", selected_model)
+            if parsed:
+                return parsed, "llm"
+            fallback_gemma = _call_gemma(None)
+            return fallback_gemma, ("gemma" if fallback_gemma else "rule")
+
+    # Default legacy path when no explicit translate model is specified (e.g., /audio/ or direct calls).
+    parsed = _call_writer(backend, gemini_model)
+    if parsed:
+        return parsed, "llm"
+    fallback_gemma = _call_gemma(None)
+    return fallback_gemma, ("gemma" if fallback_gemma else "rule")
 
 
 def adapt_drama3_lines_for_breeze(
@@ -239,23 +412,45 @@ def adapt_drama3_lines_for_breeze(
     writer_config: Mapping[str, Any] | None = None,
     language_hint: str = "",
     use_llm: bool = True,
+    mode: str = DEFAULT_BREEZE_TRANSLATE_MODE,
+    model: str | None = None,
+    progress: Callable[[str], None] | None = None,
+    translate_all_lines: bool = False,
 ) -> list[BreezeAdaptedLine]:
-    """Batch-translate Soundstage Drama 3 items ``[{id, speaker, text, cast_hint}]`` for Breeze-TTS-2.
+    """Translate Soundstage Drama 3 items ``[{id, speaker, text, cast_hint}]`` for Breeze-TTS-2.
+
+    Supports two translation strategies:
+    - ``mode="single"`` (default): translates all uncached lines in a single LLM request
+      (defaults to ``gemma-4-26b-a4b-it`` when an explicit model is resolved).
+    - ``mode="line_by_line"``: translates each uncached line in its own LLM request with
+      brief surrounding context (defaults to ``gemma-4-31b-it``).
 
     1. Checks content-addressed cache in ``.h3-workspace/breeze_script_cache``.
-    2. Calls configured Prompt Writer (`Gemini` / `OpenAI-compatible` JSON mode) when available,
-       falling back to `gemma.ask_json` and finally `adapt_line_deterministic`.
+    2. Calls the selected LLM (Gemma 4, Gemini, or OpenAI-compatible JSON mode), falling back
+       to ``adapt_line_deterministic`` if unavailable or if an item is omitted.
     3. Sanitizes every returned tag against the 34 official EN/ZH tags so invalid or mixed
        tag syntax never reaches Breeze-TTS-2.
     """
     if not items:
         return []
 
+    resolved_mode = normalize_translate_mode(mode)
+    explicit_model = str(model or "").strip() or None
+    cache_model_tag = explicit_model or ""
+    translate_every_line = bool(translate_all_lines or explicit_model is not None or resolved_mode == TRANSLATE_MODE_LINE_BY_LINE)
+
     cache_folder = _cache_dir(runtime)
     fallbacks: dict[str, BreezeAdaptedLine] = {}
     results: dict[str, BreezeAdaptedLine] = {}
-    pending_payload: list[dict[str, str]] = []
+    pending_entries: list[tuple[int, dict[str, Any]]] = []
     cache_paths: dict[str, Path] = {}
+
+    cleaned_lines: list[tuple[str, str, str]] = []
+    for idx, entry in enumerate(items):
+        item_id = str(entry.get("id", idx))
+        speaker = str(entry.get("speaker") or "")
+        raw_text = str(entry.get("text") or "")
+        cleaned_lines.append((item_id, speaker, strip_notes(extract_speaker_effects(raw_text)[0]).strip()))
 
     for idx, entry in enumerate(items):
         item_id = str(entry.get("id", idx))
@@ -272,42 +467,43 @@ def adapt_drama3_lines_for_breeze(
         fallbacks[item_id] = fb
 
         if cache_folder is not None:
-            ckey = _cache_key(speaker, cast_hint, raw_text, language_hint)
+            ckey = _cache_key(
+                speaker,
+                cast_hint,
+                raw_text,
+                language_hint,
+                mode=resolved_mode,
+                model=cache_model_tag,
+            )
             cpath = cache_folder / f"{ckey}.json"
             cache_paths[item_id] = cpath
             if cpath.is_file():
                 try:
                     cached = json.loads(cpath.read_text(encoding="utf-8"))
-                    adapted = _sanitize_llm_item(cached, fb)
-                    results[item_id] = BreezeAdaptedLine(
-                        id=adapted.id,
-                        speaker=adapted.speaker,
-                        language=adapted.language,
-                        instructions=adapted.instructions,
-                        text=adapted.text,
-                        source_mode="cache",
-                    )
+                    adapted = _sanitize_llm_item(cached, fb, source_mode="cache")
+                    results[item_id] = adapted
                     continue
                 except (OSError, ValueError, TypeError):
                     pass
 
-        # Only spend an LLM call when the line actually has Drama 3 markup/cues or cast context
         has_markup = bool(_BRACKET_RE.search(raw_text) or _SCOPED_OPEN_RE.search(raw_text) or cast_hint.strip())
-        if use_llm and has_markup:
-            pending_payload.append(
-                {
-                    "id": item_id,
-                    "speaker": speaker,
-                    "language": fb.language,
-                    "cast_hint": cast_hint,
-                    "drama3_line": strip_notes(extract_speaker_effects(raw_text)[0]),
-                }
+        if use_llm and (translate_every_line or has_markup):
+            pending_entries.append(
+                (
+                    idx,
+                    {
+                        "id": item_id,
+                        "speaker": speaker,
+                        "language": fb.language,
+                        "cast_hint": cast_hint,
+                        "drama3_line": cleaned_lines[idx][2],
+                    },
+                )
             )
         else:
             results[item_id] = fb
 
-    if pending_payload and use_llm:
-        parsed_map: dict[str, Mapping[str, Any]] = {}
+    if pending_entries and use_llm:
         system_path = None
         if runtime is not None and hasattr(runtime, "prompt_systems"):
             system_path = runtime.prompt_systems.get(PROMPT_TARGET)
@@ -316,88 +512,82 @@ def adapt_drama3_lines_for_breeze(
             if candidate.is_file():
                 system_path = candidate
 
-        cfg = dict(writer_config or {})
-        backend = str(cfg.get("backend") or DEFAULT_PROMPT_WRITER_BACKEND)
-        gemini_model = str(cfg.get("model") or DEFAULT_GEMINI_PROMPT_MODEL)
-        gemini_key = str(cfg.get("gemini_api_key") or "")
-        openai_key = str(cfg.get("openai_api_key") or "")
-        openai_model = str(cfg.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL)
-        openai_url = cfg.get("openai_base_url") or None
-        request_json = json.dumps({"items": pending_payload}, ensure_ascii=False)
+        model_label = explicit_model or resolve_translate_model(None, resolved_mode)
 
-        if system_path is not None and system_path.is_file():
-            reply, status = common.write_prompt(
-                prompt=request_json,
-                request_text=request_json,
-                context="",
-                model=gemini_model,
-                temporary_api_key=gemini_key,
-                backend=backend,
-                openai_api_key=openai_key,
-                openai_model=openai_model,
-                openai_base_url=openai_url,
-                target=PROMPT_TARGET,
+        if resolved_mode == TRANSLATE_MODE_LINE_BY_LINE:
+            total = len(pending_entries)
+            for pos, (orig_idx, req) in enumerate(pending_entries, 1):
+                job = CURRENT_JOB.get()
+                if job is not None:
+                    job.check()
+                if progress is not None:
+                    progress(f"Translating line {pos}/{total} for Breeze-TTS-2 ({model_label})…")
+                item_payload = dict(req)
+                if orig_idx > 0:
+                    prev_spk, prev_txt = cleaned_lines[orig_idx - 1][1], cleaned_lines[orig_idx - 1][2]
+                    if prev_txt:
+                        item_payload["prev_line"] = f"{prev_spk}: {prev_txt}" if prev_spk else prev_txt
+                if orig_idx + 1 < len(cleaned_lines):
+                    next_spk, next_txt = cleaned_lines[orig_idx + 1][1], cleaned_lines[orig_idx + 1][2]
+                    if next_txt:
+                        item_payload["next_line"] = f"{next_spk}: {next_txt}" if next_spk else next_txt
+                parsed_map, src_mode = _request_llm_batch(
+                    [item_payload],
+                    system_path=system_path,
+                    writer_config=writer_config,
+                    selected_model=explicit_model,
+                    is_single_line=True,
+                )
+                item_id = req["id"]
+                fb = fallbacks[item_id]
+                if item_id in parsed_map:
+                    adapted = _sanitize_llm_item(parsed_map[item_id], fb, source_mode=src_mode)
+                    results[item_id] = adapted
+                    _write_cache_entry(cache_paths.get(item_id), adapted)
+                else:
+                    results[item_id] = fb
+        else:
+            job = CURRENT_JOB.get()
+            if job is not None:
+                job.check()
+            if progress is not None:
+                progress(f"Translating {len(pending_entries)} line(s) for Breeze-TTS-2 ({model_label})…")
+            batch_payload = [req for _orig_idx, req in pending_entries]
+            parsed_map, src_mode = _request_llm_batch(
+                batch_payload,
                 system_path=system_path,
-                media_values=(),
-                temperature=0.3,
-                json_output=True,
+                writer_config=writer_config,
+                selected_model=explicit_model,
+                is_single_line=False,
             )
-            if reply and not str(status).startswith("Prompt enhancement failed"):
-                try:
-                    repaired = json.loads(strip_code_fence(reply))
-                except ValueError:
-                    repaired = repair_json(reply)
-                raw_list = repaired.get("items") if isinstance(repaired, dict) else repaired
-                if isinstance(raw_list, list):
-                    for row in raw_list:
-                        if isinstance(row, Mapping) and "id" in row:
-                            parsed_map[str(row["id"])] = row
-
-        # Try lightweight Gemma JSON helper if primary writer had no key configured
-        if not parsed_map and system_path is not None and system_path.is_file():
-            try:
-                sys_rules = system_path.read_text(encoding="utf-8")
-                gemma_reply = gemma.ask_json(f"{sys_rules}\n\nInput JSON:\n{request_json}", max_output_tokens=2048)
-                raw_list = gemma_reply.get("items") if isinstance(gemma_reply, dict) else None
-                if isinstance(raw_list, list):
-                    for row in raw_list:
-                        if isinstance(row, Mapping) and "id" in row:
-                            parsed_map[str(row["id"])] = row
-            except Exception:
-                pass
-
-        for req in pending_payload:
-            item_id = req["id"]
-            fb = fallbacks[item_id]
-            if item_id in parsed_map:
-                adapted = _sanitize_llm_item(parsed_map[item_id], fb)
-                results[item_id] = adapted
-                cpath = cache_paths.get(item_id)
-                if cpath is not None:
-                    try:
-                        cpath.write_text(
-                            json.dumps(
-                                {
-                                    "id": adapted.id,
-                                    "language": adapted.language,
-                                    "instructions": adapted.instructions,
-                                    "text": adapted.text,
-                                },
-                                ensure_ascii=False,
-                            ),
-                            encoding="utf-8",
-                        )
-                    except OSError:
-                        pass
-            else:
-                results[item_id] = fb
+            for _orig_idx, req in pending_entries:
+                item_id = req["id"]
+                fb = fallbacks[item_id]
+                if item_id in parsed_map:
+                    adapted = _sanitize_llm_item(parsed_map[item_id], fb, source_mode=src_mode)
+                    results[item_id] = adapted
+                    _write_cache_entry(cache_paths.get(item_id), adapted)
+                else:
+                    results[item_id] = fb
 
     return [results[str(entry.get("id", idx))] for idx, entry in enumerate(items)]
 
 
 __all__ = [
+    "BREEZE_TRANSLATE_MODES",
+    "BREEZE_TRANSLATE_MODELS",
+    "BREEZE_TRANSLATE_OPENAI_MODEL",
     "BreezeAdaptedLine",
+    "DEFAULT_BREEZE_MODEL_BY_MODE",
+    "DEFAULT_BREEZE_TRANSLATE_MODE",
+    "DEFAULT_BREEZE_TRANSLATE_MODEL",
+    "GEMMA_LINE_BY_LINE_DEFAULT_MODEL",
+    "GEMMA_SINGLE_DEFAULT_MODEL",
     "PROMPT_TARGET",
+    "TRANSLATE_MODE_LINE_BY_LINE",
+    "TRANSLATE_MODE_SINGLE",
     "adapt_drama3_lines_for_breeze",
     "adapt_line_deterministic",
+    "normalize_translate_mode",
+    "resolve_translate_model",
 ]

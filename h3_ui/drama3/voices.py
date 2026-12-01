@@ -66,18 +66,32 @@ class VoiceHandlers:
                     else:
                         yield gr.skip(), gr.skip(), update.status
             elif engine in ("Breeze-TTS-2", "breeze_tts2"):
-                from h3_app.audio.voice_design import design_voice_candidates
+                from h3_app.audio.serving import load_breeze_settings
+                from h3_app.drama3.voice_design import DesignResult, generate_breeze_references
                 from h3_models import resolve_hf_token
 
-                yield gr.skip(), gr.skip(), "Preparing Breeze-TTS-2 voice design…"
-                cands = design_voice_candidates(
-                    description, preview_text, self._runtime_config(),
-                    engine="Breeze-TTS-2", language=language, count=1, temperature=temperature,
-                    free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token(),
-                )
-                if not cands or cands[0].audio_path is None:
-                    raise H3Error(cands[0].error if cands else "Breeze-TTS-2 Voice Design returned no audio.")
-                audio, transcript = cands[0].audio_path, cands[0].transcript
+                backend_label = load_breeze_settings().backend_label
+                yield gr.skip(), gr.skip(), f"Preparing Breeze-TTS-2 voice design on {backend_label}."
+                audio = transcript = None
+                for update in generate_breeze_references(
+                    {0: (description, preview_text)},
+                    self._runtime_config(),
+                    self._generation_services(),
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    parallel=1,
+                    free_gpu=self.free_comfy_vram,
+                    hf_token=resolve_hf_token(),
+                ):
+                    if isinstance(update, DesignResult):
+                        if not update.audio:
+                            raise H3Error(update.error or "Breeze-TTS-2 Voice Design returned no audio.")
+                        audio, transcript = update.audio, update.transcript
+                    else:
+                        yield gr.skip(), gr.skip(), update.status
+                if not audio:
+                    raise H3Error("Breeze-TTS-2 Voice Design returned no audio.")
             else:
                 raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
         except JobCancelled:
@@ -139,6 +153,8 @@ class VoiceHandlers:
         failed = []
         if settings[0] == ENGINE_DRAMA3:
             yield from self._generate_drama3_designs(targets, settings, parallel, updates, frame, failed)
+        elif settings[0] in ("Breeze-TTS-2", "breeze_tts2"):
+            yield from self._generate_breeze_designs(targets, settings, parallel, updates, frame, failed)
         else:
             for index, (speaker, description, preview, language) in enumerate(targets, 1):
                 progress = f"Generating speaker voices: {index}/{len(targets)} (speaker {speaker})"
@@ -236,6 +252,50 @@ class VoiceHandlers:
                 updates[3 * speaker + 2] = f"Voice generation failed: {exc}"
             yield frame(f"Voice generation failed: {exc}")
 
+    def _generate_breeze_designs(self, targets, settings, parallel, updates, frame, failed):
+        from h3_app.audio.serving import load_breeze_settings
+        from h3_app.drama3 import voice_design as drama3_voice_design
+        from h3_models import resolve_hf_token
+
+        backend_label = load_breeze_settings().backend_label
+        _engine, temperature, top_p, top_k, _max_frames = settings
+        for speaker, *_brief in targets:
+            updates[3 * speaker + 2] = f"Waiting for Breeze-TTS-2 voice design on {backend_label}…"
+        yield frame(f"Preparing Breeze-TTS-2 voice design for {len(targets)} speaker(s) on {backend_label}.")
+        pending = {speaker for speaker, *_brief in targets}
+        try:
+            for result in drama3_voice_design.generate_breeze_references(
+                {speaker: (description, preview) for speaker, description, preview, _language in targets},
+                self._runtime_config(),
+                self._generation_services(),
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                parallel=parallel,
+                free_gpu=self.free_comfy_vram,
+                hf_token=resolve_hf_token(),
+            ):
+                if isinstance(result, drama3_voice_design.DesignResult):
+                    speaker = result.key
+                    pending.discard(speaker)
+                    if result.audio:
+                        updates[3 * speaker:3 * speaker + 3] = [
+                            result.audio, gr.update(value=result.transcript, interactive=True),
+                            "Voice generated. Preview speech copied as its exact transcript; ready to save."]
+                    else:
+                        failed.append(speaker)
+                        updates[3 * speaker + 2] = f"Voice generation failed: {result.error}"
+                    yield frame(f"Designed {len(targets) - len(pending)}/{len(targets)} speaker voices on Breeze-TTS-2 ({backend_label}).")
+                else:
+                    yield frame(result.status)
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            for speaker in sorted(pending):
+                failed.append(speaker)
+                updates[3 * speaker + 2] = f"Voice generation failed: {exc}"
+            yield frame(f"Voice generation failed: {exc}")
+
     def generate_drama3_voice_takes(self, key, count, description, transcript, engine="Qwen3-TTS VoiceDesign",
                                     temperature=1.0, top_p=0.9, top_k=0, max_frames=8192, parallel=16):
         """Design up to four new voices for a saved speaker without replacing its clip.
@@ -298,22 +358,31 @@ class VoiceHandlers:
                     except Exception as exc:
                         errors.append(str(exc))
             elif engine in ("Breeze-TTS-2", "breeze_tts2"):
-                from h3_app.audio.voice_design import design_voice_candidates
+                from h3_app.audio.serving import load_breeze_settings
                 from h3_models import resolve_hf_token
 
-                yield frame(f"Designing {count} voice(s) with Breeze-TTS-2…")
-                cands = design_voice_candidates(
-                    brief["description"], brief["transcript"], self._runtime_config(),
-                    engine="Breeze-TTS-2", language="Auto", count=count, temperature=temperature,
-                    free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token(),
-                )
-                for idx, cand in enumerate(cands[:count]):
-                    if cand.audio_path is not None:
-                        clips[idx] = str(cand.audio_path)
-                        brief["transcript"] = cand.transcript
-                    elif cand.error:
-                        errors.append(cand.error)
-                yield frame(f"Designed {sum(clip is not None for clip in clips)}/{count} Breeze-TTS-2 voice(s).")
+                backend_label = load_breeze_settings().backend_label
+                for result in drama3_voice_design.generate_breeze_references(
+                    {index: (brief["description"], brief["transcript"]) for index in range(count)},
+                    self._runtime_config(),
+                    self._generation_services(),
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    parallel=parallel,
+                    free_gpu=self.free_comfy_vram,
+                    hf_token=resolve_hf_token(),
+                ):
+                    if isinstance(result, drama3_voice_design.DesignResult):
+                        if result.audio:
+                            clips[result.key] = result.audio
+                            brief["transcript"] = result.transcript
+                        else:
+                            errors.append(result.error)
+                        yield frame(f"Designed {sum(clip is not None for clip in clips) + len(errors)}/{count} "
+                                    f"voices on Breeze-TTS-2 ({backend_label}).")
+                    else:
+                        yield frame(result.status)
             else:
                 raise H3Error("Choose Drama 3, Qwen3-TTS VoiceDesign, or Breeze-TTS-2 to generate a voice.")
         except JobCancelled:

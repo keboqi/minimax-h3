@@ -361,6 +361,11 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         h("span", {class: `status status-${take.status}`}, STATUS_LABELS[take.status]))
         : h("p", {class: "muted small"}, "This line has no saved take."),
       take && take.text !== line.text ? h("p", {class: "muted small"}, `Spoken in one take with: “${take.text}”`) : null,
+      take && (take.breeze_instructions || take.breeze_text) ? h("details", {class: "more breeze-take-meta"},
+        h("summary", {}, "Breeze-TTS-2 translation"),
+        h("div", {class: "more-body"},
+          take.breeze_instructions ? h("p", {class: "muted small"}, h("strong", {}, "Direction: "), take.breeze_instructions) : null,
+          take.breeze_text ? h("p", {class: "muted small"}, h("strong", {}, "Spoken text: "), take.breeze_text) : null)) : null,
       take?.warnings.length ? h("ul", {class: "warnings"}, take.warnings.map((warning) => h("li", {}, warning))) : null,
       h("div", {class: "inspector-actions"},
         h("button", {type: "button", class: "btn btn-primary", id: "regenerate", "data-gpu": true, disabled: !take || !state.boot.gpu || isRunning(),
@@ -369,13 +374,97 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       h("p", {class: "muted small"}, "Regenerate makes a new take of this line, then remixes.")].filter(Boolean));
   }
 
+  function breezeModelLabel(modelId, translateCfg) {
+    if (modelId === "openai") return "OpenAI-compatible (from Writer)";
+    const singleDef = translateCfg?.default_model_by_mode?.single;
+    const lineDef = translateCfg?.default_model_by_mode?.line_by_line;
+    if (modelId === singleDef) return `${modelId} (default · single)`;
+    if (modelId === lineDef) return `${modelId} (default · line by line)`;
+    return modelId;
+  }
+
   function renderSettings() {
     const settings = state.project.settings;
-    const names = Object.keys(state.boot.presets);
+    const activeEngine = settings.tts_engine || "drama3";
+    const isBreeze = activeEngine === "breeze_tts2";
+    const engineControls = $("speech-engine-controls");
+    if (engineControls && state.boot.tts_engines) {
+      const translateCfg = state.boot.breeze_translate;
+      const mode = settings.breeze_translate_mode || translateCfg?.default_mode || "single";
+      const defaultsByMode = translateCfg?.default_model_by_mode || {
+        single: "gemma-4-26b-a4b-it",
+        line_by_line: "gemma-4-31b-it",
+      };
+      const activeModel = settings.breeze_translate_model || defaultsByMode[mode] || "gemma-4-26b-a4b-it";
+      const switchEngine = (engineId) => {
+        if (engineId === activeEngine) return;
+        const patch = {tts_engine: engineId};
+        const currentTuple = [Number(settings.temperature), Number(settings.top_p), Number(settings.top_k)];
+        const same = (a, b) => a && b && Math.abs(a[0] - b[0]) < 0.001 && Math.abs(a[1] - b[1]) < 0.001 && a[2] === b[2];
+        const dramaDefault = state.boot.presets?.Expressive || [2.0, 1.0, 30];
+        const breezeDefault = state.boot.breeze_presets?.Natural || [0.9, 0.95, 50];
+        if (engineId === "breeze_tts2" && same(currentTuple, dramaDefault)) {
+          patch.temperature = breezeDefault[0];
+          patch.top_p = breezeDefault[1];
+          patch.top_k = breezeDefault[2];
+        } else if (engineId === "drama3" && same(currentTuple, breezeDefault)) {
+          patch.temperature = dramaDefault[0];
+          patch.top_p = dramaDefault[1];
+          patch.top_k = dramaDefault[2];
+        }
+        saveSettings(patch);
+      };
+      const switchMode = (nextMode) => {
+        if (nextMode === mode) return;
+        const patch = {breeze_translate_mode: nextMode};
+        const prevDefault = defaultsByMode[mode];
+        const nextDefault = defaultsByMode[nextMode];
+        if (nextDefault && (!settings.breeze_translate_model || activeModel === prevDefault)) {
+          patch.breeze_translate_model = nextDefault;
+        }
+        saveSettings(patch);
+      };
+      engineControls.replaceChildren(
+        h("div", {class: "field"},
+          h("span", {class: "label"}, "Speech engine"),
+          h("div", {class: "seg", role: "group", "aria-label": "Speech engine"},
+            ...state.boot.tts_engines.map((eng) => h("button", {
+              type: "button",
+              "aria-pressed": String(activeEngine === eng.id),
+              onclick: () => switchEngine(eng.id),
+            }, eng.label))),
+          h("span", {class: "muted small"}, isBreeze
+            ? "Script stays Drama 3 for view & edit. Speaking auto-translates to Breeze-TTS-2 (clone + direction + official EN/ZH audio tags)."
+            : "Drama 3: native multi-speaker bracket cues and phoneme overrides.")),
+        ...(isBreeze && translateCfg ? [h("div", {class: "breeze-translate-box"},
+          h("div", {class: "field"},
+            h("span", {class: "label"}, "Auto-translate before speaking"),
+            h("div", {class: "seg", role: "group", "aria-label": "Breeze auto-translate mode"},
+              ...translateCfg.modes.map((opt) => h("button", {
+                type: "button",
+                "aria-pressed": String(mode === opt.id),
+                onclick: () => switchMode(opt.id),
+              }, opt.label)))),
+          h("label", {class: "field"},
+            h("span", {class: "label"}, "Translation LLM"),
+            h("select", {
+              id: "breeze-translate-model",
+              onchange: (event) => saveSettings({breeze_translate_model: event.target.value}),
+            }, translateCfg.models.map((modelId) => h("option", {
+              value: modelId,
+              selected: modelId === activeModel,
+            }, breezeModelLabel(modelId, translateCfg))))),
+          h("span", {class: "muted small"}, mode === "line_by_line"
+            ? "Translates each line individually with surrounding context (uses session/server GEMINI_API_KEY for Gemma/Gemini)."
+            : "Translates all lines in one request for fast, consistent pacing (uses session/server GEMINI_API_KEY for Gemma/Gemini)."))] : []),
+      );
+    }
+    const presetTable = (isBreeze && state.boot.breeze_presets) ? state.boot.breeze_presets : state.boot.presets;
+    const names = Object.keys(presetTable);
     const buttons = names.map((name) => h("button", {
       type: "button", "aria-pressed": String(settings.preset === name),
-      onclick: () => saveSettings({temperature: state.boot.presets[name][0], top_p: state.boot.presets[name][1],
-                                   top_k: state.boot.presets[name][2]}),
+      onclick: () => saveSettings({temperature: presetTable[name][0], top_p: presetTable[name][1],
+                                   top_k: presetTable[name][2]}),
     }, name));
     if (!settings.preset) buttons.push(h("button", {type: "button", "aria-pressed": "true", disabled: true}, "Custom"));
     $("presets").replaceChildren(...buttons);
@@ -385,25 +474,17 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     // Leave the sliders alone while one is being dragged or typed in.
     if ($("speech-settings").contains(document.activeElement)) return;
     const sliders = [
-      ["temperature", "Temperature", ""],
+      ...(isBreeze && state.boot.ranges.breeze_guidance_scale
+        ? [["breeze_guidance_scale", "Direction strength (CFG)", "How strongly Breeze-TTS-2 follows the auto-translated Voice Direction. 2.5 is balanced."]]
+        : []),
+      ["temperature", "Temperature", isBreeze ? "0.9 is recommended for Breeze-TTS-2." : ""],
       ["top_p", "Top-p", ""],
-      ["top_k", "Top-k", "0 keeps all candidates. Small caps can make speech stall at pauses."],
+      ["top_k", "Top-k", isBreeze ? "50 is recommended for Breeze-TTS-2." : "0 keeps all candidates. Small caps can make speech stall at pauses."],
       ["parallel", "Parallel requests", "Lines go out in parallel with their speaker's clip."],
       ["retries", "Retries per chunk", "0 keeps the first take. Retries only near-silent audio."],
       ["max_frames", "Maximum audio frames per take", "21.5 frames a second; 8192 is about 6.3 minutes. Only limits a take that runs on."],
     ];
     $("speech-settings").replaceChildren(
-      ...(state.boot.tts_engines ? [h("div", {class: "slider-row"},
-        h("span", {class: "label"}, "Speech engine"),
-        h("div", {class: "seg", role: "group", "aria-label": "Speech engine"},
-          ...state.boot.tts_engines.map((eng) => h("button", {
-            type: "button",
-            "aria-pressed": String((settings.tts_engine || "drama3") === eng.id),
-            onclick: () => saveSettings({tts_engine: eng.id}),
-          }, eng.label))),
-        h("span", {class: "hint"}, (settings.tts_engine || "drama3") === "breeze_tts2"
-          ? "Breeze-TTS-2: LLM auto-adapts Drama 3 cues into Voice Direction + Clone + official EN/ZH audio tags."
-          : "Drama 3: native multi-speaker bracket cues and phoneme overrides."))] : []),
       ...sliders.map(([key, label, hint]) => {
       const [min, max, step] = state.boot.ranges[key];
       // The server keeps values inside their range; show what it kept.
@@ -419,7 +500,9 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
                                 onchange: (event) => commit(event.target.value)});
       return h("div", {class: "slider-row"}, h("span", {class: "label"}, label), range, number,
                hint ? h("span", {class: "hint"}, hint) : null);
-    }), h("p", {class: "muted small"}, "Drama 3 runs on SGLang-Omni (Linux, CUDA); the checkpoint downloads on first use."));
+    }), h("p", {class: "muted small"}, isBreeze
+      ? "Breeze-TTS-2 runs on vLLM-Omni, SGLang-Omni, or ComfyUI (configure in System -> Speech Serving)."
+      : "Drama 3 runs on SGLang-Omni (Linux, CUDA) or ComfyUI; the checkpoint downloads on first use."));
   }
 
   // -- Illustrated video -----------------------------------------------------

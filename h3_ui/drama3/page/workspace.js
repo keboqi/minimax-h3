@@ -525,9 +525,12 @@ export function startWorkspace() {
     } else {
       const missing = project.cast.filter((speaker) => !speaker.ready).length;
       if (!result) {
+        const usingBreeze = project.settings?.tts_engine === "breeze_tts2";
         title.textContent = missing ? `${missing} speaker${missing > 1 ? "s have" : " has"} no voice yet` : "Ready to speak";
-        detail.textContent = missing ? "Give them voices in the Soundstage tab's Cast & sounds, save the project, then speak."
-                                     : "Speak renders every line with its speaker's voice, then mixes in the sounds.";
+        detail.textContent = missing ? "Give them voices in Cast & sounds, then speak."
+          : usingBreeze
+            ? "Speak auto-translates the Drama 3 script for Breeze-TTS-2 (voice clone + direction + audio tags), then speaks and mixes."
+            : "Speak renders every line with its speaker's voice, then mixes in the sounds.";
       } else {
         const takes = result.takes;
         const flagged = takes.filter((take) => take.status === "flagged").length;

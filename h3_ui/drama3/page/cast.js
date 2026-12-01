@@ -294,7 +294,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     $("generator-settings").replaceChildren(
       field("Voice generator", h("select", {onchange: save("voice_engine")},
         state.boot.voice_engines.map((engine) => h("option", {selected: engine === settings.voice_engine}, engine)))),
-      h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs a voice from its description; Drama 3 designs it on SGLang-Omni with the speech settings."),
+      h("p", {class: "muted small"}, "Qwen3-TTS VoiceDesign designs from a description; Drama 3 designs on SGLang-Omni or ComfyUI; Breeze-TTS-2 designs via Voice Direction on vLLM-Omni, SGLang-Omni, or ComfyUI."),
       field("Transcript model", h("select", {onchange: save("asr_model")},
         state.boot.asr_models.map((model) => h("option", {selected: model === settings.asr_model}, model)))),
       h("label", {class: "check"}, h("input", {type: "checkbox", checked: settings.skip_existing,
