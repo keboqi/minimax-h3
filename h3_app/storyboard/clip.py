@@ -43,7 +43,7 @@ def probe(path: str | Path) -> dict[str, Any]:
     """Width, height, length in seconds and whether the file has a soundtrack."""
     process = _run_media(
         ["ffprobe", "-v", "error", "-show_entries",
-         "stream=codec_type,width,height:stream_side_data=rotation:format=duration", "-of", "json", str(path)],
+         "stream=codec_type,width,height,duration:stream_side_data=rotation:format=duration", "-of", "json", str(path)],
         timeout=60,
     )
     try:
@@ -55,7 +55,15 @@ def probe(path: str | Path) -> dict[str, Any]:
                          if "rotation" in side), 0)
         if abs(rotation) % 180 == 90:
             width, height = height, width
-        seconds = float(data["format"]["duration"])
+        raw_duration = video.get("duration")
+        seconds = 0.0
+        if raw_duration not in (None, "", "N/A"):
+            try:
+                seconds = float(raw_duration)
+            except (TypeError, ValueError):
+                seconds = 0.0
+        if seconds <= 0:
+            seconds = float(data["format"]["duration"])
     except (StopIteration, KeyError, TypeError, ValueError) as exc:
         raise H3Error(f"{Path(path).name} isn't a video ffmpeg can read.") from exc
     if process.returncode != 0 or width <= 0 or height <= 0 or seconds <= 0:

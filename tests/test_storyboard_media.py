@@ -434,6 +434,18 @@ class MediaSceneServiceTests(unittest.TestCase):
         self.assertGreater(mid, before * 1.25)
         self.assertLess(mid, after * 0.98)
 
+    def test_probe_prefers_video_stream_duration_when_audio_track_runs_longer(self):
+        source = self.root / "longer_audio.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc=size=320x192:rate=24:duration=4.0",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4.8",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(source)],
+            check=True,
+        )
+        info = sb.clip.probe(source)
+        self.assertEqual((info["width"], info["height"], info["seconds"], info["audio"]), (320, 192, 4.0, True))
+
     def test_payload_carries_the_clip_canvas_fit_and_preview_frames(self):
         source = make_video(self.root / "clip.mp4", seconds=4)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))

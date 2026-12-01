@@ -2472,6 +2472,9 @@ H3_FRAMES_PER_STEP = (1, 4, 4, 4, 4)
 H3_VIDEO_FPS = 24
 H3_AUDIO_HZ = 40
 H3_CONTINUATION_FRAMES = (22, 39, 56)
+H3_AUDIO_TAIL_PAD_TICKS = 10  # 250 ms > MiniMaxH3AudioVAE.Encoder's ~210 ms non-causal right lookahead.
+H3_AUDIO_EOF_SILENCE_MAX_SAMPLES = 3200  # <= 100 ms at 32 kHz for muxer/apad EOF silence slivers.
+H3_ENCODED_VIDEO_TAIL_FEATHER = (16.0 / 256.0, 32.0 / 256.0)
 
 
 def h3_latent_frame_boundaries(steps):
@@ -2532,8 +2535,10 @@ def h3_av_streams(latent, label):
     return video, audio
 
 
-def h3_apply_continuation(target_video, target_audio, source_video, source_audio, context_frames):
-    """Copy the source AV tail into the target head; zero masks protect it."""
+def h3_apply_continuation(
+    target_video, target_audio, source_video, source_audio, context_frames, *, encoded_source=False,
+):
+    """Copy the source AV tail into the target head; masks protect it (with gentle video ramp for VAE tails)."""
     if source_video.shape[1:2] + source_video.shape[3:] != target_video.shape[1:2] + target_video.shape[3:]:
         raise ValueError(
             "Continuation needs matching video latent sizes; keep the storyboard's size and VAE."
@@ -2552,6 +2557,16 @@ def h3_apply_continuation(target_video, target_audio, source_video, source_audio
     video_mask = torch.ones_like(video, dtype=torch.float32)
     audio_mask = torch.ones_like(audio, dtype=torch.float32)
     video_mask[:, :, :steps] = 0.0
+    if encoded_source and steps >= 7:
+        # MiniMaxH3VideoVAE.encode returns deterministic posterior means (and bypasses Stage-1 upscaler
+        # temporal convs when re-pasted before Stage-2 refinement). Lightly adapting the final 2 prefix
+        # steps lets the DiT bridge onto its generative manifold across the frame-39 chunk boundary.
+        feather = torch.tensor(
+            H3_ENCODED_VIDEO_TAIL_FEATHER, device=video_mask.device, dtype=torch.float32,
+        ).view(1, 1, -1, 1, 1)
+        video_mask[:, :, steps - feather.shape[2]:steps] = feather
+    # Audio mask stays strictly binary {0, 1}: ModelSamplingAV carries audio at scale 4.0, which
+    # attenuates fractional-mask ticks. Boundary continuity is handled in h3_prepare_tail_wave_for_vae.
     audio_mask[..., :audio_steps] = 0.0
     plan.update(audio_start=audio_start, audio_end=audio_end, audio_steps=audio_steps)
     return video, audio, video_mask, audio_mask, plan
@@ -2578,7 +2593,8 @@ class H3ContinuationPrefix:
         target_video, target_audio = h3_av_streams(latent, "Continuation target")
         source_video, source_audio = h3_av_streams(source, "Continuation source")
         video, audio, video_mask, audio_mask, plan = h3_apply_continuation(
-            target_video, target_audio, source_video, source_audio, context_frames
+            target_video, target_audio, source_video, source_audio, context_frames,
+            encoded_source=bool(source.get("h3_encoded_tail")),
         )
         out = latent.copy()
         out["samples"] = comfy.nested_tensor.NestedTensor((video, audio))
@@ -2685,6 +2701,50 @@ def h3_tail_pixels(images, frames, width, height):
     return pixels
 
 
+def _h3_right_pad_1d(wave, pad):
+    """Right-pad ``[C, L]`` via phase-aligned forward WSOLA continuation (no phase flip or zero cliff)."""
+    remaining = int(pad)
+    if remaining <= 0:
+        return wave
+    length = wave.shape[-1]
+    if length == 0 or float(wave.abs().amax().item()) < 1e-6:
+        return F.pad(wave, (0, remaining))
+    if length < 640:
+        out = wave
+        while remaining > 0:
+            if out.shape[-1] <= 1:
+                return F.pad(out, (0, remaining), mode="replicate")
+            step = min(remaining, out.shape[-1] - 1)
+            out = F.pad(out, (0, step), mode="reflect")
+            remaining -= step
+        return out
+
+    window = min(800, length // 4)
+    min_period = min(320, length // 6)
+    out = wave
+    while remaining > 0:
+        cur_len = out.shape[-1]
+        search_start = max(0, cur_len - min(6400, cur_len))
+        region_end = cur_len - min_period
+        if region_end - search_start <= window:
+            out = F.pad(out, (0, remaining), mode="replicate")
+            break
+        anchor = out[:, cur_len - window:cur_len]
+        cands = out[:, search_start:region_end].unfold(-1, window, 1)
+        best = int((cands - anchor[:, None, :]).pow(2).sum(dim=(0, 2)).argmin().item())
+        match_end = search_start + best + window
+        cont = out[:, match_end:cur_len].clone()
+        blend = min(32, cont.shape[-1])
+        if blend > 1:
+            delta = out[:, cur_len - 1:cur_len] - cont[:, :1]
+            ramp = torch.linspace(1.0, 0.0, blend, device=out.device, dtype=out.dtype)[None, :]
+            cont[:, :blend] = cont[:, :blend] + delta * ramp
+        take = min(remaining, cont.shape[-1])
+        out = torch.cat((out, cont[:, :take]), dim=-1)
+        remaining -= take
+    return out
+
+
 def h3_tail_wave(audio, total_frames, frames, ticks):
     """The stereo 32 kHz soundtrack ending with the tail, right-aligned to ``ticks`` audio latents."""
     rate, frame_samples = 32000, 800  # H3 audio: 40 latent frames/sec at 32 kHz.
@@ -2705,11 +2765,56 @@ def h3_tail_wave(audio, total_frames, frames, ticks):
     if source_rate != rate:
         import comfy.audio
 
-        wave = comfy.audio.resample(wave, source_rate, rate)
+        orig_samples = wave.shape[1]
+        if orig_samples > 1:
+            pad = min(orig_samples - 1, max(64, source_rate // 20))
+            resampled = comfy.audio.resample(_h3_right_pad_1d(wave, pad), source_rate, rate)
+            divisor = math.gcd(source_rate, rate)
+            expected = math.ceil(float(torch.tensor(
+                (rate // divisor) * orig_samples / (source_rate // divisor), dtype=torch.float32,
+            ).item()))
+            wave = resampled[:, :expected]
+        else:
+            wave = comfy.audio.resample(wave, source_rate, rate)
     # Exact latent frames here: VAE.encode would centre-crop and shift the sound.
     if wave.shape[1] < length:
         return F.pad(wave, (length - wave.shape[1], 0))
     return wave[:, -length:]
+
+
+def h3_prepare_tail_wave_for_vae(wave, pad_ticks=H3_AUDIO_TAIL_PAD_TICKS):
+    """Prepare a stereo 32 kHz tail waveform for ``MiniMaxH3AudioVAE.encode``.
+
+    - Heals short trailing muxer/apad EOF silence slivers (<= 100 ms after active sound).
+    - Matches ``VAEDecodeAudio``'s ``std * 5 >= 1`` ceiling on normalized waveforms so loud
+      uploaded clips match H3's generative audio level across the continuation point.
+    - Reflect-pads ``pad_ticks`` (250 ms) on the right so ``MiniMaxH3AudioVAE.Encoder``'s
+      symmetric dilated Conv1d stack (~210 ms right lookahead) never convolves the handoff
+      tick with dead silence, while ``pre_block``'s causal attention never reads past ``ticks``.
+    """
+    length = wave.shape[-1]
+    pad_samples = max(0, int(pad_ticks) * 800)
+    if length == 0:
+        return F.pad(wave, (0, pad_samples))
+
+    valid = wave
+    max_heal = min(H3_AUDIO_EOF_SILENCE_MAX_SAMPLES, length // 2)
+    if max_heal > 0:
+        peak = wave.abs().amax(dim=0)
+        active = torch.nonzero(peak >= 1e-4, as_tuple=False)
+        if active.numel() > 0:
+            last_active = int(active[-1].item()) + 1
+            trailing_silence = length - last_active
+            if 0 < trailing_silence <= max_heal:
+                window = wave[:, max(0, last_active - H3_AUDIO_EOF_SILENCE_MAX_SAMPLES):last_active]
+                if window.numel() > 0 and float(window.pow(2).mean().sqrt().item()) > 5e-3:
+                    valid = wave[:, :last_active]
+
+    if valid.numel() > 1 and float(valid.abs().amax().item()) <= 4.0:
+        scale = (torch.std(valid) * 5.0).clamp(min=1.0)
+        valid = valid / scale
+
+    return _h3_right_pad_1d(valid, (length - valid.shape[-1]) + pad_samples)
 
 
 class H3EncodeAVTail:
@@ -2740,9 +2845,13 @@ class H3EncodeAVTail:
             raise ValueError(f"Encoding {frames} frames gave {video.shape[2]} latent steps, not {steps}")
         ticks = round(int(frames) * H3_AUDIO_HZ / H3_VIDEO_FPS)
         wave = h3_tail_wave(audio, images.shape[0], int(frames), ticks)
-        encoded = audio_vae.encode(wave[None].movedim(1, -1))
+        prepared = h3_prepare_tail_wave_for_vae(wave)
+        encoded = audio_vae.encode(prepared[None].movedim(1, -1))
         encoded = F.pad(encoded, (0, max(0, ticks - encoded.shape[-1])))[..., :ticks].to(video)
-        latent = {"samples": comfy.nested_tensor.NestedTensor((video, encoded))}
+        latent = {
+            "samples": comfy.nested_tensor.NestedTensor((video, encoded)),
+            "h3_encoded_tail": True,
+        }
         h3_av_streams(latent, "Encode AV tail")
         return (latent,)
 

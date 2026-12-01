@@ -2,6 +2,7 @@
 
 import ast
 import logging
+import math
 import os
 from pathlib import Path
 import sys
@@ -15,10 +16,12 @@ import torch
 SOURCE = Path(__file__).resolve().parents[1] / "custom_nodes/H3Acceleration/__init__.py"
 NAMES = {
     "H3_FRAMES_PER_STEP", "H3_VIDEO_FPS", "H3_AUDIO_HZ", "H3_CONTINUATION_FRAMES",
+    "H3_AUDIO_TAIL_PAD_TICKS", "H3_AUDIO_EOF_SILENCE_MAX_SAMPLES", "H3_ENCODED_VIDEO_TAIL_FEATHER",
     "h3_latent_frame_boundaries", "h3_continuation_plan", "h3_av_streams",
     "h3_apply_continuation", "H3ContinuationPrefix", "h3_storyboard_latent_path",
     "H3SaveAVLatent", "H3LoadAVLatent",
-    "H3_TAIL_FRAMES", "h3_tail_latent_steps", "h3_tail_pixels", "h3_tail_wave", "H3EncodeAVTail", "H3LipSyncMask",
+    "H3_TAIL_FRAMES", "h3_tail_latent_steps", "h3_tail_pixels", "_h3_right_pad_1d",
+    "h3_tail_wave", "h3_prepare_tail_wave_for_vae", "H3EncodeAVTail", "H3LipSyncMask",
     "_LOWER_FACE_LANDMARKS", "_mediapipe_mouth_polygon",
     "H3LowerFaceMask", "H3LipSyncPrepareCrop", "H3LipSyncSelectRefFrames", "H3LipSyncBlend",
 }
@@ -49,7 +52,7 @@ def load_nodes(output_dir):
         return torch.nn.functional.interpolate(samples, size=(height, width))
 
     namespace = {
-        "torch": torch, "logging": logging, "os": os, "F": torch.nn.functional,
+        "torch": torch, "logging": logging, "math": math, "os": os, "F": torch.nn.functional,
         "comfy": SimpleNamespace(nested_tensor=SimpleNamespace(NestedTensor=NestedTensor),
                                  utils=SimpleNamespace(common_upscale=common_upscale)),
         "folder_paths": SimpleNamespace(
@@ -525,12 +528,115 @@ class EncodeTailTests(unittest.TestCase):
         (latent,) = self.nodes["H3EncodeAVTail"]().encode(
             frames, self.VideoVAE(), audio_vae, 96, 48, 73, {"waveform": wave, "sample_rate": rate})
         video, sound = latent["samples"].tensors
+        self.assertTrue(latent["h3_encoded_tail"])
         self.assertEqual(tuple(video.shape), (1, 24, 22, 3, 6))
         self.assertEqual(float(video[0, 0, 0, 0, 0]), 27.0)  # The tail starts at frame 100 - 73.
         self.assertEqual(float(video[0, 0, -1, 0, 0]), 27.0 + 69)  # The last step's first frame.
         self.assertEqual(tuple(sound.shape), (1, 32, 2, 122))
         (sent,) = audio_vae.waves
-        self.assertEqual(tuple(sent.shape), (1, 122 * 800, 2))
+        pad_ticks = self.nodes["H3_AUDIO_TAIL_PAD_TICKS"]
+        self.assertEqual(tuple(sent.shape), (1, (122 + pad_ticks) * 800, 2))
+
+    def test_encoded_tail_feathers_final_two_video_steps_while_keeping_audio_mask_binary(self):
+        encoded_source = {**av_latent(22, 122, fill=1.0), "h3_encoded_tail": True}
+        target = av_latent(37, 207)
+        (out,) = self.nodes["H3ContinuationPrefix"]().apply(target, encoded_source, 39)
+        video_mask, audio_mask = out["noise_mask"].tensors
+        feather = self.nodes["H3_ENCODED_VIDEO_TAIL_FEATHER"]
+        self.assertTrue(torch.all(video_mask[:, :, :10] == 0.0))
+        self.assertAlmostEqual(float(video_mask[0, 0, 10, 0, 0]), feather[0])
+        self.assertAlmostEqual(float(video_mask[0, 0, 11, 0, 0]), feather[1])
+        self.assertTrue(torch.all(video_mask[:, :, 12:] == 1.0))
+        self.assertTrue(torch.all(audio_mask[..., :65] == 0.0) and torch.all(audio_mask[..., 65:] == 1.0))
+
+    def test_tail_audio_lookahead_eliminates_noncausal_vae_boundary_rolloff_and_matches_ceiling(self):
+        # Symmetric non-causal 2*4*4*5*5 = 800-stride residual dilated conv stack matching MiniMaxH3AudioVAE.Encoder.
+        class ResUnit(torch.nn.Module):
+            def __init__(self, ch, dilation):
+                super().__init__()
+                pad = (7 * dilation - dilation) // 2
+                self.c1 = torch.nn.Conv1d(ch, ch, 7, padding=pad, dilation=dilation, bias=False)
+                self.c2 = torch.nn.Conv1d(ch, ch, 1, bias=False)
+
+            def forward(self, x):
+                return x + self.c2(torch.nn.functional.silu(self.c1(torch.nn.functional.silu(x))))
+
+        torch.manual_seed(0)
+        layers = [torch.nn.Conv1d(1, 8, 7, padding=3, bias=False)]
+        for stride in (2, 4, 4, 5, 5):
+            for dilation in (1, 3, 9):
+                layers.append(ResUnit(8, dilation))
+            layers.append(torch.nn.SiLU())
+            layers.append(torch.nn.Conv1d(8, 8, stride * 2, stride=stride, padding=(stride + 1) // 2, bias=False))
+        layers.append(torch.nn.SiLU())
+        layers.append(torch.nn.Conv1d(8, 8, 3, padding=1, bias=False))
+        encoder = torch.nn.Sequential(*layers).eval()
+
+        rate = 32000
+        ticks = 122
+        full_ticks = 140
+        t = torch.arange(full_ticks * 800, dtype=torch.float32) / rate
+        continuous = (0.12 * torch.sin(2 * 3.14159265 * 220.0 * t)
+                      + 0.08 * torch.sin(2 * 3.14159265 * 550.0 * t)).repeat(2, 1)
+        with torch.no_grad():
+            gt = encoder(continuous[:1, None, :])[..., :ticks]
+            unpadded = encoder(continuous[:1, None, :ticks * 800])[..., :ticks]
+            prepared = self.nodes["h3_prepare_tail_wave_for_vae"](continuous[:, :ticks * 800])
+            padded = encoder(prepared[:1, None, :])[..., :ticks]
+
+        unpadded_err = float((unpadded[..., -1] - gt[..., -1]).norm() / gt[..., -1].norm())
+        padded_err = float((padded[..., -1] - gt[..., -1]).norm() / gt[..., -1].norm())
+        self.assertGreater(unpadded_err, 0.10)
+        self.assertLess(padded_err, unpadded_err * 0.25)
+
+        # Heals <= 100 ms conform/apad EOF silence slivers on active audio while capping std <= 0.20.
+        loud_with_apad_gap = (continuous[:, :ticks * 800] * 3.5).clamp(-0.95, 0.95)
+        loud_with_apad_gap[:, -1600:] = 0.0  # 50 ms trailing apad silence
+        healed = self.nodes["h3_prepare_tail_wave_for_vae"](loud_with_apad_gap)
+        self.assertGreater(float(healed[:, ticks * 800 - 1600:ticks * 800].pow(2).mean().sqrt()), 0.05)
+        self.assertLessEqual(float(torch.std(healed[:, :ticks * 800])), 0.205)
+
+        # Preserves intentional longer trailing silence (> 100 ms).
+        long_pause = continuous[:, :ticks * 800].clone()
+        long_pause[:, -4800:] = 0.0  # 150 ms pause
+        kept_pause = self.nodes["h3_prepare_tail_wave_for_vae"](long_pause)
+        self.assertEqual(float(kept_pause[:, ticks * 800 - 800:ticks * 800].abs().amax()), 0.0)
+
+    def test_wave_resampling_preserves_right_boundary_energy_and_exact_sample_alignment(self):
+        def fake_comfy_resample(waveform, orig_freq, new_freq):
+            # Mirrors comfy.audio.resample's zero-padded strided sinc filter and float32 ceil length.
+            divisor = math.gcd(int(orig_freq), int(new_freq))
+            o, n = int(orig_freq) // divisor, int(new_freq) // divisor
+            base = min(o, n) * 0.99
+            width = math.ceil(6 * o / base)
+            idx = torch.arange(-width, width + o, dtype=waveform.dtype)[None, None] / o
+            t = (torch.arange(0, -n, -1, dtype=waveform.dtype)[:, None, None] / n + idx)
+            t_clamped = (t * base).clamp(-6.0, 6.0)
+            window = torch.cos(t_clamped * math.pi / 12.0) ** 2
+            arg = t_clamped * math.pi
+            kernel = torch.where(arg == 0, 1.0, arg.sin() / arg) * window * (base / o)
+            length = waveform.shape[-1]
+            padded = torch.nn.functional.pad(waveform.reshape(-1, length), (width, width + o))
+            out = torch.nn.functional.conv1d(padded[:, None], kernel, stride=o).transpose(1, 2).reshape(waveform.shape[0], -1)
+            target_len = math.ceil(float(torch.tensor(n * length / o, dtype=torch.float32).item()))
+            return out[..., :target_len]
+
+        sr = 48000
+        t = torch.arange(round(80 * sr / 24), dtype=torch.float32) / sr
+        tone_48k = (0.2 * torch.sin(2 * math.pi * 440.0 * t)).repeat(2, 1).unsqueeze(0)
+        fake_comfy_audio = SimpleNamespace(resample=fake_comfy_resample)
+        with patch.dict(sys.modules, {"comfy": SimpleNamespace(audio=fake_comfy_audio), "comfy.audio": fake_comfy_audio}):
+            src_len = round(73 * sr / 24)
+            cut_73 = self.nodes["h3_tail_wave"]({"waveform": tone_48k[:, :, :src_len], "sample_rate": sr}, 73, 73, 122)
+            ref_len = math.ceil(src_len * 32000 / sr)
+            ref_80 = fake_comfy_resample(tone_48k[0], sr, 32000)[:, :ref_len]
+            unpadded_73 = fake_comfy_resample(tone_48k[0, :, :src_len], sr, 32000)[:, :ref_len]
+        self.assertEqual(tuple(cut_73.shape), (2, 122 * 800))
+        # Final samples at the 73-frame boundary match continuous 48->32 kHz audio without zero-pad sinc droop.
+        padded_err = float((cut_73[:, -64:] - ref_80[:, -64:]).abs().amax())
+        unpadded_err = float((unpadded_73[:, -64:] - ref_80[:, -64:]).abs().amax())
+        self.assertLess(padded_err, 5e-3)
+        self.assertLess(padded_err, unpadded_err * 0.25)
 
     def test_silence_without_a_soundtrack_and_short_clips_refused(self):
         frames = torch.zeros(80, 32, 32, 3)
