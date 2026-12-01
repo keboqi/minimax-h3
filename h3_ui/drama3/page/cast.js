@@ -181,6 +181,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         h("input", {value: speaker.save_name || speaker.saved_name || "", placeholder: `Speaker ${slot}`, "aria-label": "Speaker name",
                     disabled: speaker.source === "saved", oninput: (event) => save({save_name: event.target.value})}),
         h("span", {class: `slot-chip ${speaker.ready ? "ready" : "missing"}`}, speaker.ready ? "Voice ready" : "No voice")),
+      speaker.clip ? h("audio", {controls: true, preload: "metadata", src: speaker.clip}) : null,
       sourceSwitch("voice", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved voice"]]),
     ];
     if (chosen === "describe") {
@@ -209,7 +210,6 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         : h("p", {class: "muted small"}, getLibrary()?.error || "No saved voices yet. Save a speaker's voice to reuse it in other projects."));
     }
     if (speaker.clip) {
-      parts.push(h("audio", {controls: true, preload: "none", src: speaker.clip}));
       if (speaker.source === "clip") {
         parts.push(field("Exact transcript of the clip", h("textarea", {rows: 3, value: speaker.transcript,
           placeholder: "Every word the clip says", oninput: (event) => save({transcript: event.target.value})})));
@@ -254,6 +254,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
                     disabled: sound.source === "saved", oninput: (event) => save({save_name: event.target.value})}),
         h("span", {class: `slot-chip ${sound.ready ? "ready" : "missing"}`}, sound.ready ? "Clip ready" : "No clip")),
       h("p", {class: "muted small"}, kind),
+      sound.clip ? h("audio", {controls: true, preload: "metadata", src: sound.clip}) : null,
       sourceSwitch("sound", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved sound"]]),
     ];
     if (chosen === "describe") {
@@ -277,7 +278,6 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         : h("p", {class: "muted small"}, getLibrary()?.error || "No saved sounds yet. Save a clip to reuse it."));
     }
     if (sound.clip) {
-      parts.push(h("audio", {controls: true, preload: "none", src: sound.clip}));
       parts.push(h("div", {class: "row-buttons"},
         sound.source === "clip" ? h("button", {type: "button", class: "btn btn-small", onclick: () => saveToLibrary("sound", slot)}, "Save to library") : null,
         sound.source === "clip" ? h("button", {type: "button", class: "btn btn-small", onclick: () => removeClip("sound", slot)}, "Remove clip")

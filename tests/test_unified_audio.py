@@ -263,6 +263,7 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
 
             boot = client.get("/audio/api/boot").json()
             self.assertEqual(boot["modes"][0], "tts")
+            self.assertEqual(boot["state"]["voice_design"]["group"], "")
             self.assertEqual(len(boot["breeze_tags"]["en"]), 34)
             self.assertEqual(len(boot["qwen_languages"]), 11)
             self.assertIn("Japanese", boot["qwen_languages"])
@@ -595,6 +596,8 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 self.assertEqual(len(cands), 2)
                 self.assertTrue(all(c["audio_url"] for c in cands))
                 self.assertEqual(client.get(cands[0]["audio_url"]).status_code, 200)
+                # Voice Design auditions must not auto-save generated takes to Global or any group.
+                self.assertEqual(client.get("/audio/api/voices").json()["voices"], [])
 
             self.assertIn("audio_tts", [fam for fam, _ in seen_jobs])
             self.assertIn("drama3_voice", [fam for fam, _ in seen_jobs])

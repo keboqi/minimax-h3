@@ -287,7 +287,10 @@
             </label>
             <label class="stack tight">
               <span class="small muted">Save to group</span>
-              <input type="text" id="vd-group" class="field" value="Global" placeholder="Global, Narrators, Cast…">
+              <select id="vd-group" class="field">
+                <option value="" selected>None (manual save)</option>
+              </select>
+              <datalist id="vd-group-list"></datalist>
             </label>
           </div>
         </section>

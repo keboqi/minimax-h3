@@ -1,8 +1,11 @@
 """Soundstage module and save smoke with fake media; no GPU or hosted calls."""
 from pathlib import Path
+import io
 import socket
+import struct
 from threading import Thread
 import time
+import wave
 
 from playwright.sync_api import expect, sync_playwright
 import uvicorn
@@ -21,8 +24,28 @@ def run():
     write_snapshot(legacy_mix, {"settings": {"duration": 2.0}})
     fixture.store.save_soundstage_project("Legacy Mix", {"text": "Mia: An older mix.", "shown_slots": 1})
     fixture.store.mark_soundstage_generated("Legacy Mix", str(legacy_mix))
-    fixture.store.save_soundstage_project("Second", {"text": "Mia: Another draft.", "shown_slots": 1,
-                                                     "background_music": "draft_music.mp3"})
+    fixture.store.save_soundstage_project("Second", {
+        "text": "Mia: Another draft.\nMia: Second line.\nMia: Third line.",
+        "shown_slots": 1,
+        "voice_0_save_name": "Mia",
+        "voice_0_description": "Warm alto studio voice.",
+        "voice_0_preview_text": "Another draft.",
+        "background_music": "draft_music.mp3",
+    })
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(struct.pack("<" + "h" * 12000, *([0] * 12000)))
+    assert fixture.client.post(
+        "/soundstage/api/project/slot/upload?name=Second&kind=voice&slot=0",
+        files={"file": ("mia.wav", buf.getvalue(), "audio/wav")},
+    ).status_code == 200
+    assert fixture.client.patch(
+        "/soundstage/api/project/slot?name=Second&kind=voice&slot=0",
+        json={"transcript": "Another draft."},
+    ).status_code == 200
     fixture.store.save_soundstage_project("Scenes", {"script_mode": DRAMA3_SCRIPT_ADVANCED, "text": "\n".join([
         "Mia: Plums, two for one!",
         '<parallel room="small_room" stage="Mia=-0.4, Leo=0.4">',
@@ -125,10 +148,18 @@ def run():
             page.locator("#script-text").fill("Mia: A newer line.")
             # Switching projects flushes even a still-debounced edit.
             page.locator("#project").select_option("Second")
-            expect(page.locator("#script-text")).to_have_value("Mia: Another draft.")
+            expect(page.locator("#script-text")).to_have_value("Mia: Another draft.\nMia: Second line.\nMia: Third line.")
             assert fixture.store.soundstage_project("Night Market")[0]["text"] == "Mia: A newer line."
             page.locator("#step-cast").click()
             expect(page.locator("#cast-grid")).to_be_visible()
+            # Voice preview audio must never flex-collapse to 0px inside the scrolling slot editor.
+            expect(page.locator("#slot-editor audio")).to_be_visible()
+            page.wait_for_function('() => { const a = document.querySelector("#slot-editor audio"); return a && a.readyState >= 1; }')
+            assert page.evaluate("""() => {
+              const editor = document.querySelector('#slot-editor').getBoundingClientRect();
+              const audio = document.querySelector('#slot-editor audio').getBoundingClientRect();
+              return audio.height >= 40 && audio.top >= editor.top && audio.bottom <= editor.bottom;
+            }""")
             assert page.evaluate(no_page_scroll)
             page.locator('#cast-view-filter button[data-view="voices"]').click()
             expect(page.locator("#cast-voices-card")).to_be_visible()

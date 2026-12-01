@@ -543,6 +543,20 @@
       );
     }
 
+    const vdGroupSelect = $("vd-group");
+    if (vdGroupSelect) {
+      const savedGroup = String(boot?.state?.voice_design?.group || "").trim();
+      const groupOptions = Array.from(new Set(savedGroup ? [...allGroups, savedGroup] : allGroups));
+      vdGroupSelect.replaceChildren(
+        h("option", {value: "", selected: !savedGroup, text: "None (manual save)"}),
+        ...groupOptions.map((g) => h("option", {value: g, selected: savedGroup === g, text: g})),
+      );
+    }
+    const vdGroupList = $("vd-group-list");
+    if (vdGroupList) {
+      vdGroupList.replaceChildren(...allGroups.map((g) => h("option", {value: g})));
+    }
+
     const visibleVoices = ttsVoiceGroupFilter === "All"
       ? voices
       : voices.filter((v) => (v.group || "Global") === ttsVoiceGroupFilter);
@@ -1571,26 +1585,38 @@
           c.error
             ? h("span", {class: "small muted", text: c.error})
             : h("audio", {controls: true, src: c.audio_url, class: "mini-audio"}),
-          c.audio_path && h("div", {class: "row gap-xs"},
+          c.audio_path && h("div", {class: "stack tight"},
             h("input", {type: "text", class: "field", placeholder: "Voice name…", id: `cand-name-${idx}`}),
-            h("button", {
-              type: "button", class: "btn primary compact", text: "Save Voice",
-              onclick: guard(async () => {
-                const nameInput = document.getElementById(`cand-name-${idx}`);
-                const saved = await api.post("/voices/save", {
-                  name: nameInput?.value || `Designed Voice ${idx + 1}`,
-                  audio_path: c.audio_path,
-                  transcript: c.transcript,
-                  description: $("vd-description").value,
-                  group: $("vd-group").value || "Global",
-                });
-                boot.voices = saved.voices;
-                if (saved.groups) boot.voice_groups = saved.groups;
-                renderVoices(boot.voices, boot.voice_groups);
-                AudioKit.notifyLibraryChanged("audio");
-                toast("Saved to shared Voice Library.");
+            h("div", {class: "row gap-xs"},
+              h("input", {
+                type: "text",
+                class: "field",
+                list: "vd-group-list",
+                value: $("vd-group")?.value || "",
+                placeholder: "Group (Global)",
+                id: `cand-group-${idx}`,
               }),
-            }),
+              h("button", {
+                type: "button", class: "btn primary compact", text: "Save Voice",
+                onclick: guard(async () => {
+                  const nameInput = document.getElementById(`cand-name-${idx}`);
+                  const groupInput = document.getElementById(`cand-group-${idx}`);
+                  const targetGroup = String(groupInput?.value || $("vd-group")?.value || "Global").trim() || "Global";
+                  const saved = await api.post("/voices/save", {
+                    name: nameInput?.value || `Designed Voice ${idx + 1}`,
+                    audio_path: c.audio_path,
+                    transcript: c.transcript,
+                    description: $("vd-description").value,
+                    group: targetGroup,
+                  });
+                  boot.voices = saved.voices;
+                  if (saved.groups) boot.voice_groups = saved.groups;
+                  renderVoices(boot.voices, boot.voice_groups);
+                  AudioKit.notifyLibraryChanged("audio");
+                  toast(`Saved to ${saved.saved?.group || targetGroup}.`);
+                }),
+              }),
+            ),
           ),
         )));
       });
@@ -1894,6 +1920,11 @@
       AudioKit.notifyLibraryChanged("audio");
       toast(`Saved "${saved.saved.name}" to shared Voice Library.`);
     }));
+
+    $("vd-group")?.addEventListener("change", () => {
+      boot.state.voice_design.group = $("vd-group").value || "";
+      api.post("/state", {voice_design: {group: boot.state.voice_design.group}}).catch(() => {});
+    });
 
     // Voice Design trait chips
     $("vd-trait-chips").replaceChildren(...[

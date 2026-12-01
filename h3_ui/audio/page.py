@@ -182,7 +182,7 @@ class AudioPageState(OwnerPageState):
                 "preview_text": "",
                 "language": "Auto",
                 "count": 2,
-                "group": "Global",
+                "group": "",
             },
             "music": {
                 "speech_path": "",
