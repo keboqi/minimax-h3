@@ -1,0 +1,133 @@
+"""System page regressions with stubbed APIs. Run with python tests/browser_system.py."""
+
+import os
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "h3_ui/system/page"
+
+
+def run(id_, status, *, active=False, revision=0, **data):
+    return {"id": id_, "status": status, "revision": revision, "active": active, **data}
+
+
+def check_system_page(browser):
+    page = browser.new_page()
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    local_board = {"kind": "storyboard", "id": "board", "name": "Local board"}
+    runs = {"unload": run("old-unload", "Finished", backend={"mode": "workshop"})}
+    polls = 0
+    model_reads = 0
+    peer_reads = 0
+    backend_reads = 0
+    pushed = []
+
+    def api(route):
+        nonlocal polls, model_reads, peer_reads, backend_reads
+        path = route.request.url.split("/system/api/", 1)[1]
+        method = route.request.method
+        if path == "backend":
+            backend_reads += 1
+            used = 25 if backend_reads == 1 else 10
+            return route.fulfill(json={"backend": {
+                "mode": "studio", "status_label": "Connected", "gpu": "Test GPU",
+                "can_unload_vram": True,
+                "vram": {"used_gib": used, "free_gib": 80 - used, "total_gib": 80, "used_pct": used / 80 * 100},
+            }})
+        if path == "models":
+            model_reads += 1
+            if model_reads == 1:
+                return route.fulfill(status=503, json={"error": "Inventory unavailable"})
+            return route.fulfill(json={"items": [], "present_count": 0, "total_count": 0, "missing_count": 0})
+        if path == "scan":
+            runs["scan"] = run("scan", "Scanning", active=True)
+        if path == "unload":
+            runs["unload"] = run("new-unload", "Unloading", active=True)
+        if path == "run":
+            polls += 1
+            if runs.get("scan", {}).get("active") and polls >= 3:
+                runs["scan"] = run("scan", "Scan complete", revision=1)
+            if runs["unload"]["active"]:
+                runs["unload"] = run("new-unload", "Unloaded", revision=1, backend={"mode": "workshop"})
+        if path == "projects/remote":
+            peer_reads += 1
+            return route.fulfill(json={"projects": [local_board] if pushed else []})
+        if path == "projects/import":
+            pushed.append(route.request.post_data_json)
+            runs["import"] = run("push", "Finished", direction="push", peer_id="test-peer", message="Sent projects.")
+        if path in {"run", "session", "scan", "unload", "projects/import"}:
+            return route.fulfill(json={"runs": runs, "tailscale_projects": True})
+        payloads = {
+            "projects": {"projects": [local_board], "counts": {"all": 1, "storyboard": 1}},
+            "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
+            "engines": {"engines": []},
+            "gemini-key": {"gemini_key": {}},
+            "drama3": {"drama3": {}},
+            "breeze": {"breeze_tts2": {"backends": [], "comfy_models": []}},
+        }
+        assert method == "GET", (path, method)
+        route.fulfill(json=payloads[path])
+
+    def static(route):
+        name = route.request.url.rsplit("/", 1)[1]
+        if name == "common.js":
+            return route.fulfill(path=ROOT / "h3_ui/page_static/common.js")
+        route.fulfill(path=ASSETS / (name or "index.html"))
+
+    page.route("https://system.test/system/*", static)
+    page.route("https://system.test/system/api/**", api)
+    page.goto("https://system.test/system/")
+    expect(page.locator("#tile-vram-val")).to_have_text("25.0 / 80.0 GiB used")
+    expect(page.locator("#tile-vram-sub")).to_have_text("55.0 GiB free")
+
+    page.get_by_role("tab", name="Maintenance").click()
+    page.get_by_role("button", name="Scan historical media").click()
+    page.get_by_role("tab", name="Projects").click()
+    page.get_by_role("button", name="Rename").click()
+    rename = page.get_by_role("textbox", name="New project name")
+    rename.fill("A draft name")
+    expect(page.locator("#scan-status")).to_have_text("Scan complete")
+    expect(rename).to_be_focused()
+    expect(rename).to_have_value("A draft name")
+    rename.press("Escape")
+
+    page.get_by_role("button", name="Push to Workshop").click()
+    expect(page.get_by_role("group", name="Storyboard takes")).to_be_hidden()
+    page.get_by_role("checkbox", name="Select Local board").check()
+    expect(page.locator("#transfer-destination")).to_contain_text("Test Workshop")
+    page.get_by_role("button", name="Without takes").click()
+    page.get_by_role("button", name="Push 1 project").click()
+    page.get_by_role("button", name="Import to this server").click()
+    expect(page.locator("#remote-projects-list")).to_contain_text("Local board")
+    assert pushed[0]["storyboard_takes"] == "none"
+    assert pushed[0]["direction"] == "push"
+    assert peer_reads == 2
+
+    page.get_by_role("tab", name="Models & Engines").click()
+    expect(page.locator("#models-load")).to_contain_text("Inventory unavailable")
+    expect(page.get_by_role("heading", name="Engine capabilities (0)")).to_be_visible()
+    page.get_by_role("button", name="Retry").click()
+    expect(page.locator("#models-content")).to_be_visible()
+
+    page.get_by_role("tab", name="Runtime & Serving").click()
+    page.get_by_role("button", name="Unload all models / free VRAM").click()
+    expect(page.locator("#tile-vram-val")).to_have_text("10.0 / 80.0 GiB used")
+    assert not errors, errors
+    page.close()
+
+
+if __name__ == "__main__":
+    with sync_playwright() as playwright:
+        executable = os.getenv("H3_BROWSER_EXECUTABLE")
+        chrome = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
+        if not executable and chrome.is_file():
+            executable = str(chrome)
+        browser = playwright.chromium.launch(executable_path=executable)
+        try:
+            check_system_page(browser)
+        finally:
+            browser.close()

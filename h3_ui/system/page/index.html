@@ -17,9 +17,7 @@
   <span class="pill status-pill" id="header-status">Loading…</span>
 </header>
 
-<p id="loading" class="loading muted">Loading system status…</p>
-
-<main id="app" class="app" hidden>
+<main class="app">
   <!-- Operations Hero -->
   <section class="hero" aria-label="System header">
     <div class="hero-copy">
@@ -32,7 +30,6 @@
       </span>
       <div>
         <h1>System</h1>
-        <p class="muted">Monitor GPU runtime, configure Drama 3 and session Gemini credentials, manage and transfer projects, and inspect local models.</p>
       </div>
     </div>
     <div class="hero-actions">
@@ -56,10 +53,10 @@
       <dd class="sub mono" id="tile-runtime-sub"></dd>
     </div>
     <div class="metric">
-      <dt>VRAM free</dt>
+      <dt>VRAM usage</dt>
       <dd class="mono" id="tile-vram-val">—</dd>
       <dd class="sub">
-        <div class="bar-track" id="tile-vram-track"><div class="bar-fill" id="tile-vram-bar"></div></div>
+        <div class="bar-track" id="tile-vram-track" aria-hidden="true" hidden><div class="bar-fill" id="tile-vram-bar"></div></div>
         <span id="tile-vram-sub"></span>
       </dd>
     </div>
@@ -79,8 +76,8 @@
   <div class="tabs-bar">
     <div class="seg tabs-seg" role="tablist" aria-label="System sections" id="section-tabs">
       <button type="button" role="tab" data-tab="runtime" aria-selected="true">Runtime &amp; Serving</button>
-      <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects <span class="count mono" id="tab-projects-count">0</span></button>
-      <button type="button" role="tab" data-tab="models" aria-selected="false">Models &amp; Engines <span class="count mono" id="tab-models-count">0/0</span></button>
+      <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects <span class="count mono" id="tab-projects-count" hidden></span></button>
+      <button type="button" role="tab" data-tab="models" aria-selected="false">Models &amp; Engines <span class="count mono" id="tab-models-count" hidden></span></button>
       <button type="button" role="tab" data-tab="maintenance" aria-selected="false">Maintenance</button>
     </div>
   </div>
@@ -95,21 +92,24 @@
             <h2>Backend &amp; VRAM</h2>
             <p class="muted small">Inspect GPU worker availability, active kernels, and release cached VRAM.</p>
           </div>
-          <button type="button" class="btn" id="unload-btn">Unload all models / free VRAM</button>
+          <button type="button" class="btn" id="unload-btn" disabled>Unload all models / free VRAM</button>
         </div>
 
-        <div id="runtime-banner"></div>
+        <div id="backend-load" role="status"></div>
         <div id="unload-status" class="callout soft" role="status" hidden></div>
 
-        <div class="stack-8">
-          <h3 class="eyebrow">Runtime configuration</h3>
-          <dl class="caps-grid" id="runtime-caps"></dl>
-        </div>
+        <div id="backend-content" class="stack-10" hidden>
+          <div id="runtime-banner"></div>
+          <div class="stack-8">
+            <h3 class="eyebrow">Runtime configuration</h3>
+            <dl class="caps-grid" id="runtime-caps"></dl>
+          </div>
 
-        <details class="disclosure" id="diagnostics-details">
-          <summary>Runtime diagnostics &amp; active model profiles</summary>
-          <div class="disclosure-body" id="diagnostics-body"></div>
-        </details>
+          <details class="disclosure" id="diagnostics-details">
+            <summary>Runtime diagnostics &amp; active model profiles</summary>
+            <div class="disclosure-body" id="diagnostics-body"></div>
+          </details>
+        </div>
       </section>
 
       <!-- Right: Speech serving -->
@@ -120,27 +120,31 @@
           <p class="muted small">Choose the global Drama 3 engine and checkpoint used across Soundstage, Voice Design, and Dubbing.</p>
         </div>
 
-        <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
+        <div id="drama3-load" role="status"></div>
+        <div id="drama3-content" class="stack-10" hidden>
+          <div class="card-radio-grid" role="radiogroup" aria-label="Serving backend" id="drama3-backends"></div>
 
-        <label class="stack small muted">
-          <span class="label-strong">Model checkpoint</span>
-          <select class="field" id="drama3-model"></select>
-        </label>
+          <label class="stack small muted">
+            <span class="label-strong">Model checkpoint</span>
+            <select class="field" id="drama3-model"></select>
+          </label>
 
-        <div class="stack-8" id="drama3-experts-wrap" hidden>
-          <span class="label-strong small muted">ComfyUI expert placement</span>
-          <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
+          <div class="stack-8" id="drama3-experts-wrap" hidden>
+            <span class="label-strong small muted">ComfyUI expert placement</span>
+            <div class="card-radio-grid" role="radiogroup" aria-label="ComfyUI expert placement" id="drama3-experts"></div>
+          </div>
+
+          <div id="drama3-error" class="callout fail" role="alert" hidden></div>
+
+          <div class="callout soft" id="drama3-summary-box">
+            <span class="eyebrow ink">Active configuration</span>
+            <p class="small" id="drama3-summary-text"></p>
+            <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
+          </div>
         </div>
 
-        <div id="drama3-error" class="callout fail" role="alert" hidden></div>
-
-        <div class="callout soft" id="drama3-summary-box">
-          <span class="eyebrow ink">Active configuration</span>
-          <p class="small" id="drama3-summary-text"></p>
-          <p class="small muted">Persisted across tabs. Changing SGLang backend or checkpoint stops any running SGLang server.</p>
-        </div>
-
-        <form id="breeze-serving-form" class="stack-8">
+        <div id="breeze-load" role="status"></div>
+        <form id="breeze-serving-form" class="stack-8" hidden>
           <h3>Breeze-TTS-2</h3>
           <label>Serving backend <select class="field" id="breeze-backend"></select></label>
           <label id="breeze-model-wrap">ComfyUI checkpoint <select class="field" id="breeze-model"></select></label>
@@ -167,7 +171,8 @@
         </div>
       </div>
 
-      <form id="gemini-key-form" class="key-form" autocomplete="off">
+      <div id="gemini-load" role="status"></div>
+      <form id="gemini-key-form" class="key-form" autocomplete="off" hidden>
         <label class="grow">
           <span class="sr-only">Temporary Gemini API key for this session</span>
           <input type="password" class="field mono full" id="gemini-key-input" placeholder="Paste temporary Gemini API key…" autocomplete="new-password">
@@ -191,42 +196,45 @@
           <button type="button" class="btn" id="projects-refresh">Refresh list</button>
         </div>
 
-        <div class="filter-bar">
-          <div class="seg" role="group" aria-label="Project type" id="local-kind-filters"></div>
-          <input type="search" class="field grow" id="local-search" placeholder="Filter local projects…" aria-label="Filter local projects">
-        </div>
-
-        <div class="row between line-above" id="local-batch-bar">
-          <span class="small muted" id="local-selection-banner">Select projects to batch clear history takes (only keeps the take in use).</span>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="local-select-all">Select visible</button>
-            <button type="button" class="btn compact" id="local-clear-selection" hidden>Clear selection</button>
-            <button type="button" class="btn compact warn" id="local-batch-clear-btn" disabled>Clear history takes</button>
+        <div id="projects-load" role="status"></div>
+        <div id="projects-content" class="stack-10" hidden>
+          <div class="filter-bar">
+            <div class="seg" role="group" aria-label="Project type" id="local-kind-filters"></div>
+            <input type="search" class="field grow" id="local-search" placeholder="Filter local projects…" aria-label="Filter local projects">
           </div>
-        </div>
 
-        <div class="project-item warn" id="local-batch-confirm" role="alert" hidden>
-          <div class="row between">
-            <span class="small" id="local-batch-confirm-text"></span>
+          <div class="row between line-above" id="local-batch-bar">
+            <span class="small muted" id="local-selection-banner">Select projects to batch clear history takes (only keeps the take in use).</span>
             <div class="row tight">
-              <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
-              <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear history takes</button>
+              <button type="button" class="btn compact" id="local-select-all">Select visible</button>
+              <button type="button" class="btn compact" id="local-clear-selection" hidden>Clear selection</button>
+              <button type="button" class="btn compact warn" id="local-batch-clear-btn" disabled>Clear history takes</button>
             </div>
           </div>
+
+          <div class="project-item warn" id="local-batch-confirm" role="alert" hidden>
+            <div class="row between">
+              <span class="small" id="local-batch-confirm-text"></span>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
+                <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear history takes</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack-4" id="local-clear-results" hidden></div>
+
+          <div class="project-list" id="local-projects-list"></div>
+          <div class="empty-box muted" id="local-projects-empty" hidden>No saved projects match this filter.</div>
         </div>
-
-        <div class="stack-4" id="local-clear-results" hidden></div>
-
-        <div class="project-list" id="local-projects-list"></div>
-        <div class="empty-box muted" id="local-projects-empty" hidden>No saved projects match this filter.</div>
       </section>
 
-      <!-- Right: Import from another server -->
+      <!-- Right: Project transfer -->
       <section class="panel aside-col">
         <div class="panel-head-col">
-          <h2>Import from another server</h2>
-          <p class="muted small">Works with both Prism Studio and Prism Workshop URLs. Imports clips, cast, takes, and results.</p>
+          <h2>Project transfer</h2>
         </div>
+        <div id="session-load" role="status"></div>
 
         <div id="tailscale-projects" class="stack-8" hidden>
           <label class="stack small muted">
@@ -269,37 +277,43 @@
         </div>
 
         <div id="remote-loaded" class="stack-10" hidden>
-          <div class="callout soft row between">
-            <strong class="small ink" id="remote-server-banner"></strong>
-            <div class="row tight">
-              <button type="button" class="btn compact" id="remote-select-all">Select all</button>
-              <button type="button" class="btn compact" id="remote-clear">Clear</button>
-            </div>
+          <div class="seg wrap" role="group" aria-label="Transfer direction" id="transfer-direction" hidden>
+            <button type="button" id="transfer-pull" aria-pressed="true">Import to this server</button>
+            <button type="button" id="transfer-push" aria-pressed="false">Push to Workshop</button>
           </div>
+          <div class="stack-10" id="remote-pull-selection">
+            <div class="callout soft row between">
+              <strong class="small ink" id="remote-server-banner"></strong>
+              <div class="row tight">
+                <button type="button" class="btn compact" id="remote-select-all">Select all</button>
+                <button type="button" class="btn compact" id="remote-clear">Clear</button>
+              </div>
+            </div>
 
-          <div class="seg wrap" role="group" aria-label="Remote project type" id="remote-kind-filters" hidden></div>
+            <div class="seg wrap" role="group" aria-label="Remote project type" id="remote-kind-filters" hidden></div>
 
-          <div class="remote-groups" id="remote-projects-list"></div>
-          <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
+            <div class="remote-groups" id="remote-projects-list"></div>
+            <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
+          </div>
 
           <div class="stack-8 line-above">
             <div class="stack-8" id="remote-storyboard-takes-wrap" hidden>
               <span class="small muted label-strong">Storyboard takes</span>
-              <div class="seg wrap" role="radiogroup" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
+              <div class="seg wrap" role="group" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
               <div class="callout soft small" id="storyboard-takes-note" hidden></div>
             </div>
             <span class="small muted label-strong">If a project already exists at the destination</span>
-            <div class="seg wrap" role="radiogroup" aria-label="Conflict policy" id="remote-conflict"></div>
+            <div class="seg wrap" role="group" aria-label="Conflict policy" id="remote-conflict"></div>
             <div class="callout warn" id="overwrite-warning" role="alert" hidden>
               Incremental sync: only changed or new files are downloaded; unchanged local clips, stems, cast, takes, and results are reused in place.
             </div>
+            <p class="small muted" id="transfer-destination"></p>
             <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select projects to import</button>
-            <button type="button" class="btn full" id="remote-push-btn" hidden disabled>Push selected local projects</button>
+            <button type="button" class="btn primary full" id="remote-push-btn" hidden disabled>Select local projects to push</button>
           </div>
-
-          <div id="remote-progress" class="callout soft small" role="status" hidden></div>
-          <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
         </div>
+        <div id="remote-progress" class="callout soft small" role="status" hidden></div>
+        <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
       </section>
     </div>
   </section>
@@ -318,25 +332,28 @@
         <button type="button" class="btn" id="models-refresh">Refresh local model presence</button>
       </div>
 
-      <div class="filter-bar">
-        <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
-        <select class="field" id="models-family" aria-label="Filter by model family"></select>
-        <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
-        <span class="mono small muted" id="models-shown-count"></span>
-      </div>
+      <div id="models-load" role="status"></div>
+      <div id="models-content" class="stack-10" hidden>
+        <div class="filter-bar">
+          <div class="seg" role="group" aria-label="Filter by presence" id="models-presence-filters"></div>
+          <select class="field" id="models-family" aria-label="Filter by model family"></select>
+          <input type="search" class="field grow" id="models-search" placeholder="Search component or filename…" aria-label="Search model inventory">
+          <span class="mono small muted" id="models-shown-count"></span>
+        </div>
 
-      <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Component</th>
-              <th scope="col">Family</th>
-              <th scope="col">Folder / File</th>
-              <th scope="col">Presence</th>
-            </tr>
-          </thead>
-          <tbody id="models-tbody"></tbody>
-        </table>
+        <div class="table-wrap" role="region" aria-label="Local model file presence" tabindex="0">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Component</th>
+                <th scope="col">Family</th>
+                <th scope="col">Folder / File</th>
+                <th scope="col">Presence</th>
+              </tr>
+            </thead>
+            <tbody id="models-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -349,7 +366,8 @@
         <div class="seg wrap" role="group" aria-label="Filter engines by task" id="engine-task-filters"></div>
       </div>
 
-      <div class="engines-grid" id="engines-grid"></div>
+      <div id="engines-load" role="status"></div>
+      <div class="engines-grid" id="engines-grid" hidden></div>
     </section>
   </section>
 

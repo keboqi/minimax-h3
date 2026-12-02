@@ -313,12 +313,18 @@ class SystemRun(Run):
 
     results: list[dict[str, Any]] | None = None
     backend: dict[str, Any] | None = None
+    direction: str | None = None
+    peer_id: str | None = None
+    progress: float | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
         return {
             **super().public(scene_id),
             "results": self.results,
             "backend": self.backend,
+            "direction": self.direction,
+            "peer_id": self.peer_id,
+            "progress": self.progress,
         }
 
 
@@ -581,43 +587,51 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             for kind in runs
         }
 
-    def start(owner: str, kind: str, work: Callable[[SystemRun], None], status: str) -> dict[str, Any]:
-        run = SystemRun(owner, kind, kind)
-        run.status = status
-        runs[kind].start(run, work)
-        return {"runs": run_payloads(owner)}
+    def start(run: SystemRun, work: Callable[[SystemRun], None]) -> dict[str, Any]:
+        runs[run.kind].start(run, work)
+        return {"runs": run_payloads(run.owner)}
+
+    def breeze_settings() -> dict[str, Any]:
+        from h3_app.audio.serving import BACKEND_CHOICES as BREEZE_CHOICES, load_breeze_settings
+        from h3_models import BREEZE_TTS2_COMFY_MODELS
+
+        cfg = load_breeze_settings()
+        return {
+            "backend": cfg.backend,
+            "backend_label": cfg.backend_label,
+            "comfy_model": cfg.comfy_model,
+            "active_model_label": cfg.active_model_label,
+            "omni_port": cfg.omni_port,
+            "omni_url": cfg.omni_url,
+            "sleep_mode": cfg.sleep_mode,
+            "backends": [{"key": k, "label": label} for label, k in BREEZE_CHOICES],
+            "comfy_models": [{"key": k, "label": label} for k, label in BREEZE_TTS2_COMFY_MODELS.items()],
+        }
+
+    def session(owner: str) -> dict[str, Any]:
+        return {"runs": run_payloads(owner), "tailscale_projects": tailscale.client_enabled()}
 
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
     def boot(request: Request):
         owner = _owner(request)
         with gemini.owner_context(owner):
-            from h3_app.audio.serving import BACKEND_CHOICES as BREEZE_CHOICES, load_breeze_settings
-            from h3_models import BREEZE_TTS2_COMFY_MODELS
-
-            breeze_cfg = load_breeze_settings()
             return {
                 "backend": pages.backend(),
                 "drama3": pages.drama3(),
-                "breeze_tts2": {
-                    "backend": breeze_cfg.backend,
-                    "backend_label": breeze_cfg.backend_label,
-                    "comfy_model": breeze_cfg.comfy_model,
-                    "active_model_label": breeze_cfg.active_model_label,
-                    "omni_port": breeze_cfg.omni_port,
-                    "omni_url": breeze_cfg.omni_url,
-                    "sleep_mode": breeze_cfg.sleep_mode,
-                    "backends": [{"key": k, "label": l} for l, k in BREEZE_CHOICES],
-                    "comfy_models": [{"key": k, "label": v} for k, v in BREEZE_TTS2_COMFY_MODELS.items()],
-                },
+                "breeze_tts2": breeze_settings(),
                 "gemini_key": gemini.session_key_status(owner),
                 "projects": pages.local_projects(),
                 "models": pages.models_inventory(),
                 "engines": pages.engines(),
-                "runs": run_payloads(owner),
                 "cpu_only": is_cpu_only(),
-                "tailscale_projects": tailscale.client_enabled(),
+                **session(owner),
             }
+
+    @app.get(f"{API}/session", include_in_schema=False)
+    @guarded
+    def read_session(request: Request):
+        return session(_owner(request))
 
     @app.get(f"{API}/backend", include_in_schema=False)
     @guarded
@@ -640,7 +654,13 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             run.backend = parse_backend_status(detail)
             run.revision += 1
 
-        return start(owner, UNLOAD, work, "Unloading models and freeing VRAM…")
+        return start(SystemRun(owner, UNLOAD, UNLOAD, status="Unloading models and freeing VRAM…"), work)
+
+    @app.get(f"{API}/drama3", include_in_schema=False)
+    @guarded
+    def read_drama3(request: Request):
+        with gemini.owner_context(_owner(request)):
+            return {"drama3": pages.drama3()}
 
     @app.post(f"{API}/drama3", include_in_schema=False)
     @guarded
@@ -653,6 +673,12 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 str(body.get("model") or ""),
                 str(body.get("comfy_experts") or ""),
             )
+
+    @app.get(f"{API}/breeze", include_in_schema=False)
+    @guarded
+    def read_breeze(request: Request):
+        _owner(request)
+        return {"breeze_tts2": breeze_settings()}
 
     @app.post(f"{API}/breeze", include_in_schema=False)
     @guarded
@@ -813,7 +839,8 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         ) if not peer_id else {}
 
         def work(run: SystemRun):
-            def on_progress(_fraction: float, desc: str) -> None:
+            def on_progress(fraction: float | None, desc: str) -> None:
+                run.progress = fraction
                 run.status = str(desc or "Importing projects…")
                 run.revision += 1
 
@@ -827,7 +854,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 results = push_remote_projects(
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
                     conflict=conflict, storyboard_takes=storyboard_takes,
-                    proxy=transport["proxy"], progress=lambda status: on_progress(0, status),
+                    proxy=transport["proxy"], progress=lambda status: on_progress(None, status),
                 )
             else:
                 results = import_remote_projects(
@@ -843,13 +870,22 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             run.status = summary
             run.revision += 1
 
-        return start(owner, IMPORT, work, "Connecting to remote server…")
+        return start(SystemRun(
+            owner, IMPORT, IMPORT, status="Connecting to remote server…",
+            direction=direction, peer_id=peer_id or None,
+        ), work)
 
     @app.get(f"{API}/models", include_in_schema=False)
     @guarded
     def models(request: Request, refresh: bool = False):
         _owner(request)
         return pages.models_inventory(refresh=bool(refresh))
+
+    @app.get(f"{API}/engines", include_in_schema=False)
+    @guarded
+    def engines(request: Request):
+        _owner(request)
+        return {"engines": pages.engines()}
 
     @app.post(f"{API}/scan", include_in_schema=False)
     @guarded
@@ -865,7 +901,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 run.message = cleaned
                 run.revision += 1
 
-        return start(owner, SCAN, work, "Scanning historical media…")
+        return start(SystemRun(owner, SCAN, SCAN, status="Scanning historical media…"), work)
 
     @app.get(f"{API}/run", include_in_schema=False)
     @guarded

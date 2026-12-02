@@ -193,6 +193,21 @@ class SystemPageTests(unittest.TestCase):
         self.assertIn("gemini_key", self.boot)
         self.assertEqual(self.ok(self.client.get(f"{API}/backend"))["backend"]["gpu"], "NVIDIA H100 80GB HBM3")
 
+    def test_section_endpoints_load_independently_of_a_runtime_failure(self):
+        with patch.object(self.pages, "backend", side_effect=ValueError("GPU check failed")):
+            self.refused(self.client.get(f"{API}/backend"), "GPU check failed")
+            for route, key in (
+                ("session", "runs"),
+                ("drama3", "drama3"),
+                ("breeze", "breeze_tts2"),
+                ("gemini-key", "gemini_key"),
+                ("projects", "projects"),
+                ("models", "total_count"),
+                ("engines", "engines"),
+            ):
+                with self.subTest(route=route):
+                    self.assertIn(key, self.ok(self.client.get(f"{API}/{route}")))
+
     def test_breeze_serving_form_and_omni_settings_round_trip(self):
         page = self.client.get("/system/")
         self.assertIn('id="breeze-serving-form"', page.text)
@@ -392,16 +407,22 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(deleted["counts"]["soundstage"], 0)
 
     def test_project_import_forwards_and_validates_storyboard_takes(self):
-        with patch("h3_ui.system.page.import_remote_projects", return_value=[
-            {"kind": "storyboard", "id": "sb-1", "status": "imported", "message": 'Imported Storyboard "Board" (without takes).'},
-        ]) as mock_import:
+        def import_with_progress(*_args, progress, **_kwargs):
+            progress(0.5, "Downloading Board…")
+            progress(1.0, "Import complete.")
+            return [{"kind": "storyboard", "id": "sb-1", "status": "imported", "message": "Imported Board."}]
+
+        with patch("h3_ui.system.page.import_remote_projects", side_effect=import_with_progress) as mock_import:
             self.ok(self.client.post(f"{API}/projects/import", json={
                 "url": "https://workshop.example.com",
                 "items": [{"kind": "storyboard", "id": "sb-1"}],
                 "conflict": "rename",
                 "storyboard_takes": "none",
             }))
-            self.wait_run("import")
+            run = self.wait_run("import")
+            self.assertEqual(run["direction"], "pull")
+            self.assertIsNone(run["peer_id"])
+            self.assertEqual(run["progress"], 1.0)
             self.assertEqual(mock_import.call_args.kwargs["storyboard_takes"], "none")
 
         self.refused(

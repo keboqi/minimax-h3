@@ -3,7 +3,7 @@
 // model presence, and media index maintenance; this renders the state and dispatches user actions.
 (() => {
   const API = "/system/api";
-  const {$, h, createClient, createToast} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, seg} = globalThis.H3PageCommon;
   const {request, post: rawPost} = createClient(API);
   const post = (path, body = {}) => rawPost(path, body);
   const {toast, guard} = createToast({duration: 4000, errorDuration: 7000});
@@ -17,7 +17,7 @@
   ];
   const KIND_LABELS = Object.fromEntries(PROJECT_KINDS.filter(([kind]) => kind !== "all"));
   const CONFLICT_MODES = [
-    ["rename", "Import as copy (rename)"],
+    ["rename", "Transfer as a copy"],
     ["skip", "Skip existing"],
     ["overwrite", "Overwrite existing"],
   ];
@@ -44,14 +44,13 @@
   ];
 
   const app = {
-    booted: false,
     tab: "runtime",
     backend: null,
     drama3: null,
     breeze: null,
     drama3Error: null,
     geminiKey: null,
-    projects: {projects: [], counts: {}},
+    projects: null,
     localKind: "all",
     localQuery: "",
     localSelected: new Set(),
@@ -67,19 +66,18 @@
     remoteProjects: [],
     remoteKind: "all",
     remoteSelected: new Set(),
+    transferDirection: "pull",
     conflict: "rename",
     storyboardTakes: "all",
-    importResults: null,
-    models: {items: [], present_count: 0, missing_count: 0, total_count: 0, families: []},
+    models: null,
     presenceFilter: "all",
     familyFilter: "all",
     modelQuery: "",
     engines: [],
     engineFilter: "all",
     runs: {},
-    seenFinished: {},
+    startingRuns: new Set(),
     polling: false,
-    unloadMessage: "",
   };
 
   // Frame height & parent theme sync -------------------------------------------
@@ -148,11 +146,12 @@
     const b = app.backend || {};
     const d = app.drama3 || {};
     const m = app.models || {};
-    const pCount = app.projects?.projects?.length ?? 0;
+    const pCount = app.projects?.projects.length;
 
     // Header pill & ComfyUI actions
     const pill = $("header-status");
-    pill.className = b.mode === "studio" ? "pill" : b.mode === "workshop" ? "pill warn" : "pill fail";
+    pill.className = b.mode === "studio" ? "pill" : b.mode === "workshop" ? "pill warn" : "pill muted-pill";
+    if (b.mode === "attention") pill.className = "pill fail";
     pill.textContent = b.mode === "studio" && b.gpu ? `${b.status_label} · ${b.gpu}` : (b.status_label || "System");
 
     $("open-comfy-link").hidden = !b.can_open_comfyui;
@@ -160,44 +159,50 @@
 
     // Tile 1: Runtime
     const rVal = $("tile-runtime-val");
-    rVal.textContent = b.mode === "studio" ? "Connected" : b.mode === "workshop" ? "CPU Workshop" : "Unavailable";
-    rVal.className = b.mode === "studio" ? "ink" : b.mode === "workshop" ? "warn" : "fail";
+    rVal.textContent = b.mode === "studio" ? "Connected" : b.mode === "workshop" ? "CPU Workshop" : b.mode ? "Unavailable" : "—";
+    rVal.className = b.mode === "studio" ? "ink" : b.mode === "workshop" ? "warn" : b.mode ? "fail" : "";
     $("tile-runtime-sub").textContent = b.mode === "studio"
       ? (b.gpu || "GPU worker ready")
       : b.mode === "workshop"
         ? "No GPU backend"
-        : "Backend check failed";
+        : b.mode ? "Backend check failed" : "";
 
     // Tile 2: VRAM
     const vram = b.vram;
-    if (b.mode === "studio" && vram && vram.free_gib !== null) {
-      $("tile-vram-val").textContent = `${vram.free_gib.toFixed(1)} / ${vram.total_gib.toFixed(1)} GiB`;
+    if (b.mode === "studio" && vram && vram.used_gib !== null) {
+      $("tile-vram-val").textContent = `${vram.used_gib.toFixed(1)} / ${vram.total_gib.toFixed(1)} GiB used`;
       $("tile-vram-track").hidden = false;
       $("tile-vram-bar").style.width = `${Math.min(100, Math.max(0, vram.used_pct || 0))}%`;
-      $("tile-vram-sub").textContent = `${vram.used_gib.toFixed(1)} GiB used (${vram.used_pct}%)`;
+      $("tile-vram-sub").textContent = `${vram.free_gib.toFixed(1)} GiB free`;
     } else if (b.mode === "studio" && vram) {
-      $("tile-vram-val").textContent = `${vram.total_gib.toFixed(1)} GiB`;
+      $("tile-vram-val").textContent = `${vram.total_gib.toFixed(1)} GiB total`;
       $("tile-vram-track").hidden = true;
-      $("tile-vram-sub").textContent = "Total VRAM reported";
+      $("tile-vram-sub").textContent = "Usage unavailable";
     } else {
       $("tile-vram-val").textContent = b.mode === "workshop" ? "Disabled" : "—";
       $("tile-vram-track").hidden = true;
-      $("tile-vram-sub").textContent = b.mode === "workshop" ? "CPU mode active" : "VRAM stats unavailable";
+      $("tile-vram-sub").textContent = b.mode === "workshop" ? "CPU mode active" : b.mode ? "VRAM stats unavailable" : "";
     }
 
     // Tile 3: Drama 3 serving
-    $("tile-drama-val").textContent = `${d.backend_label || "—"} · ${String(d.model || "").replace("drama3_comfy_", "").toUpperCase()}`;
-    $("tile-drama-sub").textContent = d.show_comfy_experts
-      ? `Sequential · experts ${d.comfy_experts}`
-      : (d.model_label || "Parallel batch");
+    $("tile-drama-val").textContent = d.backend_label || "—";
+    $("tile-drama-sub").textContent = [
+      d.model_label,
+      d.show_comfy_experts ? `experts ${d.comfy_experts}` : "",
+    ].filter(Boolean).join(" · ");
 
     // Tile 4: Local readiness
-    $("tile-ready-val").textContent = `${m.present_count ?? 0} / ${m.total_count ?? 0} local`;
-    $("tile-ready-sub").textContent = `${pCount} saved project${pCount === 1 ? "" : "s"} · ${m.missing_count ?? 0} on demand`;
+    $("tile-ready-val").textContent = app.models ? `${m.present_count} / ${m.total_count} local` : "—";
+    $("tile-ready-sub").textContent = [
+      pCount === undefined ? "" : `${pCount} saved project${pCount === 1 ? "" : "s"}`,
+      app.models ? `${m.missing_count} on demand` : "",
+    ].filter(Boolean).join(" · ");
 
     // Tab counts
-    $("tab-projects-count").textContent = String(pCount);
-    $("tab-models-count").textContent = `${m.present_count ?? 0}/${m.total_count ?? 0}`;
+    $("tab-projects-count").hidden = !app.projects;
+    $("tab-projects-count").textContent = pCount ?? "";
+    $("tab-models-count").hidden = !app.models;
+    $("tab-models-count").textContent = app.models ? `${m.present_count}/${m.total_count}` : "";
   };
 
   const refreshBreezeFields = () => {
@@ -224,12 +229,23 @@
     refreshBreezeFields();
   };
 
-  const renderRuntimeTab = () => {
-    const b = app.backend || {};
+  const renderUnload = () => {
     const unloadRun = app.runs.unload;
-    const unloading = Boolean(unloadRun?.active);
-    $("unload-btn").disabled = !b.can_unload_vram || unloading;
+    const unloading = app.startingRuns.has("unload") || Boolean(unloadRun?.active);
+    $("unload-btn").disabled = !app.backend?.can_unload_vram || unloading;
     $("unload-btn").textContent = unloading ? "Unloading models…" : "Unload all models / free VRAM";
+
+    const status = $("unload-status");
+    const message = unloadRun?.active ? unloadRun.status : (unloadRun?.error || unloadRun?.message);
+    status.hidden = !message;
+    status.className = unloadRun?.error ? "callout fail small" : "callout soft small";
+    if (status.textContent !== (message || "")) status.textContent = message || "";
+  };
+
+  const renderBackend = () => {
+    const b = app.backend;
+    $("backend-content").hidden = false;
+    renderUnload();
 
     const banner = $("runtime-banner");
     if (b.mode === "studio") {
@@ -261,14 +277,6 @@
         h("p", {class: "mono small", text: b.message || "Backend unavailable."})));
     }
 
-    const uStatus = $("unload-status");
-    const uMsg = unloadRun?.active ? unloadRun.status : (unloadRun?.error || app.unloadMessage);
-    uStatus.hidden = !uMsg;
-    if (uMsg) {
-      uStatus.className = unloadRun?.error ? "callout fail small" : "callout soft small";
-      uStatus.textContent = uMsg;
-    }
-
     // Capabilities grid
     $("runtime-caps").replaceChildren(...(b.capabilities || []).map((cap) =>
       h("div", {class: "cap-item"},
@@ -287,8 +295,11 @@
       diagBody.replaceChildren(h("p", {class: "small muted", text: b.raw || "No active model profiles reported."}));
     }
 
-    // Drama 3 serving
-    const d = app.drama3 || {};
+  };
+
+  const renderDrama3 = () => {
+    const d = app.drama3;
+    $("drama3-content").hidden = false;
     $("drama3-backends").replaceChildren(...(d.backends || []).map((opt) => {
       const checked = opt.id === d.backend;
       return h("button", {
@@ -329,8 +340,11 @@
     $("drama3-error").textContent = app.drama3Error || "";
     $("drama3-summary-text").textContent = d.summary_plain || "";
 
-    // Session Gemini API key
-    const gk = app.geminiKey || {};
+  };
+
+  const renderGemini = () => {
+    const gk = app.geminiKey;
+    $("gemini-key-form").hidden = false;
     const gPill = $("gemini-key-pill");
     if (gk.session_set) {
       gPill.className = "pill";
@@ -355,6 +369,12 @@
     });
   };
 
+  const selectedLocalProjects = () => (app.projects?.projects || [])
+    .filter((item) => app.localSelected.has(projectKey(item)));
+
+  const selectedRemoteProjects = () => app.remoteProjects
+    .filter((item) => app.remoteSelected.has(projectKey(item)));
+
   const syncSelectionWithProjects = () => {
     const valid = new Set((app.projects?.projects || []).map(projectKey));
     app.localSelected = new Set([...app.localSelected].filter((key) => valid.has(key)));
@@ -363,7 +383,6 @@
 
   const renderBatchControls = (visible) => {
     const selectedCount = app.localSelected.size;
-    $("remote-push-btn").disabled = app.remoteLoading || Boolean(app.runs.import?.active) || !selectedCount;
     const allVisibleSelected = visible.length > 0 && visible.every((item) => app.localSelected.has(projectKey(item)));
     $("local-selection-banner").textContent = selectedCount
       ? `${selectedCount} project(s) selected.`
@@ -407,6 +426,8 @@
 
   const renderLocalProjects = () => {
     syncSelectionWithProjects();
+    $("projects-content").hidden = false;
+    renderTransferOptions();
     const counts = app.projects?.counts || {};
     $("local-kind-filters").replaceChildren(...PROJECT_KINDS.map(([kind, label]) => {
       const count = counts[kind] ?? 0;
@@ -422,6 +443,8 @@
     renderBatchControls(visible);
 
     const listEl = $("local-projects-list");
+    const renameInput = document.activeElement;
+    const restoreRenameFocus = renameInput && renameInput === listEl.querySelector(".local-rename-input");
     $("local-projects-empty").hidden = visible.length > 0;
     listEl.replaceChildren(...visible.map((item) => {
       const key = projectKey(item);
@@ -466,6 +489,7 @@
                 app.confirmDeleteKey = null;
                 app.renameDraft = item.name || "";
                 renderLocalProjects();
+                $("local-projects-list").querySelector(".local-rename-input")?.focus();
                 queueFit();
               },
             }),
@@ -499,7 +523,7 @@
       if (renaming) {
         const input = h("input", {
           type: "text",
-          class: "field grow",
+          class: "field grow local-rename-input",
           value: app.renameDraft,
           "aria-label": "New project name",
           oninput: (event) => { app.renameDraft = event.target.value; },
@@ -531,13 +555,23 @@
       }
       return card;
     }));
+    if (restoreRenameFocus) {
+      const replacement = listEl.querySelector(".local-rename-input");
+      if (replacement) {
+        replacement.focus({preventScroll: true});
+        replacement.setSelectionRange(renameInput.selectionStart, renameInput.selectionEnd, renameInput.selectionDirection);
+      }
+    }
   };
 
   const renderRemoteImport = () => {
     const hasLoaded = Boolean(app.remoteLoadedUrl);
     $("remote-idle").hidden = hasLoaded;
     $("remote-loaded").hidden = !hasLoaded;
+    $("remote-load-btn").disabled = Boolean(app.remoteLoading || app.runs.import?.active);
     if (!hasLoaded) return;
+    renderTransferOptions();
+    if (app.transferDirection === "push") return;
 
     const groups = groupRemoteProjects(app.remoteProjects);
     if (app.remoteKind !== "all" && !groups.some((g) => g.kind === app.remoteKind)) {
@@ -639,32 +673,30 @@
         })));
     }));
 
-    const hasStoryboard = app.remoteProjects.some((rp) => rp.kind === "storyboard");
+  };
+
+  const renderTransferOptions = () => {
+    if (!app.remoteLoadedUrl) return;
+    const pushing = app.transferDirection === "push";
+    const direction = $("transfer-direction");
+    direction.hidden = !app.tailscalePeer;
+    $("transfer-pull").setAttribute("aria-pressed", String(!pushing));
+    $("transfer-push").setAttribute("aria-pressed", String(pushing));
+    $("remote-pull-selection").hidden = pushing;
+
+    const selected = pushing ? selectedLocalProjects() : selectedRemoteProjects();
+    const hasStoryboard = selected.some((project) => project.kind === "storyboard");
     $("remote-storyboard-takes-wrap").hidden = !hasStoryboard;
     if (hasStoryboard) {
-      $("remote-storyboard-takes").replaceChildren(...STORYBOARD_TAKES_MODES.map(([mode, label]) =>
-        h("button", {
-          type: "button",
-          role: "radio",
-          "aria-checked": String(app.storyboardTakes === mode),
-          onclick: () => { app.storyboardTakes = mode; renderRemoteImport(); queueFit(); },
-        }, label)));
-      const noteEl = $("storyboard-takes-note");
+      seg($("remote-storyboard-takes"), STORYBOARD_TAKES_MODES.map(([mode, label]) => [label, mode]),
+        app.storyboardTakes, (mode) => { app.storyboardTakes = mode; renderTransferOptions(); queueFit(); });
       const note = STORYBOARD_TAKES_NOTES[app.storyboardTakes] || "";
-      noteEl.hidden = !note;
-      noteEl.textContent = note;
-    } else {
-      $("remote-storyboard-takes").replaceChildren();
-      $("storyboard-takes-note").hidden = true;
+      $("storyboard-takes-note").hidden = !note;
+      $("storyboard-takes-note").textContent = note;
     }
 
-    $("remote-conflict").replaceChildren(...CONFLICT_MODES.map(([mode, label]) =>
-      h("button", {
-        type: "button",
-        role: "radio",
-        "aria-checked": String(app.conflict === mode),
-        onclick: () => { app.conflict = mode; renderRemoteImport(); queueFit(); },
-      }, label)));
+    seg($("remote-conflict"), CONFLICT_MODES.map(([mode, label]) => [label, mode]),
+      app.conflict, (mode) => { app.conflict = mode; renderRemoteImport(); queueFit(); });
 
     const overwriteWarning = $("overwrite-warning");
     overwriteWarning.hidden = app.conflict !== "overwrite";
@@ -672,47 +704,59 @@
       ? "Pull and push reuse unchanged files when supported by the destination. Overwrite replaces the matching project."
       : "Incremental sync downloads changed or new files and reuses unchanged local media.";
 
-    const importRun = app.runs.import;
-    const importing = Boolean(importRun?.active);
-    const count = app.remoteSelected.size;
-    const importBtn = $("remote-import-btn");
-    const pushBtn = $("remote-push-btn");
-    pushBtn.hidden = !app.tailscalePeer;
-    pushBtn.disabled = app.remoteLoading || importing || !app.localSelected.size;
-    importBtn.disabled = app.remoteLoading || importing || count === 0;
-    importBtn.textContent = importing
-      ? "Importing selected projects…"
-      : count === 0
-        ? "Select projects to import"
-        : `${app.tailscalePeer ? "Pull" : "Import"} ${count} selected project${count === 1 ? "" : "s"}`;
+    $("transfer-destination").textContent = pushing
+      ? `Destination: ${app.remoteServerApp}. Select projects in the local list.`
+      : "Destination: This server.";
+    $("remote-import-btn").hidden = pushing;
+    $("remote-push-btn").hidden = !pushing;
+    renderTransferActions();
+  };
 
-    const prog = $("remote-progress");
-    const progText = importRun?.active ? importRun.status : importRun?.error;
-    prog.hidden = !progText;
-    if (progText) {
-      prog.className = importRun?.error ? "callout fail small" : "callout soft small";
-      prog.textContent = progText;
+  const renderTransferActions = () => {
+    const busy = Boolean(app.remoteLoading || app.startingRuns.has("import") || app.runs.import?.active);
+    $("remote-load-btn").disabled = busy;
+    $("transfer-pull").disabled = busy;
+    $("transfer-push").disabled = busy;
+    for (const [id, count, verb, emptyLabel] of [
+      ["remote-import-btn", app.remoteSelected.size, "Import", "Select projects to import"],
+      ["remote-push-btn", app.localSelected.size, "Push", "Select local projects to push"],
+    ]) {
+      const button = $(id);
+      button.disabled = busy || count === 0;
+      button.textContent = count ? `${verb} ${count} project${count === 1 ? "" : "s"}` : emptyLabel;
     }
+  };
+
+  const renderTransferRun = (previous) => {
+    const importRun = app.runs.import;
+    renderTransferActions();
+    const prog = $("remote-progress");
+    const percent = Number.isFinite(importRun?.progress) ? ` · ${Math.round(importRun.progress * 100)}%` : "";
+    const progText = importRun?.active ? `${importRun.status}${percent}` : importRun?.error;
+    prog.hidden = !progText;
+    prog.className = importRun?.error ? "callout fail small" : "callout soft small";
+    if (prog.textContent !== (progText || "")) prog.textContent = progText || "";
 
     const resBox = $("remote-results");
-    const results = app.importResults || importRun?.results;
+    const results = importRun?.active ? null : importRun?.results;
     resBox.hidden = !results || !results.length;
-    if (results && results.length) {
+    if (!resBox.hidden && (previous?.id !== importRun.id || previous?.active)) {
       resBox.replaceChildren(
-        h("strong", {text: importRun?.message || `Import finished (${results.length} processed)`}),
+        h("strong", {text: importRun.message || `Transfer finished (${results.length} processed)`}),
         ...results.map((r) => h("span", {text: `· ${r.message}`})));
     }
   };
 
-  const renderModelsAndEngines = () => {
-    const m = app.models || {};
+  const renderModels = () => {
+    const m = app.models;
+    $("models-content").hidden = false;
     $("models-summary-pill").textContent = `${m.present_count ?? 0} present locally · ${m.missing_count ?? 0} downloads when used`;
 
     $("models-presence-filters").replaceChildren(...PRESENCE_FILTERS.map(([id, label]) =>
       h("button", {
         type: "button",
         "aria-pressed": String(app.presenceFilter === id),
-        onclick: () => { app.presenceFilter = id; renderModelsAndEngines(); queueFit(); },
+        onclick: () => { app.presenceFilter = id; renderModels(); queueFit(); },
       }, label)));
 
     const familySel = $("models-family");
@@ -743,13 +787,17 @@
             h("span", {class: "dot", "aria-hidden": "true"}),
             item.present ? "Present locally" : "Downloads when used")))));
 
-    const engines = app.engines || [];
+  };
+
+  const renderEngines = () => {
+    const engines = app.engines;
+    $("engines-grid").hidden = false;
     $("engines-heading").textContent = `Engine capabilities (${engines.length})`;
     $("engine-task-filters").replaceChildren(...ENGINE_FILTERS.map(([group, label]) =>
       h("button", {
         type: "button",
         "aria-pressed": String(app.engineFilter === group),
-        onclick: () => { app.engineFilter = group; renderModelsAndEngines(); queueFit(); },
+        onclick: () => { app.engineFilter = group; renderEngines(); queueFit(); },
       }, group === "all" ? `All ${engines.length}` : label)));
 
     const visibleEngines = engines.filter((eng) => {
@@ -768,27 +816,15 @@
 
   const renderMaintenance = () => {
     const scanRun = app.runs.scan;
-    const scanning = Boolean(scanRun?.active);
+    const scanning = app.startingRuns.has("scan") || Boolean(scanRun?.active);
     $("scan-btn").disabled = scanning;
     $("scan-btn").textContent = scanning ? "Scanning historical media…" : "Scan historical media";
 
     const box = $("scan-status");
     const msg = scanRun ? (scanRun.error || scanRun.status) : "";
     box.hidden = !msg;
-    if (msg) {
-      box.className = scanRun?.error ? "callout fail small" : "callout soft small";
-      box.textContent = msg;
-    }
-  };
-
-  const renderAll = () => {
-    renderHeroAndTiles();
-    renderRuntimeTab();
-    renderLocalProjects();
-    renderRemoteImport();
-    renderModelsAndEngines();
-    renderMaintenance();
-    queueFit();
+    box.className = scanRun?.error ? "callout fail small" : "callout soft small";
+    if (box.textContent !== msg) box.textContent = msg;
   };
 
   const switchTab = (tabId) => {
@@ -816,7 +852,7 @@
       app.remoteProjects = data.projects || [];
       app.remoteKind = "all";
       app.remoteSelected = new Set();
-      app.importResults = null;
+      app.transferDirection = "pull";
       toast(`Loaded ${app.remoteProjects.length} project(s) from ${app.remoteServerApp}.`);
     } finally {
       $("tailscale-peer").value = app.tailscalePeer || "";
@@ -858,7 +894,7 @@
     app.drama3 = data.drama3;
     app.drama3Error = data.error || null;
     renderHeroAndTiles();
-    renderRuntimeTab();
+    renderDrama3();
     queueFit();
     if (!data.error) toast(`Drama 3 set to ${data.drama3.backend_label} (${data.drama3.model_label}).`);
   });
@@ -932,80 +968,164 @@
     toast(data.outcome?.message || "Project removed.");
   });
 
-  const takeRuns = async (runs) => {
-    app.runs = runs || {};
-    let needsRefresh = false;
+  const refreshTransferDestination = guard(async (peerId) => {
+    if (!peerId || app.tailscalePeer !== peerId || app.remoteLoading) return;
+    const data = await post("/projects/remote", {peer_id: peerId});
+    if (app.tailscalePeer !== peerId || app.remoteLoading) return;
+    app.remoteProjects = data.projects || [];
+    const keys = new Set(app.remoteProjects.map(projectKey));
+    app.remoteSelected = new Set([...app.remoteSelected].filter((key) => keys.has(key)));
+    renderRemoteImport();
+    queueFit();
+  });
 
-    const unload = app.runs.unload;
-    if (unload && !unload.active && app.seenFinished.unload !== unload.id) {
-      app.seenFinished.unload = unload.id;
-      if (unload.backend) app.backend = unload.backend;
-      if (unload.message) app.unloadMessage = unload.message;
-      if (unload.error) toast(unload.error, true);
-      else if (unload.message) toast(unload.message);
-    }
-
-    const imp = app.runs.import;
-    if (imp && !imp.active && app.seenFinished.import !== imp.id) {
-      app.seenFinished.import = imp.id;
-      if (imp.results) app.importResults = imp.results;
-      if (imp.error) toast(imp.error, true);
-      else {
-        toast(imp.message || "Project import finished.");
-        needsRefresh = true;
-      }
-    }
-
-    const scan = app.runs.scan;
-    if (scan && !scan.active && app.seenFinished.scan !== scan.id) {
-      app.seenFinished.scan = scan.id;
-      if (scan.error) toast(scan.error, true);
-      else if (scan.message) toast(scan.message);
-    }
-
-    if (needsRefresh) {
-      app.projects = await request("GET", "/projects");
-      if (app.tailscalePeer && imp.message?.startsWith("Push finished")) {
-        try {
-          const data = await post("/projects/remote", {peer_id: app.tailscalePeer});
-          app.remoteProjects = data.projects || [];
-          app.remoteSelected = new Set();
-        } catch (error) {
-          $("tailscale-status").textContent = error.message;
+  const runRenderers = {unload: renderUnload, import: renderTransferRun, scan: renderMaintenance};
+  const takeRuns = (runs, before, startedKind) => {
+    for (const [kind, run] of Object.entries(runs)) {
+      if (startedKind && kind !== startedKind) continue;
+      const previous = app.runs[kind];
+      if (!run) {
+        if (previous?.active && previous === before[kind]) {
+          delete app.runs[kind];
+          runRenderers[kind](previous);
+          toast("Operation status is no longer available.", true);
         }
+        continue;
+      }
+      // A poll sent before a POST completed must not replace the newly started run.
+      if (previous?.id === run.id) {
+        if ((!previous.active && run.active) || previous.revision > run.revision
+            || (previous.revision === run.revision && previous.active === run.active)) continue;
+      } else if (!startedKind && previous !== before[kind]) continue;
+
+      app.runs[kind] = run;
+      runRenderers[kind](previous);
+      const completedNow = !run.active && (startedKind || (previous?.id === run.id && previous.active));
+      if (!completedNow) continue;
+
+      if (run.error || run.message) toast(run.error || run.message, Boolean(run.error));
+      if (run.error) continue;
+      if (kind === "unload") reloadSection("backend");
+      if (kind === "import") {
+        if (run.direction === "push") refreshTransferDestination(run.peer_id);
+        else reloadSection("projects");
       }
     }
-    renderAll();
+    schedulePoll();
+    queueFit();
+  };
 
-    const anyActive = Object.values(app.runs).some((run) => run && run.active);
-    if (anyActive && !app.polling) {
+  const schedulePoll = (delay = 650) => {
+    if (!app.polling && Object.values(app.runs).some((run) => run?.active)) {
       app.polling = true;
-      setTimeout(pollRuns, 650);
+      setTimeout(pollRuns, delay);
     }
   };
 
   const pollRuns = async () => {
-    app.polling = false;
+    const before = {...app.runs};
+    let delay = 650;
     try {
       const data = await request("GET", "/run");
-      await takeRuns(data.runs);
+      takeRuns(data.runs, before);
     } catch {
-      app.polling = true;
-      setTimeout(pollRuns, 1500);
+      delay = 1500;
+    } finally {
+      app.polling = false;
+      schedulePoll(delay);
     }
   };
 
-  const refreshBackend = guard(async () => {
-    const [bData, gData] = await Promise.all([
-      request("GET", "/backend"),
-      request("GET", "/gemini-key"),
-    ]);
-    app.backend = bData.backend;
-    app.geminiKey = gData.gemini_key;
-    renderHeroAndTiles();
-    renderRuntimeTab();
-    queueFit();
-  });
+  const startRun = async (kind, path, payload) => {
+    const before = {...app.runs};
+    if (app.startingRuns.has(kind)) return;
+    app.startingRuns.add(kind);
+    runRenderers[kind](before[kind]);
+    try {
+      takeRuns((await post(path, payload)).runs, before, kind);
+    } finally {
+      app.startingRuns.delete(kind);
+      runRenderers[kind](app.runs[kind]);
+      queueFit();
+    }
+  };
+
+  const sections = {
+    backend: ["backend telemetry", "/backend", (data) => {
+      app.backend = data.backend;
+      renderBackend();
+    }],
+    drama3: ["Drama 3 settings", "/drama3", (data) => {
+      app.drama3 = data.drama3;
+      renderDrama3();
+    }],
+    breeze: ["Breeze-TTS-2 settings", "/breeze", (data) => {
+      app.breeze = data.breeze_tts2;
+      renderBreezeSettings();
+    }],
+    gemini: ["Gemini key status", "/gemini-key", (data) => {
+      app.geminiKey = data.gemini_key;
+      renderGemini();
+    }],
+    projects: ["local projects", "/projects", (data) => {
+      app.projects = data;
+      renderLocalProjects();
+      renderRemoteImport();
+    }],
+    models: ["local model inventory", "/models", (data) => {
+      app.models = data;
+      renderModels();
+    }],
+    engines: ["engine capabilities", "/engines", (data) => {
+      app.engines = data.engines;
+      renderEngines();
+    }],
+    session: ["transfer discovery and operation status", "/session", (data, before) => {
+      takeRuns(data.runs, before);
+      app.tailscaleEnabled = Boolean(data.tailscale_projects);
+      $("tailscale-projects").hidden = !app.tailscaleEnabled;
+      if (app.tab === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
+    }],
+  };
+
+  const pendingSections = new Map();
+  const refreshButtons = {backend: "refresh-backend", projects: "projects-refresh", models: "models-refresh"};
+  const loadSection = (key, overridePath) => {
+    if (pendingSections.has(key)) return pendingSections.get(key);
+    const [label, path, apply] = sections[key];
+    const box = $(`${key}-load`);
+    const button = refreshButtons[key] ? $(refreshButtons[key]) : null;
+    const before = {...app.runs};
+    if (button) button.disabled = true;
+    box.hidden = false;
+    box.className = "small muted";
+    box.textContent = `Loading ${label}…`;
+    const load = (async () => {
+      try {
+        apply(await request("GET", overridePath || path), before);
+        box.hidden = true;
+        renderHeroAndTiles();
+        return true;
+      } catch (error) {
+        box.className = "callout fail small row between";
+        box.replaceChildren(
+          h("span", {text: `Could not load ${label}. ${error.message}`}),
+          h("button", {type: "button", class: "btn compact", text: "Retry", onclick: () => loadSection(key, overridePath)}));
+        return false;
+      } finally {
+        if (button) button.disabled = false;
+        pendingSections.delete(key);
+        queueFit();
+      }
+    })();
+    pendingSections.set(key, load);
+    return load;
+  };
+
+  const reloadSection = async (key) => {
+    if (pendingSections.has(key)) await pendingSections.get(key);
+    return loadSection(key);
+  };
 
   const resetBrowserSettings = () => {
     const clearStorage = (storage) => {
@@ -1034,13 +1154,11 @@
     });
 
     $("refresh-backend").addEventListener("click", async () => {
-      await refreshBackend();
-      toast("Backend telemetry refreshed.");
+      if (await loadSection("backend")) toast("Backend telemetry refreshed.");
     });
 
     $("unload-btn").addEventListener("click", guard(async () => {
-      app.unloadMessage = "";
-      await takeRuns((await post("/unload")).runs);
+      await startRun("unload", "/unload");
     }));
 
     $("drama3-model").addEventListener("change", (event) => {
@@ -1069,7 +1187,7 @@
       const data = await post("/gemini-key", {api_key: raw});
       input.value = "";
       app.geminiKey = data.gemini_key;
-      renderRuntimeTab();
+      renderGemini();
       toast(data.message);
     }));
 
@@ -1077,17 +1195,13 @@
       const data = await request("DELETE", "/gemini-key");
       $("gemini-key-input").value = "";
       app.geminiKey = data.gemini_key;
-      renderRuntimeTab();
+      renderGemini();
       toast(data.message);
     }));
 
-    $("projects-refresh").addEventListener("click", guard(async () => {
-      app.projects = await request("GET", "/projects");
-      renderHeroAndTiles();
-      renderLocalProjects();
-      renderRemoteImport();
-      toast(`Showing ${app.projects.projects.length} local project(s).`);
-    }));
+    $("projects-refresh").addEventListener("click", async () => {
+      if (await loadSection("projects")) toast(`Showing ${app.projects.projects.length} local project(s).`);
+    });
 
     $("local-search").addEventListener("input", (event) => {
       app.localQuery = event.target.value;
@@ -1165,12 +1279,18 @@
       queueFit();
     });
 
+    for (const direction of ["pull", "push"]) {
+      $(`transfer-${direction}`).addEventListener("click", () => {
+        app.transferDirection = direction;
+        renderRemoteImport();
+        queueFit();
+      });
+    }
+
     $("remote-import-btn").addEventListener("click", guard(async () => {
-      const items = app.remoteProjects
-        .filter((rp) => app.remoteSelected.has(projectKey(rp)))
+      const items = selectedRemoteProjects()
         .map((rp) => ({kind: rp.kind, id: rp.id, name: rp.name || ""}));
-      app.importResults = null;
-      await takeRuns((await post("/projects/import", {
+      await startRun("import", "/projects/import", {
         url: app.tailscalePeer ? "" : app.remoteLoadedUrl,
         peer_id: app.tailscalePeer,
         items,
@@ -1178,42 +1298,39 @@
         storyboard_takes: app.storyboardTakes,
         modal_key: $("modal-key").value,
         modal_secret: $("modal-secret").value,
-      })).runs);
+      });
     }));
 
     $("remote-push-btn").addEventListener("click", guard(async () => {
-      const items = app.projects.projects.filter((item) => app.localSelected.has(projectKey(item)));
+      const items = selectedLocalProjects();
       if (!items.length || !app.tailscalePeer) return;
       if (app.conflict === "overwrite" && !window.confirm(`Overwrite matching projects on ${app.remoteServerApp}?`)) return;
-      app.importResults = null;
-      await takeRuns((await post("/projects/import", {
+      await startRun("import", "/projects/import", {
         peer_id: app.tailscalePeer, direction: "push", items,
         conflict: app.conflict, storyboard_takes: app.storyboardTakes,
-      })).runs);
+      });
     }));
 
-    $("models-refresh").addEventListener("click", guard(async () => {
-      app.models = await request("GET", "/models?refresh=1");
-      renderHeroAndTiles();
-      renderModelsAndEngines();
-      queueFit();
-      toast(`Local model presence refreshed (${app.models.present_count}/${app.models.total_count} local).`);
-    }));
+    $("models-refresh").addEventListener("click", async () => {
+      if (await loadSection("models", "/models?refresh=1")) {
+        toast(`Local model presence refreshed (${app.models.present_count}/${app.models.total_count} local).`);
+      }
+    });
 
     $("models-family").addEventListener("change", (event) => {
       app.familyFilter = event.target.value;
-      renderModelsAndEngines();
+      renderModels();
       queueFit();
     });
 
     $("models-search").addEventListener("input", (event) => {
       app.modelQuery = event.target.value;
-      renderModelsAndEngines();
+      renderModels();
       queueFit();
     });
 
     $("scan-btn").addEventListener("click", guard(async () => {
-      await takeRuns((await post("/scan")).runs);
+      await startRun("scan", "/scan");
     }));
 
     $("reset-arm").addEventListener("click", () => {
@@ -1231,7 +1348,7 @@
     $("reset-go").addEventListener("click", resetBrowserSettings);
   };
 
-  const start = async () => {
+  const start = () => {
     applyTheme();
     if (window.frameElement) document.documentElement.dataset.framed = "true";
     try {
@@ -1262,39 +1379,13 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      if (app.booted) {
-        guard(async () => {
-          await refreshBackend();
-          app.projects = await request("GET", "/projects");
-          renderHeroAndTiles();
-          renderLocalProjects();
-          queueFit();
-        })();
-      }
+      for (const key of ["backend", "gemini", "projects", "session"]) loadSection(key);
     });
 
-    try {
-      const boot = await request("GET", "/boot");
-      app.backend = boot.backend;
-      app.drama3 = boot.drama3;
-      app.breeze = boot.breeze_tts2;
-      renderBreezeSettings();
-      app.geminiKey = boot.gemini_key;
-      app.projects = boot.projects;
-      app.models = boot.models;
-      app.engines = boot.engines;
-      app.tailscaleEnabled = Boolean(boot.tailscale_projects);
-      $("tailscale-projects").hidden = !app.tailscaleEnabled;
-      app.booted = true;
-      bind();
-      switchTab("runtime");
-      await takeRuns(boot.runs);
-      $("loading").hidden = true;
-      $("app").hidden = false;
-      queueFit();
-    } catch (error) {
-      $("loading").textContent = `System couldn't open: ${error.message}`;
-    }
+    bind();
+    renderHeroAndTiles();
+    for (const key of Object.keys(sections)) loadSection(key);
+    queueFit();
   };
 
   start();
