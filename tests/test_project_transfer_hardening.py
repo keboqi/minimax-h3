@@ -1,0 +1,340 @@
+"""Regression tests for project transfer hardening: hostile paths, rollback, branch sharing, upload locking."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from h3_app.errors import H3Error
+from h3_app.project_transfer import export_project_archive, import_project_archive
+from h3_app.project_transfer import archive as transfer_archive
+from h3_app.project_transfer.dubbing import _validate_session_files
+from h3_app.provenance import write_snapshot
+from h3_app.remake.project import Projects as RemakeProjects
+from h3_app.storyboard import StoryboardService, model as sb_model
+from h3_ui import project_transfer as ui_transfer
+from h3_ui.project_transfer import install_project_transfer_routes
+
+from tests.test_project_transfer import _make_workspace, _serve_fastapi
+
+
+def _rewrite_archive_json(archive: Path, name: str, mutate) -> None:
+    """Replace one JSON entry inside an exported archive, keeping every other entry."""
+    with zipfile.ZipFile(archive) as zf:
+        entries = [(info, zf.read(info.filename)) for info in zf.infolist()]
+    rewritten = archive.with_suffix(".tmp.zip")
+    with zipfile.ZipFile(rewritten, "w", zipfile.ZIP_DEFLATED) as zf:
+        for info, data in entries:
+            if info.filename == name:
+                payload = json.loads(data)
+                mutate(payload)
+                data = json.dumps(payload).encode("utf-8")
+            zf.writestr(info, data)
+    os.replace(rewritten, archive)
+
+
+def _new_storyboard(service: StoryboardService, tmp_path: Path, name: str) -> tuple[str, str]:
+    cast_pic = tmp_path / f"{name}-hero.png"
+    cast_pic.write_bytes(b"hero-png")
+    frame = tmp_path / f"{name}-first.png"
+    frame.write_bytes(b"first-png")
+    board_id = service.create(
+        "owner-a",
+        name,
+        sb_model.make_profile(sb_model.request_defaults(), sb_model.request_defaults()),
+        cast=[("Hero", cast_pic)],
+    )
+    board = service.load("owner-a", board_id)
+    scene_id = board["scenes"][0]["id"]
+    service.set_mode("owner-a", board_id, scene_id, sb_model.FRAMES)
+    service.update_scene("owner-a", board_id, scene_id, prompt="Launch")
+    service.set_scene_media("owner-a", board_id, scene_id, "first_image", frame)
+    return board_id, scene_id
+
+
+def _record_take(service: StoryboardService, board_id: str, scene_id: str, payload: bytes) -> tuple[str, Path, Path]:
+    board = service.load("owner-a", board_id)
+    take_id = sb_model.new_id()
+    prefix = service.take_prefix(board_id, scene_id, take_id)
+    video = service.output_path(f"{prefix}.mp4")
+    video.parent.mkdir(parents=True, exist_ok=True)
+    video.write_bytes(payload)
+    latent_rel = f"{prefix}.safetensors"
+    latent = service.output_path(latent_rel)
+    latent.write_bytes(b"latent-" + payload)
+    service.record_take(
+        "owner-a",
+        board_id,
+        scene_id,
+        take_id,
+        video=str(video),
+        latents={"latent": latent_rel, "prefix_frames": 0},
+        seed=1,
+        inputs=sb_model.scene_inputs(board, 0),
+    )
+    return take_id, video, latent
+
+
+# H1 ---------------------------------------------------------------------------------------------
+
+
+def test_storyboard_import_drops_paths_outside_the_archive(tmp_path: Path):
+    src_runtime, src_store = _make_workspace(tmp_path / "source")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "target")
+    src_service = StoryboardService(src_store, lambda: src_runtime)
+    dst_service = StoryboardService(dst_store, lambda: dst_runtime)
+    victim = tmp_path / "victim" / "thesis.docx"
+    victim.parent.mkdir()
+    victim.write_bytes(b"precious")
+
+    board_id, scene_id = _new_storyboard(src_service, tmp_path, "Hostile")
+    take_id, _video, _latent = _record_take(src_service, board_id, scene_id, b"take-bytes")
+    archive = export_project_archive(
+        "storyboard", board_id, tmp_path / "board.zip", store=src_store, runtime=src_runtime
+    )
+
+    def poison(payload):
+        board = payload["board"]
+        board["cast"].append({"name": "Evil", "image": str(victim)})
+        scene = board["scenes"][0]
+        scene["last_image"] = str(victim)
+        scene["ref_images"] = [str(victim), "../../victim/thesis.docx"]
+        take = board["takes"][take_id]
+        take["tail"] = str(victim)
+        take["stage_latent"] = "../../victim/thesis.docx"
+
+    _rewrite_archive_json(archive, "board.json", poison)
+    result = import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
+    assert result["status"] == "imported"
+
+    imported = dst_store.storyboard(None, result["target_id"])
+    serialized = json.dumps(imported)
+    assert str(victim) not in serialized and "thesis.docx" not in serialized
+    assert [m["name"] for m in imported["cast"]] == ["Hero"]
+    assert imported["scenes"][0]["last_image"] is None
+    assert imported["scenes"][0]["ref_images"] == []
+    assert imported["takes"][take_id]["tail"] is None
+    assert imported["takes"][take_id]["stage_latent"] is None
+    # Legitimate archive entries are still rewritten to local files.
+    assert Path(imported["scenes"][0]["first_image"]).read_bytes() == b"first-png"
+    assert Path(imported["takes"][take_id]["video"]).read_bytes() == b"take-bytes"
+
+    dst_service.delete("imported", result["target_id"])
+    assert victim.read_bytes() == b"precious"
+
+
+def test_remake_import_keeps_every_path_inside_the_project(tmp_path: Path):
+    src_runtime, src_store = _make_workspace(tmp_path / "source")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "target")
+    victim = tmp_path / "victim" / "keep.mp4"
+    victim.parent.mkdir()
+    victim.write_bytes(b"precious")
+    source_video = tmp_path / "dance.mp4"
+    source_video.write_bytes(b"dance-mp4")
+
+    key = "a1b2c3d4e5f607080910"
+    projects = RemakeProjects(src_runtime.output_dir)
+    project = projects.create(
+        "owner-a",
+        key,
+        str(source_video),
+        {"name": "Dance", "start": 0.0, "frames": 81, "width": 832, "height": 480, "mix": 0},
+        [{"render": [0, 81], "own": [0, 81], "hold": 0}],
+    )
+    take_file = Path(project["folder"]) / "w01_take.mp4"
+    take_file.write_bytes(b"take")
+    write_snapshot(take_file, {"family": "Viggle Remake", "settings": {}})
+    projects.edit(project, lambda current: current["windows"][0].update(take=str(take_file), state="done"))
+    archive = export_project_archive("remake", key, tmp_path / "remake.zip", store=src_store, runtime=src_runtime)
+
+    def poison(payload):
+        payload["source"] = str(victim)
+        window = payload["windows"][0]
+        window["take"] = str(victim)
+        window["carried"] = "../../../victim/keep.mp4"
+        window["pictures"] = [str(victim)]
+
+    _rewrite_archive_json(archive, "project.json", poison)
+    import_project_archive(archive, store=dst_store, runtime=dst_runtime, conflict="rename")
+
+    loaded = RemakeProjects(dst_runtime.output_dir).load(None, key)
+    folder = Path(loaded["folder"]).resolve()
+    assert Path(loaded["source"]).resolve().is_relative_to(folder)
+    assert Path(loaded["source"]).name == "keep.mp4" and not Path(loaded["source"]).exists()
+    window = loaded["windows"][0]
+    assert window["take"] is None
+    assert window["carried"] is None
+    assert window["pictures"] == []
+    assert victim.read_bytes() == b"precious"
+
+
+@pytest.mark.parametrize("name", ["/etc/passwd", "C:/Windows/win.ini", "../outside.wav", "a/../../b.wav", "x\\y.wav"])
+def test_dubbing_session_files_must_stay_inside_the_session(name: str):
+    with pytest.raises(H3Error):
+        _validate_session_files({"files": {"audio": name}})
+
+
+def test_dubbing_session_files_accept_relative_names():
+    _validate_session_files({"files": {"audio": "audio.wav", "stems": "stems/vocals.wav", "video": None}})
+    _validate_session_files({})
+
+
+# H2 ---------------------------------------------------------------------------------------------
+
+
+def test_rollback_restores_originals_when_finalize_fails(tmp_path: Path):
+    target = tmp_path / "project" / "result.mp4"
+    obsolete = tmp_path / "project" / "old.png"
+    target.parent.mkdir()
+    target.write_bytes(b"original")
+    obsolete.write_bytes(b"old")
+
+    with pytest.raises(RuntimeError), transfer_archive._StagingTransaction() as tx:
+        tx.stage_file(target).write_bytes(b"incoming")
+        tx.stage_delete_file(obsolete)
+        tx.commit(lambda: (_ for _ in ()).throw(RuntimeError("db locked")))
+
+    assert target.read_bytes() == b"original"
+    assert obsolete.read_bytes() == b"old"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["old.png", "result.mp4"]
+
+
+def test_rollback_never_deletes_a_backup_it_could_not_restore(tmp_path: Path, monkeypatch):
+    target = tmp_path / "project" / "result.mp4"
+    target.parent.mkdir()
+    target.write_bytes(b"original")
+    real_replace = os.replace
+
+    def flaky_replace(src, dst):
+        # Simulate a Windows sharing violation on the restore step only.
+        if str(src).endswith(".replacing") and Path(dst) == target.resolve():
+            raise PermissionError("file in use")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(transfer_archive.os, "replace", flaky_replace)
+    with pytest.raises(RuntimeError), transfer_archive._StagingTransaction() as tx:
+        tx.stage_file(target).write_bytes(b"incoming")
+        tx.commit(lambda: (_ for _ in ()).throw(RuntimeError("db locked")))
+
+    recovered = [p for p in target.parent.iterdir() if ".recovered-" in p.name]
+    assert len(recovered) == 1 and recovered[0].read_bytes() == b"original"
+    assert recovered[0].suffix == ".mp4" and not recovered[0].name.startswith(".")
+    assert not [p for p in target.parent.iterdir() if p.name.endswith(".replacing")]
+
+
+def test_rollback_restores_backup_when_placing_new_file_fails(tmp_path: Path, monkeypatch):
+    target = tmp_path / "project" / "result.mp4"
+    target.parent.mkdir()
+    target.write_bytes(b"original")
+    real_replace = os.replace
+
+    def failing_place(src, dst):
+        if str(src).endswith(".importing"):
+            raise PermissionError("file in use")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(transfer_archive.os, "replace", failing_place)
+    with pytest.raises(PermissionError), transfer_archive._StagingTransaction() as tx:
+        tx.stage_file(target).write_bytes(b"incoming")
+        tx.commit()
+
+    assert target.read_bytes() == b"original"
+    assert [p.name for p in target.parent.iterdir()] == ["result.mp4"]
+
+
+# H3 ---------------------------------------------------------------------------------------------
+
+
+def test_storyboard_overwrite_keeps_takes_used_by_branches(tmp_path: Path):
+    runtime, store = _make_workspace(tmp_path / "studio")
+    service = StoryboardService(store, lambda: runtime)
+    board_id, scene_id = _new_storyboard(service, tmp_path, "Parent")
+    # Export before the take exists so overwriting drops the take from the parent.
+    archive = export_project_archive("storyboard", board_id, tmp_path / "parent.zip", store=store, runtime=runtime)
+
+    take_id, video, latent = _record_take(service, board_id, scene_id, b"shared-take")
+    branch_id = service.branch("owner-a", board_id, name="Branch")
+    branch = store.storyboard(None, branch_id)
+    assert branch["takes"][take_id]["video"] == str(video)
+    branch_cast = [Path(m["image"]) for m in branch["cast"]]
+
+    result = import_project_archive(archive, store=store, runtime=runtime, conflict="overwrite")
+    assert result["status"] == "overwritten" and result["target_id"] == board_id
+    assert take_id not in store.storyboard(None, board_id)["takes"]
+    assert video.read_bytes() == b"shared-take"
+    assert latent.read_bytes() == b"latent-shared-take"
+    assert all(path.is_file() for path in branch_cast)
+
+
+def test_storyboard_overwrite_still_deletes_unshared_obsolete_takes(tmp_path: Path):
+    runtime, store = _make_workspace(tmp_path / "studio")
+    service = StoryboardService(store, lambda: runtime)
+    board_id, scene_id = _new_storyboard(service, tmp_path, "Solo")
+    archive = export_project_archive("storyboard", board_id, tmp_path / "solo.zip", store=store, runtime=runtime)
+    _take_id, video, latent = _record_take(service, board_id, scene_id, b"obsolete")
+
+    import_project_archive(archive, store=store, runtime=runtime, conflict="overwrite")
+    assert not video.exists()
+    assert not latent.exists()
+
+
+# H5 ---------------------------------------------------------------------------------------------
+
+
+def test_waiting_upload_complete_does_not_block_other_requests(tmp_path: Path, monkeypatch):
+    runtime, store = _make_workspace(tmp_path / "workshop")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_import(*_args, **_kwargs):
+        started.set()
+        release.wait(10)
+        return {"status": "skipped"}
+
+    monkeypatch.setattr(ui_transfer, "import_project_archive", slow_import)
+    app = FastAPI()
+    install_project_transfer_routes(app, store=store, runtime_config=lambda: runtime, private_workshop=True)
+
+    with _serve_fastapi(app) as base, httpx.Client(base_url=base, timeout=30) as client:
+        upload_ids = []
+        for _ in range(2):
+            upload_id = client.post("/api/projects/transfer/upload/init", params={"size": 4}).json()["upload_id"]
+            reply = client.put(
+                "/api/projects/transfer/upload/part",
+                params={"upload_id": upload_id, "offset": 0},
+                content=b"PK\x03\x04",
+            )
+            assert reply.status_code == 200
+            upload_ids.append(upload_id)
+
+        replies: dict[str, int] = {}
+
+        def complete(upload_id: str) -> None:
+            with httpx.Client(base_url=base, timeout=30) as other:
+                replies[upload_id] = other.post(
+                    "/api/projects/transfer/upload/complete", params={"upload_id": upload_id}
+                ).status_code
+
+        first = threading.Thread(target=complete, args=(upload_ids[0],))
+        first.start()
+        assert started.wait(5)
+        second = threading.Thread(target=complete, args=(upload_ids[1],))
+        second.start()
+        time.sleep(0.3)  # Let the second request block waiting for the upload lock.
+
+        began = time.monotonic()
+        assert client.get("/api/projects/transfer/list").status_code == 200
+        assert time.monotonic() - began < 1.0
+
+        release.set()
+        first.join(15)
+        second.join(15)
+        assert replies == {upload_ids[0]: 200, upload_ids[1]: 200}

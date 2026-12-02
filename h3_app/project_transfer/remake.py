@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from itertools import count
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 from typing import Any
 import uuid
@@ -97,6 +97,15 @@ def _export_remake(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     return str(cleaned.get("name") or project_id)
 
 
+def _missing_source_name(raw: str) -> str:
+    """A safe in-folder placeholder name for a source video the archive did not include."""
+    name = PureWindowsPath(raw).name  # Handles both / and \ separators.
+    try:
+        return _archive_filename(name)
+    except H3Error:
+        return "source-missing"
+
+
 def _import_remake(
     src: _ArchiveSource, *, runtime, conflict: str, owner: str, source_id: str, source_name: str
 ) -> dict[str, Any]:
@@ -182,15 +191,22 @@ def _import_remake(
         project["name"] = target_name
         project["owner"] = target_owner
         project["folder"] = str(target_folder)
+        # Paths must name a file extracted from this archive; anything else (an absolute or
+        # ``..`` path, or a source-server file that was not exported) never points outside the
+        # project, so regenerating or deleting it cannot touch arbitrary local files.
         if project.get("source"):
-            project["source"] = arc_map.get(str(project["source"]), project["source"])
+            raw_source = str(project["source"])
+            project["source"] = arc_map.get(raw_source) or str(
+                target_folder / ".missing" / _missing_source_name(raw_source)
+            )
         for window in project.get("windows") or []:
             if window.get("pictures"):
-                window["pictures"] = [arc_map.get(str(pic), pic) for pic in window["pictures"]]
+                pictures = window["pictures"] if isinstance(window["pictures"], list) else [window["pictures"]]
+                window["pictures"] = [arc_map[str(pic)] for pic in pictures if str(pic) in arc_map]
             if window.get("carried"):
-                window["carried"] = arc_map.get(str(window["carried"]), window["carried"])
+                window["carried"] = arc_map.get(str(window["carried"]))
             if window.get("take"):
-                window["take"] = arc_map.get(str(window["take"]), window["take"])
+                window["take"] = arc_map.get(str(window["take"]))
 
         project_json_dest = _contained_path(target_folder, target_folder / "project.json")
         project_json_payload = json.dumps(

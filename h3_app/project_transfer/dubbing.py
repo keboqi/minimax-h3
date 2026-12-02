@@ -29,6 +29,7 @@ from .archive import (
     _transfer_result,
     _unique_name,
     _update_snapshot_file,
+    _validate_arc_entry_name,
 )
 from .constants import (
     _DUBBING_PLAYER_SKIP_DIRS,
@@ -116,6 +117,25 @@ def _export_dubbing(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     return project_id
 
 
+def _validate_session_files(session_data: dict[str, Any]) -> None:
+    """Require every session work file to be a relative name inside the session folder.
+
+    ``Session.path`` joins these names onto the session root, so an absolute or ``..`` name
+    from an archive would point at arbitrary files on the importing machine.
+    """
+    files = session_data.get("files")
+    if files is None:
+        return
+    if not isinstance(files, dict):
+        raise H3Error("Imported dubbing session.json has an invalid file list.")
+    for key, name in files.items():
+        if name in (None, ""):
+            continue
+        if not isinstance(name, str):
+            raise H3Error(f"Imported dubbing session file {key!r} is not a valid path.")
+        _validate_arc_entry_name(name)
+
+
 def _import_dubbing(
     src: _ArchiveSource,
     *,
@@ -191,6 +211,7 @@ def _import_dubbing(
             raise H3Error("Imported dubbing archive is missing a valid session.json.") from exc
         if not isinstance(session_data, dict):
             raise H3Error("Imported dubbing archive is missing a valid session.json.")
+        _validate_session_files(session_data)
         session_data["id"] = active_session_id
         session_data["updated"] = time.time()
 

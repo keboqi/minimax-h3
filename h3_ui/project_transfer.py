@@ -538,6 +538,20 @@ def install_project_transfer_routes(
 
         active_uploads: dict[str, _UploadSession] = {}
 
+        async def _acquire_upload_lock(timeout: float) -> bool:
+            """Wait for ``upload_lock`` in a worker thread so the event loop keeps serving requests."""
+            waiter = asyncio.ensure_future(run_in_threadpool(upload_lock.acquire, True, timeout))
+            try:
+                return await asyncio.shield(waiter)
+            except asyncio.CancelledError:
+                # The request went away while waiting; release the lock if the worker still gets it.
+                def _release_if_acquired(fut: asyncio.Future) -> None:
+                    if not fut.cancelled() and fut.exception() is None and fut.result():
+                        upload_lock.release()
+
+                waiter.add_done_callback(_release_if_acquired)
+                raise
+
         def _cleanup_expired_uploads_locked(now: float) -> list[tempfile.TemporaryDirectory]:
             reap: list[tempfile.TemporaryDirectory] = []
             expired = [
@@ -595,7 +609,7 @@ def install_project_transfer_routes(
 
         @app.post("/api/projects/transfer/upload/commit", include_in_schema=False)
         async def transfer_upload_commit():
-            if not upload_lock.acquire(timeout=60.0):
+            if not await _acquire_upload_lock(60.0):
                 raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
             try:
                 if on_imported is not None:
@@ -706,7 +720,7 @@ def install_project_transfer_routes(
                 active_uploads.pop(upload_id, None)
 
             try:
-                if not upload_lock.acquire(timeout=60.0):
+                if not await _acquire_upload_lock(60.0):
                     raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
                 try:
                     result = await run_in_threadpool(

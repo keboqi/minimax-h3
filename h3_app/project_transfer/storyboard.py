@@ -530,6 +530,70 @@ def _merge_partial_storyboard_overwrite(
     return preserved_cast, preserved_takes_dir_files, preserved_takes_count
 
 
+def _files_used_by_other_storyboards(
+    store,
+    exclude_id: str,
+    *,
+    output_root: Path,
+    roots: Sequence[Path],
+) -> set[Path]:
+    """Return files under ``roots`` that storyboards other than ``exclude_id`` still reference.
+
+    Branches deep-copy their parent's takes, scenes and cast, so their paths point into the
+    parent's folders. An overwrite import must keep those files, the same way
+    ``StoryboardService.delete`` keeps anything another storyboard uses.
+    """
+    from h3_app.media_review import review_path
+    from h3_app.storyboard import model
+
+    resolved_roots = [root.resolve() for root in roots]
+    used: set[Path] = set()
+
+    def keep(raw: Any, *, sidecars: bool = False) -> None:
+        if not raw or not isinstance(raw, (str, os.PathLike)):
+            return
+        path = Path(str(raw))
+        candidate = path if path.is_absolute() else output_root / path
+        try:
+            resolved = candidate.resolve()
+        except (OSError, ValueError):
+            return
+        if not any(resolved.is_relative_to(root) for root in resolved_roots):
+            return
+        used.add(resolved)
+        if sidecars:
+            for sidecar in (snapshot_path(resolved), review_path(resolved)):
+                try:
+                    used.add(Path(sidecar).resolve())
+                except (OSError, ValueError):
+                    pass
+
+    for row in store.storyboards():
+        other_id = str(row["id"])
+        if other_id == exclude_id:
+            continue
+        try:
+            other = store.storyboard(None, other_id)
+        except ValueError:
+            continue
+        if not isinstance(other, dict):
+            continue
+        for take in (other.get("takes") or {}).values():
+            if isinstance(take, dict):
+                for key in _STORYBOARD_TAKE_PATH_KEYS:
+                    keep(take.get(key), sidecars=key == "video")
+        snapshots = [other, *(v for v in (other.get("versions") or ()) if isinstance(v, dict))]
+        for snapshot in snapshots:
+            for member in snapshot.get("cast") or ():
+                if isinstance(member, dict):
+                    keep(member.get("image"))
+            for scene in snapshot.get("scenes") or ():
+                if isinstance(scene, dict):
+                    for raw_media in model.media_paths(scene):
+                        keep(raw_media)
+    return used
+
+
 def _import_storyboard(
     src: _ArchiveSource,
     *,
@@ -642,19 +706,31 @@ def _import_storyboard(
         take_abs = {k: str(v) for k, v in extracted_takes.items()}
         take_rel = {k: f"h3/.storyboard/{target_id}/{v.name}" for k, v in extracted_takes.items()}
 
+        # Media paths must name a file extracted from this archive. Anything else (an absolute
+        # or ``..`` path, or a source-server path whose file was not exported) is dropped, so a
+        # crafted board.json cannot point later deletes or previews at arbitrary local files.
         def rewrite_snapshot_lists(snapshot: dict[str, Any]) -> None:
-            for member in snapshot.get("cast") or []:
-                if isinstance(member, dict) and member.get("image"):
-                    member["image"] = arc_to_abs.get(str(member["image"]), member["image"])
+            cast = snapshot.get("cast")
+            if isinstance(cast, list):
+                kept_cast = []
+                for member in cast:
+                    if isinstance(member, dict) and member.get("image"):
+                        image = arc_to_abs.get(str(member["image"]))
+                        if image is None:
+                            continue
+                        member["image"] = image
+                    kept_cast.append(member)
+                snapshot["cast"] = kept_cast
             for scene in snapshot.get("scenes") or []:
                 if not isinstance(scene, dict):
                     continue
                 for key in _STORYBOARD_SINGLE_MEDIA_KEYS:
                     if scene.get(key):
-                        scene[key] = arc_to_abs.get(str(scene[key]), scene[key])
+                        scene[key] = arc_to_abs.get(str(scene[key]))
                 for key in _STORYBOARD_LIST_MEDIA_KEYS:
                     if scene.get(key):
-                        scene[key] = [arc_to_abs.get(str(item), item) for item in scene[key]]
+                        items = scene[key] if isinstance(scene[key], list) else [scene[key]]
+                        scene[key] = [arc_to_abs[str(item)] for item in items if str(item) in arc_to_abs]
 
         rewrite_snapshot_lists(board)
         for version in board.get("versions") or []:
@@ -666,10 +742,10 @@ def _import_storyboard(
                 continue
             for key in ("video", "tail"):
                 if take.get(key):
-                    take[key] = take_abs.get(str(take[key]), take[key])
+                    take[key] = take_abs.get(str(take[key]))
             for key in ("latent", "stage_latent"):
                 if take.get(key):
-                    take[key] = take_rel.get(str(take[key]), take[key])
+                    take[key] = take_rel.get(str(take[key]))
             inputs = take.get("inputs")
             if isinstance(inputs, dict):
                 for key in ("first_image", "last_image"):
@@ -696,13 +772,23 @@ def _import_storyboard(
                 )
             )
 
+        shared_with_other_boards: set[Path] = set()
+        if not cast_is_new or not takes_is_new:
+            shared_with_other_boards = _files_used_by_other_storyboards(
+                store, target_id, output_root=output_root, roots=(cast_dir, takes_dir)
+            )
         if not cast_is_new:
-            _schedule_obsolete_deletes(tx, cast_dir, set(extracted_cast.values()) | preserved_cast)
+            _schedule_obsolete_deletes(
+                tx, cast_dir, set(extracted_cast.values()) | preserved_cast | shared_with_other_boards
+            )
         if not takes_is_new:
             _schedule_obsolete_deletes(
                 tx,
                 takes_dir,
-                set(extracted_media.values()) | set(extracted_takes.values()) | preserved_takes_dir_files,
+                set(extracted_media.values())
+                | set(extracted_takes.values())
+                | preserved_takes_dir_files
+                | shared_with_other_boards,
             )
 
         board["name"] = target_name

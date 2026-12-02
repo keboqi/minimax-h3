@@ -8,6 +8,7 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
@@ -40,6 +41,9 @@ from .constants import (
     _TRANSIENT_FS_PREFIXES,
     _TRANSIENT_FS_SUFFIXES,
 )
+
+_LOG = logging.getLogger(__name__)
+
 
 class _MissingReusedFileError(H3Error):
     """Raised when a delta archive references a local file that vanished or mutated mid-transfer."""
@@ -387,6 +391,30 @@ def _validate_archive(archive: zipfile.ZipFile) -> None:
         _validate_arc_entry_name(info.filename.removesuffix("/") if info.is_dir() else info.filename)
 
 
+def _restore_backup(backup: Path, target: Path, *, replace_target: bool = False) -> bool:
+    """Move a rollback backup back over its target, keeping the backup visible if that fails.
+
+    The backup is the user's only copy of the original, so it is never deleted here. When the
+    restore cannot run (for example a Windows sharing violation), it is renamed to a visible
+    ``<name>.recovered-<id><suffix>`` file next to the target instead of a hidden transient one.
+    """
+    if not backup.exists() and not backup.is_symlink():
+        return True
+    try:
+        if replace_target or not (target.exists() or target.is_symlink()):
+            os.replace(backup, target)
+            return True
+    except OSError:
+        pass
+    recovered = target.with_name(f"{target.stem}.recovered-{uuid.uuid4().hex[:8]}{target.suffix}")
+    try:
+        os.replace(backup, recovered)
+    except OSError:
+        recovered = backup
+    _LOG.warning("Could not restore %s during import rollback; original kept at %s", target, recovered)
+    return False
+
+
 class _StagingTransaction:
     """Stage extracted files, obsolete deletions, and newly created directories with atomic rollback."""
 
@@ -478,8 +506,9 @@ class _StagingTransaction:
                 if had_target:
                     backup = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.replacing"
                     os.replace(target, backup)
-                os.replace(staging, target)
+                # Record the swap before placing the new file so a failure here still restores the backup.
                 file_backups.append((backup, target, had_target))
+                os.replace(staging, target)
 
             for target in effective_deletes:
                 if not target.is_file() and not target.is_symlink():
@@ -492,23 +521,15 @@ class _StagingTransaction:
                 finalize()
         except BaseException:
             for backup, target in reversed(delete_backups):
-                try:
-                    if backup.exists() and not target.exists():
-                        os.replace(backup, target)
-                except OSError:
-                    pass
-                finally:
-                    backup.unlink(missing_ok=True)
+                _restore_backup(backup, target)
             for backup, target, had_target in reversed(file_backups):
-                try:
-                    target.unlink(missing_ok=True)
-                    if had_target and backup is not None and backup.is_file():
-                        os.replace(backup, target)
-                except OSError:
-                    pass
-                finally:
-                    if backup is not None:
-                        backup.unlink(missing_ok=True)
+                if had_target and backup is not None:
+                    _restore_backup(backup, target, replace_target=True)
+                else:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             raise
 
         self.deleted_paths = [target for _backup, target in delete_backups]
