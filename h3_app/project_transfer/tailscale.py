@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ from h3_app.errors import H3Error
 PORT = 17680
 DEFAULT_TAG = "tag:persistent"
 TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+MAGIC_DNS_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net", re.ASCII)
 _lock = Lock()
 _client = None
 _retry_at = 0.0
@@ -113,7 +115,11 @@ class Tailscale:
                 except ValueError:
                     continue
                 if any(ip in network for network in TAILNET_NETWORKS):
+                    dns_name = (peer.get("DNSName") or "").rstrip(".").lower()
+                    # Serve's HTTP proxy routes by the request hostname.
                     host = f"[{ip}]" if ip.version == 6 else str(ip)
+                    if MAGIC_DNS_NAME.fullmatch(dns_name):
+                        host = dns_name
                     peers.append(Peer(peer["ID"], peer.get("HostName") or str(ip), f"http://{host}:{PORT}"))
                     break
         return sorted(peers, key=lambda peer: (peer.name, peer.id))

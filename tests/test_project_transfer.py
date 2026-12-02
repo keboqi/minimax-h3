@@ -123,11 +123,12 @@ def test_tailscale_discovery_requires_online_tagged_tailnet_addresses(monkeypatc
     connection = Tailscale.__new__(Tailscale)
     monkeypatch.setattr(connection, "status", lambda: {"Peer": {
         "one": {"Online": True, "Tags": [DEFAULT_TAG], "ID": "one", "HostName": "backup",
+                "DNSName": "backup.tail123.ts.net.",
                 "TailscaleIPs": ["192.168.1.1", "100.64.0.2"]},
         "two": {"Online": False, "Tags": [DEFAULT_TAG], "ID": "two", "TailscaleIPs": ["100.64.0.3"]},
         "three": {"Online": True, "ID": "three", "TailscaleIPs": ["100.64.0.4"]},
     }})
-    assert connection.peers() == [Peer("one", "backup", "http://100.64.0.2:17680")]
+    assert connection.peers() == [Peer("one", "backup", "http://backup.tail123.ts.net:17680")]
 
 
 @contextmanager
