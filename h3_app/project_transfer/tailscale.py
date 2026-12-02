@@ -19,7 +19,7 @@ from h3_app.errors import H3Error
 
 
 PORT = 17680
-DEFAULT_TAG = "tag:prism-workshop"
+DEFAULT_TAG = "tag:persistent"
 TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 _lock = Lock()
 _client = None

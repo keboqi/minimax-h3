@@ -905,7 +905,7 @@ def with_project_tailscale(image):
             "curl -fsSL https://tailscale.com/install.sh | sh",
         ).env({
             "H3_MODAL_TAILSCALE_SECRET": TAILSCALE_SECRET_NAME,
-            "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:prism-workshop"),
+            "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
         })
     return image
 

@@ -77,7 +77,7 @@ if TAILSCALE_SECRET_NAME:
     ).env({
         "H3_MODAL_TAILSCALE_SECRET": TAILSCALE_SECRET_NAME,
         "H3_MODAL_TAILSCALE_PERSISTENT": "1" if PERSISTENT_WORKSHOP else "0",
-        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:prism-workshop"),
+        "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
     })
 if IS_LOCAL:
     from h3_workshop_requirements import WORKSHOP_MINIMAL_REQUIREMENTS
