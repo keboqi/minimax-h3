@@ -7,6 +7,7 @@ the AV latent it continues from, so nothing here needs the GPU or a model.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,37 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
+def _stream_end(stream: dict[str, Any] | None, format_start: float) -> float | None:
+    if not isinstance(stream, dict):
+        return None
+    duration = _optional_float(stream.get("duration"))
+    if duration is None or duration <= 0:
+        return None
+    stream_start = _optional_float(stream.get("start_time")) or 0.0
+    return max(0.0, stream_start - format_start) + duration
+
+
+def _probe_stream_ends(path: str | Path) -> tuple[float | None, float | None]:
+    """Return ``(video_end, audio_end)`` relative to the container's non-negative start time."""
+    process = _run_media(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,start_time,duration:format=start_time,duration", "-of", "json", str(path)],
+        timeout=60,
+    )
+    if process.returncode != 0:
+        return None, None
+    try:
+        data = json.loads(process.stdout or "{}")
+    except ValueError:
+        return None, None
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    return _stream_end(video, format_start), _stream_end(audio, format_start)
+
+
 def probe(path: str | Path) -> dict[str, Any]:
     """Width, height, length in seconds and whether the file has a soundtrack."""
     process = _run_media(
@@ -66,12 +98,8 @@ def probe(path: str | Path) -> dict[str, Any]:
                          if "rotation" in side), 0)
         if abs(rotation) % 180 == 90:
             width, height = height, width
-        video_duration = _optional_float(video.get("duration"))
-        seconds = 0.0
-        if video_duration is not None and video_duration > 0:
-            video_start = _optional_float(video.get("start_time")) or 0.0
-            format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
-            seconds = max(0.0, video_start - format_start) + video_duration
+        format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
+        seconds = _stream_end(video, format_start) or 0.0
         if seconds <= 0:
             seconds = float(fmt["duration"])
     except (StopIteration, KeyError, TypeError, ValueError) as exc:
@@ -132,6 +160,23 @@ def conform(source: str | Path, output: Path, *, start: float, end: float, fit: 
     Joining takes maps every clip's video and audio, so a silent source gets a silent track.
     """
     frames = frame_count(start, end)
+    # Non-24-fps rounding or a slightly shorter AAC stream (<= 100 ms) would make ``apad``
+    # append digital silence at the end of the clip and its continuation tail; floor to the
+    # last complete frame covered by both streams without dropping a qualifying clip below TAIL_FRAMES.
+    min_frames = TAIL_FRAMES if frames >= TAIL_FRAMES else 1
+    video_end, audio_end = _probe_stream_ends(source)
+    for stream_end, max_overhang in (
+        (audio_end if has_audio else None, 0.10),
+        (video_end, 0.05),
+    ):
+        if stream_end is None:
+            continue
+        avail = stream_end - float(start)
+        overhang = (frames / FPS) - avail
+        if 0.0 < overhang <= max_overhang:
+            clamped = int(math.floor(avail * FPS + 0.02))
+            if clamped >= min_frames:
+                frames = min(frames, clamped)
     inputs = ["-ss", f"{float(start):.3f}", "-t", f"{float(end) - float(start) + 1:.3f}", "-i", str(source)]
     if has_audio:
         audio = ["-map", "0:a:0", "-af", f"aresample={AUDIO_RATE},apad", "-ac", "2"]

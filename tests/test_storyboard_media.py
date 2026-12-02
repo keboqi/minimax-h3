@@ -468,6 +468,56 @@ class MediaSceneServiceTests(unittest.TestCase):
         tail = sb.clip.cut_tail(conformed, self.root / "delayed_tail.mp4", frames=conformed_frames)
         self.assertEqual(sb.clip.video_frame_total(tail), sb.TAIL_FRAMES)
 
+    def test_conform_clamps_short_stream_overhang_without_apad_silence_but_keeps_long_silent_endings(self):
+        import av
+        import numpy as np
+
+        # 30 fps clip (4.037 s audio, 4.067 s video): rounding to 98 frames (4.083 s) used to append
+        # 46 ms of apad digital silence onto the tail; clamping to 96 frames keeps real audio to the end.
+        non_24 = self.root / "non_24fps_4037.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=size=320x192:rate=30:duration=4.037",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4.037",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(non_24)],
+            check=True,
+        )
+        info = sb.clip.probe(non_24)
+        conformed = sb.clip.conform(
+            non_24, self.root / "non_24fps_conformed.mp4", start=0.0, end=info["seconds"],
+            fit=sb.RESIZE, width=320, height=192, has_audio=True,
+        )
+        total = sb.clip.video_frame_total(conformed)
+        self.assertEqual(total, 96)
+        tail = sb.clip.cut_tail(conformed, self.root / "non_24fps_tail.mp4", frames=total)
+        with av.open(str(tail)) as container:
+            resampler = av.audio.resampler.AudioResampler(format="fltp")
+            chunks = [
+                rf.to_ndarray()
+                for packet in container.demux(audio=0)
+                for frame in packet.decode()
+                for rf in resampler.resample(frame)
+            ]
+            audio = np.concatenate(chunks, axis=1)
+        # Final 5 ms (240 samples @ 48 kHz) still carries the continuous tone rather than apad zeros.
+        self.assertGreater(float(np.abs(audio[:, -240:]).max()), 0.05)
+
+        # A genuinely shorter soundtrack (3.0 s audio on a 5.0 s video) is NOT truncated.
+        silent_ending = self.root / "silent_ending.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc=size=320x192:rate=24:duration=5.0",
+             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.0",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(silent_ending)],
+            check=True,
+        )
+        silent_info = sb.clip.probe(silent_ending)
+        silent_conformed = sb.clip.conform(
+            silent_ending, self.root / "silent_ending_conformed.mp4", start=0.0, end=silent_info["seconds"],
+            fit=sb.RESIZE, width=320, height=192, has_audio=True,
+        )
+        self.assertEqual(sb.clip.video_frame_total(silent_conformed), 120)
+
     def test_payload_carries_the_clip_canvas_fit_and_preview_frames(self):
         source = make_video(self.root / "clip.mp4", seconds=4)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))
