@@ -587,6 +587,6 @@ def build_ui(
         load_result_view_scripts(demo)
         if build_models is not None and app_views.models is not None:
             with app_views.models:
-                build_models(demo)
+                build_models(demo, app_views.models_tab)
     demo.h3_css = H3_SETUP_CSS + H3_WORKSPACE_CSS
     return demo

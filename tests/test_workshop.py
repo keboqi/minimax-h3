@@ -63,15 +63,37 @@ class ModelManagerTests(unittest.TestCase):
             path.write_bytes(b"downloaded")
 
         with patch.object(manager_module, "sync_models", side_effect=download):
-            message, rows = self.manager.download(keys)
+            result = self.manager.download(keys)
         self.assertEqual(attempted, keys)
-        self.assertIn("2/3", message)
-        self.assertIn("ltx25_audio_vae: access denied", message)
+        self.assertIn("2/3", result.message)
+        self.assertIn("ltx25_audio_vae: access denied", result.message)
+        self.assertEqual(result.failed, (keys[1],))
         self.assertTrue(self.manager._path(keys[2]).is_file())
         self.assertTrue(self.manager.config.is_file())
         self.volume.reload.assert_not_called()
         self.assertEqual(self.volume.commit.call_count, len(keys) + 2)
-        self.assertEqual(len(rows), len(MODEL_SPECS) + len(SNAPSHOT_SPECS))
+        self.assertEqual(len(result.rows), len(MODEL_SPECS) + len(SNAPSHOT_SPECS))
+
+    def test_download_preserves_existing_model_config(self):
+        config = {"default_profile": "custom", "profiles": {"custom": {"fl2va": "my-model.safetensors"}}}
+        write_json_atomic(self.manager.config, config)
+        with patch.object(manager_module, "sync_models", side_effect=RuntimeError("offline")):
+            self.manager.download(["qwen_image21_vae"])
+        self.assertEqual(read_json(self.manager.config, {}), config)
+
+    def test_snapshot_sizes_are_measured_on_refresh(self):
+        path = self.manager._path("stable_audio3_medium")
+        path.mkdir(parents=True)
+        (path / "model.safetensors").write_bytes(b"x")
+        with patch.object(manager_module, "_directory_size", wraps=manager_module._directory_size) as measure:
+            def size(**kwargs):
+                return next(row[4] for row in self.manager.refresh(**kwargs)
+                            if row[0] == "stable_audio3_medium")
+            self.assertIsNone(size())
+            measure.assert_not_called()
+            self.assertEqual(size(measure_snapshots=True), 1)
+            self.assertEqual(size(), 1)
+            measure.assert_called_once_with(path)
 
     def test_snapshots_use_runtime_layouts(self):
         from h3_app import audio_tools_worker
@@ -114,8 +136,8 @@ class ModelManagerTests(unittest.TestCase):
                 patch.object(server, "ensure_model") as drama, \
                 patch.object(manager_module, "sync_models") as files, \
                 patch.dict("os.environ", {"HF_TOKEN": "token"}):
-            message, _rows = self.manager.download(list(SNAPSHOT_SPECS))
-        self.assertIn("4/4", message)
+            result = self.manager.download(list(SNAPSHOT_SPECS))
+        self.assertIn("4/4", result.message)
         files.assert_not_called()
         self.assertEqual([call.args for call in audio.call_args_list], [
             ("voice_design", str(self.manager.root)), ("stable_audio", str(self.manager.root)),
@@ -181,13 +203,29 @@ class ModelManagerTests(unittest.TestCase):
                 raise OSError("busy")
             return real_unlink(path, *args, **kwargs)
 
-        with patch.object(Path, "unlink", flaky), self.assertRaises(OSError):
-            self.manager.remove([first, second], True)
+        with patch.object(Path, "unlink", flaky):
+            result = self.manager.remove([first, second, "qwen_image21_vae"], True)
+        self.assertEqual(result.failed, (second,))
+        self.assertIn("Removed 1 · Already absent 1 · Failed 1", result.message)
         remaining = read_json(self.manager.manifest, {})["files"]
         self.assertNotIn(model_manifest_key(MODEL_SPECS[first]), remaining)
         self.assertIn(model_manifest_key(MODEL_SPECS[second]), remaining)
         self.assertTrue(self.manager._path(second).exists())
         self.volume.commit.assert_called_once()
+
+    def test_review_cannot_authorize_a_changed_selection(self):
+        first, second = "turbo_lora", "text_encoder"
+        for key in (first, second):
+            path = self.manager._path(key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"model")
+        review, entries = self.manager.review_removal([first])
+        self.assertEqual([entry[0] for entry in entries], [first])
+        result = self.manager.remove([first, second], True, reviewed=review)
+        self.assertIn("Review removal again", result.message)
+        self.assertTrue(self.manager._path(first).is_file())
+        self.assertTrue(self.manager._path(second).is_file())
+        self.volume.commit.assert_not_called()
 
     def test_unknown_keys_rejected_before_mutation(self):
         with self.assertRaises(ValueError):
@@ -242,6 +280,16 @@ class ModelManagerTests(unittest.TestCase):
                          ["Create", "Media", "Models", "Jobs", "System"])
         self.assertTrue(all(isinstance(child, gr.Tab) for child in tabs.children))
         self.assertGreaterEqual(len(getattr(ui, "h3_routes", ())), 9)
+        models_tab = next(child for child in tabs.children if child.label == "Models")
+        load_event = next(dep for dep in ui.config["dependencies"]
+                          if dep["backend_fn"] and
+                          (models_tab._id, "select") in map(tuple, dep["targets"]) and
+                          ui.fns[dep["id"]].fn.__name__ == "load")
+        load = ui.fns[load_event["id"]].fn
+        rows, _, _, visible, *_ = load(None, [], "", "Soundstage", "Missing")
+        self.assertTrue(rows)
+        self.assertIn("soundstage_sam31", visible)
+        self.assertTrue(all(key.startswith("soundstage_") for key in visible))
 
     def test_colab_workshop_has_no_models_tab_or_volume_reload(self):
         import gradio as gr

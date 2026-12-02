@@ -44,6 +44,13 @@ from h3_models import (
     sync_models,
     write_json_atomic,
 )
+from h3_model_catalog import (
+    MING_IMAGE_LAYER_MODEL_KEYS,
+    MING_IMAGE_MODEL_KEYS,
+    NEMOTRON_IMAGE_MODEL_KEYS,
+    SOUNDSTAGE_DEPTH_MODEL_KEYS,
+    SOUNDSTAGE_DEPTH_FOCAL_KEY,
+)
 
 
 AUDIO_TOOLS_FAMILY = "Qwen VoiceDesign / Stable Audio"
@@ -146,7 +153,10 @@ def _directory_size(path: Path) -> int:
         for name in files:
             file = os.path.join(folder, name)
             if not os.path.islink(file):
-                total += os.path.getsize(file)
+                try:
+                    total += os.path.getsize(file)
+                except FileNotFoundError:
+                    continue
     return total
 
 
@@ -176,8 +186,17 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "SeedVR2": ("seedvr2_",),
     }
     groups = {family: [] for family in prefixes}
+    additional_families = {
+        "Soundstage": ("soundstage_sam31", *SOUNDSTAGE_DEPTH_MODEL_KEYS.values(), SOUNDSTAGE_DEPTH_FOCAL_KEY),
+        "Ming Image": (*MING_IMAGE_MODEL_KEYS, *MING_IMAGE_LAYER_MODEL_KEYS),
+        "Nemotron Image": NEMOTRON_IMAGE_MODEL_KEYS,
+    }
+    groups.update({family: [] for family in additional_families})
+    families_by_key = {
+        key: family for family, keys in additional_families.items() for key in keys
+    }
     for key in MODEL_SPECS:
-        family = next(
+        family = families_by_key.get(key) or next(
             (name for name, starts in prefixes.items() if starts and key.startswith(starts)),
             "MiniMax H3",
         )
@@ -185,16 +204,6 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
     for key, spec in SNAPSHOT_SPECS.items():
         groups[spec.family].append(key)
     return {family: tuple(keys) for family, keys in groups.items()}
-
-
-def grouped_inventory(rows) -> list[list]:
-    by_key = {row[0]: row for row in rows}
-    return [[by_key[key] for key in keys if key in by_key]
-            for keys in catalog_groups().values()]
-
-
-def select_catalog(family: str, selected) -> list[str]:
-    return list(dict.fromkeys([*(selected or []), *catalog_groups()[family]]))
 
 
 def model_presets() -> dict[str, tuple[str, ...]]:
@@ -251,6 +260,13 @@ def preset_selection(names) -> list[str]:
     return list(dict.fromkeys(key for name in (names or []) for key in presets[name]))
 
 
+@dataclass
+class ModelBatch:
+    message: str
+    rows: list[list]
+    failed: tuple[str, ...] = ()
+
+
 class ModelManager:
     def __init__(self, data: Path, volume):
         self.data = Path(data)
@@ -260,6 +276,7 @@ class ModelManager:
         self.volume = volume
         # One model operation at a time; each commits what it changed.
         self.lock = RLock()
+        self._snapshot_sizes: dict[str, int] = {}
 
     def _keys(self, keys) -> tuple[str, ...]:
         selected = tuple(dict.fromkeys(keys or []))
@@ -298,7 +315,7 @@ class ModelManager:
             rows.append([
                 key, spec.folder, spec.local_name,
                 "Installed" if ready else "Unverified / incomplete" if exists else "Missing",
-                round(path.stat().st_size / 1024**3, 3) if exists else 0,
+                path.stat().st_size if exists else 0,
                 spec.repo_id,
             ])
         for key, spec in SNAPSHOT_SPECS.items():
@@ -308,33 +325,44 @@ class ModelManager:
             rows.append([
                 key, folder, name,
                 "Installed" if spec.ready(self.root) else "Unverified / incomplete" if exists else "Missing",
-                round(_directory_size(path) / 1024**3, 3) if exists else 0,
+                self._snapshot_sizes.get(key) if exists else 0,
                 spec.repo_id,
             ])
         return rows
 
-    def refresh(self):
+    def refresh(self, *, measure_snapshots: bool = False):
         with self.lock:
+            if measure_snapshots:
+                self._snapshot_sizes.clear()
+                for key in SNAPSHOT_SPECS:
+                    path = self._path(key)
+                    if path.is_dir():
+                        self._snapshot_sizes[key] = _directory_size(path)
             return self._inventory()
 
     def download(self, keys, progress=lambda *_args, **_kwargs: None):
         selected = self._keys(keys)
         with self.lock:
             if not selected:
-                return "Select models to download.", self._inventory()
+                return ModelBatch("Select models to download.", self._inventory())
             for key in selected:
                 self._path(key)
-            failures = []
+            failures = {}
             try:
                 self.root.mkdir(parents=True, exist_ok=True)
-                write_json_atomic(self.config, build_model_config(self.manifest.name))
-                self.volume.commit()
+                if not self.config.exists():
+                    write_json_atomic(self.config, build_model_config(self.manifest.name))
+                    self.volume.commit()
                 for index, key in enumerate(selected):
                     progress(index / len(selected), desc=f"Checking / downloading {key}")
                     try:
                         if key in SNAPSHOT_SPECS:
+                            self._snapshot_sizes.pop(key, None)
                             # The runtime's own downloader keeps its layout and completion marker.
                             SNAPSHOT_SPECS[key].download(self.root)
+                            path = self._path(key)
+                            if path.is_dir():
+                                self._snapshot_sizes[key] = _directory_size(path)
                         else:
                             # One worker keeps resource use modest on default CPU/RAM.
                             # Each file retains the shared resumable/version-aware logic.
@@ -344,25 +372,47 @@ class ModelManager:
                                 log_prefix="[workshop]",
                             )
                     except Exception as exc:
-                        failures.append(f"{key}: {exc}")
+                        failures[key] = str(exc)
                     # Completed files survive a later timeout or container stop.
                     self.volume.commit()
             finally:
                 # Preserve successful files even if another download failed.
                 self.volume.commit()
             progress(1, desc="Batch complete")
-            status = f"Batch complete: {len(selected) - len(failures)}/{len(selected)} files ready."
+            status = f"Download complete. {len(selected) - len(failures)}/{len(selected)} items succeeded."
             if failures:
-                status += "\n\nFailed (select and retry):\n" + "\n".join(failures)
-            return status, self._inventory()
+                status += "\n\nFailed\n" + "\n".join(f"{key}: {error}" for key, error in failures.items())
+            return ModelBatch(status, self._inventory(), tuple(failures))
 
-    def remove(self, keys, confirmed):
+    def removal_targets(self, keys):
+        return tuple((key, self._path(key)) for key in self._keys(keys))
+
+    def review_removal(self, keys):
+        with self.lock:
+            targets = self.removal_targets(keys)
+            entries = []
+            for key, path in targets:
+                if key in SNAPSHOT_SPECS:
+                    size = _directory_size(path) if path.is_dir() else 0
+                else:
+                    size = path.stat().st_size if path.is_file() else 0
+                entries.append((key, path.relative_to(self.root).as_posix(), size))
+            return self.removal_signature(targets), entries
+
+    @staticmethod
+    def removal_signature(targets):
+        return tuple((key, str(path.resolve())) for key, path in targets)
+
+    def remove(self, keys, confirmed, *, reviewed=None):
         selected = self._keys(keys)
         with self.lock:
             if not selected or not confirmed:
-                return "Select models and confirm removal first.", self._inventory()
+                return ModelBatch("Select models and review removal first.", self._inventory())
             # Validate every destination before changing any files.
-            paths = [(key, self._path(key)) for key in selected]
+            paths = self.removal_targets(selected)
+            if reviewed is not None and self.removal_signature(paths) != reviewed:
+                return ModelBatch("Selection changed. Review removal again.", self._inventory())
+            removed, absent, failures = [], [], {}
             with model_manifest_lock(self.manifest):
                 manifest = read_json(self.manifest, {"schema_version": 1, "files": {}})
                 if not isinstance(manifest, dict):
@@ -371,19 +421,36 @@ class ModelManager:
                     manifest["files"] = {}
                 try:
                     for key, path in paths:
-                        if key in SNAPSHOT_SPECS:
-                            # Repository snapshots are tracked by their own markers.
-                            if path.is_dir():
+                        try:
+                            if key in SNAPSHOT_SPECS:
+                                self._snapshot_sizes.pop(key, None)
                                 shutil.rmtree(path)
+                            else:
+                                path.unlink()
+                        except FileNotFoundError as exc:
+                            if path.exists():
+                                failures[key] = str(exc)
+                                continue
+                            absent.append(key)
+                        except OSError as exc:
+                            failures[key] = str(exc)
                             continue
-                        path.unlink(missing_ok=True)
-                        # Forget a file only after it is really gone.
-                        manifest["files"].pop(model_manifest_key(MODEL_SPECS[key]), None)
+                        else:
+                            removed.append(key)
+                        if key in MODEL_SPECS:
+                            manifest["files"].pop(model_manifest_key(MODEL_SPECS[key]), None)
                 finally:
                     write_json_atomic(self.manifest, manifest)
                     # Persist whatever was removed, even after a mid-batch error.
                     self.volume.commit()
-            return f"Removed {len(selected)} selected model files.", self._inventory()
+            sections = [f"Removed {len(removed)} · Already absent {len(absent)} · Failed {len(failures)}"]
+            if removed:
+                sections.append("Removed\n" + "\n".join(removed))
+            if absent:
+                sections.append("Already absent\n" + "\n".join(absent))
+            if failures:
+                sections.append("Failed\n" + "\n".join(f"{key}: {error}" for key, error in failures.items()))
+            return ModelBatch("\n\n".join(sections), self._inventory(), tuple(failures))
 
 
 TITLE = "Prism Workshop"
@@ -394,7 +461,7 @@ def build_ui(manager: ModelManager | None, media=None, *, commit_workspace_impor
     from h3_ui import application as studio_app
 
     runtime, store = media if media is not None else (None, None)
-    build_models = (lambda ui: _build_models(ui, manager)) if manager is not None else None
+    build_models = (lambda _ui, tab: _build_models(tab, manager)) if manager is not None else None
     on_import = (
         manager.volume.commit
         if commit_workspace_import and manager is not None and manager.volume is not None
@@ -406,80 +473,162 @@ def build_ui(manager: ModelManager | None, media=None, *, commit_workspace_impor
     return ui.queue(default_concurrency_limit=1, max_size=8)
 
 
-def _build_models(ui, manager: ModelManager):
+def _build_models(tab, manager: ModelManager):
     import gradio as gr
 
     groups = catalog_groups()
-    choices = [
-        (f"{family} · {' / '.join(filter(None, _catalog_location(key, manager.root)))} ({key})", key)
-        for family, keys in groups.items() for key in keys
-    ]
+    family_by_key = {key: family for family, keys in groups.items() for key in keys}
+    presets_by_key = {}
+    for name, keys in model_presets().items():
+        for key in manager._keys(keys):
+            identity = model_manifest_key(MODEL_SPECS[key]) if key in MODEL_SPECS else key
+            presets_by_key.setdefault(identity, []).append(name)
+
     gr.Markdown(
         "## Models\n"
-        "Prepare models and LoRAs on CPU before opening a GPU Studio endpoint. "
-        "Files are saved to the shared Modal volume. Gated models require accepting "
-        "their Hugging Face licenses and a valid HF_TOKEN in the Modal Secret.\n\n"
-        "Stop the GPU endpoints before downloading or removing models, or before changing "
-        "shared media or projects; start them again afterwards so they see the latest files."
+        "Prepare models on CPU for the shared Modal volume. Stop GPU endpoints before "
+        "changing models and restart them afterward to load the changes. "
+        "For gated models, accept the Hugging Face terms and set HF_TOKEN in your Modal Secret."
     )
-    presets = gr.Dropdown(
-        list(model_presets()), label="Presets", multiselect=True,
-        value=["MiniMax H3 defaults"],
-    )
-    apply = gr.Button("Select preset models")
-    selected = gr.Dropdown(
-        choices, label="Models / LoRAs to manage", multiselect=True,
-        value=preset_selection(["MiniMax H3 defaults"]),
-        elem_id="model-selection",
-    )
+    with gr.Row():
+        presets = gr.Dropdown(list(model_presets()), label="Presets", multiselect=True)
+        add_preset = gr.Button("Add presets to selection")
+    with gr.Row():
+        search = gr.Textbox(label="Search the catalog", placeholder="Name, file, repository or preset")
+        family = gr.Dropdown(["All families", *groups], value="All families", label="Family")
+        presence = gr.Dropdown(
+            ["Any status", "Installed", "Missing", "Unverified / incomplete"],
+            value="Any status", label="Status",
+        )
+    summary = gr.Textbox(label="Selection", value="Open the Models tab to load inventory.", interactive=False)
     with gr.Row():
         download = gr.Button("Download / update selected", variant="primary")
-        refresh = gr.Button("Refresh inventory")
-        select_installed = gr.Button("Select installed files")
-        clear = gr.Button("Clear selection")
+        review = gr.Button("Review removal")
+        refresh = gr.Button("Refresh inventory and sizes")
     with gr.Row():
-        confirm = gr.Checkbox(label="Confirm deletion of selected files", value=False)
-        remove = gr.Button("Remove selected", variant="stop")
-    status = gr.Textbox(label="Batch status", interactive=False, lines=5)
-    gr.Markdown("## Model catalog\nBrowse checkpoints, encoders, VAEs, and LoRAs by model family.")
-    inventories = []
-    family_buttons = []
-    with gr.Tabs():
-        for family, keys in groups.items():
-            with gr.Tab(family):
-                gr.Markdown(f"**{len(keys)} catalog entries**")
-                family_buttons.append((family, gr.Button(f"Select all {family} models")))
-                inventories.append(gr.Dataframe(
-                    headers=["Key", "Folder", "File", "Status", "Size (GiB)", "Hugging Face repository"],
-                    datatype=["str", "str", "str", "str", "number", "str"],
-                    interactive=False, label=f"{family} inventory",
-                ))
+        select_installed = gr.Button("Select visible installed")
+        select_incomplete = gr.Button("Select visible incomplete")
+        clear = gr.Button("Clear selection")
+        retry = gr.Button("Select failed items", interactive=False)
+    status = gr.Textbox(label="Batch status", interactive=False, lines=2)
+    preview = gr.Textbox(label="Removal review", interactive=False, visible=False, max_lines=14)
+    remove = gr.Button("Confirm removal", variant="stop", visible=False)
+    catalog = gr.CheckboxGroup(label="Model catalog", choices=[], interactive=True)
+    inventory = gr.State(None)
+    selection = gr.State([])
+    visible = gr.State([])
+    approved = gr.State(None)
+    failed = gr.State(())
 
-    def refresh_catalog():
-        return grouped_inventory(manager.refresh())
+    def used_by(key):
+        identity = model_manifest_key(MODEL_SPECS[key]) if key in MODEL_SPECS else key
+        return presets_by_key.get(identity, [])
 
-    def download_selected(keys, progress=gr.Progress(track_tqdm=True)):
-        message, rows = manager.download(keys, progress)
-        return message, *grouped_inventory(rows)
+    def selected_now(keys, shown, checked):
+        shown = set(shown)
+        return [*(key for key in keys if key not in shown), *(checked or [])]
 
-    def remove_selected(keys, confirmed):
-        message, rows = manager.remove(keys, confirmed)
-        return message, *grouped_inventory(rows), False
+    def render(rows, keys, query, chosen_family, chosen_status):
+        keys = list(dict.fromkeys(keys))
+        terms = (query or "").casefold().split()
+        choices = []
+        for key, folder, name, state, size, repo in rows:
+            group = family_by_key[key]
+            if chosen_family != "All families" and group != chosen_family:
+                continue
+            if chosen_status != "Any status" and state != chosen_status:
+                continue
+            search_text = " ".join((key, folder, name, repo, group, *used_by(key))).casefold()
+            if not all(term in search_text for term in terms):
+                continue
+            path = "/".join(filter(None, (folder, name)))
+            size_label = "size pending refresh" if size is None else f"{size / 1024**3:.3f} GiB local"
+            choices.append((f"{path} · {group} · {state} · {size_label} · {repo} [{key}]", key))
+        shown = [key for _, key in choices]
+        shown_set = set(shown)
+        unique = manager._keys(keys)
+        by_key = {row[0]: row[3] for row in rows}
+        missing = sum(by_key.get(key) == "Missing" for key in unique)
+        incomplete = sum(by_key.get(key) == "Unverified / incomplete" for key in unique)
+        description = (
+            f"{len(unique)} items selected · {missing} missing · {incomplete} incomplete"
+            f" · {sum(key not in shown_set for key in keys)} selections outside filters"
+            f" · {len(shown)} catalog matches"
+        )
+        return (
+            gr.update(choices=choices, value=[key for key in keys if key in shown_set]),
+            keys, shown, description, None, gr.update(visible=False, value=""), gr.update(visible=False),
+        )
 
-    # Every volume operation shares a queue as well as the process lock.
-    operation = dict(concurrency_id="model-volume", concurrency_limit=1)
-    apply.click(preset_selection, presets, selected)
-    clear.click(lambda: [], outputs=selected)
-    for family, button in family_buttons:
-        button.click(partial(select_catalog, family), selected, selected)
-    download.click(download_selected, selected, [status, *inventories], **operation)
-    remove.click(remove_selected, [selected, confirm], [status, *inventories, confirm], **operation)
-    refresh.click(refresh_catalog, outputs=inventories, **operation)
-    select_installed.click(
-        lambda: [row[0] for row in manager.refresh() if row[3] != "Missing"],
-        outputs=selected, **operation,
-    )
-    ui.load(refresh_catalog, outputs=inventories, **operation)
+    filters = [search, family, presence]
+    selected_inputs = [selection, visible, catalog]
+    selection_outputs = [catalog, selection, visible, summary, approved, preview, remove]
+    operation = dict(concurrency_id="model-volume", concurrency_limit=1, api_name=False)
+
+    def load(rows, keys, query, group, presence_filter, *, measure=False):
+        if rows is None or measure:
+            rows = manager.refresh(measure_snapshots=measure)
+        return rows, *render(rows, keys, query, group, presence_filter)
+
+    def update_selection(rows, keys, shown, checked, query, group, presence_filter, extra=None, *, action="keep"):
+        rows = rows if rows is not None else manager.refresh()
+        keys = selected_now(keys, shown, checked)
+        if action == "preset":
+            keys.extend(preset_selection(extra))
+        elif action == "clear":
+            keys = []
+        elif action == "retry":
+            keys = list(extra)
+        elif action in ("Installed", "Unverified / incomplete"):
+            shown = set(shown)
+            keys.extend(row[0] for row in rows if row[0] in shown and row[3] == action)
+        return rows, *render(rows, keys, query, group, presence_filter)
+
+    def review_selected(keys, shown, checked):
+        targets, entries = manager.review_removal(selected_now(keys, shown, checked))
+        if not entries:
+            return None, gr.update(visible=True, value="Select items to review first."), gr.update(visible=False)
+        size = sum(size for _, _, size in entries)
+        lines = [f"{len(entries)} items · {size / 1024**3:.3f} GiB local"]
+        for key, path, size in entries:
+            uses = ", ".join(used_by(key))
+            line = f"{path} · {size / 1024**3:.3f} GiB"
+            if uses:
+                line += f" · Used by {uses}"
+            lines.append(line)
+        return targets, gr.update(visible=True, value="\n".join(lines)), gr.update(visible=True)
+
+    def batch(keys, shown, checked, query, group, presence_filter, targets=None,
+              progress=gr.Progress(track_tqdm=True), *, deleting=False):
+        keys = selected_now(keys, shown, checked)
+        if deleting and not targets:
+            result = ModelBatch("Selection changed. Review removal again.", manager.refresh())
+        elif deleting:
+            result = manager.remove(keys, True, reviewed=targets)
+        else:
+            result = manager.download(keys, progress)
+        return (
+            result.message, result.failed, gr.update(interactive=bool(result.failed)), result.rows,
+            *render(result.rows, keys, query, group, presence_filter),
+        )
+
+    load_inputs = [inventory, selection, *filters]
+    catalog_outputs = [inventory, *selection_outputs]
+    update_inputs = [inventory, *selected_inputs, *filters]
+    tab.select(load, load_inputs, catalog_outputs, **operation)
+    refresh.click(partial(load, measure=True), load_inputs, catalog_outputs, **operation)
+    for event in (search.input, family.input, presence.input, catalog.input):
+        event(update_selection, update_inputs, catalog_outputs, **operation)
+    add_preset.click(partial(update_selection, action="preset"), [*update_inputs, presets], catalog_outputs, **operation)
+    for button, action in ((clear, "clear"), (select_installed, "Installed"),
+                           (select_incomplete, "Unverified / incomplete")):
+        button.click(partial(update_selection, action=action), update_inputs, catalog_outputs, **operation)
+    retry.click(partial(update_selection, action="retry"), [*update_inputs, failed], catalog_outputs, **operation)
+    review.click(review_selected, selected_inputs, [approved, preview, remove], **operation)
+    batch_inputs = [*selected_inputs, *filters]
+    batch_outputs = [status, failed, retry, *catalog_outputs]
+    download.click(batch, batch_inputs, batch_outputs, **operation)
+    remove.click(partial(batch, deleting=True), [*batch_inputs, approved], batch_outputs, **operation)
 
 
 def _install_dubbing_reload(app, queue, volume) -> None:
