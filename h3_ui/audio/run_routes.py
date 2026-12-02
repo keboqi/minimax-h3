@@ -265,12 +265,12 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         owner = owner_of(request)
         if pages.active_run(owner, "transcribe") is not None:
             raise H3Error("Transcription is already running.")
+        src_str = str(pages.require_media(owner, body.get("source_path")))
         run = AudioRun(owner, "transcribe", status="Queued transcription…")
         runtime = pages.services.runtime()
 
         def work(_run: Run):
             with _claim_audio_job(owner, "dubbing_analyze", run):
-                src_str = str(pages.require_media(owner, body.get("source_path")))
                 res = audio_transcribe.transcribe_audio(
                     src_str,
                     runtime,
@@ -309,15 +309,18 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         owner = owner_of(request)
         if pages.active_run(owner, "align") is not None:
             raise H3Error("Word alignment is already running.")
+        src_str = str(pages.require_media(owner, body.get("source_path")))
+        transcript = str(body.get("transcript") or "")
+        if not transcript.strip():
+            raise H3Error("Provide transcript text to align against the audio.")
         run = AudioRun(owner, "align", status="Queued word alignment…")
         runtime = pages.services.runtime()
 
         def work(_run: Run):
             with _claim_audio_job(owner, "dubbing_words", run):
-                src_str = str(pages.require_media(owner, body.get("source_path")))
                 res = audio_align.align_audio_words(
                     src_str,
-                    str(body.get("transcript") or ""),
+                    transcript,
                     runtime,
                     language=str(body.get("language") or ""),
                     refine_boundaries=bool(body.get("refine_boundaries", False)),
@@ -392,29 +395,22 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
             raise HTTPException(status_code=404)
         return {"run": run.public()}
 
-    @app.post(f"{api}/interrupt")
+    @app.post(f"{api}/runs/{{kind}}/{{run_id}}/interrupt")
     @guarded
-    def stop_active(request: Request, body: dict[str, Any] = Body(default={})):
-        owner = owner_of(request)
-        kind = str(body.get("kind") or "")
-        target_kinds = [kind] if kind in pages.runs else list(pages.runs)
-        for k in target_kinds:
-            active = pages.active_run(owner, k)
-            if active is not None:
-                family_map = {
-                    "tts": "audio_tts",
-                    "voice_design": "drama3_voice",
-                    "sfx": "drama3_sound",
-                    "transcribe": "dubbing_analyze",
-                    "align": "dubbing_words",
-                    "music_duck": "audio_music_duck",
-                }
-                msg = interrupt_active_run(
-                    request,
-                    active,
-                    family_map.get(active.kind, "audio_tts"),
-                    pages.services.interrupt,
-                    session=session_of(request),
-                )
-                return {"message": msg}
-        return {"message": "Nothing is running."}
+    def stop_run(request: Request, kind: str, run_id: str):
+        run = pages.get_run(owner_of(request), kind, run_id)
+        if run is None:
+            raise HTTPException(status_code=404)
+        if run.finished_at is not None:
+            return {"message": "This run has already finished."}
+        family = {
+            "tts": "audio_tts",
+            "voice_design": "drama3_voice",
+            "sfx": "drama3_sound",
+            "transcribe": "dubbing_analyze",
+            "align": "dubbing_words",
+            "music_duck": "audio_music_duck",
+        }[kind]
+        return {"message": interrupt_active_run(
+            request, run, family, pages.services.interrupt, session=session_of(request),
+        )}

@@ -28,7 +28,6 @@
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
       </button>
 
-      <button type="button" class="btn" id="btn-interrupt">Interrupt</button>
 
       <div id="primary-default">
         <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
@@ -90,8 +89,12 @@
   </section>
 
   <!-- Active Background Run Status Banner -->
-  <div id="status-default">
-    <p id="run-banner" class="status-banner" role="status" hidden></p>
+  <div>
+    <div id="audio-runs"></div>
+    <div id="song-run-banner" class="status-banner row between wrap gap-sm" hidden>
+      <span id="song-run-status" role="status"></span>
+      <button type="button" class="btn compact" id="btn-interrupt-song" hidden>Cancel song generation</button>
+    </div>
   </div>
 
   <!-- Main Two-Column Unified Studio Workarea -->
@@ -298,7 +301,6 @@
             </label>
           </div>
           <div class="compose-actions" id="primary-voice-design"></div>
-          <div class="compose-status" id="status-voice-design"></div>
         </section>
       </div>
 
@@ -485,7 +487,6 @@
               <button type="button" class="btn compact" id="btn-an-media">From Media</button>
               <button type="button" class="btn compact" id="btn-an-stage">Stage take</button>
             </div>
-            <input type="hidden" id="an-source-path">
           </div>
 
           <div class="stack tight" id="an-stems-box">
@@ -561,9 +562,9 @@
         <section class="card">
           <span class="eyebrow">Subtitles &amp; Handoff</span>
           <div class="grid-three">
-            <button type="button" class="btn compact" id="btn-export-srt">SRT</button>
-            <button type="button" class="btn compact" id="btn-export-vtt">WebVTT</button>
-            <button type="button" class="btn compact" id="btn-export-json">Word JSON</button>
+            <button type="button" class="btn compact" id="btn-export-srt" disabled>SRT</button>
+            <button type="button" class="btn compact" id="btn-export-vtt" disabled>WebVTT</button>
+            <button type="button" class="btn compact" id="btn-export-json" disabled>Word JSON</button>
           </div>
           <div class="grid-two">
             <button type="button" class="btn soft-btn compact" data-open-task="Dub">Open in Dubbing</button>
@@ -631,7 +632,6 @@
           <span class="small muted" id="tts-script-stats">0 characters</span>
           <div id="primary-tts"></div>
         </div>
-        <div class="compose-status" id="status-tts"></div>
       </div>
 
       <!-- MODE WORKSPACE 2: Voice Design Candidates & Saved Voices -->
@@ -695,7 +695,7 @@
           <span id="stage-empty-sub">Choose a voice, enter a script, then select Synthesize. Your takes will appear here.</span>
         </div>
 
-        <!-- Loaded Waveform + A/B Compare + Word-Sync Stage -->
+        <!-- Playback, A/B comparison, and word sync -->
         <div id="stage-loaded" class="h3-ak-stage" hidden>
           <div class="row between wrap">
             <div class="row gap-sm">
@@ -706,13 +706,13 @@
           </div>
 
           <audio id="stage-audio" controls preload="metadata" style="width:100%"></audio>
-          <div id="stage-wave" class="h3-ak-wave" title="Click anywhere on waveform to seek"></div>
           <div id="stage-word-sync" class="h3-ak-words"></div>
         </div>
 
         <!-- Session Takes Strip -->
         <div id="session-takes-wrap" class="stack tight" hidden>
           <div class="cards-grid compact-takes-grid" id="session-takes-grid"></div>
+          <button type="button" class="btn compact" id="btn-all-takes" aria-controls="session-takes-grid" aria-expanded="false" hidden></button>
         </div>
       </div>
 

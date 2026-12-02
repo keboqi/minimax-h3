@@ -8,6 +8,7 @@ with zero duplicated backend or player code.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import heapq
 from pathlib import Path
 import shutil
 import time
@@ -326,34 +327,31 @@ class AudioPageState(OwnerPageState):
             Path(runtime.outputs_dir),
             Path(runtime.output_dir),
         ]
-        seen: set[Path] = set()
-        found: list[tuple[float, Path]] = []
-        for folder in roots:
-            folder = folder.resolve()
-            if not folder.is_dir():
-                continue
-            try:
-                candidates = list(folder.rglob("*"))
-            except OSError:
-                continue
-            for file in candidates:
-                if not file.is_file() or file.suffix.lower() not in allowed_exts:
+        def matches():
+            seen: set[Path] = set()
+            for folder in dict.fromkeys(root.resolve() for root in roots):
+                if not folder.is_dir():
                     continue
-                resolved = file.resolve()
-                if resolved in seen or not resolved.is_relative_to(folder):
-                    continue
-                if needle and needle not in file.name.lower():
-                    continue
-                seen.add(resolved)
                 try:
-                    mtime = resolved.stat().st_mtime
+                    for file in folder.rglob("*"):
+                        if file.suffix.lower() not in allowed_exts or (needle and needle not in file.name.lower()):
+                            continue
+                        try:
+                            if not file.is_file():
+                                continue
+                            resolved = file.resolve()
+                            if resolved in seen or not resolved.is_relative_to(folder):
+                                continue
+                            mtime = resolved.stat().st_mtime
+                        except OSError:
+                            continue
+                        seen.add(resolved)
+                        yield mtime, resolved
                 except OSError:
                     continue
-                found.append((mtime, resolved))
 
-        found.sort(key=lambda pair: pair[0], reverse=True)
         items: list[dict[str, Any]] = []
-        for _mtime, path in found[:max_items]:
+        for _mtime, path in heapq.nlargest(max_items, matches(), key=lambda pair: pair[0]):
             suffix = path.suffix.lower()
             items.append({
                 "name": path.name,

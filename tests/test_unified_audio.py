@@ -288,6 +288,11 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
             self.assertIn("comfy_models", boot["drama3_serving"])
             self.assertIn("experts_choices", boot["drama3_serving"])
 
+            for kind in ("transcribe", "align"):
+                response = client.post(f"/audio/api/{kind}", json={"source_path": "missing.wav"})
+                self.assertEqual(response.status_code, 400)
+                self.assertNotIn(kind, client.get("/audio/api/boot").json()["runs"])
+
             sample_wav = runtime.output_dir / "sample_voice.wav"
             audio_pcm.write_wav(np.linspace(-0.2, 0.2, 24000, dtype=np.float32), 24000, sample_wav)
             shared_svg = runtime.output_dir / "imported.svg"
@@ -443,6 +448,38 @@ class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
                 ],
             }])
             self.assertIn("<00:00:01.550><c> locked</c>", vtt)
+
+    def test_cancel_targets_the_requested_owner_and_run(self):
+        from unittest.mock import Mock
+        from h3_ui.audio.run_routes import AudioRun, install_run_routes
+
+        with TemporaryDirectory() as tmp:
+            interrupt = Mock(return_value="Cancelled.")
+            state = AudioPageState(AudioPageServices(
+                root=lambda: Path(tmp), runtime=lambda: None, free_gpu=lambda: None,
+                interrupt=interrupt,
+            ))
+            app = FastAPI()
+            install_run_routes(app, state, "/audio/api")
+            client = TestClient(app)
+            old = AudioRun("owner", "tts")
+            old.finished_at = 1.0
+            active = AudioRun("owner", "tts")
+            active.job_id = "active-job"
+            state.runs["tts"].items.update({old.id: old, active.id: active})
+
+            def cancel(kind, run):
+                return client.post(f"/audio/api/runs/{kind}/{run.id}/interrupt")
+
+            with patch("h3_ui.audio.run_routes.owner_of", return_value="different-owner"):
+                self.assertEqual(cancel("tts", active).status_code, 404)
+            with patch("h3_ui.audio.run_routes.owner_of", return_value="owner"):
+                self.assertEqual(cancel("align", active).status_code, 404)
+                self.assertEqual(cancel("tts", old).status_code, 200)
+                interrupt.assert_not_called()
+                self.assertEqual(cancel("tts", active).json()["message"], "Cancelled.")
+                interrupt.assert_called_once()
+                self.assertEqual(interrupt.call_args.kwargs, {"family": "audio_tts", "job_id": "active-job"})
 
     def test_synthesize_single_speech_adapts_sampling_and_language_per_model(self):
         from h3_app.audio import tts as audio_tts

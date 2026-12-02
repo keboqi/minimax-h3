@@ -102,13 +102,11 @@
   let ttsVoiceGroupFilter = "All";
   let lastLibrarySyncAt = 0;
   let duckDepthDb = 6;
-  let analyzeView = "turns";
   let pendingAdapt = null;
   let previousTtsSnap = null;
 
   let activeSlot = "A";
   let unbindSync = null;
-  let unbindWave = null;
   const stageByMode = new Map();
 
   // Stem solo state for Transcribe results
@@ -116,10 +114,15 @@
   let activeStemSolo = "vocals";
 
   // Aligned lines & selected word for micro-timing nudges
-  let alignedLines = [];
-  let selectedWordRef = null; // {lineIdx, wordIdx}
-  let lastTranscriptExport = {srt: "", vtt: ""};
-  let lastAlignExport = {srt: "", vtt: "", json: ""};
+  let analysisClip = {path: "", name: ""};
+  const emptyAnalysis = () => ({lines: [], word: null, view: "text", exports: {}});
+  const analysis = {transcribe: emptyAnalysis(), align: emptyAnalysis()};
+  const analysisResult = () => analysis[activeMode];
+  const refreshExports = () => {
+    for (const ext of ["srt", "vtt", "json"]) {
+      $("btn-export-" + ext).disabled = !analysisResult()?.exports[ext];
+    }
+  };
   const analysisDrafts = {transcribe: "", align: ""};
 
   // Theme & iframe height sync ------------------------------------------------
@@ -183,9 +186,8 @@
     const loadedEl = $("stage-loaded");
     const audioEl = $("stage-audio");
     const empty = !url && !words?.length;
-    if (unbindWave) unbindWave();
     if (unbindSync) unbindSync();
-    unbindWave = unbindSync = null;
+    unbindSync = null;
     if (url) {
       if (audioEl.src !== new URL(url, location.href).href) audioEl.src = url;
     } else if (audioEl.hasAttribute("src")) {
@@ -212,14 +214,13 @@
       $("duck-speech-path").value = pathHint;
       $("duck-speech-label").textContent = title || pathHint.split(/[\\/]/).pop();
     }
-    $("stage-wave").hidden = !url;
-    if (url) unbindWave = AudioKit.bindWaveformBars($("stage-wave"), audioEl, title + label);
     unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, words, {
       selectedIndex: selectedWordIndex,
       onWordClick: (_w, flatIdx) => selectWordByFlatIndex(flatIdx),
     });
   };
 
+  let showAllTakes = false;
   const renderSessionTakes = () => {
     const takes = allDisplayTakes();
     const {a, b} = currentStageSlots();
@@ -264,7 +265,12 @@
       return;
     }
     wrap.hidden = false;
-    grid.replaceChildren(...takes.slice(0, 6).map((tk) => {
+    const visible = takes.filter((take, index) => showAllTakes || index < 6 || take.id === a?.id || take.id === b?.id);
+    const more = $("btn-all-takes");
+    more.hidden = takes.length <= 6 || (!showAllTakes && visible.length === takes.length);
+    more.textContent = showAllTakes ? "Show fewer takes" : "Show all " + takes.length + " takes";
+    more.setAttribute("aria-expanded", String(showAllTakes));
+    grid.replaceChildren(...visible.map((tk) => {
       const isA = a && tk.id === a.id;
       const isB = b && tk.id === b.id;
       return h("div", {class: `take-card${isA ? " is-slot-a" : ""}`},
@@ -840,16 +846,27 @@
   };
 
   const setAnalyzeClip = ({name, path, url}) => {
-    $("an-source-path").value = path || "";
     const display = name || (path ? path.split(/[\\/]/).pop() : "No clip selected");
+    if (path !== analysisClip.path) {
+      analysisClip = {path, name: display};
+      for (const mode of ["transcribe", "align"]) {
+        analysis[mode] = emptyAnalysis();
+        setStageAudio(url || "", "Source clip", [], {title: display, pathHint: path, mode});
+      }
+      analysisDrafts.transcribe = "";
+      if (activeMode === "transcribe") $("an-transcript-box").value = "";
+      transcribeStems = {vocals: "", background: "", full: url ? {url, path} : ""};
+      activeStemSolo = "full";
+      $("stem-solo-seg").hidden = true;
+      if (analysisResult()) {
+        renderAnalyzeTurns();
+        refreshWordInspector();
+      }
+      refreshExports();
+    }
     $("an-source-label").textContent = display;
     $("an-source-hint").textContent = path ? "Ready for transcription & word alignment" : "Upload, pick from Media, or use your active stage take";
     $("btn-an-clear").hidden = !path;
-    if (url) {
-      transcribeStems = {vocals: "", background: "", full: {url, path}};
-      $("stem-solo-seg").hidden = true;
-      setStageAudio(url, "Source clip", [], {title: display, pathHint: path});
-    }
   };
 
   // Native Song & Music Integration (/song/api + Stable Audio 3) --------------
@@ -868,10 +885,18 @@
     if (Object.values(songRuns).some((r) => r?.active)) pollSongRuns();
   };
 
+  const refreshSongRun = () => {
+    const run = songRuns.generate?.active ? songRuns.generate : songRuns.write;
+    $("song-run-banner").hidden = !run?.active;
+    $("song-run-status").textContent = run?.active ? "Song & Music · " + (run.status || "Working…") : "";
+    $("btn-interrupt-song").hidden = !songRuns.generate?.active;
+  };
+
   const pollSongRuns = async () => {
     if (songPolling || !songBoot) return;
     songPolling = true;
-    const banner = $("run-banner");
+    const banner = $("song-run-banner");
+    refreshSongRun();
     try {
       while (true) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -880,11 +905,8 @@
         applySongAnswer(ans, writer?.active && !ans.runs?.write?.active && !ans.runs?.write?.suggestion
           ? songWriterDraftKey : undefined);
         const activeRun = Object.values(songRuns).find((r) => r?.active);
-        if (activeRun) {
-          banner.hidden = false;
-          banner.textContent = activeRun.status || "Working…";
-        } else {
-          banner.hidden = true;
+        refreshSongRun();
+        if (!activeRun) {
           const {a} = currentStageSlots();
           if (a && activeMode === "music") {
             setStageAudio(a.audio_url, a.meta, [], {title: a.title, pathHint: a.audio_path});
@@ -1091,17 +1113,21 @@
     getActiveMode: () => activeMode,
     switchMode: (...a) => switchMode(...a),
     renderVoices,
-    getAlignedLines: () => alignedLines,
-    setAlignedLines: (v) => { alignedLines = v; },
-    getSelectedWordRef: () => selectedWordRef,
-    setSelectedWordRef: (v) => { selectedWordRef = v; },
-    getAnalyzeView: () => analyzeView,
-    setAnalyzeView: (v) => { analyzeView = v; },
+    getAlignedLines: () => analysisResult()?.lines || [],
+    setAlignedLines: (lines) => { analysisResult().lines = lines; },
+    getSelectedWordRef: () => analysisResult()?.word,
+    setSelectedWordRef: (word) => { if (analysisResult()) analysisResult().word = word; },
+    getAnalyzeView: () => analysisResult()?.view || "text",
+    setAnalyzeView: (view) => { analysisResult().view = view; },
+    getResult: analysisResult,
+    getSourcePath: () => analysisClip.path,
     setExports: (formatted) => {
-      lastAlignExport = {srt: formatted.srt || "", vtt: formatted.vtt || "", json: formatted.json || ""};
-      lastTranscriptExport = {srt: formatted.srt || "", vtt: formatted.vtt || ""};
+      analysisResult().exports = formatted;
+      refreshExports();
     },
     rebindSyncStrip: (flatWords, flatIdx, onSelect) => {
+      const stage = stageByMode.get(activeMode);
+      if (stage) Object.assign(stage, {words: flatWords, selectedWordIndex: flatIdx});
       const audioEl = $("stage-audio");
       if (unbindSync) unbindSync();
       unbindSync = AudioKit.bindWordSyncStrip($("stage-word-sync"), audioEl, flatWords, {
@@ -1128,7 +1154,6 @@
     const primaryTarget = $(`primary-${actionLocation}`);
     if (primary.parentElement !== primaryTarget) {
       primaryTarget.append(primary);
-      $(`status-${actionLocation}`).append($("run-banner"));
     }
 
     const isAnalyze = activeMode === "transcribe" || activeMode === "align";
@@ -1154,7 +1179,7 @@
 
     if (isAnalyze) {
       $("an-transcript-box").value = analysisDrafts[activeMode];
-      if (activeMode === "align" && !alignedLines.length) analyzeView = "text";
+      refreshExports();
       renderAnalyzeTurns();
       refreshWordInspector();
     }
@@ -1187,37 +1212,62 @@
   };
 
   // Run Polling & Primary Execution -------------------------------------------
-  let bannerHideTimer = null;
-
+  const runLabels = {
+    tts: "speech synthesis", voice_design: "voice design", sfx: "Stable Audio generation",
+    music_duck: "dialogue mix", transcribe: "transcription", align: "word alignment",
+  };
+  const activeAudioRuns = new Map();
   const pollRun = async (kind, runId, onDone) => {
-    const banner = $("run-banner");
-    clearTimeout(bannerHideTimer);
-    banner.classList.remove("is-error");
-    banner.hidden = false;
-    while (true) {
-      const {run} = await api.request("GET", `/runs/${kind}/${runId}`);
-      banner.textContent = run.status || "Working…";
-      if (!run.active) {
-        if (run.error) {
-          banner.classList.add("is-error");
-          banner.textContent = `Stopped: ${run.error}`;
-          bannerHideTimer = setTimeout(() => {
-            banner.hidden = true;
-            banner.classList.remove("is-error");
-          }, 8000);
-          throw new Error(run.error);
+    const endpoint = "/runs/" + kind + "/" + runId;
+    const label = runLabels[kind];
+    const status = h("span", {role: "status", text: "Queued · " + label});
+    const cancel = h("button", {
+      type: "button", class: "btn compact", text: "Cancel " + label,
+      onclick: guard(async () => {
+        cancel.disabled = true;
+        try {
+          toast((await api.post(endpoint + "/interrupt")).message);
+        } finally {
+          cancel.disabled = false;
         }
-        banner.textContent = run.status || "Done.";
-        bannerHideTimer = setTimeout(() => { banner.hidden = true; }, 3200);
-        if (onDone && run.payload) onDone(run.payload);
-        return;
+      }),
+    });
+    const row = h("div", {class: "status-banner row between wrap gap-sm"}, status, cancel);
+    $("audio-runs").append(row);
+    activeAudioRuns.set(kind, runId);
+    try {
+      let failures = 0;
+      while (true) {
+        let run;
+        try {
+          ({run} = await api.request("GET", endpoint));
+          failures = 0;
+        } catch (error) {
+          if (++failures >= 3) throw error;
+          status.textContent = "Reconnecting · " + label;
+        }
+        if (run) {
+          const message = label[0].toUpperCase() + label.slice(1) + " · " + (run.error || run.status || "Working…");
+          if (!run.active) {
+            if (run.error) throw new Error(message);
+            if (run.payload) await onDone?.(run.payload);
+            toast(message);
+            return;
+          }
+          if (status.textContent !== message) status.textContent = message;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-      await new Promise((r) => setTimeout(r, 1000));
+    } finally {
+      row.remove();
+      if (activeAudioRuns.get(kind) === runId) activeAudioRuns.delete(kind);
     }
   };
 
   const runPrimary = guard(async () => {
     const runMode = activeMode;
+    const kind = runMode === "music" && (smEngineOverride === "stable_audio" || !songBoot) ? "sfx" : runMode;
+    if (activeAudioRuns.has(kind)) return;
     if (activeMode === "tts") {
       const eng = boot.state.tts.engine || "breeze_tts2";
       const isQwen = eng === "qwen3_tts";
@@ -1395,7 +1445,8 @@
         )));
       });
     } else if (activeMode === "transcribe") {
-      const srcPath = $("an-source-path").value.trim();
+      const clip = analysisClip;
+      const srcPath = clip.path;
       if (!srcPath) return toast("Choose or upload an audio or video clip first.", true);
       const {run} = await api.post("/transcribe", {
         source_path: srcPath,
@@ -1404,52 +1455,49 @@
         stem_separation: boot.state.transcribe.stem_separation,
         align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
       });
-      await pollRun("transcribe", run.id, (res) => {
-        analysisDrafts.transcribe = res.text || "";
-        if (activeMode === "transcribe") $("an-transcript-box").value = analysisDrafts.transcribe;
-        alignedLines = Array.isArray(res.segments) ? res.segments : [];
-        selectedWordRef = null;
-        analyzeView = alignedLines.length ? "turns" : "text";
-        lastTranscriptExport = {srt: res.srt || "", vtt: res.vtt || ""};
-        transcribeStems = {
-          vocals: res.vocals_url && {url: res.vocals_url, path: res.vocals_path},
-          background: res.background_url && {url: res.background_url, path: res.background_path},
-          full: {url: res.source_url, path: res.source_path},
-        };
-        activeStemSolo = res.vocals_url ? "vocals" : "full";
-        if (activeMode === "transcribe") refreshStemSoloBar();
-        const playUrl = res.vocals_url || res.source_url || "";
-        setStageAudio(playUrl, `${res.engine} · ${res.language || "detected"}`, res.words || [], {
-          title: $("an-source-label").textContent || "Transcribed Clip",
-          pathHint: transcribeStems[activeStemSolo].path,
-          mode: runMode,
-        });
-        renderAnalyzeTurns();
-      });
+      await pollRun("transcribe", run.id, (res) => applyAnalysis("transcribe", clip, res));
     } else if (activeMode === "align") {
-      const srcPath = $("an-source-path").value.trim();
+      const clip = analysisClip;
+      const srcPath = clip.path;
       if (!srcPath) return toast("Choose or upload an audio clip first.", true);
       const {run} = await api.post("/align", {
         source_path: srcPath,
         transcript: $("an-transcript-box").value,
         refine_boundaries: $("al-refine").checked,
       });
-      await pollRun("align", run.id, (res) => {
-        alignedLines = Array.isArray(res.lines) ? res.lines : [];
-        selectedWordRef = alignedLines[0]?.words?.length ? {lineIdx: 0, wordIdx: 0} : null;
-        analyzeView = alignedLines.length ? "turns" : "text";
-        lastAlignExport = {srt: res.srt || "", vtt: res.vtt || "", json: res.json || ""};
-        setStageAudio(res.source_url || "", `Aligned ${res.words?.length || 0} words (${res.duration_seconds}s)`, res.words || [], {
-          title: $("an-source-label").textContent || "Aligned Clip",
-          pathHint: res.source_path,
-          selectedWordIndex: selectedWordRef ? 0 : -1,
-          mode: runMode,
-        });
-        refreshWordInspector();
-        renderAnalyzeTurns();
-      });
+      await pollRun("align", run.id, (res) => applyAnalysis("align", clip, res));
     }
   });
+
+  const applyAnalysis = (mode, clip, result) => {
+    if (clip !== analysisClip) return;
+    const isTranscript = mode === "transcribe";
+    const lines = (isTranscript ? result.segments : result.lines) || [];
+    const word = !isTranscript && lines[0]?.words?.length ? {lineIdx: 0, wordIdx: 0} : null;
+    analysis[mode] = {lines, word, view: lines.length ? "turns" : "text", exports: result};
+    if (isTranscript) {
+      analysisDrafts.transcribe = result.text || "";
+      if (activeMode === mode) $("an-transcript-box").value = analysisDrafts.transcribe;
+      transcribeStems = {
+        vocals: result.vocals_url && {url: result.vocals_url, path: result.vocals_path},
+        background: result.background_url && {url: result.background_url, path: result.background_path},
+        full: {url: result.source_url, path: result.source_path},
+      };
+      activeStemSolo = result.vocals_url ? "vocals" : "full";
+      if (activeMode === mode) refreshStemSoloBar();
+    }
+    const playback = isTranscript ? transcribeStems[activeStemSolo] : {url: result.source_url, path: result.source_path};
+    const label = isTranscript ? result.engine + " · " + (result.language || "detected")
+      : "Aligned " + (result.words?.length || 0) + " words (" + result.duration_seconds + "s)";
+    setStageAudio(playback.url || "", label, result.words || [], {
+      title: clip.name, pathHint: playback.path, selectedWordIndex: word ? 0 : -1, mode,
+    });
+    if (activeMode === mode) {
+      refreshExports();
+      refreshWordInspector();
+      renderAnalyzeTurns();
+    }
+  };
 
   const refreshStemSoloBar = () => {
     const bar = $("stem-solo-seg");
@@ -1934,7 +1982,7 @@
     }));
     let mixing = false;
     $("btn-duck-mix").addEventListener("click", guard(async () => {
-      if (mixing) return;
+      if (mixing || activeAudioRuns.has("music_duck")) return;
       mixing = true;
       $("btn-duck-mix").disabled = true;
       try {
@@ -2077,15 +2125,14 @@
       switchMode("music");
     });
 
-    $("btn-export-srt").addEventListener("click", () => {
-      downloadText("captions.srt", activeMode === "align" ? (lastAlignExport.srt || lastTranscriptExport.srt) : (lastTranscriptExport.srt || lastAlignExport.srt));
-    });
-    $("btn-export-vtt").addEventListener("click", () => {
-      downloadText("captions.vtt", activeMode === "align" ? (lastAlignExport.vtt || lastTranscriptExport.vtt) : (lastTranscriptExport.vtt || lastAlignExport.vtt));
-    });
-    $("btn-export-json").addEventListener("click", () => {
-      downloadText("aligned_words.json", lastAlignExport.json, "application/json");
-    });
+    for (const ext of ["srt", "vtt", "json"]) {
+      $("btn-export-" + ext).addEventListener("click", () => {
+        const content = analysisResult()?.exports[ext];
+        if (!content) return;
+        const name = analysisClip.name.replace(/\.[^.]+$/, "") || "clip";
+        downloadText(name + "." + ext, content, ext === "json" ? "application/json" : undefined);
+      });
+    }
 
     // Global Run, Interrupt, Cross-Workspace Links & Ctrl+Enter
     renderVoices(boot.voices, boot.voice_groups);
@@ -2098,21 +2145,17 @@
       if (!document.hidden) refreshSharedLibrary();
     });
 
+    $("btn-all-takes").addEventListener("click", () => {
+      showAllTakes = !showAllTakes;
+      renderSessionTakes();
+    });
     $("btn-primary").addEventListener("click", runPrimary);
-    $("btn-interrupt").addEventListener("click", guard(async () => {
-      if (activeMode === "music" && mixing) {
-        toast((await api.post("/interrupt", {kind: "music_duck"})).message);
-        return;
-      }
-      if (activeMode === "music" && songBoot && smEngineOverride !== "stable_audio") {
-        const ans = await songApi.post("/interrupt");
-        if (ans.message) toast(ans.message);
-        applySongAnswer(ans);
-        return;
-      }
-      const kind = activeMode === "music" ? "sfx" : activeMode;
-      const res = await api.post("/interrupt", {kind});
-      toast(res.message);
+    $("btn-interrupt-song").addEventListener("click", guard(async () => {
+      const run = songRuns.generate;
+      if (!run?.active) return;
+      const ans = await songApi.post("/interrupt", {run_id: run.id});
+      if (ans.message) toast(ans.message);
+      applySongAnswer(ans);
     }));
 
     document.querySelectorAll("[data-open-task]").forEach((btn) => {
@@ -2131,6 +2174,25 @@
 
     const initialHash = location.hash.replace(/^#/, "");
     switchMode(initialHash || boot.state.mode || "tts", false);
+    if (Object.values(songRuns).some((run) => run?.active)) pollSongRuns();
+    for (const run of Object.values(boot.runs || {})) {
+      if (!run.active) continue;
+      const initialClip = analysisClip;
+      guard(() => pollRun(run.kind, run.id, async (result) => {
+        if (run.kind in analysis) {
+          if (analysisClip === initialClip && !initialClip.path) {
+            setAnalyzeClip({path: result.source_path, url: result.source_url});
+          }
+          if (analysisClip.path === result.source_path) applyAnalysis(run.kind, analysisClip, result);
+          return;
+        }
+        const latest = await api.request("GET", "/boot");
+        boot.state.recent_takes = latest.state.recent_takes;
+        boot.state.ui.take_a = latest.state.ui.take_a;
+        if (!stageByMode.get(activeMode)?.url) switchMode(activeMode, false);
+        else renderSessionTakes();
+      }))();
+    }
   });
 
   init();

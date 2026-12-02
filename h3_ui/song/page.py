@@ -784,11 +784,13 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
 
     @app.post(f"{API}/interrupt", include_in_schema=False)
     @guarded
-    def stop(request: Request):
+    def stop(request: Request, body: dict[str, Any] = Body(default={})):
         owner = owner_of(request)
         with pages.lock:
             engine = pages.load(owner)["engine"]
         run = runs[GENERATE].active(owner, TAKE_KEY)
+        if "run_id" in body and (run is None or run.id != body["run_id"]):
+            return {"message": "This run has already finished.", "runs": run_payloads(owner, engine)}
         message = interrupt_active_run(
             request, run, run.engine if run else engine, services.interrupt,
             starting="The take is still starting. Try again in a moment.",

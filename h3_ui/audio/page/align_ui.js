@@ -7,7 +7,7 @@
       getAlignedLines, setAlignedLines,
       getSelectedWordRef, setSelectedWordRef,
       getAnalyzeView, setAnalyzeView,
-      setExports, rebindSyncStrip,
+      setExports, rebindSyncStrip, getResult, getSourcePath,
     } = ctx;
 
     const flattenAlignedWords = () => {
@@ -55,9 +55,12 @@
       minusS.disabled = plusS.disabled = minusE.disabled = plusE.disabled = false;
     };
 
+    let formatting = false;
     const nudgeSelectedWord = guard(async (field, deltaSec) => {
+      if (formatting) return;
+      const result = getResult();
       const selectedWordRef = getSelectedWordRef();
-      const alignedLines = getAlignedLines();
+      const alignedLines = structuredClone(getAlignedLines());
       if (!selectedWordRef) return;
       const line = alignedLines[selectedWordRef.lineIdx];
       const word = line?.words?.[selectedWordRef.wordIdx];
@@ -68,14 +71,22 @@
       } else {
         word.end = Math.max(Number(word.start || 0) + 0.02, Number((Number(word.end || 0) + deltaSec).toFixed(3)));
       }
-      const formatted = await api.post("/align/format", {lines: alignedLines});
+      formatting = true;
+      let formatted;
+      try {
+        formatted = await api.post("/align/format", {lines: alignedLines});
+      } finally {
+        formatting = false;
+      }
+      if (getResult() !== result) return;
       setAlignedLines(formatted.lines || alignedLines);
       setExports(formatted);
       refreshWordInspector();
       renderAnalyzeTurns();
       const flatWords = flattenAlignedWords();
+      const selected = getSelectedWordRef();
       const flatIdx = flatWords.findIndex(
-        (item) => item.lineIdx === selectedWordRef.lineIdx && item.wordIdx === selectedWordRef.wordIdx,
+        (item) => item.lineIdx === selected?.lineIdx && item.wordIdx === selected?.wordIdx,
       );
       rebindSyncStrip(flatWords, flatIdx, selectWordByFlatIndex);
     });
@@ -121,7 +132,7 @@
               h("span", {class: `speaker-pill${lineIdx % 2 === 1 ? " alt" : ""}`, text: speakerName}),
               h("span", {class: "mono small muted", text: `${startSec.toFixed(2)}s → ${endSec.toFixed(2)}s`}),
             ),
-            $("an-source-path").value && endSec - startSec >= 0.5 ? h("button", {
+            getSourcePath() && endSec - startSec >= 0.5 ? h("button", {
               type: "button",
               class: "btn compact",
               text: "Save as Voice",
@@ -129,7 +140,7 @@
                 const boot = getBoot();
                 const saved = await api.post("/voices/save", {
                   name: `${speakerName} (${startSec.toFixed(0)}s)`,
-                  audio_path: $("an-source-path").value,
+                  audio_path: getSourcePath(),
                   start: startSec,
                   end: endSec,
                   transcript: ln.text || words.map((w) => w.text).join(" "),
