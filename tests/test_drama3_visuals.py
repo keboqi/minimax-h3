@@ -660,6 +660,46 @@ class IllustratedMixTests(unittest.TestCase):
             red, green, blue = pixels[-3:]
             self.assertGreater(blue, max(red, green) + 60)
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_effect_export_can_stop_after_the_last_frame_batch(self):
+        from h3_app.drama3.visuals import EXPORT_STOPPED
+        from h3_app.jobs import JobCancelled
+        from h3_app.media_tools import probe_video_metadata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            audio = folder / "mix.wav"
+            with wave.open(str(audio), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(bytes(32000))
+            exhausted = False
+
+            def batches(work):
+                nonlocal exhausted
+                jpeg = work / "frame.jpg"
+                Image.new("RGB", (64, 48), "red").save(jpeg)
+                jpeg.write_bytes(jpeg.read_bytes() * FPS)
+                yield jpeg, FPS
+                exhausted = True
+
+            video = render_video(audio, [], [], folder, frame_batches=batches)
+            self.assertEqual(probe_video_metadata(video).frame_count, FPS)
+            exhausted = False
+            checks_after_capture = 0
+
+            def stopped():
+                nonlocal checks_after_capture
+                checks_after_capture += int(exhausted)
+                return checks_after_capture >= 2
+
+            token = EXPORT_STOPPED.set(stopped)
+            try:
+                with self.assertRaises(JobCancelled):
+                    render_video(audio, [], [], folder, frame_batches=batches)
+            finally:
+                EXPORT_STOPPED.reset(token)
+            self.assertEqual(list(folder.glob("*.mp4")), [video])
+
     def test_prompts_and_presets_encode_depth_aware_shot_design(self):
         from h3_app.drama3 import effect_enhancement
         from h3_app.drama3.visual_plan import full_plan_prompt

@@ -438,12 +438,29 @@ def speech_duck_gain(speech: np.ndarray, rate: int, *, depth_db: float = DUCK_DE
     samples = np.asarray(speech, dtype=np.float32).reshape(-1)
     if samples.size == 0 or rate <= 0:
         return np.ones(samples.size, dtype=np.float32)
+    centers, gains = speech_duck_curve(samples, rate, samples.size,
+                                       depth_db=depth_db, attack=attack, release=release, hold=hold)
+    return np.interp(np.arange(samples.size), centers, gains).astype(np.float32)
+
+
+def speech_duck_curve(samples: np.ndarray, rate: int, sample_count: int, *,
+                      depth_db: float = DUCK_DEPTH_DB, attack: float = DUCK_ATTACK_SECONDS,
+                      release: float = DUCK_RELEASE_SECONDS, hold: float = DUCK_HOLD_SECONDS,
+                      speech_gain: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Return gain control points, treating samples beyond the speech track as silence."""
     frame = max(1, int(rate * DUCK_FRAME_SECONDS))
-    count = -(-samples.size // frame)
-    padded = np.zeros(count * frame, dtype=np.float64)
-    padded[: samples.size] = samples
-    rms = np.sqrt(np.mean(padded.reshape(count, frame) ** 2, axis=1))
-    speaking = 20.0 * np.log10(np.maximum(rms, 1e-10)) > SILENCE_DBFS
+    count = -(-sample_count // frame)
+    speaking = np.zeros(count, dtype=bool)
+    samples = samples[:sample_count]
+    step = frame * 100
+    for start in range(0, samples.size, step):
+        block = samples[start:start + step]
+        frames = -(-block.size // frame)
+        padded = np.zeros(frames * frame, dtype=np.float64)
+        padded[:block.size] = block
+        rms = np.sqrt(np.mean(padded.reshape(frames, frame) ** 2, axis=1)) * speech_gain
+        first = start // frame
+        speaking[first:first + frames] = 20.0 * np.log10(np.maximum(rms, 1e-10)) > SILENCE_DBFS
     held = int(round(hold / DUCK_FRAME_SECONDS))
     if held > 0 and speaking.any():
         # Frames since speech was last heard; within the hold they still count as speaking.
@@ -459,8 +476,7 @@ def speech_duck_gain(speech: np.ndarray, rate: int, *, depth_db: float = DUCK_DE
         target = floor if active else 1.0
         gain = target + (gain - target) * (down if target < gain else up)
         gains[index] = gain
-    centers = (np.arange(count) + 0.5) * frame
-    return np.interp(np.arange(samples.size), centers, gains).astype(np.float32)
+    return (np.arange(count) + 0.5) * frame, gains
 
 
 # Loudness of the finished mix (ITU-R BS.1770). A mono file plays on both speakers,

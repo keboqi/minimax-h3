@@ -2232,12 +2232,21 @@ class DubRenderTests(Workspace):
                 self.assertFalse((folder / "alignment.json").exists())
 
     def test_unseparated_player_switches_between_the_mix_and_the_original(self):
+        from h3_app.audio.serving.config import BACKEND_SGLANG_OMNI, BreezeServingSettings
+        from h3_requirements import BREEZE_TTS2_HF_REPO
         from h3_ui.dubbing.player import player_html
 
         session = self.analyze(self.make_video(), separate=False)
-        with patch.object(pipeline, "_synthesize", side_effect=self.fake_synthesize):
-            result = list(pipeline.dub(pipeline.DubRequest(session.id), runtime=self.runtime,
+        def synthesize(*args, **kwargs):
+            yield from self.fake_synthesize(*args, **kwargs)
+            return BreezeServingSettings(backend=BACKEND_SGLANG_OMNI)
+
+        with patch.object(pipeline, "_synthesize", side_effect=synthesize):
+            result = list(pipeline.dub(pipeline.DubRequest(session.id, tts_engine="breeze_tts2"), runtime=self.runtime,
                                        free_gpu=lambda: None))[-1]
+        settings = pipeline.read_snapshot(result.audio)["settings"]
+        self.assertEqual(settings["drama3_backend"], "SGLang-Omni")
+        self.assertEqual(settings["drama3_model"], BREEZE_TTS2_HF_REPO)
         self.assertIsNone(result.player.music)
         self.assertEqual(result.player.dub, result.audio)
         self.assertTrue(result.player.original.is_file())

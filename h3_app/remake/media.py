@@ -111,10 +111,17 @@ def join_windows(pieces: Sequence[dict[str, Any]], audio_source: str | Path, *, 
     """
     arguments: list[str] = []
     chains = []
-    for index, piece in enumerate(pieces):
+    colors = [probe_video_color(piece["path"]) for piece in pieces]
+    reference = next((index for index, piece in enumerate(pieces) if piece.get("current")), 0)
+    width, height = colors[reference].get("width"), colors[reference].get("height")
+    resize = width and height and any((color.get("width"), color.get("height")) != (width, height)
+                                      for color in colors)
+    for index, (piece, color) in enumerate(zip(pieces, colors)):
         arguments += ["-i", str(piece["path"])]
         first = int(piece["first"])
-        norm = bt709_normalize_filter(**probe_video_color(piece["path"]))
+        norm = bt709_normalize_filter(**color, target_size=f"{width}:{height}" if resize else "iw:ih")
+        if resize:
+            norm += ",setsar=1"
         chains.append(
             f"[{index}:v]trim=start_frame={first}:end_frame={first + int(piece['frames'])},"
             f"setpts=PTS-STARTPTS,fps={FPS},{norm},settb=AVTB[v{index}]"

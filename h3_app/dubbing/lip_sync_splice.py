@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from fractions import Fraction
-import math
 from pathlib import Path
 import subprocess
 import threading
@@ -89,7 +88,7 @@ def _build_splice_filter_graph(
     fps_str = f"{rate.numerator}/{rate.denominator}"
     time_base = f"{rate.denominator}/{rate.numerator}"
     # Cover rounding at the splice boundary, including a one-frame patch downsampled below 24 fps.
-    patch_padding = max(1, math.ceil(FPS / rate))
+    width, height = meta.display_size
 
     ordered = sorted(rendered_windows, key=lambda item: item[0].start)
     inputs = ["-i", str(dub)]
@@ -127,9 +126,9 @@ def _build_splice_filter_graph(
         patch_end = patch_offset + win_end - win_start
         filter_parts.append(
             f"[{input_idx}:v]trim=end_frame={window.source_frames},setpts=PTS-STARTPTS,"
-            f"tpad=stop_mode=clone:stop={patch_padding},fps={fps_str}:start_time=0,"
+            f"fps={fps_str}:start_time=0,tpad=stop_mode=clone:stop=1,"
             f"trim=start_frame={patch_offset}:end_frame={patch_end},setpts=PTS-STARTPTS,"
-            f"scale={meta.width}:{meta.height}:flags=lanczos,format=yuv420p[{label}]"
+            f"scale={width}:{height}:flags=lanczos,format=yuv420p[{label}]"
         )
         concat_labels.append(f"[{label}]")
         cursor = win_end
@@ -203,13 +202,12 @@ def assemble_lip_sync_video(
         raise H3Error("No rendered lip-sync windows to assemble.")
     from . import lip_sync as _ls
     meta = _ls.probe_video_metadata(dub)
-    width, height = int(meta.width), int(meta.height)
+    width, height = meta.display_size
     if width <= 0 or height <= 0:
         raise H3Error("Could not determine video dimensions for lip-sync assembly.")
     rate = Fraction(meta.fps).limit_denominator(100000)
     fps_str = f"{rate.numerator}/{rate.denominator}"
     total_frames = max(1, round(meta.duration * rate))
-    patch_padding = max(1, math.ceil(FPS / rate))
 
     ordered = sorted(rendered_windows, key=lambda item: item[0].start)
     spans: list[tuple[int, int, int, int, LipSyncWindow, Path]] = []
@@ -240,11 +238,11 @@ def assemble_lip_sync_video(
     pending = destination.with_suffix(destination.suffix + ".partial")
 
     src_cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror",
         "-i", str(dub),
         "-an", "-sn",
-        "-vf", f"fps={fps_str}:start_time=0,format={raw_fmt}",
-        "-frames:v", str(total_frames),
+        "-vf", f"fps={fps_str}:start_time=0,scale={width}:{height},format={raw_fmt}",
+        "-frames:v", str(total_frames), "-fps_mode", "passthrough",
         "-f", "rawvideo", "-pix_fmt", raw_fmt, "pipe:1",
     ]
     enc_cmd = [
@@ -255,6 +253,7 @@ def assemble_lip_sync_video(
         "-map", "1:a?",
         "-map", "1:s?",
         *video_args,
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-r", fps_str,
         "-pix_fmt", "yuv420p",
         "-c:a", "copy",
@@ -283,7 +282,6 @@ def assemble_lip_sync_video(
         enc_err, enc_drain = _start_stderr_drain(enc_proc)
 
         span_idx = 0
-        last_src_frame = b"\x00" * frame_bytes
         for frame_idx in range(total_frames):
             if (frame_idx & 7) == 0:
                 _ls.check_cancelled()
@@ -291,10 +289,14 @@ def assemble_lip_sync_video(
                     raise subprocess.TimeoutExpired(enc_cmd, timeout)
 
             raw_src = _read_exact(src_proc.stdout, frame_bytes)
-            if len(raw_src) == frame_bytes:
-                last_src_frame = raw_src
-            else:
-                raw_src = last_src_frame
+            if len(raw_src) != frame_bytes:
+                if src_proc.wait(timeout=max(0, deadline - time.monotonic())) or raw_src or not frame_idx:
+                    src_drain.join(timeout=1)
+                    detail = src_err.decode("utf-8", errors="replace").strip()
+                    raise H3Error(f"Could not decode the dubbed source video: {detail or 'unexpected end of video'}")
+                if span_idx < len(spans):
+                    raise H3Error("A lip-sync window extends past the end of the source video.")
+                break
 
             while span_idx < len(spans) and frame_idx >= spans[span_idx][1]:
                 _close_proc(win_proc)
@@ -308,17 +310,18 @@ def assemble_lip_sync_video(
             if span_idx < len(spans) and spans[span_idx][0] <= frame_idx < spans[span_idx][1]:
                 win_start, win_end, patch_offset, patch_end, window, rendered_path = spans[span_idx]
                 if win_proc is None:
+                    # Original and window boundaries can round a frame apart at the output rate.
                     vf = (
                         f"trim=end_frame={window.source_frames},setpts=PTS-STARTPTS,"
-                        f"tpad=stop_mode=clone:stop={patch_padding},fps={fps_str}:start_time=0,"
+                        f"fps={fps_str}:start_time=0,tpad=stop_mode=clone:stop=1,"
                         f"trim=start_frame={patch_offset}:end_frame={patch_end},setpts=PTS-STARTPTS,"
                         f"scale={width}:{height}:flags=lanczos,format={raw_fmt}"
                     )
                     win_cmd = [
-                        "ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror",
                         "-i", str(rendered_path), "-an", "-sn",
                         "-vf", vf,
-                        "-frames:v", str(win_end - win_start),
+                        "-frames:v", str(win_end - win_start), "-fps_mode", "passthrough",
                         "-f", "rawvideo", "-pix_fmt", raw_fmt, "pipe:1",
                     ]
                     win_proc = subprocess.Popen(
@@ -327,9 +330,17 @@ def assemble_lip_sync_video(
                     win_err, win_drain = _start_stderr_drain(win_proc)
 
                 raw_win = _read_exact(win_proc.stdout, frame_bytes)
-                if len(raw_win) == frame_bytes:
-                    out_frame = raw_win
+                if len(raw_win) != frame_bytes:
+                    win_drain.join(timeout=1)
+                    detail = win_err.decode("utf-8", errors="replace").strip()
+                    raise H3Error(f"Could not decode all frames from lip-sync window {rendered_path.name}: "
+                                  f"{detail or 'unexpected end of video'}")
+                out_frame = raw_win
                 if frame_idx + 1 >= win_end:
+                    if win_proc.wait(timeout=max(0, deadline - time.monotonic())):
+                        win_drain.join(timeout=1)
+                        detail = win_err.decode("utf-8", errors="replace").strip()
+                        raise H3Error(f"Could not decode lip-sync window {rendered_path.name}: {detail}")
                     _close_proc(win_proc)
                     if win_drain is not None:
                         win_drain.join(timeout=1)
@@ -347,6 +358,7 @@ def assemble_lip_sync_video(
 
         enc_proc.stdin.close()
         enc_proc.stdin = None
+        src_proc.wait(timeout=max(0, deadline - time.monotonic()))
         while enc_proc.poll() is None:
             _ls.check_cancelled()
             if time.monotonic() >= deadline:
@@ -358,7 +370,7 @@ def assemble_lip_sync_video(
         if enc_drain is not None:
             enc_drain.join(timeout=2)
 
-        if enc_proc.returncode != 0 or not pending.is_file():
+        if enc_proc.returncode != 0 or src_proc.returncode or not pending.is_file():
             detail = (
                 enc_err.decode("utf-8", errors="replace").strip()
                 or src_err.decode("utf-8", errors="replace").strip()

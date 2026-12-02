@@ -18,3 +18,10 @@ class VideoMetadata:
     color_primaries: str = ""
     color_range: str = ""
     pix_fmt: str = ""
+    rotation: float = 0.0
+
+    @property
+    def display_size(self) -> tuple[int, int]:
+        if abs(self.rotation) % 180 == 90:
+            return self.height, self.width
+        return self.width, self.height

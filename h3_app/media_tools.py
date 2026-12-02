@@ -423,7 +423,7 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,pix_fmt,color_space,color_transfer,color_primaries,color_range:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,nb_frames,duration,pix_fmt,color_space,color_transfer,color_primaries,color_range:stream_side_data=rotation:format=duration",
         "-of",
         "json",
         str(source),
@@ -475,6 +475,8 @@ def probe_video_metadata(source: Path) -> VideoMetadata:
             color_primaries=str(stream.get("color_primaries") or ""),
             color_range=str(stream.get("color_range") or ""),
             pix_fmt=str(stream.get("pix_fmt") or ""),
+            rotation=next((float(item["rotation"]) for item in stream.get("side_data_list", ())
+                           if "rotation" in item), 0.0),
         )
     except (
         KeyError,

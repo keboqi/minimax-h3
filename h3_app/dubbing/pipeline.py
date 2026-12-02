@@ -14,7 +14,7 @@ Each step is a generator of status strings that ends with one result object.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, ExitStack
 import contextvars
 from dataclasses import dataclass
 import hashlib
@@ -1118,7 +1118,7 @@ def _timing_cache(session: sessions.Session) -> Path:
 
 
 def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Session, *, runtime, free_gpu,
-                hf_token=None) -> Iterator[str]:
+                hf_token=None):
     """Fill each line's ``take`` (mono at RATE), reusing saved takes unless regeneration was asked."""
     from h3_app.audio.tts import ENGINE_BREEZE_TTS2, create_line_speaker, normalize_speech_engine
     from h3_app.drama3.serving import audio, takes as take_store
@@ -1131,6 +1131,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     resolved_tts = normalize_speech_engine(request.tts_engine)
     is_breeze = resolved_tts == ENGINE_BREEZE_TTS2
     speaker = create_line_speaker(runtime, resolved_tts) if is_breeze else LineSpeaker(runtime)
+    serving = getattr(speaker, "settings" if is_breeze else "global_settings", None)
     from .enhance import breeze_line_for_segment, clean_drama3_text
 
     breeze_lines = {}
@@ -1178,7 +1179,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     if not pending:
         _record_line_take_keys(session, planned)
         yield f"Reusing all {reused} saved take(s)"
-        return
+        return serving
     yield f"Reusing {reused} saved take(s); generating {len(pending)}" if reused else f"Generating {len(pending)} line(s)"
     tools.stop()  # Drama 3 needs the VRAM the transcription models hold.
     for update in speaker.ready(free_gpu, hf_token):
@@ -1239,6 +1240,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     if getattr(speaker, "settings", None) is not None:
         persist_caches()
     take_store.prune(store)
+    return serving
 
 
 def _record_line_take_keys(session: sessions.Session, planned: list[_Line]) -> None:
@@ -1677,7 +1679,7 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
     duration = float(session.data.get("duration") or 0.0) or max(s["end"] for s in lines) + 1.0
     planned, reference_note = yield from _prepare_plan(
         session, chosen, request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
-    yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
+    serving = yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
 
     from h3_app.audio.tts import ENGINE_BREEZE_TTS2, normalize_speech_engine
 
@@ -1727,36 +1729,35 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
     # Pronunciation notes (还{huan2}) are only for Drama 3: subtitles, word timing and the player show the words.
     lines = [{**line, "translation": strip_notes(line["translation"])} for line in lines]
     yield "Mixing the dub over the background"
-    if separated:
-        del track
-        # -1.5 dBFS ceiling (0.841) leaves headroom for MP3/AAC inter-sample peaks.
+    with ExitStack() as stack:
+        inputs = ["-i", str(background), "-i", str(speech)]
         graph = (f"[1:a]volume={speech_gain:.3f},aformat=channel_layouts=stereo[sp];"
-                 f"[0:a]volume={background_gain:.3f}[bg];"
-                 "[bg][sp]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.841:level=0[out]")
-        mix = _ffmpeg(["-i", str(background), "-i", str(speech), "-filter_complex", graph, "-map", "[out]",
-                       "-ar", str(RATE), "-c:a", "pcm_s16le"], session.root / "mix.wav", action="Mixing the dub")
-    else:
-        from h3_app.audio.pcm import as_stereo, limit_peaks, load_audio_file, speech_duck_gain
+                 f"[0:a]volume={background_gain:.3f},aformat=channel_layouts=stereo[bg];")
+        bed = "bg"
+        if not separated:
+            from h3_app.audio.pcm import speech_duck_curve
 
-        # The background still holds the original voices: duck it with a 350 ms hold so syllables
-        # and short breaths never pump, then lookahead-limit to -1.5 dBFS.
-        bg_stereo = load_audio_file(background, RATE, stereo=True)
-        sp_scaled = track * np.float32(speech_gain)
+            # Write the 350 ms hold envelope in blocks. FFmpeg streams the background and applies
+            # the envelope and lookahead limiter without decoding the whole mix into memory.
+            with wave.open(str(background), "rb") as raw:
+                background_frames = math.ceil(raw.getnframes() * RATE / raw.getframerate())
+            count = max(background_frames, len(track))
+            centers, gains = speech_duck_curve(track, RATE, count, speech_gain=speech_gain)
+            folder = stack.enter_context(tempfile.TemporaryDirectory(dir=session.root, prefix=".duck-"))
+            envelope = Path(folder) / "gain.f32"
+            with envelope.open("wb") as key:
+                for start in range(0, count, RATE):
+                    check_cancelled()
+                    positions = np.arange(start, min(start + RATE, count))
+                    key.write(np.interp(positions, centers, gains).astype("<f4").tobytes())
+            inputs += ["-f", "f32le", "-ar", str(RATE), "-ac", "1", "-i", str(envelope)]
+            graph += "[2:a]pan=stereo|c0=c0|c1=c0[key];[bg][key]amultiply[ducked];"
+            bed = "ducked"
         del track
-        total_len = max(len(bg_stereo), len(sp_scaled))
-        mix_stereo = np.zeros((total_len, 2), dtype=np.float32)
-        if len(bg_stereo):
-            duck_env = speech_duck_gain(sp_scaled, RATE, depth_db=12.0, hold=0.35)
-            bg_part = bg_stereo * np.float32(background_gain)
-            common = min(len(bg_part), len(duck_env))
-            if common:
-                bg_part[:common] *= duck_env[:common, None]
-            mix_stereo[:len(bg_part)] += bg_part
-        if len(sp_scaled):
-            mix_stereo[:len(sp_scaled)] += as_stereo(sp_scaled)
-        del sp_scaled
-        mix = _write_wav(limit_peaks(mix_stereo, RATE), RATE, session.root / "mix.wav")
-        del mix_stereo
+        graph += (f"[{bed}][sp]amix=inputs=2:normalize=0:duration=longest,"
+                  "alimiter=limit=0.841:level=0:latency=1[out]")
+        mix = _ffmpeg([*inputs, "-filter_complex", graph, "-map", "[out]", "-ar", str(RATE),
+                       "-c:a", "pcm_s16le"], session.root / "mix.wav", action="Mixing the dub")
 
     language = dub_language(session)
     label = dub_label(session)
@@ -1778,9 +1779,17 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
             subtitles.append(path)
     audio_out = _ffmpeg(["-i", str(mix), *OUTPUT_MP3], output_dir / f"{stem}.mp3",
                         action="Encoding the dubbed audio")
-    from h3_app.drama3.serving.config import load_drama3_settings
+    if resolved_tts == ENGINE_BREEZE_TTS2:
+        from h3_app.audio.serving.config import BACKEND_COMFYUI
+        from h3_requirements import BREEZE_TTS2_HF_REPO
 
-    drama3_cfg = load_drama3_settings()
+        backend = serving.backend_label if serving else None
+        model = (serving.comfy_model if serving and serving.backend == BACKEND_COMFYUI else BREEZE_TTS2_HF_REPO)
+    else:
+        from h3_app.drama3.serving.config import load_drama3_settings
+
+        drama3_cfg = serving or load_drama3_settings()
+        backend, model = drama3_cfg.backend_label, drama3_cfg.active_model_key
     settings = {
         "source": session.data.get("name"), "target_language": label,
         "source_language": session.data.get("source_language", ""), "pipeline": session.data.get("pipeline"),
@@ -1790,8 +1799,8 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         "sped_up_lines": sum(line.speed > 1.01 for line in planned), "session": session.id,
         "word_timing": bool(request.word_timing),
         "tts_engine": resolved_tts,
-        "drama3_backend": "ComfyUI" if resolved_tts == ENGINE_BREEZE_TTS2 else drama3_cfg.backend_label,
-        "drama3_model": ENGINE_BREEZE_TTS2 if resolved_tts == ENGINE_BREEZE_TTS2 else drama3_cfg.active_model_key,
+        "drama3_backend": backend,
+        "drama3_model": model,
         "failed_lines": [{"line_number": line.index + 1, "reason": line.note} for line in kept],
         "speakers": speaker_settings(session),
     }

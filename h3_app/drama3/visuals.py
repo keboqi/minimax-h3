@@ -1,5 +1,6 @@
 """Plan illustrated shots on the finished mix, manage stills/plans on disk, and render video."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -11,13 +12,14 @@ from shutil import copyfile
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
+import time
 from typing import Callable
 from uuid import uuid4
 
 from h3_app.drama3.visual_styles import DEFAULT_STYLE, STYLE_PRESETS, reference_direction
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled, check_cancelled
-from h3_app.processes import run_media_process
+from h3_app.processes import run_process
 
 
 FPS = 24
@@ -68,7 +70,8 @@ def orientation_of(value):
 
 def _encode(arguments, cwd=None):
     _check_export_cancelled()
-    result = run_media_process(["ffmpeg", "-nostdin", "-y", "-v", "error", *arguments], timeout=7200, cwd=cwd)
+    result = run_process(["ffmpeg", "-nostdin", "-y", "-v", "error", *arguments],
+                         timeout=7200, cwd=cwd, check_cancelled=_check_export_cancelled)
     if result.returncode:
         raise H3Error(f"Illustrated video export failed: {result.stderr.strip()[-600:]}")
 
@@ -83,34 +86,58 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
         cmd += ["-vf", "ass=subtitles.ass"]
     cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
             "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder)
-    try:
-        assert proc.stdin is not None
-        for file_path, _frames in batches:
-            _check_export_cancelled()
-            with Path(file_path).open("rb") as src:
-                while chunk := src.read(1 << 20):
-                    _check_export_cancelled()
-                    proc.stdin.write(chunk)
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        returncode = proc.wait(timeout=7200)
-        if returncode:
-            raise H3Error(f"Illustrated video export failed: {stderr.strip()[-600:]}")
-    except BaseException:
+    timeout = 7200
+    deadline = time.monotonic() + timeout
+
+    def check():
+        _check_export_cancelled()
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+    def feed(source):
+        with Path(source).open("rb") as stream:
+            while chunk := stream.read(1 << 20):
+                proc.stdin.write(chunk)
+        proc.stdin.flush()
+
+    def failure(log):
+        end = log.seek(0, 2)
+        log.seek(max(0, end - 4096))
+        detail = log.read().decode("utf-8", errors="replace").strip()
+        return H3Error(f"Illustrated video export failed: {detail[-600:] or 'FFmpeg closed its input'}")
+
+    with (folder / "ffmpeg.log").open("w+b") as log, ThreadPoolExecutor(max_workers=1) as writer:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, cwd=folder)
         try:
-            if proc.stdin and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        if proc.poll() is None:
-            proc.terminate()
+            for file_path, _frames in batches:
+                check()
+                batch = writer.submit(feed, file_path)
+                while not wait([batch], timeout=0.1).done:
+                    check()
+                batch.result()
+            # Every feed is complete, so closing stdin only signals EOF.
+            check()
+            proc.stdin.close()
+            while proc.poll() is None:
+                check()
+                time.sleep(0.1)
+            _check_export_cancelled()
+            if proc.returncode:
+                raise failure(log)
+        except BrokenPipeError as exc:
+            raise failure(log) from exc
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        raise
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
 
 
 def render_video(audio, shots, images, output_dir, subtitles: str | None = None, size=(1280, 720),
@@ -150,9 +177,10 @@ def render_video(audio, shots, images, output_dir, subtitles: str | None = None,
                 # Named relative to the working folder: a Windows drive colon would break the filter's syntax.
                 (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
                 video = ["-vf", "ass=subtitles.ass", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"]
-            _encode(["-f", "concat", "-i", str(playlist), "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0",
+            _encode(["-f", "concat", "-i", playlist.name, "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0",
                      *video, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(partial)], cwd=folder)
         output = output_dir / f"{audio.stem}_illustrated_{uuid4().hex[:8]}.mp4"
+        _check_export_cancelled()
         partial.replace(output)
     return output
 

@@ -13,6 +13,7 @@ from typing import Any, Callable
 from h3_app.catalog import VIDEO_EXTENSIONS
 from h3_app.errors import H3Error
 from h3_app.media_review import review_path
+from h3_app.media_tools import probe_video_metadata
 from h3_app.provenance import snapshot_path
 from h3_app.staging import file_content_sha256
 
@@ -374,7 +375,14 @@ def select_take(project: dict[str, Any], index: int, take: str) -> None:
         raise H3Error("That take is no longer available for this window.")
     if window.get("take") == take:
         return
-    window.update(take=take, takes=available, state=DONE)
+    meta = probe_video_metadata(Path(take))
+    width, height = project["width"], project["height"]
+    upscale = project.get("latent_upscale")
+    compatible = (
+        (upscale is not True and (meta.width, meta.height) == (width, height))
+        or (upscale is not False and (meta.width, meta.height) == (2 * width, 2 * height))
+    )
+    window.update(take=take, takes=available, state=DONE if compatible else CHANGED)
     _mark_downstream_outdated(windows, index)
 
 

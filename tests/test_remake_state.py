@@ -1,13 +1,17 @@
-"""Remake editor and render state regressions, without GPU or media processing."""
+"""Remake editor and render state regressions without a GPU."""
 
 from dataclasses import replace
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from h3_app.generation.results import GenerationUpdate
+from h3_app.media_tools import probe_video_metadata
+from h3_app.remake.media import join_windows
 from h3_app.remake.project import OPTION_DEFAULTS, mark_chain, record_take, resize_project, select_take
 from h3_app.remake.runner import RunOptions, WindowRunner
 
@@ -169,9 +173,28 @@ class RemakeStateTests(unittest.TestCase):
             current["windows"][1].update(state="done"),
             current["windows"][2].update(state="done"),
         ))
-        switched = self.runner.projects.edit(queued, lambda current: select_take(current, 0, str(t1)))
+        with patch("h3_app.remake.project.probe_video_metadata") as probe:
+            probe.return_value = SimpleNamespace(width=832, height=480)
+            switched = self.runner.projects.edit(queued, lambda current: select_take(current, 0, str(t1)))
+            probe.return_value = SimpleNamespace(width=640, height=384)
+            incompatible = self.runner.projects.edit(switched, lambda current: select_take(current, 0, str(t1_new)))
         self.assertEqual(switched["windows"][0]["take"], str(t1))
         self.assertEqual([w["state"] for w in switched["windows"]], ["done", "outdated", "outdated", "done"])
+        self.assertEqual(incompatible["windows"][0]["state"], "changed")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_join_mixed_resolutions_uses_the_current_take_size(self):
+        old, current = self.root / "old.mp4", self.root / "current.mp4"
+        for path, size in ((old, "160x90"), (current, "320x180")):
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=s={size}:r=24:d=1",
+                            "-c:v", "libx264", str(path)], check=True)
+        pieces = [
+            {"path": old, "first": 0, "frames": 24, "continues": False},
+            {"path": current, "first": 0, "frames": 24, "continues": True, "current": True},
+        ]
+        result = join_windows(pieces, old, start=0, frames=44, mix=4, output=self.root / "join.mp4", has_audio=False)
+        meta = probe_video_metadata(result)
+        self.assertEqual((meta.width, meta.height, meta.frame_count), (320, 180, 44))
 
     def test_resize_project_updates_resolution_in_place_and_queues_rendered_windows(self):
         self.project = self.runner.projects.edit(

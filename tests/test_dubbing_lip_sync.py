@@ -639,6 +639,30 @@ class LipSyncTests(unittest.TestCase):
         self.assertAlmostEqual(probe_video_metadata(out).fps, 30000 / 1001)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+    def test_assembly_rotates_source_and_rejects_an_unreadable_patch(self):
+        root = self.dub.parent
+        source, dub, output = (root / name for name in ("source.mp4", "rotated.mp4", "assembled.mp4"))
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=24:d=1",
+            "-c:v", "libx264", str(source),
+        ], check=True)
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-display_rotation", "90", "-i", str(source),
+            "-c", "copy", str(dub),
+        ], check=True)
+        window = LipSyncWindow("A", 0.25, 0.75, 0.25, 0.75, 6, 12, 22, 0, 12)
+        with patch("h3_app.dubbing.lip_sync.has_encoder", return_value=False):
+            assemble_lip_sync_video(dub, [(window, source)], output)
+            meta = probe_video_metadata(output)
+            self.assertEqual((meta.width, meta.height, meta.frame_count, meta.rotation), (120, 160, 24, 0))
+            invalid = root / "broken-window.mp4"
+            invalid.write_bytes(b"not a video")
+            before = output.read_bytes()
+            with self.assertRaisesRegex(H3Error, "Could not decode.*broken-window"):
+                assemble_lip_sync_video(dub, [(window, invalid)], output)
+            self.assertEqual(output.read_bytes(), before)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_render_dub_lip_sync_end_to_end_preserves_audio_and_subtitles(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -229,6 +229,7 @@ class WindowRunner:
         def inputs_match(current, prompt):
             saved = current["windows"][index]
             return (saved["prompt"] == prompt
+                    and all(current.get(key) == project.get(key) for key in ("width", "height", "latent_upscale"))
                     and all(current.get(key, default) == getattr(options, key)
                             for key, default in OPTION_DEFAULTS.items())
                     and all(saved[key] == window[key] for key in ("pictures", "pins", "use_carried"))
@@ -334,7 +335,8 @@ class WindowRunner:
         if missing:
             raise H3Error("Generate these windows first: " + ", ".join(map(str, missing)) + ".")
         pieces = [{"path": window["take"], "first": window["own"][0] - window["render"][0],
-                   "frames": window["own"][1] - window["own"][0], "continues": window["continues"]}
+                   "frames": window["own"][1] - window["own"][0], "continues": window["continues"],
+                   "current": window["state"] == DONE}
                   for window in windows]
         output = Path(self.runtime().output_dir) / "h3" / f"remake_{project['key'][:8]}_{uuid.uuid4().hex[:8]}.mp4"
         output.parent.mkdir(parents=True, exist_ok=True)
