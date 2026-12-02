@@ -399,7 +399,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
     }
     clearWebGPU(canvas);
   }
-  const ctx = canvas.getContext("2d", {willReadFrequently: true});
+  const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const {width, height} = canvas;
   ctx.clearRect(0, 0, width, height);

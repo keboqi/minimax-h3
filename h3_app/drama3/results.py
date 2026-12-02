@@ -29,3 +29,17 @@ def is_narrator(speaker: str) -> bool:
 def result_settings(path: str | Path | None) -> dict:
     """A result's settings snapshot, or {}."""
     return (read_snapshot(path) or {}).get("settings") or {}
+
+
+def lossless_master_path(result: str | Path) -> Path:
+    """Hidden lossless WAV master stem beside a Soundstage MP3 mix, outside Media gallery discovery."""
+    path = Path(result)
+    return path.parent.parent / ".soundstage" / "masters" / f"{path.stem}.wav"
+
+
+def lossless_master_for(result: str | Path | None) -> Path | None:
+    """Return the lossless WAV master stem for ``result`` if it exists on disk."""
+    if not result:
+        return None
+    candidate = lossless_master_path(result)
+    return candidate if candidate.is_file() else None

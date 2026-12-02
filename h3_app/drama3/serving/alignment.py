@@ -79,6 +79,96 @@ def align_take(take, root, runtime, *, free_gpu, hf_token=None):
     return [(round(start * take.rate), min(len(samples), round(end * take.rate))) for start, end in bounds], timed
 
 
+_default_align_take = align_take
+
+
+def align_takes(takes, root, runtime, *, free_gpu, hf_token=None) -> list[tuple[list[tuple[int, int]] | None, list | None, str | None]]:
+    """Batch-align multiple tidied takes in a single resident worker call, reusing per-take caches."""
+    from h3_app.dubbing import tools
+    from h3_app.dubbing.tools_worker import aligned_line_words
+    from h3_app.jobs import CURRENT_JOB
+
+    prepared = []
+    results: list[tuple[list[tuple[int, int]] | None, list | None, str | None]] = [(None, None, None)] * len(takes)
+    uncached: list[int] = []
+
+    for idx, take in enumerate(takes):
+        lines = [spoken_text(line) for line in take.chunk.lines or (take.chunk.text,)]
+        samples = audio.tidy_take(take.samples, take.rate)
+        wav = audio.encode_wav(samples, take.rate)
+        digest = hashlib.sha256(wav + json.dumps(lines, ensure_ascii=False).encode()).hexdigest()
+        cache = Path(root) / f"{digest}.alignment.json"
+        duration = len(samples) / take.rate
+        prepared.append((take, lines, samples, wav, cache, duration))
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            bounds, words = cached["bounds"], cached["words"]
+            words = _validate(lines, bounds, words, duration)
+            try:
+                os.utime(cache)
+            except OSError:
+                pass
+            timed = [[(str(w["text"]), float(w["start"]), min(duration, float(w["end"]))) for w in line]
+                     for line in words]
+            sample_bounds = [(round(s * take.rate), min(len(samples), round(e * take.rate))) for s, e in bounds]
+            results[idx] = (sample_bounds, timed, None)
+        except (OSError, ValueError, TypeError, KeyError):
+            uncached.append(idx)
+
+    if not uncached:
+        return results
+
+    job = CURRENT_JOB.get()
+    if job is not None:
+        job.check()
+
+    if len(uncached) == 1:
+        idx = uncached[0]
+        try:
+            b, w = align_take(takes[idx], root, runtime, free_gpu=free_gpu, hf_token=hf_token)
+            results[idx] = (b, w, None)
+        except Exception as exc:
+            if job is not None:
+                job.check()
+            results[idx] = (None, None, str(exc))
+        return results
+
+    with tempfile.TemporaryDirectory(prefix="drama3-align-batch-") as directory:
+        clips = []
+        for pos, idx in enumerate(uncached):
+            _take, lines, _samples, wav, _cache, duration = prepared[idx]
+            source = Path(directory) / f"take_{pos}.wav"
+            source.write_bytes(wav)
+            clips.append({"audio": str(source), "text": " ".join(lines), "duration": duration})
+        reply = tools.run("align_words", {"clips": clips}, runtime, free_gpu=free_gpu, hf_token=hf_token)
+
+    reply_words = reply.get("words") or [None] * len(uncached)
+    reply_errors = reply.get("errors") or [""] * len(uncached)
+    for pos, idx in enumerate(uncached):
+        take, lines, samples, _wav, cache, duration = prepared[idx]
+        raw_items = reply_words[pos] if pos < len(reply_words) else None
+        err = reply_errors[pos] if pos < len(reply_errors) else ""
+        if not raw_items:
+            results[idx] = (None, None, str(err or "Incomplete subtitle alignment"))
+            continue
+        try:
+            words = aligned_line_words(lines, raw_items)
+            bounds = [(line[0]["start"], line[-1]["end"]) for line in words]
+            words = _validate(lines, bounds, words, duration)
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps({"bounds": bounds, "words": words}, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+            timed = [[(str(w["text"]), float(w["start"]), min(duration, float(w["end"]))) for w in line]
+                     for line in words]
+            sample_bounds = [(round(s * take.rate), min(len(samples), round(e * take.rate))) for s, e in bounds]
+            results[idx] = (sample_bounds, timed, None)
+        except Exception as exc:
+            results[idx] = (None, None, str(exc))
+    return results
+
+
 def repair_result(path, runtime, *, free_gpu, hf_token=None):
     """Repair a result's subtitles using its saved takes and frozen placement, without remixing."""
     from h3_app.errors import H3Error

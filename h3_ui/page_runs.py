@@ -49,10 +49,11 @@ class Run:
 
 
 class Runs:
-    def __init__(self, busy="This storyboard is already doing that.", *, lock=None, blocked=None):
+    def __init__(self, busy="This storyboard is already doing that.", *, lock=None, blocked=None, shared: bool = False):
         self.lock = lock if lock is not None else RLock()
         self.blocked = blocked
         self.busy = busy
+        self.shared = shared
         self.items: dict[str, Run] = {}
 
     def start(self, run: Run, work: Callable[[Run], None]) -> Run:
@@ -63,7 +64,7 @@ class Runs:
             for key in [key for key, item in self.items.items()
                         if item.finished_at is not None and item.finished_at < cutoff]:
                 del self.items[key]
-            if self.active(run.owner, run.storyboard_id, run.kind):
+            if self.active(None if self.shared else run.owner, run.storyboard_id, run.kind):
                 raise H3Error(self.busy)
             self.items[run.id] = run
 
@@ -86,7 +87,8 @@ class Runs:
 
     def active(self, owner, storyboard_id, kind=None) -> Run | None:
         return next((run for run in list(self.items.values())
-                     if run.owner == owner and run.storyboard_id == storyboard_id and run.finished_at is None
+                     if (owner is None or self.shared or run.owner == owner)
+                     and run.storyboard_id == storyboard_id and run.finished_at is None
                      and (kind is None or run.kind == kind)), None)
 
     def latest(self, owner, storyboard_id) -> Run | None:
@@ -95,7 +97,8 @@ class Runs:
             if active is not None:
                 return active
             return next((run for run in reversed(self.items.values())
-                         if run.owner == owner and run.storyboard_id == storyboard_id), None)
+                         if (owner is None or self.shared or run.owner == owner)
+                         and run.storyboard_id == storyboard_id), None)
 
 
 def guarded(endpoint):

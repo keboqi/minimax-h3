@@ -1,5 +1,22 @@
 // Cast view and local controls for Soundstage.
-export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, onCastRendered = () => {}}) {
+export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, autoRunning, flushSlots, saveSlot, reviewSlotProposal, saveCastSettings, resizeSlots, deleteSlot = null, useSaved, make, chooseClip, saveToLibrary, removeClip, scriptSpeakers, NAME, TOKEN, getLibrary, previewAudio = null, ICONS = null, onCastRendered = () => {}}) {
+  let playingUrl = null;
+  function toggleInlinePreview(event, url) {
+    event.stopPropagation();
+    if (!previewAudio || !url) return;
+    if (!previewAudio.paused && playingUrl === url) {
+      previewAudio.pause();
+      playingUrl = null;
+      renderCastLists();
+      return;
+    }
+    playingUrl = url;
+    previewAudio.src = url;
+    previewAudio.onended = () => { playingUrl = null; renderCastLists(); };
+    previewAudio.onpause = () => { if (playingUrl === url) { playingUrl = null; renderCastLists(); } };
+    previewAudio.play().catch(() => { playingUrl = null; renderCastLists(); });
+    renderCastLists();
+  }
   function castRunning() { return Boolean(state.castRun?.active) || autoRunning(); }
   /** The run making the cast: a cast job, or Auto while it makes voices and sounds. */
   function castJob() {
@@ -83,17 +100,27 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const source = speaker.source === "saved" ? `Saved voice${speaker.missing ? " (missing)" : ""}`
         : speaker.source === "clip" ? (speaker.transcript ? "Own clip · transcript ready" : "Own clip · needs a transcript")
         : speaker.description ? "Has a description" : "Needs a description";
+      const isPlaying = Boolean(speaker.clip && previewAudio && !previewAudio.paused && playingUrl === speaker.clip);
+      const statusClass = working ? "" : speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing";
+      const statusText = working ? "Working…" : speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice yet";
       return h("button", {
-        type: "button", class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}`,
+        type: "button", class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
         style: {"--tone": toneColor(tone)},
         "aria-pressed": String(pick?.kind === "voice" && pick.slot === speaker.slot),
         onclick: () => pickSlot("voice", speaker.slot),
       },
       h("span", {class: "cast-card-head"}, h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?"),
         h("strong", {}, speaker.name),
-        h("span", {}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines")),
+        h("span", {}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines"),
+        speaker.clip && previewAudio ? h("span", {
+          role: "button", tabindex: "0", class: `inline-play${isPlaying ? " is-playing" : ""}`,
+          title: isPlaying ? `Pause ${speaker.name}` : `Play ${speaker.name}'s voice`,
+          "aria-label": isPlaying ? `Pause ${speaker.name}` : `Play ${speaker.name}'s voice`,
+          onclick: (ev) => toggleInlinePreview(ev, speaker.clip),
+          onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleInlinePreview(ev, speaker.clip); } },
+        }, ICONS ? svg(isPlaying ? ICONS.pause : ICONS.play, 12, true) : (isPlaying ? "❚❚" : "▶")) : null),
       h("span", {class: "cast-wave", "aria-hidden": "true"}),
-      h("span", {class: speaker.ready ? "ready" : "missing"}, working ? "Working…" : speaker.ready ? "Voice ready" : "No voice yet"),
+      h("span", {class: statusClass}, statusText),
       h("span", {class: "note"}, working ? (slotNote("voice", speaker.slot) || "Waiting for the GPU…") : source));
     });
     const canAdd = project.speakers.length < state.boot.slots.voices;
@@ -116,12 +143,20 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
         h("tbody", {}, sounds.map((sound) => {
           const selected = pick?.kind === "sound" && pick.slot === sound.slot;
           const working = slotWorking("sound", sound.slot);
+          const isPlaying = Boolean(sound.clip && previewAudio && !previewAudio.paused && playingUrl === sound.clip);
           const kind = sound.loop === true ? ["kind-loop", "Loop"] : sound.loop === false ? ["kind-shot", "One-shot"] : ["kind-unused", "Not in script"];
           const cell = (...content) => h("td", {}, h("button", {type: "button", class: "row", tabindex: "-1",
                                                                 onclick: () => pickSlot("sound", sound.slot)}, ...content));
           return h("tr", {"aria-selected": String(selected)},
-            h("td", {}, h("button", {type: "button", class: "row", onclick: () => pickSlot("sound", sound.slot)},
-              h("strong", {}, sound.name || `Sound ${sound.slot + 1}`))),
+            h("td", {}, h("div", {class: "sound-name-cell"},
+              sound.clip && previewAudio ? h("button", {
+                type: "button", class: `inline-play${isPlaying ? " is-playing" : ""}`,
+                title: isPlaying ? `Pause ${sound.name}` : `Play ${sound.name}`,
+                "aria-label": isPlaying ? `Pause ${sound.name}` : `Play ${sound.name}`,
+                onclick: (ev) => toggleInlinePreview(ev, sound.clip),
+              }, ICONS ? svg(isPlaying ? ICONS.pause : ICONS.play, 12, true) : (isPlaying ? "❚❚" : "▶")) : null,
+              h("button", {type: "button", class: "row", onclick: () => pickSlot("sound", sound.slot)},
+                h("strong", {}, sound.name || `Sound ${sound.slot + 1}`)))),
             cell(h("span", {class: `kind ${kind[0]}`}, kind[1])),
             cell(h("span", {class: "num muted"}, `${sound.duration} s`)),
             cell(h("span", {class: working ? "" : sound.ready ? "state-ready" : "state-missing"},
@@ -138,8 +173,9 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
 
   function renderSlotEditor(force) {
     const box = $("slot-editor");
-    // Leave the editor alone while something in it is being typed in.
-    if (!force && box.contains(document.activeElement) && document.activeElement.matches("input, textarea")) return;
+    // Leave the editor alone while typing, selecting, or listening to a preview clip inside it.
+    if (!force && ((box.contains(document.activeElement) && document.activeElement.matches("input, textarea, select"))
+        || [...box.querySelectorAll("audio")].some((el) => !el.paused))) return;
     const pick = state.castPick;
     if (!pick) {
       box.replaceChildren(h("h2", {}, "Pick a speaker or sound"), h("p", {class: "muted small"}, "Its voice or clip is made and checked here."));
@@ -175,12 +211,17 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const busy = castRunning() || !state.boot.gpu;
     const qwen = state.project.cast_settings.voice_engine === state.boot.qwen_engine;
     const save = (body) => saveSlot("voice", slot, body);
+    const renameSync = h("input", {type: "checkbox", checked: true});
     const parts = [
       h("div", {class: "slot-head"},
         h("i", {style: {background: toneColor(tone)}}),
         h("input", {value: speaker.save_name || speaker.saved_name || "", placeholder: `Speaker ${slot}`, "aria-label": "Speaker name",
-                    disabled: speaker.source === "saved", oninput: (event) => save({save_name: event.target.value})}),
-        h("span", {class: `slot-chip ${speaker.ready ? "ready" : "missing"}`}, speaker.ready ? "Voice ready" : "No voice")),
+                    disabled: speaker.source === "saved",
+                    oninput: (event) => save({save_name: event.target.value, rename_in_script: Boolean(renameSync.checked)})}),
+        h("span", {class: `slot-chip ${speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing"}`},
+          speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice")),
+      speaker.source !== "saved" && (lines.get(key)?.length ?? 0) > 0
+        ? h("label", {class: "check small muted"}, renameSync, "Keep script speaker names in sync when renaming") : null,
       speaker.clip ? h("audio", {controls: true, preload: "metadata", src: speaker.clip}) : null,
       sourceSwitch("voice", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved voice"]]),
     ];
@@ -233,8 +274,10 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       h("span", {class: "label"}, spoken.length ? `${speaker.name}'s lines` : `${speaker.name} has no lines in the script`),
       spoken.slice(0, 3).map((line) => h("p", {}, line)),
       spoken.length > 3 ? h("span", {class: "muted small"}, `and ${spoken.length - 3} more`) : null));
-    if (slot === state.project.speakers.at(-1).slot && state.project.speakers.length > 1) {
-      parts.push(h("button", {type: "button", class: "danger-link", onclick: () => resizeSlots("voice", false)}, "Remove this speaker slot"));
+    if (state.project.speakers.length > 1) {
+      parts.push(h("button", {type: "button", class: "danger-link",
+        onclick: () => (deleteSlot ? deleteSlot("voice", slot) : resizeSlots("voice", false))},
+        "Remove this speaker slot"));
     }
     return parts;
   }
@@ -246,7 +289,7 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     const working = slotWorking("sound", slot);
     const busy = castRunning() || !state.boot.gpu;
     const save = (body) => saveSlot("sound", slot, body);
-    const kind = sound.loop === true ? "Looped in the script" : sound.loop === false ? "Plays once in the script" : "Not in the script";
+    const kind = sound.loop === true ? "Looped in the script" : sound.loop === false ? "Plays once in the script" : "Not in script";
     const parts = [
       h("div", {class: "slot-head"},
         h("i", {style: {background: sound.loop ? "var(--bed)" : "var(--cue)"}}),
@@ -285,6 +328,9 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
               "Stop using the saved sound")));
     }
     parts.push(noteBox("sound", slot));
+    if (deleteSlot) {
+      parts.push(h("button", {type: "button", class: "danger-link", onclick: () => deleteSlot("sound", slot)}, "Remove this sound slot"));
+    }
     return parts;
   }
 

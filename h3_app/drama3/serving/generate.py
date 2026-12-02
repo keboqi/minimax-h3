@@ -144,7 +144,8 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
                 return best
             raise
         samples, rate = audio.decode_wav(wav)
-        check = audio.check_take(samples, rate, expected_seconds(text),
+        expected_source = re.sub(r"\([^()]{1,40}\)", " ", text)
+        check = audio.check_take(samples, rate, expected_seconds(expected_source),
                                  max_seconds=max_new_tokens / FRAMES_PER_SECOND)
         attempt = Attempt(wav, samples, rate, check, number)
         if check.ok:
@@ -156,14 +157,20 @@ def best_take(server, *, text: str, reference: Path | None, transcript: str | No
 
 # (resolved path, size, mtime_ns) -> content digest, so unchanged clips are not re-hashed every job.
 _REFERENCE_DIGESTS: dict[tuple[str, int, int], str] = {}
+_REFERENCE_DIGESTS_LOCK = threading.Lock()
 
 
 def reference_digest(source: Path) -> str:
     stat = source.stat()
     key = (str(source.resolve()), stat.st_size, stat.st_mtime_ns)
-    digest = _REFERENCE_DIGESTS.get(key)
+    with _REFERENCE_DIGESTS_LOCK:
+        digest = _REFERENCE_DIGESTS.get(key)
     if digest is None:
-        digest = _REFERENCE_DIGESTS[key] = hashlib.sha256(source.read_bytes()).hexdigest()[:24]
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()[:24]
+        with _REFERENCE_DIGESTS_LOCK:
+            if len(_REFERENCE_DIGESTS) > 256:
+                _REFERENCE_DIGESTS.clear()
+            _REFERENCE_DIGESTS[key] = digest
     return digest
 
 
@@ -1251,25 +1258,37 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
         if take.chunk.index in cued_take_indices or len(take.chunk.lines) > 1
     ]
     if aligned:
-        from .alignment import align_take
+        from . import alignment as alignment_mod
         from h3_app.dubbing import tools
 
         yield GenerationUpdate(None, "Aligning subtitle words to generated speech…" if word_timing
                                else "Aligning subtitle lines to generated speech…")
         try:
-            for take in aligned:
-                job = CURRENT_JOB.get()
-                if job is not None:
-                    job.check()
-                try:
-                    take.line_bounds, words = align_take(take, store, runtime, free_gpu=free_gpu,
-                                                         hf_token=hf_token)
-                    take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
-                except Exception as exc:
+            if alignment_mod.align_take is alignment_mod._default_align_take and len(aligned) > 1:
+                batch_results = alignment_mod.align_takes(
+                    aligned, store, runtime, free_gpu=free_gpu, hf_token=hf_token
+                )
+                for take, (bounds, words, err) in zip(aligned, batch_results):
+                    if err is None and bounds is not None:
+                        take.line_bounds = bounds
+                        take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
+                    elif word_timing or len(take.chunk.lines) > 1 or take.chunk.index in cued_take_indices:
+                        alignment_notes.append(f"chunk {take.chunk.index + 1}: {err}")
+            else:
+                for take in aligned:
+                    job = CURRENT_JOB.get()
                     if job is not None:
                         job.check()
-                    if word_timing or len(take.chunk.lines) > 1 or take.chunk.index in cued_take_indices:
-                        alignment_notes.append(f"chunk {take.chunk.index + 1}: {exc}")
+                    try:
+                        take.line_bounds, words = alignment_mod.align_take(
+                            take, store, runtime, free_gpu=free_gpu, hf_token=hf_token
+                        )
+                        take.line_words = words if word_timing or take.chunk.index in cued_take_indices else None
+                    except Exception as exc:
+                        if job is not None:
+                            job.check()
+                        if word_timing or len(take.chunk.lines) > 1 or take.chunk.index in cued_take_indices:
+                            alignment_notes.append(f"chunk {take.chunk.index + 1}: {exc}")
         finally:
             tools.stop()  # release alignment VRAM before the next speech job
     rate = ordered[0].rate
@@ -1301,6 +1320,15 @@ def generate_drama3_served(request, *, runtime, free_gpu: Callable[[], None], hf
     result = runtime.output_dir / "drama3" / f"{title_stem(title)}_{stamp}_{uuid.uuid4().hex}.mp3"
     result.parent.mkdir(parents=True, exist_ok=True)
     audio.save_mp3(joined, rate, result)
+    try:
+        from h3_app.drama3.results import lossless_master_path
+        master = lossless_master_path(result)
+        master.parent.mkdir(parents=True, exist_ok=True)
+        tmp_master = master.with_name(f".{uuid.uuid4().hex}.wav")
+        tmp_master.write_bytes(audio.encode_wav(joined, rate))
+        tmp_master.replace(master)
+    except OSError:
+        pass
     failed = [take for take in ordered if take.check is not None and not take.check.ok]
     write_snapshot(result, {
         "family": DRAMA3_FAMILY,

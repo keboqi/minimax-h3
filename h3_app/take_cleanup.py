@@ -62,7 +62,12 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
         if any(job.family in {"remake", "remake_edit"} for job in active_jobs):
             raise H3Error("Wait for the current Remake to finish before clearing history takes.")
     elif kind == "soundstage":
-        if any(job.family in {"drama3", "drama3_visuals", "voice_design", "stable_audio"} for job in active_jobs):
+        soundstage_families = {
+            "drama3", "drama3_visuals", "voice_design", "stable_audio",
+            "drama3_voice", "drama3_sound", "drama3_prepare", "drama3_preload",
+            "drama3_words", "breeze_tts2",
+        }
+        if any(job.family in soundstage_families for job in active_jobs):
             raise H3Error("Wait for the current Soundstage run to finish before clearing history takes.")
     elif kind == "dubbing":
         from h3_app.dubbing.tools import FAMILY_ANALYZE, FAMILY_DUB, FAMILY_LINES, FAMILY_WORDS

@@ -341,8 +341,10 @@ def _extract_items_map(repaired: Any) -> dict[str, Mapping[str, Any]]:
 def _write_cache_entry(cpath: Path | None, adapted: BreezeAdaptedLine) -> None:
     if cpath is None:
         return
+    import uuid
+    tmp = cpath.with_name(f".{cpath.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        cpath.write_text(
+        tmp.write_text(
             json.dumps(
                 {
                     "id": adapted.id,
@@ -354,8 +356,9 @@ def _write_cache_entry(cpath: Path | None, adapted: BreezeAdaptedLine) -> None:
             ),
             encoding="utf-8",
         )
+        tmp.replace(cpath)
     except OSError:
-        pass
+        tmp.unlink(missing_ok=True)
 
 
 def _request_llm_batch(
@@ -587,13 +590,17 @@ def adapt_drama3_lines_for_breeze(
         model_label = explicit_model or resolve_translate_model(None, resolved_mode)
 
         if resolved_mode == TRANSLATE_MODE_LINE_BY_LINE:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            import contextvars
+
             total = len(pending_entries)
-            for pos, (orig_idx, req) in enumerate(pending_entries, 1):
+            if total == 1:
+                orig_idx, req = pending_entries[0]
                 job = CURRENT_JOB.get()
                 if job is not None:
                     job.check()
                 if progress is not None:
-                    progress(f"Translating line {pos}/{total} for Breeze-TTS-2 ({model_label})…")
+                    progress(f"Translating line 1/1 for Breeze-TTS-2 ({model_label})…")
                 item_payload = dict(req)
                 if orig_idx > 0:
                     prev_spk, prev_txt = cleaned_lines[orig_idx - 1][1], cleaned_lines[orig_idx - 1][2]
@@ -618,29 +625,84 @@ def adapt_drama3_lines_for_breeze(
                     _write_cache_entry(cache_paths.get(item_id), adapted)
                 else:
                     results[item_id] = fb
+            else:
+                def _translate_one(orig_idx: int, req: dict[str, Any]):
+                    job = CURRENT_JOB.get()
+                    if job is not None:
+                        job.check()
+                    item_payload = dict(req)
+                    if orig_idx > 0:
+                        prev_spk, prev_txt = cleaned_lines[orig_idx - 1][1], cleaned_lines[orig_idx - 1][2]
+                        if prev_txt:
+                            item_payload["prev_line"] = f"{prev_spk}: {prev_txt}" if prev_spk else prev_txt
+                    if orig_idx + 1 < len(cleaned_lines):
+                        next_spk, next_txt = cleaned_lines[orig_idx + 1][1], cleaned_lines[orig_idx + 1][2]
+                        if next_txt:
+                            item_payload["next_line"] = f"{next_spk}: {next_txt}" if next_spk else next_txt
+                    parsed_map, src_mode = _request_llm_batch(
+                        [item_payload],
+                        system_path=system_path,
+                        writer_config=writer_config,
+                        selected_model=explicit_model,
+                        is_single_line=True,
+                    )
+                    return req["id"], parsed_map, src_mode
+
+                done_count = 0
+                with ThreadPoolExecutor(max_workers=min(6, total)) as pool:
+                    futures = [
+                        pool.submit(contextvars.copy_context().run, _translate_one, orig_idx, req)
+                        for orig_idx, req in pending_entries
+                    ]
+                    for fut in as_completed(futures):
+                        job = CURRENT_JOB.get()
+                        if job is not None:
+                            job.check()
+                        item_id, parsed_map, src_mode = fut.result()
+                        done_count += 1
+                        if progress is not None:
+                            progress(f"Translated {done_count}/{total} lines for Breeze-TTS-2 ({model_label})…")
+                        fb = fallbacks[item_id]
+                        if item_id in parsed_map:
+                            adapted = _sanitize_llm_item(parsed_map[item_id], fb, source_mode=src_mode)
+                            results[item_id] = adapted
+                            _write_cache_entry(cache_paths.get(item_id), adapted)
+                        else:
+                            results[item_id] = fb
         else:
-            job = CURRENT_JOB.get()
-            if job is not None:
-                job.check()
-            if progress is not None:
-                progress(f"Translating {len(pending_entries)} line(s) for Breeze-TTS-2 ({model_label})…")
-            batch_payload = [req for _orig_idx, req in pending_entries]
-            parsed_map, src_mode = _request_llm_batch(
-                batch_payload,
-                system_path=system_path,
-                writer_config=writer_config,
-                selected_model=explicit_model,
-                is_single_line=False,
-            )
-            for _orig_idx, req in pending_entries:
-                item_id = req["id"]
-                fb = fallbacks[item_id]
-                if item_id in parsed_map:
-                    adapted = _sanitize_llm_item(parsed_map[item_id], fb, source_mode=src_mode)
-                    results[item_id] = adapted
-                    _write_cache_entry(cache_paths.get(item_id), adapted)
-                else:
-                    results[item_id] = fb
+            chunk_size = 40
+            chunks = [
+                pending_entries[i:i + chunk_size]
+                for i in range(0, len(pending_entries), chunk_size)
+            ]
+            for chunk_idx, chunk_entries in enumerate(chunks, 1):
+                job = CURRENT_JOB.get()
+                if job is not None:
+                    job.check()
+                if progress is not None:
+                    if len(chunks) > 1:
+                        progress(
+                            f"Translating batch {chunk_idx}/{len(chunks)} ({len(chunk_entries)} lines) for Breeze-TTS-2 ({model_label})…"
+                        )
+                    else:
+                        progress(f"Translating {len(chunk_entries)} line(s) for Breeze-TTS-2 ({model_label})…")
+                batch_payload = [req for _orig_idx, req in chunk_entries]
+                parsed_map, src_mode = _request_llm_batch(
+                    batch_payload,
+                    system_path=system_path,
+                    writer_config=writer_config,
+                    selected_model=explicit_model,
+                    is_single_line=False,
+                )
+                for _orig_idx, req in chunk_entries:
+                    item_id = req["id"]
+                    fb = fallbacks[item_id]
+                    if item_id in parsed_map:
+                        adapted = _sanitize_llm_item(parsed_map[item_id], fb, source_mode=src_mode)
+                        results[item_id] = adapted
+                        _write_cache_entry(cache_paths.get(item_id), adapted)
+                    else:
+                        results[item_id] = fb
 
     return [results[str(entry.get("id", idx))] for idx, entry in enumerate(items)]
 

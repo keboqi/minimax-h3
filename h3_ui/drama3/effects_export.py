@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from h3_app.drama3.visuals import FPS
 from h3_app.errors import H3Error
-from h3_app.jobs import check_cancelled
+from h3_app.jobs import JobCancelled, check_cancelled
 from .effect_depth import DEPTH_FOLDER
 from .effect_regions import MASK_FOLDER
 
@@ -42,6 +42,9 @@ class EffectScene:
         return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+_WEBGPU_HW_ARGS = [
+    "--enable-unsafe-webgpu",
+]
 _WEBGPU_ARGS = [
     "--enable-unsafe-webgpu",
     "--use-webgpu-adapter=swiftshader",
@@ -54,10 +57,13 @@ def _launch(chromium):
 
     primary_error = None
     attempts = (
+        {"args": _WEBGPU_HW_ARGS},
         {"args": _WEBGPU_ARGS},
         {},
+        {"channel": "chrome", "args": _WEBGPU_HW_ARGS},
         {"channel": "chrome", "args": _WEBGPU_ARGS},
         {"channel": "chrome"},
+        {"channel": "msedge", "args": _WEBGPU_HW_ARGS},
         {"channel": "msedge", "args": _WEBGPU_ARGS},
         {"channel": "msedge"},
     )
@@ -73,7 +79,7 @@ def _launch(chromium):
                   f"{str(primary_error).splitlines()[0]}") from primary_error
 
 
-def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None):
+def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None):
     """Yield bounded JPEG streams at 24 fps, including held shots and dissolves."""
     try:
         from playwright.sync_api import Error, sync_playwright
@@ -147,11 +153,15 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 stream = folder / "stage-frames.mjpeg"
                 for start in range(0, total_frames, BATCH_FRAMES):
                     check_cancelled()
+                    if stopped is not None and stopped():
+                        raise JobCancelled("Video export interrupted.")
                     end = min(total_frames, start + BATCH_FRAMES)
                     if progress:
                         progress(start, total_frames)
                     with stream.open("wb") as frames:
                         for frame in range(start, end):
+                            if stopped is not None and stopped():
+                                raise JobCancelled("Video export interrupted.")
                             page.evaluate("time => window.paintFrame(time)", frame / FPS)
                             frames.write(page.screenshot(type="jpeg", quality=95))
                     yield stream, end - start

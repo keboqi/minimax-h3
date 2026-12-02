@@ -1,6 +1,6 @@
 // Library view and local controls for Soundstage.
-export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary, renderSlotEditor, field, toast, poller}) {
-  const libraryState = {tab: "speakers", group: "Global", data: null, picked: null, takes: null, drafts: new Map()};
+export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary, renderSlotEditor, field, toast, poller, useSaved = null}) {
+  const libraryState = {tab: "speakers", group: "Global", data: null, picked: null, takes: null, drafts: new Map(), query: "", soundQuery: ""};
 
   function updateDraft(key, fields) {
     libraryState.drafts.set(key, {...libraryState.drafts.get(key), ...fields});
@@ -76,16 +76,23 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
   }
 
   function speakerLibrary(data) {
-    const picked = data.speakers.find((speaker) => speaker.key === libraryState.picked);
+    const query = (libraryState.query || "").trim().toLowerCase();
+    const filtered = query
+      ? data.speakers.filter((s) => `${s.name} ${s.description || ""}`.toLowerCase().includes(query))
+      : data.speakers;
+    const picked = filtered.find((speaker) => speaker.key === libraryState.picked)
+      || data.speakers.find((speaker) => speaker.key === libraryState.picked);
     const list = h("div", {class: "library-list"},
       h("label", {class: "field"}, h("span", {class: "label"}, "Group"),
         h("select", {onchange: (event) => { libraryState.group = event.target.value; libraryState.picked = null; refreshLibrary(); }},
           data.groups.map((group) => h("option", {selected: group === libraryState.group}, group)))),
-      data.speakers.length ? h("ul", {}, data.speakers.map((speaker) => h("li", {},
+      h("input", {type: "search", class: "library-search", placeholder: "Filter speakers…", "aria-label": "Filter saved speakers",
+        value: libraryState.query || "", oninput: (event) => { libraryState.query = event.target.value; renderLibrary(); }}),
+      filtered.length ? h("ul", {}, filtered.map((speaker) => h("li", {},
         h("button", {type: "button", class: "library-item", "aria-pressed": String(speaker.key === libraryState.picked),
                      onclick: () => { libraryState.picked = speaker.key; libraryState.takes = null; renderLibrary(); }},
           h("strong", {}, speaker.name), h("span", {}, speaker.description || "No description")))))
-        : h("p", {class: "muted small"}, `No saved speakers in ${libraryState.group}.`),
+        : h("p", {class: "muted small"}, query ? `No speakers matching “${libraryState.query}”.` : `No saved speakers in ${libraryState.group}.`),
       libraryState.group !== "Global" ? h("button", {type: "button", class: "btn btn-small danger", onclick: () => {
         if (confirm(`Delete the group “${libraryState.group}” and all ${data.speakers.length} of its saved speakers? This can't be undone.`)) {
           const group = libraryState.group;
@@ -112,6 +119,10 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
       h("audio", {controls: true, preload: "none", src: `${API}/library/clip?kind=voice&key=${encodeURIComponent(picked.key)}&t=${Date.now()}`}),
       field("Name", name), field("Voice description", description), field("Exact clip transcript", transcript),
       h("div", {class: "row-buttons"},
+        useSaved && state.castPick?.kind === "voice" ? h("button", {type: "button", class: "btn btn-primary btn-small", onclick: () => {
+          useSaved("voice", state.castPick.slot, picked.key);
+          $("library-dialog").close();
+        }}, `Use for selected speaker`) : null,
         h("button", {type: "button", class: "btn btn-primary btn-small", onclick: () => libraryCall("/library/speaker/update", {
           key: picked.key, name: name.value, description: description.value, transcript: transcript.value})}, "Save changes"),
         h("button", {type: "button", class: "btn btn-small danger", onclick: () => {
@@ -144,12 +155,23 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     if (!data.sounds.length) {
       return [h("p", {class: "muted"}, "No saved sounds yet. Save a sound's clip on Cast & sounds to reuse it.")];
     }
-    return [h("div", {class: "library-detail"}, data.sounds.map((sound) => h("div", {class: "sound-row"},
-      h("div", {}, h("strong", {}, sound.name), h("p", {class: "muted small"}, `${sound.duration} s · ${sound.description || "No description"}`)),
-      h("audio", {controls: true, preload: "none", src: `${API}/library/clip?kind=sound&key=${encodeURIComponent(sound.name)}`}),
-      h("button", {type: "button", class: "btn btn-small danger", onclick: () => {
-        if (confirm(`Delete the saved sound “${sound.name}”? This can't be undone.`)) libraryCall("/library/sound/delete", {name: sound.name});
-      }}, "Delete"))))];
+    const q = (libraryState.soundQuery || "").trim().toLowerCase();
+    const list = q
+      ? data.sounds.filter((s) => `${s.name} ${s.description || ""}`.toLowerCase().includes(q))
+      : data.sounds;
+    return [h("div", {class: "library-detail"},
+      h("input", {type: "search", class: "library-search", placeholder: "Filter saved sounds…", "aria-label": "Filter saved sounds",
+        value: libraryState.soundQuery || "", oninput: (event) => { libraryState.soundQuery = event.target.value; renderLibrary(); }}),
+      list.length ? list.map((sound) => h("div", {class: "sound-row"},
+        h("div", {}, h("strong", {}, sound.name), h("p", {class: "muted small"}, `${sound.duration} s · ${sound.description || "No description"}`)),
+        h("audio", {controls: true, preload: "none", src: `${API}/library/clip?kind=sound&key=${encodeURIComponent(sound.name)}`}),
+        useSaved && state.castPick?.kind === "sound" ? h("button", {type: "button", class: "btn btn-small btn-primary", onclick: () => {
+          useSaved("sound", state.castPick.slot, sound.name);
+          $("library-dialog").close();
+        }}, "Use") : null,
+        h("button", {type: "button", class: "btn btn-small danger", onclick: () => {
+          if (confirm(`Delete the saved sound “${sound.name}”? This can't be undone.`)) libraryCall("/library/sound/delete", {name: sound.name});
+        }}, "Delete"))) : h("p", {class: "muted small"}, `No sounds matching “${libraryState.soundQuery}”.`))];
   }
 
   async function tryVoices(picked, count, description, transcript) {

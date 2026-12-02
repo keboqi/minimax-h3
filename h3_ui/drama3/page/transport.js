@@ -6,6 +6,9 @@ export function createApi(base, scope) {
     const before = scope();
     const init = {...request, headers: {"Content-Type": "application/json", ...(request.headers || {})}};
     if (init.body && typeof init.body !== "string") init.body = JSON.stringify(init.body);
+    if (init.method === "PATCH" && init.keepalive === undefined && (!init.body || init.body.length < 60000)) {
+      init.keepalive = true;
+    }
     const response = await fetch(`${base}${path}`, init);
     let data = {};
     try { data = await response.json(); } catch { /* Empty or failed response. */ }
@@ -18,16 +21,37 @@ export function createApi(base, scope) {
 export function createPoller(step, {delay = 1500, failed = () => {}, scope = () => null, retry = true} = {}) {
   let timer = null;
   let generation = 0;
-  function stop() { generation++; clearTimeout(timer); timer = null; }
+  let pendingWhileHidden = false;
+  function stop() { generation++; clearTimeout(timer); timer = null; pendingWhileHidden = false; }
+  function runNow(token, owner) {
+    if (token !== generation || owner !== scope()) return;
+    const next = () => { if (token === generation && owner === scope()) again(); };
+    Promise.resolve(step(next)).catch((error) => {
+      if (token !== generation || owner !== scope()) return;
+      failed(error);
+      if (retry) next();
+    });
+  }
   function again() {
     clearTimeout(timer);
     const token = generation, owner = scope();
-    timer = setTimeout(async () => {
+    const wait = document.hidden ? Math.max(delay * 4, 6000) : delay;
+    timer = setTimeout(() => {
       if (token !== generation || owner !== scope()) return;
-      const next = () => { if (token === generation && owner === scope()) again(); };
-      try { await step(next); }
-      catch (error) { if (token !== generation || owner !== scope()) return; failed(error); if (retry) next(); }
-    }, delay);
+      if (document.hidden) { pendingWhileHidden = true; again(); return; }
+      pendingWhileHidden = false;
+      runNow(token, owner);
+    }, wait);
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && pendingWhileHidden) {
+        pendingWhileHidden = false;
+        const token = generation, owner = scope();
+        clearTimeout(timer);
+        timer = setTimeout(() => runNow(token, owner), 50);
+      }
+    });
   }
   again.stop = stop;
   return again;

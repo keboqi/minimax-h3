@@ -8,12 +8,14 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import threading
 import time
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from h3_app.drama3.serving.server import SpeechRequestError
 from h3_app.errors import H3Error
@@ -48,7 +50,14 @@ class OmniBreezeServer:
         self.process: subprocess.Popen | None = None
         self.sleeping = False
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._active_lock = threading.Lock()
+        self._active_requests = 0
         self._ref_b64_cache: dict[str, str] = {}
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
 
     @property
     def take_engine_id(self) -> str:
@@ -96,15 +105,17 @@ class OmniBreezeServer:
         if not path.is_file():
             raise H3Error(f"Reference audio clip not found: {path}")
         cache_key = f"{path.resolve()}:{path.stat().st_mtime_ns}:{path.stat().st_size}"
-        cached = self._ref_b64_cache.get(cache_key)
+        with self._cache_lock:
+            cached = self._ref_b64_cache.get(cache_key)
         if cached is not None:
             return cached
         raw = path.read_bytes()
         mime = "audio/mpeg" if path.suffix.lower() == ".mp3" else "audio/wav"
         uri = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-        if len(self._ref_b64_cache) > 64:
-            self._ref_b64_cache.clear()
-        self._ref_b64_cache[cache_key] = uri
+        with self._cache_lock:
+            if len(self._ref_b64_cache) > 64:
+                self._ref_b64_cache.clear()
+            self._ref_b64_cache[cache_key] = uri
         return uri
 
     def healthy(self) -> bool:
@@ -280,17 +291,20 @@ class OmniBreezeServer:
         return True
 
     def release(self) -> None:
+        with self._active_lock:
+            if self._active_requests > 0:
+                return
         if not self.running() or self.sleeping:
             return
         if self.settings.sleep_mode == "auto":
             try:
-                resp = requests.post(
+                resp = self._session.post(
                     f"{self.base_url}/v1/omni/sleep",
                     json={"stage_ids": [0, 1], "level": 1},
                     timeout=30.0,
                 )
                 if resp.status_code == 404:
-                    resp = requests.post(f"{self.base_url}/sleep", params={"level": 1}, timeout=30.0)
+                    resp = self._session.post(f"{self.base_url}/sleep", params={"level": 1}, timeout=30.0)
                 if resp.status_code < 400:
                     self.sleeping = True
                     return
@@ -303,11 +317,23 @@ class OmniBreezeServer:
         self.process = None
         self.sleeping = False
         if proc is not None and proc.poll() is None:
-            proc.terminate()
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    proc.terminate()
+            else:
+                proc.terminate()
             try:
                 proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                if os.name != "nt":
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                else:
+                    proc.kill()
                 proc.wait(timeout=5.0)
 
     def payload(
@@ -346,22 +372,28 @@ class OmniBreezeServer:
         return body
 
     def speech(self, payload: dict[str, Any]) -> bytes:
+        with self._active_lock:
+            self._active_requests += 1
         try:
-            resp = requests.post(
-                f"{self.base_url}/v1/audio/speech",
-                json=payload,
-                timeout=getattr(self.runtime, "request_timeout", 120.0) * 4,
-            )
-        except requests.RequestException as exc:
-            raise SpeechRequestError(f"{self.label} request failed: {exc}", 503) from exc
-        if resp.status_code >= 400:
-            detail = resp.text[:500]
-            raise SpeechRequestError(
-                f"{self.label} speech request failed (HTTP {resp.status_code}): {detail}",
-                resp.status_code,
-                no_audio="no audio" in detail.lower(),
-            )
-        return resp.content
+            try:
+                resp = self._session.post(
+                    f"{self.base_url}/v1/audio/speech",
+                    json=payload,
+                    timeout=getattr(self.runtime, "request_timeout", 120.0) * 4,
+                )
+            except requests.RequestException as exc:
+                raise SpeechRequestError(f"{self.label} request failed: {exc}", 503) from exc
+            if resp.status_code >= 400:
+                detail = resp.text[:500]
+                raise SpeechRequestError(
+                    f"{self.label} speech request failed (HTTP {resp.status_code}): {detail}",
+                    resp.status_code,
+                    no_audio="no audio" in detail.lower(),
+                )
+            return resp.content
+        finally:
+            with self._active_lock:
+                self._active_requests = max(0, self._active_requests - 1)
 
 
 _BREEZE_SERVER: OmniBreezeServer | None = None

@@ -71,6 +71,7 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
         return target
 
     from h3_app.audio.music import mix_underscore_bed
+    from h3_app.drama3.results import lossless_master_for
 
     track = music_clip(clips, data)
     if track is None:
@@ -78,9 +79,10 @@ def mixed_audio(result, data: dict, clips: Path) -> Path:
     settings = music_settings(data)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f".{uuid4().hex}.mp3")
+    speech_input = lossless_master_for(source) or source
     try:
         mix_underscore_bed(
-            source,
+            speech_input,
             track,
             temporary,
             volume_percent=float(settings["music_volume"]),

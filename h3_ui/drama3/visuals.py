@@ -79,6 +79,7 @@ _still_metadata = still_metadata
 # {"portraits": {key: path}, "shots": [path, ...]}. A retry with the same mix, plan, model
 # and settings resumes after them.
 _FINISHED: OrderedDict[str, dict] = OrderedDict()
+_FINISHED_LOCK = Lock()
 _FINISHED_LIMIT = 8
 PLAN_TICK = 3  # Seconds between planning status updates.
 PLAN_TIMEOUT = 300  # Seconds before planning gives up on the writer.
@@ -98,11 +99,12 @@ def export_key(result_name, plan, engine, use_references, captured):
 
 
 def finished_images(key):
-    images = _FINISHED.setdefault(key, {"portraits": {}, "shots": []})
-    _FINISHED.move_to_end(key)
-    while len(_FINISHED) > _FINISHED_LIMIT:
-        _FINISHED.popitem(last=False)
-    return images
+    with _FINISHED_LOCK:
+        images = _FINISHED.setdefault(key, {"portraits": {}, "shots": []})
+        _FINISHED.move_to_end(key)
+        while len(_FINISHED) > _FINISHED_LIMIT:
+            _FINISHED.popitem(last=False)
+        return images
 
 
 def _size(engine, captured, width, height):
@@ -309,7 +311,7 @@ def _parallel_images(tasks, captured):
 
 def illustrate_shots(controller, engine, shots, captured, use_references, finished=None, portraits=None,
                      orientation="landscape", *, on_shot=None):
-    if engine != "gpt_image":
+    if engine not in HOSTED_IMAGE_PROVIDERS:
         return (yield from _illustrate_shots_serial(controller, engine, shots, captured, use_references,
                                                     finished, portraits, orientation, on_shot=on_shot))
     finished = {"portraits": {}, "shots": []} if finished is None else finished
@@ -453,23 +455,28 @@ def load_mix(deps, result_name):
     return audio, snapshot["settings"]
 
 
-def burned_subtitles(audio, size, orientation="landscape") -> str | None:
+def burned_subtitles(audio, size, orientation="landscape", resolution="720p") -> str | None:
     """The mix's lines as an ASS script at ``size`` percent, as the page's video preview shows them,
     each aligned word lighting up as it is spoken; None when the mix has no timed lines."""
+    from h3_app.drama3.visuals import video_size_for
+
     entries, words, _tones, _sounds = timeline_data((read_snapshot(Path(audio)) or {}).get("settings") or {})
     lines = [Line(speaker, text, start, end, word_pieces(text, line_words))
              for (speaker, text, start, end), line_words in zip(entries, words)]
-    width, height = VIDEO_SIZES[orientation_of(orientation)]
+    width, height = video_size_for(orientation, resolution)
     return ass_subtitles(lines, width=width, height=height, size=size) if lines else None
 
 
 def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None = None, progress=None,
-                  soundtrack=None, music=None):
+                  soundtrack=None, music=None, resolution: str = "720p", stopped=None):
     """Render the video from the mix's stills, beside the mix, and record it so it shows in Media.
 
     ``subtitles`` is the burned-in subtitles' size in percent, or 0 for none. ``scene`` provides
     the player's stills and cues when effects are enabled.
     """
+    from h3_app.drama3.results import lossless_master_for
+    from h3_app.drama3.visuals import EXPORT_STOPPED, resolution_of, video_size_for
+
     audio = Path(audio)
     record = read_stills(audio, root)
     if record is None:
@@ -481,22 +488,29 @@ def render_stills(audio, root, subtitles: int = 0, *, scene: EffectScene | None 
     shots, names = stills_shots(record)
     folder = stills_dir(audio, root)
     orientation = orientation_of(record.get("orientation"))
-    script = burned_subtitles(audio, subtitles, orientation) if subtitles else None
-    size = VIDEO_SIZES[orientation]
+    resolved_res = resolution_of(resolution)
+    script = burned_subtitles(audio, subtitles, orientation, resolved_res) if subtitles else None
+    size = video_size_for(orientation, resolved_res)
     images = [folder / name for name in names]
     options = {}
-    if soundtrack:
-        options["soundtrack"] = soundtrack
+    effective_soundtrack = soundtrack or lossless_master_for(audio)
+    if effective_soundtrack:
+        options["soundtrack"] = effective_soundtrack
     if scene is not None:
         def frame_batches(workspace):
             return capture_frames(workspace, scene.shots, scene.sounds, images, size,
-                                  sum(shot.frames for shot in shots), progress)
+                                  sum(shot.frames for shot in shots), progress, stopped=stopped)
 
         options["frame_batches"] = frame_batches
-    video = render_video(audio, shots, images, audio.parent, subtitles=script, size=size, **options)
+    token = EXPORT_STOPPED.set(stopped)
+    try:
+        video = render_video(audio, shots, images, audio.parent, subtitles=script, size=size, **options)
+    finally:
+        EXPORT_STOPPED.reset(token)
     write_snapshot(video, {"family": ILLUSTRATED_FAMILY, "settings": {
         **(record.get("details") or {}), "source": audio.name, "stills": record["revision"],
         "subtitles": subtitles, "effects_revision": scene.revision if scene else None,
+        "export_resolution": resolved_res,
         **(music or {})}})
     return video
 
@@ -574,7 +588,8 @@ def draw_stills(controller, deps, result_name, engine, style, limit, use_referen
     yield from illustrate_shots(controller, engine, [shots[i] for i in picked], captured, use_references,
                                 finished, prompts, orientation, on_shot=publish)
     stills_record = folder / STILLS_RECORD
-    _FINISHED.pop(key, None)  # A fresh drawing of the same settings draws new illustrations.
+    with _FINISHED_LOCK:
+        _FINISHED.pop(key, None)  # A fresh drawing of the same settings draws new illustrations.
     drew = f"{len(picked)} image{'s' if len(picked) != 1 else ''}"
     yield str(stills_record), f"Drew {drew}. They play with the mix here; Save to Media renders the video."
 

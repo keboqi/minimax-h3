@@ -298,6 +298,7 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
                          choices={**WRITER_CHOICES, "script_mode": writer.DRAMA3_SCRIPT_MODES})
             if (data.get("text"), data.get("script_mode")) != before:
                 data["prepared"] = False
+                data["_script_rev"] = int(data.get("_script_rev") or 0) + 1
                 sync_sounds(actions, data)
         return payload(owner_of(request), name)
 

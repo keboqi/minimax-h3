@@ -1317,10 +1317,16 @@ async function ensureLayerPipelines() {
 }
 
 export async function probeWebGPU(onChange, { layers = false } = {}) {
-  if (onChange) probeListeners.add(onChange);
   if (gpuState === "unavailable") return false;
   if (gpuState === "ready") {
+    if (layers && !(gpuBasePipeline && gpuLayerPipeline && gpuCompositePipeline) && onChange) {
+      probeListeners.add(onChange);
+    }
     return layers ? ensureLayerPipelines() : true;
+  }
+  if (onChange) {
+    if (probeListeners.size > 32) probeListeners.clear();
+    probeListeners.add(onChange);
   }
   if (!probePromise) {
     const gpu = globalThis.navigator?.gpu;

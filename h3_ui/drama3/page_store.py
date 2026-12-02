@@ -25,6 +25,12 @@ def project_lock(name: str) -> RLock:
         return _LOCKS.setdefault(str(name), RLock())
 
 
+def drop_project_lock(name: str) -> None:
+    """Release cached lock entry for a deleted or renamed project."""
+    with _GUARD:
+        _LOCKS.pop(str(name), None)
+
+
 @contextmanager
 def editing(store, name: str, *, reset_result=False) -> Iterator[dict]:
     """Hold the project's lock, yield its saved data to edit in place, then save it.

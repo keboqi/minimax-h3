@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from fastapi import Body, FastAPI, Request
+from fastapi.responses import Response
 
 from h3_app.audio.breeze_script import (
     BREEZE_TRANSLATE_MODES,
@@ -49,7 +50,7 @@ from .page_script import boot_payload, install_script_routes, rewrite_project, s
 from .page_library import install_library_routes
 from .page_music import (MUSIC_FIELD, applied_music, desired_music, generate_track, mixed_audio, music_clip,
                          music_mix_id, music_settings, music_track, needs_music_clip, publish_mix, remember_applied_music)
-from .page_store import editing, project_lock
+from .page_store import drop_project_lock, editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
 from .result_view import clean_line
 from .page_adapter import generation_values as generation_values, SpeechProgress
@@ -232,7 +233,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             return "Wait for the voices and sounds being made, then run Auto."
         return None
 
-    runs = Runs(busy="This project is already speaking.", lock=admission_lock, blocked=speak_blocked)
+    runs = Runs(busy="This project is already speaking.", lock=admission_lock, blocked=speak_blocked, shared=True)
     clips = Path(output_dir) / "h3" / ".soundstage" / "clips"
     generate_music = owned_generation(music.generate_music3, "music") if gpu and music is not None else None
 
@@ -322,9 +323,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
 
         owner_of(request)
         effect_kinds = {
-            preset["id"]: preset["kind"]
-            for preset in EFFECT_PRESETS
-            if isinstance(preset, dict) and preset.get("id") and preset.get("kind")
+            preset_id: spec["kind"]
+            for preset_id, spec in EFFECT_PRESETS.items()
+            if isinstance(spec, dict) and preset_id and spec.get("kind")
         }
         return {
             "gpu": has_gpu(),
@@ -369,12 +370,93 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             apply_fields(data, body, SETTING_FIELDS, SETTING_RANGES, choices=SETTING_CHOICES)
         return payload(owner, name)
 
+    def _plan_sidecar_paths(project_name: str) -> tuple[Path, Path]:
+        import hashlib
+        digest = hashlib.sha256(project_name.encode()).hexdigest()
+        root = Path(output_dir)
+        return (
+            root / ".soundstage" / "plans" / f".{digest}.visual_plan.json",
+            root / ".soundstage" / "stills" / digest,
+        )
+
+    @app.patch(f"{api}/project/rename", include_in_schema=False)
+    @guarded
+    def rename_project(name: str, request: Request, body: dict = Body(...)):
+        """Rename a Soundstage project and migrate its pre-speech plan/stills sidecars."""
+        import shutil
+        owner = owner_of(request)
+        new_name = " ".join(str(body.get("new_name") or "").split())
+        if not new_name:
+            raise H3Error("Enter a project name.")
+        with admission_lock:
+            if example_blocked(owner, name):
+                raise H3Error("Wait for the project's active run to finish before renaming.")
+            with project_lock(name):
+                store.rename_soundstage_project(name, new_name)
+                if new_name != name:
+                    old_plan, old_stills = _plan_sidecar_paths(name)
+                    new_plan, new_stills = _plan_sidecar_paths(new_name)
+                    if old_plan.is_file() and not new_plan.exists():
+                        new_plan.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            old_plan.replace(new_plan)
+                        except OSError:
+                            shutil.move(str(old_plan), str(new_plan))
+                    if old_stills.is_dir() and not new_stills.exists():
+                        new_stills.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            old_stills.replace(new_stills)
+                        except OSError:
+                            shutil.move(str(old_stills), str(new_stills))
+                    drop_project_lock(name)
+        return {
+            **payload(owner, new_name),
+            "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()],
+        }
+
+    @app.post(f"{api}/project/duplicate", include_in_schema=False)
+    @guarded
+    def duplicate_project(name: str, request: Request, body: dict = Body(default={})):
+        """Clone a Soundstage project's script, cast, sounds, and settings into a new project."""
+        from copy import deepcopy
+        owner = owner_of(request)
+        new_name = " ".join(str(body.get("new_name") or "").split()) or f"{name} (copy)"
+        with project_lock(name):
+            data, _ = project(name)
+            cloned = deepcopy(data)
+        for ephemeral in ("_prepare_digest", "_prepare_revision", "_writer_proposal", "applied_music"):
+            cloned.pop(ephemeral, None)
+        with project_lock(new_name):
+            store.create_soundstage_project(new_name, cloned)
+        return {
+            **payload(owner, new_name),
+            "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()],
+        }
+
+    @app.delete(f"{api}/project", include_in_schema=False)
+    @guarded
+    def delete_project(name: str, request: Request):
+        """Delete a Soundstage project and clean up orphaned pre-speech plan/stills."""
+        import shutil
+        owner = owner_of(request)
+        with admission_lock:
+            if example_blocked(owner, name):
+                raise H3Error("Wait for the project's active run to finish before deleting.")
+            with project_lock(name):
+                store.delete_soundstage_project(name)
+                old_plan, old_stills = _plan_sidecar_paths(name)
+                old_plan.unlink(missing_ok=True)
+                if old_stills.is_dir():
+                    shutil.rmtree(old_stills, ignore_errors=True)
+                drop_project_lock(name)
+        return {"deleted": name, "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()]}
+
     @app.post(f"{api}/project/prepare", include_in_schema=False)
     @guarded
     def prepare_project(name: str, request: Request, body: dict = Body(...)):
         """Atomic CPU-safe validate-and-apply for Workshop handoffs with digest and revision checks."""
         from .controls import DRAMA3_VOICE_SLOTS
-        from .page_script import _apply_cast, _setting, failed as reply_failed, sync_sounds, writer_slots
+        from .page_script import NEW_PROJECT, _apply_cast, _setting, failed as reply_failed, sync_sounds, writer_slots
         from .page_video import VIDEO_FIELDS, VIDEO_RANGES, video_settings
         from h3_app.drama3.visual_plan import check_plan_reply
 
@@ -388,7 +470,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         existing_names = {proj_name for proj_name, _ in store.soundstage_projects()}
         created_new = name not in existing_names
         if created_new:
-            store.create_soundstage_project(name)
+            store.create_soundstage_project(name, dict(NEW_PROJECT))
         else:
             current_data, current_result = project(name)
             if current_result is not None or example_blocked(owner, name):
@@ -448,10 +530,9 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                         apply_fields(data, vsettings, VIDEO_FIELDS, VIDEO_RANGES)
                     vreply = str(visuals_body.get("reply") or "")
                     if vreply.strip():
-                        _, mix_settings = planning_mix(name, data, None, video_export, store=store)
-                        parsed_plan, _ = check_plan_reply(
-                            vreply, mix_settings, runtime=runtime_config() if runtime_config else None)
+                        _, mix_settings = planning_mix(name, data, None, video_export, store=None)
                         resolved = video_settings(data, video_export.engines)
+                        parsed_plan, _ = check_plan_reply(vreply, mix_settings, int(resolved["limit"]))
                         data["video_limit"] = len(parsed_plan["shots"])
                         data["visual_plan"] = {"style": resolved["style"], "limit": len(parsed_plan["shots"]),
                                                "plan": parsed_plan}
@@ -503,6 +584,60 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         if not key.isalnum() or key not in keys:
             raise not_found()
         return file_response(Path(takes_dir()) / f"{key}.wav", media_type="audio/wav")
+
+    @app.get(f"{api}/project/music/audio", include_in_schema=False)
+    def project_music_audio(name: str, request: Request):
+        """Stream the project's standalone background music clip for audition."""
+        with found():
+            owner_of(request)
+            with project_lock(name):
+                data, _ = project(name)
+                path = music_clip(clips, data)
+        if path is None or not path.is_file():
+            raise not_found()
+        return file_response(path, cache="private, no-cache")
+
+    @app.get(f"{api}/subtitles", include_in_schema=False)
+    def project_subtitles(name: str, request: Request, format: str = "srt"):
+        """Download timed subtitles (.srt or .vtt) for the project's generated mix."""
+        with found():
+            owner_of(request)
+            _, result = project(name)
+        if not result:
+            raise not_found()
+        fmt = str(format or "srt").lower()
+        if fmt not in ("srt", "vtt"):
+            raise not_found()
+        tl = timeline_payload(result_settings(result))
+        lines = tl.get("lines") or []
+
+        def _ts(sec: float, sep: str) -> str:
+            total_ms = max(0, int(round(float(sec) * 1000)))
+            h, rem = divmod(total_ms, 3600000)
+            m, rem = divmod(rem, 60000)
+            s, ms = divmod(rem, 1000)
+            return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
+
+        out = ["WEBVTT", ""] if fmt == "vtt" else []
+        sep = "." if fmt == "vtt" else ","
+        for idx, line in enumerate(lines, 1):
+            start = float(line.get("start") or 0)
+            end = max(start + 0.05, float(line.get("end") or start + 0.05))
+            speaker = str(line.get("speaker") or "").strip()
+            text = str(line.get("text") or "").strip()
+            body = f"{speaker}: {text}" if speaker else text
+            if fmt == "srt":
+                out.append(str(idx))
+            out.append(f"{_ts(start, sep)} --> {_ts(end, sep)}")
+            out.append(body)
+            out.append("")
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_") or "soundstage"
+        media_type = "text/vtt; charset=utf-8" if fmt == "vtt" else "application/x-subrip; charset=utf-8"
+        return Response(
+            content="\n".join(out),
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{safe_stem}.{fmt}"'},
+        )
 
     @app.post(f"{api}/project/clear-history-takes", include_in_schema=False)
     @guarded
@@ -581,6 +716,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def speak_job(run, owner: str, session, name: str, action: str, line=None, body=None) -> None:
         """Speak, remix or regenerate a line from the project as it is saved now."""
         data, previous_result = project(name)
+        start_script_rev = int(data.get("_script_rev") or 0)
         soundtrack = desired_music(data) if action != REGENERATE else applied_music(data)
         if action != REGENERATE and needs_music_clip(clips, soundtrack):
             require_music()
@@ -662,7 +798,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             run.status = "Mixing background music…"
         publish_mix(store, name, result, soundtrack, clips, stopped=lambda: run.stop_requested)
         run.revision += 1
-        if video_export is not None:
+        current_data, _ = project(name)
+        script_changed = int(current_data.get("_script_rev") or 0) != start_script_rev
+        if script_changed:
+            run.message = "Speech ready, but the script was edited while speaking. Speak again to match your latest edits."
+        elif video_export is not None:
             try:
                 carry_project_stills(store, name, previous_result, result, video_export)
             except H3Error as exc:

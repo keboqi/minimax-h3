@@ -1,23 +1,48 @@
 """Plan illustrated shots on the finished mix, manage stills/plans on disk, and render video."""
 
 from contextlib import ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 from itertools import count
 import json
 from pathlib import Path
 from shutil import copyfile
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
+from typing import Callable
 from uuid import uuid4
 
 from h3_app.drama3.visual_styles import DEFAULT_STYLE, STYLE_PRESETS, reference_direction
 from h3_app.errors import H3Error
+from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.processes import run_media_process
 
 
 FPS = 24
 VIDEO_SIZES = {"landscape": (1280, 720), "portrait": (720, 1280)}
+EXPORT_RESOLUTIONS = ("720p", "1080p")
+VIDEO_SIZES_BY_RESOLUTION = {
+    "720p": {"landscape": (1280, 720), "portrait": (720, 1280)},
+    "1080p": {"landscape": (1920, 1080), "portrait": (1080, 1920)},
+}
+EXPORT_STOPPED: ContextVar[Callable[[], bool] | None] = ContextVar("soundstage_export_stopped", default=None)
+
+
+def resolution_of(value) -> str:
+    return value if value in EXPORT_RESOLUTIONS else "720p"
+
+
+def video_size_for(orientation, resolution="720p") -> tuple[int, int]:
+    return VIDEO_SIZES_BY_RESOLUTION[resolution_of(resolution)][orientation_of(orientation)]
+
+
+def _check_export_cancelled() -> None:
+    check_cancelled()
+    stopped = EXPORT_STOPPED.get()
+    if stopped is not None and stopped():
+        raise JobCancelled("Video export interrupted.")
 
 
 @dataclass(frozen=True)
@@ -42,9 +67,50 @@ def orientation_of(value):
 
 
 def _encode(arguments, cwd=None):
+    _check_export_cancelled()
     result = run_media_process(["ffmpeg", "-nostdin", "-y", "-v", "error", *arguments], timeout=7200, cwd=cwd)
     if result.returncode:
         raise H3Error(f"Illustrated video export failed: {result.stderr.strip()[-600:]}")
+
+
+def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str | None, folder: Path) -> None:
+    """Stream composited MJPEG frame batches into a single FFmpeg encode pass (no temp MP4s, no dual x264)."""
+    cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error",
+           "-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", "pipe:0",
+           "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0"]
+    if subtitles:
+        (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
+        cmd += ["-vf", "ass=subtitles.ass"]
+    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+            "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(output)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder)
+    try:
+        assert proc.stdin is not None
+        for file_path, _frames in batches:
+            _check_export_cancelled()
+            with Path(file_path).open("rb") as src:
+                while chunk := src.read(1 << 20):
+                    _check_export_cancelled()
+                    proc.stdin.write(chunk)
+        proc.stdin.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        returncode = proc.wait(timeout=7200)
+        if returncode:
+            raise H3Error(f"Illustrated video export failed: {stderr.strip()[-600:]}")
+    except BaseException:
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        raise
 
 
 def render_video(audio, shots, images, output_dir, subtitles: str | None = None, size=(1280, 720),
@@ -53,8 +119,7 @@ def render_video(audio, shots, images, output_dir, subtitles: str | None = None,
 
     ``frame_batches`` produces (JPEG stream, frame count) pairs in the temporary workspace.
     ``subtitles``, an ASS script (``h3_app.burned_subtitles``), is burned in over the joined
-    shots, which then encode once more instead of being copied. ``size`` is the video's width and
-    height: 720x1280 for a portrait video.
+    shots in one pass for piped effect frames or over concatenated still segments.
     """
     width, height = (int(side) for side in size)
     output_dir = Path(output_dir).resolve()
@@ -66,29 +131,27 @@ def render_video(audio, shots, images, output_dir, subtitles: str | None = None,
               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=-1")
     with TemporaryDirectory(dir=output_dir, prefix=".illustrated-") as temp, ExitStack() as stack:
         folder = Path(temp)
-        entries = []
-        if frame_batches is None:
-            inputs = _still_segments(shots, images, canvas)
-        else:
+        partial = folder / "video.mp4"
+        if frame_batches is not None:
             batches = frame_batches(folder)
             stack.callback(batches.close)
-            inputs = ((["-f", "image2pipe", "-framerate", str(FPS), "-c:v", "mjpeg", "-i", str(file)], frames)
-                      for file, frames in batches)
-        for i, (args, frames) in enumerate(inputs):
-            segment = folder / f"segment-{i}.mp4"
-            _encode([*args, "-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                     "-preset", "veryfast", str(segment)])
-            entries.append(f"file '{segment.name}'")
-        playlist = folder / "shots.txt"
-        playlist.write_text("\n".join(entries), encoding="ascii")
-        partial = folder / "video.mp4"
-        video = ["-c:v", "copy"]
-        if subtitles:
-            # Named relative to the working folder: a Windows drive colon would break the filter's syntax.
-            (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
-            video = ["-vf", "ass=subtitles.ass", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"]
-        _encode(["-f", "concat", "-i", str(playlist), "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0",
-                 *video, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(partial)], cwd=folder)
+            _encode_mjpeg_pipe(batches, soundtrack, partial, subtitles, folder)
+        else:
+            entries = []
+            for i, (args, frames) in enumerate(_still_segments(shots, images, canvas)):
+                segment = folder / f"segment-{i}.mp4"
+                _encode([*args, "-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                         "-preset", "veryfast", str(segment)])
+                entries.append(f"file '{segment.name}'")
+            playlist = folder / "shots.txt"
+            playlist.write_text("\n".join(entries), encoding="ascii")
+            video = ["-c:v", "copy"]
+            if subtitles:
+                # Named relative to the working folder: a Windows drive colon would break the filter's syntax.
+                (folder / "subtitles.ass").write_text(subtitles, encoding="utf-8")
+                video = ["-vf", "ass=subtitles.ass", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"]
+            _encode(["-f", "concat", "-i", str(playlist), "-i", str(soundtrack), "-map", "0:v:0", "-map", "1:a:0",
+                     *video, "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(partial)], cwd=folder)
         output = output_dir / f"{audio.stem}_illustrated_{uuid4().hex[:8]}.mp4"
         partial.replace(output)
     return output

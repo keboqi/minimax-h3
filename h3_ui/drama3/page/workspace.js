@@ -252,8 +252,7 @@ export function startWorkspace() {
         if (owner === scope()) toast(error.message);
       }
       if (pending !== planEdits || owner !== scope()) return saved;
-      // Refresh after the queued edits so an earlier reply cannot reset a newer choice.
-      document.activeElement?.blur();
+      // Refresh after the queued edits without stealing focus from the next control the user moved to.
       renderVideo();
       renderSteps();
       renderActions();
@@ -436,6 +435,13 @@ export function startWorkspace() {
     if (isRunning() || castRunning()) return;
     try {
       await flushEdits();
+      const text = state.project?.script?.text || "";
+      const hasNamedLines = text.split("\n").some((line) => NAME.test(line));
+      if (!state.project?.script?.prepared && !state.project?.result && hasNamedLines) {
+        if (!confirm("This script already has speaker lines but was edited manually. Auto-produce will rewrite it with the AI writer before speaking.\n\nPress OK to rewrite and produce, or Cancel to keep your exact script (use Cast & Mix to produce without rewriting).")) {
+          return;
+        }
+      }
       const data = await api(named("/auto"), {method: "POST", body: {writer: writerService()}});
       state.run = data.run;
       autoRevision = data.run?.revision ?? 0;
@@ -449,6 +455,35 @@ export function startWorkspace() {
 
   function isRunning() { return Boolean(state.run?.active); }
   let autoRevision = 0;
+
+  async function generateBackgroundMusic() {
+    if (isRunning() || videoRunning() || !state.boot.gpu) return;
+    try {
+      await flushEdits();
+      const data = await api(named("/project/music"), {method: "POST", body: {writer: writerService()}});
+      state.run = data.run;
+      renderBackgroundMusic();
+      renderActions();
+      poll();
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function removeBackgroundMusic() {
+    if (isRunning() || videoRunning()) return;
+    if (!confirm("Remove the generated background music track from this project?")) return;
+    try {
+      await flushEdits();
+      const project = await api(named("/project/music"), {method: "DELETE"});
+      reconcile(project);
+      renderBackgroundMusic();
+      renderActions();
+      toast("Background music removed.");
+    } catch (error) {
+      toast(error.message);
+    }
+  }
 
   function renderBackgroundMusic() {
     const project = state.project;
@@ -467,6 +502,30 @@ export function startWorkspace() {
       volume.value = settings.music_volume;
       $("music-volume-value").value = `${volume.value}%`;
       ducking.checked = settings.music_ducking;
+      const preview = $("music-preview");
+      if (preview) {
+        preview.hidden = !project.background_music;
+        if (project.background_music) {
+          const url = `${API}${named("/project/music/audio")}`;
+          if (preview.dataset.url !== url) { preview.src = url; preview.dataset.url = url; }
+        } else if (preview.dataset.url) {
+          preview.pause();
+          preview.removeAttribute("src");
+          delete preview.dataset.url;
+        }
+      }
+      const genBtn = $("generate-background-music");
+      if (genBtn) {
+        const makingMusic = isRunning() && (state.run.task === "music" || state.run.stage === "music");
+        genBtn.hidden = !state.boot.background_music;
+        genBtn.disabled = !state.boot.gpu || isRunning() || videoRunning();
+        genBtn.textContent = makingMusic ? "Generating track…" : project.background_music ? "Generate new track" : "Generate track";
+      }
+      const remBtn = $("remove-background-music");
+      if (remBtn) {
+        remBtn.hidden = !project.background_music;
+        remBtn.disabled = isRunning() || videoRunning();
+      }
     }
     const status = $("background-music-status");
     status.hidden = available && !project.music_pending && !settings.music_enabled;
@@ -501,10 +560,18 @@ export function startWorkspace() {
     const project = state.project;
     const result = project.result;
     const running = isRunning();
+    const savingVideo = Boolean(state.videoRun?.active && state.videoRun.kind === "save");
     const title = $("action-title");
     const detail = $("action-detail");
     detail.classList.remove("error");
-    if (running && (state.run.stage === "music" || state.run.task === "music")) {
+    if (savingVideo) {
+      title.textContent = "Saving video to Media…";
+      detail.textContent = state.videoRun.status || "Rendering…";
+    } else if (!running && state.videoRun?.kind === "save" && state.videoRun?.error) {
+      title.textContent = "Video save stopped";
+      detail.textContent = state.videoRun.error;
+      detail.classList.add("error");
+    } else if (running && (state.run.stage === "music" || state.run.task === "music")) {
       title.textContent = "Making background music…";
       detail.textContent = state.run.status || "Waiting to start…";
     } else if (running && state.run.task === "words") {
@@ -544,11 +611,12 @@ export function startWorkspace() {
       }
     }
     $("speak").textContent = result ? "Speak again" : "Speak";
-    $("speak").disabled = running || !state.boot.gpu;
-    $("remix").disabled = running || !state.boot.gpu || !result;
+    $("speak").disabled = running || savingVideo || !state.boot.gpu;
+    $("remix").disabled = running || savingVideo || !state.boot.gpu || !result;
     $("speak").title = $("remix").title = state.boot.gpu ? "" : NO_GPU;
     $("remix").hidden = !result;
     $("interrupt").hidden = !running;
+    $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
     if (regenerate) regenerate.disabled = running || !state.boot.gpu || !lineTakes(result)[state.picked];
   }
@@ -617,8 +685,27 @@ export function startWorkspace() {
   }
 
   let lastActive = -1;
+  let lastLit = new Set();
+  function syncMiniPlayer() {
+    const pill = $("mini-player");
+    if (!pill) return;
+    const result = state.project?.result;
+    const playing = Boolean(result && !mix.paused);
+    const showPill = Boolean(result && !PLAYER_SCREENS.includes(state.screen) && (playing || (mix.currentTime || 0) > 0));
+    pill.hidden = !showPill;
+    if (!showPill) return;
+    const btn = $("mini-play");
+    if (btn) {
+      btn.textContent = playing ? "❚❚" : "▶";
+      btn.setAttribute("aria-label", playing ? "Pause mix" : "Play mix");
+    }
+    const clk = $("mini-clock");
+    if (clk) clk.textContent = `${clock(mix.currentTime || 0)} / ${clock(result.duration || mix.duration || 0)}`;
+  }
+
   function sync() {
     const result = state.project?.result;
+    syncMiniPlayer();
     if (!result) return;
     const time = mix.currentTime || 0;
     const duration = result.duration || mix.duration || 0;
@@ -652,12 +739,16 @@ export function startWorkspace() {
         const index = Number(button.dataset.line);
         const line = result.lines[index];
         if (!line) continue;
-        button.classList.toggle("playing", lit.has(index));
-        button.classList.toggle("past", line.end <= time && !lit.has(index));
-        for (const word of button.querySelectorAll(".word")) {
-          const start = Number(word.dataset.start), end = Number(word.dataset.end);
-          word.classList.toggle("spoken", lit.has(index) && start <= time);
-          word.classList.toggle("current", lit.has(index) && start <= time && time < end + 0.08);
+        const isLit = lit.has(index);
+        const wasLit = lastLit.has(index);
+        button.classList.toggle("playing", isLit);
+        button.classList.toggle("past", line.end <= time && !isLit);
+        if (isLit || wasLit) {
+          for (const word of button.querySelectorAll(".word")) {
+            const start = Number(word.dataset.start), end = Number(word.dataset.end);
+            word.classList.toggle("spoken", isLit && start <= time);
+            word.classList.toggle("current", isLit && start <= time && time < end + 0.08);
+          }
         }
       }
       if (active >= 0 && active !== lastActive && !mix.paused && $("follow").checked) {
@@ -665,6 +756,7 @@ export function startWorkspace() {
         if (row) list.scrollTo({top: row.offsetTop - list.offsetTop - (list.clientHeight - row.offsetHeight) / 2, behavior: "smooth"});
       }
     }
+    lastLit = lit;
     lastActive = state.screen === "mix" ? active : -1;
     paintStills(time);
     const caption = $("video-caption");
@@ -822,12 +914,16 @@ export function startWorkspace() {
     if (videoRunning()) pollVideo();
   }
 
-  function show(screen) {
+  function show(screen, {replace = false} = {}) {
     if (!SCREENS.includes(screen) || !state.project) return;
+    if (screen === "illustrate" && !state.boot?.video) screen = "mix";
     if (screen !== state.screen) window.scrollTo({top: 0});
     state.screen = screen;
-    if (location.hash !== `#${screen}`) history.replaceState(null, "", `#${screen}`);
-    if (!PLAYER_SCREENS.includes(screen)) { mixAudio.pause(); mixVideo.pause(); takeAudio.pause(); }
+    if (location.hash !== `#${screen}`) {
+      if (replace) history.replaceState(null, "", `#${screen}`);
+      else history.pushState(null, "", `#${screen}`);
+    }
+    if (!PLAYER_SCREENS.includes(screen)) { mixVideo.pause(); takeAudio.pause(); }
     if (screen !== "script") scriptView.stopPreview();
     if (screen !== "cast") flushSlots();
     // Illustrate is about the pictures: show them when there are any.
@@ -896,12 +992,13 @@ export function startWorkspace() {
   }
 
   function proposalDialog(title, contents, apply) {
-    const dialog = h("dialog", {}, h("h2", {}, title), contents,
-      h("button", {type: "button", class: "btn", onclick: async () => {
-        try { await flushEdits(); await apply(); dialog.close(); }
-        catch (error) { toast(error.message); }
-      }}, "Apply saved result"),
-      h("button", {type: "button", class: "btn", onclick: () => dialog.close()}, "Close"));
+    const dialog = h("dialog", {class: "dialog"}, h("h2", {}, title), contents,
+      h("div", {class: "dialog-buttons"},
+        h("button", {type: "button", class: "btn", onclick: () => dialog.close()}, "Close"),
+        h("button", {type: "button", class: "btn btn-primary", onclick: async () => {
+          try { await flushEdits(); await apply(); dialog.close(); }
+          catch (error) { toast(error.message); }
+        }}, "Apply saved result")));
     dialog.addEventListener("close", () => dialog.remove());
     document.body.append(dialog); dialog.showModal();
   }
@@ -1024,6 +1121,60 @@ export function startWorkspace() {
     }
   }
 
+  async function renameProject() {
+    $("project-menu").open = false;
+    if (!state.project) return;
+    const next = prompt("New project name:", state.project.name);
+    if (!next || !next.trim() || next.trim() === state.project.name) return;
+    try {
+      await flushEdits();
+      const data = await api(named("/project/rename"), {method: "PATCH", body: {new_name: next.trim()}});
+      if (data.projects) state.boot.projects = data.projects;
+      await loadProject(data.name, {keepPick: true});
+      toast(`Renamed project to “${data.name}”.`);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function duplicateProject() {
+    $("project-menu").open = false;
+    if (!state.project) return;
+    const next = prompt("Name for the duplicated project:", `${state.project.name} (copy)`);
+    if (!next || !next.trim()) return;
+    try {
+      await flushEdits();
+      const data = await api(named("/project/duplicate"), {method: "POST", body: {new_name: next.trim()}});
+      if (data.projects) state.boot.projects = data.projects;
+      await loadProject(data.name);
+      toast(`Duplicated to “${data.name}”.`);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function deleteProject() {
+    $("project-menu").open = false;
+    if (!state.project) return;
+    const target = state.project.name;
+    if (!confirm(`Delete project “${target}”? Saved mix files stay in Media, but the project draft and plan will be removed.`)) return;
+    try {
+      await flushEdits();
+      const data = await api(named("/project", target), {method: "DELETE"});
+      state.boot.projects = data.projects || [];
+      toast(`Deleted “${target}”.`);
+      if (!state.boot.projects.length) {
+        state.project = null;
+        $("app").hidden = true;
+        showEmpty();
+      } else {
+        await loadProject(state.boot.projects[0].name);
+      }
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
   // -- Cast & sounds ---------------------------------------------------------
   let library = null;
   let libraryLoad = 0;
@@ -1088,6 +1239,29 @@ export function startWorkspace() {
       if (add && added) { layout.ensureCastSection(kind); pickSlot(kind, added.slot); }
       else { state.castPick = null; renderCast(); }
     });
+  }
+
+  function deleteSlot(kind, slot) {
+    castCall(`/project/slot?kind=${kind}&slot=${slot}`, {method: "DELETE"}).then((project) => {
+      if (!project) return;
+      state.castPick = null;
+      renderCast();
+      toast(kind === "voice" ? "Speaker slot removed." : "Sound slot removed.");
+    });
+  }
+
+  async function syncCastFromScript() {
+    try {
+      await flushEdits();
+      const project = await api(named("/project/cast/sync-from-script"), {method: "POST"});
+      if (project) {
+        reconcile(project);
+        renderAll();
+        toast("Added missing script speakers to Cast & sounds.");
+      }
+    } catch (error) {
+      toast(error.message);
+    }
   }
 
   function useSaved(kind, slot, key) {
@@ -1286,6 +1460,11 @@ export function startWorkspace() {
     } catch { /* Framed by another origin. */ }
     $("project").addEventListener("change", (event) => loadProject(event.target.value).catch((error) => toast(error.message)));
     $("new-project").addEventListener("click", newProject);
+    $("project-rename")?.addEventListener("click", renameProject);
+    $("project-duplicate")?.addEventListener("click", duplicateProject);
+    $("project-delete")?.addEventListener("click", deleteProject);
+    $("mini-play")?.addEventListener("click", () => { if (mix.paused) mix.play(); else mix.pause(); syncMiniPlayer(); });
+    $("mini-open")?.addEventListener("click", () => show("mix"));
     $("new-cancel").addEventListener("click", () => $("new-dialog").close());
     $("new-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1314,7 +1493,11 @@ export function startWorkspace() {
     $("add-sound").addEventListener("click", () => resizeSlots("sound", true));
     $("speaker-group").addEventListener("change", (event) => saveCastSettings({speaker_group: event.target.value}));
     $("clip-input").addEventListener("change", (event) => uploadClip(event.target.files[0]));
-    window.addEventListener("hashchange", () => show(location.hash.slice(1)));
+    window.addEventListener("hashchange", () => show(location.hash.slice(1), {replace: true}));
+    window.addEventListener("popstate", () => {
+      const target = location.hash.slice(1);
+      if (SCREENS.includes(target)) show(target, {replace: true});
+    });
     $("speak").addEventListener("click", () => speak("generate"));
     $("remix").addEventListener("click", () => speak("remix"));
     $("music-enabled").addEventListener("change", (event) => {
@@ -1323,6 +1506,8 @@ export function startWorkspace() {
       saves.queue(state.project.name, "music", {music_enabled}, 0);
       renderBackgroundMusic();
     });
+    $("generate-background-music")?.addEventListener("click", generateBackgroundMusic);
+    $("remove-background-music")?.addEventListener("click", removeBackgroundMusic);
     $("remix-background-music").addEventListener("click", () => { show("mix"); speak("remix"); });
     $("music-volume").addEventListener("input", (event) => {
       $("music-volume-value").value = `${event.target.value}%`;
@@ -1338,6 +1523,10 @@ export function startWorkspace() {
     const area = $("script-text");
     area.addEventListener("input", () => { paintEditor(); saveScript({text: area.value}); });
     area.addEventListener("blur", () => flushScript());
+    $("syntax-strip")?.addEventListener("click", (event) => {
+      const chip = event.target.closest(".syntax-chip[data-insert]");
+      if (chip) insertSyntax(chip.dataset.insert);
+    });
     scriptView.bind();
     $("title").addEventListener("input", (event) => saveScript({title: event.target.value}));
     $("strict").addEventListener("change", (event) => saveScript({strict_source: event.target.checked}, {now: true}));
@@ -1348,6 +1537,7 @@ export function startWorkspace() {
     document.addEventListener("click", (event) => {
       if (!event.target.closest("#examples")) $("examples").open = false;
       if (!event.target.closest("#auto-menu")) $("auto-menu").open = false;
+      if (!event.target.closest("#project-menu") && $("project-menu")) $("project-menu").open = false;
     });
     const refreshExternalLibrary = () => {
       const group = state.project?.cast_settings?.speaker_group;
@@ -1363,16 +1553,43 @@ export function startWorkspace() {
         if (ev.data?.source !== "soundstage") refreshExternalLibrary();
       });
     } catch { /* BroadcastChannel unavailable */ }
+    const flushOnLeave = () => { flushScript(); flushSlots(); };
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) { flushScript(); flushSlots(); }
+      if (document.hidden) flushOnLeave();
       else refreshExternalLibrary();
     });
+    window.addEventListener("pagehide", flushOnLeave);
     document.addEventListener("keydown", (event) => {
-      if (!PLAYER_SCREENS.includes(state.screen) || event.target.closest("input, select, textarea, button") || !state.project?.result) return;
-      if (event.key === " ") { event.preventDefault(); if (mix.paused) mix.play(); else mix.pause(); }
-      if ((event.key === "c" || event.key === "C") && !event.ctrlKey && !event.metaKey && !event.altKey
-          && state.mediaMode === "video" && state.project.video) {
+      const typing = Boolean(event.target.closest("input, select, textarea, [contenteditable]"));
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && state.boot?.gpu && state.project && !isRunning()) {
+        event.preventDefault();
+        if (state.screen === "mix") speak("generate");
+        else if (state.screen === "script" || state.screen === "cast") { show("mix"); speak("generate"); }
+        return;
+      }
+      if (!PLAYER_SCREENS.includes(state.screen) || typing || !state.project?.result) return;
+      const onInteractiveButton = event.target.closest("button")
+        && !event.target.closest(".line, .clip, .shot-row, .shot-clip, #play");
+      if (event.key === " " && !onInteractiveButton) {
+        event.preventDefault();
+        if (mix.paused) mix.play(); else mix.pause();
+        return;
+      }
+      if (event.target.closest("button") && !event.target.closest(".line, .clip, .shot-row, .shot-clip")) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if ((event.key === "c" || event.key === "C") && state.mediaMode === "video" && state.project.video) {
         setSubtitles(!state.project.video.subtitles);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        seek(Math.max(0, (mix.currentTime || 0) - 5));
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        seek(Math.min(state.project.result.duration || mix.duration || 0, (mix.currentTime || 0) + 5));
+      } else if (state.screen === "mix" && (event.key === "j" || event.key === "J")) {
+        const total = state.project.result.lines.length;
+        if (total) pick(Math.min(total - 1, state.picked + 1), {seek: true});
+      } else if (state.screen === "mix" && (event.key === "k" || event.key === "K")) {
+        if (state.project.result.lines.length) pick(Math.max(0, state.picked - 1), {seek: true});
       }
     });
     try {
@@ -1383,7 +1600,10 @@ export function startWorkspace() {
     }
     const projects = state.boot.projects;
     if (!projects.length) { showEmpty(); return; }
-    if (SCREENS.includes(location.hash.slice(1))) state.screen = location.hash.slice(1);
+    const requestedScreen = location.hash.slice(1);
+    if (SCREENS.includes(requestedScreen) && (requestedScreen !== "illustrate" || state.boot.video)) {
+      state.screen = requestedScreen;
+    }
     const last = readPref(LAST_PROJECT);
     const first = projects.find((project) => project.name === last) ?? projects.find((project) => project.generated) ?? projects[0];
     try {
@@ -1400,7 +1620,7 @@ export function startWorkspace() {
 
 
   const layout = createLayout({$: (...args) => $(...args), shortMode, clock});
-  const {scriptSpeakers, highlight, paintEditor, renderWriter, renderWriterResult, renderScript, NAME, TOKEN} = createScript({
+  const {scriptSpeakers, highlight, paintEditor, insertSyntax, renderWriter, renderWriterResult, renderScript, NAME, TOKEN} = createScript({
     state,
     $: (...args) => $(...args),
     h,
@@ -1413,7 +1633,8 @@ export function startWorkspace() {
     loadExample,
     renderSaveState,
     painted: () => scriptView.painted(),
-    showCast: () => show("cast")
+    showCast: () => show("cast"),
+    syncCastFromScript,
   });
   const scriptView = createScriptView({
     state, $: (...args) => $(...args), h, svg, toneColor, scriptSpeakers, paintEditor, NAME, clock, rows,
@@ -1438,6 +1659,7 @@ export function startWorkspace() {
     reviewSlotProposal,
     saveCastSettings,
     resizeSlots,
+    deleteSlot,
     useSaved,
     make,
     chooseClip,
@@ -1447,6 +1669,8 @@ export function startWorkspace() {
     NAME,
     TOKEN,
     getLibrary: () => library,
+    previewAudio,
+    ICONS,
     onCastRendered: () => layout.renderCastOverview(state.project),
   });
   async function clearHistoryTakes() {
@@ -1545,7 +1769,8 @@ export function startWorkspace() {
     renderSlotEditor,
     field,
     toast,
-    poller
+    poller,
+    useSaved
   });
 
   const batch = createBatch({

@@ -473,8 +473,8 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const boot = state.boot.video;
     const video = state.project?.video;
     if (!video) return;
-    // Typing in one of its fields: redraw when it's left instead of losing what's being typed.
-    if (!force && dialog.contains(document.activeElement) && document.activeElement.matches("textarea, input[type=text]")) return;
+    // Typing or adjusting a control: redraw when it's left instead of losing the interaction.
+    if (!force && dialog.contains(document.activeElement) && document.activeElement.matches("textarea, input[type=text], input[type=range], select")) return;
     const busy = videoRunning();
     const drawing = videoRunning("preview");
     const estimatingDepth = videoRunning("depth");
@@ -524,6 +524,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
               type: "button", "aria-pressed": String(video.orientation === id), disabled: busy,
               onclick: () => video.orientation !== id && saveVideo({video_orientation: id})}, label))),
             h("span", {class: "muted small"}, "Wide for screens and slides, tall for phones. Drawn shots redraw in the new frame.")),
+          h("div", {class: "field"}, h("span", {class: "label"}, "Export resolution"),
+            h("div", {class: "seg", role: "group", "aria-label": "Export resolution"}, [["720p", "720p (fast)"], ["1080p", "1080p (HD)"]].map(([id, label]) => h("button", {
+              type: "button", "aria-pressed": String((video.export_resolution || "720p") === id), disabled: busy,
+              onclick: () => (video.export_resolution || "720p") !== id && saveVideo({video_export_resolution: id})}, label))),
+            h("span", {class: "muted small"}, "Resolution used when clicking Save to Media.")),
           videoField("Minimum shots", h("span", {class: "range-row"},
             h("input", {type: "range", min: boot.limits[0], max: boot.limits[1], step: 1, value: video.limit, disabled: busy,
                         oninput: (event) => { limitCount.textContent = event.target.value; },
@@ -578,8 +583,8 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const screen = $("screen-illustrate");
     const video = state.project.video;
     if (state.screen !== "illustrate" || !video) return;
-    // Leave the step alone while one of its fields is being typed in.
-    if (screen.contains(document.activeElement) && document.activeElement.matches("input[type=text], textarea")) return;
+    // Leave the step alone while one of its fields or selects is being interacted with.
+    if (screen.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=range], textarea, select")) return;
     const main = $("illustrate-main");
     const plan = video.plan;
     const rows = plan.rows;

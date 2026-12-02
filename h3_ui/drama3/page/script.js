@@ -1,5 +1,5 @@
 // Script view and local controls for Soundstage.
-export function createScript({state, $, h, toneColor, saveScript, writerService, storeWriterService, reviewWriterProposal, undoWriter, loadExample, renderSaveState, painted, showCast}) {
+export function createScript({state, $, h, toneColor, saveScript, writerService, storeWriterService, reviewWriterProposal, undoWriter, loadExample, renderSaveState, painted, showCast, syncCastFromScript = null}) {
   const NAME = /^(\s*)([^\s:：<>[\]{}|][^:：<>[\]{}|\n]{0,39}?)(\s*[:：])/;
   // A sound tag is colored with its description: <sound name="rain">Steady rain</sound>.
   const TOKEN = /(<sound\b[^>]*>(?:[^<\n]*<\/sound>)?|<\/sound>)|(<\|[^|]*\|>|<[^>]*>)|(\[[^\]\n]*\])|(\{[^{}\n]*\})/g;
@@ -24,7 +24,7 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
       const narrator = narrators.has(entry.name.toLowerCase());
       const tone = narrator ? "narrator" : String(character++ % 8);
       // A name the cast doesn't have is an error when speaking; "Speaker 2" means slot 2.
-      const known = !state.project.cast.length || cast.has(entry.name.toLowerCase()) || numbered.test(entry.name);
+      const known = cast.has(entry.name.toLowerCase()) || numbered.test(entry.name);
       return {...entry, tone, known};
     });
   }
@@ -77,8 +77,25 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
       unknown.length ? h("div", {class: "rail-warning", role: "note"},
         h("span", {}, `${unknown.map((speaker) => speaker.name).join(", ")} ${unknown.length > 1 ? "aren't" : "isn't"} in the cast, `
           + `so ${unknown.length > 1 ? "their lines" : "that line"} can't be spoken.`),
-        h("button", {type: "button", class: "btn btn-small", onclick: showCast}, "Set up the cast")) : "");
+        h("div", {class: "row-buttons"},
+          syncCastFromScript ? h("button", {type: "button", class: "btn btn-small btn-primary", onclick: syncCastFromScript}, "Add to cast") : null,
+          h("button", {type: "button", class: "btn btn-small", onclick: showCast}, "Set up the cast"))) : "");
     painted();
+  }
+
+  function insertSyntax(snippet) {
+    const area = $("script-text");
+    if (!area) return;
+    const start = area.selectionStart ?? area.value.length;
+    const end = area.selectionEnd ?? start;
+    const before = area.value.slice(0, start);
+    const after = area.value.slice(end);
+    area.value = before + snippet + after;
+    const cursor = start + snippet.length;
+    area.focus();
+    area.setSelectionRange(cursor, cursor);
+    paintEditor();
+    saveScript({text: area.value});
   }
 
   function renderWriter() {
@@ -170,5 +187,5 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
     renderSaveState();
   }
 
-  return {scriptSpeakers, highlight, paintEditor, renderWriter, renderWriterResult, renderScript, NAME, TOKEN};
+  return {scriptSpeakers, highlight, paintEditor, insertSyntax, renderWriter, renderWriterResult, renderScript, NAME, TOKEN};
 }

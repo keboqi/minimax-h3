@@ -465,6 +465,52 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const color = isAdd ? regionColor(shot.regions.length) : regionColorMap(shot).get(region.id);
     const portrait = state.project.video.orientation === "portrait";
     const image = h("img", {src: rowOf(shot).image, alt: "Shot to segment"});
+    let maskBox = null;
+    const submitBtn = button(isAdd ? "Add segment" : "Update mask", async () => {
+      if (isAdd) {
+        const prevIds = new Set(shot.regions.map((item) => item.id));
+        const result = await api("region", {
+          shot_id: shot.shot_id,
+          image: shot.image,
+          label: refine.label,
+          include: refine.include,
+          exclude: refine.exclude,
+        });
+        if (result) {
+          refine = {...refine, pendingFrom: prevIds, include: [], exclude: []};
+          render(true);
+        }
+        return;
+      }
+      const result = await api("refine", {shot_id: shot.shot_id, image: shot.image, region_id: region.id,
+        include: refine.include, exclude: refine.exclude});
+      if (result) {
+        refine = {...refine, include: [], exclude: []};
+        render(true);
+      }
+    }, busy() || !refine.include.length, "btn-primary");
+
+    const syncPoints = () => {
+      if (!maskBox) return;
+      for (const el of maskBox.querySelectorAll(".pass-point")) el.remove();
+      for (const type of ["include", "exclude"]) {
+        refine[type].forEach(([x, y], ptIdx) => {
+          maskBox.append(h("span", {
+            class: `pass-point ${type}`,
+            title: "Click to remove point",
+            style: {left: `${x * 100}%`, top: `${y * 100}%`},
+            onclick: (ev) => {
+              ev.stopPropagation();
+              if (busy()) return;
+              refine[type].splice(ptIdx, 1);
+              syncPoints();
+            },
+          }, type === "include" ? "+" : "−"));
+        });
+      }
+      submitBtn.disabled = busy() || !refine.include.length;
+    };
+
     const addPoint = (event, type) => {
       if (busy()) return;
       const rect = image.getBoundingClientRect();
@@ -473,9 +519,16 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       const y = (event.clientY - rect.top) / rect.height;
       if (x >= 0 && x <= 1 && y >= 0 && y <= 1 && refine[type].length < 32) {
         refine[type].push([x, y]);
-        render(true);
+        syncPoints();
       }
     };
+    maskBox = h("div", {
+      class: `pass-mask${portrait ? " portrait" : ""}`,
+      onclick: (event) => addPoint(event, refine.type),
+      oncontextmenu: (event) => { event.preventDefault(); addPoint(event, "exclude"); },
+    }, image, isAdd ? null : h("div", {class: "pass-mask-overlay", "aria-hidden": "true",
+      style: {"--seg-color": color || "var(--accent)", "--seg-mask": maskUrl(region.url)}}));
+    syncPoints();
     return h("div", {class: "pass-proposal"},
       h("div", {class: "pass-mask-head"},
         h("span", {class: "pass-mask-title", style: color ? {"--seg-color": color} : undefined},
@@ -496,41 +549,12 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
         h("select", {"aria-label": "Point type", onchange: (event) => { refine.type = event.target.value; }},
           h("option", {value: "include", selected: refine.type === "include"}, "Include point"),
           h("option", {value: "exclude", selected: refine.type === "exclude"}, "Exclude point")),
-        button("Clear points", () => { refine.include = []; refine.exclude = []; render(true); }, busy()),
-        button(isAdd ? "Add segment" : "Update mask", async () => {
-          if (isAdd) {
-            const prevIds = new Set(shot.regions.map((item) => item.id));
-            const result = await api("region", {
-              shot_id: shot.shot_id,
-              image: shot.image,
-              label: refine.label,
-              include: refine.include,
-              exclude: refine.exclude,
-            });
-            if (result) {
-              refine = {...refine, pendingFrom: prevIds, include: [], exclude: []};
-              render(true);
-            }
-            return;
-          }
-          const result = await api("refine", {shot_id: shot.shot_id, image: shot.image, region_id: region.id,
-            include: refine.include, exclude: refine.exclude});
-          if (result) {
-            refine = {...refine, include: [], exclude: []};
-            render(true);
-          }
-        }, busy() || !refine.include.length, "btn-primary")),
+        button("Clear points", () => { refine.include = []; refine.exclude = []; syncPoints(); }, busy()),
+        submitBtn),
       h("p", {class: "muted small"}, isAdd
-        ? "Click to place selected point · right-click to exclude · then click Add segment."
-        : "Click to place selected point · right-click to exclude · then click Update mask."),
-      h("div", {
-        class: `pass-mask${portrait ? " portrait" : ""}`,
-        onclick: (event) => addPoint(event, refine.type),
-        oncontextmenu: (event) => { event.preventDefault(); addPoint(event, "exclude"); },
-      }, image, isAdd ? null : h("div", {class: "pass-mask-overlay", "aria-hidden": "true",
-        style: {"--seg-color": color || "var(--accent)", "--seg-mask": maskUrl(region.url)}}),
-      ...["include", "exclude"].flatMap((type) => refine[type].map(([x, y]) =>
-        h("span", {class: `pass-point ${type}`, style: {left: `${x * 100}%`, top: `${y * 100}%`}}, type === "include" ? "+" : "−")))));
+        ? "Click to place point · click a point to remove it · right-click to exclude · then Add segment."
+        : "Click to place point · click a point to remove it · right-click to exclude · then Update mask."),
+      maskBox);
   }
 
   function renderRegionControls({shot, set, colors, regionMap, locked, select}) {

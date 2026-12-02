@@ -40,7 +40,8 @@ export function createProjects({state, api, named, scope, renderSaveState, rende
       } else if (key === "settings") Object.assign(state.project.settings, body);
       else if (key === "music") Object.assign(state.project.music_settings, body);
       else if (key === "video" && state.project.video) {
-        const names = {video_engine: "engine", video_style: "style", video_limit: "limit", video_orientation: "orientation",
+        const names = {video_engine: "engine", video_depth_model: "depth_model", video_style: "style",
+          video_limit: "limit", video_orientation: "orientation", video_export_resolution: "export_resolution",
           video_continuity: "continuity", video_subtitles: "subtitles", video_subtitle_size: "subtitle_size",
           video_effects: "effects_enabled", video_effects_override_reduced_motion: "effects_override_reduced_motion"};
         for (const [field, value] of Object.entries(body)) {

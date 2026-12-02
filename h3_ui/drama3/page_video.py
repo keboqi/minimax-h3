@@ -46,7 +46,7 @@ from .project_visuals import planning_mix, save_project_plan
 VIDEO_FIELDS = {"video_engine": str, "video_depth_model": str, "video_style": str, "video_limit": int,
                 "video_continuity": bool, "video_orientation": str, "video_subtitles": bool,
                 "video_subtitle_size": int, "video_effects": bool,
-                "video_effects_override_reduced_motion": bool}
+                "video_effects_override_reduced_motion": bool, "video_export_resolution": str}
 LIMITS = (1, 64)
 # The subtitles' size on the video, in percent of their usual size: lowest, highest, step.
 SUBTITLE_SIZES = (50, 200, 10)
@@ -81,10 +81,12 @@ def video_settings(data: dict, engines: list) -> dict:
     engine = data.get("video_engine")
     if engine not in engine_ids:
         engine = "gpt_image" if "gpt_image" in engine_ids else (engine_ids[0] if engine_ids else None)
+    from h3_app.drama3.visuals import resolution_of
     limit = int(data.get("video_limit") or 16)
     return {"engine": engine, "depth_model": effect_depth.normalize_depth_model(data.get("video_depth_model")),
             "style": style, "preset": visuals.preset_for(style), "limit": limit,
             "orientation": visuals.orientation_of(data.get("video_orientation")),
+            "export_resolution": resolution_of(data.get("video_export_resolution")),
             "continuity": data.get("video_continuity") is True,
             "subtitles": data.get("video_subtitles") is not False,
             "effects_enabled": data.get("video_effects") is not False,
@@ -568,7 +570,8 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         ensure_depth_for_mix(run, owner, session, audio, settings["depth_model"])
 
     runs = VideoRuns(produce, busy=busy, lock=admission_lock,
-                     blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None)
+                     blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,
+                     shared=True)
 
     install_effect_routes(app, api=api, export=export, store=store, gpu=gpu, runs=runs,
                           owner_of=owner_of, session_of=session_of, project=project, payload=payload,
@@ -578,11 +581,13 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
     @app.patch(f"{api}/project/video", include_in_schema=False)
     @guarded
     def save_video_settings(name: str, request: Request, body: dict = Body(...)):
+        from h3_app.drama3.visuals import EXPORT_RESOLUTIONS
         with editing(store, name) as data:
             apply_fields(data, body, VIDEO_FIELDS, VIDEO_RANGES,
                          choices={"video_engine": [key for _, key in export.engines],
                                   "video_depth_model": list(SOUNDSTAGE_DEPTH_MODEL_KEYS),
-                                  "video_orientation": list(visuals.ORIENTATIONS)})
+                                  "video_orientation": list(visuals.ORIENTATIONS),
+                                  "video_export_resolution": list(EXPORT_RESOLUTIONS)})
         return payload(owner_of(request), name)
 
     def start_drawing(request: Request, owner: str, name: str, kind: str, generate, input_names, values,
@@ -849,7 +854,10 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
                 with project_lock(name):
                     options["soundtrack"] = mixed_audio(result, soundtrack, music_clips)
                 options["music"] = soundtrack
-            video = visuals.render_stills(result, root, subtitles=subtitles, scene=current_scene, progress=progress, **options)
+            video = visuals.render_stills(
+                result, root, subtitles=subtitles, scene=current_scene, progress=progress,
+                resolution=settings["export_resolution"], stopped=lambda: run.stop_requested, **options,
+            )
             run.status = f"Saved {video.name} to Media."
             run.revision += 1
 
@@ -905,7 +913,11 @@ def install_video_routes(app: FastAPI, export, *, api: str, store, owner_of, ses
         if run.kind == PLAN:
             return {"message": "Planning can't be stopped; its reply is dropped if you plan again or paste a plan."}
         if run.kind == SAVE:
-            return {"message": "Saving to Media can't be stopped; it finishes in a moment."}
+            with runs.lock:
+                run.stop_requested = True
+            if interrupt is not None and run.job_id is not None:
+                return {"message": interrupt(session_of(request), family="drama3_visuals", job_id=run.job_id)}
+            return {"message": "Stopping video export…"}
         if run.kind in EFFECT_RUNS or run.kind == DEPTH:
             with runs.lock:
                 run.stop_requested = True

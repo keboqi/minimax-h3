@@ -19,8 +19,21 @@
         <select id="project"></select>
       </label>
       <button type="button" class="btn btn-small" id="new-project">New project</button>
+      <details class="menu" id="project-menu">
+        <summary class="btn btn-small btn-icon" aria-label="Project actions" title="Rename, duplicate or delete project">⋯</summary>
+        <div class="menu-items">
+          <button type="button" id="project-rename">Rename project…</button>
+          <button type="button" id="project-duplicate">Duplicate project…</button>
+          <button type="button" id="project-delete" class="danger-item">Delete project…</button>
+        </div>
+      </details>
       <span id="project-state" class="chip" role="status"></span>
       <span id="save-state" class="muted small" role="status"></span>
+      <div class="mini-player" id="mini-player" hidden>
+        <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
+        <span class="num small" id="mini-clock">0:00</span>
+        <button type="button" class="btn btn-small" id="mini-open" title="Jump to Mix &amp; review">Mix</button>
+      </div>
       <span class="spacer"></span>
       <div class="seg layout-toggle" role="group" aria-label="Layout" id="layout">
         <button type="button" id="toggle-outline" aria-pressed="true" aria-label="Show the outline column" title="Outline column">
@@ -130,11 +143,11 @@
           </div>
           <div class="visual" id="visual-view" aria-label="Script, as scenes" hidden></div>
         </div>
-        <div class="syntax-strip small">
-          <span><code class="tok-name" style="color: var(--tone-0)">Mia:</code> starts a line</span>
-          <span><code class="tok-cue">[softly]</code> delivery cue</span>
-          <span><code class="tok-tag">&lt;#0.6#&gt;</code> pause</span>
-          <span><code class="tok-sound">&lt;sound&gt;</code> Advanced only</span>
+        <div class="syntax-strip small" id="syntax-strip">
+          <button type="button" class="syntax-chip" data-insert="Speaker: " title="Insert speaker line prefix"><code class="tok-name" style="color: var(--tone-0)">Mia:</code> starts a line</button>
+          <button type="button" class="syntax-chip" data-insert="[softly] " title="Insert delivery cue"><code class="tok-cue">[softly]</code> delivery cue</button>
+          <button type="button" class="syntax-chip" data-insert="<#0.6#> " title="Insert timed pause"><code class="tok-tag">&lt;#0.6#&gt;</code> pause</button>
+          <button type="button" class="syntax-chip" data-insert='<sound name="ambience" loop="true">Soft room tone</sound>' title="Insert Advanced sound tag"><code class="tok-sound">&lt;sound&gt;</code> Advanced only</button>
           <span class="spacer"></span>
           <span id="code-hint">Or paste any text and let the writer script it.</span>
           <span id="visual-hint" hidden>Click to find on the timeline; double-click a line or sound to open it on the mix timeline; use the pencil to edit in Code.</span>
@@ -238,6 +251,11 @@
                 <output class="num" id="music-volume-value" for="music-volume">18%</output>
               </label>
               <label class="check"><input type="checkbox" id="music-ducking" checked> Lower music under dialogue and sound effects</label>
+              <div class="music-audio-row" id="music-audio-row">
+                <audio id="music-preview" controls preload="none" hidden></audio>
+                <button type="button" class="btn btn-small" id="generate-background-music">Generate track</button>
+                <button type="button" class="btn btn-small danger" id="remove-background-music" hidden>Remove track</button>
+              </div>
             </div>
             <p class="muted small" id="background-music-status" aria-live="polite" hidden></p>
             <button type="button" class="btn btn-small" id="remix-background-music" hidden>Remix</button>

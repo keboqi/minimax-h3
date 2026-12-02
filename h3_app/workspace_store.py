@@ -86,6 +86,10 @@ class WorkspaceStore:
             """
             )
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
             db.execute(
                 "INSERT OR IGNORE INTO settings VALUES ('owner_secret', ?)",
                 (secrets.token_hex(32),),
@@ -100,7 +104,7 @@ class WorkspaceStore:
     def connect(self):
         db = sqlite3.connect(self.database, timeout=15)
         db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA synchronous=NORMAL")
         db.row_factory = sqlite3.Row
         try:
             yield db

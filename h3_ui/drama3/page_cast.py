@@ -130,6 +130,7 @@ def speakers_payload(name: str, data: dict, clip: Callable[[Any], str | None], r
                 entry.update(source="clip", clip=clip_url(name, "voice", slot, Path(audio).name))
         entry["name"] = entry["saved_name"] or entry["save_name"] or f"Speaker {slot}"
         entry["ready"] = bool(entry["clip"])
+        entry["needs_transcript"] = bool(entry["clip"] and entry["source"] == "clip" and not entry["transcript"].strip())
         entry["proposal"] = f"voice:{slot}" in (data.get("_cast_proposals") or {})
         speakers.append(entry)
     return speakers
@@ -205,7 +206,8 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     from h3_app.drama3 import speakers as drama3_speakers
 
     runs = Runs(busy="This project is already making voices or sounds.", lock=admission_lock,
-                blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None)
+                blocked=lambda run: blocked(run.owner, run.storyboard_id) if blocked else None,
+                shared=True)
 
     def edit(name: str, change: Callable[[dict], Any]):
         return edit_project(store, name, change)
@@ -296,6 +298,7 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
         prefix, upload = slot_keys(kind, slot)
 
         def change(data):
+            old_name = str(data.get(f"{prefix}_save_name") or "").strip() if kind == "voice" else ""
             values = {}
             apply_fields(values, body, fields,
                          ranges=SOUND_RANGES if kind == "sound" else None,
@@ -305,6 +308,104 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 data[f"{prefix}_preset"] = upload
             elif kind == "voice" and "save_name" in body:
                 match_saved(data, slot)
+            new_name = str(values.get("save_name") or "").strip() if kind == "voice" else ""
+            if kind == "voice" and body.get("rename_in_script") and old_name and new_name and old_name != new_name:
+                import re
+                pattern = re.compile(rf"^(\s*){re.escape(old_name)}(\s*[:：])", re.IGNORECASE)
+                lines = str(data.get("text") or "").splitlines()
+                replaced = [pattern.sub(lambda m: f"{m.group(1)}{new_name}{m.group(2)}", line) for line in lines]
+                updated_text = "\n".join(replaced)
+                if updated_text != (data.get("text") or ""):
+                    data["text"] = updated_text
+                    data["_script_rev"] = int(data.get("_script_rev") or 0) + 1
+
+        edit(name, change)
+        return payload(owner_of(request), name)
+
+    @app.delete(f"{api}/project/slot", include_in_schema=False)
+    @guarded
+    def delete_slot(name: str, kind: str, slot: int, request: Request):
+        """Remove any speaker or sound slot by index, compacting voice slots cleanly."""
+        slot = slot_of(kind, slot)
+
+        def change(data):
+            if kind == "sound":
+                prefix = f"sound_{slot}_"
+                for key in [k for k in list(data) if k.startswith(prefix)]:
+                    data.pop(key, None)
+                if data.get("_open_sound_slot") == slot:
+                    data.pop("_open_sound_slot", None)
+                return
+            shown = int(data.get("shown_slots") or 1)
+            if shown <= 1:
+                raise H3Error("Keep at least one speaker slot.")
+            if slot >= shown:
+                return
+            for idx in range(slot, shown - 1):
+                dst_prefix, src_prefix = f"voice_{idx}_", f"voice_{idx + 1}_"
+                for key in [k for k in list(data) if k.startswith(dst_prefix)]:
+                    data.pop(key, None)
+                for key in [k for k in list(data) if k.startswith(src_prefix)]:
+                    data[dst_prefix + key[len(src_prefix):]] = data.pop(key)
+            last_prefix = f"voice_{shown - 1}_"
+            for key in [k for k in list(data) if k.startswith(last_prefix)]:
+                data.pop(key, None)
+            data["shown_slots"] = max(1, shown - 1)
+
+        edit(name, change)
+        return payload(owner_of(request), name)
+
+    @app.post(f"{api}/project/cast/sync-from-script", include_in_schema=False)
+    @guarded
+    def sync_cast_from_script(name: str, request: Request):
+        """Create speaker slots for any speakers named in the script that are not yet in Cast."""
+        import re
+
+        speaker_re = re.compile(r"^\s*([^:<>\[\]\n]{1,40}?)\s*[:：]\s*\S")
+
+        def change(data):
+            text = str(data.get("text") or "")
+            found_names: list[str] = []
+            seen_fold: set[str] = set()
+            for raw_line in text.splitlines():
+                m = speaker_re.match(raw_line)
+                if not m:
+                    continue
+                candidate = " ".join(m.group(1).split())
+                if not candidate or candidate.casefold().startswith("speaker "):
+                    continue
+                fold = candidate.casefold()
+                if fold not in seen_fold:
+                    seen_fold.add(fold)
+                    found_names.append(candidate)
+            shown = min(int(data.get("shown_slots") or 1), DRAMA3_VOICE_SLOTS)
+            existing = set()
+            for s in range(shown):
+                label = str(data.get(f"voice_{s}_save_name") or "").strip()
+                if label:
+                    existing.add(label.casefold())
+            missing = [n for n in found_names if n.casefold() not in existing]
+            if not missing:
+                return
+            match = drama3_speakers.speaker_matcher(runtime(), _setting(data, "speaker_group")) if runtime else None
+            for spk in missing:
+                empty = next(
+                    (s for s in range(shown)
+                     if not str(data.get(f"voice_{s}_save_name") or "").strip()
+                     and not _is_saved(data.get(f"voice_{s}_preset"), UPLOAD_VOICE)
+                     and not clip(data.get(f"voice_{s}_audio"))),
+                    None,
+                )
+                if empty is not None:
+                    target = empty
+                elif shown < DRAMA3_VOICE_SLOTS:
+                    target = shown
+                    shown += 1
+                    data["shown_slots"] = shown
+                else:
+                    break
+                data[f"voice_{target}_save_name"] = spk
+                match_saved(data, target, match)
 
         edit(name, change)
         return payload(owner_of(request), name)

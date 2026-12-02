@@ -3,7 +3,7 @@
 export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunning, writerService, openProject, refreshProjects}) {
   const POLL_MS = 3000;
   const LABELS = {waiting: "Waiting", producing: "Producing", done: "Done", failed: "Failed", stopped: "Stopped"};
-  const STAGES = {script: "Script", cast: "Voices and sounds", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating"};
+  const STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating"};
   // ``followed`` is the batch and project the page last followed, so it follows each once.
   const batchState = {batch: null, projects: null, selected: new Set(), timer: null, followed: null, illustrate: false};
 
@@ -56,6 +56,11 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
       nodes.push(h("div", {class: "batch-tools"},
         h("button", {type: "button", class: "btn", disabled: batch.stopping, onclick: stopBatch},
           batch.stopping ? "Stopping…" : "Stop the batch")));
+    } else if (batch.resumable || batch.items.some((item) => item.state === "stopped" || item.state === "waiting" || item.state === "recovered")) {
+      nodes.push(h("div", {class: "batch-tools"},
+        h("button", {type: "button", class: "btn btn-primary btn-small", disabled: !state.boot.gpu,
+          title: state.boot.gpu ? "Continue remaining projects in this batch" : NO_GPU,
+          onclick: resumeServerBatch}, "Resume batch")));
     }
     return nodes;
   }
@@ -195,6 +200,17 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
     try {
       const data = await api("/batch/stop", {method: "POST", unscoped: true});
       toast(data.message);
+      follow(data.batch);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function resumeServerBatch() {
+    try {
+      await flushEdits();
+      const data = await api("/batch/resume", {method: "POST", unscoped: true});
+      toast("Batch resumed.");
       follow(data.batch);
     } catch (error) {
       toast(error.message);

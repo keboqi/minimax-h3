@@ -8,11 +8,14 @@ reply in the Single-pass JSON shape, so it goes through the same parser, lint an
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import json
 from dataclasses import replace
 from pathlib import Path
 import re
 from typing import Callable
+
+from h3_app.jobs import check_cancelled
 
 from h3_app.drama3.guided.compile import compile_script
 from h3_app.drama3.guided.batching import continuation_staging, merge_staging, prepare_batches, scene_batches
@@ -489,13 +492,21 @@ def write_drama3_guided(
         batches = scene_batches(scenes, by_id, smart_limit, smart_budget)
     batches = prepare_batches(batches, scenes, utterances, neighbors=smart_budget.neighbors if smart else 0)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        voices_future = pool.submit(voices_stage)
-        direction_futures = [pool.submit(direction_stage, batch) for batch in batches]
-        sound_futures = [pool.submit(sound_stage, batch) for batch in batches] if advanced and not structured else []
+        def _submit(fn, *args):
+            ctx = contextvars.copy_context()
+            def _wrapped():
+                check_cancelled()
+                return fn(*args)
+            return pool.submit(ctx.run, _wrapped)
+
+        voices_future = _submit(voices_stage)
+        direction_futures = [_submit(direction_stage, batch) for batch in batches]
+        sound_futures = [_submit(sound_stage, batch) for batch in batches] if advanced and not structured else []
         designed = voices_future.result()
         directions = {key: value for future in direction_futures for key, value in future.result().items()}
         sounds, staging, effects = dict(palette), {}, {}
         for future in sound_futures:
+            check_cancelled()
             batch_sounds, batch_staging, batch_effects = future.result()
             previous = {sid: staging[sid] for sid in batch_staging if smart and sid in staging}
             _merge_batch_sounds(sounds, staging, batch_sounds, batch_staging, notes, palette)
