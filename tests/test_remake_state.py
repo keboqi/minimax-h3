@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from h3_app.generation.results import GenerationUpdate
-from h3_app.remake.project import OPTION_DEFAULTS
+from h3_app.remake.project import OPTION_DEFAULTS, mark_chain, record_take, resize_project, select_take
 from h3_app.remake.runner import RunOptions, WindowRunner
 
 
@@ -134,6 +134,58 @@ class RemakeStateTests(unittest.TestCase):
         self.assertEqual(saved["mode"], "Edit")
         self.assertEqual(saved["windows"][0]["state"], "changed")
         self.assertIsNotNone(saved["windows"][0]["take"])
+
+    def test_downstream_continuing_chain_marked_outdated_and_queued_together(self):
+        t1 = self.root / "t1.mp4"
+        t2 = self.root / "t2.mp4"
+        t3 = self.root / "t3.mp4"
+        t4 = self.root / "t4.mp4"
+        for p in (t1, t2, t3, t4):
+            p.write_bytes(b"v")
+
+        def setup(current):
+            current["windows"] = [
+                {**current["windows"][0], "index": 0, "state": "done", "continues": False, "take": str(t1), "takes": [str(t1)]},
+                {**current["windows"][0], "index": 1, "state": "done", "continues": True, "take": str(t2), "takes": [str(t2)]},
+                {**current["windows"][0], "index": 2, "state": "done", "continues": True, "take": str(t3), "takes": [str(t3)]},
+                {**current["windows"][0], "index": 3, "state": "done", "continues": False, "take": str(t4), "takes": [str(t4)]},
+            ]
+
+        self.project = self.runner.projects.edit(self.project, setup)
+        t1_new = self.root / "t1_new.mp4"
+        t1_new.write_bytes(b"v2")
+        updated = self.runner.projects.edit(
+            self.project, lambda current: record_take(current, 0, str(t1_new), current_inputs=True)
+        )
+        # Windows 1 and 2 continue from 0, so both are outdated; window 3 starts on a cut and stays done.
+        self.assertEqual([w["state"] for w in updated["windows"]], ["done", "outdated", "outdated", "done"])
+        self.assertEqual(updated["windows"][0]["takes"], [str(t1), str(t1_new)])
+
+        queued = self.runner.projects.edit(updated, lambda current: mark_chain(current, 1))
+        self.assertEqual([w["state"] for w in queued["windows"]], ["done", "changed", "changed", "done"])
+
+        # Switching window 0 back to its first take marks done continuing windows outdated again.
+        self.runner.projects.edit(queued, lambda current: (
+            current["windows"][1].update(state="done"),
+            current["windows"][2].update(state="done"),
+        ))
+        switched = self.runner.projects.edit(queued, lambda current: select_take(current, 0, str(t1)))
+        self.assertEqual(switched["windows"][0]["take"], str(t1))
+        self.assertEqual([w["state"] for w in switched["windows"]], ["done", "outdated", "outdated", "done"])
+
+    def test_resize_project_updates_resolution_in_place_and_queues_rendered_windows(self):
+        self.project = self.runner.projects.edit(
+            self.project,
+            lambda current: current.update(selection={"sha": "abc", "start": 0, "end": 4, "short_edge": 480, "mix": 0, "max_window": 226}),
+        )
+        resized = self.runner.projects.edit(
+            self.project,
+            lambda current: resize_project(current, short_edge=736, width=1280, height=736, latent_upscale=None, alias="newkey"),
+        )
+        self.assertEqual((resized["width"], resized["height"]), (1280, 736))
+        self.assertEqual(resized["selection"]["short_edge"], 736)
+        self.assertIn("newkey", resized["aliases"])
+        self.assertEqual(resized["windows"][0]["state"], "changed")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,10 @@
   <section class="drop" id="drop" aria-label="New remake">
     <h1>Drop the video you want to change</h1>
     <p class="muted">Its performance, camera and soundtrack carry over. A frame you repaint decides the new look.</p>
-    <button type="button" class="btn primary big" id="choose-video">Choose video</button>
+    <div class="row start-actions">
+      <button type="button" class="btn primary big" id="choose-video">Choose video</button>
+      <button type="button" class="btn big" id="choose-video-library" hidden>Choose from Media</button>
+    </div>
     <p class="small muted" id="upload-status" role="status"></p>
     <p class="small muted">One render holds 3.75 to 14.4 s. Longer selections split into windows on the source's cuts.</p>
   </section>
@@ -66,6 +69,9 @@
           <img id="fallback" alt="Source at this frame" hidden>
           <video id="result-video" playsinline preload="auto" hidden></video>
           <img id="align-image" alt="Comparison with the source frame" hidden>
+          <img id="align-live-source" alt="Source frame for blend comparison" hidden>
+          <img id="align-live-edited" alt="Edited frame for blend comparison" hidden>
+          <div class="crop-guide" id="crop-guide" aria-hidden="true" hidden><span class="crop-label" id="crop-label"></span></div>
           <div class="stage-empty" id="stage-empty" hidden><strong>Nothing rendered here yet</strong><span id="empty-line"></span></div>
           <div id="wipe-parts" hidden>
             <div class="wipe-line" id="wipe-line"><span class="wipe-handle" aria-hidden="true">‹ ›</span></div>
@@ -75,6 +81,8 @@
         </div>
         <div class="row line" id="align-bar" hidden>
           <div class="seg" role="group" aria-label="Comparison view" id="align-views"></div>
+          <label class="inline" id="align-opacity-wrap" hidden><span class="small muted">Blend</span><input id="align-opacity" type="range" min="0" max="100" value="50" aria-label="Edited frame opacity"></label>
+          <button type="button" class="btn compact" id="align-blink" hidden>A / B</button>
           <p class="grow small" id="align-note"></p>
           <button type="button" class="btn primary" id="align-apply" hidden>Align to source</button>
         </div>
@@ -91,6 +99,7 @@
           <button type="button" class="btn icon" id="mute" aria-label="Mute" title="Mute / Unmute (M)"></button>
           <span class="mono small" id="timecode"></span>
           <span class="small muted" id="audio-note"></span>
+          <button type="button" class="btn compact" id="extract-audio" title="Extract the selected audio track as WAV for Audio Studio / Dubbing" hidden>Extract audio</button>
           <span class="grow"></span>
           <span class="small muted" id="extract-hint"></span>
           <button type="button" class="btn primary" id="extract" title="Extract frame at playhead (E)">Extract frame</button>
@@ -164,14 +173,21 @@
           <span class="small muted mono grow" id="scope-time"></span>
           <button type="button" class="btn" id="regenerate" hidden>Regenerate this window</button>
         </div>
-        <p class="notice" id="notice" hidden></p>
+        <div class="row tightrow window-takes" id="window-takes" hidden></div>
+        <div class="notice" id="notice-wrap" hidden>
+          <p id="notice"></p>
+          <button type="button" class="btn compact" id="regenerate-chain" hidden>Regenerate continuing chain</button>
+        </div>
       </div>
       <section class="block" aria-label="Reference frames">
         <div class="row between">
           <h3>Reference frames <span class="small muted" id="pic-count"></span></h3>
           <label class="inline check" title="Holds each picture at its frame for the first four steps. Remake needs all pictures pinned or none."><input type="checkbox" id="pinned">Pin to frames</label>
         </div>
-        <label class="inline" title="Choose a frame editor. GPT Image uses the API without a GPU."><span class="small muted">Edit with</span><select id="edit-model" class="field tight" aria-label="Edit with"></select></label>
+        <div class="row tightrow">
+          <label class="inline" title="Choose a frame editor. GPT Image uses the API without a GPU."><span class="small muted">Edit with</span><select id="edit-model" class="field tight" aria-label="Edit with"></select></label>
+          <span class="small muted" id="quick-edit-note" hidden></span>
+        </div>
         <div class="pictures" id="pictures"></div>
       </section>
       <section class="block last" aria-label="Prompt">
@@ -195,6 +211,7 @@
         <div class="suggestion" id="suggestion-box" hidden>
           <strong class="small">Suggested prompt</strong>
           <pre class="mono" id="suggestion"></pre>
+          <div class="row tightrow suggestion-sections" id="suggestion-sections" hidden></div>
           <div class="row">
             <button type="button" class="btn primary" id="accept">Accept suggested prompt</button>
             <button type="button" class="btn" id="keep">Keep original</button>

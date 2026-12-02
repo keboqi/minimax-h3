@@ -3,7 +3,7 @@ import {bindFullscreen} from "./fullscreen.js";
 import {
   API, POLL_MS, PULSE_MS, CHECK_DELAY_MS, DRAG_PX, MIN_SELECTION_S, PREFS, SESSION, BRIDGE, QUEUED,
   CHECK, CROSS, CHEVRON, PLAY_SVG, PAUSE_SVG, VOLUME_SVG, MUTE_SVG,
-  svg, stored, loadPrefs, formatClock, fileUrl,
+  svg, stored, loadPrefs, formatClock, fileUrl, computeRenderSize,
 } from "./helpers.js";
 
 // The Remake page. The browser holds the editor; a long selection's windows live in their project,
@@ -20,7 +20,7 @@ import {
     long: false, text: "", project: null, index: 0, frame: 0, mode: "Swap", pinned: true, smart: true, auto: true,
     keepRest: false, outputSpliced: false, renderFrames: null,
     slots: [null, null, null, null], useCarried: true, suggestion: "", previous: null, view: "source", wipe: 50,
-    alignSlot: null, alignView: "Overlay", check: null, run: null, runSeen: -1, output: null, playing: false,
+    alignSlot: null, alignView: "Overlay", alignOpacity: 50, alignBlink: false, check: null, run: null, runSeen: -1, output: null, playing: false,
     muted: false, saveLabel: "All changes saved",
     menu: false, renaming: null, confirming: null, confirmingClear: null, target: null, settings: null, quick: null,
   };
@@ -65,11 +65,31 @@ import {
   };
   const originals = () => Object.fromEntries(state.slots.flatMap((slot, index) =>
     (slot?.original && slot.untouched ? [[index + 1, slot.original]] : [])));
+  const beforeMap = () => Object.fromEntries(state.slots.flatMap((slot, index) =>
+    (slot?.before?.path ? [[index + 1, {path: slot.before.path, untouched: Boolean(slot.before.untouched)}]] : [])));
   const editFields = () => ({
     video: state.source?.path, selection: selection(), prompt: $("prompt").value, request: $("request").value,
     pinned: state.pinned, smart: state.smart, auto_prompts: state.auto, keep_rest: state.keepRest,
-    window: state.index, mode: state.mode, originals: originals(), use_carried: state.useCarried,
+    window: state.index, mode: state.mode, originals: originals(), before: beforeMap(), use_carried: state.useCarried,
   });
+
+  // Draft recovery for single-window (unsaved) sessions so reloads or Edit in Image round-trips never lose work.
+  const saveDraft = () => {
+    if (state.project || !state.source) return;
+    const draft = {
+      source: state.source, start: state.start, end: state.end, shortEdge: state.shortEdge,
+      maxWindow: state.maxWindow, mix: state.mix, mode: state.mode, pinned: state.pinned,
+      smart: state.smart, auto: state.auto, keepRest: state.keepRest,
+      output: state.output, outputSpliced: state.outputSpliced,
+      prompt: $("prompt").value, request: $("request").value,
+      slots: state.slots.map((slot) => (slot ? {
+        path: slot.path, pin: slot.pin, original: slot.original, untouched: Boolean(slot.untouched),
+        before: slot.before || null, sent: Boolean(slot.sent),
+      } : null)),
+    };
+    stored.set(SESSION.draft, JSON.stringify(draft));
+  };
+  const clearDraft = () => stored.remove(SESSION.draft);
 
   const reuseBreakdown = () => {
     if (!state.source || !state.keepRest) return null;
@@ -162,19 +182,21 @@ import {
     }
   };
   const flushNow = () => {
-    if (!state.project || !state.source) return;
+    if (!state.source) return;
+    if (!state.project) { saveDraft(); return; }
     const body = saveBody(state.project.key);
     // A pending write can still replace the last acknowledged snapshot during unload.
     if (!pendingSaves && JSON.stringify(body) === savedEditor) return;
     post("/save", {...body, save_order: [saveSession, ++saveRevision]}, {keepalive: true}).catch(() => {});
   };
-  const changed = () => { queueCheck(); savePrefs(); };
+  const changed = () => { queueCheck(); savePrefs(); saveDraft(); };
 
   const loadEditor = (window) => {
     const pictures = window.pictures ?? [];
     state.slots = [0, 1, 2, 3].map((index) => (pictures[index]
       ? {path: pictures[index], pin: window.pins?.[index] ?? null,
-         original: window.originals?.[index], untouched: Boolean(window.originals?.[index])} : null));
+         original: window.originals?.[index], untouched: Boolean(window.originals?.[index]),
+         before: window.before?.[index] ?? null} : null));
     $("prompt").value = window.prompt ?? "";
     state.useCarried = window.use_carried ?? true;
     state.suggestion = "";
@@ -238,6 +260,46 @@ import {
     queueCheck();
   });
 
+  const updateSizeOptions = () => {
+    if (!state.boot) return;
+    const w = state.source?.width || 0;
+    const hVal = state.source?.height || 0;
+    const autoSize = computeRenderSize(0, w, hVal);
+    const autoLabel = autoSize
+      ? `Auto · ${autoSize.outW}×${autoSize.outH}${autoSize.upscale ? " (2×)" : ""}`
+      : "Auto, match source";
+    $("short-edge").replaceChildren(
+      h("option", {value: 0}, autoLabel),
+      ...state.boot.short_edges.map((edge) => {
+        const computed = computeRenderSize(edge, w, hVal);
+        return h("option", {value: edge}, computed ? `${edge} · ${computed.sampledW}×${computed.sampledH}` : String(edge));
+      }),
+    );
+    $("short-edge").value = String(state.shortEdge);
+  };
+
+  const renderCropGuide = () => {
+    const guide = $("crop-guide");
+    if (!guide) return;
+    const showInView = state.view === "source" && state.source?.width > 0 && state.source?.height > 0;
+    const computed = showInView ? computeRenderSize(state.shortEdge, state.source.width, state.source.height) : null;
+    if (!computed) { guide.hidden = true; return; }
+    const srcRatio = state.source.width / state.source.height;
+    const dstRatio = computed.sampledW / computed.sampledH;
+    const diff = Math.abs(srcRatio - dstRatio) / Math.max(srcRatio, dstRatio);
+    if (diff <= 0.015) { guide.hidden = true; return; }
+    guide.hidden = false;
+    let widthPct = 100;
+    let heightPct = 100;
+    if (srcRatio > dstRatio) widthPct = (dstRatio / srcRatio) * 100;
+    else heightPct = (srcRatio / dstRatio) * 100;
+    guide.style.width = `${widthPct.toFixed(2)}%`;
+    guide.style.height = `${heightPct.toFixed(2)}%`;
+    guide.style.left = `${((100 - widthPct) / 2).toFixed(2)}%`;
+    guide.style.top = `${((100 - heightPct) / 2).toFixed(2)}%`;
+    $("crop-label").textContent = `Canvas crop ${computed.outW}×${computed.outH}`;
+  };
+
   const applyStageAspect = (width, height) => {
     if (width > 0 && height > 0) {
       $("stage").style.aspectRatio = `${width} / ${height}`;
@@ -249,8 +311,11 @@ import {
   const showSource = (source) => {
     state.source = source;
     applyStageAspect(source.width, source.height);
+    updateSizeOptions();
     $("audio-note").textContent = source.has_audio === false ? "No audio" : source.audio_note ? "Audio kept" : "";
     $("audio-note").title = source.audio_note ?? "";
+    const extractAudioBtn = $("extract-audio");
+    if (extractAudioBtn) extractAudioBtn.hidden = source.has_audio === false;
     const video = $("source-video");
     delete video.dataset.failed;
     video.src = fileUrl(source.path);
@@ -267,6 +332,7 @@ import {
   const useSource = safely(async (source) => {
     stored.remove(SESSION.project);
     stored.remove(SESSION.window);
+    clearDraft();
     state.start = state.lastStart = 0;
     state.end = source.end;
     state.mix = 0;
@@ -280,6 +346,7 @@ import {
     loadEditor({});
     showSource(source);
     await refreshSelection();
+    saveDraft();
   });
 
   const upload = safely(async (file) => {
@@ -308,6 +375,7 @@ import {
                           menu: false, check: null, saveLabel: "All changes saved"});
     stored.set(SESSION.project, data.key);
     stored.set(SESSION.window, String(targetWindow));
+    clearDraft();
     $("request").value = data.request;
     loadEditor(openWindow());
     showSource(data.source_info);
@@ -321,6 +389,7 @@ import {
     if (save) await autosave();
     stored.remove(SESSION.project);
     stored.remove(SESSION.window);
+    clearDraft();
     state.source = null;
     state.project = null;
     state.menu = false;
@@ -429,13 +498,54 @@ import {
   const sendToImage = safely(async (index) => {
     const slot = state.slots[index];
     const model = $("edit-model").value;
+    await autosave();
+    saveDraft();
     const sent = await post("/send-to-image", {path: slot.path, model});
     const bridge = window.parent === window ? null : window.parent.document.getElementById(BRIDGE.edit(model));
     if (!sent.url && !bridge) throw new Error("Open Remake in the app to edit in Image.");
     slot.sent = true;
+    saveDraft();
     renderPictures();
     if (sent.url) window.open(sent.url, "_blank");
     else bridge.click();
+  });
+
+  const openVideoLibrary = safely(async () => {
+    const dialog = $("library");
+    const grid = h("div", {className: "library-grid"});
+    const search = async (query = "") => {
+      const {items} = await request("GET", `/library?limit=60&kind=video&query=${encodeURIComponent(query)}`);
+      if (!items.length) {
+        grid.replaceChildren(h("p", {className: "small muted"}, "No videos found in Media."));
+        return;
+      }
+      grid.replaceChildren(...items.map((item, idx) => h("button", {
+        type: "button", className: idx === 0 && !query ? "latest" : "",
+        title: item.caption || "Video",
+        "aria-label": item.caption || "Video",
+        onclick: safely(async () => {
+          dialog.close();
+          $("upload-status").textContent = "Loading video from Media…";
+          try {
+            const source = await post("/source/library", {source: item.path});
+            await useSource(source);
+          } finally {
+            $("upload-status").textContent = "";
+          }
+        }),
+      }, h("img", {src: item.thumb, alt: ""}), h("span", {className: "lib-caption"}, item.caption || ""))));
+    };
+    dialog.replaceChildren(
+      h("div", {className: "row between"}, h("h2", {}, "Choose video from Media"), button("Close", () => dialog.close(), "btn quiet")),
+      h("input", {className: "field", placeholder: "Search videos", "aria-label": "Search videos",
+                  onchange: safely((event) => search(event.target.value))}),
+      grid,
+      h("div", {}, button("Upload a video", () => { dialog.close(); $("video-input").click(); })),
+    );
+    await search();
+    const area = visibleArea();
+    dialog.style.marginTop = `${Math.max(16, area.top + 24)}px`;
+    dialog.showModal();
   });
 
   const useLatestFromLibrary = safely(async (slot) => {
@@ -512,9 +622,45 @@ import {
   };
 
   const regenerate = safely(async () => {
-    state.project = await post("/window/mark", editor());
+    state.project = await post("/window/mark", {...editor(), project: state.project?.key});
     renderTimeline();
     await startRun();
+  });
+
+  const regenerateChain = safely(async () => {
+    if (!state.project) return;
+    state.project = await post("/window/mark", {...editor(), project: state.project.key, chain: true});
+    renderTimeline();
+    renderInspector();
+    await startRun();
+  });
+
+  const selectTake = safely(async (takePath) => {
+    if (!state.project) return;
+    state.project = await post("/window/take", {
+      selection: selection(), project: state.project.key, window: state.index, take: takePath,
+    });
+    state.output = state.project.output;
+    state.outputSpliced = Boolean(state.project.output_spliced);
+    renderAll();
+    queueCheck();
+    toast("Switched active take for this window.");
+  });
+
+  const extractAudio = safely(async () => {
+    if (!state.source) return;
+    const btn = $("extract-audio");
+    btn.disabled = true;
+    try {
+      const open = openWindow();
+      const startSec = base();
+      const endSec = startSec + (open.render[1] - open.render[0]) / fps();
+      const data = await post("/extract-audio", {video: state.source.path, start: startSec, end: endSec});
+      toast(`Extracted audio to ${data.audio_path.split(/[\\/]/).pop()}. Opening Audio Studio…`);
+      if (data.audio_studio_url) window.open(data.audio_studio_url, "_blank");
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   const syncProject = safely(async () => {
@@ -670,7 +816,9 @@ import {
     });
     menu.replaceChildren(
       h("div", {className: "row between"}, h("span", {className: "small muted strong"}, "Projects"),
-        button("New from a video", closeProject)),
+        h("div", {className: "row tightrow"},
+          state.boot.has_library ? button("From Media", () => { state.menu = false; renderMenu(); openVideoLibrary(); }, "btn quiet") : null,
+          button("New from a video", closeProject))),
       ...rows);
   };
 
@@ -841,19 +989,40 @@ import {
 
     const slot = align ? state.slots[state.alignSlot] : null;
     const check = slot?.align;
-    $("align-image").hidden = !check;
-    if (check) $("align-image").src = fileUrl(check.preview);
+    const isBlend = align && state.alignView === "Blend" && Boolean(slot);
+    $("align-image").hidden = !align || isBlend || !check;
+    if (check && !isBlend) $("align-image").src = fileUrl(check.preview);
+    const liveSrc = $("align-live-source");
+    const liveEdit = $("align-live-edited");
+    liveSrc.hidden = !isBlend;
+    liveEdit.hidden = !isBlend;
+    if (isBlend && state.source) {
+      const frameUrl = `${API}/frame?path=${encodeURIComponent(state.source.path)}&base=${base()}&frame=${slot.pin ?? 0}`;
+      if (liveSrc.dataset.url !== frameUrl) { liveSrc.src = frameUrl; liveSrc.dataset.url = frameUrl; }
+      const editUrl = fileUrl(slot.path);
+      if (liveEdit.dataset.url !== editUrl) { liveEdit.src = editUrl; liveEdit.dataset.url = editUrl; }
+      liveEdit.style.opacity = state.alignBlink ? "0" : String(state.alignOpacity / 100);
+    }
+    $("align-opacity-wrap").hidden = !isBlend;
+    $("align-blink").hidden = !isBlend;
+    if (isBlend) {
+      $("align-opacity").value = String(state.alignOpacity);
+      $("align-blink").setAttribute("aria-pressed", String(state.alignBlink));
+      $("align-blink").textContent = state.alignBlink ? "Showing: Source" : "A / B";
+    }
     $("align-bar").hidden = !align;
     $("transport").hidden = align || view === "full";
     if (align) {
-      $("align-views").replaceChildren(...pressed([["Overlay", "Overlay"], ["Difference", "Difference"]], state.alignView, (value) => {
+      $("align-views").replaceChildren(...pressed([["Overlay", "Overlay"], ["Difference", "Difference"], ["Blend", "Blend"]], state.alignView, (value) => {
         state.alignView = value;
+        state.alignBlink = false;
         renderViewer();
-        measure(state.alignSlot, value);
+        if (value !== "Blend") measure(state.alignSlot, value);
       }));
       $("align-note").textContent = check?.note ?? "Measuring…";
       $("align-apply").hidden = check?.state !== "shifted";
     }
+    renderCropGuide();
     renderMute();
     seekVideos();
   };
@@ -935,11 +1104,21 @@ import {
     $("joins").hidden = !state.project;
     $("joins").replaceChildren(...(state.project ? windows().slice(1) : []).map((window, offset) => {
       const continues = window.kind === "continues";
-      const node = h("span", {
+      const node = h("button", {
+        type: "button",
         className: continues ? "join warn" : "join",
-        title: continues
+        title: (continues
           ? `Window ${offset + 2} continues the shot: its first ${window.hold} frames are held from window ${offset + 1}, so they meet in a plain cut.`
-          : `Window ${offset + 2} starts on the source's cut at ${clock(window.own[0])}.`,
+          : `Window ${offset + 2} starts on the source's cut at ${clock(window.own[0])}.`) + " Click to preview this join.",
+        onclick: () => {
+          const previewStart = Math.max(0, window.own[0] - Math.round(1.5 * fps()));
+          setFrame(previewStart, {follow: false});
+          if (state.project?.output && state.view === "source") {
+            state.view = "result";
+            renderViewer();
+          }
+          setPlaying(true);
+        },
       }, continues ? `Shot continues · ${window.hold} held` : "On a cut");
       node.style.left = `${window.own[0] / last * 100}%`;
       return node;
@@ -1070,7 +1249,7 @@ import {
     addSection,
     renderOutline,
   } = createPicturesAndPromptUI({
-    state, $, h, button, toast, safely, post,
+    state, $, h, button, toast, safely, post, gpu,
     openWindow: (...a) => openWindow(...a),
     windows: (...a) => windows(...a),
     clock: (...a) => clock(...a),
@@ -1103,14 +1282,39 @@ import {
     $("scope-time").textContent = `${clock(open.own[0])}–${clock(open.own[1])}${state.project ? ` · ${open.kind} · ${open.state_name}` : ""}`;
     $("regenerate").hidden = !gpu() || !state.project;
     $("regenerate").disabled = running() || !state.check?.ready;
+    const takesRow = $("window-takes");
+    const takes = state.project ? (open.takes || []) : [];
+    if (takes.length > 1) {
+      takesRow.hidden = false;
+      takesRow.replaceChildren(
+        h("span", {className: "small muted"}, "Takes"),
+        ...takes.map((takePath, idx) => h("button", {
+          type: "button",
+          className: "btn compact",
+          "aria-pressed": String(takePath === open.take),
+          disabled: running(),
+          title: takePath === open.take ? "Active take for this window" : `Switch window ${state.index + 1} to Take ${idx + 1}`,
+          onclick: () => selectTake(takePath),
+        }, `Take ${idx + 1}`)),
+      );
+    } else {
+      takesRow.hidden = true;
+      takesRow.replaceChildren();
+    }
     let notice = "";
+    let showChain = false;
     if (open.state === "outdated") {
       notice = open.kind === "continues"
         ? `Window ${state.index} changed. This take still joins, but regenerate it to remove the jump at that join.`
         : `Window ${state.index} changed. This take still joins, and you decide whether to regenerate it.`;
-    } else if (open.state === "failed") notice = "This window failed. Regenerate it to try again.";
-    $("notice").hidden = !notice;
+      showChain = gpu() && open.kind === "continues";
+    } else if (open.state === "failed") {
+      notice = "This window failed. Regenerate it to try again.";
+    }
+    $("notice-wrap").hidden = !notice;
     $("notice").textContent = notice;
+    $("regenerate-chain").hidden = !showChain;
+    $("regenerate-chain").disabled = running() || !state.check?.ready;
     renderPictures();
     renderPromptMeta();
   };
@@ -1147,6 +1351,18 @@ import {
     const frame = (event.target.currentTime - zero) * fps() + offset;
     if (frame >= total() - 1) { state.frame = total() - 1; setPlaying(false); return; }
     state.frame = Math.round(frame);
+    if (state.view === "compare" && event.target.id === "source-video") {
+      const result = $("result-video");
+      if (!result.hidden && result.readyState >= 1) {
+        const resultWhole = Boolean(state.project?.output) || !state.project;
+        const expected = resultWhole && state.outputSpliced
+          ? event.target.currentTime
+          : (resultWhole ? frame : frame - openWindow().render[0]) / fps();
+        if (Math.abs(result.currentTime - expected) > 0.05) {
+          result.currentTime = Math.max(0, expected);
+        }
+      }
+    }
     renderPlayhead();
   };
 
@@ -1187,6 +1403,7 @@ import {
   // Wiring -----------------------------------------------------------------
   const bind = () => {
     $("choose-video").addEventListener("click", () => $("video-input").click());
+    $("choose-video-library").addEventListener("click", openVideoLibrary);
     $("video-input").addEventListener("change", (event) => { upload(event.target.files[0]); event.target.value = ""; });
     $("picture-input").addEventListener("change", (event) => {
       const file = event.target.files[0];
@@ -1270,12 +1487,43 @@ import {
       } else if (event.key === "3") {
         state.view = "compare";
         renderViewer();
+      } else if (event.key === "4" && state.outputSpliced && resultSource()) {
+        state.view = "full";
+        renderViewer();
+      } else if (event.key === "5" && state.alignSlot !== null) {
+        state.view = "align";
+        renderViewer();
       }
     });
 
     $("project-button").addEventListener("click", () => { state.menu = !state.menu; renderMenu(); });
-    $("short-edge").addEventListener("change", (event) => { state.shortEdge = Number(event.target.value); savePrefs(); refreshSelection(); });
-    $("max-window").addEventListener("change", (event) => { state.maxWindow = Number(event.target.value); savePrefs(); refreshSelection(); });
+    $("short-edge").addEventListener("change", safely(async (event) => {
+      const nextEdge = Number(event.target.value);
+      if (selectionLocked()) { $("short-edge").value = String(state.shortEdge); return; }
+      if (state.project) {
+        await autosave();
+        state.project = await post(`/projects/${state.project.key}/resize`, {short_edge: nextEdge});
+        state.shortEdge = nextEdge;
+        savePrefs();
+        savedEditor = JSON.stringify(saveBody(state.project.key));
+        renderAll();
+        queueCheck();
+        toast("Updated project size; rendered windows queued to re-render.");
+        return;
+      }
+      state.shortEdge = nextEdge;
+      savePrefs();
+      saveDraft();
+      renderCropGuide();
+      refreshSelection();
+    }));
+    $("max-window").addEventListener("change", (event) => {
+      if (selectionRefused(true)) { $("max-window").value = String(state.maxWindow); return; }
+      state.maxWindow = Number(event.target.value);
+      savePrefs();
+      saveDraft();
+      refreshSelection();
+    });
     $("start-time").addEventListener("change", (event) => applyStartChange(event.target.value));
     $("end-time").addEventListener("change", (event) => applyEndChange(event.target.value));
     $("set-start").addEventListener("click", () => applyStartChange(videoStart() + state.frame / fps(), {ask: true}));
@@ -1356,6 +1604,21 @@ import {
     $("back").addEventListener("click", () => setFrame(state.frame - 1));
     $("next").addEventListener("click", () => setFrame(state.frame + 1));
     $("play").addEventListener("click", () => setPlaying(!state.playing));
+    $("stage").addEventListener("click", (event) => {
+      if (state.view === "source" || state.view === "result") {
+        if (event.target.tagName === "VIDEO" || event.target.id === "stage") setPlaying(!state.playing);
+      }
+    });
+    $("align-opacity").addEventListener("input", (event) => {
+      state.alignOpacity = Number(event.target.value);
+      state.alignBlink = false;
+      renderViewer();
+    });
+    $("align-blink").addEventListener("click", () => {
+      state.alignBlink = !state.alignBlink;
+      renderViewer();
+    });
+    $("extract-audio").addEventListener("click", extractAudio);
     bindFullscreen($("viewer"), $("viewer-fullscreen"), (message) => toast(message, true));
     $("mute").addEventListener("click", () => {
       state.muted = !state.muted;
@@ -1369,6 +1632,7 @@ import {
       try {
         state.project = await saveWindow(true);
         stored.set(SESSION.project, state.project.key);
+        clearDraft();
         await refreshProjects();
         renderAll();
         queueCheck();
@@ -1381,10 +1645,12 @@ import {
     $("prev-window").addEventListener("click", () => stepWindow(-1));
     $("next-window").addEventListener("click", () => stepWindow(1));
     $("regenerate").addEventListener("click", regenerate);
+    $("regenerate-chain").addEventListener("click", regenerateChain);
     $("combine").addEventListener("click", combine);
     $("split").addEventListener("click", safely(async () => {
       state.project = await post("/split", {selection: selection(), video: state.source.path});
       stored.set(SESSION.project, state.project.key);
+      clearDraft();
       state.index = 0;
       renderAll();
       queueCheck();
@@ -1407,13 +1673,13 @@ import {
       $("source-video").dataset.failed = "true";
       renderViewer();
     });
-    $("request").addEventListener("input", queueCheck);
+    $("request").addEventListener("input", () => { queueCheck(); saveDraft(); });
     $("request").addEventListener("change", autosave);
-    $("prompt").addEventListener("input", () => { renderPromptMeta(); queueCheck(); });
+    $("prompt").addEventListener("input", () => { renderPromptMeta(); queueCheck(); saveDraft(); });
     $("prompt").addEventListener("change", autosave);
     $("writer-backend").addEventListener("change", () => { fillWriterModels(); renderPromptMeta(); savePrefs(); });
     $("writer-model").addEventListener("change", savePrefs);
-    $("edit-model").addEventListener("change", savePrefs);
+    $("edit-model").addEventListener("change", () => { savePrefs(); renderPictures(); });
     $("rewrite").addEventListener("click", safely(async (event) => {
       const control = event.currentTarget;
       control.disabled = true;
@@ -1520,6 +1786,7 @@ import {
     try {
       state.boot = await request("GET", "/boot");
       $("workshop-note").hidden = gpu();
+      $("choose-video-library").hidden = !state.boot.has_library;
       $("edit-model").closest("label").hidden = !state.boot.edit_models.length;
       $("open-settings").hidden = !gpu();
       if (!gpu()) $("no-projects").textContent = "Save any selection as a project, then reopen it in Studio to render.";
@@ -1527,8 +1794,7 @@ import {
       state.maxWindow = prefs.maxWindow ?? state.boot.max_window;
       Object.assign(state, {mode: prefs.mode ?? "Swap", smart: prefs.smart ?? true, auto: prefs.auto ?? true,
                             pinned: prefs.pinned ?? true, muted: Boolean(prefs.muted)});
-      $("short-edge").replaceChildren(h("option", {value: 0}, "Auto, match source"),
-        ...state.boot.short_edges.map((edge) => h("option", {value: edge}, String(edge))));
+      updateSizeOptions();
       $("edit-model").replaceChildren(...state.boot.edit_models.map((model) => h("option", {value: model.id}, model.label)));
       // Not `editModel`: that was saved for everyone, so it would hold them on the old default.
       if (state.boot.edit_models.some((model) => model.id === prefs.editWith)) $("edit-model").value = prefs.editWith;
@@ -1546,6 +1812,32 @@ import {
         const savedKey = stored.get(SESSION.project);
         if (savedKey && state.boot.projects.some((row) => row.key === savedKey)) {
           await openProject(savedKey, {initialWindow: Number(stored.get(SESSION.window) || 0)});
+        } else {
+          const rawDraft = stored.get(SESSION.draft);
+          if (rawDraft) {
+            try {
+              const draft = JSON.parse(rawDraft);
+              if (draft?.source?.path) {
+                const probe = await fetch(fileUrl(draft.source.path), {headers: {Range: "bytes=0-0"}});
+                if (probe.ok) {
+                  Object.assign(state, {
+                    start: draft.start ?? 0, lastStart: draft.start ?? 0, end: draft.end ?? draft.source.end,
+                    shortEdge: draft.shortEdge ?? state.shortEdge, maxWindow: draft.maxWindow ?? state.maxWindow,
+                    mix: draft.mix ?? 0, mode: draft.mode ?? state.mode, pinned: draft.pinned ?? true,
+                    smart: draft.smart ?? true, auto: draft.auto ?? true, keepRest: Boolean(draft.keepRest),
+                    output: draft.output ?? null, outputSpliced: Boolean(draft.outputSpliced),
+                    slots: Array.isArray(draft.slots) ? [...draft.slots, null, null, null, null].slice(0, 4) : [null, null, null, null],
+                  });
+                  $("prompt").value = draft.prompt ?? "";
+                  $("request").value = draft.request ?? "";
+                  showSource(draft.source);
+                  await refreshSelection();
+                } else {
+                  clearDraft();
+                }
+              }
+            } catch { clearDraft(); }
+          }
         }
       }
       if (!state.source) {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -12,7 +13,7 @@ from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate
 from h3_app.media_tools import probe_video_metadata
 from h3_app.prompt_writers.remake import enhance_remake_prompt
-from h3_app.provenance import snapshot_path, write_snapshot
+from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
 
 from .media import (
     detect_cuts, extract_frame, frame_seconds, has_untouched_source, held_clip, join_windows, splice_into_source,
@@ -21,7 +22,7 @@ from .media import (
 from .model import FPS, RemakeGraph, RenderSize, check_pins, render_size, request_overrides
 from .project import (
     DONE, FAILED, OPTION_DEFAULTS, RENDERED, Projects, carry_position, fingerprint, record_take, save_editor,
-    save_options, store_picture,
+    save_options, select_take as select_window_take, store_picture,
     window_inputs,
 )
 from .windows import plan_windows, render_frames
@@ -111,6 +112,29 @@ class WindowRunner:
     def saved(self, owner: str, selection: Selection) -> dict[str, Any] | None:
         return self.projects.load(owner, selection.key) if selection.sha else None
 
+    def _cached_cuts(self, sha: str | None, video: str, start: float, total: int) -> list[int]:
+        """Cache FFmpeg scene-cut detection by (source_sha, start, frames) so re-planning max_window is instant."""
+        if not sha:
+            return detect_cuts(video, start, total / FPS)
+        cache_dir = self.projects.root / "_cuts"
+        cache_file = cache_dir / f"{fingerprint(sha, round(float(start), 4), int(total))}.json"
+        if cache_file.is_file():
+            try:
+                cached = json.loads(cache_file.read_text("utf-8"))
+                if isinstance(cached, list) and all(isinstance(item, int) for item in cached):
+                    return cached
+            except (OSError, ValueError, TypeError):
+                pass
+        cuts = detect_cuts(video, start, total / FPS)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            partial = cache_file.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            partial.write_text(json.dumps(cuts), "utf-8")
+            partial.replace(cache_file)
+        except OSError:
+            pass
+        return cuts
+
     def plan(self, owner: str, video: str, selection: Selection) -> dict[str, Any]:
         """This selection's project, resumed if it was split before."""
         saved = self.saved(owner, selection)
@@ -122,29 +146,50 @@ class WindowRunner:
         if total > int(metadata.duration * FPS) + 1:
             raise H3Error("The selection runs past the end of the source.")
         size = render_size(selection.short_edge, metadata.width, metadata.height)
-        plans = plan_windows(total, detect_cuts(video, start, total / FPS), max_frames=selection.max_window)
+        plans = plan_windows(total, self._cached_cuts(selection.sha, video, start, total), max_frames=selection.max_window)
         data = {"start": start, "frames": total, "width": size.width, "height": size.height,
                 "latent_upscale": size.latent_upscale, "mix": 0,
                 "has_audio": bool(metadata.has_audio), "name": Path(video).stem, "selection": selection._asdict()}
         return self.projects.create(owner, selection.key, video, data, plans)
 
     def store_editor(self, project, index, prompt, use_carried, pictures, pins, *,
-                     options=None, originals=None, save_order=None) -> dict[str, Any]:
+                     options=None, originals=None, before=None, save_order=None) -> dict[str, Any]:
         """Save the editor's filled slots to a window."""
-        kept = [(path, pin) for path, pin in zip(pictures, pins) if path]
-        stored = [store_picture(project, path) for path, _pin in kept]
+        kept = [(slot, path, pin) for slot, (path, pin) in enumerate(zip(pictures, pins), 1) if path]
+        stored = [store_picture(project, path) for _slot, path, _pin in kept]
+        stored_before: list[dict[str, Any] | None] | None = None
+        if before is not None:
+            stored_before = []
+            for slot, _path, _pin in kept:
+                entry = before.get(str(slot)) if isinstance(before, Mapping) else None
+                if isinstance(entry, Mapping) and entry.get("path") and Path(str(entry["path"])).is_file():
+                    stored_before.append({
+                        "path": store_picture(project, entry["path"]),
+                        "untouched": bool(entry.get("untouched")),
+                    })
+                else:
+                    stored_before.append(None)
 
         def update(current):
             window = current["windows"][int(index)]
             if _accept_editor_save(window, save_order):
-                save_editor(window, stored, [None if pin is None else int(pin) for _path, pin in kept],
+                save_editor(window, stored, [None if pin is None else int(pin) for _slot, _path, pin in kept],
                             prompt, use_carried)
                 if originals is not None:
-                    window["originals"] = [originals.get(str(slot)) for slot, path in enumerate(pictures, 1) if path]
+                    window["originals"] = [originals.get(str(slot)) for slot, _path, _pin in kept]
+                if stored_before is not None:
+                    window["before"] = stored_before
             if options is not None and _accept_editor_save(current, save_order):
                 save_options(current, options)
 
         return self.projects.edit(project, update)
+
+    def select_take(self, project: dict[str, Any], index: int, take: str) -> dict[str, Any]:
+        """Switch a window's active take and refresh the next window's carried frame."""
+        project = self.projects.edit(project, lambda current: select_window_take(current, int(index), take))
+        if int(index) + 1 < len(project["windows"]):
+            project = self._carry(project, int(index) + 1)
+        return project
 
     def run(self, project: dict[str, Any], options: RunOptions, progress) -> Iterator[tuple[str | None, str]]:
         """Render every window that needs it, in order, then join them. Finished windows are kept."""
@@ -245,14 +290,10 @@ class WindowRunner:
             yield None, f"{label}: {str(update.status).splitlines()[0]}"
         if take is None:
             raise H3Error(f"{label} finished without a video.")
-        previous_take = window["take"]
         project = self.projects.edit(project, lambda current: record_take(
             current, index, str(take), current_inputs=inputs_match(current, text),
         ))
         _drop_extras(Path(take), name)
-        if previous_take and previous_take != str(take):
-            Path(previous_take).unlink(missing_ok=True)
-            snapshot_path(previous_take).unlink(missing_ok=True)
         if index + 1 < len(windows):
             self._carry(project, index + 1)
         yield str(take), f"{label} done"
@@ -316,10 +357,25 @@ class WindowRunner:
         else:
             join_windows(pieces, project["source"], start=project["start"], frames=project["frames"],
                          mix=project["mix"], output=output, has_audio=project["has_audio"])
-        write_snapshot(output, {"family": "Remake", "remake": {
-            "windows": len(windows), "frames": project["frames"], "mix": project["mix"],
-            **({"reused_rest": True, "window_start": project["start"]} if splice_needed else {}),
-        }})
+        first_snap = next((read_snapshot(Path(window["take"])) for window in windows if window.get("take")), None) or {}
+        first_remake = first_snap.get("remake") if isinstance(first_snap.get("remake"), dict) else {}
+        combined_snapshot: dict[str, Any] = {
+            **({key: first_snap[key] for key in ("preset", "settings", "sampling_profile") if key in first_snap}),
+            "family": "Remake",
+            "prompt": windows[0].get("prompt") or "",
+            "remake": {
+                **first_remake,
+                "project": project.get("name") or project["key"],
+                "mode": project.get("mode") or first_remake.get("mode") or "Swap",
+                "request": project.get("request") or "",
+                "windows": len(windows),
+                "frames": project["frames"],
+                "mix": project["mix"],
+                "window_prompts": [window.get("prompt") or "" for window in windows],
+                **({"reused_rest": True, "window_start": project["start"]} if splice_needed else {}),
+            },
+        }
+        write_snapshot(output, combined_snapshot)
         self.projects.edit(project, lambda current: current.update(combined={
             "output": str(output), "takes": [window["take"] for window in windows],
             "keep_rest": keep_rest, "spliced": splice_needed,

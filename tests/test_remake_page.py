@@ -634,6 +634,106 @@ class RemakePageTests(unittest.TestCase):
                 data = self.ok(self.client.post(f"{API}/selection", json={"selection": selection}))
                 self.assertEqual(data["frames"], frames)
 
+    def test_workshop_can_interrupt_quick_edit_without_gpu(self):
+        client, _ = self.workshop_client()
+        response = client.post(f"{API}/quick-edit/interrupt")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["message"], "Nothing is running.")
+
+    def test_project_resize_take_switch_chain_mark_and_before_undo_persist(self):
+        source = self.source()
+        selection = self.selection(source, end=12)
+        project = self.ok(self.client.post(f"{API}/split", json={"selection": selection, "video": source["path"]}))
+        key = project["key"]
+        frame = self.ok(self.client.post(f"{API}/extract", json={"video": source["path"], "base": 0, "frame": 12}))
+        body = self.editor(
+            source, selection=selection, project=key,
+            slots=[{"path": self.picture, "pin": 12}, None, None, None],
+            before={"1": {"path": frame["path"], "untouched": True}},
+        )
+        saved = self.ok(self.client.post(f"{API}/save", json=body))
+        self.assertEqual(len(saved["windows"][0]["before"]), 1)
+        self.assertTrue(saved["windows"][0]["before"][0]["untouched"])
+
+        # First full run renders all windows and combines with rich provenance.
+        self.ok(self.client.post(f"{API}/generate", json=body))
+        run = self.finished_run()
+        self.assertIsNone(run["error"])
+        first_project = self.ok(self.client.get(f"{API}/projects/{key}"))
+        first_w0_take = first_project["windows"][0]["take"]
+        from h3_app.provenance import read_snapshot
+        snap = read_snapshot(Path(first_project["output"]))
+        self.assertEqual(snap["remake"]["mode"], "Swap")
+        self.assertEqual(snap["remake"]["request"], "robot")
+        self.assertEqual(len(snap["remake"]["window_prompts"]), len(first_project["windows"]))
+
+        # Regenerating window 0 keeps take history and allows switching back.
+        self.ok(self.client.post(f"{API}/window/mark", json=body))
+        self.ok(self.client.post(f"{API}/generate", json=body))
+        self.finished_run()
+        second_project = self.ok(self.client.get(f"{API}/projects/{key}"))
+        self.assertEqual(len(second_project["windows"][0]["takes"]), 2)
+        self.assertIn(first_w0_take, second_project["windows"][0]["takes"])
+
+        switched = self.ok(self.client.post(f"{API}/window/take", json={
+            "selection": selection, "project": key, "window": 0, "take": first_w0_take,
+        }))
+        self.assertEqual(switched["windows"][0]["take"], first_w0_take)
+
+        # Marking continuing chain queues window 1.
+        chained = self.ok(self.client.post(f"{API}/window/mark", json={**body, "window": 1, "chain": True}))
+        self.assertEqual(chained["windows"][1]["state"], "changed")
+
+        # Resizing in-place keeps all windows and updates dimensions without losing the project.
+        resized = self.ok(self.client.post(f"{API}/projects/{key}/resize", json={"short_edge": 480}))
+        self.assertEqual(resized["key"], key)
+        self.assertEqual((resized["width"], resized["height"]), (832, 480))
+        self.assertEqual(resized["selection"]["short_edge"], 480)
+        self.assertEqual(resized["windows"][0]["state"], "changed")
+
+    def test_extract_audio_returns_readable_wav_and_video_library_loads_source(self):
+        source = self.source()
+        extracted = self.ok(self.client.post(f"{API}/extract-audio", json={
+            "video": source["path"], "start": 0.0, "end": 2.0,
+        }))
+        self.assertTrue(Path(extracted["audio_path"]).is_file())
+        self.assertEqual(extracted["audio_studio_url"], "/audio/#transcribe")
+        self.assertEqual(self.client.get(f"{API}/file", params={"path": extracted["audio_path"]}).status_code, 200)
+
+        # Fake library supporting Video mode
+        thumb = self.root / "thumb.jpg"
+        thumb.write_bytes(b"jpg")
+        video_path = self.video
+
+        class FakeLibrary:
+            index = SimpleNamespace(
+                inventory=lambda mode, query, limit=24: [video_path] if mode == "Video" else [],
+                versions={"Video": 1, "Image": 1},
+            )
+
+            def refresh_page(self, mode, limit, paths):
+                return SimpleNamespace(paths=paths, items=[(thumb, "dance.mp4") for _ in paths])
+
+            def validate_path(self, path, kind):
+                if kind != "Video" or Path(path) != video_path:
+                    raise ValueError("invalid")
+
+        self.handlers.library = FakeLibrary()
+        listed = self.ok(self.client.get(f"{API}/library", params={"kind": "video"}))
+        self.assertEqual(len(listed["items"]), 1)
+        adopted = self.ok(self.client.post(f"{API}/source/library", json={"source": str(self.video)}))
+        self.assertEqual(adopted["sha"], source["sha"])
+        self.assertTrue(Path(adopted["path"]).is_file())
+
+    def test_detect_cuts_is_cached_across_max_window_changes(self):
+        source = self.source()
+        sel1 = self.selection(source, end=12, max_window=226)
+        sel2 = self.selection(source, end=12, max_window=192)
+        with patch("h3_app.remake.runner.detect_cuts", return_value=[120]) as mock_cuts:
+            self.ok(self.client.post(f"{API}/split", json={"selection": sel1, "video": source["path"]}))
+            self.ok(self.client.post(f"{API}/split", json={"selection": sel2, "video": source["path"]}))
+        mock_cuts.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

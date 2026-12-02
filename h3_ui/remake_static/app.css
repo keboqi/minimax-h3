@@ -86,6 +86,7 @@ details summary:hover { color: var(--text); }
 .drop.over { border-color: var(--accent); background: var(--soft); }
 .drop h1 { font-size: 26px; font-weight: 600; text-wrap: balance; }
 .drop p { max-width: 460px; text-wrap: pretty; }
+.start-actions { justify-content: center; }
 .start-mode { flex: 2 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .mode-cards { display: flex; flex-direction: column; gap: 10px; }
 .mode-card {
@@ -151,6 +152,16 @@ details summary:hover { color: var(--text); }
 #viewer:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; }
 #viewer:fullscreen .stage { flex: 1 1 0; min-height: 0; max-height: none; background: #000; }
 .stage video, .stage > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.crop-guide {
+  position: absolute; pointer-events: none; border: 1.5px dashed rgba(255, 255, 255, .78);
+  box-shadow: 0 0 0 9999px rgba(11, 18, 16, .35);
+}
+.crop-label {
+  position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; border-radius: 4px;
+  background: rgba(11, 18, 16, .78); color: #e9f1ed; font-size: 11px;
+}
+#align-opacity { width: 110px; accent-color: var(--accent); }
+#align-blink[aria-pressed="true"] { background: var(--soft); border-color: var(--accent); color: var(--ink); }
 .stage-empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 16px; text-align: center; color: #e9f1ed; }
 .stage-empty strong { font-size: 16px; }
 .stage-empty span { font-size: 13px; color: #a9bdb3; }
@@ -190,9 +201,14 @@ details summary:hover { color: var(--text); }
 .ruler span { position: absolute; top: 0; transform: translateX(-50%); font: 11px/16px "IBM Plex Mono", ui-monospace, Consolas, monospace; color: var(--muted); white-space: nowrap; }
 .ruler span.first { transform: none; }
 .ruler span.last { transform: translateX(-100%); }
-.joins { position: relative; height: 20px; }
-.join { position: absolute; top: 0; transform: translateX(-50%); padding: 1px 8px; border-radius: 999px; background: var(--raised); color: var(--muted); font-size: 11px; line-height: 18px; white-space: nowrap; }
+.joins { position: relative; height: 22px; }
+.join {
+  position: absolute; top: 0; transform: translateX(-50%); padding: 1px 8px; border: 1px solid transparent; border-radius: 999px;
+  background: var(--raised); color: var(--muted); font-size: 11px; line-height: 18px; white-space: nowrap;
+}
+.join:hover { border-color: var(--dash); color: var(--text); }
 .join.warn { background: var(--warn); color: var(--warn-ink); }
+.join.warn:hover { border-color: var(--warn-line); }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .key { width: 14px; height: 10px; border-radius: 3px; border: 1.5px solid var(--line); background: var(--surface); }
@@ -243,7 +259,19 @@ details summary:hover { color: var(--text); }
 .inspector { flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; }
 .block { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .block.last { border-bottom: 0; }
-.notice { padding: 10px 12px; border-radius: 8px; background: var(--warn); color: var(--warn-ink); font-size: 13px; }
+.notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 8px; background: var(--warn); color: var(--warn-ink); font-size: 13px; }
+.notice p { flex: 1 1 200px; }
+.window-takes { padding-top: 2px; }
+.window-takes button[aria-pressed="true"] { background: var(--soft); border-color: var(--accent); color: var(--ink); font-weight: 600; }
+.pic-actions-secondary { padding-top: 2px; border-top: 1px dashed var(--line); }
+.pic-actions-secondary .btn { padding: 0 6px; font-size: 12px; }
+.suggestion-sections { padding-top: 2px; }
+.library-grid button { position: relative; display: flex; flex-direction: column; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+.library-grid .lib-caption { display: block; padding: 4px 6px; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+
+@media (min-width: 1080px) {
+  .main { position: sticky; top: 12px; }
+}
 .pictures { display: flex; flex-direction: column; gap: 8px; }
 .pic { display: flex; gap: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); transition: border-color .15s, background .15s; }
 .pic.on { border-color: var(--accent); }

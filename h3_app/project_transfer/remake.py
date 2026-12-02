@@ -89,8 +89,31 @@ def _export_remake(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     for window in project.get("windows") or []:
         if window.get("pictures"):
             window["pictures"] = [archive_folder_ref(pic, "folder/pictures") for pic in window["pictures"]]
+        if window.get("before"):
+            rewritten_before = []
+            for item in window["before"]:
+                if isinstance(item, dict) and item.get("path"):
+                    rewritten_before.append({**item, "path": archive_folder_ref(item["path"], "folder/pictures")})
+                else:
+                    rewritten_before.append(None)
+            window["before"] = rewritten_before
         if window.get("carried"):
             window["carried"] = archive_folder_ref(window["carried"], "folder/pictures")
+        if window.get("takes"):
+            active = window.get("take")
+            rewritten_takes = []
+            for item in window["takes"]:
+                if not item:
+                    continue
+                if Path(str(item)).is_file() and not Path(str(item)).is_symlink():
+                    resolved = Path(str(item)).resolve()
+                    if resolved in skip_files and active:
+                        rewritten_takes.append(active)
+                    else:
+                        rewritten_takes.append(archive_folder_ref(item, "folder"))
+            if active and active not in rewritten_takes:
+                rewritten_takes.append(active)
+            window["takes"] = rewritten_takes
 
     cleaned = {k: v for k, v in project.items() if k not in {"folder", "updated"}}
     plan_out.writestr("project.json", json.dumps(cleaned, ensure_ascii=False, indent=2))
@@ -203,10 +226,24 @@ def _import_remake(
             if window.get("pictures"):
                 pictures = window["pictures"] if isinstance(window["pictures"], list) else [window["pictures"]]
                 window["pictures"] = [arc_map[str(pic)] for pic in pictures if str(pic) in arc_map]
+            if window.get("before"):
+                items = window["before"] if isinstance(window["before"], list) else []
+                window["before"] = [
+                    {**item, "path": arc_map[str(item["path"])]}
+                    if isinstance(item, dict) and str(item.get("path") or "") in arc_map
+                    else None
+                    for item in items
+                ]
             if window.get("carried"):
                 window["carried"] = arc_map.get(str(window["carried"]))
             if window.get("take"):
                 window["take"] = arc_map.get(str(window["take"]))
+            if window.get("takes"):
+                raw_takes = window["takes"] if isinstance(window["takes"], list) else []
+                mapped = [arc_map[str(item)] for item in raw_takes if str(item) in arc_map]
+                if window.get("take") and window["take"] not in mapped:
+                    mapped.append(window["take"])
+                window["takes"] = mapped
 
         project_json_dest = _contained_path(target_folder, target_folder / "project.json")
         project_json_payload = json.dumps(

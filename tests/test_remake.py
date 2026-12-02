@@ -1184,7 +1184,7 @@ class WindowRunTests(unittest.TestCase):
         self.run_windows(index=1, pin=None)
         self.assertEqual(len(self.written), written + 2)
 
-    def test_a_window_keeps_only_its_take_and_a_regenerated_one_leaves_nothing_behind(self):
+    def test_a_window_drops_intermediate_extras_and_keeps_take_history_until_cleared(self):
         def take(values, remake, progress):
             # Like face refine: the raw clip stays beside the refined take.
             raw = self.output_dir / f"{remake.output_prefix}_00001_.mp4"
@@ -1205,8 +1205,18 @@ class WindowRunTests(unittest.TestCase):
         first = project["windows"][0]["take"]
         self.handlers.runner.projects.edit(project, lambda current: current["windows"][0].update(state="changed"))
         self.run_windows(picture=str(self.picture))
+        updated = self.project()
+        second = updated["windows"][0]["take"]
+        self.assertNotEqual(first, second)
+        self.assertTrue(Path(first).exists())
+        self.assertEqual(updated["windows"][0]["takes"], [first, second])
+        # Clearing history takes removes superseded takes and prunes window.takes.
+        stats = self.handlers.runner.projects.clear_history_takes(updated)
+        self.assertEqual(stats["removed_takes"], 1)
         self.assertFalse(Path(first).exists())
         self.assertFalse(snapshot_path(first).exists())
+        self.assertTrue(Path(second).exists())
+        self.assertEqual(self.project()["windows"][0]["takes"], [second])
 
     def test_rewrite_on_a_later_window_uses_the_pictures_and_prompt_a_run_would(self):
         self.run_windows(picture=str(self.picture))

@@ -26,6 +26,30 @@ STATE_NAMES = {PENDING: "Not generated", DONE: "Done", CHANGED: "Changed", OUTDA
 RENDERED = frozenset({DONE, OUTDATED})
 OPTION_DEFAULTS = {"mode": "Swap", "pinned": True, "smart": True, "auto_prompts": True, "request": ""}
 _LOCK = threading.Lock()
+# Cache parsed project.json payloads by resolved path + (mtime_ns, size) to avoid re-reading every project on poll/save.
+_JSON_CACHE: dict[Path, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _read_project_json(path: Path) -> tuple[float, dict[str, Any]] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        _JSON_CACHE.pop(path, None)
+        return None
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    cached = _JSON_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return stat.st_mtime, json.loads(json.dumps(cached[1]))
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if len(_JSON_CACHE) > 256:
+        _JSON_CACHE.clear()
+    _JSON_CACHE[path] = (stamp, data)
+    return stat.st_mtime, json.loads(json.dumps(data))
 
 
 def project_lock():
@@ -46,7 +70,24 @@ def fingerprint(*parts: Any) -> str:
 
 def new_window(index: int, plan: dict[str, Any]) -> dict[str, Any]:
     return {**plan, "index": index, "state": PENDING, "pictures": [], "pins": [], "prompt": "", "prompt_auto": False,
-            "prompt_pictures": 0, "take": None, "carried": None, "carried_pin": None, "use_carried": True}
+            "prompt_pictures": 0, "take": None, "takes": [], "carried": None, "carried_pin": None, "use_carried": True}
+
+
+def window_takes(window: dict[str, Any]) -> list[str]:
+    """Ordered list of existing takes for ``window``, ensuring the active take is included."""
+    raw = list(window.get("takes") or ())
+    active = window.get("take")
+    if active and active not in raw:
+        raw.append(active)
+    seen: set[str] = set()
+    kept: list[str] = []
+    for item in raw:
+        if not item or item in seen:
+            continue
+        if Path(str(item)).is_file():
+            seen.add(str(item))
+            kept.append(str(item))
+    return kept
 
 
 class Projects:
@@ -65,6 +106,13 @@ class Projects:
         return self.root / hashlib.sha256(str(owner).encode("utf-8")).hexdigest()[:16] / key
 
     def load(self, owner: str | None, key: str) -> dict[str, Any] | None:
+        if owner is not None and key and Path(str(key)).name == str(key) and key != "..":
+            direct = self.folder(owner, key) / "project.json"
+            loaded = _read_project_json(direct)
+            if loaded is not None:
+                mtime, data = loaded
+                if (data.get("key") or direct.parent.name) == key:
+                    return {**data, "folder": str(direct.parent), "updated": mtime}
         projects = self.list(owner)
         match = next((project for project in projects if project.get("key") == key), None)
         if match is not None:
@@ -84,13 +132,11 @@ class Projects:
         found.sort(key=lambda item: item[0], reverse=True)
         projects: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for mtime, path in found:
-            try:
-                data = json.loads(path.read_text("utf-8"))
-            except (OSError, ValueError, TypeError):
+        for _mtime, path in found:
+            loaded = _read_project_json(path)
+            if loaded is None:
                 continue
-            if not isinstance(data, dict):
-                continue
+            mtime, data = loaded
             key = data.get("key") or path.parent.name
             if key in seen:
                 continue
@@ -101,6 +147,7 @@ class Projects:
     def delete(self, project: dict[str, Any]) -> None:
         folder = Path(project["folder"]) if project.get("folder") else self.folder(project["owner"], project["key"])
         with _LOCK:
+            _JSON_CACHE.pop(folder / "project.json", None)
             shutil.rmtree(folder)
 
     def clear_history_takes(self, project: dict[str, Any]) -> dict[str, Any]:
@@ -123,12 +170,20 @@ class Projects:
                 except OSError:
                     pass
             kept_takes = 0
+            takes_pruned = False
             for window in current.get("windows") or ():
-                if not isinstance(window, dict) or not window.get("take"):
+                if not isinstance(window, dict):
+                    continue
+                active_take = window.get("take")
+                expected_list = [str(active_take)] if active_take else []
+                if window.get("takes") not in (None, expected_list):
+                    window["takes"] = expected_list
+                    takes_pruned = True
+                if not active_take:
                     continue
                 kept_takes += 1
                 try:
-                    tp = Path(str(window["take"])).resolve()
+                    tp = Path(str(active_take)).resolve()
                     keep_files.add(tp)
                     keep_files.add(snapshot_path(tp).resolve())
                     keep_files.add(review_path(tp).resolve())
@@ -171,6 +226,8 @@ class Projects:
                     takes_dir.rmdir()
                 except OSError:
                     pass
+            if takes_pruned:
+                self._write(current)
 
             return {
                 "name": str(current.get("name") or current.get("key") or folder.name),
@@ -194,12 +251,14 @@ class Projects:
     @staticmethod
     def write(project: dict[str, Any]) -> None:
         folder = Path(project["folder"])
+        target = folder / "project.json"
         partial = folder / f"project.{uuid.uuid4().hex}.tmp"
         partial.write_text(
             json.dumps({k: v for k, v in project.items() if k not in {"folder", "updated"}}, indent=1),
             "utf-8",
         )
-        partial.replace(folder / "project.json")
+        partial.replace(target)
+        _JSON_CACHE.pop(target, None)
 
     _write = write
 
@@ -278,13 +337,95 @@ def save_options(project: dict[str, Any], options: dict[str, Any]) -> None:
     project.update(options)
 
 
-def record_take(project: dict[str, Any], index: int, take: str, *, current_inputs: bool) -> None:
-    """A new take: what continues from it no longer matches, but stays usable until regenerated."""
-    windows = project["windows"]
-    windows[index].update(take=take, state=DONE if current_inputs else CHANGED)
+def _mark_downstream_outdated(windows: list[dict[str, Any]], index: int) -> None:
+    """Flag the next window (and any contiguous continuing chain after it) as outdated."""
     following = index + 1
     if following < len(windows) and windows[following]["state"] in RENDERED:
         windows[following]["state"] = OUTDATED
+    cursor = following + 1
+    while cursor < len(windows) and windows[cursor].get("continues"):
+        if windows[cursor]["state"] in RENDERED:
+            windows[cursor]["state"] = OUTDATED
+        cursor += 1
+
+
+def record_take(project: dict[str, Any], index: int, take: str, *, current_inputs: bool) -> None:
+    """A new take: keep previous takes for switching, and flag what continues from it as outdated."""
+    windows = project["windows"]
+    window = windows[index]
+    takes = list(window.get("takes") or ())
+    previous = window.get("take")
+    if previous and previous not in takes:
+        takes.append(previous)
+    if take and take not in takes:
+        takes.append(take)
+    window.update(take=take, takes=takes, state=DONE if current_inputs else CHANGED)
+    _mark_downstream_outdated(windows, index)
+
+
+def select_take(project: dict[str, Any], index: int, take: str) -> None:
+    """Switch a window's active take to one of its saved history takes."""
+    windows = project["windows"]
+    if not 0 <= index < len(windows):
+        raise H3Error("That window is no longer part of this project.")
+    window = windows[index]
+    available = window_takes(window)
+    if take not in available:
+        raise H3Error("That take is no longer available for this window.")
+    if window.get("take") == take:
+        return
+    window.update(take=take, takes=available, state=DONE)
+    _mark_downstream_outdated(windows, index)
+
+
+def mark_chain(project: dict[str, Any], index: int) -> list[int]:
+    """Queue ``index`` and any following outdated continuing windows for regeneration."""
+    windows = project["windows"]
+    if not 0 <= index < len(windows):
+        raise H3Error("That window is no longer part of this project.")
+    marked = [index]
+    windows[index]["state"] = CHANGED
+    cursor = index + 1
+    while cursor < len(windows) and windows[cursor].get("continues"):
+        if windows[cursor]["state"] in (OUTDATED, DONE, FAILED, PENDING, CHANGED):
+            windows[cursor]["state"] = CHANGED
+            marked.append(cursor)
+        cursor += 1
+    return marked
+
+
+def resize_project(
+    project: dict[str, Any],
+    *,
+    short_edge: int,
+    width: int,
+    height: int,
+    latent_upscale: bool | None,
+    alias: str | None = None,
+) -> None:
+    """Update a saved project's render resolution in-place, queueing rendered windows."""
+    changed = (
+        int(project.get("width") or 0) != int(width)
+        or int(project.get("height") or 0) != int(height)
+        or project.get("latent_upscale") != latent_upscale
+        or int((project.get("selection") or {}).get("short_edge", -1)) != int(short_edge)
+    )
+    if not changed:
+        return
+    project["width"] = int(width)
+    project["height"] = int(height)
+    project["latent_upscale"] = latent_upscale
+    selection = project.get("selection")
+    if isinstance(selection, dict):
+        selection["short_edge"] = int(short_edge)
+    if alias and alias != project.get("key"):
+        aliases = list(project.get("aliases") or ())
+        if alias not in aliases:
+            aliases.append(alias)
+            project["aliases"] = aliases
+    for window in project["windows"]:
+        if window["state"] in RENDERED:
+            window["state"] = CHANGED
 
 
 def window_inputs(project: dict[str, Any], index: int, *, pinned: bool, smart: bool) -> tuple[list[str], list]:

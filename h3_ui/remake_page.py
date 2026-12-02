@@ -29,15 +29,14 @@ from h3_app.remake.runner import Selection
 from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, LENGTHS, needs_windows
 
 from .engines.remake import EDIT_MODELS, READY, RemakeHandlers, next_run_details, readiness_message, readiness_step
-from .job_admission import execute_accepted
 from .job_bindings import owned_generation
 from .page_fields import library_items, library_source, spool_upload as _spool
-from .page_routes import install_static_page, interrupt_active_run, owner_of, session_of
+from .page_routes import PageRun, install_static_page, interrupt_active_run, owner_of, run_job, session_of
 from .page_runs import Run, Runs, guarded
 from .player_fullscreen import FULLSCREEN_SCRIPT
 
 
-class RemakeRun(Run):
+class RemakeRun(PageRun):
     """A Remake run that also remembers whether its final video spliced untouched source."""
 
     def __init__(self, owner: str, project_id: str, kind: str, *, project: str | None = None):
@@ -46,6 +45,9 @@ class RemakeRun(Run):
 
     def public(self, scene_id=None) -> dict[str, Any]:
         return {**super().public(scene_id), "spliced": self.spliced}
+
+
+LIBRARY_KINDS = {"image": "Image", "video": "Video"}
 
 STATIC = Path(__file__).with_name("remake_static")
 STATIC_TYPES = {"app.js": "application/javascript", "helpers.js": "application/javascript", "pictures_prompt.js": "application/javascript", "app.css": "text/css"}
@@ -75,10 +77,16 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     edits = Runs(busy="A quick edit is already running.")
     from h3_app.take_cleanup import register_project_busy_check
 
-    def _is_remake_busy(_project_id: str) -> str | None:
-        if any(item.finished_at is None for item in runs.items.values()):
+    def _is_remake_busy(project_id: str) -> str | None:
+        if any(
+            item.finished_at is None and (not project_id or item.project is None or item.project == project_id)
+            for item in runs.items.values()
+        ):
             return "Wait for the current Remake to finish before clearing history takes."
-        if any(item.finished_at is None for item in edits.items.values()):
+        if any(
+            item.finished_at is None and (not project_id or item.project is None or item.project == project_id)
+            for item in edits.items.values()
+        ):
             return "Wait for the current Remake edit to finish before clearing history takes."
         return None
 
@@ -105,6 +113,10 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         return run.public(None) if run is not None else None
 
     def interrupted(request: Request, run: Run | None, family: str) -> str:
+        if run is not None and hasattr(run, "stop_requested"):
+            run.stop_requested = True
+            if run.job_id is None:
+                return "Interrupting as soon as the run reaches the queue."
         return interrupt_active_run(request, run, family, interrupt)
 
     def readable(request: Request, path: str) -> tuple[str, Path]:
@@ -122,7 +134,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         """The owner and four slots of a request, once every path in it is known to be theirs."""
         owner = owner_of(request)
         pictures, pins = _slots(body)
-        handlers.require_readable(owner, body.get("video"), *pictures)
+        before_raw = body.get("before")
+        before_paths = [
+            entry.get("path") for entry in before_raw.values()
+            if isinstance(entry, dict) and entry.get("path")
+        ] if isinstance(before_raw, dict) else []
+        handlers.require_readable(owner, body.get("video"), *pictures, *before_paths)
         return owner, pictures, pins
 
     def library_picture(owner, path: str) -> str:
@@ -144,7 +161,8 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         run = run_payload(owner)
         incoming = None if run and run["active"] else handlers.pop_incoming_source(owner)
         return {
-            "gpu": gpu, "projects": handlers.project_rows(owner), "run": None if incoming else run,
+            "gpu": gpu, "has_library": handlers.library is not None,
+            "projects": handlers.project_rows(owner), "run": None if incoming else run,
             "fps": FPS, "sections": list(SECTIONS),
             "short_edges": list(SHORT_EDGES), "short_edge": DEFAULT_SHORT_EDGE,
             "edit_models": [{"id": model.id, "label": model.label} for model in EDIT_MODELS
@@ -177,6 +195,11 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         owner = owner_of(request)
         with TemporaryDirectory(prefix="h3-remake-") as directory:
             return handlers.add_source(owner, _spool(file, directory, VIDEO_EXTENSIONS), file.filename)
+
+    @app.post(f"{api}/source/library", include_in_schema=False)
+    @guarded
+    def source_from_library(request: Request, body: dict = Body(...)):
+        return handlers.source_from_library(owner_of(request), str(body.get("source") or ""))
 
     @app.post(f"{api}/selection", include_in_schema=False)
     @guarded
@@ -242,6 +265,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         outcome = handlers.clear_project_history_takes(owner, key)
         return {"projects": handlers.project_rows(owner), "outcome": outcome, "message": outcome["message"]}
 
+    @app.post(f"{api}/projects/{{key}}/resize", include_in_schema=False)
+    @guarded
+    def resize_project(key: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        return handlers.resize_project(owner, key, body.get("short_edge", DEFAULT_SHORT_EDGE))
+
     @app.post(f"{api}/save", include_in_schema=False)
     @guarded
     def save_project(request: Request, body: dict = Body(...)):
@@ -270,7 +299,21 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @app.post(f"{api}/window/mark", include_in_schema=False)
     @guarded
     def mark_window(request: Request, body: dict = Body(...)):
-        return window_action(handlers.mark_window, request, body)
+        owner, pictures, pins = editor_of(request, body)
+        return handlers.mark_window(
+            owner, _selection(body), int(body.get("window") or 0), body.get("prompt", ""),
+            bool(body.get("use_carried")), pictures, pins,
+            chain=bool(body.get("chain")), project_key=body.get("project"),
+        )
+
+    @app.post(f"{api}/window/take", include_in_schema=False)
+    @guarded
+    def select_take(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        return handlers.select_window_take(
+            owner, _selection(body), int(body.get("window") or 0), body.get("take"),
+            project_key=body.get("project"),
+        )
 
     @app.post(f"{api}/window/carried", include_in_schema=False)
     @guarded
@@ -304,9 +347,22 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
 
     @app.get(f"{api}/library", include_in_schema=False)
     @guarded
-    def library(request: Request, query: str = "", limit: int = 24):
+    def library(request: Request, query: str = "", limit: int = 24, kind: str = "image"):
         owner_of(request)
-        return library_items(handlers.library, query, limit)
+        kind_key = str(kind or "image").strip().lower()
+        if kind_key == "image":
+            return library_items(handlers.library, query, limit)
+        if kind_key not in LIBRARY_KINDS:
+            raise H3Error("The library lists images or videos.")
+        if handlers.library is None:
+            raise H3Error("The media library isn't available here.")
+        mode = LIBRARY_KINDS[kind_key]
+        limit = max(1, min(limit, 240))
+        page = handlers.library.refresh_page(mode, limit, paths=handlers.library.index.inventory(mode, query, limit=limit))
+        version = handlers.library.index.versions.get(mode, 0)
+        return {"items": [{"path": str(path), "caption": caption,
+                           "thumb": f"/media-previews/{Path(thumb).name}?v={version}"}
+                          for path, (thumb, caption) in zip(page.paths, page.items)]}
 
     @app.post(f"{api}/align/check", include_in_schema=False)
     @guarded
@@ -358,9 +414,9 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @app.get(f"{api}/frame", include_in_schema=False)
     def read_frame(path: str, base: float, frame: int, request: Request):
         """One frame, for a source the browser can't play."""
-        _owner, file = readable(request, path)
+        owner, file = readable(request, path)
         try:
-            return FileResponse(handlers.frame_preview(file, base, frame),
+            return FileResponse(handlers.frame_preview_cached(owner, file, base, frame),
                                 headers={"Cache-Control": "private, max-age=3600"})
         except H3Error as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -399,16 +455,16 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         session = session_of(request)
 
         def work(run: RemakeRun):
-            job = JOBS.accept(owner, "remake", values, callback=JOBS.callbacks["remake"], key=uuid.uuid4().hex,
-                              media_indices=tuple(index for index in MEDIA_INDICES if values[index]),
-                              output_indices=(0,))
-            run.job_id = job.id
-            for output, status in execute_accepted(job.id, session):
+            for output, status in run_job(
+                run, owner, session, "remake", values, JOBS.callbacks["remake"],
+                media_indices=tuple(index for index in MEDIA_INDICES if values[index]),
+                output_indices=(0,),
+            ):
                 if status:
                     run.status = status
                 if output:
                     run.result_url = handlers.grant(owner, output)
-                    run.spliced = str(output) in handlers.spliced_outputs
+                    run.spliced = handlers.is_spliced_output(output)
                 run.revision += 1
 
         runs.start(RemakeRun(owner, RUN_KEY, "generate", project=body.get("project")), work)
@@ -436,17 +492,17 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
             raise H3Error("Write what to change in the frame.")
         session = session_of(request)
 
-        def work(run: Run):
-            job = JOBS.accept(owner, "remake_edit", [picture, prompt, engine], callback=edit_callback, key=uuid.uuid4().hex,
-                              media_indices=(0,), output_indices=(0,))
-            run.job_id = job.id
-            for output, status in execute_accepted(job.id, session):
+        def work(run: PageRun):
+            for output, status in run_job(
+                run, owner, session, "remake_edit", [picture, prompt, engine], edit_callback,
+                media_indices=(0,), output_indices=(0,),
+            ):
                 run.status = status
                 if output:
                     run.result_url = handlers.adopt_picture(owner, output)
                 run.revision += 1
 
-        edits.start(Run(owner, EDIT_KEY, "edit"), work)
+        edits.start(PageRun(owner, EDIT_KEY, "edit"), work)
         return {"run": edit_payload(owner)}
 
     @app.get(f"{api}/quick-edit/run", include_in_schema=False)
@@ -457,7 +513,6 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @app.post(f"{api}/quick-edit/interrupt", include_in_schema=False)
     @guarded
     def stop_quick_edit(request: Request):
-        require_gpu()
         owner = owner_of(request)
         message = interrupted(request, edits.active(owner, EDIT_KEY, "edit"), "remake_edit")
         return {"message": message, "run": edit_payload(owner)}
@@ -474,10 +529,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         start = float(body.get("start") or 0.0)
         end = float(body["end"]) if body.get("end") is not None else None
         runtime = handlers.deps.runtime_config()
-        out_dir = Path(runtime.outputs_dir) / "imports" / "remake_audio"
+        out_root = getattr(runtime, "outputs_dir", None) or runtime.output_dir
+        out_dir = Path(out_root) / "imports" / "remake_audio"
         out_path = out_dir / f"remake_window_{uuid.uuid4().hex[:10]}.wav"
         extract_selection_audio(video, out_path, start=start, end=end)
+        handlers.grant(owner, out_path)
         return {
             "audio_path": str(out_path),
-            "audio_studio_url": f"/audio/#transcribe",
+            "audio_studio_url": "/audio/#transcribe",
         }

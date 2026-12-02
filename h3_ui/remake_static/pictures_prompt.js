@@ -1,9 +1,9 @@
 // Picture slot cards, carried-frame row, and 6-section Viggle Remake prompt outline UI.
-import {CROSS, svg, fileUrl} from "./helpers.js";
+import {CROSS, UP_SVG, DOWN_SVG, svg, fileUrl, remapPictureTags} from "./helpers.js";
 
 export function createPicturesAndPromptUI(ctx) {
   const {
-    state, $, h, button, toast, safely, post,
+    state, $, h, button, toast, safely, post, gpu,
     openWindow, windows, clock, playheadPin, emptySlot, selection,
     uploadPictureFile, afterPictures, measure, quickEdit, setFrame,
     renderViewer, replacePicture, sendToImage, useLatestFromLibrary,
@@ -37,7 +37,55 @@ export function createPicturesAndPromptUI(ctx) {
     });
   };
 
-  const pictureRow = (slot, index) => {
+  const applyPromptTagRemap = (mapping, reason) => {
+    const area = $("prompt");
+    const {text, changed: didChange} = remapPictureTags(area.value, mapping);
+    if (didChange) {
+      state.previous = area.value;
+      area.value = text;
+      renderPromptMeta();
+      toast(reason);
+    }
+  };
+
+  const removeSlotCompacted = (index) => {
+    const filledBefore = state.slots.map((item, idx) => (item ? idx : -1)).filter((idx) => idx >= 0);
+    state.slots[index] = null;
+    const kept = state.slots.filter(Boolean);
+    const mapping = {};
+    let nextNum = 1;
+    for (const oldIdx of filledBefore) {
+      if (oldIdx === index) continue;
+      if (oldIdx + 1 !== nextNum) mapping[oldIdx + 1] = nextNum;
+      nextNum++;
+    }
+    state.slots = [...kept, null, null, null, null].slice(0, 4);
+    if (state.alignSlot === index) {
+      state.alignSlot = null;
+      state.view = "source";
+      renderViewer();
+    } else if (state.alignSlot !== null && state.alignSlot > index) {
+      state.alignSlot -= 1;
+    }
+    applyPromptTagRemap(mapping, "Updated <Picture N> tags in prompt to match shifted slots.");
+    afterPictures();
+  };
+
+  const swapSlots = (fromIndex, toIndex) => {
+    if (fromIndex === toIndex || !state.slots[fromIndex] || !state.slots[toIndex]) return;
+    const tmp = state.slots[fromIndex];
+    state.slots[fromIndex] = state.slots[toIndex];
+    state.slots[toIndex] = tmp;
+    if (state.alignSlot === fromIndex) state.alignSlot = toIndex;
+    else if (state.alignSlot === toIndex) state.alignSlot = fromIndex;
+    applyPromptTagRemap(
+      {[fromIndex + 1]: toIndex + 1, [toIndex + 1]: fromIndex + 1},
+      `Swapped <Picture ${fromIndex + 1}> and <Picture ${toIndex + 1}> in prompt.`,
+    );
+    afterPictures();
+  };
+
+  const pictureRow = (slot, index, filledCount) => {
     const open = openWindow();
     const pinTime = slot.pin !== null && slot.pin !== undefined ? clock(open.render[0] + Number(slot.pin)) : "";
     const pinField = state.pinned ? h("span", {className: "inline tightrow"},
@@ -61,6 +109,9 @@ export function createPicturesAndPromptUI(ctx) {
     const status = slot.untouched ? ["Not edited", "chip warn"] : slot.align?.state === "shifted" ? ["Shifted", "chip warn"]
       : slot.align?.state === "lined_up" ? ["Lined up", "chip good"] : ["Edited", "chip"];
     const editing = state.quick?.index === index;
+    const quickTitle = gpu() && $("edit-model").value === "h3"
+      ? "Quick edit uses Qwen Image 2.1 (Fast). Use Edit in Image to open MiniMax H3."
+      : "";
     const quickRow = h("div", {className: "quick"},
       h("input", {className: "field tight", placeholder: "Describe the change", value: slot.quick ?? "",
                   disabled: Boolean(state.quick), "aria-label": `Quick edit for picture ${index + 1}`,
@@ -69,7 +120,7 @@ export function createPicturesAndPromptUI(ctx) {
       editing
         ? button("Interrupt", safely(async () => toast((await post("/quick-edit/interrupt")).message)))
         : button("Quick edit", () => quickEdit(index), slot.untouched ? "btn primary" : "btn",
-          {disabled: Boolean(state.quick)}));
+          {disabled: Boolean(state.quick), title: quickTitle}));
 
     const img = h("img", {src: fileUrl(slot.path), alt: `Picture ${index + 1}`});
     const badge = slot.before ? h("span", {className: "peek-badge"}, "Hold: before") : null;
@@ -107,23 +158,25 @@ export function createPicturesAndPromptUI(ctx) {
         h("div", {className: "row tightrow"},
           h("strong", {className: "small"}, `Picture ${index + 1}`), h("span", {className: status[1]}, status[0]),
           h("span", {className: "grow"}),
-          button(svg(CROSS), () => {
-            state.slots[index] = null;
-            if (state.alignSlot === index) { state.alignSlot = null; state.view = "source"; renderViewer(); }
-            afterPictures();
-          }, "btn quiet mini", {"aria-label": `Remove picture ${index + 1}`})),
+          filledCount > 1 && index > 0
+            ? button(svg(UP_SVG), () => swapSlots(index, index - 1), "btn quiet mini",
+              {"aria-label": `Move picture ${index + 1} earlier`, title: "Move earlier (updates <Picture N> tags)"})
+            : null,
+          filledCount > 1 && index < filledCount - 1
+            ? button(svg(DOWN_SVG), () => swapSlots(index, index + 1), "btn quiet mini",
+              {"aria-label": `Move picture ${index + 1} later`, title: "Move later (updates <Picture N> tags)"})
+            : null,
+          button(svg(CROSS), () => removeSlotCompacted(index), "btn quiet mini", {"aria-label": `Remove picture ${index + 1}`})),
         quickRow,
         editing ? h("p", {className: "small muted", id: "quick-status", role: "status"}, state.quick.status) : null,
         h("div", {className: "row tightrow"}, pinField,
-          slot.before ? button("Undo edit", () => replacePicture(index, slot.before.path, {before: false, untouched: slot.before.untouched}))
+          slot.before ? button("Undo edit", () => replacePicture(index, slot.before.path, {before: false, untouched: slot.before.untouched}), "btn compact")
             : null,
           // Still offered once sent: the frame can go to another model.
-          button("Edit in Image", () => sendToImage(index)),
-          h("a", {className: "btn", href: fileUrl(slot.path), download: `frame-${index + 1}.png`}, "Download frame"),
-          button("Upload edited frame", () => { state.target = index; $("picture-input").click(); }),
-          slot.sent ? button("Use latest from Media", () => useLatestFromLibrary(index), "btn primary") : null,
-          slot.sent ? button("Choose the edited image", () => openLibrary(index), "btn") : null,
-          slot.untouched ? (slot.sent ? null : button("Replace", () => openLibrary(index)))
+          button("Edit in Image", () => sendToImage(index), "btn compact"),
+          slot.sent ? button("Use latest from Media", () => useLatestFromLibrary(index), "btn primary compact") : null,
+          slot.sent ? button("Choose the edited image", () => openLibrary(index), "btn compact") : null,
+          slot.untouched ? (slot.sent ? null : button("Replace", () => openLibrary(index), "btn compact"))
             : button("Check alignment", () => {
               state.alignSlot = index;
               state.view = "align";
@@ -131,7 +184,10 @@ export function createPicturesAndPromptUI(ctx) {
               renderViewer();
               renderPictures();
               measure(index, state.alignView);
-            }))));
+            }, "btn compact")),
+        h("div", {className: "row tightrow pic-actions-secondary"},
+          h("a", {className: "btn quiet compact", href: fileUrl(slot.path), download: `frame-${index + 1}.png`}, "Download frame"),
+          button("Upload edited frame", () => { state.target = index; $("picture-input").click(); }, "btn quiet compact"))));
     bindSlotDrop(card, index);
     return card;
   };
@@ -168,7 +224,8 @@ export function createPicturesAndPromptUI(ctx) {
 
     const rows = [];
     if (state.project && state.index > 0 && state.smart) rows.push(carriedRow());
-    state.slots.forEach((slot, index) => { if (slot) rows.push(pictureRow(slot, index)); });
+    const filledCount = state.slots.filter(Boolean).length;
+    state.slots.forEach((slot, index) => { if (slot) rows.push(pictureRow(slot, index, filledCount)); });
     const empty = emptySlot();
     if (empty >= 0) {
       const emptyNode = h("div", {className: "empty-slot"},
@@ -180,6 +237,12 @@ export function createPicturesAndPromptUI(ctx) {
       rows.push(emptyNode);
     }
     $("pictures").replaceChildren(...rows);
+    const note = $("quick-edit-note");
+    if (note) {
+      const h3Selected = gpu() && $("edit-model").value === "h3";
+      note.hidden = !h3Selected;
+      note.textContent = h3Selected ? "Quick edit uses Qwen Image 2.1; Edit in Image opens MiniMax H3." : "";
+    }
     if (focusLabel) {
       const restored = [...$("pictures").querySelectorAll("[aria-label]")].find((el) => el.getAttribute("aria-label") === focusLabel);
       if (restored && !restored.disabled) {
@@ -214,12 +277,74 @@ export function createPicturesAndPromptUI(ctx) {
     $("request-label").textContent = state.project ? "Edit request, for the whole project" : "Edit request";
     $("suggestion-box").hidden = !state.suggestion;
     $("suggestion").textContent = state.suggestion;
+    renderSuggestionSections(text, state.suggestion);
     $("undo").hidden = state.previous === null;
     const openai = $("writer-backend").value !== "Gemini";
     $("writer-line").textContent = openai ? "OpenAI-compatible services only see the frames." : "Gemini reads the clip and the frames.";
     $("writer-gemini-note").hidden = openai;
     $("writer-key-row").hidden = !openai;
     $("writer-url-row").hidden = !openai;
+  };
+
+  const mergeSuggestedSection = (name) => {
+    const sugSpans = sectionSpans(state.suggestion);
+    const sugSpan = sugSpans[name];
+    if (!sugSpan) return;
+    const replacement = state.suggestion.slice(sugSpan.header, sugSpan.end).trimEnd();
+    const current = $("prompt").value;
+    const curSpans = sectionSpans(current);
+    state.previous = current;
+    let updated;
+    if (curSpans[name]) {
+      const {header, end} = curSpans[name];
+      const tail = current.slice(end);
+      updated = `${current.slice(0, header)}${replacement}${tail ? `\n\n${tail.replace(/^\s+/, "")}` : ""}`;
+    } else {
+      const after = state.boot.sections.slice(state.boot.sections.indexOf(name) + 1).find((other) => curSpans[other]);
+      if (after) {
+        const at = curSpans[after].header;
+        updated = `${current.slice(0, at)}${replacement}\n\n${current.slice(at)}`;
+      } else {
+        const head = current.trim() ? `${current.trimEnd()}\n\n` : "";
+        updated = `${head}${replacement}`;
+      }
+    }
+    $("prompt").value = updated;
+    renderPromptMeta();
+    queueCheck();
+    autosave();
+    toast(`Accepted ${name} from suggestion.`);
+  };
+
+  const renderSuggestionSections = (currentText, suggestionText) => {
+    const box = $("suggestion-sections");
+    if (!box) return;
+    if (!suggestionText || !currentText.trim()) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    const curSpans = sectionSpans(currentText);
+    const sugSpans = sectionSpans(suggestionText);
+    const diffs = state.boot.sections.filter((name) => {
+      const sug = sugSpans[name];
+      if (!sug) return false;
+      const cur = curSpans[name];
+      const sugBody = suggestionText.slice(sug.body, sug.end).trim();
+      const curBody = cur ? currentText.slice(cur.body, cur.end).trim() : "";
+      return sugBody !== curBody;
+    });
+    if (!diffs.length) {
+      box.hidden = true;
+      box.replaceChildren();
+      return;
+    }
+    box.hidden = false;
+    box.replaceChildren(
+      h("span", {className: "small muted"}, "Accept one section:"),
+      ...diffs.map((name) => button(name, () => mergeSuggestedSection(name), "btn compact mono",
+        {title: `Replace only ${name} in your prompt with the suggested version`})),
+    );
   };
 
   const focusPrompt = (from, to) => {

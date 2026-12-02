@@ -39,7 +39,10 @@ from h3_app.remake import (
 )
 from h3_app.remake.align import align_image, comparison, load_image, measure_drift
 from h3_app.remake.media import extract_frame, filmstrip, frame_seconds, has_untouched_source, splice_into_source, trim_source
-from h3_app.remake.project import CHANGED, FOLDER as REMAKE_FOLDER, RENDERED, STATE_NAMES, window_inputs, with_selection
+from h3_app.remake.project import (
+    CHANGED, FOLDER as REMAKE_FOLDER, RENDERED, STATE_NAMES, fingerprint, mark_chain, resize_project as apply_project_resize,
+    window_inputs, window_takes, with_selection,
+)
 from h3_app.remake.runner import CONTINUE_REQUEST, RunOptions, Selection, WindowRunner
 from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, needs_windows, render_frames, selection_frames
 from h3_app.staging import file_content_sha256
@@ -75,6 +78,23 @@ FRAME = ('<iframe class="h3-remake-frame" src="/remake/" title="Remake" '
 SCRATCH_LIFETIME = 3600
 # Uploads and extracted frames of selections that never became a project.
 UPLOAD_LIFETIME = 7 * 24 * 3600
+SWEEP_INTERVAL = 300
+_LAST_SWEEP: dict[Path, float] = {}
+
+
+def _maybe_sweep(directory: Path, lifetime: float, *, recursive: bool = False) -> None:
+    now = time.monotonic()
+    if now - _LAST_SWEEP.get(directory, 0.0) < SWEEP_INTERVAL:
+        return
+    _LAST_SWEEP[directory] = now
+    cutoff = time.time() - lifetime
+    entries = directory.rglob("*") if recursive else directory.iterdir()
+    for path in entries:
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass  # Another request got there first, or the file is open on Windows.
 
 
 def quick_edit_request(prompt: str, picture: str) -> QwenImage21Request:
@@ -167,17 +187,24 @@ class RemakeView:
 
 
 def _scratch_path(suffix: str) -> Path:
-    """A new temporary path; every scrub writes a frame, so old ones are cleared as we go."""
+    """A new temporary path; old scratch files are swept periodically."""
     directory = Path(tempfile.gettempdir()) / "h3-remake"
     directory.mkdir(parents=True, exist_ok=True)
-    cutoff = time.time() - SCRATCH_LIFETIME
-    for path in directory.iterdir():
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError:
-            pass  # Another request got there first, or the file is open on Windows.
+    _maybe_sweep(directory, SCRATCH_LIFETIME, recursive=False)
     return directory / f"{uuid.uuid4().hex}{suffix}"
+
+
+@lru_cache(maxsize=256)
+def _sha256_cached(path: Path, _size: int, _modified: int, _changed: int) -> str:
+    return file_content_sha256(path)
+
+
+def _cached_file_sha256(path: Path) -> str:
+    try:
+        stat = path.stat()
+    except OSError:
+        return file_content_sha256(path)
+    return _sha256_cached(path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 @lru_cache(maxsize=128)
@@ -236,7 +263,7 @@ def unedited_slot(pictures: Iterable[Any], originals: Mapping[str, str] | None) 
     """The first slot still holding the frame exactly as it was extracted."""
     for slot, picture in zip(SLOTS, pictures):
         original = (originals or {}).get(str(slot))
-        if picture and original and file_content_sha256(Path(picture)) == original:
+        if picture and original and _cached_file_sha256(Path(picture)) == original:
             return slot
     return None
 
@@ -334,7 +361,9 @@ def window_payload(window: Mapping[str, Any]) -> dict[str, Any]:
         "kind": kind, "state": window["state"], "state_name": STATE_NAMES[window["state"]],
         "pictures": window["pictures"], "pins": window["pins"], "prompt": window["prompt"],
         "originals": window.get("originals", []),
-        "prompt_auto": window["prompt_auto"], "take": window["take"], "carried": window["carried"],
+        "before": window.get("before", []),
+        "prompt_auto": window["prompt_auto"], "take": window["take"], "takes": window_takes(window),
+        "carried": window["carried"],
         "carried_pin": window["carried_pin"], "use_carried": window["use_carried"],
     }
 
@@ -352,6 +381,8 @@ def project_payload(project: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "key": project["key"], "name": project.get("name") or Path(project["source"]).stem,
         "source": project["source"], "start": project["start"], "frames": project["frames"],
+        "width": project.get("width"), "height": project.get("height"),
+        "latent_upscale": project.get("latent_upscale"),
         "selection": project.get("selection"), "windows": [window_payload(window) for window in windows],
         "summary": f"{len(windows)} windows · {cuts} at cuts, {len(windows) - 1 - cuts} continuing · "
                    f"{done} of {len(windows)} rendered",
@@ -403,16 +434,19 @@ class RemakeHandlers:
         return folder
 
     def upload_path(self, owner, suffix: str) -> Path:
-        """A new path for a picture or frame of this owner; week-old ones are cleared as we go."""
+        """A new path for a picture or frame of this owner; week-old ones are cleared periodically."""
         folder = self._upload_folder(owner)
-        cutoff = time.time() - UPLOAD_LIFETIME
-        for path in folder.rglob("*"):
-            try:
-                if path.is_file() and path.stat().st_mtime < cutoff:
-                    path.unlink()
-            except OSError:
-                pass  # Another request got there first, or the file is open on Windows.
+        _maybe_sweep(folder, UPLOAD_LIFETIME, recursive=True)
         return folder / f"{uuid.uuid4().hex}{suffix}"
+
+    def is_spliced_output(self, output: str | Path | None) -> bool:
+        if not output:
+            return False
+        key = str(output)
+        if key in self.spliced_outputs:
+            return True
+        snap = read_snapshot(Path(key))
+        return bool(isinstance(snap, dict) and isinstance(snap.get("remake"), dict) and snap["remake"].get("reused_rest"))
 
     def grant(self, owner, path) -> str:
         self.granted.setdefault(owner, set()).add(str(path))
@@ -449,6 +483,24 @@ class RemakeHandlers:
     def frame_preview(video, base, frame) -> Path:
         """One frame for a source the browser can't play; scrubbing writes many, so they're scratch."""
         return extract_frame(video, frame_seconds(base, frame), _scratch_path(".png"))
+
+    def frame_preview_cached(self, owner, video, base, frame) -> Path:
+        """Cached fallback frame preview keyed by video stat, base time, and frame index."""
+        folder = self._upload_folder(owner) / "frames"
+        folder.mkdir(exist_ok=True)
+        stat = Path(video).stat()
+        key = hashlib.sha256(f"{video}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+        target = folder / f"{key}_{float(base):.4f}_{int(frame)}.png"
+        return target if target.is_file() else extract_frame(video, frame_seconds(base, frame), target)
+
+    def source_from_library(self, owner, source: str) -> dict[str, Any]:
+        """Adopt a Media library video as Remake's active source."""
+        if self.library is None:
+            raise H3Error("The media library isn't available here.")
+        self.library.validate_path(source, "Video")
+        if not Path(source).is_file():
+            raise H3Error("This video is unavailable. Refresh the library and choose another.")
+        return self.adopt_source(owner, source)
 
     def send_to_image(self, owner, path, engine) -> None:
         """Leave a copy where Gradio will take it, for the bridge button the page presses next."""
@@ -610,6 +662,29 @@ class RemakeHandlers:
             raise H3Error("Add a source video first.")
         return project_payload(self.runner.plan(owner, video, selection))
 
+    def resize_project(self, owner, key, short_edge) -> dict[str, Any]:
+        """Change a saved project's render resolution in-place without dropping its windows."""
+        project = self._named_project(owner, key)
+        short_edge = int(short_edge)
+        size = _render_size(project["source"], short_edge)
+        chosen = project.get("selection")
+        alias = None
+        if isinstance(chosen, dict) and chosen.get("sha"):
+            alias = fingerprint(chosen["sha"], float(chosen.get("start") or 0), float(chosen.get("end") or 0),
+                                short_edge, int(chosen.get("mix") or 0), int(chosen.get("max_window") or 0))
+        updated = self.runner.projects.edit(
+            project,
+            lambda current: apply_project_resize(
+                current,
+                short_edge=short_edge,
+                width=size.width,
+                height=size.height,
+                latent_upscale=size.latent_upscale,
+                alias=alias,
+            ),
+        )
+        return project_payload(updated)
+
     def save_project(self, owner, selection, video, index, prompt, use_carried, pictures, pins, options):
         """Keep preparation for any selection so Studio can reopen it.
 
@@ -632,13 +707,16 @@ class RemakeHandlers:
         project = self._named_project(owner, key) if key else runner.plan(owner, video, selection)
         if not 0 <= index < len(project["windows"]):
             raise H3Error("That window is no longer part of this project.")
+        before_map = options.get("before")
         project = runner.store_editor(
             project, index, prompt, use_carried, pictures, pins,
             options={"mode": options.get("mode", SWAP), "request": str(options.get("request") or ""),
                      "smart": bool(options.get("smart", True)), "pinned": bool(options.get("pinned", True)),
                      "auto_prompts": bool(options.get("auto_prompts", True)),
                      "keep_rest": bool(options.get("keep_rest", False))},
-            originals=options.get("originals") or {}, save_order=save_order,
+            originals=options.get("originals") or {},
+            before=before_map if isinstance(before_map, Mapping) else None,
+            save_order=save_order,
         )
         return project_payload(project)
 
@@ -656,12 +734,23 @@ class RemakeHandlers:
         pin = window["hold"] - 1 if window.get("hold") else window["carried_pin"]
         return {"path": window["carried"], "pin": pin}
 
-    def mark_window(self, owner, selection, index, prompt, use_carried, pictures, pins) -> dict[str, Any]:
-        """Queue a window for the next run, keeping its edits."""
+    def mark_window(self, owner, selection, index, prompt, use_carried, pictures, pins, *,
+                    chain: bool = False, project_key: str | None = None) -> dict[str, Any]:
+        """Queue a window (and optionally its continuing chain) for the next run, keeping its edits."""
         runner = self.runner
-        project = runner.store_editor(self._project(owner, selection), index, prompt, use_carried, pictures, pins)
-        project = runner.projects.edit(project, lambda current: current["windows"][int(index)].update(state=CHANGED))
+        base_project = self._named_project(owner, project_key) if project_key else self._project(owner, selection)
+        project = runner.store_editor(base_project, index, prompt, use_carried, pictures, pins)
+        if chain:
+            project = runner.projects.edit(project, lambda current: mark_chain(current, int(index)))
+        else:
+            project = runner.projects.edit(project, lambda current: current["windows"][int(index)].update(state=CHANGED))
         return project_payload(project)
+
+    def select_window_take(self, owner, selection, index, take, *, project_key: str | None = None) -> dict[str, Any]:
+        """Switch a window's active take to one of its saved history takes."""
+        base_project = self._named_project(owner, project_key) if project_key else self._project(owner, selection)
+        updated = self.runner.select_take(base_project, int(index), str(take or ""))
+        return project_payload(updated)
 
     def combine(self, owner, selection, *, keep_rest=None) -> dict[str, Any]:
         project = self._project(owner, selection)
