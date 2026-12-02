@@ -65,10 +65,18 @@ def refine(audio: Path, groups: list[dict], root: Path, *, timeout: float, repor
     except (OSError, ValueError, KeyError):
         pass
     if not ready:
-        report("Installing the optional Align runtime (first use only)")
-        runtime.mkdir(parents=True, exist_ok=True)
-        _run([npm, "install", "--prefix", str(runtime), "--no-audit", "--no-fund", "--save-exact",
-              f"@desert-ant-labs/align@{SDK_VERSION}", f"@desert-ant-labs/core@{SDK_VERSION}"], timeout=600)
+        from h3_app.workers.env import setup_lock
+
+        with setup_lock():
+            try:
+                ready = json.loads(package.read_text(encoding="utf-8"))["version"] == SDK_VERSION
+            except (OSError, ValueError, KeyError):
+                ready = False
+            if not ready:
+                report("Installing the optional Align runtime (first use only)")
+                runtime.mkdir(parents=True, exist_ok=True)
+                _run([npm, "install", "--prefix", str(runtime), "--no-audit", "--no-fund", "--save-exact",
+                      f"@desert-ant-labs/align@{SDK_VERSION}", f"@desert-ant-labs/core@{SDK_VERSION}"], timeout=600)
     report("Refining acoustic word timestamps with Align")
     with tempfile.TemporaryDirectory(prefix="align-", dir=root) as directory:
         folder = Path(directory)

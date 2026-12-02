@@ -185,16 +185,25 @@ def fit_note(line: dict) -> str:
     return note
 
 
+def fit_speed(line: dict) -> float | None:
+    """Estimated playback speed factor needed to fit ``line`` in its slot, or None when not dubbed."""
+    from h3_app.drama3.serving.planner import expected_seconds
+    from h3_app.dubbing.text import spoken_estimate_text
+
+    if not line.get("translation") or not line.get("dub", True):
+        return None
+    slot = max(0.05, float(line["end"]) - float(line["start"]))
+    return round(expected_seconds(spoken_estimate_text(line)) / slot, 3)
+
+
 def _fit_note(line: dict) -> str:
     """How the translation fits its line's time, from Drama 3's estimate of spoken length."""
-    from h3_app.drama3.serving.planner import expected_seconds
-
     if not line.get("translation"):
         return "No translation yet: translate this line to dub it."
     if not line.get("dub", True):
         return "This line keeps its original voice."
     slot = max(0.05, line["end"] - line["start"])
-    speed = expected_seconds(line.get("drama3_text") or line["translation"]) / slot
+    speed = fit_speed(line) or 0.0
     if speed > pipeline.TEMPO_WARNING[1]:
         return (f"**May sound rushed:** the translation needs about {speed:.1f}× speed to fit {slot:.1f} s. "
                 "Shorter wording sounds more natural than more speed.")

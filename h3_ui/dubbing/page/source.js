@@ -17,17 +17,30 @@ const selectedMossModel = (app) => app.boot.moss_models.find((m) => m.key === ap
   || app.boot.default_moss_model;
 const gemini = (app) => app.boot.translators[1].key;
 
-function fileCard(source, {replace = true} = {}) {
+function fileCard(source, {replace = true, audition = false} = {}) {
   if (!source) return "";
   const length = source.seconds ? clock(source.seconds, false) : "";
+  const mediaUrl = source.path ? api.url("source-media", {path: source.path}) : "";
+  const isVideo = source.kind === "Video";
   return `
-    <div class="file-card">
-      <div class="file-thumb" aria-hidden="true">${icon("play", 30)}${length ? `<span>${length}</span>` : ""}</div>
-      <div class="file-info">
-        <strong>${esc(source.name)}</strong>
-        <span class="muted small">${[source.kind, length && `${length}`, size(source.size)].filter(Boolean).map(esc).join(" · ")}</span>
-        ${replace ? '<div class="row"><button type="button" class="btn btn-small" data-action="replace-file">Replace file</button></div>' : ""}
+    <div class="stack-10">
+      <div class="file-card">
+        <button type="button" class="file-thumb file-thumb-btn" data-action="toggle-audition"
+          aria-pressed="${audition}" aria-label="${audition ? "Hide source preview" : "Preview source"}">
+          ${icon("play", 30)}${length ? `<span>${length}</span>` : ""}
+        </button>
+        <div class="file-info">
+          <strong>${esc(source.name)}</strong>
+          <span class="muted small">${[source.kind, length && `${length}`, size(source.size)].filter(Boolean).map(esc).join(" · ")}</span>
+          <div class="row row-wrap">
+            <button type="button" class="btn btn-small" data-action="toggle-audition">${audition ? "Hide preview" : "Preview source"}</button>
+            ${replace ? '<button type="button" class="btn btn-small" data-action="replace-file">Replace file</button>' : ""}
+          </div>
+        </div>
       </div>
+      ${audition && mediaUrl ? (isVideo
+        ? `<video class="source-preview-media" controls preload="metadata" src="${esc(mediaUrl)}"></video>`
+        : `<audio class="source-preview-audio" controls preload="metadata" src="${esc(mediaUrl)}"></audio>`) : ""}
     </div>`;
 }
 
@@ -36,7 +49,7 @@ function sourceTabs(app) {
   const tabs = [["upload", "Upload"], ["media", "From Media"], ["sessions", "Earlier session"]];
   let body = "";
   if (tab === "upload") {
-    body = app.source ? fileCard(app.source) : `
+    body = app.source ? fileCard(app.source, {audition: !!app.sourceAudition}) : `
       <label class="drop" data-drop>
         <input type="file" accept="video/*,audio/*,.mkv,.m4v,.flac,.m4a" data-action="upload" hidden>
         ${icon("download", 22)}
@@ -44,19 +57,27 @@ function sourceTabs(app) {
         <span class="muted small">MP4, MOV, MKV, WEBM, MP3, WAV, FLAC, OGG, M4A</span>
       </label>`;
   } else if (tab === "media") {
+    const q = (app.mediaQuery || "").trim().toLowerCase();
+    const filtered = q ? app.media.filter((item) => (item.name || item.label || "").toLowerCase().includes(q)) : app.media;
     body = `
-      <div class="row row-end-align">
-        <label class="field grow">Video or audio in Media
-          <select data-action="media">
-            <option value="">${app.media.length ? "Choose a file…" : "Nothing in Media yet"}</option>
-            ${app.media.map((item) => `<option value="${esc(item.path)}" ${app.source?.path === item.path ? "selected" : ""}>${esc(item.label)}</option>`).join("")}
-          </select>
-        </label>
-        <button type="button" class="btn" data-action="refresh-media">Refresh</button>
-      </div>
-      <p class="muted small">Online videos: download them first in <strong>Media → Download from a URL</strong>; they
-        appear here when done. Picking one replaces an upload.</p>
-      ${app.source ? fileCard(app.source, {replace: false}) : ""}`;
+      <div class="stack-10">
+        <div class="row row-wrap row-end-align">
+          <label class="field grow">Filter Media
+            <input type="search" placeholder="Search video or audio filename…" value="${esc(app.mediaQuery || "")}" data-action="media-filter">
+          </label>
+          <label class="field grow-2">Video or audio in Media
+            <select data-action="media">
+              <option value="">${filtered.length ? `Choose a file (${filtered.length})…` : (app.media.length ? "No matches for filter" : "Nothing in Media yet")}</option>
+              ${filtered.map((item) => `<option value="${esc(item.path)}" ${app.source?.path === item.path ? "selected" : ""}>${esc(item.label)}${item.size ? ` (${size(item.size)})` : ""}</option>`).join("")}
+            </select>
+          </label>
+          ${app.boot.gpu && window.H3AudioKit?.openMediaClipModal ? '<button type="button" class="btn" data-action="browse-media-modal">Browse…</button>' : ""}
+          <button type="button" class="btn" data-action="refresh-media">Refresh</button>
+        </div>
+        <p class="muted small">Online videos: download them first in <strong>Media → Download from a URL</strong>; they
+          appear here when done. Picking one replaces an upload.</p>
+        ${app.source ? fileCard(app.source, {replace: false, audition: !!app.sourceAudition}) : ""}
+      </div>`;
   } else {
     body = `
       <p class="muted small">Analyzed sessions are kept for 14 days. Opening one restores its edited lines and dub
@@ -221,12 +242,13 @@ function transcription(app) {
             ${app.settings.translation_context ? "checked" : ""}><span>Include previous lines <span class="muted small">(Hy-MT, slower)</span></span></label>` : ""}
         </div>`}
       ${needsGemini ? `
-        <div class="sub row row-wrap">
+        <div class="sub row row-wrap align-center">
           <label class="field grow">Gemini model
             <select data-setting="gemini_model">${app.boot.gemini_models.map((name) => `
               <option ${name === app.settings.gemini_model ? "selected" : ""}>${esc(name)}</option>`).join("")}</select>
           </label>
-          <p class="muted small grow-2" style="align-self:flex-end;margin:0 0 8px">Uses the session Gemini API key from System, or server GEMINI_API_KEY.</p>
+          <p class="muted small grow-2" style="align-self:flex-end;margin:0 0 8px">Uses the session key from System, or server GEMINI_API_KEY.
+            ${window.H3PageCommon?.openSystem ? '<button type="button" class="linkish small" data-action="open-system">Open System →</button>' : ""}</p>
         </div>` : ""}
       ${(prompted || transcribeTagsAvailable) ? `<div class="sub stack-8"><strong>Gemini prompt</strong>
         ${promptOptions(app.settings, {same, translateOptions: prompted, transcribe: transcribeTagsAvailable})}</div>` : ""}
@@ -274,11 +296,25 @@ function options(app) {
 
 function analyzeCard(app) {
   const auto = app.boot.gpu && app.settings.auto_mode;
+  const s = app.settings;
+  const engineLabel = (app.boot.tts_engines || []).find((e) => e.key === (s.tts_engine || "drama3"))?.label || "Drama 3";
+  const timingLabel = (app.boot.timings || []).find((t) => t.key === s.timing)?.label || s.timing;
   return `
     <aside class="rail">
       <section class="card card-pad stack-16" aria-labelledby="an-h">
-        <div><h2 id="an-h">${auto ? "Auto-dub" : "Analyze"}</h2><p class="muted">${auto ? "Analyze, translate and generate the dub without pausing for review. Uses your Dub settings." : "Review lines opens when it is done."}</p></div>
+        <div><h2 id="an-h">${auto ? "Auto-dub" : "Analyze"}</h2><p class="muted">${auto ? "Analyze, translate and generate the dub without pausing for review." : "Review lines opens when it is done."}</p></div>
         <label class="check"><input type="checkbox" data-setting="auto_mode" data-redraw ${auto ? "checked" : ""} ${app.boot.gpu ? "" : "disabled"}>Auto mode · analyze through to the finished dub</label>
+        ${auto ? `
+          <details class="sub">
+            <summary><strong>Dub defaults</strong> <span class="muted small">· ${esc(engineLabel)} · ${esc(timingLabel)}</span></summary>
+            <div class="stack-10 top-gap">
+              ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
+              <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
+              <label class="field">Timing
+                <select data-setting="timing">${app.boot.timings.map((t) => `<option value="${esc(t.key)}" ${t.key === s.timing ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
+              </label>
+            </div>
+          </details>` : ""}
         <ol class="plan" id="plan">${planItems(app.plan)}</ol>
         <div class="run-status" data-run="analyze" hidden><span class="spinner" aria-hidden="true"></span>
           <span data-run-status role="status"></span></div>
@@ -398,13 +434,36 @@ export function bindSource(app) {
       app.render();
     } else if (action === "replace-file") {
       selectSource(app, null);
+      app.sourceAudition = false;
       app.sourceTab = "upload";
       app.render();
+    } else if (action === "toggle-audition") {
+      app.sourceAudition = !app.sourceAudition;
+      app.render();
+    } else if (action === "open-system") {
+      window.H3PageCommon?.openSystem?.();
+    } else if (action === "browse-media-modal") {
+      window.H3AudioKit?.openMediaClipModal?.({
+        kind: "all",
+        title: "Choose Video or Audio Source",
+        onPick: async (picked) => {
+          const path = picked?.path;
+          if (!path) return;
+          try {
+            selectSource(app, (await api.get("source", {path})).source);
+            app.render();
+          } catch (error) {
+            toast(error.message, {error: true});
+          }
+        },
+      });
     } else if (action === "refresh-media") {
       app.mediaLoaded = false;
       app.media = [];
       app.render();
     } else if (action === "open-session") {
+      if (app.isDirty?.() && (app.source || app.sessionId)
+          && !window.confirm("Discard unsaved project changes and open this earlier session?")) return;
       app.sessionId = target.dataset.id;
       app.project = null;
       await app.refresh();
@@ -473,8 +532,17 @@ export function bindSource(app) {
   screen.addEventListener("input", (event) => {
     if (app.screen !== "source") return;
     const action = event.target.dataset.action;
-    if (action === "api-key") app.apiKey = event.target.value;
     if (action === "manual-reply") app.manualReply = event.target.value;
+    if (action === "media-filter") {
+      app.mediaQuery = event.target.value;
+      const sel = screen.querySelector('select[data-action="media"]');
+      if (sel) {
+        const q = (app.mediaQuery || "").trim().toLowerCase();
+        const filtered = q ? app.media.filter((item) => (item.name || item.label || "").toLowerCase().includes(q)) : app.media;
+        sel.innerHTML = `<option value="">${filtered.length ? `Choose a file (${filtered.length})…` : (app.media.length ? "No matches for filter" : "Nothing in Media yet")}</option>`
+          + filtered.map((item) => `<option value="${esc(item.path)}" ${app.source?.path === item.path ? "selected" : ""}>${esc(item.label)}${item.size ? ` (${size(item.size)})` : ""}</option>`).join("");
+      }
+    }
     if (event.target.id === "custom-target") schedulePlan(app);
   });
   screen.addEventListener("change", async (event) => {

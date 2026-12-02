@@ -289,25 +289,42 @@ def _derive_legacy_dubbing_take_keys(
             for idx in translated_indices:
                 seg = segments[idx]
                 translation = str(seg.get("translation") or "")
+                candidate_texts = list(dict.fromkeys(
+                    t for t in (translation, str(seg.get("drama3_text") or "").strip(), str(seg.get("breeze_text") or "").strip()) if t
+                ))
                 speaker = f"dub:{seg.get('speaker') or ''}"
-                budget = d3_generate.frame_budget(translation, d3_generate.MAX_FRAMES)
                 ref_pairs = candidate_refs_for(idx)
-                for ref_digest, transcript in ref_pairs:
-                    content = take_store.take_key(
-                        speaker=speaker,
-                        text=translation,
-                        reference=ref_digest,
-                        transcript=transcript,
-                        sampling=sampling,
-                        max_new_tokens=budget,
-                        engine=engine,
-                    )
-                    occ = occurrences.get(content, 0)
-                    occurrences[content] = occ + 1
-                    key = take_store.occurrence_key(content, occ)
-                    if existing_stems is None or key in existing_stems:
-                        derived.add(key)
+                for text_val in candidate_texts:
+                    budget = d3_generate.frame_budget(text_val, d3_generate.MAX_FRAMES)
+                    for ref_digest, transcript in ref_pairs:
+                        content = take_store.take_key(
+                            speaker=speaker,
+                            text=text_val,
+                            reference=ref_digest,
+                            transcript=transcript,
+                            sampling=sampling,
+                            max_new_tokens=budget,
+                            engine=engine,
+                        )
+                        occ = occurrences.get(content, 0)
+                        occurrences[content] = occ + 1
+                        key = take_store.occurrence_key(content, occ)
+                        if existing_stems is None or key in existing_stems:
+                            derived.add(key)
     return derived
+
+
+def session_active_drama3_take_keys(
+    sess_dir: Path,
+    sess_data: Mapping[str, Any],
+    runtime,
+    *,
+    existing_stems: set[str] | None = None,
+) -> set[str]:
+    """Collect active Drama 3 take keys for one Dubbing session (explicit + legacy fallback)."""
+    return _session_active_drama3_take_keys(
+        sess_dir, sess_data, runtime, existing_stems=existing_stems
+    )
 
 
 def _session_active_drama3_take_keys(

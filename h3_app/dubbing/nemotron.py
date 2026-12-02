@@ -241,6 +241,9 @@ class NemotronServer(SglangOmniServer):
                 free_gpu()
 
         with self._lock:
+            if self.running() and (self._active_requests > 0 or self._uncertain_request):
+                self.log_line(f"{self.label} still has an unfinished transcription; restarting before new analysis.")
+                self.stop()
             if self._asleep and self.running():
                 # Asleep, the process keeps its CUDA context; waking maps the rest back in.
                 needed = self.settings.footprint_mib() - 1024

@@ -20,21 +20,28 @@ function latest(app) {
 function speakers(app) {
   const panel = app.session.speakers;
   if (!panel) return "";
+  const engineName = (app.settings.tts_engine || "drama3") === "breeze_tts2" ? "Breeze-TTS-2" : "Drama 3";
+  const hasVoiceModal = Boolean(app.boot.gpu && window.H3AudioKit?.openVoicePickerModal);
   return `
     <section class="card card-pad stack-14" aria-labelledby="cast-h">
       <div class="card-title"><h2 id="cast-h">Speakers</h2>
-        <span class="muted small">Cloned from the original audio with Drama 3. Give a speaker a saved voice instead, or make
-        it louder or quieter. Changes save at once.</span></div>
+        <span class="muted small">Cloned from the original audio with ${esc(engineName)}. Give a speaker a saved voice instead, audition their voice, or adjust volume. Changes save at once.</span></div>
       <div class="speaker-grid">${panel.cards.map((card, index) => `
         <div class="speaker-card">
           <div class="row align-center">
             <span class="avatar" style="background:${TONES[card.tone]}">${esc(card.initials)}</span>
             <span class="grow"><strong>${esc(card.label)}</strong><span class="muted small">${esc(card.detail)}</span></span>
+            <button type="button" class="btn btn-small" data-action="audition-speaker" data-speaker="${index}" title="Play reference sample for ${esc(card.label)}">${icon("speaker", 14)} Sample</button>
           </div>
-          <label class="field small-label">Voice
+          <audio data-speaker-audio="${index}" controls preload="none" class="speaker-audio" hidden></audio>
+          <div class="field small-label">
+            <div class="row align-center">
+              <span class="grow">Voice</span>
+              ${hasVoiceModal ? `<button type="button" class="linkish small" data-action="browse-voices" data-speaker="${index}">Voice Library…</button>` : ""}
+            </div>
             <select data-speaker="${index}" data-speaker-field="voice">${panel.voices.map(([label, key]) => `
               <option value="${esc(key)}" ${key === card.voice ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
-          </label>
+          </div>
           <label class="slider-row compact"><span>Volume</span>
             <input type="range" min="0" max="200" step="5" value="${card.volume}" data-speaker="${index}" data-speaker-field="volume"
               aria-label="${esc(card.label)} volume">
@@ -124,6 +131,8 @@ function settings(app) {
             <span>Keep the original audio as a second track</span></label>
           <label class="check"><input type="checkbox" data-setting="word_timing" ${s.word_timing ? "checked" : ""}>
             <span>Word-by-word subtitles <span class="muted small">· to add it to a finished dub, turn it on and dub again</span></span></label>
+          <label class="check"><input type="checkbox" data-setting="fallback_failed_takes" ${s.fallback_failed_takes ? "checked" : ""}>
+            <span>Keep original voice if a take fails <span class="muted small">· finishes the dub as Incomplete instead of stopping</span></span></label>
         </div>
       </div>
       <details class="sec">
@@ -174,10 +183,13 @@ function readiness(app) {
           <div class="row">
             <button type="button" class="btn btn-primary btn-large grow" data-action="dub" data-busy="dub"
               ${r.voiced ? "" : 'data-locked="true" disabled'}>${same ? `Generate ${plural(r.voiced, "line")}` : "Generate dub"}</button>
-            <button type="button" class="btn" data-stop="dub" data-action="interrupt" disabled>Interrupt</button>
+            <button type="button" class="btn" data-stop="dub" data-action="interrupt" data-kind="dub" disabled>Interrupt</button>
           </div>
           <p class="muted small">Only changed lines are voiced; every other line reuses its saved take. Every dub is also saved to Media.</p>`
-        : '<p class="alert alert-info">Voices are generated in Studio. Save the project, then load it in Studio to dub.</p>'}
+        : `<div class="alert alert-info stack-8">
+            <span>Voices are generated in Studio. Save the project, then load it in Studio to dub.</span>
+            ${(!app.project || app.isDirty?.()) ? '<button type="button" class="btn btn-small btn-primary" data-action="save-project-inline">Save project now</button>' : ""}
+          </div>`}
       </section>
       ${latest(app)}
     </aside>`;
@@ -207,6 +219,11 @@ async function saveSpeaker(app, index) {
 }
 
 export function bindDub(app) {
+  window.H3AudioKit?.onLibraryChanged?.(async () => {
+    if (app.sessionId && app.screen === "dub") {
+      try { await app.refresh({includePlayer: false}); } catch (_) { /* ignore */ }
+    }
+  });
   const screen = document.getElementById("screen");
   screen.addEventListener("click", async (event) => {
     if (app.screen !== "dub" || !app.session) return;
@@ -218,6 +235,34 @@ export function bindDub(app) {
       s.timing = target.dataset.key;
       app.timingTouched = true;
       app.render();
+    } else if (action === "save-project-inline") {
+      app.promptSaveProject?.();
+    } else if (action === "audition-speaker") {
+      const idx = Number(target.dataset.speaker);
+      const audioEl = screen.querySelector(`[data-speaker-audio="${idx}"]`);
+      const voiceSel = screen.querySelector(`[data-speaker="${idx}"][data-speaker-field="voice"]`);
+      if (audioEl) {
+        audioEl.hidden = false;
+        audioEl.src = api.url("speaker-sample", {session: app.session.id, speaker: idx, voice: voiceSel?.value || "", t: Date.now()});
+        audioEl.play().catch(() => {});
+      }
+    } else if (action === "browse-voices") {
+      const idx = Number(target.dataset.speaker);
+      window.H3AudioKit?.openVoicePickerModal?.({
+        callerLabel: "Dubbing",
+        onSelect: async (voice) => {
+          const sel = screen.querySelector(`[data-speaker="${idx}"][data-speaker-field="voice"]`);
+          if (sel && voice?.key) {
+            if (![...sel.options].some((o) => o.value === voice.key)) {
+              sel.add(new Option(voice.name || voice.key, voice.key));
+            }
+            sel.value = voice.key;
+            await saveSpeaker(app, idx);
+            app.render();
+          }
+        },
+        onDesignNew: () => window.H3PageCommon?.openStudio?.("audio"),
+      });
     } else if (action === "to-result") {
       app.go("result");
     } else if (action === "to-review") {
@@ -227,7 +272,8 @@ export function bindDub(app) {
       app.startRun("dub", {session: app.session.id, voice_mode: s.voice_mode, preset: s.preset, timing: selectedTiming(app),
         max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
         background_volume: s.background_volume, keep_original: s.keep_original, regenerate: s.regenerate,
-        word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3"});
+        word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
+        fallback_failed_takes: !!s.fallback_failed_takes});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "dub", session: app.session.id})).message);

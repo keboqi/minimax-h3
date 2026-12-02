@@ -23,7 +23,7 @@ from h3_app.drama3 import sounds as drama3_sounds
 from h3_app.drama3.results import CHARACTER_POSITIONS, DRAMA3_FAMILY, is_narrator, result_settings, script_fingerprint
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate, fresh_audio
-from h3_app.jobs import CURRENT_JOB
+from h3_app.jobs import CURRENT_JOB, check_cancelled
 from h3_app.provenance import write_snapshot
 from h3_app.workflows.drama3 import MAX_FRAMES, SPEAKER_TAG, request_cast, speaker_label
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
@@ -205,8 +205,10 @@ def _with_heartbeat(label: str, work: Callable[[Callable[[str], None]], object])
     started = time.monotonic()
     thread.start()
     while thread.is_alive():
+        check_cancelled()
         thread.join(HEARTBEAT_SECONDS)
         if thread.is_alive():
+            check_cancelled()
             yield GenerationUpdate(None, f"{latest[0]} ({time.monotonic() - started:.0f}s)")
     if error:
         raise error[0]

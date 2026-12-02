@@ -219,19 +219,56 @@ def tidy_take(samples: np.ndarray, rate: int) -> np.ndarray:
     return shorten_pauses(trimmed, rate, longer_than=MAX_INTERNAL_GAP, keep=KEPT_GAP)
 
 
+def apply_edge_fade(
+    samples: np.ndarray,
+    rate: int,
+    seconds: float = 0.010,
+    *,
+    head: bool = True,
+    tail: bool = True,
+) -> np.ndarray:
+    """Apply a short cosine-squared micro-fade at clip boundaries to prevent splice clicks."""
+    arr = np.asarray(samples, dtype=np.float32)
+    fade = min(int(round(seconds * rate)), len(arr) // 4)
+    if fade <= 0 or (not head and not tail):
+        return arr
+    out = arr.copy()
+    ramp = np.sin(np.linspace(0.0, np.pi / 2, fade, dtype=np.float32)) ** 2
+    shape = ramp if out.ndim == 1 else ramp[:, None]
+    if head:
+        out[:fade] *= shape
+    if tail:
+        out[-fade:] *= shape[::-1]
+    return out
+
+
 def shorten_pauses(samples: np.ndarray, rate: int, *, longer_than: float, keep: float) -> np.ndarray:
     """Shorten every silence inside the take longer than ``longer_than`` seconds to ``keep`` seconds.
 
-    Silence at either edge is not a pause and is left as it is.
+    Silence at either edge is not a pause and is left as it is. Interior cuts are equal-power
+    crossfaded across surplus pause samples so breath/room-tone seams never click while preserving
+    exact output sample count.
     """
     silent = silent_frames(samples, rate)
     size = max(1, int(rate * FRAME_SECONDS))
     keep_frames = int(round(keep / FRAME_SECONDS))
-    pieces, cursor = [], 0
+    pieces: list[np.ndarray] = []
+    cursor = 0
+    max_xfade = max(0, int(round(0.012 * rate)))
     for start, end in frame_runs(silent):
         if start > 0 and end < len(silent) and (end - start) * FRAME_SECONDS > longer_than:
             half = keep_frames // 2
-            pieces.append(samples[cursor * size:(start + half) * size])
+            left_end = (start + half) * size
+            right_start = (end - (keep_frames - half)) * size
+            piece = np.array(samples[cursor * size:left_end], dtype=np.float32, copy=True)
+            xfade = min(max_xfade, len(piece), half * size, right_start - left_end)
+            if xfade > 0:
+                theta = np.linspace(0.0, np.pi / 2, xfade, dtype=np.float32)
+                fade_out = np.cos(theta) if piece.ndim == 1 else np.cos(theta)[:, None]
+                fade_in = np.sin(theta) if piece.ndim == 1 else np.sin(theta)[:, None]
+                tail_src = np.asarray(samples[right_start - xfade:right_start], dtype=np.float32)
+                piece[-xfade:] = piece[-xfade:] * fade_out + tail_src * fade_in
+            pieces.append(piece)
             cursor = end - (keep_frames - half)
     pieces.append(samples[cursor * size:])
     return np.concatenate(pieces)

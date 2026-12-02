@@ -3,7 +3,7 @@
 // settings of the next analysis and dub, and polls the runs it started.
 
 import {api} from "./api.js";
-import {esc, icon, plural, toast} from "./ui.js";
+import {esc, icon, plural, syncParentTheme, toast} from "./ui.js";
 import {renderSource, bindSource, autoBody} from "./source.js";
 import {bindBatch} from "./batch.js";
 import {renderReview, bindReview} from "./review.js";
@@ -50,7 +50,15 @@ export const app = {
   search: "",
   follow: true,
   previewRun: null,
+  previewLine: null,
+  autoPlayPreview: false,
   originalLine: null,
+  timelineSpan: 0,
+  videoOpen: true,
+  flushEdits: null,
+  hasPendingInput: null,
+  isDirty: isProjectDirty,
+  promptSaveProject: () => { if (app.project?.name) saveProject(app.project.name); else askName(); },
   render,
   refresh,
   go,
@@ -77,7 +85,8 @@ function defaults(boot) {
     voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "drama3",
     timing: boot.timings[0].key, max_speed: 1.35,
     speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16,
-    word_timing: true, rewrite: false, rewrite_style: boot.default_rewrite_style, rewrite_by_hand: false,
+    word_timing: true, fallback_failed_takes: false,
+    rewrite: false, rewrite_style: boot.default_rewrite_style, rewrite_by_hand: false,
     // Auto-detect combine confirms neighbouring lines by context with Gemini Decision.
     combine_context: true, auto_mode: false,
   };
@@ -110,16 +119,18 @@ function renderSteps() {
   const session = app.session;
   const result = session?.result;
   const hasLipSync = !!result?.lip_sync?.video;
-  const done = {source: !!session, review: !!session && !!result, dub: !!result, lipsync: !!result?.lip_sync?.output, result: false};
+  const hasLipSyncOut = !!result?.lip_sync?.output;
+  const reviewReady = !!session && (!!result || (attention(session) === 0 && (session.readiness?.voiced || 0) > 0));
+  const done = {source: !!session, review: reviewReady, dub: !!result, lipsync: hasLipSyncOut, result: false};
   const notes = {
     source: app.source?.name || session?.source?.name || "",
     review: session ? (attention(session) ? `<span class="chip chip-warn">${attention(session)} need attention</span>` : "") : "",
     dub: "",
-    lipsync: hasLipSync && !result?.lip_sync?.output ? '<span class="muted small">Optional</span>' : "",
+    lipsync: hasLipSync && !hasLipSyncOut ? '<span class="muted small">Optional</span>' : "",
     result: "",
   };
   document.getElementById("steps").innerHTML = SCREENS.map(([key, title], index) => {
-    const optional = key === "lipsync" && hasLipSync && !result?.lip_sync?.output;
+    const optional = key === "lipsync" && hasLipSync && !hasLipSyncOut;
     const isDone = done[key] && app.screen !== key;
     const stepBtn = `
       <button type="button" class="step${optional ? " optional" : ""}" data-screen="${key}" ${app.screen === key ? 'aria-current="step"' : ""}
@@ -149,7 +160,7 @@ function renderSteps() {
     source: session ? {label: "Review lines →", go: "review", primary: false} : null,
     review: session ? {label: "Next: Dub →", go: "dub", primary: true} : null,
     dub: result ? {label: "Watch result →", go: "result", primary: true} : null,
-    lipsync: result ? {label: "Skip to Result →", go: "result", primary: false} : null,
+    lipsync: result ? {label: hasLipSyncOut ? "Watch Result →" : "Skip to Result →", go: "result", primary: hasLipSyncOut} : null,
     result: session ? {label: "Edit lines", go: "review", primary: false} : null,
   };
   const cta = ctaByScreen[app.screen] || null;
@@ -166,7 +177,12 @@ function renderTop() {
   const current = app.project?.name || "";
   list.innerHTML = `<option value="">${app.projects.length ? "Choose a project…" : "No saved projects"}</option>`
     + app.projects.map((name) => `<option ${name === current ? "selected" : ""}>${esc(name)}</option>`).join("");
-  document.getElementById("project-status").textContent = current ? `Project: ${current}` : "Unsaved draft · API keys are never saved";
+  document.getElementById("project-status").textContent = current ? `Project: ${current}` : "Unsaved draft";
+  const renameBtn = document.getElementById("project-rename");
+  const deleteBtn = document.getElementById("project-delete");
+  if (renameBtn) renameBtn.hidden = !current;
+  if (deleteBtn) deleteBtn.hidden = !current;
+  document.title = `Dubbing${current ? ` · ${current}` : ""}`;
   const mode = document.getElementById("mode");
   mode.dataset.mode = app.boot.gpu ? "studio" : "workshop";
   mode.innerHTML = `<span class="dot ${app.boot.gpu ? "ready" : "prepare"}"></span>${app.boot.gpu ? "GPU ready" : "Workshop · Prepare only"}`;
@@ -178,16 +194,68 @@ function savedProjectSettings() {
   return {...defaults(app.boot), ...JSON.parse(app.project ? app.projectSettings : null)};
 }
 
-function renderProjectSave() {
+function isProjectDirty() {
+  if (!app.boot) return false;
   const source = app.source?.path;
   const sourceChanged = app.project
     ? source && source !== app.projectSource && source !== app.session?.source?.path
     : source || app.sessionId;
   const saved = savedProjectSettings();
   const settingsChanged = app.boot.project_keys.some((key) => app.settings[key] !== saved[key]);
-  const dirty = Boolean(sourceChanged || settingsChanged);
+  return Boolean(sourceChanged || settingsChanged);
+}
+
+function renderProjectSave() {
+  const dirty = isProjectDirty();
   document.getElementById("project-unsaved").hidden = !dirty;
   document.getElementById("project-save").classList.toggle("is-dirty", dirty);
+}
+
+function captureFocusedEditor(screen) {
+  const active = document.activeElement;
+  if (!active || !screen.contains(active) || !active.matches("input[type='text'], input:not([type]), textarea")) return null;
+  if (active.dataset.lineField) {
+    return {
+      kind: "inspector",
+      field: active.dataset.lineField,
+      line: document.querySelector("[data-inspector]")?.dataset.inspector,
+      value: active.value,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      dirty: Boolean(app.hasPendingInput?.()),
+    };
+  }
+  if (active.dataset.cell) {
+    const tr = active.closest("tr");
+    return {
+      kind: "table",
+      cell: active.dataset.cell,
+      row: tr?.dataset.row,
+      newRow: tr?.dataset.new,
+      value: active.value,
+      start: active.selectionStart,
+      end: active.selectionEnd,
+      dirty: Boolean(app.hasPendingInput?.()),
+    };
+  }
+  return null;
+}
+
+function restoreFocusedEditor(screen, snap) {
+  if (!snap) return;
+  let el = null;
+  if (snap.kind === "inspector" && document.querySelector("[data-inspector]")?.dataset.inspector === snap.line) {
+    el = screen.querySelector(`[data-line-field="${snap.field}"]`);
+  } else if (snap.kind === "table") {
+    const rowSel = snap.row !== undefined ? `tr[data-row="${snap.row}"]` : `tr[data-new="${snap.newRow}"]`;
+    el = screen.querySelector(`.lines-table ${rowSel} [data-cell="${snap.cell}"]`);
+  }
+  if (!el) return;
+  if (snap.dirty) el.value = snap.value;
+  el.focus({preventScroll: true});
+  if (typeof snap.start === "number" && typeof el.setSelectionRange === "function") {
+    try { el.setSelectionRange(snap.start, snap.end ?? snap.start); } catch (_) { /* ignore */ }
+  }
 }
 
 export function render() {
@@ -197,16 +265,22 @@ export function render() {
   const renderers = {source: renderSource, review: renderReview, dub: renderDub, lipsync: renderLipSync, result: renderResult};
   if (app.screen !== "source" && !app.session) app.screen = "source";
   if (app.screen !== "result") pauseResultPlayer();
+  const editorSnap = app.screen === "review" ? captureFocusedEditor(screen) : null;
   screen.innerHTML = renderers[app.screen](app);
   screen.dataset.screen = app.screen;
+  if (editorSnap) restoreFocusedEditor(screen, editorSnap);
   if (app.screen === "result") afterResult(app);
   afterLipSync(app);
+  if (app.afterReview && app.screen === "review") app.afterReview(app);
   updateRunViews();
   renderProjectSave();
   saveSettings();
 }
 
-export function go(screen) {
+export async function go(screen) {
+  if (app.screen === "review" && screen !== "review" && app.flushEdits) {
+    await app.flushEdits();
+  }
   app.screen = screen;
   render();
   window.scrollTo({top: 0});
@@ -243,8 +317,15 @@ export function setSession(session, {focus, keepSettings = false} = {}) {
     }
     app.focus = 0;
     app.linesRequest = null;
+    app.previewRun = null;
+    app.previewLine = null;
+    app.originalLine = null;
+    if (app.resetReviewHistory) app.resetReviewHistory();
     if (app.playerView) delete app.playerView.video;
-    if (session && !keepSettings) app.settings.voice_mode = session.voice_default;
+    if (session && !keepSettings) {
+      app.settings.voice_mode = session.voice_default;
+      app.settings.regenerate = "";
+    }
   }
   if (session?.pipeline && session.voice_modes && !session.voice_modes.includes(app.settings.voice_mode)) {
     app.settings.voice_mode = session.voice_default;
@@ -312,12 +393,21 @@ async function poll() {
     // A batch can finish between polls, or while this page is closed.
     const auto = app.runs.auto;
     if (auto && auto.id !== app.completedAuto) app.pendingRuns.auto = auto.id;
+    // Adopt active runs started in another browser tab for this session.
+    for (const [kind, run] of Object.entries(app.runs)) {
+      if (run?.active && !app.pendingRuns[kind]) app.pendingRuns[kind] = run.id;
+    }
     if ((app.sessionId || "") === requestedSession) {
+      let expired = false;
       for (const kind of Object.keys(app.pendingRuns)) {
         if (!(kind in app.runs) || app.runs[kind] === null) {
           delete app.pendingRuns[kind];
-          toast("The server restarted while that step was running.", {error: true});
+          expired = true;
         }
+      }
+      if (expired && app.sessionId) {
+        // Finished runs expire after retention; refresh session state instead of false-alarming if saved.
+        await refresh({includePlayer: app.screen === "result"});
       }
     }
     saveSettings();
@@ -378,9 +468,13 @@ async function finished(kind, run) {
     go("review");
     return;
   }
-  if (kind === "lines" && (run.task === "preview" || run.task === "take") && run.audio) app.previewRun = run.id;
+  if (kind === "lines" && (run.task === "preview" || run.task === "take") && run.audio) {
+    app.previewRun = run.id;
+    app.autoPlayPreview = true;
+  }
   if (kind === "auto" && run.session) await restoreAutoSession(run);
   if (["dub", "auto"].includes(kind) && !run.error && !run.stop_requested && run.status !== "Interrupted.") {
+    if (kind === "dub") app.settings.regenerate = "";
     if (kind !== "auto") await refresh();
     go("result");
     return;
@@ -464,6 +558,12 @@ function updateRunViews() {
 
 export async function startRun(path, body) {
   try {
+    if (app.screen === "review" && app.flushEdits) {
+      await app.flushEdits();
+    }
+    if (path === "preview") {
+      app.previewLine = typeof body?.line === "number" ? body.line : app.focus;
+    }
     const data = await api.post(path, body);
     const run = data.run;
     app.runs = {...app.runs, [run.kind]: run};
@@ -497,11 +597,49 @@ async function loadProject(name = document.getElementById("project-list").value)
     toast("Choose a saved project first.", {error: true});
     return;
   }
+  if (isProjectDirty() && (app.source || app.sessionId)
+      && !window.confirm(`Discard unsaved changes and open "${name}"?`)) {
+    renderTop();
+    return;
+  }
   try {
     const data = await api.post("project/load", {name, include_player: false});
     applyProject(data);
     toast(`Opened ${name}.`);
     go(data.session.board.lines.length ? "review" : "source");
+  } catch (error) {
+    toast(error.message, {error: true});
+  }
+}
+
+async function renameProject() {
+  if (!app.project?.name) return;
+  const oldName = app.project.name;
+  const next = window.prompt("Rename project:", oldName)?.trim();
+  if (!next || next === oldName) return;
+  try {
+    const data = await api.post("project/rename", {old_name: oldName, name: next});
+    app.project = data.project;
+    app.projects = data.projects;
+    toast(`Renamed project to ${next}.`);
+    render();
+  } catch (error) {
+    toast(error.message, {error: true});
+  }
+}
+
+async function deleteProject() {
+  if (!app.project?.name) return;
+  const name = app.project.name;
+  if (!window.confirm(`Delete saved project "${name}"? Its generated media files in Media are kept.`)) return;
+  try {
+    const data = await api.post("project/delete", {name});
+    app.projects = data.projects;
+    app.project = null;
+    app.projectSettings = null;
+    app.projectSource = null;
+    toast(`Deleted project ${name}.`);
+    render();
   } catch (error) {
     toast(error.message, {error: true});
   }
@@ -642,6 +780,14 @@ function bindChrome() {
     if (saveMenu) saveMenu.open = false;
     askName();
   });
+  document.getElementById("project-rename")?.addEventListener("click", () => {
+    if (saveMenu) saveMenu.open = false;
+    renameProject();
+  });
+  document.getElementById("project-delete")?.addEventListener("click", () => {
+    if (saveMenu) saveMenu.open = false;
+    deleteProject();
+  });
   document.addEventListener("click", (event) => {
     if (saveMenu?.open && !saveMenu.contains(event.target)) saveMenu.open = false;
   });
@@ -678,6 +824,9 @@ function bindChrome() {
     const key = field.dataset.setting;
     app.settings[key] = field.type === "checkbox" ? field.checked
       : field.type === "range" || field.type === "number" ? Number(field.value) : field.value;
+    for (const mirror of document.querySelectorAll(`[data-setting="${key}"]`)) {
+      if (mirror !== field && mirror.tagName === "SELECT") mirror.value = field.value;
+    }
     const out = document.querySelector(`[data-output="${key}"]`);
     if (out) out.textContent = field.dataset.format === "x" ? `${Number(field.value).toFixed(2)}×`
       : field.dataset.format === "%" ? `${field.value}%` : field.dataset.format === "s" ? `${Number(field.value).toFixed(2)} s` : field.value;
@@ -696,6 +845,7 @@ function bindChrome() {
 }
 
 async function start() {
+  syncParentTheme();
   try {
     app.boot = await api.get("boot");
   } catch (error) {

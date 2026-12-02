@@ -146,6 +146,7 @@ def lines_payload(session: sessions.Session) -> dict:
                     label=presenters.speaker_label(line["speaker"]), problem=_plain(item["problem"]),
                     check=_plain(item["check"]),
                     timing=_plain(item["timing"]), fit=presenters.fit_note(line),
+                    fit_speed=presenters.fit_speed(line),
                     edited=not pipeline.unchanged(line))
     for speaker in board["speakers"]:
         speaker["label"] = _plain(speaker["label"])

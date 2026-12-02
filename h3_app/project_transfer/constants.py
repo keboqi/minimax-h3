@@ -115,7 +115,7 @@ _PRECOMPRESSED_SUFFIXES = frozenset(
     }
 )
 _DUBBING_SESSION_SKIP_FILES = frozenset({"speech.wav", "mix.wav", "speech-16k.wav", "speech.mp3"})
-_DUBBING_SESSION_SKIP_DIRS = frozenset({"timed", "stems"})
+_DUBBING_SESSION_SKIP_DIRS = frozenset({"timed", "stems", "player_cache"})
 _DUBBING_PLAYER_SKIP_DIRS = frozenset({"lip_sync_cache"})
 _TRANSIENT_FS_PREFIXES = (".saving-", ".replacing-", ".importing-")
 _TRANSIENT_FS_SUFFIXES = (".tmp", ".partial", ".importing", ".replacing")

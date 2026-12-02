@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Dubbing</title>
+  <link rel="stylesheet" href="/page-common/audio_kit.css">
   <link rel="stylesheet" href="app.css">
+  <script src="/page-common/common.js"></script>
+  <script src="/page-common/audio_kit.js"></script>
 </head>
 <body>
   <header class="dub-chrome" id="dub-chrome">
@@ -24,7 +27,7 @@
           <button type="button" class="btn btn-small btn-ink" id="project-load">Load</button>
         </div>
         <button type="button" class="btn btn-small btn-ink" id="project-new">New project</button>
-        <span class="small project-status" id="project-status" role="status" title="API keys are never saved">Unsaved draft</span>
+        <span class="small project-status" id="project-status" role="status">Unsaved draft</span>
         <span class="unsaved-pill" id="project-unsaved" role="status" hidden>Unsaved changes</span>
       </div>
       <span class="spacer"></span>
@@ -61,7 +64,9 @@
             </summary>
             <div class="chrome-menu-panel">
               <button type="button" class="chrome-menu-item" id="project-save-as">Save as…</button>
-              <p class="chrome-menu-note">Line &amp; speaker edits save automatically. API keys are never saved.</p>
+              <button type="button" class="chrome-menu-item" id="project-rename" hidden>Rename project…</button>
+              <button type="button" class="chrome-menu-item danger" id="project-delete" hidden>Delete project</button>
+              <p class="chrome-menu-note">Line &amp; speaker edits save automatically.</p>
             </div>
           </details>
         </div>
@@ -100,7 +105,12 @@
     <div class="dialog-form stack-16">
       <div class="row"><h2>Batch generate</h2><button type="button" class="btn" id="batch-close">Close</button></div>
       <p class="muted">Choose saved projects. Each runs Auto in turn using its saved settings. Prepared lines and speaker edits are kept. The queue continues when you close this page; a server restart ends it.</p>
-      <div id="batch-projects" class="stack-12"></div>
+      <div class="row align-center" id="batch-toolbar">
+        <button type="button" class="btn btn-small" id="batch-select-all">Select all</button>
+        <button type="button" class="btn btn-small" id="batch-clear">Clear</button>
+        <span class="muted small" id="batch-dirty-note" hidden></span>
+      </div>
+      <div id="batch-projects" class="stack-8 batch-list"></div>
       <div class="row"><button type="button" class="btn btn-primary" id="batch-start">Generate selected</button>
         <button type="button" class="btn" id="batch-stop">Stop batch</button></div>
       <div id="batch-progress" class="stack-12" role="status"></div>

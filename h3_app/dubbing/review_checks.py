@@ -60,7 +60,9 @@ def translation_checks(session: sessions.Session) -> dict[int, str]:
 
 
 def _questions(index: int, line: dict, target: str, same: bool) -> dict[str, dict[str, Any]]:
-    original, new = line["source"].strip(), line["translation"].strip()
+    from h3_app.audio.phonemes import strip_notes
+
+    original, new = line["source"].strip(), strip_notes(line["translation"].strip())
     if same:
         meaning = (f"Line {index + 1} was rewritten in the same language for a dub. Does the new text keep "
                    f"the original's meaning, names, numbers and negation?\noriginal: {original}\nnew: {new}")
@@ -229,16 +231,19 @@ def context_suggestions(lines: list[dict], *, key: str) -> tuple[list[list[int]]
     candidates = [i for i in range(len(lines) - 1) if _near(lines[i], lines[i + 1])]
     if not candidates:
         return [], 0
-    questions = {f"join_{i}": decisions.yes_no(_CONTEXT_QUESTION.format(
-        first=i + 1, second=i + 2, context=_context_lines(lines, i))) for i in candidates}
-    answers = decisions.decide(questions, decisions.text(
+    prompt_context = decisions.text(
         "Transcribed lines of a video, in order, with times. Speaker labels come from automatic separation "
-        "and may be missing or wrong."), key=key, timeout=90)
+        "and may be missing or wrong.")
     joined = set()
-    for i in candidates:
-        probability = decisions.yes_probability(answers.get(f"join_{i}"))
-        if probability is not None and probability >= CONTEXT_THRESHOLD:
-            joined.add(i)
+    for first in range(0, len(candidates), LINES_PER_REQUEST):
+        batch = candidates[first:first + LINES_PER_REQUEST]
+        questions = {f"join_{i}": decisions.yes_no(_CONTEXT_QUESTION.format(
+            first=i + 1, second=i + 2, context=_context_lines(lines, i))) for i in batch}
+        answers = decisions.decide(questions, prompt_context, key=key, timeout=90)
+        for i in batch:
+            probability = decisions.yes_probability(answers.get(f"join_{i}"))
+            if probability is not None and probability >= CONTEXT_THRESHOLD:
+                joined.add(i)
     return _chain(lines, joined), len(candidates)
 
 

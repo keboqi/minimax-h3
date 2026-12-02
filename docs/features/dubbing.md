@@ -8,7 +8,7 @@ and choose the **Dubbing** task, after Soundstage.
 Dubbing is its own page (`/dubbing/`), shown in the tab as Soundstage's is. It works
 in five steps: **Source**, **Review lines**, **Dub**, **Lip sync** (optional) and **Result**. A
 finished analysis opens Review lines and a finished dub opens Result. The top bar
-holds the project picker with **Load**, **New project**, **Save as…** and **Save project**, and says
+holds the project picker with **Load**, **New project**, **Save as…**, **Rename**, **Delete** and **Save project**, and says
 whether this server has a GPU. The page keeps its settings, the open session and step
 in the browser, so a reload returns to where you were; every run keeps going on the
 server and the page picks it up again.
@@ -268,7 +268,7 @@ filled. Editing `Translation` clears outdated enhancements on that line. A text 
 when you leave it, times when you leave them or press Enter; a line given a new
 start moves to its place, and the inspector follows it. Under the fields, a note
 says whether the translation fits the line's time. ‹ and › move to the previous
-and next line; **Add a line after** and **Delete line** change the list. Each
+and next line; **Add a line after**, **Split line** and **Delete line** change the list, and **Undo** / **Redo** (`Ctrl+Z` / `Ctrl+Y`) step back or forward through line edits. For video sources, **Show video** opens a muted clip preview synced to the focused line's timestamps. Each
 line's switch on the board turns Dub on or off. Edits made while a job runs are
 kept: jobs write only their own results. With separation, every line that is not
 voiced (switched off, untranslated or failed) keeps its original voice; without
@@ -410,8 +410,10 @@ original, or change its volume. Changes save at once.
   again. The original dub and interactive player remain uncaptioned. The export
   holds the last frame when the dub runs longer than the source.
 - **Advanced → Fresh takes for lines** generates new takes for those lines even
-  when they are unchanged. **Parallel requests** sets how many lines Drama 3
-  voices at once (16 by default).
+  when they are unchanged. **Parallel requests** sets how many lines the speech engine
+  voices at once (16 by default). **Keep original voice when a take fails** lets a dub
+  finish with the source voice on any line whose take still fails after retries, instead
+  of stopping the run.
 
 ### Failed takes
 

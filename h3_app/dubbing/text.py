@@ -171,6 +171,20 @@ def translation_advice(lines: list[dict]) -> str:
             "Edit these lines or translate them again before dubbing.")
 
 
+_BREEZE_INLINE_TAG_RE = re.compile(r"\([A-Za-z][A-Za-z0-9 _-]{1,24}\)|\[[^\[\]\r\n]{1,16}\]")
+
+
+def spoken_estimate_text(line: dict) -> str:
+    """Text used to estimate spoken duration before synthesis (Drama 3, stripped Breeze, or plain)."""
+    if line.get("drama3_text"):
+        return str(line["drama3_text"])
+    if line.get("breeze_text"):
+        stripped = _BREEZE_INLINE_TAG_RE.sub(" ", str(line["breeze_text"])).strip()
+        if stripped:
+            return stripped
+    return str(line.get("translation") or "")
+
+
 def long_lines(lines: list[dict]) -> list[int]:
     """Lines to dub whose translation would need more than ``TEMPO_WARNING``'s speed-up to fit the line.
 
@@ -180,7 +194,7 @@ def long_lines(lines: list[dict]) -> list[int]:
 
     return [index for index, line in enumerate(lines)
             if line["translation"] and line.get("dub", True)
-            and expected_seconds(line.get("drama3_text") or line["translation"]) > (line["end"] - line["start"]) * TEMPO_WARNING[1]]
+            and expected_seconds(spoken_estimate_text(line)) > (line["end"] - line["start"]) * TEMPO_WARNING[1]]
 
 
 def length_advice(lines: list[dict]) -> str:
@@ -256,6 +270,9 @@ def subtitle_lines(lines: list[dict], spoken: dict[int, tuple[float, float]]) ->
     """Translated subtitles timed to the dub: each starts with its dubbed line and stays up while
     it is still being spoken, but never past the start of the next line after it, except the last.
     """
+    from .timing import _follows_line, _has_multiple_speakers
+
+    multi = _has_multiple_speakers(lines)
     starts = [spoken[index][0] if index in spoken else line["start"] for index, line in enumerate(lines)]
     shown = []
     for index, line in enumerate(lines):
@@ -263,7 +280,7 @@ def subtitle_lines(lines: list[dict], spoken: dict[int, tuple[float, float]]) ->
         end = max(line["end"], spoken_end)
         # Another speaker talking over this line does not take its subtitle down.
         later = [starts[other] for other in range(index + 1, len(lines))
-                 if lines[other]["start"] >= line["end"] - 1e-6]
+                 if _follows_line(line, lines[other], multi_speaker=multi)]
         if later:
             end = min(end, max(min(line["end"], spoken_end), min(later) - LINE_GAP))
         shown.append({**line, "start": round(start, 3), "end": round(max(end, start + 0.05), 3)})

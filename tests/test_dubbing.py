@@ -2908,6 +2908,142 @@ class SpeechEnhancementTests(Workspace):
             ))
         self.assertEqual(seen_breeze, [("[惊呼] 等一下！", {0: "带着急促紧张的语气喊出。"})])
 
+    def test_fallback_failed_takes_keeps_original_voice_only_when_opted_in(self):
+        source = _tone_wav(self.root / "fallback_src.wav", 3.0)
+        session = sessions.create(self.runtime, source, video=False)
+        session.set_file("audio", _tone_wav(session.root / "audio.wav", 3.0))
+        session.set_file("vocals", _tone_wav(session.root / "vocals.wav", 3.0))
+        session.segments = [
+            {"start": 0.0, "end": 1.0, "source": "Line one", "translation": "第一句"},
+            {"start": 1.2, "end": 2.5, "source": "Line two", "translation": "第二句"},
+        ]
+        session.save()
+
+        def synthesize_partial(planned, *_args, **_kwargs):
+            for line in planned:
+                if line.index == 0:
+                    line.note = "TTS failed on line 1"
+                else:
+                    line.take = np.ones(4000, dtype=np.float32) * 0.1
+            return iter(())
+
+        class MixedDone(Exception):
+            pass
+
+        with patch.object(pipeline, "_synthesize", side_effect=synthesize_partial), \
+                patch.object(pipeline, "_speech_track", side_effect=MixedDone) as mix:
+            with self.assertRaisesRegex(H3Error, "Translated speech generation failed: line 1"):
+                list(pipeline.dub(
+                    pipeline.DubRequest(session.id, fallback_failed_takes=False),
+                    runtime=self.runtime, free_gpu=lambda: None,
+                ))
+            mix.assert_not_called()
+
+            with self.assertRaises(MixedDone):
+                list(pipeline.dub(
+                    pipeline.DubRequest(session.id, fallback_failed_takes=True),
+                    runtime=self.runtime, free_gpu=lambda: None,
+                ))
+            self.assertEqual([ln.index for ln in mix.call_args.args[1]], [1])
+        reloaded = sessions.load(self.runtime, session.id)
+        self.assertIn(0, pipeline.take_problems(reloaded))
+
+    def test_gemini_max_tokens_and_bisect_on_mismatched_line_counts(self):
+        from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL
+        from h3_app.dubbing import gemini as dub_gemini
+
+        class FakeMaxTokensSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                pass
+
+            def generate(self, *_args, **_kwargs):
+                return {
+                    "candidates": [{
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"text": '["truncated'}]},
+                    }],
+                }
+
+        with self.assertRaisesRegex(H3Error, "output token limit"):
+            dub_gemini._generate(FakeMaxTokensSession(), DEFAULT_GEMINI_PROMPT_MODEL, [{"text": "hi"}], json_reply=True)
+
+        calls: list[int] = []
+
+        class FakeBisectSession:
+            def __init__(self, _key):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                pass
+
+            def generate(self, _model, parts, **_kwargs):
+                prompt = parts[0]["text"]
+                if "exactly 4 strings" in prompt:
+                    calls.append(4)
+                    reply = '["Uno y dos", "Tres", "Cuatro"]'
+                else:
+                    calls.append(2)
+                    reply = '["Uno", "Dos"]' if '"One"' in prompt else '["Tres", "Cuatro"]'
+                return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": reply}]}}]}
+
+        with patch("h3_app.dubbing.gemini.gemini.Session", FakeBisectSession):
+            out = dub_gemini.translate(
+                ["One", "Two", "Three", "Four"],
+                model=DEFAULT_GEMINI_PROMPT_MODEL,
+                api_key="test-key",
+                target_language="Spanish",
+                seconds=[1.0, 1.0, 1.0, 1.0],
+            )
+        self.assertEqual(calls, [4, 2, 2])
+        self.assertEqual(out, ["Uno", "Dos", "Tres", "Cuatro"])
+
+    def test_shorten_pauses_crossfade_and_same_speaker_slot_end_and_breeze_long_lines(self):
+        from h3_app.audio import pcm as audio_pcm
+        from h3_app.dubbing import text as dub_text, timing as dub_timing
+
+        rate = 24000
+        voiced_a = np.full(int(rate * 0.3), 0.25, dtype=np.float32)
+        pause = np.zeros(int(rate * 0.4), dtype=np.float32)
+        voiced_b = np.full(int(rate * 0.3), -0.25, dtype=np.float32)
+        samples = np.concatenate([voiced_a, pause, voiced_b])
+        trimmed = audio_pcm.shorten_pauses(samples, rate, longer_than=0.25, keep=0.15)
+        self.assertAlmostEqual(len(trimmed) / rate, len(samples) / rate - 0.25, delta=0.02)
+        self.assertTrue(np.all(np.isfinite(trimmed)))
+
+        # Consecutive lines of the SAME speaker in a multi-speaker clip bound each other even on diarization overlap
+        same_spk_segs = [
+            {"start": 0.0, "end": 2.15, "speaker": "speaker1", "source": "First", "translation": "First"},
+            {"start": 2.00, "end": 4.00, "speaker": "speaker1", "source": "Second", "translation": "Second"},
+            {"start": 4.20, "end": 5.00, "speaker": "speaker2", "source": "Third", "translation": "Third"},
+        ]
+        self.assertAlmostEqual(dub_timing.slot_end(same_spk_segs, 0, 10.0), 2.15, places=3)
+        slots = dub_timing.smart_layout(
+            same_spk_segs,
+            {0: 2.4, 1: 1.8},
+            lambda idx: 2.4 if idx == 0 else 1.8,
+            2.0,
+        )
+        self.assertGreater(slots[0].tempo, 1.0)
+
+        # long_lines checks expanded breeze_text when plain translation is short
+        breeze_segs = [{
+            "start": 0.0,
+            "end": 1.0,
+            "speaker": "speaker1",
+            "source": "Hi",
+            "translation": "Hola",
+            "breeze_text": "(sighs) Hola amigo mio, realmente necesitamos hablar de todo esto ahora mismo.",
+            "dub": True,
+        }]
+        flagged = dub_text.long_lines(breeze_segs)
+        self.assertIn(0, flagged)
+
 
 if __name__ == "__main__":
     unittest.main()

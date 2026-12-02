@@ -47,7 +47,7 @@ def window_cache_key(
     payload = {
         "version": {"h3": 7, "musetalk": 7}.get(engine, 5),
         "engine": str(engine),
-        "dub": [dub.name, video_fingerprint(dub)],
+        "dub": video_fingerprint(dub),
         "window": [
             window.shot_index, window.speaker, window.first_frame, window.source_frames,
             window.render_frames, window.active_start_frame, window.active_end_frame,

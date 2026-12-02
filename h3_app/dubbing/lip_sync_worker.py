@@ -640,6 +640,8 @@ class Worker:
             self._face_analyzer = None
         else:
             self._models.pop(model, None)
+            if not self._models:
+                self._face_analyzer = None
         gc.collect()
         try:
             import torch

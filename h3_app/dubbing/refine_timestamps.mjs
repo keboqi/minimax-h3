@@ -22,8 +22,13 @@ try {
       const bytes = Buffer.alloc((end - start) * 4);
       const count = fs.readSync(audio, bytes, 0, bytes.length, start * 4);
       if (count !== bytes.length) throw new Error('Incomplete audio window');
-      const samples = new Float32Array(end - start);
-      for (let i = 0; i < samples.length; i++) samples[i] = bytes.readFloatLE(i * 4);
+      let samples;
+      if (bytes.byteOffset % 4 === 0) {
+        samples = new Float32Array(bytes.buffer, bytes.byteOffset, end - start);
+      } else {
+        samples = new Float32Array(end - start);
+        for (let i = 0; i < samples.length; i++) samples[i] = bytes.readFloatLE(i * 4);
+      }
       const offset = start / 16000;
       const local = words.map(w => ({...w, start: w.start - offset, end: w.end - offset}));
       const refined = await align.refine(samples, 16000, local, {language: group.language_code});

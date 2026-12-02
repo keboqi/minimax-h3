@@ -229,9 +229,15 @@ def video_fingerprint(video: Path) -> str:
     hasher = hashlib.sha256()
     hasher.update(f"{stat.st_size}:".encode("ascii"))
     chunk = 65536
+    stripe = 16384
     with video.open("rb") as handle:
         head = handle.read(chunk)
         hasher.update(head)
+        if stat.st_size > 2 * chunk:
+            for step in range(1, 7):
+                offset = (stat.st_size * step) // 7
+                handle.seek(max(chunk, min(stat.st_size - chunk - stripe, offset)))
+                hasher.update(handle.read(stripe))
         if stat.st_size > chunk:
             handle.seek(max(0, stat.st_size - chunk))
             hasher.update(handle.read(chunk))
@@ -642,6 +648,16 @@ def run_yolo_mediapipe_scan(
                 face_mesh.close()
             except Exception:
                 pass
+        try:
+            del model
+            import gc
+            import torch
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     shots: list[Shot] = []
     for shot_index, ((shot_start, shot_end), raw_tracks) in enumerate(zip(shot_bounds, shot_tracks)):

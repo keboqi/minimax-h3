@@ -21,15 +21,36 @@ SMART_SPEED = 1.25
 SMART_PAUSE = (0.25, 0.15)
 TEMPO_WARNING = (0.75, 2.0)
 LINE_GAP = 0.05
+DIARIZATION_JITTER = 0.05
+
+
+def _has_multiple_speakers(lines: list[dict]) -> bool:
+    speakers = set()
+    for seg in lines:
+        spk = seg.get("speaker")
+        if spk:
+            speakers.add(spk)
+            if len(speakers) > 1:
+                return True
+    return False
+
+
+def _follows_line(a: dict, b: dict, *, multi_speaker: bool) -> bool:
+    if b["start"] >= a["end"] - DIARIZATION_JITTER:
+        return True
+    return bool(multi_speaker and a.get("speaker") and a.get("speaker") == b.get("speaker")
+                and b["start"] > a["start"] + 1e-6)
 
 
 def slot_end(lines: list[dict], index: int, duration: float) -> float:
     """Where a line's take must end: just before the next line starts, never before its own end.
 
-    Lines that overlap it in the source (another speaker at the same time) do not cut it short.
+    Lines that overlap it in the source (another speaker at the same time) do not cut it short,
+    whereas tiny boundary jitter or another turn from the same speaker in a multi-speaker clip bounds it.
     """
     segment = lines[index]
-    later = [s["start"] for s in lines[index + 1:] if s["start"] >= segment["end"] - 1e-6]
+    multi = _has_multiple_speakers(lines)
+    later = [s["start"] for s in lines[index + 1:] if _follows_line(segment, s, multi_speaker=multi)]
     limit = (min(later) - LINE_GAP) if later else (duration or segment["end"] + 2.0)
     return max(segment["end"], limit)
 
@@ -75,8 +96,9 @@ def smart_layout(lines: list[dict], natural: dict[int, float], tightened: Callab
     never started more than SMART_DELAY late, so an overlap cannot push every later line along.
     """
     gentle = min(SMART_SPEED, max(1.0, float(max_speed)))
+    multi = _has_multiple_speakers(lines)
     next_line = [next((later for later in range(index + 1, len(lines))
-                       if lines[later]["start"] >= line["end"] - 1e-6), None)
+                       if _follows_line(line, lines[later], multi_speaker=multi)), None)
                  for index, line in enumerate(lines)]
 
     def slack(index: int) -> float:

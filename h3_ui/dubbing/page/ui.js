@@ -46,23 +46,68 @@ const PATHS = {
   chevron: '<path d="M9 6l6 6-6 6"></path>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"></path>',
   sparkle: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"></path>',
+  scissors: '<circle cx="6" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"></path>',
+  undo: '<path d="M9 14L4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 015.5 5.5v0a5.5 5.5 0 01-5.5 5.5H11"></path>',
+  redo: '<path d="M15 14l5-5-5-5"></path><path d="M20 9H9.5A5.5 5.5 0 004 14.5v0A5.5 5.5 0 009.5 20H13"></path>',
+  video: '<rect x="2" y="5" width="14" height="14" rx="2"></rect><path d="M16 10l6-4v12l-6-4z"></path>',
 };
 
 export const icon = (name, px = 16) => `<svg width="${px}" height="${px}" viewBox="0 0 24 24" fill="none"
   stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || ""}</svg>`;
 
+function visibleToastBottom() {
+  try {
+    const frame = window.frameElement;
+    if (!frame || !window.parent) return 20;
+    const rect = frame.getBoundingClientRect();
+    const hiddenBelow = rect.bottom - window.parent.innerHeight;
+    return Math.round(Math.max(20, hiddenBelow + 20));
+  } catch (_) {
+    return 20;
+  }
+}
+
 let toastTimer = null;
 export function toast(message, {error = false} = {}) {
   const box = document.getElementById("toast");
+  if (!box) return;
   if (!message) {
     box.hidden = true;
     return;
   }
+  box.style.bottom = `${visibleToastBottom()}px`;
   box.textContent = message;
   box.classList.toggle("error", error);
   box.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { box.hidden = true; }, error ? 8000 : 4000);
+}
+
+export function syncParentTheme() {
+  const apply = () => {
+    try {
+      const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
+      if (!parentDoc) return;
+      const isDark = parentDoc.documentElement.classList.contains("dark")
+        || parentDoc.body?.classList.contains("dark")
+        || parentDoc.documentElement.dataset.theme === "dark";
+      const isLight = parentDoc.documentElement.classList.contains("light")
+        || parentDoc.body?.classList.contains("light")
+        || parentDoc.documentElement.dataset.theme === "light";
+      if (isDark) document.documentElement.dataset.theme = "dark";
+      else if (isLight) document.documentElement.dataset.theme = "light";
+      else delete document.documentElement.dataset.theme;
+    } catch (_) { /* Cross-origin parent frames keep prefers-color-scheme. */ }
+  };
+  apply();
+  try {
+    const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
+    if (parentDoc && typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver(apply);
+      obs.observe(parentDoc.documentElement, {attributes: true, attributeFilter: ["class", "data-theme"]});
+      if (parentDoc.body) obs.observe(parentDoc.body, {attributes: true, attributeFilter: ["class", "data-theme"]});
+    }
+  } catch (_) { /* ignore */ }
 }
 
 export async function copyText(text) {

@@ -98,6 +98,7 @@ function exportCard(app, result) {
       <div class="run-status" data-run="export" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
       <div class="row row-wrap">
         <button type="button" class="btn btn-small" data-action="export" data-busy="export" ${result.export ? "" : 'data-locked="true" disabled'}>Export video</button>
+        <button type="button" class="btn btn-small" data-stop="export" data-action="interrupt" data-kind="export" disabled>Interrupt</button>
         ${file}
       </div>
       ${result.export ? "" : '<span class="muted small">Needs a video dub with subtitles.</span>'}
@@ -163,9 +164,11 @@ function wordsCard(app, result) {
 
 function shareCard(app) {
   if (app.boot.gpu) {
+    const needsSave = !app.project || app.isDirty?.();
     return `
       <section class="card card-pad stack-8"><h2>Share</h2>
-        <p class="muted small">Share links are made and served by Workshop. Open this project there to create a view-only link.</p>
+        <p class="muted small">Share links are made and served by Workshop. ${needsSave ? "Save this project first, then open it in Workshop to create a view-only link." : "Open this project there to create a view-only link."}</p>
+        ${needsSave ? '<div><button type="button" class="btn btn-small" data-action="save-project-inline">Save project</button></div>' : ""}
       </section>`;
   }
   const url = app.session.share;
@@ -212,6 +215,7 @@ export function renderResult(app) {
           <span class="grow"><strong>Incomplete dub:</strong> ${result.failed.length === 1 ? "line" : "lines"}
             ${result.failed.join(", ")} failed and kept the original voice.</span>
           <button type="button" class="btn btn-small" data-action="jump-failed">Play line ${result.failed[0]}</button>
+          ${app.boot.gpu ? '<button type="button" class="btn btn-small btn-primary" data-action="redub-failed" data-busy="dub">Retry failed &amp; re-dub</button>' : ""}
           <button type="button" class="btn btn-small btn-fail" data-action="retry-failed">Retry in Review lines</button>
         </div>` : ""}
       <section class="card result-player" aria-label="Player">
@@ -367,7 +371,18 @@ export function bindResult(app) {
     if (action === "to-dub") app.go("dub");
     else if (action === "to-lipsync") app.go("lipsync");
     else if (action === "to-review") app.go("review");
-    else if (action === "retry-failed") {
+    else if (action === "save-project-inline") app.promptSaveProject?.();
+    else if (action === "redub-failed") {
+      const s = app.settings;
+      const failedNums = (session.result?.failed || []).join(", ");
+      app.startRun("dub", {
+        session: session.id, voice_mode: s.voice_mode, preset: s.preset, timing: s.timing,
+        max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
+        background_volume: s.background_volume, keep_original: s.keep_original,
+        regenerate: failedNums, word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
+        fallback_failed_takes: true,
+      });
+    } else if (action === "retry-failed") {
       app.filter = "failed";
       app.focus = Math.max(0, (session.result.failed[0] || 1) - 1);
       app.go("review");

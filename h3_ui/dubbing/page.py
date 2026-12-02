@@ -34,7 +34,7 @@ from ..page_routes import (
 from ..page_runs import Runs, guarded
 from ..player_fullscreen import PLAYER_FULLSCREEN_CSS
 from . import presenters
-from .handlers import DubbingHandlers
+from .handlers import DubbingHandlers, _clean_origin
 from .page_lipsync import install_lipsync_routes
 from .page_payloads import (
     ANALYZE,
@@ -162,8 +162,19 @@ def install_dubbing_page(
                 paths = handlers.services.list_media(mode)
             except Exception:
                 paths = []
-            found += [{"label": f"{mode} · {Path(path).name}", "path": str(Path(path).resolve())}
-                      for path in paths[:200]]
+            for path in paths[:200]:
+                resolved = Path(path).resolve()
+                try:
+                    file_size = resolved.stat().st_size
+                except OSError:
+                    file_size = None
+                found.append({
+                    "label": f"{mode} · {resolved.name}",
+                    "path": str(resolved),
+                    "name": resolved.name,
+                    "kind": mode,
+                    "size": file_size,
+                })
         return found
 
     def checked_source(path) -> str | None:
@@ -184,7 +195,7 @@ def install_dubbing_page(
 
     def origin(request: Request) -> str:
         host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-        return f"{request.headers.get('x-forwarded-proto') or request.url.scheme}://{host}" if host else ""
+        return _clean_origin(request.headers.get("x-forwarded-proto"), host, request.url.scheme)
 
     def share_url(request: Request, session: sessions.Session) -> str | None:
         output = session.data.get("last_output")
@@ -334,6 +345,24 @@ def install_dubbing_page(
                 "settings": settings,
                 "session": payload(request, session)}
 
+    @app.post(f"{API}/project/rename", include_in_schema=False)
+    @guarded
+    def rename_project(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        old_name = str(body.get("old_name") or "").strip()
+        new_name = projects.rename(runtime(), old_name, str(body.get("name") or "").strip())
+        data, session = projects.load(runtime(), new_name)
+        return {"project": {"name": new_name, "session": session.id}, "projects": projects.names(runtime()),
+                "settings": data["settings"]}
+
+    @app.post(f"{API}/project/delete", include_in_schema=False)
+    @guarded
+    def delete_project(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        name = str(body.get("name") or "").strip()
+        projects.delete(runtime(), name)
+        return {"projects": projects.names(runtime())}
+
     @app.get(f"{API}/session", include_in_schema=False)
     @guarded
     def read_session(id: str, request: Request, include_player: bool = True):
@@ -408,6 +437,30 @@ def install_dubbing_page(
         answer = handlers.merge_groups(session_id, board, groups, relabel=bool(body.get("relabel")))
         return edited(request, session_id, answer, status_index=2)
 
+    @app.post(f"{API}/line/split", include_in_schema=False)
+    @guarded
+    def split_line_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = body.get("session")
+        board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
+        t_split = body.get("translation_split")
+        o_split = body.get("original_split")
+        answer = handlers.split_line(
+            session_id, board,
+            translation_split=t_split if isinstance(t_split, int) and not isinstance(t_split, bool) else None,
+            original_split=o_split if isinstance(o_split, int) and not isinstance(o_split, bool) else None,
+        )
+        return edited(request, session_id, answer, status_index=2)
+
+    @app.post(f"{API}/lines/restore", include_in_schema=False)
+    @guarded
+    def restore_lines_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        session_id = body.get("session")
+        board = {"session": session_id, "rev": body.get("rev"), "focus": body.get("focus")}
+        answer = handlers.restore_lines(session_id, board, body.get("segments") or [])
+        return edited(request, session_id, answer, status_index=2)
+
     @app.post(f"{API}/combine-suggestions", include_in_schema=False)
     @guarded
     def combine_suggestions(request: Request, body: dict = Body(...)):
@@ -461,6 +514,50 @@ def install_dubbing_page(
         with found():
             owner_of(request)
             clip = pipeline.original_line(session, int(line), runtime=runtime())
+        return Response(encode_wav(clip.samples, clip.rate), media_type="audio/wav",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.get(f"{API}/source-media", include_in_schema=False)
+    def source_media(request: Request, session: str = "", path: str = ""):
+        with found():
+            owner_of(request)
+            if session:
+                loaded = load(session)
+                target = loaded.path("source")
+                if target is None or not target.is_file():
+                    raise not_found()
+                resolved = str(target)
+            else:
+                resolved = checked_source(path)
+                if not resolved:
+                    raise not_found()
+        return file_response(resolved, cache="no-store")
+
+    @app.get(f"{API}/speaker-sample", include_in_schema=False)
+    def speaker_sample(session: str, speaker: int, request: Request, voice: str = ""):
+        with found():
+            owner_of(request)
+            rt = runtime()
+            loaded = load(session)
+            names = pipeline.session_speakers(loaded)
+            if not 0 <= int(speaker) < len(names):
+                raise not_found()
+            chosen_voice = str(voice or "").strip()
+            if not chosen_voice:
+                chosen_voice = pipeline.speaker_settings(loaded).get(names[int(speaker)], {}).get("voice", "")
+            if chosen_voice:
+                from h3_app.drama3.speakers import load_speaker
+
+                preset = load_speaker(chosen_voice, rt)
+                return file_response(str(preset.audio), cache="no-store")
+            best_idx = pipeline.speaker_reference(
+                loaded.segments,
+                names[int(speaker)],
+                clean=pipeline.clean_lines(loaded.segments, pipeline.speaker_activity(loaded)),
+            )
+            if best_idx is None:
+                raise not_found()
+            clip = pipeline.original_line(session, best_idx, runtime=rt)
         return Response(encode_wav(clip.samples, clip.rate), media_type="audio/wav",
                         headers={"Cache-Control": "no-store"})
 

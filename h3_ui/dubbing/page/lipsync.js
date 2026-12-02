@@ -982,7 +982,7 @@ function selectShotInPlace(app, shotIndex, speaker, seekTime, {scroll = false} =
   else video.addEventListener("loadedmetadata", seek, {once: true});
 }
 
-function renderShotsPayload(app, shotKeys, {fresh = true} = {}) {
+function renderShotsPayload(app, shotKeys, {fresh = true, engineOverride = ""} = {}) {
   const target = reviewTarget(app);
   const revision = lsState.data?.plan?.revision;
   if (lsState.targetKey !== JSON.stringify(target) || !revision || lsState.saving || lsState.loading) return null;
@@ -992,7 +992,7 @@ function renderShotsPayload(app, shotKeys, {fresh = true} = {}) {
     plan_revision: revision,
     shot_keys: shotKeys,
     fresh,
-    engine: lsState.engine,
+    engine: engineOverride || lsState.engine,
     strength: lsState.strength,
     feather: lsState.feather,
     bbox_shift: lsState.bboxShift,
@@ -1001,14 +1001,37 @@ function renderShotsPayload(app, shotKeys, {fresh = true} = {}) {
   };
 }
 
-function startShotRender(app, shotKeys) {
-  const payload = renderShotsPayload(app, shotKeys, {fresh: true});
+function startShotRender(app, shotKeys, {engineOverride = ""} = {}) {
+  const payload = renderShotsPayload(app, shotKeys, {fresh: true, engineOverride});
   if (!payload) return;
   app.startRun("lip-sync-shots", payload);
 }
 
+let lastLsCheckedKey = null;
+
 export function bindLipSync(app) {
   const screen = document.getElementById("screen");
+  screen.addEventListener("click", (event) => {
+    if (app.screen !== "lipsync" || !app.session) return;
+    const chk = event.target.closest("[data-ls-check]");
+    if (!chk) return;
+    const key = chk.dataset.lsCheck;
+    if (event.shiftKey && lastLsCheckedKey && lastLsCheckedKey !== key) {
+      const boxes = [...screen.querySelectorAll("input[data-ls-check]:not(:disabled)")];
+      const a = boxes.findIndex((el) => el.dataset.lsCheck === lastLsCheckedKey);
+      const b = boxes.findIndex((el) => el.dataset.lsCheck === key);
+      if (a >= 0 && b >= 0) {
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        for (let i = lo; i <= hi; i++) {
+          boxes[i].checked = chk.checked;
+          if (chk.checked) lsState.checkedKeys.add(boxes[i].dataset.lsCheck);
+          else lsState.checkedKeys.delete(boxes[i].dataset.lsCheck);
+        }
+        patchBulkSelection(app);
+      }
+    }
+    lastLsCheckedKey = key;
+  });
   screen.addEventListener("change", (event) => {
     if (app.screen !== "lipsync" || !app.session) return;
     const chk = event.target.closest("[data-ls-check]");
@@ -1190,10 +1213,7 @@ export function bindLipSync(app) {
     } else if (action === "retry-musetalk") {
       const shotKey = btn.dataset.shotKey;
       if (shotKey) {
-        lsState.engine = "musetalk";
-        saveLsSettings();
-        patchEngineUI();
-        startShotRender(app, [shotKey]);
+        startShotRender(app, [shotKey], {engineOverride: "musetalk"});
       }
     } else if (action === "render-selected") {
       startShotRender(app, Array.from(lsState.checkedKeys));

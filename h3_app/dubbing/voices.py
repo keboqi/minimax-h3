@@ -30,11 +30,15 @@ ORIGINAL_VOICE = ""
 SPEAKER_VOLUME = (0.0, 200.0)
 
 
-def speaker_reference(lines: list[dict], speaker: str) -> int | None:
-    """The index of the speaker's best reference line: the longest within 3–15 s, else the closest to it."""
+def speaker_reference(lines: list[dict], speaker: str, clean: set[int] | None = None) -> int | None:
+    """The index of the speaker's best reference line: the longest clean line within 3–15 s, else closest."""
     own = [(i, s) for i, s in enumerate(lines) if s["speaker"] == speaker and s["source"]]
     if not own:
         return None
+    if clean:
+        solo = [(i, s) for i, s in own if i in clean]
+        if solo:
+            own = solo
     low, high = REFERENCE_RANGE
     fitting = [(i, s) for i, s in own if low <= s["end"] - s["start"] <= high]
     if fitting:

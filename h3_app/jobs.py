@@ -187,6 +187,17 @@ def variant_indices(count):
 
 
 CURRENT_JOB: ContextVar[Job | None] = ContextVar("h3_job", default=None)
+CANCEL_CHECK: ContextVar[Callable[[], None] | None] = ContextVar("h3_cancel_check", default=None)
+
+
+@contextmanager
+def cancel_scope(check: Callable[[], None]):
+    """Bind a lightweight cancellation check for non-GPU runs and child media processes."""
+    token = CANCEL_CHECK.set(check)
+    try:
+        yield
+    finally:
+        CANCEL_CHECK.reset(token)
 
 
 class JobCoordinator:
@@ -726,6 +737,9 @@ def check_cancelled() -> None:
     job = CURRENT_JOB.get()
     if job:
         job.check()
+    check = CANCEL_CHECK.get()
+    if check is not None:
+        check()
 
 
 def gpu_maintenance(family: str):

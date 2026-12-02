@@ -12,7 +12,7 @@ from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL
 from h3_app.dubbing import pipeline, projects, session as sessions, shares
 from h3_app.dubbing.results import TRACKS, load_player, load_result
 from h3_app.errors import H3Error
-from h3_app.jobs import JobCancelled
+from h3_app.jobs import JobCancelled, cancel_scope
 from h3_app.take_cleanup import register_project_busy_check
 
 from ..page_routes import SKIP, file_response, found, not_found, owner_of, session_of, value
@@ -62,12 +62,15 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             return
         from h3_app.llm import gemini as llm_gemini
 
-        with llm_gemini.owner_context(owner):
+        def raise_if_stopped() -> None:
+            if run.stop_requested:
+                raise JobCancelled("Interrupted.")
+
+        with llm_gemini.owner_context(owner), cancel_scope(raise_if_stopped):
             updates = callback(*values)
             try:
                 for update in updates:
-                    if run.stop_requested:
-                        raise JobCancelled("Interrupted.")
+                    raise_if_stopped()
                     yield update
             finally:
                 updates.close()
@@ -225,8 +228,10 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         inputs = [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
                   float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
-        if body.get("tts_engine"):
-            inputs.append(str(body["tts_engine"]))
+        if body.get("tts_engine") or body.get("fallback_failed_takes"):
+            inputs.append(str(body.get("tts_engine") or "drama3"))
+        if body.get("fallback_failed_takes"):
+            inputs.append(True)
         return inputs
 
     @app.post(f"{API}/dub", include_in_schema=False)
@@ -328,7 +333,12 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
     @app.get(f"{API}/batch", include_in_schema=False)
     @guarded
     def read_batch(request: Request):
-        return {"batch": batches.payload(owner_of(request)), "projects": projects.names(runtime())}
+        rt = runtime()
+        return {
+            "batch": batches.payload(owner_of(request)),
+            "projects": projects.names(rt),
+            "summaries": projects.summaries(rt),
+        }
 
     @app.post(f"{API}/batch", include_in_schema=False)
     @guarded

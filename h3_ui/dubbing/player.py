@@ -53,15 +53,22 @@ const bind = (root) => {
   players.set(root, { controller, media: [voice, ...followers], revision: root.dataset.revision, fullscreen });
   const on = (target, name, handler, options) => target?.addEventListener(name, handler, { ...options, signal });
 
-  // Each re-seek drops what a follower has buffered, so on a slow link small drift is left alone
-  // and a follower still finishing its last seek is not sent another.
+  // Keep picture tightly locked for lip-sync (~90 ms threshold via gentle rate nudge, hard seek > 350 ms).
   const align = (force) => {
     for (const media of followers) {
       if (media.seeking && !force) continue;
       const end = Number.isFinite(media.duration) ? media.duration : Infinity;
       const target = Math.min(voice.currentTime, end);
-      if (force || Math.abs(media.currentTime - target) > 0.45) {
+      const diff = target - media.currentTime;
+      const absDiff = Math.abs(diff);
+      const isPicture = media.hasAttribute("data-picture");
+      if (force || absDiff > (isPicture ? 0.32 : 0.45)) {
+        if (media.playbackRate !== 1) media.playbackRate = 1;
         try { media.currentTime = target; } catch (_) { /* metadata not loaded yet */ }
+      } else if (isPicture && !voice.paused && absDiff > 0.085) {
+        media.playbackRate = diff > 0 ? 1.04 : 0.96;
+      } else if (media.playbackRate !== 1) {
+        media.playbackRate = 1;
       }
       if (!voice.paused && media.paused && target < end - 0.05) media.play().catch(() => {});
     }

@@ -412,7 +412,8 @@ export function assignmentButtons(shot, assignment, overrides, plan = null) {
   const index = getPlanIndex(plan);
   const key = `${shot.index}:${assignment.speaker}`;
   const activeTrackId = assignedTrackId(assignment);
-  const button = (id, label, selected, title = "") => `<button type="button" class="btn btn-small ${selected ? "btn-primary" : ""}"
+  const isUncertain = assignment.status === "uncertain";
+  const button = (id, label, selected, title = "", tentative = false) => `<button type="button" class="btn btn-small ${selected ? (tentative ? "btn-tentative" : "btn-primary") : ""}"
     data-ls-assign="${esc(key)}" data-track-id="${id}"${title ? ` title="${esc(title)}"` : ""}>${label}</button>`;
   const buttons = [];
   let hiddenCount = 0;
@@ -423,7 +424,11 @@ export function assignmentButtons(shot, assignment, overrides, plan = null) {
       return;
     }
     const pct = formatFacePct(trackMedianHeight(track, index));
-    buttons.push(button(track.track_id, `Face #${idx + 1}`, selected, pct ? `${pct} frame height` : ""));
+    const hint = [
+      selected && isUncertain ? "Tentative match — click to confirm" : "",
+      pct ? `${pct} frame height` : "",
+    ].filter(Boolean).join(" · ");
+    buttons.push(button(track.track_id, `Face #${idx + 1}`, selected, hint, selected && isUncertain));
   });
   buttons.push(button("off", "Off-screen / Skip", assignment.status === "off_screen"));
   if (Object.hasOwn(overrides || {}, key)) buttons.push(button("auto", "Restore automatic match", false));

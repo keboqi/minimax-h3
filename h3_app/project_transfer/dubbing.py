@@ -6,6 +6,7 @@ import copy
 import glob
 import json
 from pathlib import Path, PurePosixPath
+import re
 import time
 from typing import Any
 import uuid
@@ -66,6 +67,19 @@ def _export_dubbing(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     referenced_speakers, speaker_files = _collect_referenced_speakers(speaker_keys, runtime)
     for src, arc in speaker_files:
         plan_out.add_file(src, arc)
+
+    from h3_app.drama3.serving.takes import takes_root
+    from h3_app.take_cleanup import session_active_drama3_take_keys
+
+    takes_dir = takes_root(runtime)
+    if takes_dir.is_dir():
+        existing_stems = {p.stem for p in takes_dir.glob("*.wav") if p.is_file()}
+        active_take_keys = session_active_drama3_take_keys(
+            session.root, session.data, runtime, existing_stems=existing_stems
+        )
+        for take_key in sorted(active_take_keys):
+            if re.fullmatch(r"[A-Za-z0-9_-]+", str(take_key)):
+                plan_out.add_file(takes_dir / f"{take_key}.wav", f"takes/{take_key}.wav")
 
     last_output = session.data.get("last_output")
     last_output_name: str | None = None
@@ -172,6 +186,9 @@ def _import_dubbing(
     existing_session = None
     reuse_session_in_place = False
     if status == "overwritten":
+        from h3_app.take_cleanup import ensure_project_idle
+
+        ensure_project_idle("dubbing", target_name)
         try:
             _existing_proj_data, existing_session = dubbing_projects.load(runtime, target_name)
         except H3Error:
@@ -365,6 +382,9 @@ def _import_dubbing(
         else:
             session_data.pop("last_output", None)
 
+        from h3_app.drama3.serving.takes import takes_root
+
+        src.extract_prefix_shared("takes", takes_root(runtime), overwrite=False)
         write_json_atomic(manifest_work_path, session_data)
         tx.commit(
             lambda: dubbing_projects.save_imported(

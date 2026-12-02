@@ -507,10 +507,17 @@ def test_dubbing_roundtrip_and_rename_conflict(tmp_path: Path):
                 source_language="English",
             ),
         )
-        session.segments = [{"start": 0.0, "end": 1.0, "speaker": "Host", "source": "Hello", "translation": "Hola"}]
+        take_key = "b" * 32
+        src_takes = takes_root(src_runtime)
+        src_takes.mkdir(parents=True, exist_ok=True)
+        (src_takes / f"{take_key}.wav").write_bytes(b"dub-take-wav")
+        session.segments = [{
+            "start": 0.0, "end": 1.0, "speaker": "Host", "source": "Hello", "translation": "Hola",
+        }]
         session.data["pipeline"] = "Local: MOSS Transcribe + Diarize + Hy-MT"
         session.data["speaker_settings"] = {"Host": {"voice": speaker.key, "volume": 100.0}}
         session.data["last_output"] = str(dub_mp4)
+        session.data["last_take_keys"] = [take_key]
         session.save()
 
         dubbing_projects.save(
@@ -531,6 +538,7 @@ def test_dubbing_roundtrip_and_rename_conflict(tmp_path: Path):
         assert loaded_session.id != session.id
         assert loaded_session.path("source").read_bytes() == b"source-mp4"
         assert drama3_speakers.load_speaker(speaker.key, dst_runtime).audio.read_bytes() == b"speaker-wav"
+        assert (takes_root(dst_runtime) / f"{take_key}.wav").read_bytes() == b"dub-take-wav"
         saved_result = dub_results.load_result(loaded_session.data["last_output"])
         assert saved_result is not None and saved_result.video.read_bytes() == b"dub-mp4"
         assert saved_result.player is not None and saved_result.player.dub.read_bytes() == b"dub-mp3"

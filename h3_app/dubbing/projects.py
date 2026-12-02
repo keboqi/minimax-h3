@@ -246,10 +246,14 @@ def save(runtime, name, session_id, source, settings, *, expected_session=None):
             session = sessions.create(runtime, chosen, video=chosen.suffix.lower() in VIDEO_EXTENSIONS | {".m4v"})
         if current == session.id:
             data = {**previous, "settings": settings}
+            old_revs = None
         else:
+            old_revs = _revisions(target, previous) if previous is not None else None
             data = {"name": str(name).strip(), "session": session.id, "settings": settings,
                     "generation": uuid.uuid4().hex}
         write_json_atomic(target, data)
+        if old_revs is not None and old_revs.is_dir():
+            shutil.rmtree(old_revs, ignore_errors=True)
         return session
 
 
@@ -298,19 +302,21 @@ def rename(runtime, old_name, new_name):
             raise H3Error(f'A Dubbing project named "{new_name}" already exists.')
         src_revs = src.with_suffix("")
         dst_revs = dst.with_suffix("")
-        moved_revs = False
+        copied_revs = False
         if dst != src and src_revs.is_dir():
             shutil.rmtree(dst_revs, ignore_errors=True)
-            shutil.move(src_revs, dst_revs)
-            moved_revs = True
+            shutil.copytree(src_revs, dst_revs)
+            copied_revs = True
         try:
             write_json_atomic(dst, {**data, "name": new_name})
         except BaseException:
-            if moved_revs and dst_revs.is_dir() and not src_revs.exists():
-                shutil.move(dst_revs, src_revs)
+            if copied_revs and dst_revs.is_dir():
+                shutil.rmtree(dst_revs, ignore_errors=True)
             raise
         if dst != src:
             src.unlink(missing_ok=True)
+            if src_revs.is_dir():
+                shutil.rmtree(src_revs, ignore_errors=True)
         return new_name
 
 

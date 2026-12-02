@@ -57,8 +57,9 @@ function kindOf(line, same) {
   return "ready";
 }
 
-// The take's speed against its slot, from the fit note ("about 1.4× speed" or "only about 60%").
+// The take's speed against its slot, preferring numeric fit_speed from the backend with regex fallback.
 function speedOf(line) {
+  if (typeof line.fit_speed === "number" && Number.isFinite(line.fit_speed)) return line.fit_speed;
   const fast = /about ([\d.]+)×/.exec(line.fit || "");
   if (fast) return Number(fast[1]);
   const slow = /about (\d+)%/.exec(line.fit || "");
@@ -161,26 +162,49 @@ function readiness(app) {
 
 function timeline(app) {
   const board = app.session.board;
-  const duration = Math.max(1, board.duration);
-  const ticks = 5;
+  const fullDuration = Math.max(1, board.duration);
   const focused = board.lines[app.focus];
+  const span = Number(app.timelineSpan) || 0;
+  let winStart = 0;
+  let winEnd = fullDuration;
+  if (span > 0 && focused && fullDuration > span) {
+    const center = (focused.s + focused.e) / 2;
+    winStart = Math.max(0, Math.min(fullDuration - span, center - span / 2));
+    winEnd = winStart + span;
+  }
+  const winDur = Math.max(0.5, winEnd - winStart);
+  const ticks = 5;
+  const hasOverlap = (line, idx) => board.lines.some((other, j) => j !== idx && other.s < line.e - 0.02 && other.e > line.s + 0.02);
   return `
     <section class="card timeline" aria-label="Speaker timeline">
       <div class="timeline-head"><h2>Speakers</h2>
         <span class="muted small">Click a block to open its line. Striped blocks need attention; faded ones keep the original ${app.session.same ? "audio" : "voice"}.</span>
         <span class="spacer"></span>
+        ${fullDuration > 20 ? `<div class="seg seg-tiny" role="group" aria-label="Timeline zoom">
+          ${[[0, "All"], [120, "±60s"], [30, "±15s"]].map(([val, lbl]) => `
+            <button type="button" data-action="timeline-zoom" data-span="${val}" aria-pressed="${span === val}">${lbl}</button>`).join("")}
+        </div>` : ""}
         ${focused ? `<span class="mono muted">Line ${app.focus + 1} · ${clock(focused.s)} – ${clock(focused.e)}</span>` : ""}</div>
       <div class="lane-grid">
         <span></span>
-        <div class="ticks mono">${Array.from({length: ticks}, (_, i) => `<span>${clock(duration * i / (ticks - 1), false)}</span>`).join("")}</div>
+        <div class="ticks mono">${Array.from({length: ticks}, (_, i) => `<span>${clock(winStart + winDur * i / (ticks - 1), false)}</span>`).join("")}</div>
         ${board.speakers.map((speaker) => `
           <span class="lane-name"><span class="swatch" style="background:${TONES[speaker.tone]}"></span>${esc(speaker.label)}</span>
-          <div class="lane">${board.lines.map((line, index) => line.speaker !== speaker.k ? "" : `
-            <button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${index === app.focus ? "focused" : ""}"
-              style="left:${line.s / duration * 100}%;width:${Math.max(0.3, (line.e - line.s) / duration * 100)}%;background-color:${TONES[speaker.tone]}"
-              data-action="focus" data-line="${index}" aria-label="Line ${index + 1}"></button>`).join("")}
+          <div class="lane">${board.lines.map((line, index) => {
+            if (line.speaker !== speaker.k || line.e < winStart || line.s > winEnd) return "";
+            const clampedStart = Math.max(winStart, line.s);
+            const clampedEnd = Math.min(winEnd, line.e);
+            const leftPct = (clampedStart - winStart) / winDur * 100;
+            const widthPct = Math.max(0.35, (clampedEnd - clampedStart) / winDur * 100);
+            const overlapped = hasOverlap(line, index);
+            const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${overlapped ? " · overlaps another line" : ""}`;
+            return `<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${overlapped ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
+              style="left:${leftPct}%;width:${widthPct}%;background-color:${TONES[speaker.tone]}"
+              title="${esc(label)}"
+              data-action="focus" data-line="${index}" aria-label="${esc(label)}"></button>`;
+          }).join("")}
           </div>`).join("")}
-        ${focused ? `<span></span><div class="playhead-track" aria-hidden="true"><span class="playhead" style="left:${focused.s / duration * 100}%"></span></div>` : ""}
+        ${focused && focused.s >= winStart && focused.s <= winEnd ? `<span></span><div class="playhead-track" aria-hidden="true"><span class="playhead" style="left:${(focused.s - winStart) / winDur * 100}%"></span></div>` : ""}
       </div>
     </section>`;
 }
@@ -235,6 +259,11 @@ function board(app) {
       <div class="board-head">
         <div class="seg" role="group" aria-label="Show">${filters(app).map(([key, label]) => `
           <button type="button" data-action="filter" data-filter="${esc(key)}" aria-pressed="${app.filter === key}">${esc(label)}</button>`).join("")}</div>
+        <span class="spacer"></span>
+        <div class="row align-center">
+          <button type="button" class="btn btn-small" data-action="undo" ${canUndo(app) ? "" : "disabled"} title="Undo line change (Ctrl+Z)">${icon("undo", 14)} Undo</button>
+          <button type="button" class="btn btn-small" data-action="redo" ${canRedo(app) ? "" : "disabled"} title="Redo line change (Ctrl+Shift+Z)">${icon("redo", 14)} Redo</button>
+        </div>
       </div>
       ${picks.length ? `
         <div class="picks-bar">
@@ -267,6 +296,7 @@ function board(app) {
           <span class="mono muted small">${clock(line.s)}<br>${(line.e - line.s).toFixed(1)} s</span>
           <button type="button" class="line-text" data-action="focus" data-line="${index}" aria-label="Edit line ${index + 1}">
             <span class="line-meta"><span class="speaker" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
+              <span class="mobile-meta mono muted small">#${index + 1} · ${clock(line.s)}${flag ? ` · ${esc(flag[0])}` : ""}</span>
               <span class="muted small ellipsis">${esc(line.source)}</span></span>
             <span class="line-new ${line.translation ? (line.dub ? "" : "muted") : "missing"}">${esc(line.translation || (same ? "No new text" : "Not translated yet"))}</span>
             ${(line.drama3_text || line.breeze_text || line.breeze_instructions) ? `
@@ -355,19 +385,36 @@ function inspector(app) {
   if (!line) return '<aside class="card inspector empty"><p class="muted">Click a line or the timeline.</p></aside>';
   const flag = flagOf(line, same);
   const speakers = [...new Set(lines.map((item) => item.speakerId))];
-  const previewSrc = app.previewRun ? api.url("run-audio", {id: app.previewRun}) : "";
-  const originalSrc = app.originalLine === app.focus ? api.url("original", {session: app.session.id, line: app.focus, t: Date.now()}) : "";
+  const hasMatchingPreview = app.previewRun && (app.previewLine === null || app.previewLine === undefined || app.previewLine === app.focus);
+  const previewSrc = hasMatchingPreview ? api.url("run-audio", {id: app.previewRun}) : "";
+  const originalSrc = api.url("original", {session: app.session.id, line: app.focus, rev: app.session.board.rev});
+  const isVideo = app.session.source?.kind === "Video";
+  const videoSrc = isVideo ? api.url("source-media", {session: app.session.id}) : "";
+  const activeEngine = app.settings.tts_engine || "drama3";
+  const showDrama3 = activeEngine !== "breeze_tts2" || !!app.showAllEnhance || !!line.drama3_text;
+  const showBreeze = activeEngine === "breeze_tts2" || !!app.showAllEnhance || !!(line.breeze_text || line.breeze_instructions);
   return `
     <aside class="card inspector" aria-label="Line inspector">
       <div class="card-head">
         <h2>Line ${app.focus + 1}</h2>
         <span class="speaker small" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
         ${flag ? `<span class="flag ${flag[1]}">${flag[0]}</span>` : ""}
+        <span class="muted small" data-save-indicator aria-live="polite"></span>
         <span class="spacer"></span>
-        <button type="button" class="btn btn-icon" data-action="step" data-step="-1" aria-label="Previous line">${icon("prev")}</button>
-        <button type="button" class="btn btn-icon" data-action="step" data-step="1" aria-label="Next line">${icon("next")}</button>
+        ${isVideo ? `<button type="button" class="btn btn-icon" data-action="toggle-video" aria-pressed="${!!app.videoOpen}" title="${app.videoOpen ? "Hide video monitor" : "Show video monitor"}">${icon("video", 16)}</button>` : ""}
+        <button type="button" class="btn btn-icon" data-action="step" data-step="-1" title="Previous line (Alt+Up)" aria-label="Previous line">${icon("prev")}</button>
+        <button type="button" class="btn btn-icon" data-action="step" data-step="1" title="Next line (Alt+Down)" aria-label="Next line">${icon("next")}</button>
       </div>
       <div class="card-body stack-14" data-inspector="${app.focus}">
+        ${isVideo && app.videoOpen ? `
+          <div class="review-video-box">
+            <video data-review-video preload="metadata" playsinline muted src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></video>
+            <div class="review-video-bar">
+              <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
+            </div>
+          </div>` : ""}
         ${line.problem ? `<div class="alert alert-fail" role="alert"><strong>Take failed, so the original voice was kept.</strong>
           ${esc(line.problem)} Use New take, then dub again.</div>` : ""}
         ${line.check ? `<div class="alert alert-warn" role="status">${esc(line.check)} Edit the line or translate it again; editing clears this.</div>` : ""}
@@ -375,9 +422,10 @@ function inspector(app) {
           <label class="field">Start<input class="mono" data-line-field="start" value="${esc(editTime(line.s))}"></label>
           <label class="field">End<input class="mono" data-line-field="end" value="${esc(editTime(line.e))}"></label>
           <label class="field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
-            <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist></label>
+            <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>
+          </label>
         </div>
-        <span class="muted small">Fields save when you leave them; times also on Enter. Pick a speaker or type a new name.</span>
+        <span class="muted small">Fields save on Tab/blur (Ctrl+Enter saves &amp; steps next; Shift+click picks a range).</span>
         <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
         <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
           placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
@@ -386,7 +434,8 @@ function inspector(app) {
           <div class="row row-wrap align-center">
             <div class="grow">
               <strong>Speech enhancement</strong>
-              <span class="muted small"> · optional audio tags &amp; emotion</span>
+              <span class="muted small"> · engine: <strong>${activeEngine === "breeze_tts2" ? "Breeze-TTS-2" : "Drama 3"}</strong></span>
+              <button type="button" class="linkish small" data-action="switch-tts-engine" title="Switch active speech engine for Preview &amp; Dub">Switch</button>
             </div>
             <div class="row row-wrap enhance-btn-row">
               <button type="button" class="btn btn-small" data-action="enhance-line" data-target="drama3" data-busy="lines"
@@ -397,6 +446,7 @@ function inspector(app) {
                 title="Generate both Drama 3 enhanced and Breeze-TTS-2 enhanced">${icon("sparkle", 13)} Both</button>
             </div>
           </div>
+          ${showDrama3 ? `
           <div class="field">
             <div class="row align-center">
               <label for="inspector-drama3" class="small-label grow"><strong>Drama 3 enhanced</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags</label>
@@ -404,7 +454,9 @@ function inspector(app) {
             </div>
             <textarea id="inspector-drama3" data-line-field="drama3_text" rows="2"
               placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text || "")}</textarea>
-          </div>
+            <div data-tagbar="drama3"></div>
+          </div>` : ""}
+          ${showBreeze ? `
           <div class="field">
             <div class="row align-center">
               <label for="inspector-breeze-text" class="small-label grow"><strong>Breeze-TTS-2 enhanced</strong> · direction &amp; (tags) / [标签]</label>
@@ -416,7 +468,9 @@ function inspector(app) {
               aria-label="Breeze-TTS-2 voice direction">
             <textarea id="inspector-breeze-text" data-line-field="breeze_text" rows="2"
               placeholder="Optional — spoken text with official tags, e.g. (sighs) or [叹气]">${esc(line.breeze_text || "")}</textarea>
-          </div>
+            <div data-tagbar="breeze"></div>
+          </div>` : ""}
+          ${(!showDrama3 || !showBreeze) ? `<button type="button" class="linkish small" data-action="toggle-all-enhance">Show ${!showDrama3 ? "Drama 3" : "Breeze-TTS-2"} fields too</button>` : ""}
         </div>
         ${fit(line)}
         <div class="grid-2">
@@ -449,8 +503,9 @@ function inspector(app) {
             <button type="button" class="btn btn-small" data-action="apply-lines-reply">Apply pasted ${same ? "lines" : "translations"}</button>
           </div>
         </details>
-        <div class="row top-line">
+        <div class="row row-wrap top-line">
           <button type="button" class="btn btn-small" data-action="add-line">Add a line after</button>
+          <button type="button" class="btn btn-small" data-action="split-line" title="Split line at cursor or midpoint">${icon("scissors", 14)} Split line</button>
           <span class="spacer"></span>
           <button type="button" class="btn btn-small danger" data-action="delete-line">Delete line</button>
         </div>
@@ -480,12 +535,73 @@ function keyOf(line, index) {
 // Serialize blur saves. While newer typing is still in the DOM, leave that editor mounted.
 let saveQueue = Promise.resolve();
 let editVersion = 0;
+let dirtyInputEl = null;
+let lastPickedIndex = null;
+let lastSplitSelection = {field: null, pos: null};
+const undoStack = [];
+const redoStack = [];
+const MAX_HISTORY = 30;
 const savedInspectorLines = new WeakMap();
+
+function snapshotSegments(app) {
+  if (!app.session) return null;
+  return {
+    focus: app.focus,
+    segments: app.session.board.lines.map((line) => ({
+      start: line.s,
+      end: line.e,
+      speaker: line.speakerId,
+      source: line.source,
+      translation: line.translation,
+      dub: Boolean(line.dub),
+      ...(line.drama3_text ? {drama3_text: line.drama3_text} : {}),
+      ...(line.breeze_text ? {breeze_text: line.breeze_text} : {}),
+      ...(line.breeze_instructions ? {breeze_instructions: line.breeze_instructions} : {}),
+    })),
+  };
+}
+
+function pushUndo(app) {
+  const snap = snapshotSegments(app);
+  if (!snap) return;
+  const last = undoStack.at(-1);
+  if (last && JSON.stringify(last.segments) === JSON.stringify(snap.segments)) return;
+  undoStack.push(snap);
+  if (undoStack.length > MAX_HISTORY) undoStack.shift();
+  redoStack.length = 0;
+}
+
+const canUndo = () => undoStack.length > 0;
+const canRedo = () => redoStack.length > 0;
+
+function setSaveIndicator(text) {
+  const el = document.querySelector("[data-save-indicator]");
+  if (el) el.textContent = text;
+}
 
 function enqueueSave(save) {
   const version = ++editVersion;
+  setSaveIndicator("Saving…");
   saveQueue = saveQueue.then(() => save(() => version === editVersion))
-    .catch((error) => toast(error.message, {error: true}));
+    .then(() => { if (version === editVersion) setSaveIndicator("Saved"); })
+    .catch((error) => {
+      setSaveIndicator("");
+      toast(error.message, {error: true});
+    });
+  return saveQueue;
+}
+
+async function flushPendingReviewEdits(app) {
+  if (dirtyInputEl && dirtyInputEl.isConnected) {
+    const el = dirtyInputEl;
+    dirtyInputEl = null;
+    if (el.dataset.lineField) {
+      saveLine(app, {[el.dataset.lineField]: el.value});
+    } else if (el.matches(".lines-table [data-cell]")) {
+      saveTable(app);
+    }
+  }
+  await saveQueue;
 }
 
 function saveLine(app, fields) {
@@ -494,6 +610,8 @@ function saveLine(app, fields) {
   const index = Number(box.dataset.inspector);
   const session = app.session.id;
   const initial = {line: app.session.board.lines[index], index};
+  pushUndo(app);
+  dirtyInputEl = null;
   enqueueSave(async (canRedraw) => {
     // A preceding save can change the source, speaker or position used to identify this line.
     const saved = savedInspectorLines.get(box) || initial;
@@ -517,7 +635,9 @@ function saveLine(app, fields) {
 }
 
 // Returns whether the edit was saved; a refusal is reported and leaves the page as it was.
-async function edit(app, path, body) {
+async function edit(app, path, body, {recordUndo = true} = {}) {
+  await flushPendingReviewEdits(app);
+  if (recordUndo) pushUndo(app);
   try {
     // The revision names the lines these positions were drawn from; the server refuses stale ones.
     const data = await api.post(path, {session: app.session.id, rev: app.session.board.rev, ...body});
@@ -526,11 +646,44 @@ async function edit(app, path, body) {
     app.render();
     return true;
   } catch (error) {
+    if (recordUndo) undoStack.pop();
     toast(error.message, {error: true});
     // Show the lines as saved now, so a refused action can be retried on what is really there.
     await app.refresh();
     return false;
   }
+}
+
+async function applyHistoryStep(app, fromStack, toStack, label) {
+  await flushPendingReviewEdits(app);
+  const snap = fromStack.pop();
+  if (!snap || !app.session) return;
+  const current = snapshotSegments(app);
+  if (current) toStack.push(current);
+  const ok = await edit(app, "lines/restore", {segments: snap.segments, focus: snap.focus}, {recordUndo: false});
+  if (ok) toast(label);
+  else toStack.pop();
+}
+
+function visibleIndices(app) {
+  return app.session.board.lines
+    .map((line, i) => [line, i])
+    .filter(([line, i]) => visible(app, line, i))
+    .map(([, i]) => i);
+}
+
+function stepVisibleFocus(app, delta) {
+  const shown = visibleIndices(app);
+  if (!shown.length) return;
+  const pos = shown.indexOf(app.focus);
+  if (pos >= 0) {
+    app.focus = shown[Math.min(Math.max(0, pos + delta), shown.length - 1)];
+  } else {
+    const next = delta > 0 ? shown.find((i) => i > app.focus) : [...shown].reverse().find((i) => i < app.focus);
+    app.focus = next ?? (delta > 0 ? shown[0] : shown[shown.length - 1]);
+  }
+  app.render();
+  document.querySelector(".line-row.selected")?.scrollIntoView({block: "nearest"});
 }
 
 function lineNumbers(app) {
@@ -573,6 +726,8 @@ function tableRows(app) {
 function saveTable(app) {
   const rows = tableRows(app);
   const session = app.session.id;
+  pushUndo(app);
+  dirtyInputEl = null;
   enqueueSave(async (canRedraw) => {
     const data = await api.put("lines", {session, rows});
     if (app.sessionId !== session) return;
@@ -590,15 +745,95 @@ function saveTable(app) {
   });
 }
 
+function mountReviewEnhancements(app) {
+  const kit = window.H3AudioKit;
+  const d3Bar = document.querySelector('[data-tagbar="drama3"]');
+  const d3Text = document.getElementById("inspector-drama3");
+  if (d3Bar && d3Text && kit?.renderDrama3TagBar) {
+    kit.renderDrama3TagBar(d3Bar, d3Text, () => {
+      dirtyInputEl = d3Text;
+      editVersion++;
+      saveLine(app, {drama3_text: d3Text.value});
+    });
+  }
+  const bzBar = document.querySelector('[data-tagbar="breeze"]');
+  const bzText = document.getElementById("inspector-breeze-text");
+  if (bzBar && bzText && kit?.renderBreezeTagBar) {
+    const langHint = (app.session?.target_language || "").toLowerCase().includes("chinese") ? "zh" : "en";
+    kit.renderBreezeTagBar(bzBar, bzText, () => langHint, () => {
+      dirtyInputEl = bzText;
+      editVersion++;
+      saveLine(app, {breeze_text: bzText.value});
+    });
+  }
+  const vid = document.querySelector("[data-review-video]");
+  if (vid) {
+    const startSec = Number(vid.dataset.start) || 0;
+    const endSec = Number(vid.dataset.end) || 0;
+    const seek = () => {
+      if (Math.abs(vid.currentTime - startSec) > 0.15) {
+        try { vid.currentTime = startSec; } catch (_) { /* ignore */ }
+      }
+    };
+    if (vid.readyState >= 1) seek();
+    else vid.addEventListener("loadedmetadata", seek, {once: true});
+    vid.addEventListener("timeupdate", () => {
+      if (!vid.paused && endSec > startSec && vid.currentTime >= endSec) vid.pause();
+    });
+  }
+  if (app.autoPlayPreview) {
+    app.autoPlayPreview = false;
+    const player = document.querySelector('[data-player="preview"]');
+    if (player && player.getAttribute("src")) {
+      player.play().catch(() => {});
+    }
+  }
+}
+
 export function bindReview(app) {
+  app.flushEdits = () => flushPendingReviewEdits(app);
+  app.hasPendingInput = () => Boolean(dirtyInputEl && dirtyInputEl.isConnected);
+  app.afterReview = mountReviewEnhancements;
+  app.resetReviewHistory = () => {
+    undoStack.length = 0;
+    redoStack.length = 0;
+    dirtyInputEl = null;
+    lastPickedIndex = null;
+  };
   const screen = document.getElementById("screen");
+  screen.addEventListener("focusin", (event) => {
+    if (app.screen !== "review") return;
+    const field = event.target.dataset?.lineField;
+    if (field === "translation" || field === "original") {
+      lastSplitSelection = {field, pos: event.target.selectionStart};
+    }
+  });
+  screen.addEventListener("select", (event) => {
+    if (app.screen !== "review") return;
+    const field = event.target.dataset?.lineField;
+    if (field === "translation" || field === "original") {
+      lastSplitSelection = {field, pos: event.target.selectionStart};
+    }
+  });
+  screen.addEventListener("keyup", (event) => {
+    if (app.screen !== "review") return;
+    const field = event.target.dataset?.lineField;
+    if (field === "translation" || field === "original") {
+      lastSplitSelection = {field, pos: event.target.selectionStart};
+    }
+  });
   screen.addEventListener("click", async (event) => {
     if (app.screen !== "review" || !app.session) return;
+    const fieldTarget = event.target.dataset?.lineField;
+    if (fieldTarget === "translation" || fieldTarget === "original") {
+      lastSplitSelection = {field: fieldTarget, pos: event.target.selectionStart};
+    }
     const target = event.target.closest("[data-action]");
     if (!target) return;
     const action = target.dataset.action;
     const index = Number(target.dataset.line);
     if (action === "focus") {
+      await flushPendingReviewEdits(app);
       app.focus = index;
       const fromTimeline = target.classList.contains("block");
       if (fromTimeline && !visible(app, app.session.board.lines[index], index)) app.filter = "all";
@@ -607,8 +842,46 @@ export function bindReview(app) {
         const row = screen.querySelector(app.table ? `.lines-table tr[data-row="${index}"]` : ".line-row.selected");
         row?.scrollIntoView({block: "center", inline: "nearest"});
       }
+    } else if (action === "timeline-zoom") {
+      app.timelineSpan = Number(target.dataset.span) || 0;
+      app.render();
+    } else if (action === "toggle-video") {
+      app.videoOpen = !app.videoOpen;
+      app.render();
+    } else if (action === "play-video-span") {
+      const vid = screen.querySelector("[data-review-video]");
+      if (vid) {
+        vid.currentTime = Number(vid.dataset.start) || 0;
+        vid.play().catch(() => {});
+      }
+    } else if (action === "switch-tts-engine") {
+      app.settings.tts_engine = (app.settings.tts_engine || "drama3") === "breeze_tts2" ? "drama3" : "breeze_tts2";
+      app.saveSettings();
+      app.render();
+    } else if (action === "toggle-all-enhance") {
+      app.showAllEnhance = !app.showAllEnhance;
+      app.render();
+    } else if (action === "undo") {
+      await applyHistoryStep(app, undoStack, redoStack, "Undid line change.");
+    } else if (action === "redo") {
+      await applyHistoryStep(app, redoStack, undoStack, "Redid line change.");
     } else if (action === "pick") {
-      if (target.checked) app.picks.add(index); else app.picks.delete(index);
+      if (event.shiftKey && lastPickedIndex !== null && lastPickedIndex !== index) {
+        const shown = visibleIndices(app);
+        const a = shown.indexOf(lastPickedIndex);
+        const b = shown.indexOf(index);
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          for (let k = lo; k <= hi; k++) {
+            if (target.checked) app.picks.add(shown[k]); else app.picks.delete(shown[k]);
+          }
+        } else {
+          if (target.checked) app.picks.add(index); else app.picks.delete(index);
+        }
+      } else {
+        if (target.checked) app.picks.add(index); else app.picks.delete(index);
+      }
+      lastPickedIndex = index;
       app.render();
     } else if (action === "pick-all") {
       const shown = app.session.board.lines.map((line, i) => [line, i]).filter(([line, i]) => visible(app, line, i)).map(([, i]) => i);
@@ -665,8 +938,8 @@ export function bindReview(app) {
     } else if (action === "dub") {
       edit(app, "line/dub", {line: index, dub: target.getAttribute("aria-checked") !== "true"});
     } else if (action === "step") {
-      app.focus = Math.min(Math.max(0, app.focus + Number(target.dataset.step)), app.session.board.lines.length - 1);
-      app.render();
+      await flushPendingReviewEdits(app);
+      stepVisibleFocus(app, Number(target.dataset.step));
     } else if (action === "revert") {
       saveLine(app, {translation: app.session.board.lines[app.focus].source});
     } else if (action === "listen") {
@@ -676,8 +949,10 @@ export function bindReview(app) {
       document.querySelector('[data-player="original"]')?.play().catch(() => {});
     } else if (action === "preview" || action === "take") {
       const s = app.settings;
+      const targetLine = lineNumbers(app)[0];
       app.previewRun = null;
-      app.startRun("preview", {session: app.session.id, line: lineNumbers(app)[0], fresh: action === "take",
+      app.previewLine = targetLine;
+      app.startRun("preview", {session: app.session.id, line: targetLine, fresh: action === "take",
         ...(action === "take" ? {lines: lineNumbers(app)} : {}),
         voice_mode: s.voice_mode, preset: s.preset, timing: s.timing, max_speed: s.max_speed,
         parallel: s.parallel, tts_engine: s.tts_engine || "drama3"});
@@ -730,12 +1005,25 @@ export function bindReview(app) {
       }
     } else if (action === "add-line") {
       edit(app, "line/add", {focus: app.focus});
+    } else if (action === "split-line") {
+      await flushPendingReviewEdits(app);
+      const body = {focus: app.focus};
+      if (lastSplitSelection.field === "translation" && typeof lastSplitSelection.pos === "number") {
+        body.translation_split = lastSplitSelection.pos;
+      } else if (lastSplitSelection.field === "original" && typeof lastSplitSelection.pos === "number") {
+        body.original_split = lastSplitSelection.pos;
+      }
+      await edit(app, "line/split", body);
     } else if (action === "delete-line") {
       if (confirm(`Delete line ${app.focus + 1}?`)) edit(app, "line/delete", {focus: app.focus});
     } else if (action === "table-open") {
+      await flushPendingReviewEdits(app);
       app.table = true;
       app.render();
     } else if (action === "table-close") {
+      const hasTypedNew = (app.newRows || []).some((row) => row && (row[1] || row[2] || row[4] || row[5]));
+      if (hasTypedNew && !window.confirm("Discard unfinished new table rows?")) return;
+      await flushPendingReviewEdits(app);
       app.table = false;
       app.newRows = [];
       app.render();
@@ -752,16 +1040,59 @@ export function bindReview(app) {
     if (field) saveLine(app, {[field]: event.target.value});
     else if (event.target.matches(".lines-table [data-cell]")) saveTable(app);
   });
-  screen.addEventListener("keydown", (event) => {
-    if (app.screen !== "review") return;
+  screen.addEventListener("keydown", async (event) => {
+    if (app.screen !== "review" || !app.session) return;
+    const isMod = event.ctrlKey || event.metaKey;
+    const inEditor = event.target.matches("input, textarea, select");
+    if (isMod && !inEditor && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      if (event.shiftKey) await applyHistoryStep(app, redoStack, undoStack, "Redid line change.");
+      else await applyHistoryStep(app, undoStack, redoStack, "Undid line change.");
+      return;
+    }
+    if (isMod && !inEditor && event.key.toLowerCase() === "y") {
+      event.preventDefault();
+      await applyHistoryStep(app, redoStack, undoStack, "Redid line change.");
+      return;
+    }
+    if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault();
+      const activeField = event.target.dataset?.lineField;
+      await flushPendingReviewEdits(app);
+      stepVisibleFocus(app, event.key === "ArrowDown" ? 1 : -1);
+      if (activeField) document.querySelector(`[data-line-field="${activeField}"]`)?.focus();
+      return;
+    }
+    if (event.altKey && event.key.toLowerCase() === "p" && app.boot.gpu) {
+      event.preventDefault();
+      document.querySelector('.inspector [data-action="preview"]')?.click();
+      return;
+    }
+    if (event.altKey && event.key.toLowerCase() === "o") {
+      event.preventDefault();
+      document.querySelector('.inspector [data-action="listen"]')?.click();
+      return;
+    }
     const field = event.target.dataset?.lineField;
+    if (isMod && event.key === "Enter" && field) {
+      event.preventDefault();
+      saveLine(app, {[field]: event.target.value});
+      await saveQueue;
+      stepVisibleFocus(app, 1);
+      document.querySelector('[data-line-field="translation"]')?.focus();
+      return;
+    }
     if (event.key === "Enter" && (field === "start" || field === "end")) {
       event.preventDefault();
       saveLine(app, {[field]: event.target.value});
     }
   });
   screen.addEventListener("input", (event) => {
-    if (event.target.matches("[data-line-field], [data-cell]")) editVersion++;
+    if (event.target.matches("[data-line-field], [data-cell]")) {
+      dirtyInputEl = event.target;
+      editVersion++;
+      setSaveIndicator("Edited");
+    }
     if (app.screen === "review" && event.target.dataset.action === "lines-reply") app.linesReply = event.target.value;
   });
 }

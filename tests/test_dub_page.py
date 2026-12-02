@@ -1006,6 +1006,107 @@ class StudioPageTests(PageTests):
         self.assertEqual(edited["board"]["lines"][1]["drama3_text"], "")
         self.assertEqual(edited["board"]["lines"][1]["breeze_instructions"], "")
 
+    def test_line_split_restore_undo_and_table_timestamp_preserves_enhanced_tags(self):
+        created = self.session([
+            {
+                "start": 0.0,
+                "end": 4.0,
+                "speaker": "speaker1",
+                "source": "Hello there, how are you today?",
+                "translation": "Bonjour, comment allez-vous aujourd'hui ?",
+                "drama3_text": "Bonjour, [warm] comment allez-vous aujourd'hui ?",
+                "breeze_text": "(smiles) Bonjour, comment allez-vous aujourd'hui ?",
+                "breeze_instructions": "Warm greeting.",
+            },
+        ], target_language="French")
+
+        # Updating timestamp & speaker in Table mode without changing translation preserves enhanced tags
+        table_res = self.client.put(f"{API}/lines", json={
+            "session": created.id,
+            "rows": [[1, "0:00.2", "0:04.2", "host", "Hello there, how are you today?", "Bonjour, comment allez-vous aujourd'hui ?", True]],
+        })
+        self.assertEqual(table_res.status_code, 200, table_res.text)
+        line0 = table_res.json()["session"]["board"]["lines"][0]
+        self.assertEqual(line0["speakerId"], "host")
+        self.assertAlmostEqual(line0["s"], 0.2, places=2)
+        self.assertIn("[warm]", line0["drama3_text"])
+        self.assertIn("(smiles)", line0["breeze_text"])
+        self.assertEqual(line0["breeze_instructions"], "Warm greeting.")
+
+        # Splitting the line creates two timed halves
+        split_res = self.client.post(f"{API}/line/split", json={
+            "session": created.id,
+            "focus": 0,
+        })
+        self.assertEqual(split_res.status_code, 200, split_res.text)
+        split_lines = split_res.json()["session"]["board"]["lines"]
+        self.assertEqual(len(split_lines), 2)
+        self.assertEqual(split_lines[0]["source"], "Hello there,")
+        self.assertEqual(split_lines[1]["source"], "how are you today?")
+        self.assertGreater(split_lines[0]["e"], 0.2)
+        self.assertAlmostEqual(split_lines[1]["e"], 4.2, places=2)
+
+        # Restoring snapshot (Undo) brings back the exact single-line state with tags intact
+        restore_res = self.client.post(f"{API}/lines/restore", json={
+            "session": created.id,
+            "segments": [{
+                "start": 0.2,
+                "end": 4.2,
+                "speaker": "host",
+                "source": "Hello there, how are you today?",
+                "translation": "Bonjour, comment allez-vous aujourd'hui ?",
+                "drama3_text": "Bonjour, [warm] comment allez-vous aujourd'hui ?",
+                "dub": True,
+            }],
+        })
+        self.assertEqual(restore_res.status_code, 200, restore_res.text)
+        restored = restore_res.json()["session"]["board"]["lines"]
+        self.assertEqual(len(restored), 1)
+        self.assertIn("[warm]", restored[0]["drama3_text"])
+
+    def test_project_rename_delete_batch_summaries_and_preview_media_routes(self):
+        from h3_app.audio import pcm as audio_pcm
+
+        tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 220 * 1.2, int(pipeline.RATE * 1.2)))).astype(np.float32)
+        created = self.session([
+            {"start": 0.0, "end": 1.2, "speaker": "speaker1", "source": "Hello", "translation": "Hola"},
+        ], target_language="Spanish", pipeline=pipeline.PIPELINE_MOSS)
+        audio_path = created.root / "audio.wav"
+        audio_pcm.write_wav(tone, pipeline.RATE, audio_path)
+        sessions.modify(created, lambda cur: cur.set_file("audio", audio_path))
+
+        # Save project and inspect batch summaries
+        save_res = self.client.post(f"{API}/project/save", json={
+            "name": "Pilot Ep",
+            "session": created.id,
+            "source": str(self.media),
+            "settings": {"target_language": "Spanish", "pipeline": pipeline.PIPELINE_MOSS},
+        })
+        self.assertEqual(save_res.status_code, 200, save_res.text)
+        batch = self.client.get(f"{API}/batch").json()
+        self.assertIn("Pilot Ep", batch["projects"])
+        summary = next(s for s in batch["summaries"] if s["name"] == "Pilot Ep")
+        self.assertEqual(summary["segments"], 1)
+        self.assertEqual(summary["target_language"], "Spanish")
+
+        # Preview source media & speaker sample endpoints
+        src_media = self.client.get(f"{API}/source-media", params={"session": created.id})
+        self.assertEqual(src_media.status_code, 200)
+        self.assertEqual(src_media.content, b"media")
+        spk_sample = self.client.get(f"{API}/speaker-sample", params={"session": created.id, "speaker": 0})
+        self.assertEqual(spk_sample.status_code, 200)
+        self.assertTrue(spk_sample.content.startswith(b"RIFF"))
+
+        # Rename and delete project
+        ren_res = self.client.post(f"{API}/project/rename", json={"old_name": "Pilot Ep", "name": "Pilot Final"})
+        self.assertEqual(ren_res.status_code, 200, ren_res.text)
+        self.assertIn("Pilot Final", ren_res.json()["projects"])
+        self.assertNotIn("Pilot Ep", ren_res.json()["projects"])
+
+        del_res = self.client.post(f"{API}/project/delete", json={"name": "Pilot Final"})
+        self.assertEqual(del_res.status_code, 200, del_res.text)
+        self.assertNotIn("Pilot Final", del_res.json()["projects"])
+
 
 if __name__ == "__main__":
     unittest.main()

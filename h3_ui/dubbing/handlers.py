@@ -10,11 +10,13 @@ from dataclasses import dataclass
 from html import escape
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
 import gradio as gr
 
@@ -55,11 +57,24 @@ class DubbingServices:
     generation_services: Callable[[], GenerationServices] | None = None
 
 
+_VALID_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
+
+
+def _clean_origin(proto_raw: str | None, host_raw: str | None, fallback_scheme: str = "http") -> str:
+    host = str(host_raw or "").split(",")[0].strip()
+    if not host or not _VALID_HOST_RE.fullmatch(host):
+        return ""
+    proto = str(proto_raw or "").split(",")[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = fallback_scheme if fallback_scheme in ("http", "https") else "http"
+    return f"{proto}://{host}"
+
+
 def _origin(request) -> str:
     """This app's address as the browser sees it, so a link can be copied elsewhere."""
     headers = getattr(request, "headers", None) or {}
     host = headers.get("x-forwarded-host") or headers.get("host")
-    return f"{headers.get('x-forwarded-proto') or 'http'}://{host}" if host else ""
+    return _clean_origin(headers.get("x-forwarded-proto"), host, "http")
 
 
 def _line_key(index: int, line: dict) -> dict:
@@ -270,20 +285,22 @@ class DubbingHandlers:
         return presenters.line_numbers(picks or ([focus] if focus is not None else []))
 
     def _change_lines(self, session_id, board, change):
-        """Apply ``change(lines)`` to the saved lines; it returns the line to focus afterwards, or None.
-
-        Returns the session and the board, or the status saying why nothing was saved.
-        """
+        """Apply ``change(lines)`` to the saved lines under the session lock; returns focus target or None."""
         session = self._session(session_id)
         if session is None:
             return None, None, "Analyze a source first; edits apply to an analyzed session."
-        lines = [dict(line) for line in session.segments]
+        target_holder = [None]
         try:
-            target = change(lines)
-            pipeline.apply_same_language_rule(session, lines)
-            session = sessions.update_segments(self._runtime(), session.id, lines)
+            def mutate(latest: sessions.Session) -> None:
+                lines = [dict(line) for line in latest.segments]
+                target_holder[0] = change(lines)
+                pipeline.apply_same_language_rule(latest, lines)
+                latest.segments = lines
+
+            session = sessions.modify(session, mutate)
         except (H3Error, ValueError) as exc:
             return None, None, f"**Not saved:** {exc}"
+        target = target_holder[0]
         # Saving sorts the lines by time: follow the changed line to its new place.
         focus = presenters.board_focus(board) if target is None else _find_line(session.segments, target)
         return session, presenters.board_value(session, board, focus=focus), ""
@@ -468,6 +485,81 @@ class DubbingHandlers:
         return self._edit_lines(session_id, board, change,
                                 f"Combined {count} lines into {len(runs)}." if runs else "")
 
+    def split_line(self, session_id, board, *, translation_split: int | None = None,
+                   original_split: int | None = None):
+        """Split the focused line into two consecutive lines. Outputs: board, rows, status."""
+        focus = presenters.board_focus(board)
+
+        def _split_text(text: str, pos: int | None) -> tuple[str, str]:
+            raw = str(text or "")
+            if not raw.strip():
+                return "", ""
+            if isinstance(pos, int) and 0 < pos < len(raw):
+                left, right = raw[:pos].strip(), raw[pos:].strip()
+                if left and right:
+                    return left, right
+            stripped = raw.strip()
+            if len(stripped) < 2:
+                return stripped, ""
+            mid = len(stripped) // 2
+            best = None
+            best_dist = len(stripped)
+            for match in re.finditer(r"(?<=[.!?;,，。！？；、])\s*|\s+", stripped):
+                cut = match.end()
+                if 0 < cut < len(stripped) and stripped[:cut].strip() and stripped[cut:].strip():
+                    dist = abs(cut - mid)
+                    if dist < best_dist:
+                        best_dist, best = dist, cut
+            if best is None:
+                best = mid
+            return stripped[:best].strip(), stripped[best:].strip()
+
+        def change(lines):
+            _require_revision(board, lines)
+            if focus is None or not 0 <= focus < len(lines):
+                raise H3Error("Pick a line on the board first.")
+            line = lines[focus]
+            span = float(line["end"]) - float(line["start"])
+            if span < segment_tools.MIN_SEGMENT_SECONDS * 2 + 0.02:
+                raise H3Error("This line is too short to split further.")
+            src_a, src_b = _split_text(line.get("source", ""), original_split)
+            trn_a, trn_b = _split_text(line.get("translation", ""), translation_split)
+            if not src_b and not trn_b:
+                raise H3Error("Place the cursor inside the text or add more words before splitting.")
+            ref_a, ref_b = (trn_a, trn_b) if (trn_a and trn_b) else (src_a, src_b)
+            ratio = len(ref_a) / max(1, len(ref_a) + len(ref_b)) if (ref_a and ref_b) else 0.5
+            ratio = min(0.85, max(0.15, ratio))
+            cut = round(float(line["start"]) + span * ratio, 3)
+            cut = max(round(float(line["start"]) + segment_tools.MIN_SEGMENT_SECONDS, 3),
+                      min(round(float(line["end"]) - segment_tools.MIN_SEGMENT_SECONDS, 3), cut))
+            first = {
+                "start": line["start"], "end": cut, "speaker": line["speaker"],
+                "source": src_a or line.get("source", ""), "translation": trn_a, "dub": bool(line.get("dub", True)),
+            }
+            second = {
+                "start": cut, "end": line["end"], "speaker": line["speaker"],
+                "source": src_b or "…", "translation": trn_b, "dub": bool(line.get("dub", True)),
+            }
+            lines[focus:focus + 1] = [first, second]
+            return first
+
+        return self._edit_lines(session_id, board, change, "Split line into two.")
+
+    def restore_lines(self, session_id, board, snapshot_lines: list[dict]):
+        """Restore a saved line snapshot under revision check for Undo / Redo."""
+        if not isinstance(snapshot_lines, list) or not snapshot_lines:
+            raise H3Error("Nothing to restore.")
+
+        def change(lines):
+            _require_revision(board, lines)
+            normalized = segment_tools.normalize(snapshot_lines)
+            if not normalized:
+                raise H3Error("Snapshot has no valid lines.")
+            lines[:] = normalized
+            return None
+
+        return self._edit_lines(session_id, board, change, "")
+
     def save_lines(self, session_id, rows):
         """Save the table's rows as the session's lines (runs on every edit).
 
@@ -480,21 +572,40 @@ class DubbingHandlers:
             return gr.skip(), "Analyze a source first; edits apply to an analyzed session."
         rows = segment_tools.table_rows(rows)
         try:
-            lines = segment_tools.from_rows(rows)
             current = self._session(session_id)
-            if current is not None:
-                existing_enhanced = {
+            if current is None:
+                return gr.skip(), "Analyze a source first; edits apply to an analyzed session."
+            parsed_pairs: list[tuple[int | None, dict]] = []
+            for row in rows:
+                seg = segment_tools.row_segment(row)
+                if seg is not None:
+                    orig_num = row[0] if row and isinstance(row[0], int) and not isinstance(row[0], bool) else None
+                    parsed_pairs.append((orig_num - 1 if orig_num and orig_num >= 1 else None, seg))
+
+            def mutate(latest: sessions.Session) -> None:
+                prev_segs = latest.segments
+                existing_by_sig = {
                     (round(float(seg["start"]), 3), seg["speaker"], seg["source"], seg["translation"]): {
                         k: seg[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if seg.get(k)
                     }
-                    for seg in current.segments
+                    for seg in prev_segs
                 }
-                for line in lines:
-                    sig = (round(float(line["start"]), 3), line["speaker"], line["source"], line["translation"])
-                    if sig in existing_enhanced:
-                        line.update(existing_enhanced[sig])
-                pipeline.apply_same_language_rule(current, lines)
-            session = sessions.update_segments(self._runtime(), session_id, lines)
+                next_lines = []
+                for prev_idx, base_seg in parsed_pairs:
+                    item = dict(base_seg)
+                    sig = (round(float(item["start"]), 3), item["speaker"], item["source"], item["translation"])
+                    enh = existing_by_sig.get(sig)
+                    if enh is None and prev_idx is not None and 0 <= prev_idx < len(prev_segs):
+                        old = prev_segs[prev_idx]
+                        if old.get("translation") == item["translation"]:
+                            enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if old.get(k)}
+                    if enh:
+                        item.update(enh)
+                    next_lines.append(item)
+                pipeline.apply_same_language_rule(latest, next_lines)
+                latest.segments = next_lines
+
+            session = sessions.modify(current, mutate)
         except (H3Error, ValueError) as exc:
             return gr.skip(), f"**Not saved:** {exc}"
         saved = segment_tools.to_rows(session.segments)
@@ -744,8 +855,19 @@ class DubbingHandlers:
                 separator_model=separator_model, reuse=bool(reuse), cloud_only=not self.services.gpu)
             for update in self._cloud(lambda **kw: pipeline.prepare_speech(request, **kw), without_gpu=True):
                 if isinstance(update, Path):
-                    # Sessions are private: only this copy of the audio may be downloaded.
-                    copy = Path(tempfile.mkdtemp(prefix="h3-dub-speech-")) / f"{Path(chosen).stem}-speech.mp3"
+                    # Sessions are private: copy into a pruned workspace staging folder for download.
+                    prepared_root = sessions.sessions_dir(self._runtime()).parent / "dubbing-prepared"
+                    prepared_root.mkdir(parents=True, exist_ok=True)
+                    cutoff = time.time() - 86400
+                    for entry in prepared_root.iterdir():
+                        try:
+                            if entry.is_dir() and entry.stat().st_mtime < cutoff:
+                                shutil.rmtree(entry, ignore_errors=True)
+                        except OSError:
+                            continue
+                    slot = prepared_root / uuid.uuid4().hex
+                    slot.mkdir(parents=True, exist_ok=True)
+                    copy = slot / f"{Path(chosen).stem}-speech.mp3"
                     shutil.copy2(update, copy)
                     yield str(copy), "Attach this audio in the chat with the prompt."
                 else:
@@ -777,14 +899,16 @@ class DubbingHandlers:
     # -- Generation ---------------------------------------------------------
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
-                     background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3"):
+                     background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3",
+                     fallback_failed_takes=False):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
         return pipeline.DubRequest(
             session_id, voice_mode=voice_mode, preset=preset, timing=timing, parallel=int(parallel),
             max_speed=float(max_speed), speech_volume=float(speech_volume),
             background_volume=float(background_volume), keep_original_track=bool(keep_original),
-            regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or "drama3"))
+            regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or "drama3"),
+            fallback_failed_takes=bool(fallback_failed_takes))
 
     def _preview(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, *, fresh: bool,
                  tts_engine="drama3"):
@@ -837,14 +961,15 @@ class DubbingHandlers:
                                  fresh=True, tts_engine=tts_engine)
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
-                     keep_original, regenerate, word_timing=True, tts_engine="drama3"):
+                     keep_original, regenerate, word_timing=True, tts_engine="drama3", fallback_failed_takes=False):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,
                "Generating dub…", None,
                gr.update(interactive=False), None, "")
         try:
             request = self._dub_request(session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume,
-                                   background_volume, keep_original, regenerate, word_timing, tts_engine=tts_engine)
+                                   background_volume, keep_original, regenerate, word_timing, tts_engine=tts_engine,
+                                   fallback_failed_takes=fallback_failed_takes)
             for update in self._gpu(lambda **kw: pipeline.dub(request, **kw)):
                 if isinstance(update, pipeline.Dub):
                     video = str(update.video) if update.video else None

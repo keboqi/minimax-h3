@@ -131,6 +131,14 @@ class MossServer(SglangOmniServer):
     cuda_workers = 1  # one stage: the Whisper encoder and the decoder share a process
     memory_settings = "H3_MOSS_SGLANG_MEMORY_GIB"
 
+    def ensure_ready(self, free_gpu: Callable[[], None], progress: Callable[[str], None] = lambda _m: None,
+                     *, evict: bool = True) -> None:
+        with self._lock:
+            if self.running() and (self._active_requests > 0 or self._uncertain_request):
+                self.log_line(f"{self.label} still has an unfinished transcription; restarting before new analysis.")
+                self.stop()
+        super().ensure_ready(free_gpu, progress, evict=evict)
+
     def command(self) -> list[str]:
         settings = self.settings
         memory = gpu_memory()
@@ -263,11 +271,14 @@ def release_for_job(family: str) -> None:
 
 
 def release_all() -> None:
-    """Sleep an idle server (or stop it where sleep is unavailable)."""
+    """Sleep an idle server (or stop it where sleep is unavailable or a request is still out)."""
     with _SERVER_LOCK:
         server = _SERVER
     if server is not None and server.running():
-        server.release()
+        try:
+            server.release()
+        except H3Error:  # an interrupted analysis still waits on its reply; the new job gets the GPU
+            server.stop()
 
 
 def stop_all() -> None:

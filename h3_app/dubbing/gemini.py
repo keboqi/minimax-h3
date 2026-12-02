@@ -139,9 +139,15 @@ def _generate(session: gemini.Session, model: str, parts: list[dict], *, json_re
         timeout=1800,
         action="transcription",
     )
+    reason = gemini.empty_reply_reason(payload)
+    if reason == "MAX_TOKENS":
+        raise H3Error(
+            "Gemini reached its output token limit before finishing this clip. "
+            "Use MOSS, Nemotron, or Qwen3-ASR for long recordings, or turn off Translate now / tags."
+        )
     text = gemini.reply_text(payload)
     if not text:
-        raise H3Error(f"Gemini returned no text ({gemini.empty_reply_reason(payload)}).")
+        raise H3Error(f"Gemini returned no text ({reason}).")
     return text
 
 
@@ -249,19 +255,49 @@ def rewrite_prompt(texts: list[str], *, language: str = "", notes: str = "", sec
     )
 
 
+def _batch_with_bisect(
+    session: gemini.Session,
+    resolved_model: str,
+    texts: list[str],
+    seconds: list[float] | None,
+    build_prompt,
+    kind_label: str,
+) -> list[str]:
+    """Run one batch prompt; if Gemini merges or splits lines in a multi-line batch, bisect once/recursively."""
+    prompt = build_prompt(texts, seconds)
+    raw = _generate(session, resolved_model, [{"text": prompt}], json_reply=True)
+    try:
+        return segment_tools.parse_translation_reply(raw, len(texts))
+    except ValueError as exc:
+        if len(texts) >= 4 and "Expected " in str(exc):
+            mid = len(texts) // 2
+            sec_a = seconds[:mid] if seconds is not None and len(seconds) == len(texts) else None
+            sec_b = seconds[mid:] if seconds is not None and len(seconds) == len(texts) else None
+            return (
+                _batch_with_bisect(session, resolved_model, texts[:mid], sec_a, build_prompt, kind_label)
+                + _batch_with_bisect(session, resolved_model, texts[mid:], sec_b, build_prompt, kind_label)
+            )
+        raise H3Error(f"Gemini's {kind_label} could not be read: {exc}") from exc
+
+
 def rewrite(texts: list[str], *, model: str, api_key: str, language: str = "", notes: str = "",
             seconds: list[float] | None = None, style: str = "", shorten: bool = False,
             readings: bool = False) -> list[str]:
     """Rewrite lines in order as one request, so names and tone stay consistent."""
     key = gemini.api_key(api_key)
-    prompt = rewrite_prompt(texts, language=language, notes=notes, seconds=seconds, style=style, shorten=shorten,
-                            readings=readings)
+    resolved_model = _model(model)
     with gemini.Session(key) as session:
-        raw = _generate(session, _model(model), [{"text": prompt}], json_reply=True)
-    try:
-        return segment_tools.parse_translation_reply(raw, len(texts))
-    except ValueError as exc:
-        raise H3Error(f"Gemini's rewrite could not be read: {exc}") from exc
+        return _batch_with_bisect(
+            session,
+            resolved_model,
+            texts,
+            seconds,
+            lambda sub_t, sub_s: rewrite_prompt(
+                sub_t, language=language, notes=notes, seconds=sub_s,
+                style=style, shorten=shorten, readings=readings,
+            ),
+            "rewrite",
+        )
 
 
 def translate(texts: list[str], *, model: str, api_key: str, target_language: str,
@@ -269,11 +305,16 @@ def translate(texts: list[str], *, model: str, api_key: str, target_language: st
               style: str = "", shorten: bool = False, readings: bool = False) -> list[str]:
     """Translate lines in order as one request, so names and tone stay consistent."""
     key = gemini.api_key(api_key)
-    prompt = translation_prompt(texts, target_language=target_language, source_language=source_language,
-                                notes=notes, seconds=seconds, style=style, shorten=shorten, readings=readings)
+    resolved_model = _model(model)
     with gemini.Session(key) as session:
-        raw = _generate(session, _model(model), [{"text": prompt}], json_reply=True)
-    try:
-        return segment_tools.parse_translation_reply(raw, len(texts))
-    except ValueError as exc:
-        raise H3Error(f"Gemini's translation could not be read: {exc}") from exc
+        return _batch_with_bisect(
+            session,
+            resolved_model,
+            texts,
+            seconds,
+            lambda sub_t, sub_s: translation_prompt(
+                sub_t, target_language=target_language, source_language=source_language,
+                notes=notes, seconds=sub_s, style=style, shorten=shorten, readings=readings,
+            ),
+            "translation",
+        )

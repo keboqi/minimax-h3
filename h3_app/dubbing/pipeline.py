@@ -207,6 +207,8 @@ class DubRequest:
     # Time every subtitle word with Qwen3's aligner; unchanged lines reuse their takes and timing.
     word_timing: bool = True
     tts_engine: str = "drama3"
+    # When True, lines whose takes fail checks keep their original voice instead of aborting the dub.
+    fallback_failed_takes: bool = False
 
 
 @dataclass
@@ -336,6 +338,7 @@ def _stems(session: sessions.Session, model: str, donor: sessions.Session | None
     stems = {key: _to_pcm(Path(reply[key]), session.root / f"{key}.wav", action=f"Saving the {key} stem")
              for key in ("vocals", "backing")}
     shutil.rmtree(session.root / "stems", ignore_errors=True)  # converted copies replace the raw stems
+    shutil.rmtree(session.root / "references", ignore_errors=True)  # drop any pre-separation reference clips
     return stems
 
 
@@ -397,6 +400,7 @@ def finish_separation(session: sessions.Session, *, runtime, free_gpu, hf_token=
         return
     stems = yield from _stems(session, model, _earlier_stems(sessions.same_source(session), model),
                               runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
+    shutil.rmtree(session.root / "references", ignore_errors=True)
 
     def apply(latest: sessions.Session) -> None:
         for key, path in stems.items():
@@ -893,8 +897,9 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
                          if entry["voice"] != ORIGINAL_VOICE}
     saved_refs: dict[str, tuple[Path, str]] = {}
     nearby = voice_mode in (VOICE_NEAREST, VOICE_OVERLAP)
+    solo_clean = clean
     if nearby and clean is None:
-        clean = clean_lines(lines, speaker_activity(session))
+        clean = solo_clean = clean_lines(lines, speaker_activity(session))
     elif not nearby:
         clean = set()
     isolated = isolated or {}
@@ -927,7 +932,9 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
         else:
             speaker = segment["speaker"]
             if speaker not in speaker_refs:
-                best = speaker_reference(lines, speaker)
+                if solo_clean is None:
+                    solo_clean = clean_lines(lines, speaker_activity(session))
+                best = speaker_reference(lines, speaker, clean=solo_clean)
                 if best is None:
                     best = max(range(len(lines)), key=lambda i: lines[i]["end"] - lines[i]["start"]
                                if lines[i]["source"] else -1)
@@ -1003,14 +1010,18 @@ def _stretch(samples: np.ndarray, rate: int, tempo: float, cache: Path | None = 
 def match(samples: np.ndarray, rate: int, target: float,
           cache: Path | None = None) -> tuple[np.ndarray, float, str]:
     """Stretch a take to exactly ``target`` seconds, then pad or trim the last samples."""
+    from h3_app.audio.pcm import apply_edge_fade
+
     seconds = len(samples) / rate
     if target <= 0 or not len(samples):
         return samples, 1.0, ""
     tempo = seconds / target
     timed = _stretch(samples, rate, tempo, cache) if abs(seconds - target) > 0.03 else samples
     size = int(round(target * rate))
-    timed = timed[:size] if len(timed) >= size else np.concatenate(
-        [timed, np.zeros(size - len(timed), dtype=np.float32)])
+    if len(timed) > size:
+        timed = apply_edge_fade(timed[:size], rate, 0.005, head=False, tail=True)
+    elif len(timed) < size:
+        timed = np.concatenate([timed, np.zeros(size - len(timed), dtype=np.float32)])
     note = ""
     if tempo > TEMPO_WARNING[1]:
         note = f"sped up {tempo:.2f}x to match; a shorter translation would sound more natural"
@@ -1086,12 +1097,16 @@ def place_takes(planned: list[_Line], lines: list[dict], duration: float, reques
     layout = smart_layout(lines, natural, tightened, request.max_speed)
 
     def smart(line: _Line) -> Timed:
+        from h3_app.audio.pcm import apply_edge_fade
+
         placement = layout[line.index]
         samples = shortened[line.index] if placement.tighten else line.take
         if placement.tempo > 1.005:
             samples = _stretch(samples, RATE, placement.tempo, cache)
         # Never longer than planned, so the gap before the next line holds.
-        samples = samples[:int(round(placement.seconds * RATE))]
+        cap = int(round(placement.seconds * RATE))
+        if len(samples) > cap:
+            samples = apply_edge_fade(samples[:cap], RATE, 0.005, head=False, tail=True)
         note = smart_note(placement) if placement.squeezed else ""
         return Timed(samples, placement.start, placement.tempo, note, placement.room, placement.squeezed)
 
@@ -1372,11 +1387,13 @@ def _speech_track(session: sessions.Session, planned: list[_Line], request: DubR
         notes.append(f"the dub runs {(len(track) - source_length) / RATE:.1f}s past the end of the source")
     voiced = set(spoken)
     if session.path("vocals") is not None:
-        # Unticked or untranslated lines keep their original voice, as do lines Drama 3 could
-        # not voice. The caller rejects other failed translated takes before this mixing step.
+        from h3_app.audio.pcm import apply_edge_fade
+
+        # Unticked or untranslated lines keep their original voice, as do lines the TTS engine could
+        # not voice. Apply a 10 ms micro-fade at raw slice boundaries so vocal cuts never click.
         for first, last, speakers in kept_original(lines, voiced):
             start = int(round(first * RATE))
-            original = read_slice(session.path("vocals"), first, last)
+            original = apply_edge_fade(read_slice(session.path("vocals"), first, last), RATE, 0.010)
             # Overlapping speakers share these samples: only a single speaker's volume can apply.
             if len(speakers) == 1 and next(iter(speakers)) in gains:
                 original *= np.float32(gains[next(iter(speakers))])
@@ -1598,17 +1615,36 @@ def _player(session: sessions.Session, speech: Path, folder: Path, *, separated:
     """
     folder.mkdir(parents=True, exist_ok=True)
 
-    def encode(source: Path, name: str, gain: float) -> Path:
+    def encode(source: Path, name: str, gain: float, *, cache_stem: str = "") -> Path:
+        dest = folder / name
+        if cache_stem:
+            try:
+                st = source.stat()
+                cache_dir = session.root / "player_cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cached = cache_dir / f"{cache_stem}_{st.st_size}_{st.st_mtime_ns}_{gain:.3f}.mp3"
+                if cached.is_file() and cached.stat().st_size > 0:
+                    shutil.copy2(cached, dest)
+                    return dest
+                built = _ffmpeg(["-i", str(source), "-af", f"volume={gain:.3f}", *PLAYER_MP3],
+                                dest, action="Preparing the result player")
+                try:
+                    shutil.copy2(built, cached)
+                except OSError:
+                    pass
+                return built
+            except OSError:
+                pass
         return _ffmpeg(["-i", str(source), "-af", f"volume={gain:.3f}", *PLAYER_MP3],
-                       folder / name, action="Preparing the result player")
+                       dest, action="Preparing the result player")
 
     if separated:
         dub_track = encode(speech, "dub.mp3", speech_gain)
-        music = encode(session.path("backing"), "music.mp3", background_gain)
-        original = encode(session.path("vocals"), "original.mp3", 1.0)
+        music = encode(session.path("backing"), "music.mp3", background_gain, cache_stem="backing")
+        original = encode(session.path("vocals"), "original.mp3", 1.0, cache_stem="vocals")
     else:
         dub_track, music = mixed, None
-        original = encode(session.path("audio"), "original.mp3", 1.0)
+        original = encode(session.path("audio"), "original.mp3", 1.0, cache_stem="audio")
     shown = subtitle_lines(lines, spoken)
     cues = [{"start": line["start"], "end": line["end"], "shown_start": shown[index]["start"],
              "shown_end": shown[index]["end"],
@@ -1643,18 +1679,32 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         session, chosen, request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
     yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
 
-    # Lines Drama 3 cannot voice keep their original voice; any other failure stops the dub.
+    from h3_app.audio.tts import ENGINE_BREEZE_TTS2, normalize_speech_engine
+
+    resolved_tts = normalize_speech_engine(request.tts_engine)
+    engine_label = "Breeze-TTS-2" if resolved_tts == ENGINE_BREEZE_TTS2 else "Drama 3"
+    # Lines the TTS engine cannot voice keep their original voice; other failures stop the dub
+    # unless ``fallback_failed_takes`` was requested and at least one line succeeded.
     kept = [line for line in planned if line.note == KEPT_ORIGINAL]
     planned = [line for line in planned if line.note != KEPT_ORIGINAL]
     if not planned:
-        raise H3Error("Drama 3 could not voice any of the chosen lines: their references may be too short, "
-                      "or the Drama 3 server is failing (see its log). Pick a saved voice for these speakers "
+        raise H3Error(f"{engine_label} could not voice any of the chosen lines: their references may be too short, "
+                      f"or the {engine_label} server is failing (see its log). Pick a saved voice for these speakers "
                       "under Speakers, or try another Clone from.")
     failed = [line for line in planned if line.take is None or not len(line.take)]
     if failed:
-        reasons = "; ".join(f"line {line.index + 1}: {line.note or 'no translated audio returned'}" for line in failed[:20])
-        raise H3Error(f"Translated speech generation failed: {reasons}. "
-                      "Use Preview to generate a fresh take, or untick these lines to keep their original voice.")
+        good = [line for line in planned if line.take is not None and len(line.take)]
+        if request.fallback_failed_takes and good:
+            _record_take_problems(
+                session,
+                {line.index: (line.segment, line.note or "no translated audio returned") for line in failed},
+            )
+            kept.extend(failed)
+            planned = good
+        else:
+            reasons = "; ".join(f"line {line.index + 1}: {line.note or 'no translated audio returned'}" for line in failed[:20])
+            raise H3Error(f"Translated speech generation failed: {reasons}. "
+                          "Use Preview to generate a fresh take, or untick these lines to keep their original voice.")
     yield "Placing lines on the timeline"
     clips: dict[int, np.ndarray] = {}
     track, notes, spoken = _speech_track(session, planned, request, duration, clips, lines=lines)
@@ -1665,31 +1715,48 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         raise H3Error("Translated speech was not placed for line(s): "
                       + ", ".join(str(line.index + 1) for line in missing) + ". Dub was not saved; retry these lines.")
     if kept:
-        notes.insert(0, f"{len(kept)} line(s) kept their original voice because Drama 3 could not voice them: "
+        notes.insert(0, f"{len(kept)} line(s) kept their original voice because {engine_label} could not voice them: "
                      + ", ".join(str(line.index + 1) for line in kept[:20]) + ("…" if len(kept) > 20 else ""))
     _record_timing_problems(session, planned)
     overrun = max(0.0, len(track) / RATE - duration)
     speech = _write_wav(track, RATE, session.root / "speech.wav")
-    del track
     separated = session.path("backing") is not None
     background = session.path("backing") or session.path("audio")
     speech_gain = max(0.0, float(request.speech_volume)) / 100.0
     background_gain = max(0.0, float(request.background_volume)) / 100.0
-    if separated:
-        graph = (f"[1:a]volume={speech_gain:.3f},aformat=channel_layouts=stereo[sp];"
-                 f"[0:a]volume={background_gain:.3f}[bg];"
-                 "[bg][sp]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97[out]")
-    else:
-        # The background still holds the original voices: duck it under the dub.
-        graph = (f"[1:a]volume={speech_gain:.3f},aformat=channel_layouts=stereo,asplit=2[sp][key];"
-                 f"[0:a]volume={background_gain:.3f}[bg];"
-                 "[bg][key]sidechaincompress=threshold=0.02:ratio=12:attack=20:release=400[ducked];"
-                 "[ducked][sp]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97[out]")
     # Pronunciation notes (还{huan2}) are only for Drama 3: subtitles, word timing and the player show the words.
     lines = [{**line, "translation": strip_notes(line["translation"])} for line in lines]
     yield "Mixing the dub over the background"
-    mix = _ffmpeg(["-i", str(background), "-i", str(speech), "-filter_complex", graph, "-map", "[out]",
-                   "-ar", str(RATE), "-c:a", "pcm_s16le"], session.root / "mix.wav", action="Mixing the dub")
+    if separated:
+        del track
+        # -1.5 dBFS ceiling (0.841) leaves headroom for MP3/AAC inter-sample peaks.
+        graph = (f"[1:a]volume={speech_gain:.3f},aformat=channel_layouts=stereo[sp];"
+                 f"[0:a]volume={background_gain:.3f}[bg];"
+                 "[bg][sp]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.841:level=0[out]")
+        mix = _ffmpeg(["-i", str(background), "-i", str(speech), "-filter_complex", graph, "-map", "[out]",
+                       "-ar", str(RATE), "-c:a", "pcm_s16le"], session.root / "mix.wav", action="Mixing the dub")
+    else:
+        from h3_app.audio.pcm import as_stereo, limit_peaks, load_audio_file, speech_duck_gain
+
+        # The background still holds the original voices: duck it with a 350 ms hold so syllables
+        # and short breaths never pump, then lookahead-limit to -1.5 dBFS.
+        bg_stereo = load_audio_file(background, RATE, stereo=True)
+        sp_scaled = track * np.float32(speech_gain)
+        del track
+        total_len = max(len(bg_stereo), len(sp_scaled))
+        mix_stereo = np.zeros((total_len, 2), dtype=np.float32)
+        if len(bg_stereo):
+            duck_env = speech_duck_gain(sp_scaled, RATE, depth_db=12.0, hold=0.35)
+            bg_part = bg_stereo * np.float32(background_gain)
+            common = min(len(bg_part), len(duck_env))
+            if common:
+                bg_part[:common] *= duck_env[:common, None]
+            mix_stereo[:len(bg_part)] += bg_part
+        if len(sp_scaled):
+            mix_stereo[:len(sp_scaled)] += as_stereo(sp_scaled)
+        del sp_scaled
+        mix = _write_wav(limit_peaks(mix_stereo, RATE), RATE, session.root / "mix.wav")
+        del mix_stereo
 
     language = dub_language(session)
     label = dub_label(session)
@@ -1702,7 +1769,12 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         text = segment_tools.to_srt(shown, field_name)
         if text.strip():
             path = output_dir / f"{stem}.{re.sub(r'[^A-Za-z0-9]+', '', suffix).lower() or 'dub'}.srt"
-            path.write_text(text, encoding="utf-8")
+            tmp_srt = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp_srt.write_text(text, encoding="utf-8")
+                os.replace(tmp_srt, path)
+            finally:
+                tmp_srt.unlink(missing_ok=True)
             subtitles.append(path)
     audio_out = _ffmpeg(["-i", str(mix), *OUTPUT_MP3], output_dir / f"{stem}.mp3",
                         action="Encoding the dubbed audio")
@@ -1717,8 +1789,9 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         "background_volume": request.background_volume, "lines": len(lines), "dubbed_lines": len(planned),
         "sped_up_lines": sum(line.speed > 1.01 for line in planned), "session": session.id,
         "word_timing": bool(request.word_timing),
-        "drama3_backend": drama3_cfg.backend_label,
-        "drama3_model": drama3_cfg.active_model_key,
+        "tts_engine": resolved_tts,
+        "drama3_backend": "ComfyUI" if resolved_tts == ENGINE_BREEZE_TTS2 else drama3_cfg.backend_label,
+        "drama3_model": ENGINE_BREEZE_TTS2 if resolved_tts == ENGINE_BREEZE_TTS2 else drama3_cfg.active_model_key,
         "failed_lines": [{"line_number": line.index + 1, "reason": line.note} for line in kept],
         "speakers": speaker_settings(session),
     }
@@ -1773,18 +1846,27 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
     except OSError as exc:
         notes.insert(0, f"Dub saved, but its result player could not be saved for Media: {exc}.")
     try:
-        np.savez_compressed(folder / "alignment.npz", **{str(index): clip for index, clip in clips.items()})
-        alignment_data = {
-            "lines": lines, "spoken": spoken, "files": dict(session.data.get("files", {})),
-            # The player keeps the dub's label ("English · edited"); the aligner needs its language.
-            "language": language,
-        }
-        visual_speakers = (session.data.get("transcript") or {}).get("visual_speakers")
-        if visual_speakers:
-            alignment_data["visual_speakers"] = visual_speakers
-        (folder / "alignment.json").write_text(
-            json.dumps(alignment_data, ensure_ascii=False, default=str), encoding="utf-8"
-        )
+        tmp_align_dir = folder / f".tmp-align-{uuid.uuid4().hex[:8]}"
+        tmp_align_dir.mkdir(parents=True, exist_ok=True)
+        npz_tmp = tmp_align_dir / "alignment.npz"
+        json_tmp = tmp_align_dir / "alignment.json"
+        try:
+            np.savez_compressed(npz_tmp, **{str(index): clip for index, clip in clips.items()})
+            alignment_data = {
+                "lines": lines, "spoken": spoken, "files": dict(session.data.get("files", {})),
+                # The player keeps the dub's label ("English · edited"); the aligner needs its language.
+                "language": language,
+            }
+            visual_speakers = (session.data.get("transcript") or {}).get("visual_speakers")
+            if visual_speakers:
+                alignment_data["visual_speakers"] = visual_speakers
+            json_tmp.write_text(
+                json.dumps(alignment_data, ensure_ascii=False, default=str), encoding="utf-8"
+            )
+            os.replace(npz_tmp, folder / "alignment.npz")
+            os.replace(json_tmp, folder / "alignment.json")
+        finally:
+            shutil.rmtree(tmp_align_dir, ignore_errors=True)
     except OSError as exc:
         notes.insert(0, f"Dub saved, but word-alignment repair audio could not be saved: {exc}. "
                      "The repair button is unavailable for this result; generate a dub again after resolving storage.")
