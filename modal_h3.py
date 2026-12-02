@@ -903,7 +903,10 @@ def with_project_tailscale(image):
     if TAILSCALE_SECRET_NAME:
         return image.apt_install("curl", "ca-certificates").run_commands(
             "curl -fsSL https://tailscale.com/install.sh | sh",
-        ).env({"H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:prism-workshop")})
+        ).env({
+            "H3_MODAL_TAILSCALE_SECRET": TAILSCALE_SECRET_NAME,
+            "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:prism-workshop"),
+        })
     return image
 
 
