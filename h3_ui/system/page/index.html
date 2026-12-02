@@ -228,6 +228,17 @@
           <p class="muted small">Works with both Prism Studio and Prism Workshop URLs. Imports clips, cast, takes, and results.</p>
         </div>
 
+        <div id="tailscale-projects" class="stack-8" hidden>
+          <label class="stack small muted">
+            <span class="label-strong">Tailscale Workshop</span>
+            <span class="row tight">
+              <select id="tailscale-peer" class="field grow" disabled></select>
+              <button type="button" class="btn" id="tailscale-refresh">Discover</button>
+            </span>
+          </label>
+          <p id="tailscale-status" class="small muted" role="status"></p>
+        </div>
+
         <form id="remote-load-form" class="stack-8">
           <label class="stack small muted">
             <span class="label-strong">Remote Studio or Workshop URL</span>
@@ -277,12 +288,13 @@
               <div class="seg wrap" role="radiogroup" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
               <div class="callout soft small" id="storyboard-takes-note" hidden></div>
             </div>
-            <span class="small muted label-strong">If a project already exists locally</span>
+            <span class="small muted label-strong">If a project already exists at the destination</span>
             <div class="seg wrap" role="radiogroup" aria-label="Conflict policy" id="remote-conflict"></div>
             <div class="callout warn" id="overwrite-warning" role="alert" hidden>
               Incremental sync: only changed or new files are downloaded; unchanged local clips, stems, cast, takes, and results are reused in place.
             </div>
             <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select projects to import</button>
+            <button type="button" class="btn full" id="remote-push-btn" hidden disabled>Push selected local projects</button>
           </div>
 
           <div id="remote-progress" class="callout soft small" role="status" hidden></div>

@@ -363,10 +363,11 @@
 
   const renderBatchControls = (visible) => {
     const selectedCount = app.localSelected.size;
+    $("remote-push-btn").disabled = app.remoteLoading || Boolean(app.runs.import?.active) || !selectedCount;
     const allVisibleSelected = visible.length > 0 && visible.every((item) => app.localSelected.has(projectKey(item)));
     $("local-selection-banner").textContent = selectedCount
-      ? `${selectedCount} project(s) selected. History takes will be removed; only takes currently in use stay.`
-      : "Select projects to batch clear history takes (only keeps the take in use).";
+      ? `${selectedCount} project(s) selected.`
+      : "Select local projects to push or clear history takes.";
     const selectAllBtn = $("local-select-all");
     selectAllBtn.textContent = allVisibleSelected ? "Unselect visible" : "Select visible";
     selectAllBtn.disabled = !visible.length || app.localClearing;
@@ -665,18 +666,25 @@
         onclick: () => { app.conflict = mode; renderRemoteImport(); queueFit(); },
       }, label)));
 
-    $("overwrite-warning").hidden = app.conflict !== "overwrite";
+    const overwriteWarning = $("overwrite-warning");
+    overwriteWarning.hidden = app.conflict !== "overwrite";
+    overwriteWarning.textContent = app.tailscalePeer
+      ? "Pull reuses unchanged files where possible. Push uploads a full archive and replaces the matching project on Workshop."
+      : "Incremental sync downloads changed or new files and reuses unchanged local media.";
 
     const importRun = app.runs.import;
     const importing = Boolean(importRun?.active);
     const count = app.remoteSelected.size;
     const importBtn = $("remote-import-btn");
-    importBtn.disabled = importing || count === 0;
+    const pushBtn = $("remote-push-btn");
+    pushBtn.hidden = !app.tailscalePeer;
+    pushBtn.disabled = app.remoteLoading || importing || !app.localSelected.size;
+    importBtn.disabled = app.remoteLoading || importing || count === 0;
     importBtn.textContent = importing
       ? "Importing selected projects…"
       : count === 0
         ? "Select projects to import"
-        : `Import ${count} selected project${count === 1 ? "" : "s"}`;
+        : `${app.tailscalePeer ? "Pull" : "Import"} ${count} selected project${count === 1 ? "" : "s"}`;
 
     const prog = $("remote-progress");
     const progText = importRun?.active ? importRun.status : importRun?.error;
@@ -791,7 +799,57 @@
     for (const id of ["runtime", "projects", "models", "maintenance"]) {
       $(`panel-${id}`).hidden = id !== tabId;
     }
+    if (tabId === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
     queueFit();
+  };
+
+  const loadTransferProjects = async (payload, peer = null) => {
+    if (app.remoteLoading) return;
+    app.remoteLoading = true;
+    renderRemoteImport();
+    try {
+      const data = await post("/projects/remote", payload);
+      app.tailscalePeer = peer;
+      app.remoteLoadedUrl = peer || payload.url;
+      app.remoteServerApp = peer ? `${$("tailscale-peer").selectedOptions[0]?.textContent || "Workshop"} (Tailscale)`
+        : data.app || "remote server";
+      app.remoteProjects = data.projects || [];
+      app.remoteKind = "all";
+      app.remoteSelected = new Set();
+      app.importResults = null;
+      toast(`Loaded ${app.remoteProjects.length} project(s) from ${app.remoteServerApp}.`);
+    } finally {
+      $("tailscale-peer").value = app.tailscalePeer || "";
+      app.remoteLoading = false;
+      renderRemoteImport();
+      queueFit();
+    }
+  };
+
+  const discoverWorkshop = async () => {
+    app.tailscaleDiscovered = true;
+    const select = $("tailscale-peer");
+    const status = $("tailscale-status");
+    $("tailscale-refresh").disabled = true;
+    select.disabled = true;
+    status.textContent = "Looking for Workshop on Tailscale…";
+    try {
+      const {peers} = await request("GET", "/projects/tailscale");
+      select.replaceChildren(h("option", {value: "", text: "Select a Workshop"}),
+        ...peers.map((peer) => h("option", {value: peer.id, text: peer.name})));
+      select.disabled = !peers.length;
+      select.value = app.tailscalePeer || "";
+      status.textContent = peers.length ? "" : "No tagged Workshop is online.";
+      if (peers.length === 1 && !app.remoteLoadedUrl) {
+        select.value = peers[0].id;
+        await loadTransferProjects({peer_id: select.value}, select.value);
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      $("tailscale-refresh").disabled = false;
+      queueFit();
+    }
   };
 
   // Actions & run polling -------------------------------------------------------
@@ -907,6 +965,15 @@
 
     if (needsRefresh) {
       app.projects = await request("GET", "/projects");
+      if (app.tailscalePeer && imp.message?.startsWith("Push finished")) {
+        try {
+          const data = await post("/projects/remote", {peer_id: app.tailscalePeer});
+          app.remoteProjects = data.projects || [];
+          app.remoteSelected = new Set();
+        } catch (error) {
+          $("tailscale-status").textContent = error.message;
+        }
+      }
     }
     renderAll();
 
@@ -1067,20 +1134,23 @@
     $("remote-load-form").addEventListener("submit", guard(async (event) => {
       event.preventDefault();
       const url = $("remote-url").value.trim();
-      const data = await post("/projects/remote", {
+      await loadTransferProjects({
         url,
         modal_key: $("modal-key").value,
         modal_secret: $("modal-secret").value,
       });
-      app.remoteLoadedUrl = url;
-      app.remoteServerApp = data.app || "remote server";
-      app.remoteProjects = data.projects || [];
-      app.remoteKind = "all";
-      app.remoteSelected = new Set();
-      app.importResults = null;
-      renderRemoteImport();
-      queueFit();
-      toast(`Loaded ${app.remoteProjects.length} project(s) from ${app.remoteServerApp}.`);
+    }));
+
+    $("tailscale-refresh").addEventListener("click", discoverWorkshop);
+    $("tailscale-peer").addEventListener("change", guard(async (event) => {
+      const peer = event.target.value;
+      if (peer) await loadTransferProjects({peer_id: peer}, peer);
+      else if (app.tailscalePeer) {
+        app.tailscalePeer = null;
+        app.remoteLoadedUrl = "";
+        renderRemoteImport();
+        queueFit();
+      }
     }));
 
     $("remote-select-all").addEventListener("click", () => {
@@ -1101,12 +1171,24 @@
         .map((rp) => ({kind: rp.kind, id: rp.id, name: rp.name || ""}));
       app.importResults = null;
       await takeRuns((await post("/projects/import", {
-        url: app.remoteLoadedUrl,
+        url: app.tailscalePeer ? "" : app.remoteLoadedUrl,
+        peer_id: app.tailscalePeer,
         items,
         conflict: app.conflict,
         storyboard_takes: app.storyboardTakes,
         modal_key: $("modal-key").value,
         modal_secret: $("modal-secret").value,
+      })).runs);
+    }));
+
+    $("remote-push-btn").addEventListener("click", guard(async () => {
+      const items = app.projects.projects.filter((item) => app.localSelected.has(projectKey(item)));
+      if (!items.length || !app.tailscalePeer) return;
+      if (app.conflict === "overwrite" && !window.confirm(`Overwrite matching projects on ${app.remoteServerApp}?`)) return;
+      app.importResults = null;
+      await takeRuns((await post("/projects/import", {
+        peer_id: app.tailscalePeer, direction: "push", items,
+        conflict: app.conflict, storyboard_takes: app.storyboardTakes,
       })).runs);
     }));
 
@@ -1201,6 +1283,8 @@
       app.projects = boot.projects;
       app.models = boot.models;
       app.engines = boot.engines;
+      app.tailscaleEnabled = Boolean(boot.tailscale_projects);
+      $("tailscale-projects").hidden = !app.tailscaleEnabled;
       app.booted = true;
       bind();
       switchTab("runtime");

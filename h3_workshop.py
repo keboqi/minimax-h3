@@ -389,13 +389,17 @@ class ModelManager:
 TITLE = "Prism Workshop"
 
 
-def build_ui(manager: ModelManager | None, media=None):
+def build_ui(manager: ModelManager | None, media=None, *, commit_workspace_import: bool = True):
     """Full Prism Studio UI on CPU, plus the Models tab when ``manager`` is given."""
     from h3_ui import application as studio_app
 
     runtime, store = media if media is not None else (None, None)
     build_models = (lambda ui: _build_models(ui, manager)) if manager is not None else None
-    on_import = manager.volume.commit if manager is not None and manager.volume is not None else None
+    on_import = (
+        manager.volume.commit
+        if commit_workspace_import and manager is not None and manager.volume is not None
+        else None
+    )
     ui = studio_app.build_ui(
         runtime=runtime, store=store, build_models=build_models, on_workspace_import=on_import,
     )
@@ -602,9 +606,26 @@ def link_studio_media(runtime) -> None:
         alias.symlink_to(shared, target_is_directory=True)
 
 
-def serve(data: Path, volume, *, port: int, script_dir: Path) -> None:
+def _start_private_project_transfer(runtime, store, on_imported=None):
+    if not (os.getenv("tailscale_persistent") or os.getenv("TAILSCALE_PERSISTENT")):
+        return
+
+    from fastapi import FastAPI
+    from h3_app.project_transfer.tailscale import start_workshop
+    from h3_ui.project_transfer import install_project_transfer_routes
+
+    private_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    install_project_transfer_routes(
+        private_app, store=store, runtime_config=lambda: runtime,
+        on_imported=on_imported, private_workshop=True,
+    )
+    start_workshop(private_app, store.database.parent / "tailscale-workshop.state", on_ready=on_imported)
+
+
+def serve(data: Path, volume, *, port: int, script_dir: Path, workspace_data: Path | None = None) -> None:
     """Serve the full CPU Studio UI and model manager on the shared Modal volume, without ComfyUI."""
     import threading
+    from dataclasses import replace
 
     from h3_app.workspace_store import WorkspaceStore
     from h3_ui.media_console import media_runtime
@@ -612,14 +633,28 @@ def serve(data: Path, volume, *, port: int, script_dir: Path) -> None:
     os.environ["H3_CPU_ONLY"] = "1"
     manager = ModelManager(data, volume)
     runtime = media_runtime(data, script_dir)
+    if workspace_data is not None:
+        workspace_data = workspace_data.resolve()
+        if workspace_data.is_relative_to(Path(data).resolve()) or Path(data).resolve().is_relative_to(workspace_data):
+            raise ValueError("The local Workshop workspace must be separate from the deployment volume.")
+        runtime = replace(
+            runtime,
+            input_root=workspace_data / "input",
+            output_root=workspace_data / "output",
+            outputs_dir=workspace_data / "output",
+        )
+        os.environ["GRADIO_OUTPUT_DIR"] = str(runtime.outputs_dir)
+        os.environ["H3_WORKSPACE_DIR"] = str(workspace_data / "h3-workspace")
+        os.environ.pop("H3_MODAL_COMMIT_VOLUME", None)
     for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
         folder.mkdir(parents=True, exist_ok=True)
     link_studio_media(runtime)
-    # Same state directory as the GPU endpoint's H3_WORKSPACE_DIR.
-    store = WorkspaceStore(Path(data) / "h3-workspace")
-    ui = build_ui(manager, (runtime, store))
+    store = WorkspaceStore((workspace_data or Path(data)) / "h3-workspace")
+    ui = build_ui(manager, (runtime, store), commit_workspace_import=workspace_data is None)
     volume.commit()
-    server = _server(ui, runtime, host="0.0.0.0", port=port, volume=volume)
+    if workspace_data is None:
+        _start_private_project_transfer(runtime, store, volume.commit)
+    server = _server(ui, runtime, host="0.0.0.0", port=port, volume=volume if workspace_data is None else None)
     threading.Thread(target=server.run, name="workshop", daemon=True).start()
 
 
@@ -644,7 +679,9 @@ def main() -> None:
         runtime = RuntimeConfig.from_environment(script_dir)
         for folder in (runtime.input_dir, runtime.output_dir, runtime.outputs_dir):
             folder.mkdir(parents=True, exist_ok=True)
-        ui = build_ui(None, (runtime, default_store(runtime.outputs_dir)))
+        store = default_store(runtime.outputs_dir)
+        ui = build_ui(None, (runtime, store))
+        _start_private_project_transfer(runtime, store)
         port = int(os.getenv("GRADIO_SERVER_PORT", "7860"))
         server = _server(ui, runtime, host=os.getenv("GRADIO_SERVER_NAME", "0.0.0.0"), port=port)
         cloudflare_enabled, share_enabled = public_url_settings()

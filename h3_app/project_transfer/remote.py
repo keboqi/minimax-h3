@@ -44,7 +44,8 @@ from .constants import (
     normalize_server_url,
     normalize_storyboard_takes,
 )
-from .service import import_project_archive
+from .service import export_project_archive, import_project_archive
+from .tailscale import http_client_options
 
 def _translate_http_error(response: httpx.Response, base_url: str) -> H3Error:
     detail = ""
@@ -79,12 +80,13 @@ def _retry_sleep_seconds(attempt: int, response: httpx.Response | None = None) -
 
 
 def fetch_remote_projects(
-    base_url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0
+    base_url: str, *, headers: dict[str, str] | None = None, timeout: float = 30.0,
+    proxy: str | None = None,
 ) -> dict[str, Any]:
     """Query a remote Prism Studio or Workshop server for its exportable projects."""
     normalized = normalize_server_url(base_url)
     response: httpx.Response | None = None
-    with httpx.Client(follow_redirects=True, timeout=timeout) as client:
+    with httpx.Client(timeout=timeout, **http_client_options(proxy)) as client:
         for attempt in range(_HTTP_MAX_ATTEMPTS):
             try:
                 response = client.get(f"{normalized}/api/projects/transfer/list", headers=headers or {})
@@ -107,6 +109,55 @@ def fetch_remote_projects(
     if not isinstance(data, dict) or not isinstance(data.get("projects"), list):
         raise H3Error("Remote server returned an unexpected project list format.")
     return data
+
+
+def push_remote_projects(
+    base_url: str, selections: Sequence, *, store, runtime, conflict: str,
+    storyboard_takes: str, proxy: str, progress: Callable[[str], None],
+) -> list[dict[str, Any]]:
+    """Send full archives to a private Workshop and report each acknowledged save."""
+    results = []
+    timeout = httpx.Timeout(60, connect=10, read=600)
+    with (
+        TemporaryDirectory(prefix="h3-project-push-") as directory,
+        httpx.Client(timeout=timeout, **http_client_options(proxy)) as client,
+    ):
+        archive = Path(directory) / "project.zip"
+        for selection in selections:
+            kind, project_id, name = _normalize_selection_item(selection)
+            display = name or project_id
+            try:
+                progress(f"Preparing {display}…")
+                export_project_archive(
+                    kind, project_id, archive, store=store, runtime=runtime,
+                    storyboard_takes=storyboard_takes,
+                )
+                progress(f"Uploading {display} to Workshop…")
+
+                def chunks():
+                    with archive.open("rb") as handle:
+                        while chunk := handle.read(_IO_CHUNK_BYTES):
+                            yield chunk
+
+                response = client.put(
+                    f"{base_url}/api/projects/transfer/upload", params={"conflict": conflict},
+                    headers={"Content-Type": "application/zip", "Content-Length": str(archive.stat().st_size)},
+                    content=chunks(),
+                )
+                if not response.is_success:
+                    raise _translate_http_error(response, base_url)
+                result = response.json()
+                if not isinstance(result, dict) or not result.get("message"):
+                    raise H3Error("Workshop did not confirm the save.")
+                results.append(result)
+            except (H3Error, OSError, ValueError, httpx.RequestError) as exc:
+                results.append({
+                    "kind": kind, "source_id": project_id, "source_name": display,
+                    "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
+                })
+            finally:
+                archive.unlink(missing_ok=True)
+    return results
 
 
 def _normalize_selection_item(raw: Any) -> tuple[str, str, str | None]:
@@ -166,24 +217,35 @@ def _download_archive_tail(
 
     def fetch(first: int, last: int) -> None:
         nonlocal done
-        range_headers = {**headers, "Range": f"bytes={first}-{last}", "If-Range": etag}
-        with client.stream(method, url, params=params, json=json_body, headers=range_headers) as response:
-            if (response.status_code != 206 or response.headers.get("etag") != etag
-                    or response.headers.get("content-range") != f"bytes {first}-{last}/{total}"
-                    or response.headers.get("content-encoding", "identity") != "identity"):
-                raise ValueError("Remote archive range changed or is unavailable")
-            with archive_path.open("r+b") as handle:
-                handle.seek(first)
-                for chunk in response.iter_bytes(chunk_size=256 << 10):
-                    if handle.tell() + len(chunk) > last + 1:
-                        raise ValueError("Oversized archive range")
-                    handle.write(chunk)
-                    if on_bytes:
-                        with lock:
-                            done += len(chunk)
-                            on_bytes(done, total)
-                if handle.tell() != last + 1:
-                    raise ValueError("Incomplete archive range")
+        with archive_path.open("r+b") as handle:
+            handle.seek(first)
+            for attempt in range(_HTTP_MAX_ATTEMPTS):
+                offset = handle.tell()
+                range_headers = {**headers, "Range": f"bytes={offset}-{last}", "If-Range": etag}
+                response = None
+                try:
+                    with client.stream(method, url, params=params, json=json_body, headers=range_headers) as response:
+                        if response.status_code not in _TRANSIENT_HTTP_STATUSES:
+                            if (response.status_code != 206 or response.headers.get("etag") != etag
+                                    or response.headers.get("content-range") != f"bytes {offset}-{last}/{total}"
+                                    or response.headers.get("content-encoding", "identity") != "identity"):
+                                raise ValueError("Remote archive range changed or is unavailable")
+                            for chunk in response.iter_bytes(chunk_size=256 << 10):
+                                if handle.tell() + len(chunk) > last + 1:
+                                    raise ValueError("Oversized archive range")
+                                handle.write(chunk)
+                                if on_bytes:
+                                    with lock:
+                                        done += len(chunk)
+                                        on_bytes(done, total)
+                except httpx.RequestError:
+                    if attempt + 1 == _HTTP_MAX_ATTEMPTS:
+                        raise
+                if handle.tell() == last + 1:
+                    return
+                if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                    time.sleep(_pkg._retry_sleep_seconds(attempt, response))
+            raise ValueError("Incomplete archive range")
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-archive-range") as pool:
         futures = [pool.submit(fetch, first, min(first + span, total) - 1)
@@ -436,6 +498,7 @@ def import_remote_projects(
     on_imported: Callable[[], None] | None = None,
     timeout: float = 300.0,
     storyboard_takes: str = "all",
+    proxy: str | None = None,
 ) -> list[dict[str, Any]]:
     """Download and import selected projects from a remote Prism Studio or Workshop URL."""
     if conflict not in CONFLICT_MODES:
@@ -495,7 +558,7 @@ def import_remote_projects(
     try:
         with (
             TemporaryDirectory(prefix="h3-project-import-") as tmp_dir,
-            httpx.Client(follow_redirects=True, timeout=http_timeout, limits=http_limits) as client,
+            httpx.Client(timeout=http_timeout, limits=http_limits, **http_client_options(proxy)) as client,
             ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-transfer-dl") as pool,
         ):
             tmp_root = Path(tmp_dir)

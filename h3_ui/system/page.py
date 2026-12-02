@@ -47,6 +47,8 @@ from h3_app.project_transfer import (
     rename_local_project,
 )
 from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
+from h3_app.project_transfer import tailscale
+from h3_app.project_transfer.remote import push_remote_projects
 
 from ..page_fields import plain
 from ..page_routes import install_static_page, owner_of
@@ -614,6 +616,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "engines": pages.engines(),
                 "runs": run_payloads(owner),
                 "cpu_only": is_cpu_only(),
+                "tailscale_projects": tailscale.client_enabled(),
             }
 
     @app.get(f"{API}/backend", include_in_schema=False)
@@ -759,11 +762,24 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         if not isinstance(body, dict):
             raise H3Error("Invalid remote server request.")
         _owner(request)
+        if peer_id := str(body.get("peer_id") or ""):
+            peer, proxy = tailscale.peer_target(peer_id)
+            data = fetch_remote_projects(peer.url, proxy=proxy, timeout=8)
+            if data.get("private_workshop") is not True:
+                raise H3Error("This Tailscale peer is not serving private Workshop project transfers.")
+            return data
         return pages.remote_projects(
             str(body.get("url") or ""),
             str(body.get("modal_key") or ""),
             str(body.get("modal_secret") or ""),
         )
+
+    @app.get(f"{API}/projects/tailscale", include_in_schema=False)
+    @guarded
+    def project_tailscale(request: Request):
+        _owner(request)
+        peers = tailscale.client().peers() if tailscale.client_enabled() else []
+        return {"peers": [{"id": peer.id, "name": peer.name} for peer in peers]}
 
     @app.post(f"{API}/projects/import", include_in_schema=False)
     @guarded
@@ -772,6 +788,10 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             raise H3Error("Invalid import request.")
         owner = _owner(request)
         url = str(body.get("url") or "")
+        peer_id = str(body.get("peer_id") or "")
+        direction = str(body.get("direction") or "pull")
+        if direction not in {"pull", "push"} or (direction == "push" and not peer_id):
+            raise H3Error("Select a Tailscale Workshop to push projects.")
         raw_items = body.get("items")
         if not isinstance(raw_items, list) or not raw_items:
             raise H3Error("Select at least one project to import.")
@@ -790,26 +810,34 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         headers = build_auth_headers(
             str(body.get("modal_key") or ""),
             str(body.get("modal_secret") or ""),
-        )
+        ) if not peer_id else {}
 
         def work(run: SystemRun):
             def on_progress(_fraction: float, desc: str) -> None:
                 run.status = str(desc or "Importing projects…")
                 run.revision += 1
 
-            results = import_remote_projects(
-                url,
-                selections,
-                store=pages.services.store,
-                runtime=pages.services.runtime_config(),
-                conflict=conflict,
-                headers=headers,
-                progress=on_progress,
-                owner=owner,
-                on_imported=pages.services.on_changed,
-                storyboard_takes=storyboard_takes,
-            )
+            target = url
+            transport = {}
+            if peer_id:
+                peer, proxy = tailscale.peer_target(peer_id)
+                target = peer.url
+                transport["proxy"] = proxy
+            if direction == "push":
+                results = push_remote_projects(
+                    target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
+                    conflict=conflict, storyboard_takes=storyboard_takes,
+                    proxy=transport["proxy"], progress=lambda status: on_progress(0, status),
+                )
+            else:
+                results = import_remote_projects(
+                    target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
+                    conflict=conflict, headers=headers, progress=on_progress, owner=owner,
+                    on_imported=pages.services.on_changed, storyboard_takes=storyboard_takes, **transport,
+                )
             summary = _format_import_summary(results)
+            if direction == "push":
+                summary = summary.replace("Import finished", "Push finished", 1)
             run.results = results
             run.message = summary
             run.status = summary

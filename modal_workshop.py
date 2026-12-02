@@ -38,6 +38,9 @@ LABEL = os.getenv("H3_MODAL_WORKSHOP_LABEL", "workshop-cpu")
 SCALEDOWN_WINDOW = int(os.getenv("H3_MODAL_SCALEDOWN_WINDOW", "300"))
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret").strip()
+TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
+PERSISTENT_WORKSHOP = os.getenv("H3_MODAL_TAILSCALE_PERSISTENT", "0") == "1"
+LOCAL_WORKSPACE = os.getenv("H3_MODAL_WORKSHOP_LOCAL", "0") == "1"
 
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
 _LOCAL_FILES = (
@@ -68,10 +71,16 @@ image = (
     # ffmpeg/ffprobe: Remake source probing/frame extraction, Storyboard clips/joining, and video posters.
     .apt_install("ffmpeg")
 )
+if TAILSCALE_SECRET_NAME:
+    image = image.apt_install("curl", "ca-certificates").run_commands(
+        "curl -fsSL https://tailscale.com/install.sh | sh",
+    ).env({"H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:prism-workshop")})
 if IS_LOCAL:
     from h3_workshop_requirements import WORKSHOP_MINIMAL_REQUIREMENTS
 
     image = image.uv_pip_install(*WORKSHOP_MINIMAL_REQUIREMENTS)
+    if LOCAL_WORKSPACE:
+        image = image.env({"H3_MODAL_WORKSHOP_LOCAL": "1"})
     for filename in _LOCAL_FILES:
         image = image.add_local_file(
             LOCAL / filename,
@@ -89,17 +98,21 @@ if IS_LOCAL:
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
 app = modal.App(APP, image=image)
 secrets = [modal.Secret.from_name(HF_SECRET_NAME)] if HF_SECRET_NAME else []
+if TAILSCALE_SECRET_NAME:
+    secrets.append(modal.Secret.from_name(TAILSCALE_SECRET_NAME))
 
 
-def layout() -> None:
+def layout(workspace_data: Path | None = None) -> None:
     """Create shared volume directories and ComfyUI path aliases for saved projects."""
-    for path in (MODELS, INPUT, OUTPUT, LOGS):
+    input_dir = workspace_data / "input" if workspace_data is not None else INPUT
+    output_dir = workspace_data / "output" if workspace_data is not None else OUTPUT
+    for path in (MODELS, input_dir, output_dir, LOGS):
         Path(path).mkdir(parents=True, exist_ok=True)
 
     for destination, source in (
         (COMFY / "models", MODELS),
-        (COMFY / "input", INPUT),
-        (COMFY / "output", OUTPUT),
+        (COMFY / "input", input_dir),
+        (COMFY / "output", output_dir),
     ):
         dest = Path(destination)
         src = Path(source)
@@ -114,11 +127,11 @@ def layout() -> None:
         dest.symlink_to(src, target_is_directory=True)
 
 
-def prepare_runtime_models() -> None:
+def prepare_runtime_models(workspace_data: Path | None = None) -> None:
     """Ensure shared volume layout and model config exist before serving Workshop."""
     from h3_models import build_model_config, write_json_atomic
 
-    layout()
+    layout(workspace_data)
     write_json_atomic(Path(CONFIG), build_model_config(Path(MANIFEST).name))
     volume.commit()
 
@@ -155,6 +168,7 @@ def cpu_studio_env() -> dict[str, str]:
     secrets=secrets,
     max_containers=1,
     scaledown_window=SCALEDOWN_WINDOW,
+    **({"min_containers": 1} if PERSISTENT_WORKSHOP else {}),
 )
 @modal.concurrent(max_inputs=100)
 @modal.web_server(
@@ -166,6 +180,16 @@ def cpu_studio_env() -> dict[str, str]:
 def workshop():
     from h3_workshop import serve
 
-    prepare_runtime_models()
     os.environ.update(cpu_studio_env())
+    if LOCAL_WORKSPACE:
+        from tempfile import mkdtemp
+
+        workspace_data = Path(mkdtemp(prefix="prism-workshop-"))
+        prepare_runtime_models(workspace_data)
+        serve(
+            Path(DATA), volume, port=UI_PORT, script_dir=Path(ROOT),
+            workspace_data=workspace_data,
+        )
+        return
+    prepare_runtime_models()
     serve(Path(DATA), volume, port=UI_PORT, script_dir=Path(ROOT))

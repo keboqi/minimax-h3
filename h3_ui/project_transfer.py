@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -18,6 +19,7 @@ from typing import Any, Callable, Iterable
 import gradio as gr
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from h3_app.errors import H3Error
 from h3_app.project_transfer import (
@@ -38,6 +40,7 @@ from h3_app.project_transfer import (
     fetch_remote_projects,
     format_import_summary_headline,
     import_remote_projects,
+    import_project_archive,
     list_local_projects,
     normalize_storyboard_takes,
     parse_clear_takes_request,
@@ -368,6 +371,7 @@ def install_project_transfer_routes(
     store,
     runtime_config: Callable[[], Any],
     on_imported: Callable[[], None] | None = None,
+    private_workshop: bool = False,
 ) -> None:
     """Mount `/api/projects/transfer/{list,export,delta,import}` on Studio or Workshop."""
 
@@ -379,6 +383,7 @@ def install_project_transfer_routes(
             "incremental": True,
             "storyboard_takes_modes": list(STORYBOARD_TAKES_MODES),
             "projects": list_local_projects(store, runtime_config()),
+            **({"private_workshop": True} if private_workshop else {}),
         }
 
     @app.get("/api/projects/transfer/export", include_in_schema=False)
@@ -457,6 +462,40 @@ def install_project_transfer_routes(
             return JSONResponse(payload, headers={TRANSFER_HEADER: "1"})
         assert isinstance(payload, Path)
         return _EXPORT_CACHE.response(payload, _archive_filename(kind, project_id))
+
+    if private_workshop:
+        upload_lock = threading.Lock()
+
+        @app.put("/api/projects/transfer/upload", include_in_schema=False)
+        async def transfer_upload(request: Request, conflict: str = "rename"):
+            if conflict not in CONFLICT_MODES:
+                raise HTTPException(status_code=400, detail="Invalid conflict policy.")
+            if request.headers.get("content-type") != "application/zip":
+                raise HTTPException(status_code=415, detail="Expected a project ZIP archive.")
+            if not upload_lock.acquire(blocking=False):
+                raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
+            try:
+                with tempfile.TemporaryDirectory(prefix="h3-workshop-upload-") as directory:
+                    archive = Path(directory) / "project.zip"
+                    size = 0
+                    with archive.open("wb") as handle:
+                        async for chunk in request.stream():
+                            size += len(chunk)
+                            if size > 20 << 30:
+                                raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
+                            await run_in_threadpool(handle.write, chunk)
+                    result = await run_in_threadpool(
+                        import_project_archive, archive, store=store, runtime=runtime_config(), conflict=conflict,
+                    )
+                    if on_imported is not None:
+                        await run_in_threadpool(on_imported)
+                    return result
+            except (H3Error, ValueError, zipfile.BadZipFile) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                upload_lock.release()
+
+        return
 
     @app.post("/api/projects/transfer/import", include_in_schema=False)
     def transfer_import(request: Request, body: dict = Body(...)):

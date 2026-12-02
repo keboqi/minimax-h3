@@ -77,6 +77,59 @@ def _make_workspace(root: Path) -> tuple[RuntimeConfig, WorkspaceStore]:
     return runtime, store
 
 
+def test_private_workshop_push_and_export(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from h3_app.project_transfer import remote
+
+    src_runtime, src_store = _make_workspace(tmp_path / "source")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "workshop")
+    src_store.save_soundstage_project("Remote round trip", {"text": "[Host] Original"})
+    private_app = FastAPI()
+    public_app = FastAPI()
+    install_project_transfer_routes(
+        private_app, store=dst_store, runtime_config=lambda: dst_runtime, private_workshop=True,
+    )
+    install_project_transfer_routes(public_app, store=dst_store, runtime_config=lambda: dst_runtime)
+
+    with TestClient(private_app) as private, TestClient(public_app) as public:
+        assert public.put("/api/projects/transfer/upload").status_code == 404
+        assert private.post("/api/projects/transfer/import", json={}).status_code == 404
+        assert private.get("/api/projects/transfer/list").json()["private_workshop"] is True
+        client_type = httpx.Client
+
+        def forward(request):
+            response = private.request(
+                request.method, request.url.raw_path.decode(), headers=request.headers, content=request.content,
+            )
+            return httpx.Response(response.status_code, json=response.json())
+
+        monkeypatch.setattr(remote.httpx, "Client", lambda **_: client_type(transport=httpx.MockTransport(forward)))
+        results = remote.push_remote_projects(
+            "http://100.64.0.1:17680", [("soundstage", "Remote round trip")],
+            store=src_store, runtime=src_runtime, conflict="rename", storyboard_takes="all",
+            proxy="http://127.0.0.1:1055", progress=lambda _: None,
+        )
+        assert results[0]["status"] == "imported"
+        assert dst_store.soundstage_project("Remote round trip")[0]["text"] == "[Host] Original"
+        reply = private.get("/api/projects/transfer/export", params={"kind": "soundstage", "id": "Remote round trip"})
+        assert reply.status_code == 200
+        assert zipfile.is_zipfile(BytesIO(reply.content))
+
+
+def test_tailscale_discovery_requires_online_tagged_tailnet_addresses(monkeypatch):
+    from h3_app.project_transfer.tailscale import DEFAULT_TAG, Peer, Tailscale
+
+    monkeypatch.delenv("H3_TAILSCALE_WORKSHOP_TAG", raising=False)
+    connection = Tailscale.__new__(Tailscale)
+    monkeypatch.setattr(connection, "status", lambda: {"Peer": {
+        "one": {"Online": True, "Tags": [DEFAULT_TAG], "ID": "one", "HostName": "backup",
+                "TailscaleIPs": ["192.168.1.1", "100.64.0.2"]},
+        "two": {"Online": False, "Tags": [DEFAULT_TAG], "ID": "two", "TailscaleIPs": ["100.64.0.3"]},
+        "three": {"Online": True, "ID": "three", "TailscaleIPs": ["100.64.0.4"]},
+    }})
+    assert connection.peers() == [Peer("one", "backup", "http://100.64.0.2:17680")]
+
+
 @contextmanager
 def _using_workspace_env(runtime: RuntimeConfig):
     previous = os.environ.get("H3_WORKSPACE_DIR")
@@ -2091,6 +2144,46 @@ def test_archive_parallel_ranges(tmp_path: Path, monkeypatch, kind, reject_range
             ) == ("archive", path)
     assert path.read_bytes() == data
     assert resumes == ([1024] if reject_range else [])
+
+
+def test_interrupted_parallel_range_only_retries_missing_bytes(tmp_path: Path, monkeypatch):
+    from h3_app import project_transfer as transfer
+
+    chunk_size = 256 << 10
+    monkeypatch.setattr(transfer, "_ARCHIVE_FIRST_RANGE_BYTES", chunk_size)
+    monkeypatch.setattr(transfer, "_retry_sleep_seconds", lambda *_: 0)
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("audio.wav", os.urandom(7 * chunk_size))
+    data = buffer.getvalue()
+    requests = []
+    received = []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield data[chunk_size:2 * chunk_size]
+            raise httpx.ReadError("link dropped")
+
+    def serve(request):
+        first, last = map(int, request.headers["range"].removeprefix("bytes=").split("-"))
+        requests.append((first, last))
+        headers = {"etag": '"archive"', "content-range": f"bytes {first}-{last}/{len(data)}"}
+        if first == chunk_size:
+            return httpx.Response(206, headers=headers, stream=Interrupted())
+        if first:
+            assert request.headers["if-range"] == '"archive"'
+        return httpx.Response(206, headers=headers, content=data[first:last + 1])
+
+    path = tmp_path / "transfer.zip"
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        transfer._download_project_archive(client, "http://source", "soundstage", "test", path,
+                                           on_bytes=lambda done, total: received.append(done))
+    assert path.read_bytes() == data
+    assert len(requests) == 5  # Prefix, three parallel ranges, one partial retry.
+    interrupted_end = next(last for first, last in requests if first == chunk_size)
+    assert (2 * chunk_size, interrupted_end) in requests
+    assert received == sorted(received)
+    assert received[-1] == len(data)
 
 
 def test_delta_range_resume_legacy_server_fallback_and_missing_donor_recovery(tmp_path: Path, monkeypatch):

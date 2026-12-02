@@ -5,6 +5,7 @@ from pathlib import Path, PurePosixPath
 import sys
 from types import SimpleNamespace
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 
@@ -160,6 +161,49 @@ class ModalWorkshopDeployTests(unittest.TestCase):
             port=7860,
             script_dir=Path(PurePosixPath("/opt/h3")),
         )
+
+    def test_local_workshop_uses_container_disk_for_projects(self):
+        ns, _modal, _image, _debian_slim = self._exec_module(
+            local=True, env={"H3_MODAL_WORKSHOP_LOCAL": "1"},
+        )
+        serve = Mock()
+        ns["prepare_runtime_models"] = Mock()
+        with (
+            patch.dict(sys.modules, {"h3_workshop": SimpleNamespace(serve=serve)}),
+            patch.dict(os.environ, {}, clear=False),
+            patch("tempfile.mkdtemp", return_value="/tmp/prism-workshop-test"),
+        ):
+            ns["workshop"]()
+        self.assertEqual(serve.call_args.kwargs["workspace_data"], Path("/tmp/prism-workshop-test"))
+
+    def test_local_workshop_store_and_media_are_isolated(self):
+        import h3_workshop
+
+        volume = Mock()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "volume"
+            local = root / "local"
+            with (
+                patch.dict(os.environ, {"H3_MODAL_COMMIT_VOLUME": "test-volume"}),
+                patch.object(h3_workshop, "build_ui") as ui,
+                patch.object(h3_workshop, "_server") as server,
+                patch.object(h3_workshop, "link_studio_media") as link_media,
+                patch("threading.Thread"),
+            ):
+                h3_workshop.serve(data, volume, port=7860, script_dir=root, workspace_data=local)
+                runtime, store = ui.call_args.args[1]
+                self.assertEqual(store.root, local / "h3-workspace")
+                self.assertEqual(runtime.input_dir, local / "input")
+                self.assertEqual(runtime.output_dir, local / "output")
+                self.assertEqual(runtime.outputs_dir, local / "output")
+                link_media.assert_called_once_with(runtime)
+                self.assertEqual(os.environ["H3_WORKSPACE_DIR"], str(store.root))
+                self.assertNotIn("H3_MODAL_COMMIT_VOLUME", os.environ)
+                self.assertFalse(ui.call_args.kwargs["commit_workspace_import"])
+                self.assertIsNone(server.call_args.kwargs["volume"])
+                store.save_soundstage_project("private", {"title": "Test"})
+            self.assertFalse((data / "h3-workspace").exists())
 
 
 if __name__ == "__main__":
