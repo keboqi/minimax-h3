@@ -41,6 +41,7 @@ from h3_app.project_transfer import (
     format_import_summary_headline,
     import_remote_projects,
     import_project_archive,
+    inspect_local_project_for_delta,
     list_local_projects,
     normalize_storyboard_takes,
     parse_clear_takes_request,
@@ -48,6 +49,7 @@ from h3_app.project_transfer import (
     rename_local_project,
 )
 from h3_app.workspace_store import request_owner
+from h3_app.project_transfer.constants import _IO_CHUNK_BYTES
 from h3_gpu import is_cpu_only
 
 _EXPORT_CACHE_TTL_SECONDS = 300.0
@@ -466,8 +468,25 @@ def install_project_transfer_routes(
     if private_workshop:
         upload_lock = threading.Lock()
 
+        @app.get("/api/projects/transfer/upload/overwrite", include_in_schema=False)
+        def transfer_upload_overwrite(kind: str, id: str, name: str = "", storyboard_takes: str = "all"):
+            try:
+                target = inspect_local_project_for_delta(
+                    kind, id, name, store=store, runtime=runtime_config(), storyboard_takes=storyboard_takes,
+                )
+            except (H3Error, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if target is None:
+                return {}
+            return {
+                "tree_digest": target.portable_digest,
+                "known_digests": sorted(target.known_digests)[:MAX_KNOWN_DIGESTS],
+                "id": target.local_id,
+                "name": target.local_name,
+            }
+
         @app.put("/api/projects/transfer/upload", include_in_schema=False)
-        async def transfer_upload(request: Request, conflict: str = "rename"):
+        async def transfer_upload(request: Request, conflict: str = "rename", expected_local_digest: str | None = None):
             if conflict not in CONFLICT_MODES:
                 raise HTTPException(status_code=400, detail="Invalid conflict policy.")
             if request.headers.get("content-type") != "application/zip":
@@ -478,16 +497,23 @@ def install_project_transfer_routes(
                 with tempfile.TemporaryDirectory(prefix="h3-workshop-upload-") as directory:
                     archive = Path(directory) / "project.zip"
                     size = 0
-                    with archive.open("wb") as handle:
+                    buffer = bytearray()
+                    with archive.open("wb", buffering=_IO_CHUNK_BYTES) as handle:
                         async for chunk in request.stream():
                             size += len(chunk)
                             if size > 20 << 30:
                                 raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
-                            await run_in_threadpool(handle.write, chunk)
+                            buffer.extend(chunk)
+                            if len(buffer) >= _IO_CHUNK_BYTES:
+                                await run_in_threadpool(handle.write, buffer)
+                                buffer.clear()
+                        if buffer:
+                            await run_in_threadpool(handle.write, buffer)
                     result = await run_in_threadpool(
                         import_project_archive, archive, store=store, runtime=runtime_config(), conflict=conflict,
+                        expected_local_digest=expected_local_digest,
                     )
-                    if on_imported is not None:
+                    if on_imported is not None and result["status"] in {"imported", "renamed", "overwritten"}:
                         await run_in_threadpool(on_imported)
                     return result
             except (H3Error, ValueError, zipfile.BadZipFile) as exc:

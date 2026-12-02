@@ -115,6 +115,7 @@ def import_project_archive(
     owner: str = "imported",
     deferred_media: list[tuple[Path, dict[str, Any] | None]] | None = None,
     local_files: dict[str, list[Path]] | None = None,
+    expected_local_digest: str | None = None,
 ) -> dict[str, Any]:
     """Validate and import a full or incremental delta project archive into the local store and runtime."""
     if conflict not in CONFLICT_MODES:
@@ -140,6 +141,18 @@ def import_project_archive(
             raise H3Error(f"Unsupported project kind in archive: {kind!r}")
         source_id = str(manifest.get("id") or "")
         source_name = str(manifest.get("name") or source_id)
+        if expected_local_digest is not None:
+            from .catalog import inspect_local_project_for_delta
+
+            if conflict != "overwrite" or not manifest.get("delta"):
+                raise H3Error("An incremental push requires an overwrite archive.")
+            target = inspect_local_project_for_delta(
+                kind, source_id, source_name, store=store, runtime=runtime,
+                storyboard_takes=manifest.get("storyboard_takes"),
+            )
+            if target is None or target.portable_digest != expected_local_digest:
+                raise H3Error("The destination project changed during transfer. Retry the push.")
+            local_files = target.files_by_sha256
         src = _ArchiveSource(archive, manifest, local_files=local_files)
         if kind == "soundstage":
             if store is None:

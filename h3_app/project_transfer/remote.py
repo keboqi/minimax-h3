@@ -44,7 +44,7 @@ from .constants import (
     normalize_server_url,
     normalize_storyboard_takes,
 )
-from .service import export_project_archive, import_project_archive
+from .service import build_project_export_plan, export_project_archive, export_project_delta_archive, import_project_archive
 from .tailscale import http_client_options
 
 def _translate_http_error(response: httpx.Response, base_url: str) -> H3Error:
@@ -115,7 +115,7 @@ def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
     storyboard_takes: str, proxy: str, progress: Callable[[str], None],
 ) -> list[dict[str, Any]]:
-    """Send full archives to a private Workshop and report each acknowledged save."""
+    """Push selected projects, reusing content on an existing overwrite target."""
     results = []
     timeout = httpx.Timeout(60, connect=10, read=600)
     with (
@@ -123,25 +123,70 @@ def push_remote_projects(
         httpx.Client(timeout=timeout, **http_client_options(proxy)) as client,
     ):
         archive = Path(directory) / "project.zip"
+        upload_url = f"{base_url}/api/projects/transfer/upload"
         for selection in selections:
             kind, project_id, name = _normalize_selection_item(selection)
             display = name or project_id
             try:
+                upload_params = {"conflict": conflict}
+                target = {}
+                if conflict == "overwrite":
+                    progress(f"Checking {display} on Workshop…")
+                    response = client.get(
+                        f"{upload_url}/overwrite",
+                        params={"kind": kind, "id": project_id, "name": name or "",
+                                "storyboard_takes": storyboard_takes},
+                    )
+                    if response.status_code not in (404, 405):
+                        if not response.is_success:
+                            raise _translate_http_error(response, base_url)
+                        target = response.json()
+                        if not isinstance(target, dict):
+                            raise H3Error("Workshop returned an invalid overwrite target.")
+
                 progress(f"Preparing {display}…")
-                export_project_archive(
-                    kind, project_id, archive, store=store, runtime=runtime,
-                    storyboard_takes=storyboard_takes,
-                )
+                if tree_digest := target.get("tree_digest"):
+                    plan = build_project_export_plan(
+                        kind, project_id, store=store, runtime=runtime,
+                        storyboard_takes=storyboard_takes, compute_digests=True,
+                    )
+                    if plan.portable_digest == tree_digest:
+                        results.append(_transfer_result(
+                            kind, project_id, plan.display_name,
+                            target["id"], target["name"], "up_to_date",
+                        ))
+                        continue
+                    known = target["known_digests"]
+                    if plan.reusable_digests.intersection(known):
+                        export_project_delta_archive(
+                            kind, project_id, archive, store=store, runtime=runtime,
+                            storyboard_takes=storyboard_takes, known_digests=known, plan=plan,
+                        )
+                        upload_params["expected_local_digest"] = tree_digest
+                if not archive.exists():
+                    export_project_archive(
+                        kind, project_id, archive, store=store, runtime=runtime,
+                        storyboard_takes=storyboard_takes,
+                    )
+                size = archive.stat().st_size
                 progress(f"Uploading {display} to Workshop…")
 
                 def chunks():
+                    sent = 0
+                    last_report = time.monotonic()
                     with archive.open("rb") as handle:
                         while chunk := handle.read(_IO_CHUNK_BYTES):
                             yield chunk
+                            sent += len(chunk)
+                            now = time.monotonic()
+                            if now - last_report >= 0.5:
+                                progress(f"Uploading {display} · {_format_bytes(sent)} of {_format_bytes(size)}")
+                                last_report = now
+                    progress(f"Saving {display} on Workshop…")
 
                 response = client.put(
-                    f"{base_url}/api/projects/transfer/upload", params={"conflict": conflict},
-                    headers={"Content-Type": "application/zip", "Content-Length": str(archive.stat().st_size)},
+                    upload_url, params=upload_params,
+                    headers={"Content-Type": "application/zip", "Content-Length": str(size)},
                     content=chunks(),
                 )
                 if not response.is_success:
@@ -150,7 +195,7 @@ def push_remote_projects(
                 if not isinstance(result, dict) or not result.get("message"):
                     raise H3Error("Workshop did not confirm the save.")
                 results.append(result)
-            except (H3Error, OSError, ValueError, httpx.RequestError) as exc:
+            except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
                 results.append({
                     "kind": kind, "source_id": project_id, "source_name": display,
                     "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',

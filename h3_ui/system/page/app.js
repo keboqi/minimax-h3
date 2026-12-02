@@ -669,7 +669,7 @@
     const overwriteWarning = $("overwrite-warning");
     overwriteWarning.hidden = app.conflict !== "overwrite";
     overwriteWarning.textContent = app.tailscalePeer
-      ? "Pull reuses unchanged files where possible. Push uploads a full archive and replaces the matching project on Workshop."
+      ? "Pull and push reuse unchanged files when supported by the destination. Overwrite replaces the matching project."
       : "Incremental sync downloads changed or new files and reuses unchanged local media.";
 
     const importRun = app.runs.import;

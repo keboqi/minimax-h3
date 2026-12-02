@@ -83,7 +83,12 @@ def test_private_workshop_push_and_export(tmp_path: Path, monkeypatch):
 
     src_runtime, src_store = _make_workspace(tmp_path / "source")
     dst_runtime, dst_store = _make_workspace(tmp_path / "workshop")
-    src_store.save_soundstage_project("Remote round trip", {"text": "[Host] Original"})
+    project_id = "Remote round trip"
+    audio = src_runtime.output_dir / "h3" / "result.wav"
+    audio.parent.mkdir()
+    audio.write_bytes(os.urandom(1 << 20))
+    src_store.save_soundstage_project(project_id, {"text": "[Host] Original"})
+    src_store.mark_soundstage_generated(project_id, str(audio))
     private_app = FastAPI()
     public_app = FastAPI()
     install_project_transfer_routes(
@@ -93,28 +98,66 @@ def test_private_workshop_push_and_export(tmp_path: Path, monkeypatch):
 
     with TestClient(private_app) as private, TestClient(public_app) as public:
         assert public.put("/api/projects/transfer/upload").status_code == 404
+        assert public.get("/api/projects/transfer/upload/overwrite").status_code == 404
         assert private.post("/api/projects/transfer/import", json={}).status_code == 404
         assert private.get("/api/projects/transfer/list").json()["private_workshop"] is True
         client_type = httpx.Client
+        uploads = []
+        change_target = False
+        legacy = False
 
         def forward(request):
+            if request.url.path.endswith("/overwrite") and legacy:
+                return httpx.Response(404)
+            if request.method == "PUT":
+                uploads.append(len(request.content))
+                if change_target:
+                    with dst_store.edit_soundstage_project(project_id) as payload:
+                        payload["text"] = "[Host] Destination edit"
             response = private.request(
                 request.method, request.url.raw_path.decode(), headers=request.headers, content=request.content,
             )
             return httpx.Response(response.status_code, json=response.json())
 
         monkeypatch.setattr(remote.httpx, "Client", lambda **_: client_type(transport=httpx.MockTransport(forward)))
-        results = remote.push_remote_projects(
-            "http://100.64.0.1:17680", [("soundstage", "Remote round trip")],
-            store=src_store, runtime=src_runtime, conflict="rename", storyboard_takes="all",
-            proxy="http://127.0.0.1:1055", progress=lambda _: None,
-        )
-        assert results[0]["status"] == "imported"
-        assert dst_store.soundstage_project("Remote round trip")[0]["text"] == "[Host] Original"
-        reply = private.get("/api/projects/transfer/export", params={"kind": "soundstage", "id": "Remote round trip"})
+
+        def push(conflict):
+            result, = remote.push_remote_projects(
+                "http://100.64.0.1:17680", [("soundstage", project_id)],
+                store=src_store, runtime=src_runtime, conflict=conflict, storyboard_takes="all",
+                proxy="http://127.0.0.1:1055", progress=lambda _: None,
+            )
+            return result
+
+        assert push("rename")["status"] == "imported"
+        assert uploads[0] >= audio.stat().st_size
+        assert dst_store.soundstage_project(project_id)[0]["text"] == "[Host] Original"
+        reply = private.get("/api/projects/transfer/export", params={"kind": "soundstage", "id": project_id})
         assert reply.status_code == 200
         assert zipfile.is_zipfile(BytesIO(reply.content))
 
+        with src_store.edit_soundstage_project(project_id) as payload:
+            payload["text"] = "[Host] Updated"
+        result = push("overwrite")
+        assert result["status"] == "overwritten"
+        assert result["reused_bytes"] >= audio.stat().st_size
+        assert uploads[1] < uploads[0] // 10
+        assert dst_store.soundstage_project(project_id)[0]["text"] == "[Host] Updated"
+        assert push("overwrite")["status"] == "up_to_date"
+        assert len(uploads) == 2
+
+        with src_store.edit_soundstage_project(project_id) as payload:
+            payload["text"] = "[Host] Next version"
+        change_target = True
+        result = push("overwrite")
+        assert result["status"] == "failed"
+        assert "destination project changed" in result["message"].lower()
+        assert dst_store.soundstage_project(project_id)[0]["text"] == "[Host] Destination edit"
+
+        change_target = False
+        legacy = True
+        assert push("overwrite")["status"] == "overwritten"
+        assert uploads[-1] >= audio.stat().st_size
 
 def test_tailscale_discovery_requires_online_tagged_tailnet_addresses(monkeypatch):
     from h3_app.project_transfer.tailscale import DEFAULT_TAG, Peer, Tailscale
