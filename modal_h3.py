@@ -105,6 +105,7 @@ SCALEDOWN_WINDOW = int(
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret")
 TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
+WORKSHOP_TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_WORKSHOP_TAILSCALE_SECRET", "").strip()
 GPT_IMAGE_SECRET_ENVS = (
     "GPT_IMAGE_API_URL",
     "GPT_IMAGE_API_FAILBACK_URL",
@@ -899,12 +900,13 @@ image = image.run_commands(
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
 
-def with_project_tailscale(image):
-    if TAILSCALE_SECRET_NAME:
+def with_project_tailscale(image, *, secret_env="H3_MODAL_TAILSCALE_SECRET"):
+    secret_name = os.getenv(secret_env, "").strip()
+    if secret_name:
         return image.apt_install("curl", "ca-certificates").run_commands(
             "curl -fsSL https://tailscale.com/install.sh | sh",
         ).env({
-            "H3_MODAL_TAILSCALE_SECRET": TAILSCALE_SECRET_NAME,
+            secret_env: secret_name,
             "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
         })
     return image
@@ -951,7 +953,12 @@ console_image = (
     .apt_install("ffmpeg")
     .env({"PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright"})
 )
-console_image = with_project_tailscale(console_image)
+workshop_secrets = deployment_secrets
+if WORKSHOP_TAILSCALE_SECRET_NAME:
+    workshop_secrets = [hf_secret, modal.Secret.from_name(WORKSHOP_TAILSCALE_SECRET_NAME)]
+    console_image = with_project_tailscale(console_image, secret_env="H3_MODAL_WORKSHOP_TAILSCALE_SECRET")
+else:
+    console_image = with_project_tailscale(console_image)
 if IS_LOCAL:
     # Image recipes are resolved by the local deploy process. The GPU build's
     # remote module import must not need this CPU-only dependency module.
@@ -1131,7 +1138,7 @@ def wait_for_comfy_frontend(
     image=console_image,
     timeout=21600,
     volumes={DATA.as_posix(): volume},
-    secrets=deployment_secrets,
+    secrets=workshop_secrets,
     max_containers=1,
     scaledown_window=SCALEDOWN_WINDOW,
 )
