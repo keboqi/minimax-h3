@@ -115,6 +115,9 @@ def board_value(session: sessions.Session, previous=None, *, focus: int | None =
             "speaker": index[line["speaker"]], "label": escape(speaker_label(line["speaker"])),
             "tone": index[line["speaker"]] % TONES, "source": escape(line["source"]),
             "translation": escape(line["translation"]), "dub": bool(line.get("dub", True)), "flags": flags,
+            "drama3_text": escape(line.get("drama3_text", "")),
+            "breeze_text": escape(line.get("breeze_text", "")),
+            "breeze_instructions": escape(line.get("breeze_instructions", "")),
             "problem": escape(failed.get(number, ""), quote=True),
             "check": escape(checks.get(number, ""), quote=True),
             "timing": escape(rushed.get(number, ""), quote=True),
@@ -191,7 +194,7 @@ def _fit_note(line: dict) -> str:
     if not line.get("dub", True):
         return "This line keeps its original voice."
     slot = max(0.05, line["end"] - line["start"])
-    speed = expected_seconds(line["translation"]) / slot
+    speed = expected_seconds(line.get("drama3_text") or line["translation"]) / slot
     if speed > pipeline.TEMPO_WARNING[1]:
         return (f"**May sound rushed:** the translation needs about {speed:.1f}× speed to fit {slot:.1f} s. "
                 "Shorter wording sounds more natural than more speed.")
@@ -244,7 +247,8 @@ def source_card(path, *, probe=None) -> str:
 
 
 def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcription: str, translate: bool,
-               translator: str, target_language: str, cloud_only: bool = False) -> list[tuple[str, str, str]]:
+               translator: str, target_language: str, cloud_only: bool = False,
+               drama3_tags: bool = False) -> list[tuple[str, str, str]]:
     """The analysis steps as ``(key, title, detail)``; Workshop leaves the GPU's steps to Studio."""
     steps = []
     if separate:
@@ -256,6 +260,9 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
               pipeline.PIPELINE_MANUAL: "From the pasted reply"}.get(transcription, transcription)
+    if drama3_tags and transcription in pipeline.CLOUD_PIPELINES and (
+            translate or target_language == pipeline.SAME_LANGUAGE):
+        detail += " · Drama 3 audio tags"
     steps.append((TRANSCRIPTION, "Transcribe" + (" and translate" if transcription in pipeline.CLOUD_PIPELINES
                                                  and translate else ""), detail))
     if translate and transcription != pipeline.PIPELINE_MANUAL:

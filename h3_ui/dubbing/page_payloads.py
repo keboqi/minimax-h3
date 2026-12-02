@@ -41,7 +41,8 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
-                "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings")
+                "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings",
+                "drama3_tags", "enhance_target")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
@@ -139,6 +140,9 @@ def lines_payload(session: sessions.Session) -> dict:
     board = presenters.board_value(session)
     for item, line in zip(board["lines"], session.segments):
         item.update(source=line["source"], translation=line["translation"], speakerId=line["speaker"],
+                    drama3_text=line.get("drama3_text", ""),
+                    breeze_text=line.get("breeze_text", ""),
+                    breeze_instructions=line.get("breeze_instructions", ""),
                     label=presenters.speaker_label(line["speaker"]), problem=_plain(item["problem"]),
                     check=_plain(item["check"]),
                     timing=_plain(item["timing"]), fit=presenters.fit_note(line),
@@ -156,6 +160,10 @@ def readiness_payload(session: sessions.Session) -> dict:
         "kept": sum(not s.get("dub", True) for s in lines),
         "untranslated": sum(not s["translation"] and s.get("dub", True) for s in lines),
         "speakers": len({s["speaker"] for s in lines}),
+        "drama3_enhanced": sum(bool(s.get("drama3_text")) and s.get("dub", True) for s in lines),
+        "breeze_enhanced": sum(
+            bool(s.get("breeze_text") or s.get("breeze_instructions")) and s.get("dub", True) for s in lines
+        ),
         "failed": sorted(pipeline.take_problems(session)),
         "rushed": sorted(pipeline.timing_problems(session)),
         "long": pipeline.long_lines(lines),
@@ -265,7 +273,8 @@ def plan_steps(handlers: DubbingHandlers, body: dict) -> list[dict]:
     translate = bool(body.get("translate", True))
     steps = handlers._plan_steps(bool(body.get("separate", True)), body.get("separator_model") or DEFAULT_SEPARATOR,
                                  bool(body.get("reuse", True)), body.get("pipeline") or pipeline.PIPELINE_LOCAL,
-                                 translate and not same, body.get("translator") or pipeline.TRANSLATOR_HYMT, target)
+                                 translate and not same, body.get("translator") or pipeline.TRANSLATOR_HYMT, target,
+                                 drama3_tags=bool(body.get("drama3_tags", False)))
     if same:
         rewriter = "Gemini" if body.get("translator") == pipeline.TRANSLATOR_GEMINI else "Hy-MT2 (experimental)"
         steps.append((presenters.TRANSLATION,

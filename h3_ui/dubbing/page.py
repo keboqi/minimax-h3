@@ -259,6 +259,12 @@ def install_dubbing_page(
             "voice_modes": list(pipeline.VOICE_MODES), "presets": list(pipeline.VOICE_PRESETS),
             "tts_engines": [{"key": "drama3", "label": "Drama 3"}, {"key": "breeze_tts2", "label": "Breeze-TTS-2"}],
             "default_tts_engine": "drama3",
+            "enhance_targets": [
+                {"key": "drama3", "label": "Drama 3"},
+                {"key": "breeze_tts2", "label": "Breeze-TTS-2"},
+                {"key": "both", "label": "Drama 3 + Breeze-TTS-2"},
+            ],
+            "default_enhance_target": "drama3",
             "timings": [{"key": key, "label": label, "desc": desc} for key, label, desc in TIMINGS],
             "projects": projects.names(runtime()), "project_keys": PROJECT_KEYS,
         }
@@ -352,7 +358,10 @@ def install_dubbing_page(
         board = {"session": session_id, "focus": key.get("index")}
         answer = handlers.save_focused(session_id, key, board, body.get("start"), body.get("end"),
                                        body.get("speaker"), body.get("original"), body.get("translation"),
-                                       bool(body.get("dub", True)))
+                                       bool(body.get("dub", True)),
+                                       drama3_text=body.get("drama3_text"),
+                                       breeze_text=body.get("breeze_text"),
+                                       breeze_instructions=body.get("breeze_instructions"))
         return edited(request, session_id, answer, status_index=4)
 
     @app.post(f"{API}/line/dub", include_in_schema=False)
@@ -473,7 +482,7 @@ def install_dubbing_page(
         prompt = gradio_errors(lambda: handlers.source_prompt(
             body.get("target_language"), bool(body.get("translate", True)), body.get("notes"),
             body.get("style") or pipeline.DEFAULT_STYLE, bool(body.get("shorten_lines", False)),
-            bool(body.get("readings", False))))
+            bool(body.get("readings", False)), bool(body.get("drama3_tags", False))))
         return {"prompt": prompt}
 
     @app.post(f"{API}/lines-prompt", include_in_schema=False)

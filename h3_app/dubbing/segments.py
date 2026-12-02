@@ -114,6 +114,15 @@ def normalize(segments: Iterable[dict]) -> list[dict]:
         hint = _visual_speaker(raw.get("visual_speaker"), segment["start"], segment["end"])
         if hint is not None:
             segment["visual_speaker"] = hint
+        drama3_text = " ".join(str(raw.get("drama3_text") or "").splitlines()).strip()
+        if drama3_text:
+            segment["drama3_text"] = drama3_text
+        breeze_text = " ".join(str(raw.get("breeze_text") or "").splitlines()).strip()
+        if breeze_text:
+            segment["breeze_text"] = breeze_text
+        breeze_instructions = " ".join(str(raw.get("breeze_instructions") or "").split()).strip()
+        if breeze_instructions:
+            segment["breeze_instructions"] = breeze_instructions
         cleaned.append(segment)
     cleaned.sort(key=lambda segment: (segment["start"], segment["end"]))
     return cleaned
@@ -173,8 +182,35 @@ def parse_transcript(text: str) -> dict:
     if not isinstance(data, list):
         raise ValueError("The reply has no segments array.")
     found = normalize(data)
+    from .enhance import clean_breeze_fields, clean_drama3_text, strip_drama3_to_plain
+
     for segment in found:
-        segment["translation"] = keep_valid_notes(segment["translation"])
+        if "drama3_text" in segment:
+            segment["translation"] = strip_drama3_to_plain(segment["translation"])
+            cleaned_d3 = clean_drama3_text(
+                segment["drama3_text"],
+                plain_fallback=segment["translation"] or segment["source"],
+                verify_words=False,
+            )
+            if cleaned_d3:
+                segment["drama3_text"] = cleaned_d3
+            else:
+                segment.pop("drama3_text", None)
+        else:
+            segment["translation"] = keep_valid_notes(segment["translation"])
+        if "breeze_text" in segment or "breeze_instructions" in segment:
+            b_txt, b_inst = clean_breeze_fields(
+                segment.get("breeze_text", ""),
+                segment.get("breeze_instructions", ""),
+            )
+            if b_txt:
+                segment["breeze_text"] = b_txt
+            else:
+                segment.pop("breeze_text", None)
+            if b_inst:
+                segment["breeze_instructions"] = b_inst
+            else:
+                segment.pop("breeze_instructions", None)
     return {**transcript, "segments": found}
 
 

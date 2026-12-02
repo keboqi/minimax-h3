@@ -110,7 +110,13 @@ def apply_same_language_rule(session: sessions.Session, lines: list[dict]) -> li
                 line["translation"], line["dub"] = line["source"], False
                 continue
         if before is None or before["translation"] != line["translation"]:
-            line["dub"] = bool(line["translation"].strip()) and not unchanged(line)
+            has_tags = bool(line.get("drama3_text") or line.get("breeze_text") or line.get("breeze_instructions"))
+            line["dub"] = bool(line["translation"].strip()) and (not unchanged(line) or has_tags)
+        elif any(line.get(k) for k in ("drama3_text", "breeze_text", "breeze_instructions")) and (
+            (line.get("drama3_text"), line.get("breeze_text"), line.get("breeze_instructions"))
+            != (before.get("drama3_text"), before.get("breeze_text"), before.get("breeze_instructions"))
+        ):
+            line["dub"] = bool(line["translation"].strip())
     return lines
 
 
@@ -174,7 +180,7 @@ def long_lines(lines: list[dict]) -> list[int]:
 
     return [index for index, line in enumerate(lines)
             if line["translation"] and line.get("dub", True)
-            and expected_seconds(line["translation"]) > (line["end"] - line["start"]) * TEMPO_WARNING[1]]
+            and expected_seconds(line.get("drama3_text") or line["translation"]) > (line["end"] - line["start"]) * TEMPO_WARNING[1]]
 
 
 def length_advice(lines: list[dict]) -> str:

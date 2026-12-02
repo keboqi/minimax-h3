@@ -81,7 +81,7 @@ def bind_dubbing_api(actions, *, gpu=True):
         dub_outputs = [gr.HTML(), gr.Video(label="Dubbed video"), gr.Audio(label="Dubbed audio", type="filepath"),
                        gr.File(label="Subtitles", file_count="multiple"), gr.Markdown(), gr.State(None),
                        gr.Button(visible=False), gr.File(label="Video with burned-in subtitles"), gr.Markdown()]
-    analyze = partial(actions.analyze_source, moss_backend="", moss_model="")
+    analyze = partial(actions.analyze_source, moss_backend="", moss_model="", drama3_tags=False)
     bind_gpu_action(gr.Button(visible=False).click, owned_generation(analyze, FAMILY_ANALYZE),
                     inputs=analyze_inputs, outputs=analyze_outputs, api_name="dub_analyze_source",
                     show_progress="hidden")

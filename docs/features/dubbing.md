@@ -149,8 +149,7 @@ lines translated after it is chosen: to restyle existing lines, pick them and us
 Turn off **Translate now** to transcribe only.
 
 **Gemini prompt** appears under How to find the lines whenever a Gemini prompt
-writes the new text: Gemini (cloud) or Gemini by hand when translating, the Gemini
-translator, or a Gemini or by-hand rewrite. Its two options are off by default, and
+writes the new text or transcribes the recording. Its options are off by default, and
 each one changes only the prompt:
 
 - **Shorten long lines** asks Gemini to shorten a translation (or rewrite) only
@@ -163,6 +162,12 @@ each one changes only the prompt:
   tags. Review lines shows them so you can fix or delete them, and the subtitles,
   word timing and result player show only the characters. A malformed note in
   Gemini's reply is dropped and the line keeps its text.
+- **Add Drama 3 audio tags and emotion cues** (for **Gemini (cloud)** and **Gemini by
+  hand** transcription) asks Gemini to listen for vocal emotion, laughs, sighs,
+  whispers and emphasis in the recording. It keeps `Translation` in plain text for
+  subtitles and word alignment, and populates **Drama 3 enhanced** (`drama3_text`) on
+  each line with Drama 3 `[delivery cues]`, audible events (`[sighs]`, `[laughs]`) and
+  scoped tags (`<whisper>`, `<emphasis>`).
 
 The options apply to Analyze, **Translate again** and both **Copy prompt** buttons,
 and the page remembers them. When Gemini translates while it transcribes, turning
@@ -254,7 +259,12 @@ faded ones keep their original voice. Click a line, on the board or the
 timeline, to edit it in the inspector beside it.
 
 The inspector edits the focused line: its Start, End, Speaker (pick one or type
-a new name), Original, Translation and **Dub this line**. A text field saves
+a new name), Original, Translation, optional **Speech enhancement** (**Drama 3
+enhanced** and **Breeze-TTS-2 enhanced** below Translation) and **Dub this line**.
+`Translation` stays in plain text for subtitles, word timing and checks, while speech
+synthesis uses **Drama 3 enhanced** (when using Drama 3) or **Breeze-TTS-2 enhanced**
+(voice direction plus inline `(tags)` / `[标签]` when using Breeze-TTS-2) whenever
+filled. Editing `Translation` clears outdated enhancements on that line. A text field saves
 when you leave it, times when you leave them or press Enter; a line given a new
 start moves to its place, and the inspector follows it. Under the fields, a note
 says whether the translation fits the line's time. ‹ and › move to the previous
@@ -282,6 +292,11 @@ use the focused line:
 - **Translate again** retranslates the picked lines. With none picked, it fills
   lines that have no translation, or translates every line when **Dub into**
   has changed since the last translation.
+- **Enhance** (in the top bar, picks bar, or line inspector) optionally generates
+  **Drama 3 enhanced** cues and audio tags from plain translations (for Qwen3-ASR,
+  MOSS, Nemotron, or any line), auto-enhances or translates **Drama 3 → Breeze-TTS-2**
+  voice direction and official 34 EN/ZH inline tags, or generates **Both** at once,
+  without altering the plain-text `Translation`.
 - **Combine** appears when two or more lines in a row of one speaker are picked.
   It joins them into one line from the first start to the last end, with their
   original texts and translations joined (spaces only between languages that use

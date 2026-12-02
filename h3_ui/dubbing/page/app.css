@@ -740,3 +740,20 @@ li.active .h3-word:not(.spoken) { color: var(--muted); }
   }
   .ls-mobile-dock-meta { display: flex; flex-direction: column; }
 }
+
+/* Speech enhancement (Drama 3 & Breeze-TTS-2) */
+.enhance-select {
+  min-height: 34px; padding: 0 8px; border: 0; border-left: 1px solid var(--line-soft);
+  border-radius: 0 7px 7px 0; background: transparent; font-size: 13px; font-weight: 600;
+  color: var(--text); cursor: pointer;
+}
+.enhance-select:focus-visible { outline-offset: -2px; }
+.enhance-row-meta {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px; min-width: 0;
+}
+.enhance-row-meta .chip { padding: 1px 7px; font-size: 11px; }
+.enhance-panel { gap: 10px; }
+.enhance-panel input { min-height: 38px; font-size: 13px; }
+.enhance-panel textarea { font-size: 13px; }
+.enhance-btn-row { gap: 6px; }
+.enhance-btn-row .btn-small { min-height: 30px; padding: 0 9px; font-size: 12px; }

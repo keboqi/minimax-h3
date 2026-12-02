@@ -60,14 +60,17 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             yield from _page.run_job(run, owner, request_session, FAMILIES[kind],
                                values, _page.owned_generation(callback, FAMILIES[kind]))
             return
-        updates = callback(*values)
-        try:
-            for update in updates:
-                if run.stop_requested:
-                    raise JobCancelled("Interrupted.")
-                yield update
-        finally:
-            updates.close()
+        from h3_app.llm import gemini as llm_gemini
+
+        with llm_gemini.owner_context(owner):
+            updates = callback(*values)
+            try:
+                for update in updates:
+                    if run.stop_requested:
+                        raise JobCancelled("Interrupted.")
+                    yield update
+            finally:
+                updates.close()
 
     def start(request: Request, kind: str, key: str, task: str, callback: Callable, values: list,
               read: Callable[[DubRun, tuple], None], *, job=True, session_id=None, dub_video=None,
@@ -136,6 +139,8 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
                   bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
                   str(body.get("moss_model") or "")]
+        if body.get("drama3_tags"):
+            values.append(True)
         read_frame = reader(3, session_index=0)
 
         def read_analysis(run, update):
@@ -174,6 +179,21 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   body.get("style") or pipeline.DEFAULT_STYLE, bool(body.get("rewrite", False)),
                   bool(body.get("shorten_lines", False)), bool(body.get("readings", False))]
         return start(request, LINES, session_id, "translate", handlers.translate_lines, values, reader(2),
+                     session_id=session_id)
+
+    @app.post(f"{API}/enhance", include_in_schema=False)
+    @guarded
+    def enhance_lines_route(request: Request, body: dict = Body(...)):
+        session_id = str(body.get("session") or "")
+        load(session_id)
+        values = [
+            session_id,
+            picked(body),
+            str(body.get("target") or "drama3"),
+            body.get("gemini_model") or DEFAULT_GEMINI_PROMPT_MODEL,
+            body.get("api_key") or "",
+        ]
+        return start(request, LINES, session_id, "enhance", handlers.enhance_lines, values, reader(2),
                      session_id=session_id)
 
     def dub_settings(body: dict) -> list:

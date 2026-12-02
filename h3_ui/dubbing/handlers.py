@@ -98,10 +98,29 @@ def _spaceless(char: str) -> bool:
 
 def _merged(group: list[dict]) -> dict:
     """Neighbouring lines of one speaker as one line: their span, texts joined, dubbed if any was."""
-    return {**group[0], "start": min(line["start"] for line in group), "end": max(line["end"] for line in group),
-            "source": _join_text(line["source"] for line in group),
-            "translation": _join_text(line["translation"] for line in group),
-            "dub": any(line.get("dub", True) for line in group)}
+    merged = {
+        **group[0],
+        "start": min(line["start"] for line in group),
+        "end": max(line["end"] for line in group),
+        "source": _join_text(line["source"] for line in group),
+        "translation": _join_text(line["translation"] for line in group),
+        "dub": any(line.get("dub", True) for line in group),
+    }
+    for key in ("drama3_text", "breeze_text", "breeze_instructions"):
+        merged.pop(key, None)
+    if any(line.get("drama3_text") for line in group):
+        merged["drama3_text"] = _join_text(line.get("drama3_text") or line["translation"] for line in group)
+    if any(line.get("breeze_text") for line in group):
+        merged["breeze_text"] = _join_text(line.get("breeze_text") or line["translation"] for line in group)
+    if any(line.get("breeze_instructions") for line in group):
+        insts = list(dict.fromkeys(
+            str(line.get("breeze_instructions") or "").strip()
+            for line in group
+            if str(line.get("breeze_instructions") or "").strip()
+        ))
+        if insts:
+            merged["breeze_instructions"] = " ".join(insts)
+    return merged
 
 
 def _join_text(texts) -> str:
@@ -182,12 +201,14 @@ class DubbingHandlers:
         return presenters.plan_html(self._plan_steps(separate, separator_model, reuse, transcription, translate,
                                                      translator, target_language))
 
-    def _plan_steps(self, separate, separator_model, reuse, transcription, translate, translator, target_language):
+    def _plan_steps(self, separate, separator_model, reuse, transcription, translate, translator, target_language,
+                    *, drama3_tags=False):
         return presenters.plan_steps(
             separate=bool(separate), separator_model=str(separator_model or ""), reuse=bool(reuse),
             transcription=str(transcription or pipeline.PIPELINE_LOCAL), translate=bool(translate),
             translator=str(translator or pipeline.TRANSLATOR_HYMT),
-            target_language=str(target_language or "").strip(), cloud_only=not self.services.gpu)
+            target_language=str(target_language or "").strip(), cloud_only=not self.services.gpu,
+            drama3_tags=bool(drama3_tags))
 
     def options_label(self, separate, separator_model, reuse, transcription, aligner, merge_gap):
         return gr.update(label=presenters.options_label(
@@ -267,12 +288,17 @@ class DubbingHandlers:
         focus = presenters.board_focus(board) if target is None else _find_line(session.segments, target)
         return session, presenters.board_value(session, board, focus=focus), ""
 
-    def save_focused(self, session_id, key, board, start, end, speaker, original, translation, dub):
+    def save_focused(self, session_id, key, board, start, end, speaker, original, translation, dub,
+                     drama3_text=None, breeze_text=None, breeze_instructions=None):
         """Save the inspector's fields to the line it shows, found by ``key``.
 
         Outputs: board, table rows, inspector heading, fit, status, key.
         """
+        from h3_app.dubbing import enhance as dub_enhance
+
         begin, finish = segment_tools.parse_time(start), segment_tools.parse_time(end)
+        current_session = self._session(session_id)
+        lang_hint = pipeline.dub_language(current_session) if current_session is not None else ""
 
         def change(lines):
             index = _find_line(lines, key)
@@ -282,9 +308,34 @@ class DubbingHandlers:
                 raise H3Error("Start and end need times such as 01:13.5.")
             if not str(original or "").strip() and not str(translation or "").strip():
                 raise H3Error("A line needs its original text or a translation.")
+            new_translation = str(translation or "").strip()
+            translation_changed = new_translation != lines[index]["translation"]
             lines[index].update(start=begin, end=max(finish, begin + segment_tools.MIN_SEGMENT_SECONDS),
                                 speaker=segment_tools.speaker_id(speaker), source=str(original or "").strip(),
-                                translation=str(translation or "").strip(), dub=bool(dub))
+                                translation=new_translation, dub=bool(dub))
+            if translation_changed and drama3_text is None and breeze_text is None and breeze_instructions is None:
+                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                    lines[index].pop(enhanced_key, None)
+            else:
+                if drama3_text is not None:
+                    cleaned_d3 = dub_enhance.clean_drama3_text(drama3_text, plain_fallback=new_translation)
+                    if cleaned_d3:
+                        lines[index]["drama3_text"] = cleaned_d3
+                    else:
+                        lines[index].pop("drama3_text", None)
+                if breeze_text is not None or breeze_instructions is not None:
+                    raw_bt = lines[index].get("breeze_text", "") if breeze_text is None else breeze_text
+                    raw_bi = (lines[index].get("breeze_instructions", "")
+                              if breeze_instructions is None else breeze_instructions)
+                    norm_bt, norm_bi = dub_enhance.clean_breeze_fields(raw_bt, raw_bi, language_hint=lang_hint)
+                    if norm_bt:
+                        lines[index]["breeze_text"] = norm_bt
+                    else:
+                        lines[index].pop("breeze_text", None)
+                    if norm_bi:
+                        lines[index]["breeze_instructions"] = norm_bi
+                    else:
+                        lines[index].pop("breeze_instructions", None)
             return lines[index]
 
         session, value, status = self._change_lines(session_id, board, change)
@@ -432,6 +483,16 @@ class DubbingHandlers:
             lines = segment_tools.from_rows(rows)
             current = self._session(session_id)
             if current is not None:
+                existing_enhanced = {
+                    (round(float(seg["start"]), 3), seg["speaker"], seg["source"], seg["translation"]): {
+                        k: seg[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if seg.get(k)
+                    }
+                    for seg in current.segments
+                }
+                for line in lines:
+                    sig = (round(float(line["start"]), 3), line["speaker"], line["source"], line["translation"])
+                    if sig in existing_enhanced:
+                        line.update(existing_enhanced[sig])
                 pipeline.apply_same_language_rule(current, lines)
             session = sessions.update_segments(self._runtime(), session_id, lines)
         except (H3Error, ValueError) as exc:
@@ -556,11 +617,11 @@ class DubbingHandlers:
                        target_language, translate, translator, aligner, merge_gap, gemini_model, api_key, notes,
                        reuse=True, refine_timestamps=True, translation_context=False, project=None,
                        manual_reply="", style=pipeline.DEFAULT_STYLE, rewrite=False, shorten_lines=False,
-                       readings=False, moss_backend="", moss_model=""):
+                       readings=False, moss_backend="", moss_model="", drama3_tags=False):
         """Outputs: session id, board, table rows, status, plan. The plan marks the step running."""
         chosen = source or library
         steps = self._plan_steps(separate, separator_model, reuse, transcription, translate, translator,
-                                 target_language)
+                                 target_language, drama3_tags=drama3_tags)
         active = None
         try:
             if not chosen:
@@ -571,7 +632,7 @@ class DubbingHandlers:
                 str(api_key or ""), True, str(notes or ""), bool(reuse), bool(refine_timestamps),
                 bool(translation_context), str(manual_reply or ""), not self.services.gpu, str(style or ""),
                 bool(rewrite), shorten_lines=bool(shorten_lines), readings=bool(readings), moss_backend=moss_backend,
-                moss_model=moss_model)
+                moss_model=moss_model, drama3_tags=bool(drama3_tags))
             for update in self._cloud(lambda **kw: pipeline.analyze(request, **kw),
                                       without_gpu=transcription in pipeline.CLOUD_PIPELINES):
                 if isinstance(update, pipeline.Analysis):
@@ -627,10 +688,40 @@ class DubbingHandlers:
         except Exception as exc:
             yield gr.skip(), gr.skip(), self._failed(exc)
 
+    def enhance_lines(self, session_id, board, target="drama3", gemini_model="", api_key=""):
+        """Auto-enhance plain translations for Drama 3 / Breeze-TTS-2, or translate Drama 3 cues to Breeze-TTS-2.
+
+        Outputs: board, table rows, line status.
+        """
+        from h3_app.dubbing import enhance as dub_enhance
+
+        try:
+            session = sessions.load(self._runtime(), session_id)
+            indices = [index for index in presenters.board_picks(board) if index < len(session.segments)] or None
+            for update in self._cloud(
+                lambda **kw: dub_enhance.enhance_session_lines(
+                    session_id,
+                    indices,
+                    target=str(target or "drama3"),
+                    gemini_model=str(gemini_model or ""),
+                    api_key=str(api_key or ""),
+                    runtime=kw["runtime"],
+                ),
+                without_gpu=True,
+            ):
+                if isinstance(update, tuple):
+                    updated_session, message = update
+                    yield (presenters.board_value(updated_session, board),
+                           segment_tools.to_rows(updated_session.segments), message)
+                else:
+                    yield gr.skip(), gr.skip(), update
+        except Exception as exc:
+            yield gr.skip(), gr.skip(), self._failed(exc)
+
     # -- Chat models, by hand -------------------------------------------------
 
     def source_prompt(self, target_language, translate, notes, style=pipeline.DEFAULT_STYLE, shorten_lines=False,
-                      readings=False):
+                      readings=False, drama3_tags=False):
         """The prompt to send a chat model with audio or video."""
         target = str(target_language or "").strip()
         if translate and not target:
@@ -638,7 +729,8 @@ class DubbingHandlers:
         return dub_gemini.transcribe_prompt(target_language=target, translate=bool(translate),
                                             ignore_non_speech=True, notes=str(notes or ""),
                                             style=pipeline.style_text(style), shorten=bool(shorten_lines),
-                                            readings=bool(readings), accept_video=True)
+                                            readings=bool(readings), accept_video=True,
+                                            drama3_tags=bool(drama3_tags))
 
     def prepare_speech(self, source, library, separate, separator_model, reuse, target_language):
         """Outputs: audio file, status. Studio attaches the vocals; Workshop the soundtrack, or stems it has."""

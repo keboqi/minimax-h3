@@ -927,6 +927,85 @@ class StudioPageTests(PageTests):
         saved = load_lip_sync_takes(dub_video)
         self.assertEqual([t["id"] for t in saved["shots"]["0:speaker1"]["takes"]], ["t2"])
 
+    def test_enhance_endpoint_and_line_editing_preserve_plain_translation(self):
+        from h3_app.dubbing import enhance as dub_enhance
+
+        created = self.session([
+            {"start": 0, "end": 2, "speaker": "speaker1", "source": "Hello!", "translation": "Bonjour !"},
+            {"start": 3, "end": 5, "speaker": "speaker2", "source": "Really?", "translation": "Vraiment ?"},
+        ], target_language="French")
+
+        # 1. Source prompt and plan expose Drama 3 audio tags option
+        boot = self.client.get(f"{API}/boot").json()
+        self.assertIn("drama3_tags", boot["project_keys"])
+        self.assertIn("enhance_target", boot["project_keys"])
+        self.assertEqual([t["key"] for t in boot["enhance_targets"]], ["drama3", "breeze_tts2", "both"])
+
+        src_prompt = self.client.post(f"{API}/source-prompt", json={
+            "target_language": "French", "translate": True, "drama3_tags": True,
+        }).json()["prompt"]
+        self.assertIn("drama3_text", src_prompt)
+
+        steps = self.client.post(f"{API}/plan", json={
+            "pipeline": pipeline.PIPELINE_GEMINI, "target_language": "French",
+            "translate": True, "drama3_tags": True,
+        }).json()["steps"]
+        self.assertTrue(any("Drama 3 audio tags" in step["detail"] for step in steps))
+
+        # 2. Enhance a specific selected line (line index 1) via /dubbing/api/enhance
+        def fake_run_job(_run, _owner, _session, _family, values, callback):
+            return callback(*json.loads(json.dumps(values)))
+
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(dub_enhance, "_request_drama3_batch",
+                             return_value={"1": "Vraiment [surprised, rising] <emphasis>?</emphasis>"}):
+            res = self.client.post(f"{API}/enhance", json={
+                "session": created.id, "picked": [1], "target": "drama3",
+            })
+            self.assertEqual(res.status_code, 200, res.text)
+            done = self.wait("lines", created.id)
+            self.assertIsNone(done["error"])
+
+        board = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board["readiness"]["drama3_enhanced"], 1)
+        self.assertEqual(board["board"]["lines"][0]["drama3_text"], "")
+        self.assertIn("[surprised, rising]", board["board"]["lines"][1]["drama3_text"])
+        self.assertEqual(board["board"]["lines"][1]["translation"], "Vraiment ?")
+
+        # 3. Translate line 1 from Drama 3 format -> Breeze-TTS-2
+        with patch("h3_ui.dubbing.page.owned_generation", lambda callback, family: callback), \
+                patch("h3_ui.dubbing.page.run_job", fake_run_job), \
+                patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            res_breeze = self.client.post(f"{API}/enhance", json={
+                "session": created.id, "picked": [1], "target": "breeze_tts2",
+            })
+            self.assertEqual(res_breeze.status_code, 200)
+            self.assertIsNone(self.wait("lines", created.id)["error"])
+
+        board2 = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]
+        self.assertEqual(board2["readiness"]["breeze_enhanced"], 1)
+        self.assertIn("surprised, rising", board2["board"]["lines"][1]["breeze_instructions"])
+
+        # 4. Table edits to other lines keep enhanced fields; editing a line's plain translation clears stale tags
+        rows = [
+            [1, "0:00.0", "0:02.0", "speaker1", "Hello!", "Salut !", True],
+            [2, "0:03.0", "0:05.0", "speaker2", "Really?", "Vraiment ?", True],
+        ]
+        after_table = self.client.put(f"{API}/lines", json={"session": created.id, "rows": rows}).json()["session"]
+        self.assertIn("[surprised, rising]", after_table["board"]["lines"][1]["drama3_text"])
+        self.assertTrue(after_table["board"]["lines"][1]["breeze_instructions"])
+
+        key1 = {"index": 1, "start": 3, "speaker": "speaker2", "source": "Really?"}
+        edited = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key1, "start": "0:03.0", "end": "0:05.0",
+            "speaker": "speaker2", "original": "Really?", "translation": "Sérieusement ?", "dub": True,
+        }).json()["session"]
+        self.assertEqual(edited["board"]["lines"][1]["translation"], "Sérieusement ?")
+        self.assertEqual(edited["board"]["lines"][1]["drama3_text"], "")
+        self.assertEqual(edited["board"]["lines"][1]["breeze_instructions"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,11 @@ function legend(app, ready) {
   const lines = app.session.board.lines;
   const speakers = app.session.board.speakers.length;
   const item = (tone, count, label) => `<span class="legend-item"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</span>`;
+  const enhancedParts = [
+    r.drama3_enhanced ? `${r.drama3_enhanced} Drama 3 enhanced` : "",
+    r.breeze_enhanced ? `${r.breeze_enhanced} Breeze-TTS-2 enhanced` : "",
+  ].filter(Boolean);
+  const enhancedNote = enhancedParts.length ? `<span class="legend-item">${enhancedParts.join(" · ")}</span>` : "";
   if (app.session.same) {
     return [
       item("ready", r.voiced, "edited · will be voiced"),
@@ -84,6 +89,7 @@ function legend(app, ready) {
       r.failed.length ? item("fail", r.failed.length, "take failed") : "",
       r.long.length ? item("warn", r.long.length, "may be too long") : "",
       r.issues.length ? item("warn", r.issues.length, "to check") : "",
+      enhancedNote,
     ].join("");
   }
   return [
@@ -93,7 +99,18 @@ function legend(app, ready) {
     r.issues.length ? item("warn", r.issues.length, "to check") : "",
     r.failed.length ? item("fail", r.failed.length, "take failed") : "",
     `<span class="legend-item">${plural(speakers, "speaker")} · ${plural(lines.length, "line")}</span>`,
+    enhancedNote,
   ].join("");
+}
+
+function enhanceTargetOptions(app) {
+  const targets = app.boot.enhance_targets || [
+    {key: "drama3", label: "Drama 3"},
+    {key: "breeze_tts2", label: "Breeze-TTS-2"},
+    {key: "both", label: "Drama 3 + Breeze-TTS-2"},
+  ];
+  const current = app.settings.enhance_target || "drama3";
+  return targets.map((t) => `<option value="${esc(t.key)}" ${t.key === current ? "selected" : ""}>${esc(t.label)}</option>`).join("");
 }
 
 function readiness(app) {
@@ -122,8 +139,14 @@ function readiness(app) {
       </div>
       <div class="readiness-actions">
         ${fillable ? `<button type="button" class="btn btn-small" data-action="fill" data-busy="lines">Fill untranslated (${session.readiness.untranslated})</button>` : ""}
-        ${lines.some((line) => line.translation && line.dub) ? `<button type="button" class="btn btn-small" data-action="check-translations" ${app.checking ? "disabled" : ""}
-          title="Ask Gemini Decision whether each ${same ? "rewritten" : "translated"} line keeps its meaning and sounds natural. Uses the picked lines, or every line.">${app.checking ? "Checking…" : same ? "Check rewrites" : "Check translations"}</button>` : ""}
+        ${lines.some((line) => line.translation && line.dub) ? `
+          <span class="combine-tools">
+            <button type="button" class="btn btn-small" data-action="enhance-all" data-busy="lines"
+              title="Optional step: auto-enhance plain translations with audio tags and emotion cues, or translate Drama 3 tags to Breeze-TTS-2. Uses picked lines, or every voiced line.">${icon("sparkle", 14)} Enhance${app.picks.size ? ` (${app.picks.size})` : " lines"}</button>
+            <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance target">${enhanceTargetOptions(app)}</select>
+          </span>
+          <button type="button" class="btn btn-small" data-action="check-translations" ${app.checking ? "disabled" : ""}
+            title="Ask Gemini Decision whether each ${same ? "rewritten" : "translated"} line keeps its meaning and sounds natural. Uses the picked lines, or every line.">${app.checking ? "Checking…" : same ? "Check rewrites" : "Check translations"}</button>` : ""}
         <span class="combine-tools">
           <button type="button" class="btn btn-small" data-action="detect-combine" ${app.detecting ? "disabled" : ""}
             title="Pick neighbouring lines that read as one sentence, to review and combine">${app.detecting ? "Detecting…" : "Auto-detect combine"}</button>
@@ -221,6 +244,11 @@ function board(app) {
           ${pickedGroups(app).length ? `<button type="button" class="btn btn-small btn-primary" data-action="merge-groups" title="Join each detected group into one line">Combine ${plural(pickedGroups(app).length, "group")}</button>`
             : mergeable(app) ? '<button type="button" class="btn btn-small" data-action="merge-lines" title="Join these lines into one line">Combine</button>' : ""}
           <button type="button" class="btn btn-small" data-action="translate" data-busy="lines">${againLabel(app)}</button>
+          <span class="combine-tools">
+            <button type="button" class="btn btn-small" data-action="enhance-picked" data-busy="lines"
+              title="Auto-enhance picked lines or translate Drama 3 format to Breeze-TTS-2">${icon("sparkle", 14)} Enhance</button>
+            <select class="enhance-select" data-setting="enhance_target" aria-label="Enhance picked lines target">${enhanceTargetOptions(app)}</select>
+          </span>
           ${app.boot.gpu ? '<button type="button" class="btn btn-small" data-action="take" data-busy="lines">New takes</button>' : ""}
           <button type="button" class="btn btn-small" data-action="copy-lines-prompt">Copy ${same ? "rewrite" : "translation"} prompt</button>
           <button type="button" class="btn btn-small" data-action="clear-picks">Clear</button>
@@ -241,6 +269,16 @@ function board(app) {
             <span class="line-meta"><span class="speaker" style="color:${TONES[line.tone]}">${esc(line.label)}</span>
               <span class="muted small ellipsis">${esc(line.source)}</span></span>
             <span class="line-new ${line.translation ? (line.dub ? "" : "muted") : "missing"}">${esc(line.translation || (same ? "No new text" : "Not translated yet"))}</span>
+            ${(line.drama3_text || line.breeze_text || line.breeze_instructions) ? `
+              <span class="enhance-row-meta">
+                ${line.drama3_text ? `<span class="chip chip-quiet" title="${esc(line.drama3_text)}">Drama 3</span>` : ""}
+                ${(line.breeze_text || line.breeze_instructions) ? `<span class="chip chip-quiet" title="${esc([line.breeze_instructions, line.breeze_text].filter(Boolean).join(" · "))}">Breeze-TTS-2</span>` : ""}
+                <span class="muted small ellipsis">${esc(
+                  (app.settings.tts_engine === "breeze_tts2" && (line.breeze_text || line.breeze_instructions))
+                    ? [line.breeze_instructions && `[${line.breeze_instructions}]`, line.breeze_text].filter(Boolean).join(" ")
+                    : (line.drama3_text || [line.breeze_instructions && `[${line.breeze_instructions}]`, line.breeze_text].filter(Boolean).join(" "))
+                )}</span>
+              </span>` : ""}
             ${line.problem ? `<span class="small fail-text">${esc(line.problem)}</span>` : ""}
             ${line.check ? `<span class="small warn-text">${esc(line.check)}</span>` : ""}
           </button>
@@ -341,9 +379,45 @@ function inspector(app) {
         </div>
         <span class="muted small">Fields save when you leave them; times also on Enter. Pick a speaker or type a new name.</span>
         <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
-        <label class="field">${same ? "New text" : "Translation"}<textarea data-line-field="translation" rows="3"
+        <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
           placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
         ${same && line.edited && line.translation ? '<button type="button" class="linkish small" data-action="revert">Revert to what was said</button>' : ""}
+        <div class="sub stack-10 enhance-panel">
+          <div class="row row-wrap align-center">
+            <div class="grow">
+              <strong>Speech enhancement</strong>
+              <span class="muted small"> · optional audio tags &amp; emotion</span>
+            </div>
+            <div class="row row-wrap enhance-btn-row">
+              <button type="button" class="btn btn-small" data-action="enhance-line" data-target="drama3" data-busy="lines"
+                title="Auto-generate Drama 3 delivery cues and audio tags for ${app.picks.size ? "picked lines" : "this line"}">${icon("sparkle", 13)} Drama 3</button>
+              <button type="button" class="btn btn-small" data-action="enhance-line" data-target="breeze_tts2" data-busy="lines"
+                title="${line.drama3_text ? "Translate Drama 3 cues and tags into Breeze-TTS-2 voice direction and official tags" : "Auto-generate Breeze-TTS-2 voice direction and official audio tags"}">${icon("sparkle", 13)} ${line.drama3_text ? "Drama 3 → Breeze" : "Breeze-TTS-2"}</button>
+              <button type="button" class="btn btn-small" data-action="enhance-line" data-target="both" data-busy="lines"
+                title="Generate both Drama 3 enhanced and Breeze-TTS-2 enhanced">${icon("sparkle", 13)} Both</button>
+            </div>
+          </div>
+          <div class="field">
+            <div class="row align-center">
+              <label for="inspector-drama3" class="small-label grow"><strong>Drama 3 enhanced</strong> · [delivery cues], [sighs] &amp; &lt;scoped&gt; tags</label>
+              ${line.drama3_text ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="drama3">Clear</button>' : ""}
+            </div>
+            <textarea id="inspector-drama3" data-line-field="drama3_text" rows="2"
+              placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text || "")}</textarea>
+          </div>
+          <div class="field">
+            <div class="row align-center">
+              <label for="inspector-breeze-text" class="small-label grow"><strong>Breeze-TTS-2 enhanced</strong> · direction &amp; (tags) / [标签]</label>
+              ${(line.breeze_text || line.breeze_instructions) ? '<button type="button" class="linkish small" data-action="clear-enhance" data-field="breeze">Clear</button>' : ""}
+            </div>
+            <input id="inspector-breeze-inst" data-line-field="breeze_instructions"
+              value="${esc(line.breeze_instructions || "")}"
+              placeholder="Voice direction / emotion (same language as speech)…"
+              aria-label="Breeze-TTS-2 voice direction">
+            <textarea id="inspector-breeze-text" data-line-field="breeze_text" rows="2"
+              placeholder="Optional — spoken text with official tags, e.g. (sighs) or [叹气]">${esc(line.breeze_text || "")}</textarea>
+          </div>
+        </div>
         ${fit(line)}
         <div class="grid-2">
           <button type="button" class="btn" data-action="listen">${icon("speaker")} Original</button>
@@ -475,6 +549,17 @@ function translateBody(app, picked) {
     rewrite: same && s.rewrite && !s.rewrite_by_hand, shorten_lines: s.shorten_lines, readings: s.readings};
 }
 
+function enhanceBody(app, picked, targetOverride = "") {
+  const s = app.settings;
+  return {
+    session: app.session.id,
+    picked,
+    target: targetOverride || s.enhance_target || "drama3",
+    gemini_model: s.gemini_model,
+    api_key: app.apiKey,
+  };
+}
+
 function tableRows(app) {
   const rows = [];
   for (const tr of document.querySelectorAll(".lines-table tbody tr")) {
@@ -600,6 +685,13 @@ export function bindReview(app) {
       app.startRun("translate", translateBody(app, [...app.picks]));
     } else if (action === "fill") {
       app.startRun("translate", translateBody(app, []));
+    } else if (action === "enhance-all" || action === "enhance-picked") {
+      app.startRun("enhance", enhanceBody(app, [...app.picks]));
+    } else if (action === "enhance-line") {
+      app.startRun("enhance", enhanceBody(app, lineNumbers(app), target.dataset.target || ""));
+    } else if (action === "clear-enhance") {
+      if (target.dataset.field === "drama3") saveLine(app, {drama3_text: ""});
+      else if (target.dataset.field === "breeze") saveLine(app, {breeze_text: "", breeze_instructions: ""});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "lines", session: app.session.id})).message);

@@ -165,6 +165,8 @@ function transcription(app) {
   const same = isSame(app);
   const translator = app.settings.translator;
   const cloud = pipe === app.boot.pipelines.find((p) => p.label === "Gemini (cloud)")?.key;
+  const geminiTranscribe = Boolean(cloud || manual);
+  const transcribeTagsAvailable = geminiTranscribe && (app.settings.translate || same);
   const needsGemini = cloud
     || (translator === gemini(app) && (!same || app.settings.rewrite) && !app.settings.rewrite_by_hand);
   // Any Gemini prompt that writes the new text: transcription that translates, the translator or rewriter.
@@ -226,8 +228,8 @@ function transcription(app) {
           </label>
           <p class="muted small grow-2" style="align-self:flex-end;margin:0 0 8px">Uses the session Gemini API key from System, or server GEMINI_API_KEY.</p>
         </div>` : ""}
-      ${prompted ? `<div class="sub stack-8"><strong>Gemini prompt</strong>
-        ${promptOptions(app.settings, {same})}</div>` : ""}
+      ${(prompted || transcribeTagsAvailable) ? `<div class="sub stack-8"><strong>Gemini prompt</strong>
+        ${promptOptions(app.settings, {same, translateOptions: prompted, transcribe: transcribeTagsAvailable})}</div>` : ""}
     </section>`;
 }
 
@@ -299,7 +301,7 @@ function schedulePlan(app) {
   const s = app.settings;
   const body = {separate: s.separate, separator_model: s.separator_model, reuse: s.reuse, pipeline: selectedPipeline(app),
     translate: s.translate, translator: s.translator, target_language: s.target_language, rewrite: s.rewrite,
-    rewrite_style: s.rewrite_style};
+    rewrite_style: s.rewrite_style, drama3_tags: s.drama3_tags};
   const key = JSON.stringify(body);
   if (key === planKey) return;
   planKey = key;
@@ -429,7 +431,8 @@ export function bindSource(app) {
     } else if (action === "copy-source-prompt") {
       try {
         const {prompt} = await api.post("source-prompt", {target_language: s.target_language, translate: s.translate,
-          notes: s.notes, style: s.style, shorten_lines: s.shorten_lines, readings: s.readings});
+          notes: s.notes, style: s.style, shorten_lines: s.shorten_lines, readings: s.readings,
+          drama3_tags: s.drama3_tags});
         toast(await copyText(prompt) ? "Prompt copied. Attach either the original video or the audio." : "Copy failed.");
       } catch (error) {
         toast(error.message, {error: true});

@@ -45,6 +45,7 @@ const PATHS = {
   link: '<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"></path>',
   chevron: '<path d="M9 6l6 6-6 6"></path>',
   arrow: '<path d="M5 12h14M13 6l6 6-6 6"></path>',
+  sparkle: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9z"></path>',
 };
 
 export const icon = (name, px = 16) => `<svg width="${px}" height="${px}" viewBox="0 0 24 24" fill="none"
@@ -87,12 +88,17 @@ export const seg = (name, options, current, {label = "", disabled = false} = {})
 
 // Gemini prompt options, off by default: used by Gemini transcription, the Gemini translator or
 // rewriter, and every copied prompt.
-export const promptOptions = (settings, {same = false} = {}) => `
+export const promptOptions = (settings, {same = false, translateOptions = true, transcribe = false} = {}) => `
   <div class="stack-8">
+    ${translateOptions ? `
     <label class="check"><input type="checkbox" data-setting="shorten_lines" ${settings.shorten_lines ? "checked" : ""}>
       <span>Shorten long lines<br><span class="muted small">Gemini shortens a ${same ? "rewrite" : "translation"}
       only when it would take clearly longer to say than the original line.</span></span></label>
     <label class="check"><input type="checkbox" data-setting="readings" ${settings.readings ? "checked" : ""}>
       <span>Mark Chinese readings<br><span class="muted small">For Chinese dubs: Gemini adds pinyin only to easily
-      misread characters, such as 还{huan2}. Subtitles show the characters only.</span></span></label>
+      misread characters, such as 还{huan2}. Subtitles show the characters only.</span></span></label>` : ""}
+    ${transcribe ? `
+    <label class="check"><input type="checkbox" data-setting="drama3_tags" data-redraw ${settings.drama3_tags ? "checked" : ""}>
+      <span>Add Drama 3 audio tags and emotion cues<br><span class="muted small">Gemini listens for vocal emotion,
+      laughs, sighs, whispers and emphasis, keeping Translation in plain text and filling Drama 3 enhanced on each line.</span></span></label>` : ""}
   </div>`;

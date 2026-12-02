@@ -91,7 +91,16 @@ function settings(app) {
             }[s.voice_mode] || ""}</span>
           </div>
           <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
-          ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
+          ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}
+            <span class="muted small">${(s.tts_engine || "drama3") === "breeze_tts2"
+              ? (app.session.readiness?.breeze_enhanced
+                ? `${app.session.readiness.breeze_enhanced} of ${app.session.readiness.voiced} voiced lines use Breeze-TTS-2 direction & tags.`
+                : app.session.readiness?.drama3_enhanced
+                  ? `${app.session.readiness.drama3_enhanced} lines have Drama 3 tags (auto-adapted on dub, or translate in Review lines).`
+                  : "Optional: enhance lines with emotion & audio tags in Review lines.")
+              : (app.session.readiness?.drama3_enhanced
+                ? `${app.session.readiness.drama3_enhanced} of ${app.session.readiness.voiced} voiced lines use Drama 3 cues & tags.`
+                : "Optional: enhance lines with Drama 3 audio tags in Review lines.")}</span></div>` : ""}
         </div>
       </div>
       <div class="sec">

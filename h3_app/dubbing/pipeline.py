@@ -189,6 +189,7 @@ class AnalyzeRequest:
     readings: bool = False
     moss_backend: str = ""
     moss_model: str = ""
+    drama3_tags: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,6 +313,9 @@ def _copy_lines(session: sessions.Session, indices: list[int]) -> None:
         updated = latest.segments
         for line in updated:
             if (line["start"], line["speaker"], line["source"]) in keys:
+                if line["translation"] and line["translation"] != line["source"]:
+                    for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                        line.pop(enhanced_key, None)
                 line["translation"], line["dub"] = line["source"], False
         latest.segments = updated
 
@@ -465,7 +469,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
                                               translate=request.translate and not same,
                                               ignore_non_speech=request.ignore_non_speech,
                                               notes=request.notes, style=style_text(request.style),
-                                              shorten=request.shorten_lines, readings=request.readings))
+                                              shorten=request.shorten_lines, readings=request.readings,
+                                              drama3_tags=request.drama3_tags))
     else:
         reply = yield from blocking(
             "Finding speech and transcribing with Qwen3-ASR",
@@ -561,6 +566,8 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             settings["shorten"] = True
         if translating and request.readings:
             settings["readings"] = True
+        if request.drama3_tags and (translating or str(request.target_language or "").strip() == SAME_LANGUAGE):
+            settings["drama3_tags"] = True
     elif request.pipeline == PIPELINE_MANUAL:
         settings.update(reply=hashlib.sha256(str(request.manual_reply).encode("utf-8")).hexdigest())
     else:
@@ -738,6 +745,9 @@ def _save_translations(session: sessions.Session, results: dict, target: str) ->
                        == (start, speaker, source)]
             chosen = index if index in matches else matches[0] if len(matches) == 1 else None
             if chosen is not None:
+                if updated[chosen]["translation"] != text:
+                    for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                        updated[chosen].pop(enhanced_key, None)
                 updated[chosen]["translation"] = text
                 if target == SAME_LANGUAGE:
                     updated[chosen]["dub"] = bool(text.strip()) and not unchanged(updated[chosen])
@@ -1106,13 +1116,20 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     resolved_tts = normalize_speech_engine(request.tts_engine)
     is_breeze = resolved_tts == ENGINE_BREEZE_TTS2
     speaker = create_line_speaker(runtime, resolved_tts) if is_breeze else LineSpeaker(runtime)
-    breeze_lines = {}
-    if is_breeze:
-        from h3_app.audio.breeze_script import adapt_line_deterministic
+    from .enhance import breeze_line_for_segment, clean_drama3_text
 
+    breeze_lines = {}
+    drama3_lines: dict[int, str] = {}
+    if is_breeze:
+        lang_hint = dub_language(session)
         sampling.update(temperature=min(1.5, temperature), top_k=top_k or 50)
-        breeze_lines = {line.index: adapt_line_deterministic(line.segment["translation"])
+        breeze_lines = {line.index: breeze_line_for_segment(line.segment, language_hint=lang_hint)
                         for line in planned}
+    else:
+        for line in planned:
+            raw_d3 = str(line.segment.get("drama3_text") or "").strip()
+            cleaned_d3 = clean_drama3_text(raw_d3, plain_fallback=line.segment["translation"]) if raw_d3 else ""
+            drama3_lines[line.index] = cleaned_d3 or line.segment["translation"]
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
@@ -1121,7 +1138,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     for line in planned:
         staged.setdefault(line.reference, speaker.reference(line.reference))
         adapted = breeze_lines.get(line.index)
-        text = adapted.text if adapted else line.segment["translation"]
+        text = adapted.text if adapted else drama3_lines[line.index]
         line_sampling = {**sampling, "instructions": adapted.instructions} if adapted else sampling
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
                                       reference=staged[line.reference].stem, transcript=line.transcript,
@@ -1160,7 +1177,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
                  for line in pending]
         speaker_options = {"line_instructions": {idx: adapted.instructions for idx, adapted in breeze_lines.items()}}
     else:
-        lines = [(line, line.segment["translation"], staged[line.reference], line.transcript) for line in pending]
+        lines = [(line, drama3_lines[line.index], staged[line.reference], line.transcript) for line in pending]
         speaker_options = {}
     try:
         with closing(speaker.speak(lines, sampling=sampling, parallel=request.parallel,

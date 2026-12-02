@@ -72,7 +72,8 @@ function defaults(boot) {
     gemini_model: boot.default_gemini_model, separate: true, separator_model: boot.default_separator, reuse: true,
     aligner: true, merge_gap: 0.35, refine_timestamps: true, translation_context: false,
     // Gemini prompt options, off by default.
-    shorten_lines: false, readings: false,
+    shorten_lines: false, readings: false, drama3_tags: false,
+    enhance_target: boot.default_enhance_target || "drama3",
     voice_mode: boot.voice_modes[0], preset: "Balance", tts_engine: boot.default_tts_engine || "drama3",
     timing: boot.timings[0].key, max_speed: 1.35,
     speech_volume: 100, background_volume: 100, keep_original: true, regenerate: "", parallel: 16,

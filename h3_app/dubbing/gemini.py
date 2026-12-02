@@ -33,7 +33,7 @@ TRANSCRIBE_PROMPT = (
     "Use an empty overlaps array when there is no simultaneous speech. "
     "Timestamps cut the audio for voice cloning, so they must be exact: start at the first syllable, end at "
     "the last, with no padding and no rounding to whole seconds. Keep each segment under about 12 seconds, "
-    "splitting long speeches at sentence ends.{style}{notes}{shorten}{readings}"
+    "splitting long speeches at sentence ends.{style}{notes}{shorten}{readings}{drama3_tags}"
 )
 VIDEO_SPEAKER_CUES = (
     "If the attachment is a video, use its soundtrack and visible speaking activity together to identify "
@@ -85,6 +85,24 @@ READINGS = (
 )
 READINGS_TRANSCRIBE = " In translated_text written in Chinese, " + READINGS.format() + " Never mark source_text."
 READINGS_LINES = " When the {kind} is in Chinese, " + READINGS
+NON_SPEECH_WITH_TAGS = (
+    "Ignore crowd noise, singing and background voices that are not clear dialogue, while noting "
+    "each active speaker's own laughs, sighs, gasps or breaths inside their segment's drama3_text. "
+)
+DRAMA3_TAGS_RULES = (
+    ' Keep "{plain_field}" in plain spoken words without bracket cues or XML tags. Also include '
+    '"drama3_text" in each segment: the exact same spoken words (and any brace pronunciation notes) as '
+    '"{plain_field}", enriched for Fish Audio Drama 3 using the speaker\'s emotion, delivery and vocal '
+    'reactions heard in the audio. Use only supported Drama 3 controls: (1) delivery cues in brackets '
+    '(2-5 plain English words such as [softly, hesitant], [warm and reassuring], [urgent, speaking quickly], '
+    '[turning sharp, accusing]) placed AFTER the opening word or phrase (or first two CJK characters), '
+    'never opening or ending a line, at most 1 per sentence and 2 per line, and never pause cues like '
+    '[pause] or [beat]; (2) audible vocal events where heard in the audio (only [laughs], [laughing], '
+    '[small laugh], [chuckles], [sighs], [shaky breath], [gasps], [coughs], [clears throat], [sniffs], '
+    '[scoffs], [groans], [exhales], [inhales]); and (3) scoped prosody tags wrapping 1-4 key words only, '
+    'never opening a line or wrapping the whole line, never nested (only <whisper>, <soft>, <emphasis>, '
+    '<stress>, <forceful>, <fast>, <slow>). Calm, neutral lines may leave "drama3_text" plain.'
+)
 
 
 # Hy-MT2's documented wording for a style, which Hy-MT's prompt shares.
@@ -149,38 +167,44 @@ def _line_request(kind: str, texts: list[str], seconds: list[float] | None, *, t
 
 def transcribe_prompt(*, target_language: str, translate: bool, ignore_non_speech: bool, notes: str = "",
                       style: str = "", shorten: bool = False, readings: bool = False,
-                      accept_video: bool = False) -> str:
+                      accept_video: bool = False, drama3_tags: bool = False) -> str:
     """The transcription prompt. The copied version can also use a video attachment.
 
     A dub in the same language only transcribes: its lines are copied or rewritten afterwards.
     ``shorten`` asks Gemini to shorten translations that would clearly run long, ``readings`` for pinyin
     notes on easily misread characters in Chinese translations; both apply only when this prompt translates.
+    ``drama3_tags`` asks Gemini to add ``drama3_text`` with Drama 3 delivery cues, vocal events and scoped
+    tags from the heard speech while keeping ``translated_text`` plain.
     """
     notes = str(notes or "").strip()
-    translate = translate and target_language != segment_tools.SAME_LANGUAGE
+    same = target_language == segment_tools.SAME_LANGUAGE
+    translate = translate and not same
+    tag_field = "translated_text" if translate else ("source_text" if same else "")
+    use_tags = bool(drama3_tags and tag_field)
     return TRANSCRIBE_PROMPT.format(
         media="attached audio or video" if accept_video else "audio",
         speaker_cues=VIDEO_SPEAKER_CUES if accept_video else "",
         translate_clause=f" and translate it into {target_language} with wording that "
                          "can be said in the same time as the original line, since it is dubbed over it."
         if translate else " in its original language without translating it.",
-        non_speech=NON_SPEECH if ignore_non_speech else "",
+        non_speech=(NON_SPEECH_WITH_TAGS if use_tags else NON_SPEECH) if ignore_non_speech else "",
         translated_clause=f" (the {target_language} translation)" if translate else " (an empty string)",
         style=_style(style) if translate else "",
         notes=f" Translation notes: {notes}" if translate and notes else "",
         shorten=SHORTEN_TRANSCRIBE if translate and shorten else "",
         readings=READINGS_TRANSCRIBE if translate and readings else "",
+        drama3_tags=DRAMA3_TAGS_RULES.format(plain_field=tag_field) if use_tags else "",
     ) + (VISUAL_SPEAKER_PROMPT if accept_video else "")
 
 
 def transcribe(audio: Path, *, model: str, api_key: str, target_language: str, translate: bool,
                ignore_non_speech: bool, notes: str = "", style: str = "", shorten: bool = False,
-               readings: bool = False) -> dict:
+               readings: bool = False, drama3_tags: bool = False) -> dict:
     """Transcribe one audio file with speaker descriptions and overlap intervals."""
     key = gemini.api_key(api_key)
     prompt = transcribe_prompt(target_language=target_language, translate=translate,
                                ignore_non_speech=ignore_non_speech, notes=notes, style=style, shorten=shorten,
-                               readings=readings)
+                               readings=readings, drama3_tags=drama3_tags)
     with gemini.Session(key) as session:
         raw = _generate(session, _model(model), [{"text": prompt}, session.file_part(Path(audio))],
                         json_reply=True)

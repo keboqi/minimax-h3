@@ -2706,5 +2706,208 @@ class DubRenderTests(Workspace):
         self.assertAlmostEqual(float(part.mean()), 0.5, places=3)
 
 
+class SpeechEnhancementTests(Workspace):
+    def test_gemini_transcribe_prompt_and_parser_support_drama3_tags_while_keeping_translation_plain(self):
+        from h3_app.dubbing import gemini as dub_gemini
+
+        base_prompt = dub_gemini.transcribe_prompt(
+            target_language="English", translate=True, ignore_non_speech=True
+        )
+        self.assertNotIn("drama3_text", base_prompt)
+
+        tagged_prompt = dub_gemini.transcribe_prompt(
+            target_language="English", translate=True, ignore_non_speech=True, drama3_tags=True
+        )
+        self.assertIn("drama3_text", tagged_prompt)
+        self.assertIn('Keep "translated_text" in plain spoken words', tagged_prompt)
+
+        # Cache key distinguishes drama3_tags=True while keeping drama3_tags=False unchanged
+        req_plain = pipeline.AnalyzeRequest("clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro")
+        req_tagged = pipeline.AnalyzeRequest(
+            "clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro", drama3_tags=True
+        )
+        self.assertNotEqual(pipeline._transcript_key(req_plain), pipeline._transcript_key(req_tagged))
+        self.assertNotIn("drama3_tags", json.loads(pipeline._transcript_key(req_plain)))
+
+        # parse_transcript strips stray cues from translation and repairs opening cues in drama3_text
+        raw_reply = json.dumps({
+            "speakers": [{"id": "speaker1", "description": "female, warm"}],
+            "segments": [
+                {
+                    "start": "00:01.000",
+                    "end": "00:03.500",
+                    "speaker": "speaker1",
+                    "source_text": "本当にありがとう！",
+                    "translated_text": "[warmly] Thank you <emphasis>so much</emphasis>!",
+                    "drama3_text": "[warmly] Thank you <emphasis>so much</emphasis>! [sighs]",
+                }
+            ],
+        })
+        parsed = segments.parse_transcript(raw_reply)
+        seg = parsed["segments"][0]
+        self.assertEqual(seg["translation"], "Thank you so much!")
+        self.assertEqual(seg["drama3_text"], "Thank [warmly] you <emphasis>so much</emphasis>! [sighs]")
+
+    def test_enhance_session_lines_auto_drama3_and_translate_to_breeze(self):
+        from h3_app.dubbing import enhance as dub_enhance
+
+        src_file = self.root / "sample.wav"
+        src_file.write_bytes(b"audio")
+        session = sessions.create(self.runtime, src_file, video=False)
+        session.data.update(target_language="English", speakers={"speaker1": "Calm detective"})
+        session.segments = [
+            {"start": 0.0, "end": 2.5, "speaker": "speaker1", "source": "静かにして。", "translation": "Keep your voice down."},
+            {"start": 3.0, "end": 5.0, "speaker": "speaker1", "source": "手遅れだ。", "translation": "It is already too late."},
+        ]
+        session.save()
+
+        # 1. Auto-enhance only selected line 0 for Drama 3 (with word fidelity enforcement)
+        fake_drama_reply = {
+            "0": "[hushed, tense] Keep your <whisper>voice down</whisper>.",
+        }
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(dub_enhance, "_request_drama3_batch", return_value=fake_drama_reply):
+            updates = list(dub_enhance.enhance_session_lines(
+                session.id, [0], target="drama3", runtime=self.runtime
+            ))
+        updated, msg = updates[-1]
+        self.assertIn("Enhanced 1 line(s) for Drama 3", msg)
+        self.assertEqual(updated.segments[0]["translation"], "Keep your voice down.")
+        self.assertEqual(updated.segments[0]["drama3_text"], "Keep [hushed, tense] your <whisper>voice down</whisper>.")
+        self.assertNotIn("drama3_text", updated.segments[1])
+
+        # 2. Word-altering Drama 3 LLM output is rejected cleanly while keeping plain translation
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(dub_enhance, "_request_drama3_batch", return_value={"1": "Completely different words here."}):
+            updates2 = list(dub_enhance.enhance_session_lines(
+                session.id, [1], target="drama3", runtime=self.runtime
+            ))
+        updated2, msg2 = updates2[-1]
+        self.assertIn("kept plain", msg2)
+        self.assertEqual(updated2.segments[1]["drama3_text"], "It is already too late.")
+
+        # 3. Translate Drama 3 format -> Breeze-TTS-2 offline (rule fallback when no API key)
+        sessions.modify(session, lambda s: s.segments[0].update(
+            drama3_text="Keep [hushed, tense] your <whisper>voice down</whisper>. [sighs]"
+        ))
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            updates3 = list(dub_enhance.enhance_session_lines(
+                session.id, [0], target="breeze_tts2", runtime=self.runtime
+            ))
+        updated3, msg3 = updates3[-1]
+        self.assertIn("Breeze-TTS-2", msg3)
+        self.assertEqual(updated3.segments[0]["translation"], "Keep your voice down.")
+        self.assertIn("(whispers)", updated3.segments[0]["breeze_text"])
+        self.assertIn("(sighs)", updated3.segments[0]["breeze_text"])
+        self.assertIn("hushed, tense", updated3.segments[0]["breeze_instructions"])
+
+        # 4. Enhance "both" populates both drama3_text and breeze fields via LLM
+        breeze_llm_reply = {
+            "items": [{
+                "id": "1",
+                "language": "en",
+                "instructions": "Speak with quiet, heavy resignation.",
+                "text": "(sighs) It is already too late.",
+            }]
+        }
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                patch.object(dub_enhance, "_request_drama3_batch",
+                             return_value={"1": "It is [heavy, resigned] already <slow>too late</slow>. [sighs]"}), \
+                patch("h3_app.audio.breeze_script.common.write_prompt",
+                      return_value=(json.dumps(breeze_llm_reply), "Enhanced")):
+            updates4 = list(dub_enhance.enhance_session_lines(
+                session.id, [1], target="both", gemini_model="gemini-2.5-pro", runtime=self.runtime
+            ))
+        updated4, msg4 = updates4[-1]
+        self.assertIn("both Drama 3 and Breeze-TTS-2", msg4)
+        seg1 = updated4.segments[1]
+        self.assertEqual(seg1["translation"], "It is already too late.")
+        self.assertIn("[heavy, resigned]", seg1["drama3_text"])
+        self.assertEqual(seg1["breeze_instructions"], "Speak with quiet, heavy resignation.")
+        self.assertEqual(seg1["breeze_text"], "(sighs) It is already too late.")
+
+    def test_synthesize_uses_drama3_and_breeze_enhanced_fields_while_keeping_plain_translation(self):
+        from h3_app.audio import pcm as audio_pcm
+        from h3_app.drama3.serving.speech import SpokenLine
+
+        src_file = self.root / "voice.wav"
+        tone = (0.2 * np.sin(np.linspace(0, 2 * np.pi * 220 * 1.5, int(pipeline.RATE * 1.5)))).astype(np.float32)
+        audio_pcm.write_wav(tone, pipeline.RATE, src_file)
+        wav_bytes = audio_pcm.encode_wav(tone, pipeline.RATE)
+
+        session = sessions.create(self.runtime, src_file, video=False)
+        session_audio = session.root / "audio.wav"
+        audio_pcm.write_wav(tone, pipeline.RATE, session_audio)
+        session.set_file("audio", session_audio)
+        session.data.update(target_language="Chinese")
+        session.segments = [{
+            "start": 0.0,
+            "end": 1.5,
+            "speaker": "speaker1",
+            "source": "Wait!",
+            "translation": "等一下！",
+            "drama3_text": "等一 [urgent, breathless] <emphasis>下</emphasis>！ [gasps]",
+            "breeze_instructions": "带着急促紧张的语气喊出。",
+            "breeze_text": "[惊呼] 等一下！",
+            "dub": True,
+        }]
+        session.save()
+
+        seen_drama3_texts: list[str] = []
+
+        class _FakeDrama3Speaker:
+            label = "Drama 3"
+            settings = None
+            take_engine_id = "drama3-test"
+
+            def __init__(self, _runtime):
+                pass
+
+            def reference(self, path):
+                return Path(path)
+
+            @staticmethod
+            def budget(_text):
+                return 512
+
+            def ready(self, _free_gpu, _hf_token=None):
+                return iter(())
+
+            def speak(self, lines, **_kwargs):
+                for item in lines:
+                    seen_drama3_texts.append(item[1])
+                yield [SpokenLine(item[0], wav_bytes, tone, pipeline.RATE, "") for item in lines]
+
+        planned = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
+        with patch("h3_app.drama3.serving.speech.LineSpeaker", _FakeDrama3Speaker), \
+                patch.object(pipeline.tools, "stop"):
+            list(pipeline._synthesize(
+                planned, pipeline.DubRequest(session.id, tts_engine="drama3"),
+                session, runtime=self.runtime, free_gpu=lambda: None,
+            ))
+        self.assertEqual(seen_drama3_texts, ["等一 [urgent, breathless] <emphasis>下</emphasis>！ [gasps]"])
+        self.assertEqual(session.segments[0]["translation"], "等一下！")
+
+        seen_breeze: list[tuple[str, dict]] = []
+
+        class _FakeBreezeSpeaker(_FakeDrama3Speaker):
+            label = "Breeze-TTS-2"
+            take_engine_id = "breeze-test"
+
+            def speak(self, lines, *, line_instructions=None, **_kwargs):
+                for item in lines:
+                    seen_breeze.append((item[1], dict(line_instructions or {})))
+                yield [SpokenLine(item[0], wav_bytes, tone, pipeline.RATE, "") for item in lines]
+
+        planned_breeze = pipeline._plan(session, [0], pipeline.VOICE_LINE, self.runtime)
+        with patch("h3_app.audio.tts.create_line_speaker", return_value=_FakeBreezeSpeaker(self.runtime)), \
+                patch.object(pipeline.tools, "stop"):
+            list(pipeline._synthesize(
+                planned_breeze, pipeline.DubRequest(session.id, tts_engine="breeze_tts2"),
+                session, runtime=self.runtime, free_gpu=lambda: None,
+            ))
+        self.assertEqual(seen_breeze, [("[惊呼] 等一下！", {0: "带着急促紧张的语气喊出。"})])
+
+
 if __name__ == "__main__":
     unittest.main()
