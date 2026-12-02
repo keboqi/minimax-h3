@@ -118,7 +118,12 @@ def _thumb(storyboard_id, board, scene, media) -> str | None:
     return thumb_url(storyboard_id, picture) if picture else None
 
 
-def _scene(storyboard_id, board, index, states, continuations) -> dict[str, Any]:
+def _previous_ending_url(storyboard_id: str, scene_id: str, prev_take_id: str) -> str:
+    return (f"/storyboard/api/boards/{storyboard_id}/scenes/{scene_id}/thumb-previous-ending?"
+            + urlencode({"take": prev_take_id}))
+
+
+def _scene(storyboard_id, board, index, states, continuations, *, start_seconds: float = 0.0) -> dict[str, Any]:
     scene = board["scenes"][index]
     media = sb.scene_media(scene)
     flow = sb.flows_from_previous(board, index)
@@ -159,6 +164,16 @@ def _scene(storyboard_id, board, index, states, continuations) -> dict[str, Any]
         _, cast_images = sb.model.cast_prompt(board, scene)
         pictures = [{"tag": tag, **_media(storyboard_id, path, picture=True)}
                     for path, tag in zip([*cast_images, *media["ref_images"]], sb.picture_tags(board, scene))]
+    previous_ending = None
+    previous_video = None
+    if index > 0:
+        prev_scene = board["scenes"][index - 1]
+        prev_take = sb.active_take(board, prev_scene)
+        prev_path = prev_take.get("video") if isinstance(prev_take, dict) else None
+        if prev_take and prev_path and Path(prev_path).is_file():
+            previous_ending = _previous_ending_url(storyboard_id, scene["id"], prev_take["id"])
+            previous_video = file_url(storyboard_id, prev_path)
+    added_raw = max(0.0, sb.new_seconds(board, index))
     return {
         "id": scene["id"], "number": index + 1, "title": scene["title"], "prompt": scene["prompt"],
         "seconds": round(sb.new_seconds(board, index), 1) if sb.is_media(scene) else scene["seconds"],
@@ -168,7 +183,11 @@ def _scene(storyboard_id, board, index, states, continuations) -> dict[str, Any]
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
         "summary": scene_summary(board, index), "context": _context(board, index, flow),
         "issues": issues, "hint": _prompt_hint(index, scene, media, flow), "added": _added(board, index, scene, flow),
-        "added_seconds": max(sb.new_seconds(board, index), 0.5),
+        "added_seconds": max(added_raw, 0.5),
+        "start_seconds": round(start_seconds, 2),
+        "end_seconds": round(start_seconds + added_raw, 2),
+        "previous_ending": previous_ending,
+        "previous_video": previous_video,
         "tags": sb.picture_tags(board, scene), "pictures": pictures,
         "first_image": _media(storyboard_id, media["first_image"], picture=True) if media["first_image"] else None,
         "last_image": _media(storyboard_id, media["last_image"], picture=True) if media["last_image"] else None,
@@ -229,7 +248,11 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
         source = board["takes"].get(scene["in_use"], {}).get("inputs", {}).get("source_take")
         if source is not None:
             continuations.setdefault(source, []).append(number)
-    scenes = [_scene(storyboard_id, board, index, states, continuations) for index in range(len(board["scenes"]))]
+    scenes = []
+    elapsed = 0.0
+    for index in range(len(board["scenes"])):
+        scenes.append(_scene(storyboard_id, board, index, states, continuations, start_seconds=elapsed))
+        elapsed += max(0.0, sb.new_seconds(board, index))
     done = states.count(sb.DONE)
     return {
         "id": storyboard_id, "name": board["name"], "settings": sb.profile_summary(board["profile"]),
@@ -240,6 +263,14 @@ def board_payload(storyboard_id: str, board: dict[str, Any]) -> dict[str, Any]:
         "queue": list(board["queue"]), "scenes": scenes, "generated": bool(board["takes"]),
         "cast": [{**_media(storyboard_id, member["image"], picture=True), "name": member["name"]}
                  for member in board["cast"]],
-        "versions": [{"id": version["id"], "label": version["label"]} for version in reversed(board["versions"])],
+        "versions": [
+            {
+                "id": version["id"],
+                "label": version["label"],
+                "created": version.get("created"),
+                "scenes": len(version.get("scenes") or ()),
+            }
+            for version in reversed(board["versions"])
+        ],
         "take_note": TAKE_NOTE,
     }

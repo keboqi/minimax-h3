@@ -98,13 +98,37 @@ def _still(video: Path, which: str, start: float, end: float, root: Path) -> Pat
     return still
 
 
+def _last_frame_still(video: Path, root: Path) -> Path:
+    """A cached JPEG of the final decoded frame of a video, for continuity previews."""
+    stat = video.stat()
+    key = hashlib.sha256(f"{video}:{stat.st_mtime_ns}:{stat.st_size}:last".encode()).hexdigest()[:24]
+    still = root / f"storyboard_last_{key}.jpg"
+    if not still.is_file():
+        root.mkdir(parents=True, exist_ok=True)
+        clip.still(video, None, still)
+    return still
+
+
 def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: bool, interrupt=None,
                             remake=None, h3_pages=None) -> None:
-    # One run per storyboard of any kind: the page shows one, and a join reads the takes a
-    # generation writes.
+    # One run per storyboard across ALL browser owners (storyboards are shared workspace docs):
+    # the page shows one, and a join/delete must not race an active generation from another tab.
+    def active_board_run(storyboard_id: str) -> Run | None:
+        return next(
+            (item for item in list(runs.items.values())
+             if item.storyboard_id == storyboard_id and item.finished_at is None),
+            None,
+        )
+
+    def latest_board_run(owner: str, storyboard_id: str) -> Run | None:
+        active = active_board_run(storyboard_id)
+        if active is not None:
+            return active
+        return runs.latest(owner, storyboard_id)
+
     runs = Runs(blocked=lambda run: (
         "Wait for this storyboard's current run to finish."
-        if runs.active(run.owner, run.storyboard_id) is not None else None))
+        if active_board_run(run.storyboard_id) is not None else None))
     # The Jobs tab retries a storyboard job through this.
     JOBS.register_callback("storyboard", handlers.run_job)
     api = "/storyboard/api"
@@ -116,10 +140,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         return data
 
     def run_payload(owner, storyboard_id):
-        run = runs.latest(owner, storyboard_id)
+        run = latest_board_run(owner, storyboard_id)
         if run is None:
             return None
-        return run.public(handlers.running_scene.get((owner, storyboard_id)) if run.kind == "generate" else None)
+        public = run.public(handlers.running_scene.get(storyboard_id) if run.kind in ("generate", "prepare") else None)
+        if run.finished_at is None and storyboard_id in handlers.stop_after_current:
+            public["stop_after_current"] = True
+        return public
 
     def start_generation(owner, storyboard_id, action, session, scene_id=None, selection=None) -> Run:
         def work(run):
@@ -133,7 +160,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                     if changed:
                         run.revision += 1
             finally:
-                handlers.running_scene.pop((owner, storyboard_id), None)
+                handlers.running_scene.pop(storyboard_id, None)
+                handlers.stop_after_current.discard(storyboard_id)
 
         return runs.start(Run(owner, storyboard_id, "subtitles" if action == GENERATE_SUBTITLES else "generate"), work)
 
@@ -158,12 +186,29 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
         return runs.start(Run(owner, storyboard_id, "export" if export else "join"), work)
 
+    def start_auto_export(owner, storyboard_id, *, burn_subtitles=False, export_translation=False, translation_model=""):
+        if burn_subtitles or export_translation:
+            board = handlers.service.load(owner, storyboard_id)
+            has_subs = any(
+                subtitles.take_lines(board["takes"][scene["in_use"]])
+                for scene in board["scenes"]
+                if scene.get("in_use") and scene["in_use"] in board["takes"]
+            )
+            burn = bool(burn_subtitles and has_subs)
+            translation = None
+            if export_translation and has_subs:
+                lang = board.get("subtitle_language") or subtitles.TARGET_LANGUAGES[0]
+                model = translation_model if translation_model in subtitles.TRANSLATION_MODELS else subtitles.DEFAULT_TRANSLATION_MODEL
+                translation = subtitles.Translation(lang, model)
+            return start_join(owner, storyboard_id, False, True, burn_subtitles=burn, translation=translation)
+        return start_join(owner, storyboard_id, False, True)
+
     autos = AutoRenders(
         lambda: handlers.service,
         start_generation=lambda owner, storyboard_id, session: start_generation(
             owner, storyboard_id, GENERATE_REMAINING, session),
         # Every scene is current by then, so nothing out of date is joined.
-        start_export=lambda owner, storyboard_id: start_join(owner, storyboard_id, False, True),
+        start_export=start_auto_export,
         interrupt=(None if interrupt is None else
                    lambda session, run: interrupt(session, family="storyboard", job_id=run.job_id)),
         store=getattr(handlers.service, "store", None),
@@ -172,7 +217,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     auto_payload = autos.payload
 
     def _is_storyboard_busy(project_id: str) -> str | None:
-        if any(item.storyboard_id == project_id and item.finished_at is None for item in runs.items.values()):
+        if active_board_run(project_id) is not None:
             return "Wait for this storyboard's run to finish before clearing history takes."
         if any(
             q.finished_at is None
@@ -190,13 +235,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         """Fit a scene from Media and cut its ending: ffmpeg on the CPU, so the Workshop can too."""
         def work(run):
             run.status = "Preparing the video…"
-            handlers.running_scene[(owner, storyboard_id)] = scene_id
+            handlers.running_scene[storyboard_id] = scene_id
             try:
                 for status in handlers.prepare_scene(owner, storyboard_id, scene_id):
                     run.status = status
                 run.message = run.status
             finally:
-                handlers.running_scene.pop((owner, storyboard_id), None)
+                handlers.running_scene.pop(storyboard_id, None)
             run.status = "Done."
 
         return runs.start(Run(owner, storyboard_id, "prepare"), work)
@@ -255,6 +300,20 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             return JSONResponse({"error": f"Story unchanged. {exc}"}, status_code=400)
         return {"story": story}
 
+    @app.get(f"{api}/soundstage-projects", include_in_schema=False)
+    @guarded
+    def list_soundstage_projects(request: Request):
+        owner_of(request)
+        store = getattr(handlers.service, "store", None)
+        if store is None or not hasattr(store, "soundstage_projects"):
+            return {"projects": []}
+        return {
+            "projects": [
+                {"name": name, "has_result": bool(has_result)}
+                for name, has_result in store.soundstage_projects()
+            ]
+        }
+
     @app.post(f"{api}/boards", include_in_schema=False)
     @guarded
     def create(request: Request, body: dict = Body(...)):
@@ -263,10 +322,27 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                                         body.get("connect", sb.FLOW), int(body.get("seconds", 10)))
         return payload(owner, storyboard_id)
 
+    @app.post(f"{api}/boards/from-soundstage", include_in_schema=False)
+    @guarded
+    def create_from_soundstage(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        project = str(body.get("project") or "").strip()
+        if not project:
+            raise H3Error("Choose a Soundstage project first.")
+        usual_seconds = int(body.get("seconds", 8))
+        storyboard_id = handlers.create_from_soundstage(owner, project, usual_seconds=usual_seconds)
+        return payload(owner, storyboard_id)
+
     @app.get(f"{api}/boards/{{storyboard_id}}", include_in_schema=False)
     @guarded
     def read(storyboard_id: str, request: Request):
         return payload(owner_of(request), storyboard_id)
+
+    @app.get(f"{api}/boards/{{storyboard_id}}/storage", include_in_schema=False)
+    @guarded
+    def board_storage(storyboard_id: str, request: Request):
+        board = handlers.service.load(owner_of(request), storyboard_id)
+        return handlers.service.disk_usage(board)
 
     @app.patch(f"{api}/boards/{{storyboard_id}}", include_in_schema=False)
     @guarded
@@ -302,12 +378,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @guarded
     def delete(storyboard_id: str, request: Request):
         owner = owner_of(request)
-        if runs.active(owner, storyboard_id) is not None:
+        if active_board_run(storyboard_id) is not None:
             raise H3Error("Wait for this storyboard's run to finish before deleting it.")
-        queue = autos.latest(owner)
-        if queue is not None and queue.finished_at is None and any(
-                item.key == storyboard_id and item.state in (WAITING, *autos.working)
-                for item in queue.items):
+        if any(
+            q.finished_at is None
+            and any(item.key == storyboard_id and item.state in (WAITING, *autos.working) for item in q.items)
+            for q in autos.queues.values()
+        ):
             raise H3Error("Auto render still has this storyboard queued. Stop auto render first.")
         handlers.service.delete(owner, storyboard_id)
         return {"deleted": True}
@@ -322,12 +399,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @guarded
     def clear_history_takes(storyboard_id: str, request: Request):
         owner = owner_of(request)
-        if runs.active(owner, storyboard_id) is not None:
+        if active_board_run(storyboard_id) is not None:
             raise H3Error("Wait for this storyboard's run to finish before clearing history takes.")
-        queue = autos.latest(owner)
-        if queue is not None and queue.finished_at is None and any(
-                item.key == storyboard_id and item.state in autos.working
-                for item in queue.items):
+        if any(
+            q.finished_at is None
+            and any(item.key == storyboard_id and item.state in autos.working for item in q.items)
+            for q in autos.queues.values()
+        ):
             raise H3Error("Auto render is currently working on this storyboard. Wait for it to finish.")
         stats = handlers.service.clear_history_takes(owner, storyboard_id)
         outcome = build_clear_takes_outcome("storyboard", storyboard_id, stats)
@@ -573,6 +651,48 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                       for path, (thumb, caption) in zip(page.paths, page.items)],
         }
 
+    @app.get(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/thumb-previous-ending", include_in_schema=False)
+    def previous_scene_ending(storyboard_id: str, scene_id: str, request: Request):
+        """Cached final frame of the preceding scene's active take, for continuity previews."""
+        try:
+            board = handlers.service.load(owner_of(request), storyboard_id)
+            index = handlers.service.scene_index(board, scene_id)
+        except (H3Error, ValueError) as exc:
+            raise HTTPException(status_code=404, detail="File not found") from exc
+        if index <= 0:
+            raise HTTPException(status_code=404, detail="File not found")
+        prev_take = sb.active_take(board, board["scenes"][index - 1])
+        video = prev_take.get("video") if isinstance(prev_take, dict) else None
+        if not video or not Path(video).is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        try:
+            still = _last_frame_still(Path(video), handlers.service.runtime().gallery_thumbnails_dir)
+        except H3Error as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(still, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/use-previous-frame", include_in_schema=False)
+    @guarded
+    def use_previous_frame(storyboard_id: str, scene_id: str, request: Request):
+        """Switch a scene to Start fresh (First / last frame) using the preceding scene's final frame."""
+        owner = owner_of(request)
+        board = handlers.service.load(owner, storyboard_id)
+        index = handlers.service.scene_index(board, scene_id)
+        if index <= 0 or sb.is_media(board["scenes"][index]):
+            raise H3Error("Only a generated scene after another scene can use the previous ending frame.")
+        prev_take = sb.active_take(board, board["scenes"][index - 1])
+        video = prev_take.get("video") if isinstance(prev_take, dict) else None
+        if not video or not Path(video).is_file():
+            raise H3Error(f"Scene {index} has no take video yet.")
+        with TemporaryDirectory(prefix="h3-storyboard-prevframe-") as directory:
+            extracted = Path(directory) / f"scene_{index}_end.jpg"
+            clip.still(Path(video), None, extracted, width=max(sb.canvas(board["profile"])[0], 1280))
+            with handlers.service.lock:
+                handlers.service.update_scene(owner, storyboard_id, scene_id, link=sb.CUT)
+                handlers.service.set_mode(owner, storyboard_id, scene_id, sb.FRAMES)
+                handlers.service.set_scene_media(owner, storyboard_id, scene_id, "first_image", str(extracted))
+        return payload(owner, storyboard_id)
+
     # Cast ------------------------------------------------------------------
     @app.post(f"{api}/boards/{{storyboard_id}}/cast", include_in_schema=False)
     @guarded
@@ -590,6 +710,27 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             raise H3Error("Choose a picture first.")
         return payload(owner, storyboard_id)
 
+    @app.patch(f"{api}/boards/{{storyboard_id}}/cast/{{name:path}}", include_in_schema=False)
+    @guarded
+    def update_cast(storyboard_id: str, name: str, request: Request, new_name: str | None = Form(default=None),
+                    file: UploadFile | None = File(default=None), source: str = Form(default=""),
+                    scope: str = Form(default="global")):
+        owner = owner_of(request)
+        if source:
+            resolved = resolve_source(owner, storyboard_id, source, scope, IMAGE_EXTENSIONS, "Image")
+            handlers.service.update_cast(owner, storyboard_id, name, new_name=new_name, image=resolved)
+        elif file is not None:
+            with TemporaryDirectory(prefix="h3-storyboard-") as directory:
+                handlers.service.update_cast(
+                    owner, storyboard_id, name, new_name=new_name,
+                    image=spool([file], directory, IMAGE_EXTENSIONS)[0],
+                )
+        elif new_name is not None:
+            handlers.service.update_cast(owner, storyboard_id, name, new_name=new_name)
+        else:
+            raise H3Error("Provide a new name or a replacement picture.")
+        return payload(owner, storyboard_id)
+
     @app.delete(f"{api}/boards/{{storyboard_id}}/cast/{{name:path}}", include_in_schema=False)
     @guarded
     def remove_cast(storyboard_id: str, name: str, request: Request):
@@ -599,7 +740,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
     # Takes and versions ----------------------------------------------------
     def require_idle(owner, storyboard_id, action):
-        if runs.active(owner, storyboard_id) is not None:
+        if active_board_run(storyboard_id) is not None:
             raise H3Error(f"Wait for the current run to finish before {action}.")
 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes", include_in_schema=False)
@@ -810,6 +951,22 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         owner = owner_of(request)
         return payload(owner, handlers.service.branch(owner, storyboard_id, version_id))
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/versions/{{version_id}}/restore", include_in_schema=False)
+    @guarded
+    def restore_version(storyboard_id: str, version_id: str, request: Request):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "restoring a version")
+        handlers.service.restore_version(owner, storyboard_id, version_id)
+        return payload(owner, storyboard_id)
+
+    @app.delete(f"{api}/boards/{{storyboard_id}}/versions/{{version_id}}", include_in_schema=False)
+    @guarded
+    def delete_version(storyboard_id: str, version_id: str, request: Request):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "deleting a version")
+        handlers.service.delete_version(owner, storyboard_id, version_id)
+        return payload(owner, storyboard_id)
+
     # Files -----------------------------------------------------------------
     def owned_file(request: Request, storyboard_id, path) -> Path:
         try:
@@ -914,13 +1071,26 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @guarded
     def stop(storyboard_id: str, request: Request):
         owner = owner_of(request)
-        run = runs.active(owner, storyboard_id)
+        run = active_board_run(storyboard_id)
         active = run if run is not None and run.kind in ("generate", "subtitles") else None
         # One owner can run several storyboards; only this one stops.
         message = interrupt_active_run(
             request, active, "storyboard", interrupt, idle="This storyboard isn't generating."
         )
         return {"message": message, "run": run_payload(owner, storyboard_id)}
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/stop-after-scene", include_in_schema=False)
+    @guarded
+    def stop_after_scene(storyboard_id: str, request: Request):
+        owner = owner_of(request)
+        run = active_board_run(storyboard_id)
+        if run is None or run.kind != "generate":
+            return {"message": "This storyboard isn't generating.", "run": run_payload(owner, storyboard_id)}
+        handlers.request_stop_after_current(storyboard_id)
+        return {
+            "message": "Stopping after the current scene finishes.",
+            "run": run_payload(owner, storyboard_id),
+        }
 
     @app.post(f"{api}/boards/{{storyboard_id}}/join", include_in_schema=False)
     @guarded
@@ -968,7 +1138,12 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         ids = body.get("ids")
         if not isinstance(ids, list):
             raise H3Error("Select at least one storyboard to render.")
-        autos.start(owner, ids, session_of(request))
+        autos.start(
+            owner, ids, session_of(request),
+            burn_subtitles=bool(body.get("burn_subtitles", False)),
+            export_translation=bool(body.get("export_translation", False)),
+            translation_model=str(body.get("translation_model") or ""),
+        )
         return {"auto": auto_payload(owner)}
 
     @app.post(f"{api}/auto/stop", include_in_schema=False)

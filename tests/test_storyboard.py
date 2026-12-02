@@ -814,6 +814,120 @@ class StoryboardRunnerTests(unittest.TestCase):
         self.assertFalse(self.service.set_scene_media("a", branch, scene_id, "last_image", str(cached)))
         self.assertEqual(self.service.load("a", branch)["scenes"][0]["last_image"], str(stored))
 
+    def test_delete_scene_prunes_unversioned_takes_and_keeps_versioned_ones(self):
+        storyboard_id = self.make("cut", "cut")
+        board_doc = self.service.load("a", storyboard_id)
+        s0, s1, s2 = board_doc["scenes"]
+        v0 = self.runtime.output_dir / "h3/.storyboard/del/t0.mp4"
+        v1 = self.runtime.output_dir / "h3/.storyboard/del/t1.mp4"
+        l0 = "h3/.storyboard/del/t0.safetensors"
+        l1 = "h3/.storyboard/del/t1.safetensors"
+        write_latent(self.runtime.output_dir / l0, 0)
+        write_latent(self.runtime.output_dir / l1, 0)
+        v0.write_bytes(b"v0")
+        v1.write_bytes(b"v1")
+        self.service.record_take("a", storyboard_id, s0["id"], "t0", video=v0, latents={"latent": l0},
+                                 seed=1, inputs=sb.scene_inputs(board_doc, 0))
+        self.service.record_take("a", storyboard_id, s1["id"], "t1", video=v1, latents={"latent": l1},
+                                 seed=2, inputs=sb.scene_inputs(board_doc, 1))
+        _, ver_id = self.service.save_version("a", storyboard_id, "Keep t0")
+        # Add another take on s1 AFTER version so t1_new isn't in any version.
+        v1_new = self.runtime.output_dir / "h3/.storyboard/del/t1_new.mp4"
+        l1_new = "h3/.storyboard/del/t1_new.safetensors"
+        write_latent(self.runtime.output_dir / l1_new, 0)
+        v1_new.write_bytes(b"v1_new")
+        self.service.record_take("a", storyboard_id, s1["id"], "t1_new", video=v1_new, latents={"latent": l1_new},
+                                 seed=3, inputs=sb.scene_inputs(self.service.load("a", storyboard_id), 1))
+
+        self.service.delete_scene("a", storyboard_id, s1["id"])
+        after = self.service.load("a", storyboard_id)
+        # t1 is pinned by the version, t1_new is pruned and unlinked.
+        self.assertIn("t1", after["takes"])
+        self.assertNotIn("t1_new", after["takes"])
+        self.assertTrue(v1.is_file())
+        self.assertFalse(v1_new.is_file())
+
+        # Deleting the version reclaims t1 as well.
+        self.service.delete_version("a", storyboard_id, ver_id)
+        after_ver = self.service.load("a", storyboard_id)
+        self.assertNotIn("t1", after_ver["takes"])
+        self.assertFalse(v1.is_file())
+        self.assertTrue(v0.is_file())
+
+    def test_update_cast_renames_and_replaces_picture_preserving_scene_assignments(self):
+        pic1 = self.root / "p1.png"
+        pic2 = self.root / "p2.png"
+        pic1.write_bytes(b"img1")
+        pic2.write_bytes(b"img2")
+        storyboard_id = self.service.create("a", "CastEdit", profile(), cast=[("Mei", pic1)])
+        scene_id = self.service.load("a", storyboard_id)["scenes"][0]["id"]
+        self.service.set_mode("a", storyboard_id, scene_id, sb.REFERENCES)
+        self.service.update_scene("a", storyboard_id, scene_id, cast=["Mei"])
+        old_stored = Path(self.service.load("a", storyboard_id)["cast"][0]["image"])
+        self.assertTrue(old_stored.is_file())
+
+        updated = self.service.update_cast("a", storyboard_id, "Mei", new_name="Mei Lin", image=pic2)
+        self.assertEqual(updated["cast"][0]["name"], "Mei Lin")
+        self.assertEqual(updated["scenes"][0]["cast"], ["Mei Lin"])
+        new_stored = Path(updated["cast"][0]["image"])
+        self.assertTrue(new_stored.is_file())
+        self.assertEqual(new_stored.read_bytes(), b"img2")
+        self.assertFalse(old_stored.exists())
+
+    def test_restore_version_and_disk_usage_report(self):
+        storyboard_id = self.make("cut")
+        board_doc = self.service.load("a", storyboard_id)
+        s0 = board_doc["scenes"][0]
+        v0 = self.runtime.output_dir / "h3/.storyboard/du/t0.mp4"
+        v1 = self.runtime.output_dir / "h3/.storyboard/du/t1.mp4"
+        l0 = "h3/.storyboard/du/t0.safetensors"
+        l1 = "h3/.storyboard/du/t1.safetensors"
+        write_latent(self.runtime.output_dir / l0, 0)
+        write_latent(self.runtime.output_dir / l1, 0)
+        v0.write_bytes(b"a" * 1000)
+        v1.write_bytes(b"b" * 2000)
+        inputs = sb.scene_inputs(board_doc, 0)
+        self.service.record_take("a", storyboard_id, s0["id"], "t0", video=v0, latents={"latent": l0}, seed=1, inputs=inputs)
+        self.service.record_take("a", storyboard_id, s0["id"], "t1", video=v1, latents={"latent": l1}, seed=2, inputs=inputs)
+        _, ver_id = self.service.save_version("a", storyboard_id, "Two scenes")
+        self.service.add_scene("a", storyboard_id)
+        self.assertEqual(len(self.service.load("a", storyboard_id)["scenes"]), 3)
+
+        restored = self.service.restore_version("a", storyboard_id, ver_id)
+        self.assertEqual(len(restored["scenes"]), 2)
+        usage = self.service.disk_usage(restored)
+        self.assertEqual(usage["total_takes"], 2)
+        self.assertEqual(usage["unused_takes"], 1)
+        self.assertGreaterEqual(usage["unused_take_bytes"], 2000)
+        self.assertGreaterEqual(usage["total_bytes"], 3000)
+
+    def test_media_review_cache_serves_repeated_reads_and_invalidates_on_write(self):
+        from h3_app import media_review
+
+        video = self.root / "cached.mp4"
+        video.write_bytes(b"video")
+        media_review.save_decision(video, {"status": media_review.DONE, "fit": 80, "score": 84, "label": "Good fit", "tags": []})
+        first = media_review.public(video)
+        self.assertEqual(first["score"], 84)
+        with patch.object(Path, "read_text", side_effect=AssertionError("should hit cache")):
+            second = media_review.public(video)
+        self.assertEqual(second["score"], 84)
+        media_review.save_decision(video, {"status": media_review.DONE, "fit": 92, "score": 95, "label": "Close fit", "tags": []})
+        self.assertEqual(media_review.public(video)["score"], 95)
+
+    def test_cast_prompt_does_not_double_bind_subject_definitions(self):
+        doc = board(takes=False)
+        doc["cast"] = [{"name": "Mei", "image": "/cast/mei.png"}]
+        doc["scenes"][0].update(
+            mode=sb.REFERENCES,
+            cast=["Mei"],
+            prompt="subject_definitions:\n- <Picture 1> is Mei.\n\nintegrated_multimodal_description: Mei runs.",
+        )
+        prompt, images = sb.model.cast_prompt(doc, doc["scenes"][0])
+        self.assertEqual(images, ["/cast/mei.png"])
+        self.assertEqual(prompt.count("<Picture 1>"), 1)
+        self.assertTrue(prompt.startswith("subject_definitions:"))
+
 
 if __name__ == "__main__":
     unittest.main()

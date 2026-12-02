@@ -1086,3 +1086,128 @@ test("Media & Cast exposes Media library for images, videos, and audio with Proj
   page.renderInspector();
   assert.equal(findAll(inspector, (n) => n?.tag === "button" && n.textContent === "Media library").length, 3);
 });
+
+test("autoPanel renders Resume button, ETA, recovered/blocked badges, and export options", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props = {}, ...children) => ({
+    tag, props, ...props, style: {}, classList: {toggle() {}},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
+    append(...nodes) { this.children.push(...nodes.filter(Boolean)); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelectorAll() { return []; },
+  });
+  const nodes = {inspector: h("aside", {id: "inspector"}), topbar: h("header", {id: "topbar"})};
+  const $ = (id) => nodes[id] || h("div", {id});
+  const calls = [];
+  const context = vm.createContext({
+    H3PageCommon: {
+      $, h, visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg")},
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, {method, body}) => {
+      calls.push({url, method, body: body ? JSON.parse(body) : null});
+      return {ok: true, json: async () => ({auto: {id: "q1", active: true, finished: 0, items: [{id: "b1", name: "B1", state: "waiting"}]}})};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector, startAuto, resumeAuto};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, seconds: [5, 15], overlaps: [39], max_takes: 4,
+    boards: [{id: "b1", name: "Board 1", generated: false}],
+    subtitle_languages: ["Spanish"], subtitle_models: ["gemma-4-26b-a4b-it"],
+    writer: {gemini_models: ["gemini-2.5-flash"], gemini_default: "gemini-2.5-flash", openai_models: ["gpt-4o"]},
+  };
+  page.state.board = {id: "b1", name: "Board 1", scenes: [{id: "s1", number: 1, takes: [], cast: []}], cast: [], versions: []};
+  page.state.sceneId = "s1";
+  page.state.panel = "auto";
+  page.state.autoBoards = [{id: "b1", name: "Board 1", scenes: 2, pending: 2, runnable: 2, needs_input: []}];
+  page.state.auto = {
+    id: "q1", active: false, resumable: true, blocked: 1, finished: 1,
+    items: [
+      {id: "b1", name: "Board 1", state: "recovered", detail: "Recovered"},
+      {id: "b2", name: "Board 2", state: "blocked", detail: "Needs check"},
+    ],
+  };
+  page.renderInspector();
+  const resumeBtn = findAll(nodes.inspector, (n) => n.id === "resume-auto-render")[0];
+  assert.ok(resumeBtn);
+  const badges = findAll(nodes.inspector, (n) => n.className?.includes("auto-badge")).map((n) => n.textContent);
+  assert.deepEqual(badges, ["Recovered", "Needs review"]);
+  await resumeBtn.onclick();
+  assert.equal(calls[0].url, "/storyboard/api/auto/resume");
+  assert.equal(calls[0].method, "POST");
+});
+
+test("renderTakes exposes Fit selector and A/B compare, and renderStripActions offers Stop after this scene", () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props = {}, ...children) => ({
+    tag, props, ...props, style: {}, classList: {toggle() {}},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  const takeRow = h("div", {id: "take-row"});
+  const stripActions = h("div", {id: "strip-actions"});
+  const preview = h("div", {id: "preview"});
+  const nodes = {
+    "take-row": takeRow, "take-confirm": h("div"), "take-review": h("div"), "takes-panel": h("div"),
+    "strip-actions": stripActions, preview, "subtitle-language": h("select"), "show-subtitles": h("input"),
+    "show-translation": h("input"), "translate-scene": h("button"), "translate-board": h("button"),
+    "export-translation": h("input"), "burn-subtitles": h("input"), "subtitle-status": h("p"),
+  };
+  const context = vm.createContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => []},
+    setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderTakes, renderStripActions, renderPreview};\n})();"), context);
+  const page = context.page;
+  const sceneItem = {
+    id: "s1", number: 1, title: "S1", kind: "generated", flow: false, overlap: 39, seconds: 5,
+    in_use: "t1",
+    takes: [
+      {id: "t1", number: 1, seed: 1, video: "/v1.mp4", missing: false},
+      {id: "t2", number: 2, seed: 2, video: "/v2.mp4", missing: false},
+    ],
+  };
+  page.state.boot = {
+    gpu: true, library: true, subtitle_languages: ["Spanish"], subtitle_models: ["gemma"],
+    writer: {gemini_models: []},
+  };
+  page.state.board = {id: "b1", pending: 2, queue: ["s1", "s2"], subtitle_language: "Spanish", scenes: [sceneItem]};
+  page.state.sceneId = "s1";
+  page.state.run = {id: "r1", kind: "generate", active: true, status: "Sampling"};
+
+  page.renderTakes();
+  assert.equal(findAll(takeRow, (n) => n.id === "manual-take-fit").length, 1);
+  const compareBtn = findAll(takeRow, (n) => n.id === "compare-takes-btn")[0];
+  assert.ok(compareBtn);
+  compareBtn.onclick();
+  assert.equal(page.state.compareTakeId, "t2");
+  assert.equal(findAll(preview, (n) => n.className === "ab-compare").length, 1);
+
+  page.renderStripActions();
+  assert.equal(findAll(stripActions, (n) => n.id === "stop-after-scene").length, 1);
+});

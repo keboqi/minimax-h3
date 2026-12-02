@@ -177,6 +177,50 @@ class StoryboardApiTests(unittest.TestCase):
         names = {dep.api_name for dep in ui.fns.values() if dep.api_visibility == "public"}
         self.assertTrue({"storyboard_import", "storyboard_update", "storyboard_list", "storyboard_details"} <= names)
 
+    def test_soundstage_bridge_spec_imports_cleanly(self):
+        from h3_app.storyboard.bridge import storyboard_spec_from_soundstage
+
+        project = {
+            "title": "Harbor Mystery",
+            "voice_0_save_name": "Mei",
+            "voice_0_description": "detective in trench coat",
+            "voice_0_image": self.files["mei.png"],
+            "visual_plan": {
+                "plan": {
+                    "characters": {"Mei": "detective in trench coat"},
+                    "shots": [
+                        {"beat": "Dock arrival", "prompt": "Mei walks along the foggy dock.", "seconds": 8, "transition": "cut"},
+                        {"beat": "Lantern glow", "prompt": "A brass lantern swings over dark water.", "seconds": 6, "transition": "dissolve"},
+                    ],
+                }
+            },
+        }
+        spec = storyboard_spec_from_soundstage("Harbor Mystery", project, for_import=True)
+        details = self.handlers.storyboard_import(json.dumps(spec), [self.files["mei.png"]])
+        self.assertEqual(details["name"], "Harbor Mystery")
+        self.assertEqual(details["cast"], ["Mei"])
+        self.assertEqual([s["runs_as"] for s in details["scenes"]], ["Reference media", "Text to video"])
+        self.assertEqual([s["link"] for s in details["scenes"]], [None, "flow"])
+
+    def test_scripted_api_supports_media_scenes(self):
+        from tests.test_storyboard_media import make_video
+
+        clip = make_video(self.root / "uploads" / "intro.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        spec = {
+            "name": "Hybrid",
+            "scenes": [
+                {"key": "intro", "kind": "media", "title": "Intro clip", "video": "intro.mp4",
+                 "video_in": 0.5, "video_out": 3.5, "fit": "crop"},
+                {"key": "next", "prompt": "Continue smoothly.", "link": "flow", "seconds": 6},
+            ],
+        }
+        details = self.handlers.storyboard_import(json.dumps(spec), [str(clip)])
+        self.assertEqual([s["kind"] for s in details["scenes"]], ["media", "generated"])
+        self.assertEqual(details["scenes"][0]["seconds"], 3.0)
+        board = self.service.load("api:client", details["id"])
+        self.assertEqual((board["scenes"][0]["fit"], board["scenes"][0]["video_in"], board["scenes"][0]["video_out"]),
+                         ("crop", 0.5, 3.5))
+
 
 if __name__ == "__main__":
     unittest.main()

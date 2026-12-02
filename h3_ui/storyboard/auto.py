@@ -43,12 +43,18 @@ class AutoRenders(RunQueues):
         self.start_generation = start_generation
         self.start_export = start_export
 
-    def start(self, owner, storyboard_ids: list[str], session) -> RunQueue:
+    def start(self, owner, storyboard_ids: list[str], session, *, burn_subtitles: bool = False,
+              export_translation: bool = False, translation_model: str = "") -> RunQueue:
         ids = list(dict.fromkeys(str(value) for value in storyboard_ids or [] if value))
         if not ids:
             raise H3Error("Select at least one storyboard to render.")
         items = [QueueItem(storyboard_id, self.service().load(owner, storyboard_id)["name"]) for storyboard_id in ids]
-        return super().start(owner, items, session)
+        return super().start(
+            owner, items, session,
+            burn_subtitles=bool(burn_subtitles),
+            export_translation=bool(export_translation),
+            translation_model=str(translation_model or ""),
+        )
 
     def interruptible(self, run: Run) -> bool:
         return run.kind == "generate"  # An export finishes; it's quick and leaves nothing half made.
@@ -86,7 +92,17 @@ class AutoRenders(RunQueues):
             return
         item.state, item.detail = EXPORTING, ""
         try:
-            run = self.wait(queue, self.start_export(owner, storyboard_id))
+            export_opts = {}
+            if queue.options.get("burn_subtitles"):
+                export_opts["burn_subtitles"] = True
+            if queue.options.get("export_translation"):
+                export_opts["export_translation"] = True
+                if queue.options.get("translation_model"):
+                    export_opts["translation_model"] = queue.options["translation_model"]
+            if export_opts:
+                run = self.wait(queue, self.start_export(owner, storyboard_id, **export_opts))
+            else:
+                run = self.wait(queue, self.start_export(owner, storyboard_id))
         except H3Error as exc:
             item.state, item.detail = FAILED, str(exc)
             return

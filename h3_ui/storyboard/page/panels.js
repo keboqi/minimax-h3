@@ -7,8 +7,38 @@
       openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
       projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
       renderPreview, renderInspector, translateScene, translateBoard,
-      syncSubtitleVisibility, startAuto, stopAuto,
+      syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
     } = ctx;
+
+    const formatBytes = (bytes) => {
+      const value = Number(bytes || 0);
+      if (!Number.isFinite(value) || value <= 0) return "0 B";
+      const units = ["B", "KB", "MB", "GB"];
+      let idx = 0;
+      let scaled = value;
+      while (scaled >= 1024 && idx < units.length - 1) { scaled /= 1024; idx += 1; }
+      return `${scaled >= 10 || idx === 0 ? Math.round(scaled) : scaled.toFixed(1)} ${units[idx]}`;
+    };
+
+    const formatEta = (seconds) => {
+      const total = Math.max(0, Math.round(Number(seconds || 0)));
+      if (total < 60) return `~${total}s left`;
+      const mins = Math.floor(total / 60);
+      const secs = total % 60;
+      if (mins < 60) return `~${mins}m ${String(secs).padStart(2, "0")}s left`;
+      return `~${Math.floor(mins / 60)}h ${mins % 60}m left`;
+    };
+
+    const formatTimestamp = (epoch) => {
+      if (!epoch) return "";
+      try {
+        const d = new Date(Number(epoch) * 1000);
+        if (Number.isNaN(d.getTime())) return "";
+        return d.toLocaleString(undefined, {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+      } catch {
+        return "";
+      }
+    };
     // Panels ----------------------------------------------------------------
     const panelHead = (title) => h("div", {className: "panel-head"},
       h("h2", {}, title),
@@ -25,17 +55,56 @@
         if (data) applyBoard(data);
       };
 
+      const updateCast = async (oldName, fill, message) => {
+        const form = new FormData();
+        fill(form);
+        const data = await act(
+          () => request("PATCH", boardUrl(`/cast/${encodeURIComponent(oldName)}`), form, {form: true}),
+          message,
+        );
+        if (data) {
+          state.editingCast = null;
+          applyBoard(data);
+        }
+      };
+
+      const canPickImage = Boolean(state.boot?.library) || projectMediaForKind("image", {includeCast: false}).length > 0;
       const castRows = state.board.cast.length ? state.board.cast.map((member) => {
         const usedIn = scenes().filter((s) => (s.cast || []).includes(member.name)).map((s) => `Scene ${s.number}`);
+        const editing = state.editingCast === member.name;
+        if (editing) {
+          const renameInput = h("input", {value: member.name, maxLength: 80, "aria-label": `Rename ${member.name}`});
+          return h("div", {className: "list-row cast-edit-row"},
+            h("img", {src: member.thumb, alt: "", loading: "lazy"}),
+            h("div", {className: "column grow", style: "gap:6px"},
+              renameInput,
+              h("div", {className: "chips"},
+                button("Save name", () => {
+                  const trimmed = renameInput.value.trim();
+                  if (!trimmed) { toast("Give the person a name first.", true); return; }
+                  updateCast(member.name, (form) => form.append("new_name", trimmed), "Cast member renamed.");
+                }, "btn sm primary"),
+                button("Replace picture", async () => {
+                  const [file] = await pickFiles("image/*", false);
+                  if (file) updateCast(member.name, (form) => form.append("file", file), "Cast picture replaced.");
+                }, "btn sm"),
+                canPickImage && button("From library", () => openLibrary((path, scope) => updateCast(member.name, (form) => {
+                  form.append("source", path);
+                  if (scope === "project") form.append("scope", scope);
+                }, "Cast picture replaced."), "image", "", {includeCast: false}), "btn sm"),
+                button("Cancel", () => { state.editingCast = null; renderInspector(); }, "btn sm"))));
+        }
         return h("div", {className: "list-row"},
           h("img", {src: member.thumb, alt: "", loading: "lazy"}),
           h("div", {className: "grow"},
             h("strong", {}, member.name),
             h("div", {className: "small muted"}, usedIn.length ? `Used in ${usedIn.join(", ")}` : "Not yet assigned to a scene")),
-          button("Remove", async () => {
-            const data = await act(() => request("DELETE", boardUrl(`/cast/${encodeURIComponent(member.name)}`)), "Removed from the cast.");
-            if (data) applyBoard(data);
-          }, "btn sm danger"));
+          h("div", {className: "chips"},
+            button("Edit", () => { state.editingCast = member.name; renderInspector(); }, "btn sm"),
+            button("Remove", async () => {
+              const data = await act(() => request("DELETE", boardUrl(`/cast/${encodeURIComponent(member.name)}`)), "Removed from the cast.");
+              if (data) applyBoard(data);
+            }, "btn sm danger")));
       }) : [h("p", {className: "muted"}, "No cast yet.")];
 
       const castColumn = h("div", {className: "column"}, [
@@ -129,32 +198,75 @@
     };
 
     const versionsPanel = () => {
-      const label = h("input", {maxLength: 80});
+      const label = h("input", {maxLength: 80, placeholder: "e.g. Rough cut v1"});
+      const busy = Boolean(state.run?.active);
       return [
         panelHead("Versions"),
-        h("p", {className: "small muted"}, "Save the scene list to come back to, or branch it into a new storyboard."),
+        h("p", {className: "small muted"}, "Save the scene list to restore in place, branch into a new storyboard, or delete old snapshots to reclaim disk space."),
         h("label", {className: "field"}, "Version name", label),
         button("Save version", async () => {
           await flush();
           const data = await act(() => request("POST", boardUrl("/versions"), {label: label.value}), "Version saved.");
           if (data) applyBoard(data);
         }, "btn quiet"),
-        state.board.versions.map((version) => h("div", {className: "list-row"},
-          h("div", {className: "grow"}, version.label),
-          button("Branch", async () => {
-            const data = await act(() => request("POST", boardUrl(`/versions/${version.id}/branch`)), "Branched into a new storyboard.");
-            if (data) adoptBoard(data);
-          }, "btn sm"))),
+        state.board.versions.length ? state.board.versions.map((version) => {
+          const metaParts = [
+            version.scenes ? `${version.scenes} scene${version.scenes === 1 ? "" : "s"}` : "",
+            formatTimestamp(version.created),
+          ].filter(Boolean);
+          const confirmingRestore = state.confirmVersionAction?.id === version.id && state.confirmVersionAction.kind === "restore";
+          const confirmingDelete = state.confirmVersionAction?.id === version.id && state.confirmVersionAction.kind === "delete";
+          return h("div", {className: "column", style: "gap:6px"},
+            h("div", {className: "list-row"},
+              h("div", {className: "grow"},
+                h("strong", {}, version.label),
+                metaParts.length ? h("div", {className: "small muted version-meta"}, metaParts.join(" · ")) : null),
+              h("div", {className: "chips"},
+                button("Restore", () => {
+                  state.confirmVersionAction = confirmingRestore ? null : {id: version.id, kind: "restore"};
+                  renderInspector();
+                }, "btn sm", {disabled: busy}),
+                button("Branch", async () => {
+                  const data = await act(() => request("POST", boardUrl(`/versions/${version.id}/branch`)), "Branched into a new storyboard.");
+                  if (data) adoptBoard(data);
+                }, "btn sm"),
+                button("Delete", () => {
+                  state.confirmVersionAction = confirmingDelete ? null : {id: version.id, kind: "delete"};
+                  renderInspector();
+                }, "btn sm danger", {disabled: busy}))),
+            confirmingRestore ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Restore version"},
+              h("p", {}, `Replace the current scene list with "${version.label}"? Save a version first if you want to keep the current arrangement.`),
+              button("Restore in place", async () => {
+                await flush();
+                const data = await act(() => request("POST", boardUrl(`/versions/${version.id}/restore`)), `Restored "${version.label}".`);
+                state.confirmVersionAction = null;
+                if (data) applyBoard(data);
+              }, "btn primary sm"),
+              button("Cancel", () => { state.confirmVersionAction = null; renderInspector(); }, "btn sm")) : null,
+            confirmingDelete ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Delete version"},
+              h("p", {}, `Delete saved version "${version.label}"? Any takes only referenced by this version will be removed from disk.`),
+              button("Delete version", async () => {
+                await flush();
+                const data = await act(() => request("DELETE", boardUrl(`/versions/${version.id}`)), "Version deleted.");
+                state.confirmVersionAction = null;
+                if (data) applyBoard(data);
+              }, "btn danger sm"),
+              button("Cancel", () => { state.confirmVersionAction = null; renderInspector(); }, "btn sm")) : null);
+        }) : h("p", {className: "small muted"}, "No saved versions yet. Exporting to Media also saves a version automatically."),
       ];
     };
 
-    const AUTO_LABELS = {waiting: "Waiting", rendering: "Rendering", exporting: "Exporting", exported: "Exported",
-      incomplete: "Not exported", failed: "Failed", stopped: "Stopped"};
+    const AUTO_LABELS = {
+      waiting: "Waiting", rendering: "Rendering", exporting: "Exporting", exported: "Exported",
+      incomplete: "Not exported", failed: "Failed", stopped: "Stopped",
+      recovered: "Recovered", blocked: "Needs review",
+    };
     const autoSummary = () => {
       const auto = state.auto;
       const current = auto.items.find((item) => item.id === auto.current);
+      const eta = auto.eta_seconds ? ` · ${formatEta(auto.eta_seconds)}` : "";
       return `Auto render ${Math.min(auto.finished + 1, auto.items.length)}/${auto.items.length}`
-        + (current ? ` · ${current.name}` : "") + (auto.stopping ? " · stopping" : "");
+        + (current ? ` · ${current.name}` : "") + (auto.stopping ? " · stopping" : eta);
     };
     const autoBoardNote = (board) => {
       const notes = [board.pending
@@ -171,11 +283,18 @@
         h("h3", {}, auto?.active ? "Active batch" : "Last batch"),
       ];
       if (auto) {
+        const progressMeta = `${auto.finished} of ${auto.items.length} storyboards processed`
+          + (auto.active && auto.eta_seconds ? ` · ${formatEta(auto.eta_seconds)}` : "");
         nodes.push(h("div", {className: "column auto-progress"},
-          h("span", {className: "small mono"}, `${auto.finished} of ${auto.items.length} storyboards processed`),
+          h("span", {className: "small mono"}, progressMeta),
           h("progress", {value: auto.finished, max: auto.items.length, "aria-label": "Storyboards processed"}),
-          auto.active ? button(auto.stopping ? "Stopping…" : "Stop auto render", stopAuto, "btn danger",
-            {disabled: auto.stopping}) : null),
+          h("div", {className: "chips"},
+            auto.active ? button(auto.stopping ? "Stopping…" : "Stop auto render", stopAuto, "btn danger",
+              {disabled: auto.stopping}) : null,
+            !auto.active && auto.resumable ? button("Resume auto render", resumeAuto, "btn primary",
+              {id: "resume-auto-render"}) : null)),
+          auto.blocked > 0 ? h("div", {className: "warning", role: "status"},
+            `${auto.blocked} storyboard${auto.blocked === 1 ? " has" : "s have"} an ambiguous job submission after a server restart. Inspect Jobs before starting a new batch.`) : null,
           auto.items.map((item) => {
             const live = item.id === auto.current && auto.status;
             return h("div", {className: "list-row"},
@@ -203,7 +322,15 @@
     const autoQueueControls = (boards) => {
       const known = new Set(boards.map((board) => board.id));
       for (const id of [...state.autoSelected]) if (!known.has(id)) state.autoSelected.delete(id);
-      const renderButton = button("", startAuto, "btn primary");
+      const burnCheck = h("input", {type: "checkbox", checked: Boolean(state.autoBurnSubtitles),
+        onchange: (event) => { state.autoBurnSubtitles = event.target.checked; }});
+      const transCheck = h("input", {type: "checkbox", checked: Boolean(state.autoTranslateSubtitles),
+        onchange: (event) => { state.autoTranslateSubtitles = event.target.checked; }});
+      const renderButton = button("", () => startAuto({
+        burn_subtitles: Boolean(state.autoBurnSubtitles),
+        export_translation: Boolean(state.autoTranslateSubtitles),
+        translation_model: translationOptions().model,
+      }), "btn primary");
       const clearButton = button("Clear", () => {
         state.autoSelected.clear();
         syncSelection();
@@ -236,6 +363,9 @@
           h("div", {className: "grow"},
             h("div", {}, board.name),
             h("div", {className: board.needs_input.length ? "small needs" : "small muted"}, autoBoardNote(board))))),
+        h("div", {className: "chips"},
+          h("label", {className: "check-label"}, burnCheck, "Burn in subtitles when available"),
+          h("label", {className: "check-label"}, transCheck, "Translate subtitles on export")),
         h("p", {className: "small muted"}, "Storyboards render in the order listed. Scenes that still need input are skipped, and their storyboard isn't exported."),
         h("div", {className: "chips"}, renderButton),
       ];
@@ -314,7 +444,9 @@
       return h("details", {},
         h("summary", {}, "Prompt writer"),
         h("div", {className: "details-body"},
-          h("p", {className: "small muted"}, "Rewrite / extend uses Gemini or an OpenAI-compatible service. Leave a key empty to use the server's key."),
+          h("p", {className: "small muted"}, state.boot?.gpu
+            ? "Rewrite / extend uses these settings. On Studio, per-scene Improve with the prompt writer inherits non-blank MiniMax H3 tab writer settings first."
+            : "Rewrite / extend uses Gemini or an OpenAI-compatible service. Leave a key empty to use the server's key."),
           h("label", {className: "field"}, "Writer service",
             h("select", {onchange: (event) => {
               const next = event.target.value;
@@ -391,9 +523,23 @@
           const data = await act(() => request("POST", boardUrl("/duplicate")), "Duplicated.");
           if (data) adoptBoard(data);
         }),
+        (() => {
+          const storage = state.storage && state.storage.boardId === state.board.id ? state.storage.data : null;
+          if (!storage) {
+            return h("div", {className: "storage-summary small muted"},
+              "Disk usage: ",
+              button("Calculate", () => loadStorage?.(), "btn sm"));
+          }
+          const unusedNote = storage.unused_takes > 0
+            ? ` · ${formatBytes(storage.unused_take_bytes)} in ${storage.unused_takes} unused take${storage.unused_takes === 1 ? "" : "s"}`
+            : " · no unused takes";
+          return h("div", {className: "storage-summary small mono muted"},
+            `Disk usage: ${formatBytes(storage.total_bytes)} total (${storage.total_takes} take${storage.total_takes === 1 ? "" : "s"}${unusedNote})`);
+        })(),
         button("Clear history takes", () => {
           state.confirmClearTakes = !state.confirmClearTakes;
           state.confirmProfile = false;
+          state.confirmDeleteBoard = false;
           renderInspector();
         }, "btn quiet", {disabled: Boolean(state.run?.active)}),
         state.confirmClearTakes ? h("div", {className: "banner warn"},
@@ -405,19 +551,29 @@
               const data = await act(() => request("POST", boardUrl("/clear-history-takes")));
               if (data) {
                 state.confirmClearTakes = false;
+                state.storage = null;
                 adoptBoard(data);
                 toast(data.message || "Cleared history takes.");
               }
             }, "btn primary"))) : null,
-        button("Delete storyboard", async () => {
-          if (!confirm(`Delete "${state.board.name}" and all its takes?`)) return;
-          dirty.clear();
-          const data = await act(() => request("DELETE", boardUrl()), "Storyboard deleted.");
-          if (!data) return;
-          state.boot.boards = state.boot.boards.filter((row) => row.id !== state.board.id);
-          if (state.boot.boards.length) openBoard(state.boot.boards[0].id);
-          else showStart();
-        }, "btn danger"),
+        button("Delete storyboard", () => {
+          state.confirmDeleteBoard = !state.confirmDeleteBoard;
+          state.confirmProfile = false;
+          state.confirmClearTakes = false;
+          renderInspector();
+        }, "btn danger", {disabled: Boolean(state.run?.active)}),
+        state.confirmDeleteBoard ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Delete storyboard"},
+          h("p", {}, `Delete "${state.board.name}" and all its takes permanently?`),
+          button("Delete permanently", async () => {
+            dirty.clear();
+            const data = await act(() => request("DELETE", boardUrl()), "Storyboard deleted.");
+            if (!data) return;
+            state.confirmDeleteBoard = false;
+            state.boot.boards = state.boot.boards.filter((row) => row.id !== state.board.id);
+            if (state.boot.boards.length) openBoard(state.boot.boards[0].id);
+            else showStart();
+          }, "btn danger"),
+          button("Cancel", () => { state.confirmDeleteBoard = false; renderInspector(); })) : null,
         writerForm(),
       ];
     };

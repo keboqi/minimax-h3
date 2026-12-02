@@ -45,6 +45,9 @@ MAX_CONTEXT_CHARS = 2000
 # At most this many reviews run at once; more wait their turn.
 _slots = threading.BoundedSemaphore(int(os.getenv("H3_REVIEW_WORKERS", "3") or 3))
 _store_lock = threading.RLock()
+_READ_CACHE_MAX = 2048
+# (str(review_file), mtime_ns, size) -> parsed dict; keeps board_payload fast on repeated saves.
+_read_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 _DECISION_KEYS = (
     "status", "started", "finished", "fit", "label", "score", "score_label",
@@ -214,10 +217,26 @@ def review_path(path: str | Path) -> Path:
 
 
 def _read_raw(path: str | Path) -> dict[str, Any]:
+    target = review_path(path)
+    key = str(target)
     try:
-        payload = json.loads(review_path(path).read_text(encoding="utf-8"))
-        return payload if isinstance(payload, dict) else {}
+        st = target.stat()
+    except OSError:
+        _read_cache.pop(key, None)
+        return {}
+    cached = _read_cache.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return dict(cached[2])
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return {}
+        if len(_read_cache) >= _READ_CACHE_MAX and key not in _read_cache:
+            _read_cache.pop(next(iter(_read_cache)), None)
+        _read_cache[key] = (st.st_mtime_ns, st.st_size, payload)
+        return dict(payload)
     except (OSError, ValueError):
+        _read_cache.pop(key, None)
         return {}
 
 
@@ -235,6 +254,14 @@ def _write(path: str | Path, payload: Mapping[str, Any]) -> None:
                 if attempt == 19:
                     raise
                 time.sleep(0.05)
+        try:
+            st = destination.stat()
+            key = str(destination)
+            if len(_read_cache) >= _READ_CACHE_MAX and key not in _read_cache:
+                _read_cache.pop(next(iter(_read_cache)), None)
+            _read_cache[key] = (st.st_mtime_ns, st.st_size, dict(payload))
+        except OSError:
+            _read_cache.pop(str(destination), None)
     finally:
         scratch.unlink(missing_ok=True)
 

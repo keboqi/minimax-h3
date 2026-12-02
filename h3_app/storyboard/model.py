@@ -342,10 +342,15 @@ def selected_cast(board, scene) -> list[tuple[str, str]]:
 def cast_prompt(board: dict[str, Any], scene: dict[str, Any]) -> tuple[str, list[str]]:
     """The scene prompt with cast picture tags, and the pictures in tag order."""
     members = selected_cast(board, scene)
+    prompt = scene["prompt"].strip()
     if not members:
-        return scene["prompt"].strip(), []
+        return prompt, []
+    images = [image for _, image in members]
+    # Avoid double-binding when a mode-planned prompt already declares subject_definitions.
+    if prompt.startswith("subject_definitions:"):
+        return prompt, images
     tags = " ".join(f"{name} is <Picture {number}>." for number, (name, _) in enumerate(members, 1))
-    return f"{tags} {scene['prompt'].strip()}", [image for _, image in members]
+    return f"{tags} {prompt}", images
 
 
 def runs_as(board: dict[str, Any], index: int) -> str:

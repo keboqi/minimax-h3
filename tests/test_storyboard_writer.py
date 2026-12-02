@@ -133,7 +133,7 @@ class StoryboardWriterTests(unittest.TestCase):
         app = FastAPI()
         install_storyboard_page(app, handlers, gpu=False)
         client = TestClient(app)
-        with patch("h3_ui.storyboard.page.request_owner", return_value="owner"),                 patch("h3_ui.storyboard.handlers.rewrite_story") as rewrite:
+        with patch("h3_ui.storyboard.page.owner_of", return_value="owner"), patch("h3_ui.storyboard.handlers.rewrite_story") as rewrite:
             rewrite.side_effect = OSError("Service unavailable")
             failed = client.post("/storyboard/api/rewrite", json={"story": "Original", "count": 2})
             self.assertEqual(failed.status_code, 400)

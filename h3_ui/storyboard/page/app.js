@@ -37,10 +37,15 @@
   };
 
   const state = {
-    boot: null, board: null, sceneId: null, previewTake: null, panel: null, inspectorTab: "prompt", question: null,
-    confirmProfile: false, confirmClearTakes: false, previousPrompts: new Map(), dragSceneId: null, deletingTake: null, addingTake: false,
+    boot: null, board: null, sceneId: null, previewTake: null, compareTakeId: null, pendingSeekTime: null,
+    panel: null, inspectorTab: "prompt", question: null,
+    confirmProfile: false, confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
+    editingCast: null, confirmVersionAction: null, pendingMove: null, storage: null,
+    previousPrompts: new Map(), dragSceneId: null, dragInsertAfter: false, deletingTake: null, addingTake: false,
+    manualTakeFit: "resize",
     includeOutdated: true, showSubtitles: true, burnSubtitles: false, subtitlesOpen: false,
     showTranslation: true, exportTranslation: stored.get("h3-storyboard-translate-subtitles") === "true",
+    autoBurnSubtitles: false, autoTranslateSubtitles: false,
     saveLabel: "All changes saved",
     run: null, seenRevision: null, pollTimer: null, reviewTimer: null, previewKey: null,
     auto: null, autoBoards: null, autoSelected: new Set(), autoTimer: null,
@@ -203,8 +208,21 @@
     state.panel = null;
     state.confirmProfile = false;
     state.confirmClearTakes = false;
+    state.confirmDeleteBoard = false;
+    state.editingCast = null;
+    state.confirmVersionAction = null;
     renderTopbar();
     renderInspector();
+  };
+
+  const loadStorage = async () => {
+    if (!state.board) return;
+    const boardId = state.board.id;
+    const data = await act(() => request("GET", `${API}/boards/${boardId}/storage`));
+    if (data && state.board?.id === boardId) {
+      state.storage = {boardId, data};
+      if (state.panel === "settings") renderInspector();
+    }
   };
 
   const toggleSubtitleToolbar = (open) => {
@@ -222,9 +240,14 @@
     const panelButton = (name, label) => chip(label, state.panel === name, () => {
       state.panel = state.panel === name ? null : name;
       state.confirmProfile = false;
+      state.confirmClearTakes = false;
+      state.confirmDeleteBoard = false;
+      state.editingCast = null;
+      state.confirmVersionAction = null;
       renderTopbar();
       renderInspector();
       if (state.panel === "auto" && state.boot.gpu) loadAuto();
+      if (state.panel === "settings") loadStorage();
     });
     const directorButton = chip("Director", state.panel === null, () => {
       state.panel = null;
@@ -293,6 +316,19 @@
     );
     renderPreview();
     const notes = [];
+    if (state.confirmDeleteScene) {
+      notes.push(h("div", {className: "confirm", role: "alertdialog", "aria-label": "Delete scene"},
+        h("p", {}, `Delete scene ${item.number} ("${item.title || "Untitled scene"}") and its unreferenced takes?`),
+        button("Delete scene permanently", confirmDeleteScene, "btn danger sm"),
+        button("Cancel", () => { state.confirmDeleteScene = false; renderStage(); }, "btn sm")));
+    }
+    if (state.pendingMove) {
+      const {fromNumber, toNumber, affectedCount, fromId, offset} = state.pendingMove;
+      notes.push(h("div", {className: "confirm", role: "alertdialog", "aria-label": "Reorder scenes"},
+        h("p", {}, `Moving Scene ${fromNumber} to position ${toNumber} will mark ${affectedCount} completed continuing scene${affectedCount === 1 ? "" : "s"} out of date.`),
+        button("Move anyway", () => executeSceneMove(fromId, offset), "btn primary sm"),
+        button("Cancel", () => { state.pendingMove = null; renderStage(); }, "btn sm")));
+    }
     if (item.state === "outdated") {
       notes.push(h("div", {className: "warning", role: "status"}, item.kind === "media"
         ? "This clip is out of date: its video, In, Out, Fit or the storyboard's size changed since it was prepared. Prepare it again to update it."
@@ -476,24 +512,124 @@
     refresh();
   };
 
+  const usePreviousEndingFrame = async () => {
+    const url = sceneUrl("/use-previous-frame");
+    await flush();
+    await saves;
+    const data = await act(
+      () => request("POST", url),
+      "Switched to Start fresh with the previous scene's ending frame as First frame.",
+    );
+    if (data) applyBoard(data);
+  };
+
   // Rebuilt only when the take changes, so playback survives saves and polls.
   const renderPreview = () => {
     const item = scene();
     const take = shownTake();
-    const key = take ? take.id : `empty:${item.id}`;
+    const compareTake = state.compareTakeId
+      ? item.takes.find((t) => t.id === state.compareTakeId && !t.missing && t.id !== take?.id) || null
+      : null;
+    if (state.compareTakeId && !compareTake) state.compareTakeId = null;
+    const key = compareTake
+      ? `compare:${take?.id || ""}:${compareTake.id}`
+      : take ? take.id : `empty:${item.id}:${item.flow ? (item.previous_ending || "") : ""}`;
     const node = $("preview");
     if (key === state.previewKey) {
-      updatePreviewSubtitles(node.querySelector("video"), take);
+      if (!compareTake) updatePreviewSubtitles(node.querySelector("video"), take);
       return;
     }
     state.previewKey = key;
     node.querySelectorAll("video").forEach(releaseVideo);
+    if (take && !take.missing && compareTake) {
+      updatePreviewSubtitles(null, take);
+      const vidA = h("video", {
+        src: take.video, poster: resolvePosterSrc(take.poster, take.video) || undefined,
+        preload: "metadata", playsInline: true, "aria-label": `Take ${take.number} of scene ${item.number}`,
+      });
+      const vidB = h("video", {
+        src: compareTake.video, poster: resolvePosterSrc(compareTake.poster, compareTake.video) || undefined,
+        preload: "metadata", playsInline: true, muted: true, "aria-label": `Take ${compareTake.number} of scene ${item.number}`,
+      });
+      const scrubber = h("input", {type: "range", min: 0, max: 100, step: 0.05, value: 0, "aria-label": "Synced playhead"});
+      const clockLabel = h("span", {className: "mono small muted"}, "0.0s / 0.0s");
+      let playing = false;
+      let audioSide = "A";
+      const playBtn = button("Play both", () => {
+        if (playing) {
+          vidA.pause(); vidB.pause();
+          playing = false; playBtn.textContent = "Play both";
+        } else {
+          if (Math.abs(vidA.currentTime - vidB.currentTime) > 0.08) vidB.currentTime = vidA.currentTime;
+          vidA.play().catch(() => {}); vidB.play().catch(() => {});
+          playing = true; playBtn.textContent = "Pause both";
+        }
+      }, "btn sm primary");
+      const audioBtn = button("Audio: Take A", () => {
+        audioSide = audioSide === "A" ? "B" : "A";
+        vidA.muted = audioSide !== "A";
+        vidB.muted = audioSide !== "B";
+        audioBtn.textContent = `Audio: Take ${audioSide}`;
+      }, "btn sm");
+      const pickB = h("select", {"aria-label": "Compare with take", onchange: (event) => {
+        state.compareTakeId = event.target.value;
+        renderPreview();
+        renderTakes();
+      }}, item.takes.filter((t) => !t.missing && t.id !== take.id).map((t) =>
+        h("option", {value: t.id, selected: t.id === compareTake.id}, `Take ${t.number}`)));
+      const syncUi = () => {
+        const dur = Math.max(vidA.duration || 0, vidB.duration || 0);
+        if (dur > 0) {
+          scrubber.max = dur.toFixed(2);
+          scrubber.value = Math.min(dur, vidA.currentTime || 0).toFixed(2);
+          clockLabel.textContent = `${(vidA.currentTime || 0).toFixed(1)}s / ${dur.toFixed(1)}s`;
+        }
+      };
+      vidA.onloadedmetadata = syncUi;
+      vidB.onloadedmetadata = syncUi;
+      vidA.ontimeupdate = () => {
+        syncUi();
+        if (playing && Math.abs(vidA.currentTime - vidB.currentTime) > 0.18) vidB.currentTime = vidA.currentTime;
+      };
+      vidA.onended = () => { playing = false; vidB.pause(); playBtn.textContent = "Play both"; };
+      scrubber.oninput = () => {
+        const target = Number(scrubber.value) || 0;
+        vidA.currentTime = target;
+        vidB.currentTime = Math.min(target, vidB.duration || target);
+        syncUi();
+      };
+      node.replaceChildren(h("div", {className: "ab-compare"},
+        h("div", {className: "ab-compare-grid"},
+          h("div", {className: "ab-compare-pane"},
+            h("span", {className: "ab-compare-label mono"}, `A · Take ${take.number}${take.id === item.in_use ? " (In use)" : ""}`),
+            vidA),
+          h("div", {className: "ab-compare-pane"},
+            h("span", {className: "ab-compare-label mono"}, `B · Take ${compareTake.number}${compareTake.id === item.in_use ? " (In use)" : ""}`),
+            vidB)),
+        h("div", {className: "ab-compare-controls"},
+          playBtn,
+          scrubber,
+          clockLabel,
+          audioBtn,
+          h("label", {className: "ab-compare-pick small muted"}, "B", pickB),
+          button("Exit compare", () => { state.compareTakeId = null; renderPreview(); renderTakes(); }, "btn sm"))));
+      return;
+    }
     if (take && !take.missing) {
       const previewPoster = resolvePosterSrc(take.poster, take.video);
+      const resumeAt = state.pendingSeekTime;
+      state.pendingSeekTime = null;
       const video = h("video", {src: take.video, ...(previewPoster ? {poster: previewPoster} : {}),
-        preload: previewPoster ? "none" : "metadata", controls: true,
+        preload: previewPoster && resumeAt === null ? "none" : "metadata", controls: true,
         "aria-label": `Take ${take.number} of scene ${item.number}`,
         onplay: () => $("full-video").querySelector("video:not(.standby)")?.pause()});
+      if (resumeAt !== null && resumeAt > 0) {
+        video.onloadedmetadata = () => {
+          if (Number.isFinite(video.duration) && video.duration > 0) {
+            video.currentTime = Math.min(resumeAt, Math.max(0, video.duration - 0.05));
+          }
+        };
+      }
       video.textTracks.addEventListener("change", () => {
         if (!node.contains(video)) return;
         const track = video.querySelector("track");
@@ -501,6 +637,18 @@
       });
       node.replaceChildren(video);
       updatePreviewSubtitles(video, take);
+    } else if (!take && item.kind !== "media" && item.flow && item.previous_ending) {
+      updatePreviewSubtitles(null, null);
+      node.replaceChildren(h("div", {className: "prev-ending-preview"},
+        h("img", {className: "prev-ending-img", src: item.previous_ending, alt: `Ending frame of Scene ${item.number - 1}`,
+          onerror: (event) => { event.currentTarget.hidden = true; }}),
+        h("div", {className: "prev-ending-overlay"},
+          h("strong", {}, `Continues from Scene ${item.number - 1}'s ending`),
+          h("span", {className: "small"}, state.boot.gpu
+            ? "No take yet. This scene will pick up from the final frames shown behind."
+            : "Prepare the prompt here, then generate on the GPU endpoint."),
+          button("Use this frame as First frame (Start fresh)", usePreviousEndingFrame, "btn sm",
+            {title: "Switch this scene to Start fresh and attach Scene N-1's ending frame as First frame"}))));
     } else {
       updatePreviewSubtitles(null, null);
       node.replaceChildren(h("div", {className: "empty"},
@@ -527,9 +675,13 @@
       title: "Use the settings last saved in MiniMax H3 for this take only"});
 
   const syncInspectorGenerate = () => {
+    const item = scene();
+    const prepare = $("prepare-scene");
+    if (prepare && item.kind === "media") {
+      prepare.disabled = item.issues.length > 0 || Boolean(state.run?.active) || item.state === "done";
+    }
     const generate = $("inspector-generate-scene");
     if (!generate) return;
-    const item = scene();
     generate.disabled = generateSceneDisabled(item);
     const generateWithH3 = $("inspector-generate-h3");
     if (generateWithH3) generateWithH3.disabled = generate.disabled;
@@ -682,6 +834,17 @@
           disabled: Boolean(state.batchScoreBusy) || scoreCounts.unscored === 0,
           title: "Score every unscored take in this scene in the background with Gemini Decision",
         }) : null,
+        h("select", {
+          id: "manual-take-fit",
+          className: "take-fit-select",
+          "aria-label": "Imported take fit",
+          title: "How uploaded or Media clips fit the storyboard canvas",
+          disabled: busy,
+          onchange: (event) => { state.manualTakeFit = event.target.value; },
+        }, [
+          h("option", {value: "resize", selected: state.manualTakeFit === "resize"}, "Fit: Resize"),
+          h("option", {value: "crop", selected: state.manualTakeFit === "crop"}, "Fit: Crop"),
+        ]),
         button(state.addingTake ? "Adding take…" : "Upload take", async () => {
           const [file] = await pickFiles("video/*", false);
           if (file) uploadTake(file);
@@ -722,19 +885,17 @@
   const renderTakes = () => {
     const item = scene();
     if (item.kind === "media") {
-      const busy = Boolean(state.run?.active);
-      $("take-row").replaceChildren(
-        h("span", {className: "small muted"}, item.state === "done"
-          ? "Prepared: fitted to the storyboard, as it will play in the full video."
-          : item.takes.length ? "In, Out, Fit or the storyboard size changed since it was prepared." : ""),
-        h("div", {className: "grow"}),
-        button(item.takes.length ? "Prepare again" : "Prepare clip", startPrepare, "btn primary",
-          {disabled: item.issues.length > 0 || busy || (item.state === "done"), id: "prepare-scene",
-            title: busy ? "Wait for the current run to finish." : "Fit the clip to the storyboard and cut its ending for the next scene"}));
+      const statusText = item.state === "done"
+        ? "Prepared: fitted to the storyboard, as it will play in the full video."
+        : item.takes.length
+          ? "In, Out, Fit or the storyboard size changed since it was prepared. Press Prepare again in the inspector."
+          : "Choose a video, adjust In / Out and Fit, then press Prepare clip in the inspector.";
+      $("take-row").replaceChildren(h("span", {className: "small muted"}, statusText));
       $("take-confirm").replaceChildren();
       $("take-review").replaceChildren();
       state.takeReviewKey = null;
       $("takes-panel").hidden = false;
+      syncInspectorGenerate();
       scheduleReviewPoll();
       return;
     }
@@ -755,7 +916,18 @@
         type: "button",
         className: "take-card",
         "aria-pressed": String(selected),
-        onclick: () => { state.previewTake = take.id; state.question = null; state.deletingTake = null; renderPreview(); renderTakes(); },
+        onclick: () => {
+          const currentVideo = document.querySelector?.("#preview video");
+          if (currentVideo && Number.isFinite(currentVideo.currentTime) && currentVideo.currentTime > 0) {
+            state.pendingSeekTime = currentVideo.currentTime;
+          }
+          state.previewTake = take.id;
+          if (state.compareTakeId === take.id) state.compareTakeId = null;
+          state.question = null;
+          state.deletingTake = null;
+          renderPreview();
+          renderTakes();
+        },
       },
       h("span", {className: "take-card-thumb"},
         thumbSrc ? posterImg(thumbSrc, thumbVideo, {alt: "", loading: "lazy"}) : null,
@@ -778,7 +950,21 @@
       if ($("topbar")) renderTopbar();
       if ($("inspector")) renderInspector();
     };
+    const playableTakes = item.takes.filter((t) => !t.missing);
     const choices = [];
+    if (shown && !shown.missing && playableTakes.length >= 2) {
+      const comparing = Boolean(state.compareTakeId);
+      choices.push(button(comparing ? "Exit compare" : "Compare A/B", () => {
+        if (state.compareTakeId) {
+          state.compareTakeId = null;
+        } else {
+          const other = playableTakes.find((t) => t.id !== shown.id);
+          state.compareTakeId = other ? other.id : null;
+        }
+        renderPreview();
+        renderTakes();
+      }, comparing ? "btn sm quiet" : "btn sm", {id: "compare-takes-btn", title: "Compare two takes side by side with synced playback"}));
+    }
     if (shown && !shown.missing && state.boot?.h3_edit) {
       choices.push(button("Edit in H3", () => sendTakeToH3(item, shown), "btn sm", {
         id: "edit-take-in-h3", disabled: busy || state.openingH3Edit,
@@ -1063,18 +1249,19 @@
       ? `Added ${label} and set it in use.`
       : `Added ${label}. Click Use this take to switch to it.`);
   };
-  const uploadTake = async (file) => {
+  const uploadTake = async (file, fit = state.manualTakeFit) => {
     const boardId = state.board.id;
     const sceneId = state.sceneId;
     const form = new FormData();
     form.append("file", file);
+    if (fit) form.append("fit", fit);
     toast("Uploading and preparing take…");
     await addManualTake(sceneId, boardId, () => request("POST", `${API}/boards/${boardId}/scenes/${sceneId}/takes`, form, {form: true}));
   };
-  const libraryTake = async (source, scope = "global") => {
+  const libraryTake = async (source, scope = "global", fit = state.manualTakeFit) => {
     const boardId = state.board.id;
     const sceneId = state.sceneId;
-    const body = scope === "project" ? {source, scope} : {source};
+    const body = {source, ...(scope === "project" ? {scope} : {}), ...(fit ? {fit} : {})};
     toast("Preparing take from Media…");
     await addManualTake(sceneId, boardId, () => request("PUT", `${API}/boards/${boardId}/scenes/${sceneId}/takes`, body));
   };
@@ -1195,19 +1382,75 @@
     if (data) applyBoard(data, {keepInspector: item.id !== state.sceneId});
   };
 
-  const dropSceneOn = async (targetSceneId) => {
+  const formatTimecode = (sec) => {
+    const total = Math.max(0, Math.round(Number(sec || 0)));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+  };
+
+  const sceneModeShort = (item) => {
+    if (item.kind === "media") return "Clip";
+    if (item.mode === "Reference media") {
+      const n = (item.cast?.length || 0) + (item.ref_images?.length || 0);
+      return n ? `Ref · ${n}` : "Ref";
+    }
+    if (item.mode === "First / last frame") return item.flow ? "Last" : "Frames";
+    return "Text";
+  };
+
+  const flowAffectedByMove = (list, fromIndex, toIndex) => {
+    const next = list.slice();
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    const affected = new Set();
+    for (let i = 0; i < next.length; i += 1) {
+      const cur = next[i];
+      const prev = i > 0 ? next[i - 1] : null;
+      const oldIdx = list.indexOf(cur);
+      const oldPrev = oldIdx > 0 ? list[oldIdx - 1] : null;
+      if (cur.state === "done" && cur.link === "flow" && cur.kind !== "media" && prev?.id !== oldPrev?.id) {
+        affected.add(cur.id);
+        for (let j = i + 1; j < next.length; j += 1) {
+          if (next[j].link !== "flow" || next[j].kind === "media") break;
+          if (next[j].state === "done") affected.add(next[j].id);
+        }
+      }
+    }
+    return affected.size;
+  };
+
+  const executeSceneMove = async (fromId, offset) => {
+    state.pendingMove = null;
+    await flush();
+    await saves;
+    const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${fromId}/move`, {offset}));
+    if (data) applyBoard(data, {keepInspector: true});
+  };
+
+  const dropSceneOn = async (targetSceneId, insertAfter = false) => {
     const fromId = state.dragSceneId;
     state.dragSceneId = null;
     if (!fromId || fromId === targetSceneId) return;
     const list = scenes();
     const fromIndex = list.findIndex((item) => item.id === fromId);
-    const toIndex = list.findIndex((item) => item.id === targetSceneId);
-    if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
-    await flush();
-    await saves;
-    const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${fromId}/move`,
-      {offset: toIndex - fromIndex}));
-    if (data) applyBoard(data, {keepInspector: true});
+    const rawTo = list.findIndex((item) => item.id === targetSceneId);
+    if (fromIndex < 0 || rawTo < 0) return;
+    let toIndex = insertAfter ? rawTo + 1 : rawTo;
+    if (fromIndex < toIndex) toIndex -= 1;
+    toIndex = Math.max(0, Math.min(list.length - 1, toIndex));
+    if (fromIndex === toIndex) return;
+    const affectedCount = flowAffectedByMove(list, fromIndex, toIndex);
+    if (affectedCount > 0) {
+      state.pendingMove = {
+        fromId,
+        offset: toIndex - fromIndex,
+        fromNumber: list[fromIndex].number,
+        toNumber: toIndex + 1,
+        affectedCount,
+      };
+      renderStage();
+      return;
+    }
+    await executeSceneMove(fromId, toIndex - fromIndex);
   };
 
   const VIDEO_ICON = "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 9l5 3-5 3z";
@@ -1263,6 +1506,9 @@
       const durationText = item.flow
         ? `${item.seconds}s (+${Number(item.added_seconds.toFixed(1))}s)`
         : `${item.seconds}s`;
+      const tcText = item.start_seconds !== undefined && item.end_seconds !== undefined
+        ? `${formatTimecode(item.start_seconds)}–${formatTimecode(item.end_seconds)}`
+        : "";
       const inUseTake = item.kind === "media" ? null : (item.takes || []).find((take) => take.id === item.in_use) || null;
       const badge = takeBadgeInfo(inUseTake && !inUseTake.missing ? inUseTake : null);
       const scoreBadgeClass = badge.level ? `thumb-score mono score-level-${badge.level}` : "thumb-score mono";
@@ -1272,12 +1518,16 @@
       const thumbWrap = h("span", {className: "thumb-wrap"},
         thumb,
         h("span", {className: "thumb-num mono"}, String(item.number).padStart(2, "0")),
+        tcText ? h("span", {className: "thumb-tc mono", title: `Timeline range ${tcText}`}, tcText) : null,
         badge.score !== null
           ? h("span", {className: scoreBadgeClass, title: scoreBadgeTitle}, String(badge.score))
           : badge.pending
             ? h("span", {className: "thumb-score mono", title: "Scoring in-use take in the background…"}, "…")
             : null,
         h("span", {className: "thumb-dur mono"}, durationText));
+      const clearDropHighlight = () => {
+        card.classList.remove("drag-over", "drag-over-before", "drag-over-after");
+      };
       const card = h("button", {
         type: "button", className: "frame", draggable: true,
         "aria-current": String(item.id === state.sceneId), "data-scene": item.id,
@@ -1285,29 +1535,37 @@
         onclick: () => select(item.id),
         ondragstart: (event) => {
           state.dragSceneId = item.id;
+          state.dragInsertAfter = false;
           if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
         },
         ondragover: (event) => {
           if (!state.dragSceneId || state.dragSceneId === item.id) return;
           event.preventDefault();
+          const rect = card.getBoundingClientRect?.();
+          const after = rect ? event.clientX >= rect.left + rect.width / 2 : false;
+          state.dragInsertAfter = after;
           card.classList.add("drag-over");
+          card.classList.toggle("drag-over-after", after);
+          card.classList.toggle("drag-over-before", !after);
         },
-        ondragleave: () => card.classList.remove("drag-over"),
+        ondragleave: clearDropHighlight,
         ondrop: (event) => {
           event.preventDefault();
-          card.classList.remove("drag-over");
-          dropSceneOn(item.id);
+          clearDropHighlight();
+          dropSceneOn(item.id, state.dragInsertAfter);
         },
         ondragend: () => {
           state.dragSceneId = null;
-          document.querySelectorAll("#strip .frame.drag-over").forEach((node) => node.classList.remove("drag-over"));
+          state.dragInsertAfter = false;
+          document.querySelectorAll("#strip .frame").forEach((node) =>
+            node.classList.remove("drag-over", "drag-over-before", "drag-over-after"));
         },
       }, thumbWrap,
       isRunning ? h("span", {className: "bar"}, h("i")) : null,
       h("span", {className: "title"}, item.title || "Untitled scene"),
       h("span", {className: "meta"},
         stateBadge(item, isRunning),
-        h("span", {className: "small muted"}, item.flow ? "Continue" : "Cut")));
+        h("span", {className: "frame-mode-pill small muted"}, sceneModeShort(item))));
       items.push(card);
     });
     items.push(h("div", {className: "filmstrip-add"},
@@ -1334,10 +1592,21 @@
     const pending = state.board.pending;
     const actions = [];
     if (state.boot.gpu) {
-      actions.push(generating
-        ? button("Interrupt", interrupt, "btn danger sm")
-        : button(pending ? `Generate all remaining scenes (${pending})` : "All scenes are done",
+      if (generating) {
+        actions.push(button("Interrupt", interrupt, "btn danger sm"));
+        if ((state.board.queue?.length || 0) > 1 || pending > 1) {
+          const stoppingAfter = Boolean(run.stop_after_current);
+          actions.push(button(
+            stoppingAfter ? "Stopping after this scene…" : "Stop after this scene",
+            stopAfterScene,
+            "btn sm",
+            {id: "stop-after-scene", disabled: stoppingAfter, title: "Finish the currently running scene and pause the rest of the queue"},
+          ));
+        }
+      } else {
+        actions.push(button(pending ? `Generate all remaining scenes (${pending})` : "All scenes are done",
           () => startGeneration({action: "remaining"}), "btn primary sm", {disabled: !pending || busy}));
+      }
       actions.push(h("span", {className: "strip-sep", "aria-hidden": "true"}));
     }
     const boardScores = boardInUseScoreSummary();
@@ -1408,6 +1677,7 @@
       if (state.board.id !== boardId || $("editor").hidden) return;
     }
     const playlist = [];
+    const playlistScenes = [];
     for (const item of scenes()) {
       const take = item.takes.find((take) => take.id === item.in_use);
       if (!take) return toast(`Scene ${item.number} has no take yet.`, true);
@@ -1423,6 +1693,7 @@
         );
       }
       playlist.push(take);
+      playlistScenes.push(item);
     }
     closeFullVideo();
     // Preload the next take and seek past its overlap before the handoff.
@@ -1432,6 +1703,28 @@
     const takesByVideo = new Map();
     let index = 0;
     const position = h("span", {className: "small muted", role: "status"});
+    const totalTimelineSec = playlistScenes.reduce((sum, s) => sum + Math.max(0.5, Number(s.added_seconds || s.seconds || 0)), 0);
+    const prevBtn = button("← Prev", () => jumpToScene(Math.max(0, index - 1)), "btn sm");
+    const nextBtn = button("Next →", () => jumpToScene(Math.min(playlist.length - 1, index + 1)), "btn sm");
+    const clockNode = h("span", {className: "mono small muted"}, `0:00 / ${formatTimecode(totalTimelineSec)}`);
+    const segments = playlistScenes.map((item, idx) => h("button", {
+      type: "button",
+      className: "full-timeline-seg",
+      style: `flex: ${Math.max(0.5, Number(item.added_seconds || item.seconds || 1))} 1 0`,
+      title: `Jump to Scene ${item.number} · ${item.title || "Untitled scene"}`,
+      "aria-current": String(idx === 0),
+      onclick: () => jumpToScene(idx),
+    }, h("span", {className: "mono"}, String(item.number))));
+    const updateTimelineUi = () => {
+      segments.forEach((seg, idx) => seg.setAttribute("aria-current", String(idx === index)));
+      prevBtn.disabled = index <= 0;
+      nextBtn.disabled = index >= playlist.length - 1;
+      const curScene = playlistScenes[index];
+      const curTake = playlist[index];
+      const inClip = Math.max(0, (active.currentTime || 0) - (curTake?.preview_start || 0));
+      const elapsed = Number(curScene?.start_seconds || 0) + inClip;
+      clockNode.textContent = `${formatTimecode(elapsed)} / ${formatTimecode(totalTimelineSec)}`;
+    };
     const updateSubtitles = (video) => {
       const take = takesByVideo.get(video);
       const current = take && scenes().flatMap((item) => item.takes).find((item) => item.id === take.id);
@@ -1465,6 +1758,7 @@
       standby.classList.add("standby");
       standby.controls = false;
       position.textContent = `Scene ${index + 1} of ${playlist.length}`;
+      updateTimelineUi();
       current.play().catch(() => {
         if (current === active && current.isConnected && current.error) {
           position.textContent = `Scene ${index + 1} could not be played.`;
@@ -1472,11 +1766,27 @@
       });
       loadClip(standby, playlist[index + 1]);
     };
+    const jumpToScene = (targetIndex) => {
+      if (targetIndex < 0 || targetIndex >= playlist.length) return;
+      const prevMuted = active.muted;
+      const prevVol = active.volume;
+      const prevRate = active.playbackRate;
+      active.pause();
+      index = targetIndex;
+      loadClip(active, playlist[index]);
+      active.muted = prevMuted;
+      active.volume = prevVol;
+      active.playbackRate = prevRate;
+      playScene();
+    };
     for (const video of videos) {
       if (document.fullscreenEnabled) video.controlsList?.add("nofullscreen");
       video.disablePictureInPicture = true;
       video.onplay = () => {
         if (video.isConnected) $("preview").querySelector("video")?.pause();
+      };
+      video.ontimeupdate = () => {
+        if (video === active && video.isConnected) updateTimelineUi();
       };
       video.onerror = () => {
         if (video === active && video.isConnected) position.textContent = `Scene ${index + 1} could not be played.`;
@@ -1509,9 +1819,16 @@
     }},
       h("div", {className: "full-video-head"},
         h("strong", {className: "small"}, "Full storyboard preview"), position, h("div", {className: "grow"}),
+        button("Render seamless preview", joinPreview, "btn sm",
+          {disabled: Boolean(state.run?.active), title: "Render a single joined MP4 preview with exact overlap blends and audio crossfades"}),
         document.fullscreenEnabled && fullscreen,
         button("Close", closeFullVideo, "btn sm")),
-      h("div", {className: "full-video-viewport"}, videos));
+      h("div", {className: "full-video-viewport"}, videos),
+      h("div", {className: "full-timeline-bar", role: "group", "aria-label": "Scene navigation"},
+        prevBtn,
+        h("div", {className: "full-timeline-track"}, segments),
+        nextBtn,
+        clockNode));
     $("full-video").replaceChildren(panel);
     refreshFullSubtitles = () => videos.forEach(updateSubtitles);
     loadClip(active, playlist[0]);
@@ -1539,11 +1856,19 @@
     flush();
     state.sceneId = sceneId;
     state.previewTake = null;
+    state.compareTakeId = null;
+    state.pendingSeekTime = null;
     state.question = null;
     state.deletingTake = null;
+    state.confirmDeleteScene = false;
+    state.pendingMove = null;
     state.batchScoreBusy = null;
     state.panel = null;
     state.confirmProfile = false;
+    state.confirmClearTakes = false;
+    state.confirmDeleteBoard = false;
+    state.editingCast = null;
+    state.confirmVersionAction = null;
     const actions = $("scene-actions");
     if (actions) actions.open = false;
     stored.set("h3-storyboard-scene", sceneId);
@@ -2038,9 +2363,21 @@
       video.continued && h("p", {className: "small muted"},
         `Scene ${item.number + 1} continues from the last ${video.tail_frames} frames (${seconds(video.min_seconds)}), as Fit shows them.`),
     ] : [h("p", {className: "small muted"}, "Choose a video to set its range and how it fits the storyboard.")];
-    return [h("div", {className: "scene-columns"},
-      h("div", {className: "column"}, inputs),
-      h("div", {className: "column"}, fitting, checklist(item)))];
+    const busy = Boolean(state.run?.active);
+    const footer = h("div", {className: "inspector-footer"},
+      h("div", {className: "small muted"},
+        h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
+        ` · ${item.added || item.runs_as}`),
+      button(item.takes.length ? "Prepare again" : "Prepare clip", startPrepare, "btn primary",
+        {disabled: item.issues.length > 0 || busy || item.state === "done", id: "prepare-scene",
+          title: busy ? "Wait for the current run to finish." : "Fit the clip to the storyboard and cut its ending for the next scene"}),
+      checklist(item));
+    return [
+      h("div", {className: "scene-columns"},
+        h("div", {className: "column"}, inputs),
+        h("div", {className: "column"}, fitting)),
+      footer,
+    ];
   };
 
   const uploadVideo = async (file) => {
@@ -2097,8 +2434,13 @@
       revealSelectedFrame();
     }
   };
-  const deleteScene = async () => {
-    if (!confirm(`Delete scene ${scene().number}?`)) return;
+  const deleteScene = () => {
+    state.confirmDeleteScene = true;
+    state.pendingMove = null;
+    renderStage();
+  };
+  const confirmDeleteScene = async () => {
+    state.confirmDeleteScene = false;
     dirty.delete(sceneUrl());
     const data = await act(() => request("DELETE", sceneUrl()), "Scene deleted.");
     if (data) applyBoard(data);
@@ -2255,7 +2597,7 @@
 
     const grid = h("div", {className: "library-grid"});
     const status = h("p", {className: "small muted", role: "status"}, "");
-    const pick = (path, scope) => { dialog.close(); onPick(path, scope); };
+    const pick = (path, scope) => { dialog.close(); onPick(path, scope, state.manualTakeFit); };
     const attach = attachLabel ? button(attachLabel, () => pick(selectedPath, selectedScope), "btn primary sm", {disabled: true}) : null;
     const sidecar = attach ? h("aside", {className: "library-sidecar", "aria-label": "Selected media preview"}) : null;
     const more = button(`Show more ${noun}`, () => { limit += 24; loadGlobal(); }, "btn sm", {hidden: true});
@@ -2277,12 +2619,29 @@
 
     const renderSidecar = (meta = null) => {
       if (!sidecar) return;
+      const isTakePick = kind === "video" && attachLabel === "Add as new take";
+      const fitPicker = isTakePick ? h("div", {className: "column", style: "gap:5px"},
+        h("span", {className: "small muted"}, "Fit to storyboard canvas"),
+        h("div", {className: "segmented two"},
+          chip("Resize", state.manualTakeFit === "resize", () => {
+            state.manualTakeFit = "resize";
+            const sel = $("manual-take-fit");
+            if (sel) sel.value = "resize";
+            renderSidecar(meta);
+          }),
+          chip("Crop", state.manualTakeFit === "crop", () => {
+            state.manualTakeFit = "crop";
+            const sel = $("manual-take-fit");
+            if (sel) sel.value = "crop";
+            renderSidecar(meta);
+          }))) : null;
       if (!meta) {
-        sidecar.replaceChildren(
+        sidecar.replaceChildren(...[
           h("strong", {className: "small muted"}, "Selected preview"),
           h("p", {className: "small muted"}, `Select one of the ${noun} on the left to preview details before confirming.`),
+          fitPicker,
           attach,
-        );
+        ].filter(Boolean));
         return;
       }
       const previewMedia = meta.thumb
@@ -2296,7 +2655,7 @@
       const audioPlayer = kind === "audio" && meta.url
         ? h("audio", {src: meta.url, controls: true, preload: "none", style: "width:100%;height:32px"})
         : null;
-      const note = kind === "video" && attachLabel === "Add as new take"
+      const note = isTakePick
         ? h("div", {className: "library-sidecar-note"}, "Conforms on CPU to the storyboard size at 24 fps and keeps its last 73 frames for continuation.")
         : null;
       sidecar.replaceChildren(...[
@@ -2306,6 +2665,7 @@
         h("div", {className: "library-sidecar-meta"},
           h("strong", {}, meta.name || "Selected item"),
           meta.detail ? h("span", {className: "small muted"}, meta.detail) : null),
+        fitPicker,
         note,
         attach,
       ].filter(Boolean));
@@ -2491,6 +2851,8 @@
     syncSubtitleVisibility: (...a) => syncSubtitleVisibility(...a),
     startAuto: (...a) => startAuto(...a),
     stopAuto: (...a) => stopAuto(...a),
+    resumeAuto: (...a) => resumeAuto(...a),
+    loadStorage: (...a) => loadStorage(...a),
   });
 
   // Long work -------------------------------------------------------------
@@ -2501,6 +2863,16 @@
     if (data) followRun(data.run, {started: true});
     renderStage();
     renderStrip();
+    renderStripActions();
+  };
+  const joinPreview = async () => {
+    await flush();
+    await saves;
+    const data = await act(() => request("POST", boardUrl("/join"), {
+      include_outdated: state.includeOutdated,
+      export: false,
+    }), "Rendering seamless preview…");
+    if (data) followRun(data.run, {started: true});
     renderStripActions();
   };
   const exportToMedia = async () => {
@@ -2528,6 +2900,14 @@
   const interrupt = async () => {
     const data = await act(() => request("POST", boardUrl("/interrupt")));
     if (data) toast(data.message);
+  };
+  const stopAfterScene = async () => {
+    const data = await act(() => request("POST", boardUrl("/stop-after-scene")));
+    if (data) {
+      if (data.run) followRun(data.run);
+      toast(data.message);
+      renderStripActions();
+    }
   };
 
   // Auto render ------------------------------------------------------------
@@ -2596,11 +2976,11 @@
     if (count("stopped")) parts.push(`${count("stopped")} stopped`);
     toast(`Auto render finished: ${parts.join(", ")}.`, Boolean(count("failed") || auto.error));
   };
-  const startAuto = async () => {
+  const startAuto = async (options = {}) => {
     await flush();
     await saves;
     const ids = state.autoBoards.filter((board) => state.autoSelected.has(board.id)).map((board) => board.id);
-    const data = await act(() => request("POST", `${API}/auto`, {ids}), "Auto render started.");
+    const data = await act(() => request("POST", `${API}/auto`, {ids, ...options}), "Auto render started.");
     if (!data) return;
     state.autoSelected.clear();
     followAuto(data.auto, {render: true});
@@ -2612,6 +2992,15 @@
     if (!data) return;
     toast(data.message);
     followAuto(data.auto, {render: true});
+  };
+  const resumeAuto = async () => {
+    await flush();
+    await saves;
+    const data = await act(() => request("POST", `${API}/auto/resume`), "Resumed auto render.");
+    if (!data) return;
+    followAuto(data.auto, {render: true});
+    const first = data.auto.current || data.auto.items.find((item) => item.state === "waiting")?.id;
+    if (first && first !== state.board.id) openBoard(first);
   };
 
   // Runs already reported in this tab, so a reload or a board switch doesn't repeat them.
@@ -2711,19 +3100,54 @@
       chip("Every scene starts fresh", connect === "cut", () => { connect = "cut"; renderConnect(); preview(); }));
     const preview = () => {
       const found = parseScenes(story.value);
-      const total = found.reduce((sum, [, seconds]) => sum + (seconds ?? Number(usual.value)), 0);
+      const overlapSec = 39 / 24;
+      const total = found.reduce((sum, [, sec], idx) => {
+        const len = sec ?? Number(usual.value);
+        return sum + Math.max(0.5, idx > 0 && connect === "flow" ? len - overlapSec : len);
+      }, 0);
       previewRoot.replaceChildren(
         h("div", {className: "row"}, h("h3", {}, `${found.length} ${found.length === 1 ? "scene" : "scenes"}`),
-          h("span", {className: "mono small muted"}, `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`)),
-        ...found.flatMap(([text, seconds], index) => [
-          index > 0 ? h("span", {className: `start-conn mono ${connect === "cut" ? "cut" : ""}`},
-            connect === "flow" ? "CONTINUE" : "CUT") : null,
-          h("article", {className: "card"},
-            h("div", {className: "card-head"},
-              h("span", {}, `Scene ${index + 1} · ${index === 0 ? "Opening" : connect === "flow" ? "Continues" : "Fresh start"}`),
-              h("span", {className: "mono muted"}, `${seconds ?? usual.value}s`)),
-            h("p", {}, text)),
-        ].filter(Boolean)));
+          h("span", {className: "mono small muted"}, formatTimecode(total))),
+        ...found.flatMap(([text, sec], index) => {
+          const len = sec ?? Number(usual.value);
+          const added = index > 0 && connect === "flow" ? Math.max(0.5, len - overlapSec) : len;
+          const durLabel = index > 0 && connect === "flow"
+            ? `${len}s (+${Number(added.toFixed(1))}s)`
+            : `${len}s`;
+          return [
+            index > 0 ? h("span", {className: `start-conn mono ${connect === "cut" ? "cut" : ""}`},
+              connect === "flow" ? "CONTINUE" : "CUT") : null,
+            h("article", {className: "card"},
+              h("div", {className: "card-head"},
+                h("span", {}, `Scene ${index + 1} · ${index === 0 ? "Opening" : connect === "flow" ? "Continues" : "Fresh start"}`),
+                h("span", {className: "mono muted"}, durLabel)),
+              h("p", {}, text)),
+          ].filter(Boolean);
+        }));
+    };
+    const soundstageSlot = h("div", {className: "start-soundstage", hidden: true});
+    const loadSoundstageProjects = async () => {
+      try {
+        const res = await request("GET", `${API}/soundstage-projects`);
+        const projects = res?.projects || [];
+        if (!projects.length || $("start").hidden) return;
+        const pick = h("select", {"aria-label": "Soundstage project"},
+          projects.map((p) => h("option", {value: p.name}, p.name + (p.has_result ? " · Rendered" : ""))));
+        const importBtn = button("Import from Soundstage", async () => {
+          importBtn.disabled = true;
+          const data = await act(
+            () => request("POST", `${API}/boards/from-soundstage`, {project: pick.value, seconds: Number(usual.value)}),
+            `Created storyboard from Soundstage project "${pick.value}".`,
+          );
+          importBtn.disabled = false;
+          if (data) adoptBoard(data);
+        }, "btn quiet sm");
+        soundstageSlot.hidden = false;
+        soundstageSlot.replaceChildren(
+          h("div", {className: "start-writer-bar"},
+            h("label", {className: "field grow"}, "Or import a Soundstage project", pick),
+            importBtn));
+      } catch { /* Soundstage project listing is optional. */ }
     };
     const rewrite = async (event) => {
       const control = event.currentTarget;
@@ -2760,6 +3184,7 @@
             h("label", {className: "field", style: "width:120px"}, "Scenes to write", count),
             button("Rewrite / extend into scenes", rewrite, "btn quiet"),
             undoBtn),
+          soundstageSlot,
           status, writerForm()),
         h("aside", {className: "start-preview", "aria-label": "Scene preview"},
           h("h2", {}, "Scene breakdown"),
@@ -2770,6 +3195,7 @@
             : "Videos use MiniMax H3's default settings, kept for this storyboard so every scene matches. To use your own, open the storyboard on the GPU endpoint and choose Storyboard settings › Use my current MiniMax H3 settings."))));
     renderConnect();
     preview();
+    loadSoundstageProjects();
     name.focus();
   };
 
@@ -2790,13 +3216,21 @@
     state.board = data;
     state.previewKey = null;
     state.previewTake = null;
+    state.compareTakeId = null;
+    state.pendingSeekTime = null;
     state.question = null;
     state.deletingTake = null;
+    state.confirmDeleteScene = false;
+    state.pendingMove = null;
+    state.storage = null;
     state.batchScoreBusy = null;
     // Auto render follows the queue from board to board, so its panel stays open.
     state.panel = state.panel === "auto" ? "auto" : null;
     state.confirmProfile = false;
     state.confirmClearTakes = false;
+    state.confirmDeleteBoard = false;
+    state.editingCast = null;
+    state.confirmVersionAction = null;
     stored.set("h3-storyboard-board", data.id);
     const saved = preferredScene || stored.get("h3-storyboard-scene");
     state.sceneId = data.scenes.some((item) => item.id === saved) ? saved : data.scenes[0].id;

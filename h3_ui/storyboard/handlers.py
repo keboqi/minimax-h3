@@ -138,8 +138,10 @@ class StoryboardHandlers(StoryboardApiHandlers):
         # owner → the MiniMax H3 tab's values when that browser last opened Storyboard. The page
         # sits outside Gradio, so it can't read them; API keys here stay in memory only.
         self.settings: dict[str, dict[str, dict[str, Any]]] = {}
-        # (owner, storyboard id) → the scene a run is generating now.
-        self.running_scene: dict[tuple[str, str], str] = {}
+        # storyboard id → the scene a run is generating now (shared across browser owners).
+        self.running_scene: dict[str, str] = {}
+        # storyboard ids asked to stop gracefully after the currently running scene finishes.
+        self.stop_after_current: set[str] = set()
 
     @property
     def service(self) -> sb.StoryboardService:
@@ -166,6 +168,45 @@ class StoryboardHandlers(StoryboardApiHandlers):
                               f"to {sb.SCENE_SECONDS[-1]} seconds.")
             scenes.append(sb.new_scene(sb.title_from(text), text, seconds=length or int(seconds), link=link))
         return self.service.create(owner, name, self._profile_for(owner), scenes=scenes)
+
+    def create_from_soundstage(self, owner: str, project_name: str, *, usual_seconds: int = 8) -> str:
+        """Create a Storyboard from a saved Soundstage project using its visual shot plan and cast."""
+        from h3_app.storyboard.bridge import storyboard_spec_from_soundstage
+
+        store = getattr(self.service, "store", None)
+        if store is None or not hasattr(store, "soundstage_project"):
+            raise H3Error("Soundstage projects aren't available in this workspace.")
+        try:
+            project_data, _ = store.soundstage_project(str(project_name or "").strip())
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+        spec_with_meta = storyboard_spec_from_soundstage(
+            str(project_name).strip(),
+            project_data,
+            usual_seconds=int(usual_seconds),
+            for_import=True,
+            include_metadata=True,
+        )
+        if not spec_with_meta.get("scenes"):
+            raise H3Error(f'Soundstage project "{project_name}" has no visual shots or script text to import.')
+        cast_files = spec_with_meta.pop("cast_files", [])
+        clean_spec = {
+            "name": spec_with_meta["name"],
+            "cast": [{"name": m["name"], "image": m["image"]} for m in spec_with_meta.get("cast", [])],
+            "scenes": [{k: v for k, v in s.items() if k != "mode_rationale"} for s in spec_with_meta["scenes"]],
+        }
+        profile = self._profile_for(owner)
+        cast, scenes = self._plan(clean_spec, cast_files, ())
+        storyboard_id = self.service.create(owner, clean_spec["name"], profile)
+        try:
+            self.service.sync(owner, storyboard_id, scenes, cast=cast)
+        except Exception:
+            self.service.delete(owner, storyboard_id)
+            raise
+        return storyboard_id
+
+    def request_stop_after_current(self, storyboard_id: str) -> None:
+        self.stop_after_current.add(storyboard_id)
 
     def current_h3_profile(self, owner):
         if "profile" not in self.settings.get(owner, {}):
@@ -602,7 +643,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
         board = self.service.load(owner, storyboard_id)
         index = self.service.scene_index(board, scene_id)
         scene = board["scenes"][index]
-        self.running_scene[(owner, storyboard_id)] = scene["id"]
+        self.running_scene[storyboard_id] = scene["id"]
         if sb.is_media(scene):
             if profile is not None:
                 raise H3Error("Choose a generated scene to use MiniMax H3 settings.")
@@ -653,24 +694,36 @@ class StoryboardHandlers(StoryboardApiHandlers):
                                               if skipped else "All selected scenes are done.")), None
             return
         # Saved so a restart shows what was waiting; nothing resumes on its own.
+        self.stop_after_current.discard(storyboard_id)
         self.service.set_queue(owner, storyboard_id, queue)
-        while queue:
-            board = self.service.load(owner, storyboard_id)
-            # Scenes stay editable during a run: drop queued ones since deleted, made current,
-            # or left needing input, instead of failing the rest of the run on them.
-            if self._prune_queue(board, queue, skipped):
-                self.service.set_queue(owner, storyboard_id, queue)
-                if not queue:
+        stopped_gracefully = False
+        try:
+            while queue:
+                board = self.service.load(owner, storyboard_id)
+                # Scenes stay editable during a run: drop queued ones since deleted, made current,
+                # or left needing input, instead of failing the rest of the run on them.
+                if self._prune_queue(board, queue, skipped):
+                    self.service.set_queue(owner, storyboard_id, queue)
+                    if not queue:
+                        break
+                index = sb.next_runnable(board, queue)
+                if index is None:
                     break
-            index = sb.next_runnable(board, queue)
-            if index is None:
-                break
-            scene_id = board["scenes"][index]["id"]
-            for status in self._run_scene(owner, storyboard_id, scene_id):
-                yield f"{len(queue)} left · {status}", None
-            queue.remove(scene_id)
-            self.service.set_queue(owner, storyboard_id, queue)
-            yield f"Scene {index + 1} {made(board['scenes'][index])} · {len(queue)} left.", sb.new_id()
+                scene_id = board["scenes"][index]["id"]
+                for status in self._run_scene(owner, storyboard_id, scene_id):
+                    yield f"{len(queue)} left · {status}", None
+                queue.remove(scene_id)
+                self.service.set_queue(owner, storyboard_id, queue)
+                yield f"Scene {index + 1} {made(board['scenes'][index])} · {len(queue)} left.", sb.new_id()
+                if storyboard_id in self.stop_after_current:
+                    stopped_gracefully = True
+                    break
+        finally:
+            self.stop_after_current.discard(storyboard_id)
+        if stopped_gracefully:
+            left_note = f" {len(queue)} scene(s) remain queued." if queue else ""
+            yield f"Stopped after the current scene. Total generation time {clock(monotonic() - started)}.{left_note}", None
+            return
         waiting = f" {len(queue)} scene(s) wait for a scene that needs input." if queue else ""
         if skipped:
             waiting += f" Skipped scene {', '.join(str(i + 1) for i in skipped)}: still need input."

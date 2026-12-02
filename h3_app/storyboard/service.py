@@ -38,6 +38,33 @@ def take_files(take: dict[str, Any]) -> set[str]:
             if value}
 
 
+def _file_sig(path: str | Path) -> list[int] | None:
+    try:
+        st = Path(path).stat()
+        return [int(st.st_size), int(st.st_mtime_ns)]
+    except OSError:
+        return None
+
+
+def _bt709_video_meta(path: str | Path, *, frames: int, width: int, height: int) -> dict[str, Any] | None:
+    sig = _file_sig(path)
+    if sig is None:
+        return None
+    return {
+        "sig": sig,
+        "frames": int(frames),
+        "color": {
+            "width": int(width),
+            "height": int(height),
+            "color_space": "bt709",
+            "color_transfer": "bt709",
+            "color_primaries": "bt709",
+            "color_range": "tv",
+            "pix_fmt": "yuv420p",
+        },
+    }
+
+
 def file_digest(path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -199,6 +226,51 @@ class StoryboardService:
                 scene["cast"] = [member for member in scene["cast"] if member != name]
         return self.change(owner, storyboard_id, edit)[0]
 
+    def update_cast(self, owner, storyboard_id, name, *, new_name=None, image=None):
+        """Rename a cast member and/or replace their portrait while keeping scene assignments."""
+        old_name = str(name)
+        cleaned_new = str(new_name).strip()[:80] if new_name is not None else None
+        if cleaned_new is not None and not cleaned_new:
+            raise H3Error("Give each cast picture a name.")
+
+        with self.lock:
+            board = self.load(owner, storyboard_id)
+            member = next((item for item in board["cast"] if item["name"] == old_name), None)
+            if member is None:
+                raise H3Error("That cast member is no longer in this storyboard.")
+            target_name = cleaned_new if cleaned_new is not None else old_name
+            if target_name != old_name and any(item["name"] == target_name for item in board["cast"]):
+                raise H3Error("That cast name is already used.")
+
+            old_image = member["image"]
+            copied_path: Path | None = None
+            try:
+                if image is not None:
+                    copied = self._copy_cast(storyboard_id, target_name, image)
+                    copied_path = Path(copied["image"])
+                    member["image"] = copied["image"]
+                if target_name != old_name:
+                    member["name"] = target_name
+                    for scene in board["scenes"]:
+                        scene["cast"] = [target_name if entry == old_name else entry for entry in scene["cast"]]
+                self.save(owner, storyboard_id, board)
+            except Exception:
+                if copied_path is not None:
+                    copied_path.unlink(missing_ok=True)
+                raise
+
+            if copied_path is not None and old_image != member["image"]:
+                still_used = any(
+                    item.get("image") == old_image
+                    for snapshot in (board, *board.get("versions", ()))
+                    for item in snapshot.get("cast", ())
+                )
+                if not still_used:
+                    old_path = Path(old_image)
+                    if old_path.parent == self.cast_dir(storyboard_id):
+                        old_path.unlink(missing_ok=True)
+            return board
+
     def rename(self, owner, storyboard_id, name):
         def edit(board):
             board["name"] = (str(name).strip() or board["name"])[:120]
@@ -338,12 +410,15 @@ class StoryboardService:
             tail.unlink(missing_ok=True)
             raise
 
+        video_meta = _bt709_video_meta(video, frames=actual_frames, width=width, height=height)
+
         def edit(current):
             target = current["scenes"][self.scene_index(current, scene_id)]
             current["takes"][take_id] = {
                 "id": take_id, "scene": scene_id, "created": time.time(), "video": str(video),
                 "latent": None, "stage_latent": None, "tail": tail_path, "prefix_frames": 0, "seed": 0,
-                "job_id": None, "inputs": inputs,
+                "job_id": None, "inputs": inputs, "frames": actual_frames,
+                **({"video_meta": video_meta} if video_meta else {}),
             }
             # A Media scene keeps one take: the clip as it is prepared now.
             replaced = [item for item in target["takes"] if item != take_id]
@@ -355,9 +430,11 @@ class StoryboardService:
 
         with self.lock:
             board, dropped = self.change(owner, storyboard_id, edit)
-            used = self._used_take_files()
-            for take in dropped:
-                self._unlink_take_files(take, used)
+            if dropped:
+                candidates = set().union(*(take_files(take) for take in dropped))
+                used = self._used_take_files(candidates)
+                for take in dropped:
+                    self._unlink_take_files(take, used)
         return board
 
     def set_mode(self, owner, storyboard_id, scene_id, mode):
@@ -428,10 +505,21 @@ class StoryboardService:
             if len(board["scenes"]) == 1:
                 raise H3Error("A storyboard keeps at least one scene.")
             before = self._scene_files(board)
-            board["scenes"].pop(self.scene_index(board, scene_id))
+            removed_scene = board["scenes"].pop(self.scene_index(board, scene_id))
             board["queue"] = [item for item in board["queue"] if item != scene_id]
+            kept_takes = self._referenced_take_ids(board)
+            dropped_takes = [
+                board["takes"].pop(tid)
+                for tid in list(removed_scene.get("takes") or ())
+                if tid not in kept_takes and tid in board["takes"]
+            ]
             self.save(owner, storyboard_id, board)
             self._collect_media(before - self._scene_files(board))
+            if dropped_takes:
+                candidates = set().union(*(take_files(take) for take in dropped_takes))
+                used = self._used_take_files(candidates)
+                for take in dropped_takes:
+                    self._unlink_take_files(take, used)
             return board
 
     def sync(self, owner, storyboard_id, scenes, *, name=None, profile=None, cast=None) -> dict[str, Any]:
@@ -476,18 +564,44 @@ class StoryboardService:
             key = item.get("key")
             scene = stored.pop(key, None) if key else None
             before = copy.deepcopy(scene)
+            is_media_item = item.get("kind") == model.MEDIA
             if scene is None:
-                title = item.get("title") or model.title_from(item.get("prompt", "")) or f"Scene {number}"
-                scene = model.new_scene(title)
+                title = (
+                    item.get("title")
+                    or (model.VIDEO_FROM_MEDIA if is_media_item else model.title_from(item.get("prompt", "")))
+                    or f"Scene {number}"
+                )
+                scene = model.new_media_scene(title) if is_media_item else model.new_scene(title)
                 if key:
                     scene["key"] = key
-            for field in SYNC_FIELDS:
-                if field in item:
-                    scene[field] = list(item[field]) if field == "cast" else item[field]
             media = item.get("media") or {}
-            for field in model.MEDIA_FIELDS:
-                scene[field] = files.value(field, media.get(field))
-            scene["cast"] = [member for member in scene["cast"] if member in names]
+            if is_media_item:
+                scene["kind"] = model.MEDIA
+                scene["link"] = model.CUT
+                if "title" in item:
+                    scene["title"] = item["title"]
+                for field in model.VIDEO_FIELDS:
+                    if field in item:
+                        value = item[field]
+                        if field in ("video_in", "video_out") and value is not None:
+                            value = round(max(0.0, float(value)), 3)
+                        scene[field] = value
+                if media.get("video"):
+                    stored_video = files.keep(media["video"])
+                    if stored_video != scene.get("video") or not scene.get("video_info"):
+                        scene["video_info"] = clip.probe(stored_video)
+                    scene["video"] = stored_video
+                elif "video" in media:
+                    scene["video"] = None
+                    scene["video_info"] = None
+            else:
+                scene.pop("kind", None)
+                for field in SYNC_FIELDS:
+                    if field in item:
+                        scene[field] = list(item[field]) if field == "cast" else item[field]
+                for field in model.MEDIA_FIELDS:
+                    scene[field] = files.value(field, media.get(field))
+                scene["cast"] = [member for member in scene["cast"] if member in names]
             label = key or scene["title"]
             if before is None:
                 added.append(label)
@@ -595,6 +709,7 @@ class StoryboardService:
             if actual_frames < 1:
                 raise H3Error("Couldn't read any video frames from this clip.")
             tail_path = str(clip.cut_tail(video, tail, frames=actual_frames)) if actual_frames >= model.TAIL_FRAMES else None
+            video_meta = _bt709_video_meta(video, frames=actual_frames, width=width, height=height)
 
             def edit(current):
                 index = self.scene_index(current, scene_id)
@@ -618,6 +733,7 @@ class StoryboardService:
                     "source_name": Path(str(source_name or source)).name,
                     "duration": round(actual_frames / model.FPS, 3),
                     "frames": actual_frames,
+                    **({"video_meta": video_meta} if video_meta else {}),
                 }
                 if edit_result_id:
                     current["takes"][take_id]["edit_result_id"] = edit_result_id
@@ -746,7 +862,7 @@ class StoryboardService:
             removed = None if in_version else board["takes"].pop(take_id, None)
             self.save(owner, storyboard_id, board)
             if removed is not None:
-                self._unlink_take_files(removed, self._used_take_files())
+                self._unlink_take_files(removed, self._used_take_files(take_files(removed)))
             return board
 
     def _resolve_owner(self, owner: str | None, storyboard_id: str) -> str:
@@ -945,6 +1061,51 @@ class StoryboardService:
         with self.lock:
             return self._branch(owner, storyboard_id, version_id, name)
 
+    def delete_version(self, owner, storyboard_id, version_id) -> dict[str, Any]:
+        """Remove a saved version and reclaim any takes or scene media only that version pinned."""
+        with self.lock:
+            board = self.load(owner, storyboard_id)
+            versions = board.get("versions") or []
+            if not any(v.get("id") == version_id for v in versions):
+                raise H3Error("That version is no longer saved.")
+            before = self._scene_files(board)
+            board["versions"] = [v for v in versions if v.get("id") != version_id]
+            kept_takes = self._referenced_take_ids(board)
+            dropped_takes = [
+                board["takes"].pop(tid)
+                for tid in list(board["takes"])
+                if tid not in kept_takes
+            ]
+            self.save(owner, storyboard_id, board)
+            self._collect_media(before - self._scene_files(board))
+            if dropped_takes:
+                candidates = set().union(*(take_files(take) for take in dropped_takes))
+                used = self._used_take_files(candidates)
+                for take in dropped_takes:
+                    self._unlink_take_files(take, used)
+            return board
+
+    def restore_version(self, owner, storyboard_id, version_id) -> dict[str, Any]:
+        """Restore a saved version's scenes and cast in place on this storyboard."""
+        def edit(board):
+            version = next((v for v in (board.get("versions") or ()) if v.get("id") == version_id), None)
+            if version is None:
+                raise H3Error("That version is no longer saved.")
+            restored_scenes = copy.deepcopy(version["scenes"])
+            known_takes = set(board.get("takes") or ())
+            for scene in restored_scenes:
+                scene["takes"] = [tid for tid in (scene.get("takes") or ()) if tid in known_takes]
+                if scene.get("in_use") and scene["in_use"] not in known_takes:
+                    scene["in_use"] = None
+            board["scenes"] = restored_scenes
+            board["cast"] = [
+                member for member in copy.deepcopy(version.get("cast") or ())
+                if isinstance(member, dict) and member.get("image") and Path(member["image"]).is_file()
+            ]
+            board["queue"] = []
+
+        return self.change(owner, storyboard_id, edit)[0]
+
     def _branch(self, owner, storyboard_id, version_id, name):
         board = self.load(owner, storyboard_id)
         source = board
@@ -966,6 +1127,84 @@ class StoryboardService:
         return branch_id
 
     @staticmethod
+    def _referenced_take_ids(board: dict[str, Any]) -> set[str]:
+        return {
+            str(tid)
+            for snapshot in (board, *(board.get("versions") or ()))
+            for scene in (snapshot.get("scenes") or ())
+            for tid in (*(scene.get("takes") or ()), scene.get("in_use"))
+            if tid
+        }
+
+    def disk_usage(self, board: dict[str, Any]) -> dict[str, int]:
+        """Compute on-disk footprint of takes, unused history takes, scene media, and cast."""
+        in_use_ids = {
+            str(scene["in_use"])
+            for scene in (board.get("scenes") or ())
+            if isinstance(scene, dict) and scene.get("in_use")
+        }
+        seen_all: set[Path] = set()
+        seen_in_use: set[Path] = set()
+        take_bytes = 0
+        unused_take_bytes = 0
+        media_bytes = 0
+        cast_bytes = 0
+
+        def file_size(raw: str | Path, bucket: set[Path]) -> int:
+            try:
+                p = Path(raw)
+                resolved = (p if p.is_absolute() else self.output_path(str(p))).resolve()
+                if resolved in bucket or not resolved.is_file() or resolved.is_symlink():
+                    return 0
+                bucket.add(resolved)
+                return int(resolved.stat().st_size)
+            except (OSError, H3Error):
+                return 0
+
+        takes = board.get("takes") or {}
+        # Account for in-use takes first so shared files count as in-use rather than reclaimable.
+        for tid in in_use_ids:
+            take = takes.get(tid)
+            if not isinstance(take, dict):
+                continue
+            for val in take_files(take):
+                take_bytes += file_size(val, seen_in_use)
+                seen_all.update(seen_in_use)
+                for sidecar in (f"{val}.settings.json", str(review_path(val))):
+                    take_bytes += file_size(sidecar, seen_in_use)
+                    seen_all.update(seen_in_use)
+
+        unused_takes = 0
+        for tid, take in takes.items():
+            if str(tid) in in_use_ids or not isinstance(take, dict):
+                continue
+            unused_takes += 1
+            for val in take_files(take):
+                sz = file_size(val, seen_all)
+                take_bytes += sz
+                unused_take_bytes += sz
+                for sidecar in (f"{val}.settings.json", str(review_path(val))):
+                    sc_sz = file_size(sidecar, seen_all)
+                    take_bytes += sc_sz
+                    unused_take_bytes += sc_sz
+
+        for raw in self._scene_files(board):
+            media_bytes += file_size(raw, seen_all)
+        for member in board.get("cast") or ():
+            if isinstance(member, dict) and member.get("image"):
+                cast_bytes += file_size(member["image"], seen_all)
+
+        return {
+            "total_bytes": take_bytes + media_bytes + cast_bytes,
+            "take_bytes": take_bytes,
+            "unused_take_bytes": unused_take_bytes,
+            "media_bytes": media_bytes,
+            "cast_bytes": cast_bytes,
+            "total_takes": len(takes),
+            "unused_takes": unused_takes,
+        }
+
+    @staticmethod
     def _scene_files(board):
         return {path for snapshot in (board, *board.get("versions", ()))
                 for scene in snapshot["scenes"] for path in model.media_paths(scene)}
@@ -976,8 +1215,14 @@ class StoryboardService:
             self.store.delete_storyboard(owner, storyboard_id)
             shutil.rmtree(self.store.root / "storyboards" / storyboard_id, ignore_errors=True)
             # Branches share take and scene media files, so keep any another storyboard still uses.
+            media = self.media_dir(storyboard_id)
+            candidates = set(self._scene_files(board))
+            for take in board["takes"].values():
+                candidates |= take_files(take)
+            if media.is_dir():
+                candidates.update(str(p) for p in media.iterdir() if p.is_file())
             used = set().union(*self._export_media.values())
-            for other_owner, other_id in self._all_ids():
+            for other_owner, other_id in self._matching_ids(candidates):
                 other = self.store.storyboard(other_owner, other_id)
                 for take in other["takes"].values():
                     used |= take_files(take)
@@ -987,7 +1232,6 @@ class StoryboardService:
             for take in board["takes"].values():
                 self._unlink_take_files(take, used)
             # Media this storyboard dropped earlier but a branch still kept also lives here.
-            media = self.media_dir(storyboard_id)
             if media.is_dir():
                 for path in media.iterdir():
                     if path.is_file() and str(path) not in used:
@@ -1006,7 +1250,7 @@ class StoryboardService:
         if not dropped:
             return
         used = set().union(*self._export_media.values())
-        for other_owner, other_id in self._all_ids():
+        for other_owner, other_id in self._matching_ids(dropped):
             used.update(self._scene_files(self.store.storyboard(other_owner, other_id)))
         for value in dropped - used:
             path = Path(value).resolve()
@@ -1014,9 +1258,10 @@ class StoryboardService:
             if path.parent.name == "media" and path.parent.parent.parent == self.output_path(TAKE_FOLDER):
                 path.unlink(missing_ok=True)
 
-    def _used_take_files(self) -> set[str]:
+    def _used_take_files(self, candidates: Iterable[str] | None = None) -> set[str]:
         used = set()
-        for other_owner, other_id in self._all_ids():
+        ids = self._matching_ids(candidates) if candidates is not None else self._all_ids()
+        for other_owner, other_id in ids:
             other = self.store.storyboard(other_owner, other_id)
             for take in other["takes"].values():
                 used |= take_files(take)
@@ -1033,6 +1278,18 @@ class StoryboardService:
     def _all_ids(self):
         with self.store.connect() as db:
             return [(row["owner"], row["id"]) for row in db.execute("SELECT owner, id FROM storyboards")]
+
+    def _matching_ids(self, candidates: Iterable[str]):
+        """Return storyboards whose JSON payload mentions any candidate filename."""
+        names = sorted({Path(str(value)).name for value in candidates if value})
+        if not names:
+            return []
+        # Non-ASCII names may be \uXXXX-escaped in json.dumps; fall back to full scan for those or large batches.
+        if len(names) > 40 or not all(name.isascii() for name in names):
+            return self._all_ids()
+        clause = " OR ".join("instr(payload, ?) > 0" for _ in names)
+        with self.store.connect() as db:
+            return [(row["owner"], row["id"]) for row in db.execute(f"SELECT owner, id FROM storyboards WHERE {clause}", names)]
 
     # Export ----------------------------------------------------------------
     def clips(self, board, *, include_outdated=True) -> list[dict[str, Any]]:
@@ -1075,7 +1332,21 @@ class StoryboardService:
             for scene in board["scenes"]
         )
         # An outdated regular take can still be selected after the board changes size.
-        colors = [probe_video_color(item["video"]) for item in clips]
+        take_metas = []
+        for scene, item in zip(board["scenes"], clips):
+            take = board["takes"].get(scene["in_use"]) if scene.get("in_use") else None
+            meta = take.get("video_meta") if isinstance(take, dict) else None
+            sig = _file_sig(item["video"])
+            valid = isinstance(meta, dict) and sig is not None and meta.get("sig") == sig
+            take_metas.append(meta if valid else None)
+        colors = [
+            dict(meta["color"]) if meta and isinstance(meta.get("color"), dict) else probe_video_color(item["video"])
+            for item, meta in zip(clips, take_metas)
+        ]
+        totals = [
+            int(meta["frames"]) if meta and int(meta.get("frames") or 0) > 0 else clip.video_frame_total(item["video"])
+            for item, meta in zip(clips, take_metas)
+        ]
         generation_size = model.generation_canvas(board["profile"])
         resize = mixed or any(
             (color.get("width"), color.get("height")) != generation_size for color in colors
@@ -1088,8 +1359,10 @@ class StoryboardService:
         # Real audio (48 kHz) into H3's BigVGAN overlap (32 kHz) has uncorrelated waveform phase, so a
         # 250 ms equal-power crossfade (qsin) smooths the timbre/bandwidth shift without a volume dip or
         # extended phasing. Latent-to-latent joins share the same decoder and only need a 50 ms de-click.
+        # Hard cuts use a zero-shift 8 ms edge micro-fade so cuts never click or drift A/V sync.
         blend_audio_fade = 6 / model.FPS
         flow_audio_fade = 0.05
+        cut_audio_declick = 0.008
         arguments, chains, videos = [], [], ""
         joined_audio = None
         prev_kept_frames = 0
@@ -1105,7 +1378,7 @@ class StoryboardService:
             until = f":end_frame={end}" if end is not None else ""
             return f"{label}trim=start_frame={start}{until},setpts=PTS-STARTPTS{norm}[{output}]"
 
-        for index, (item, color) in enumerate(zip(clips, colors)):
+        for index, (item, color, total) in enumerate(zip(clips, colors, totals)):
             video = Path(item["video"]).resolve() if burn_subtitles else item["video"]
             arguments += ["-i", str(video)]
             clip_norm = (
@@ -1116,7 +1389,6 @@ class StoryboardService:
             start = int(item["trim_frames"])
             following = clips[index + 1] if index + 1 < len(clips) else None
             hand_off = int(following["trim_frames"]) if following and following.get("blend") else 0
-            total = clip.video_frame_total(item["video"])
             if start and total <= start:
                 raise H3Error(f"Scene {index + 1}'s clip is shorter than its overlap.")
             if hand_off and (total <= hand_off or total - start < hand_off):
@@ -1149,11 +1421,19 @@ class StoryboardService:
                 fade = min(target_fade, start / model.FPS, prev_kept_frames / model.FPS)
             audio_start = max(0.0, start / model.FPS - fade)
             audio_end = total / model.FPS
+            audio_dur = max(0.0, audio_end - audio_start)
+            cut_fades = []
+            if index > 0 and fade == 0.0 and audio_dur >= cut_audio_declick * 4:
+                cut_fades.append(f"afade=t=in:d={cut_audio_declick:.6f}")
+            next_is_cut = following is not None and int(following["trim_frames"]) == 0
+            if next_is_cut and audio_dur >= cut_audio_declick * 4:
+                cut_fades.append(f"afade=t=out:st={audio_dur - cut_audio_declick:.6f}:d={cut_audio_declick:.6f}")
+            declick = ("," + ",".join(cut_fades)) if cut_fades else ""
             # Trim every clip's audio to its exact video span (discarding AAC trailing padding)
             # and crossfade continuing scenes across the end of their shared overlap.
             chains.append(
                 f"[{index}:a]{audio_norm}apad,atrim=start={audio_start:.6f}:end={audio_end:.6f},"
-                f"asetpts=PTS-STARTPTS[a{index}]"
+                f"asetpts=PTS-STARTPTS{declick}[a{index}]"
             )
             if joined_audio is None:
                 joined_audio = f"a{index}"

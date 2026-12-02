@@ -1110,3 +1110,125 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertEqual(r_aud.status_code, 200, r_aud.text)
         self.assertEqual(len(r_aud.json()["scenes"][0]["ref_audios"]), 1)
         self.assertEqual(checked, [(str(vid), "Video"), (str(aud), "Audio")])
+
+    def test_shared_board_active_run_is_visible_and_blocks_mutations_from_another_browser(self):
+        started, release = Event(), Event()
+        finish = self.fake_take
+
+        def held(values, graph, outputs):
+            started.set()
+            release.wait(10)
+            yield from finish(values, graph, outputs)
+
+        self.handlers.services = replace(self.handlers.services, generate_take=held)
+        board = self.create("One.\n\n---\n\nTwo.")
+        second_client = TestClient(self.client.app)
+        self.client.post(f"{API}/boards/{board['id']}/generate", json={"action": "remaining"})
+        self.assertTrue(started.wait(10))
+        try:
+            other_view = second_client.get(f"{API}/boards/{board['id']}").json()
+            self.assertTrue(other_view["run"]["active"])
+            refused = second_client.delete(f"{API}/boards/{board['id']}")
+            self.assertEqual(refused.status_code, 400)
+            self.assertIn("run to finish", refused.json()["error"])
+        finally:
+            release.set()
+        self.wait_for_run(board)
+
+    def test_stop_after_scene_finishes_current_scene_and_pauses_queue(self):
+        first_started, release_first = Event(), Event()
+        finish = self.fake_take
+        calls = []
+
+        def paced(values, graph, outputs):
+            calls.append(values["prompt"])
+            if len(calls) == 1:
+                first_started.set()
+                release_first.wait(10)
+            yield from finish(values, graph, outputs)
+
+        self.handlers.services = replace(self.handlers.services, generate_take=paced)
+        board = self.create("One.\n\n---\n\nTwo.\n\n---\n\nThree.")
+        self.client.post(f"{API}/boards/{board['id']}/generate", json={"action": "remaining"}).raise_for_status()
+        self.assertTrue(first_started.wait(10))
+        try:
+            stop_res = self.client.post(f"{API}/boards/{board['id']}/stop-after-scene")
+            self.assertEqual(stop_res.status_code, 200, stop_res.text)
+            self.assertTrue(stop_res.json()["run"].get("stop_after_current"))
+        finally:
+            release_first.set()
+        run = self.wait_for_run(board)
+        self.assertIsNone(run["error"])
+        self.assertEqual(calls, ["One."])
+        after = self.client.get(f"{API}/boards/{board['id']}").json()
+        self.assertEqual(after["done"], 1)
+        self.assertEqual(len(after["queue"]), 2)
+
+    def test_cast_update_version_restore_delete_storage_and_soundstage_import_routes(self):
+        board = self.create("One.\n\n---\n\nTwo.")
+        board_id = board["id"]
+        with self.picture("mei.png").open("rb") as handle:
+            self.client.post(f"{API}/boards/{board_id}/cast", data={"name": "Mei"},
+                             files={"file": ("mei.png", handle, "image/png")}).raise_for_status()
+        self.client.patch(self.scene_url(board, 0), json={"mode": sb.REFERENCES, "cast": ["Mei"]}).raise_for_status()
+        with self.picture("mei2.png").open("rb") as handle:
+            renamed = self.client.patch(
+                f"{API}/boards/{board_id}/cast/Mei",
+                data={"new_name": "Mei Lin"},
+                files={"file": ("mei2.png", handle, "image/png")},
+            )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["cast"][0]["name"], "Mei Lin")
+        self.assertEqual(renamed.json()["scenes"][0]["cast"], ["Mei Lin"])
+
+        saved = self.client.post(f"{API}/boards/{board_id}/versions", json={"label": "V1"}).json()
+        ver_id = saved["versions"][0]["id"]
+        self.assertEqual(saved["versions"][0]["scenes"], 2)
+        self.assertIsNotNone(saved["versions"][0]["created"])
+        self.client.post(f"{API}/boards/{board_id}/scenes").raise_for_status()
+        restored = self.client.post(f"{API}/boards/{board_id}/versions/{ver_id}/restore")
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(len(restored.json()["scenes"]), 2)
+        deleted_ver = self.client.delete(f"{API}/boards/{board_id}/versions/{ver_id}")
+        self.assertEqual(deleted_ver.status_code, 200, deleted_ver.text)
+        self.assertEqual(deleted_ver.json()["versions"], [])
+
+        storage = self.client.get(f"{API}/boards/{board_id}/storage")
+        self.assertEqual(storage.status_code, 200, storage.text)
+        self.assertIn("total_bytes", storage.json())
+
+        # Soundstage listing and 1-click import route
+        self.store.save_soundstage_project("Night Train", {
+            "title": "Night Train",
+            "visual_plan": {"plan": {"shots": [
+                {"beat": "Departure", "prompt": "Train leaves the station in rain.", "seconds": 7, "transition": "cut"},
+            ]}},
+        })
+        ss_list = self.client.get(f"{API}/soundstage-projects").json()["projects"]
+        self.assertEqual([p["name"] for p in ss_list], ["Night Train"])
+        imported = self.client.post(f"{API}/boards/from-soundstage", json={"project": "Night Train", "seconds": 8})
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json()["name"], "Night Train")
+        self.assertEqual(imported.json()["scenes"][0]["seconds"], 7)
+
+    def test_previous_ending_frame_and_use_previous_frame_route(self):
+        from tests.test_storyboard_media import make_video
+
+        board = self.create("One.\n\n---\n\nTwo.")
+        board_id = board["id"]
+        s0_id, s1_id = board["scenes"][0]["id"], board["scenes"][1]["id"]
+        clip = make_video(self.root / "s0.mp4", width=320, height=192, seconds=3.5, audio=True, rate=24)
+        with clip.open("rb") as handle:
+            added = self.client.post(f"{API}/boards/{board_id}/scenes/{s0_id}/takes",
+                                     files={"file": ("s0.mp4", handle, "video/mp4")}).json()
+        prev_url = added["scenes"][1]["previous_ending"]
+        self.assertTrue(prev_url and "/thumb-previous-ending?" in prev_url)
+        still = self.client.get(prev_url)
+        self.assertEqual(still.status_code, 200)
+        self.assertEqual(still.headers["content-type"], "image/jpeg")
+
+        switched = self.client.post(f"{API}/boards/{board_id}/scenes/{s1_id}/use-previous-frame")
+        self.assertEqual(switched.status_code, 200, switched.text)
+        s1 = switched.json()["scenes"][1]
+        self.assertEqual((s1["link"], s1["mode"]), ("cut", sb.FRAMES))
+        self.assertTrue(s1["first_image"])

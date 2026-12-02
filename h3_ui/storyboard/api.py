@@ -20,7 +20,7 @@ from h3_app.errors import H3Error
 from h3_ui.job_admission import require_owner
 
 SCENE_KEYS = frozenset({"key", "title", "prompt", "seconds", "link", "mode", "cast", "overlap", "seed",
-                        "takes_per_run", *sb.MEDIA_FIELDS})
+                        "takes_per_run", "kind", "video", *sb.model.VIDEO_FIELDS, *sb.MEDIA_FIELDS})
 BOARD_KEYS = frozenset({"name", "settings", "cast", "scenes"})
 
 
@@ -128,6 +128,27 @@ class StoryboardApiHandlers:
                 if key in keys:
                     raise H3Error(f"Scene {number}: the key {key!r} is already used by another scene.")
                 keys.add(key)
+            kind = item.get("kind")
+            if kind == sb.MEDIA:
+                planned: dict[str, Any] = {"kind": sb.MEDIA}
+                if item.get("title"):
+                    planned["title"] = str(item["title"])[:120]
+                for field in ("video_in", "video_out"):
+                    if field in item:
+                        planned[field] = None if item[field] is None else float(item[field])
+                if "fit" in item:
+                    planned["fit"] = str(item["fit"])
+                try:
+                    sb.model.validate_scene({**sb.new_media_scene(), **planned})
+                except ValueError as exc:
+                    raise H3Error(f"Scene {number}: {exc}") from exc
+                if key is not None:
+                    planned["key"] = key
+                planned["media"] = {"video": upload(item["video"])} if item.get("video") else {}
+                scenes.append(planned)
+                continue
+            if kind is not None and kind != "generated":
+                raise H3Error(f"Scene {number}: unknown scene kind {kind!r}.")
             prompt = str(item.get("prompt") or "").strip()
             missing = sorted(set(item.get("cast") or []) - names)
             if missing:
