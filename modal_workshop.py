@@ -38,7 +38,10 @@ LABEL = os.getenv("H3_MODAL_WORKSHOP_LABEL", "workshop-cpu")
 SCALEDOWN_WINDOW = int(os.getenv("H3_MODAL_SCALEDOWN_WINDOW", "300"))
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret").strip()
-TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
+TAILSCALE_SECRET_NAME = (
+    os.getenv("H3_MODAL_WORKSHOP_TAILSCALE_SECRET", "").strip()
+    or os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
+)
 PERSISTENT_WORKSHOP = os.getenv("H3_MODAL_TAILSCALE_PERSISTENT", "0") == "1"
 LOCAL_WORKSPACE = os.getenv("H3_MODAL_WORKSHOP_LOCAL", "0") == "1"
 
@@ -71,14 +74,16 @@ image = (
     # ffmpeg/ffprobe: Remake source probing/frame extraction, Storyboard clips/joining, and video posters.
     .apt_install("ffmpeg")
 )
-if TAILSCALE_SECRET_NAME:
-    image = image.apt_install("curl", "ca-certificates").run_commands(
-        "curl -fsSL https://tailscale.com/install.sh | sh",
-    ).env({
-        "H3_MODAL_TAILSCALE_SECRET": TAILSCALE_SECRET_NAME,
+if TAILSCALE_SECRET_NAME or PERSISTENT_WORKSHOP:
+    tailscale_env = {
         "H3_MODAL_TAILSCALE_PERSISTENT": "1" if PERSISTENT_WORKSHOP else "0",
         "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
-    })
+    }
+    if TAILSCALE_SECRET_NAME:
+        tailscale_env["H3_MODAL_TAILSCALE_SECRET"] = TAILSCALE_SECRET_NAME
+    image = image.apt_install("curl", "ca-certificates").run_commands(
+        "curl -fsSL https://tailscale.com/install.sh | sh",
+    ).env(tailscale_env)
 if IS_LOCAL:
     from h3_workshop_requirements import WORKSHOP_MINIMAL_REQUIREMENTS
 
@@ -102,7 +107,7 @@ if IS_LOCAL:
 volume = modal.Volume.from_name(VOL, create_if_missing=True)
 app = modal.App(APP, image=image)
 secrets = [modal.Secret.from_name(HF_SECRET_NAME)] if HF_SECRET_NAME else []
-if TAILSCALE_SECRET_NAME:
+if TAILSCALE_SECRET_NAME and TAILSCALE_SECRET_NAME != HF_SECRET_NAME:
     secrets.append(modal.Secret.from_name(TAILSCALE_SECRET_NAME))
 
 

@@ -113,6 +113,37 @@ class ModalWorkshopDeployTests(unittest.TestCase):
         self.assertEqual([secret.name for secret in local["secrets"]], [secret.name for secret in remote["secrets"]])
         self.assertTrue(remote["PERSISTENT_WORKSHOP"])
 
+    def test_tailscale_workshop_secret_alias_and_persistent_without_separate_secret(self):
+        local, _modal, image, _debian_slim = self._exec_module(
+            local=True,
+            env={
+                "H3_MODAL_WORKSHOP_TAILSCALE_SECRET": "workshop-tailnet",
+                "H3_MODAL_TAILSCALE_PERSISTENT": "1",
+            },
+        )
+        self.assertEqual([secret.name for secret in local["secrets"]], ["custom-secret", "workshop-tailnet"])
+        image_env = image.env.call_args.args[0]
+        remote, _modal, _image, _debian_slim = self._exec_module(local=False, env=image_env)
+        self.assertEqual([secret.name for secret in remote["secrets"]], ["custom-secret", "workshop-tailnet"])
+        self.assertTrue(remote["PERSISTENT_WORKSHOP"])
+
+        # Setting H3_MODAL_TAILSCALE_PERSISTENT=1 alone still installs Tailscale (e.g. key in custom-secret).
+        local_only_persistent, _modal, image_p, _debian_slim = self._exec_module(
+            local=True,
+            env={"H3_MODAL_TAILSCALE_PERSISTENT": "1"},
+        )
+        self.assertEqual([secret.name for secret in local_only_persistent["secrets"]], ["custom-secret"])
+        image_p.run_commands.assert_called_once()
+        remote_p, _modal, _image, _debian_slim = self._exec_module(local=False, env=image_p.env.call_args.args[0])
+        self.assertTrue(remote_p["PERSISTENT_WORKSHOP"])
+
+        # Same secret name as HF_SECRET_NAME is not attached twice.
+        dedup, _modal, _image, _debian_slim = self._exec_module(
+            local=True,
+            env={"H3_MODAL_TAILSCALE_SECRET": "custom-secret"},
+        )
+        self.assertEqual([secret.name for secret in dedup["secrets"]], ["custom-secret"])
+
     def test_secret_defaults_to_custom_secret_and_supports_override_or_opt_out(self):
         ns, fake_modal, _image, _debian_slim = self._exec_module(local=True)
         fake_modal.Secret.from_name.assert_called_once_with("custom-secret")

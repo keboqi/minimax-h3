@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import NamedTuple
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import Request
 
 import h3_runtime as runtime
@@ -197,6 +197,134 @@ class StandaloneRuntimeTests(unittest.TestCase):
         with patch.object(tailscale.shutil, "which", side_effect=fake_which):
             self.assertEqual(tailscale._find_binary("tailscaled"), "/usr/sbin/tailscaled")
             self.assertIsNone(tailscale._find_binary("tailscale"))
+
+    def test_tailscale_persisted_state_waits_for_running_without_reusing_auth_key(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory) / "tailscale-workshop.state"
+            state.write_text('{"_current-profile": "1"}', encoding="utf-8")
+
+            proc = Mock()
+            proc.poll.return_value = None
+
+            def fake_popen(cmd, **kwargs):
+                sock = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--socket=")))
+                sock.write_text("", encoding="utf-8")
+                return proc
+
+            statuses = [
+                {"BackendState": "NoState"},
+                {"BackendState": "Starting"},
+                {"BackendState": "Running"},
+            ]
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(tailscale.Tailscale, "status", side_effect=statuses),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale("tskey-auth-invalidated-single-use", state=state)
+                try:
+                    run_mock.assert_not_called()
+                finally:
+                    conn.close()
+
+    def test_tailscale_persisted_state_resumes_stopped_node_without_auth_key(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory) / "tailscale-workshop.state"
+            state.write_text('{"_current-profile": "1"}', encoding="utf-8")
+
+            proc = Mock()
+            proc.poll.return_value = None
+
+            def fake_popen(cmd, **kwargs):
+                sock = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--socket=")))
+                sock.write_text("", encoding="utf-8")
+                return proc
+
+            statuses = [
+                {"BackendState": "Stopped"},
+                {"BackendState": "Running"},
+            ]
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(tailscale.Tailscale, "status", side_effect=statuses),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale("tskey-auth-invalidated-single-use", state=state)
+                try:
+                    run_mock.assert_called_once_with("up", "--accept-dns=false", "--timeout=12s", timeout=15)
+                finally:
+                    conn.close()
+
+    def test_tailscale_needs_login_enrolls_with_auth_key(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory) / "tailscale-workshop.state"
+            proc = Mock()
+            proc.poll.return_value = None
+
+            def fake_popen(cmd, **kwargs):
+                sock = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--socket=")))
+                sock.write_text("", encoding="utf-8")
+                return proc
+
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(tailscale.Tailscale, "status", return_value={"BackendState": "NeedsLogin"}),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale("tskey-auth-fresh", state=state)
+                try:
+                    run_mock.assert_called_once()
+                    args = run_mock.call_args.args
+                    self.assertEqual(args[0], "up")
+                    self.assertTrue(args[1].startswith("--auth-key=file:"))
+                    self.assertIn("--accept-dns=false", args)
+                finally:
+                    conn.close()
+
+    def test_start_workshop_reconnects_from_saved_state_even_without_env_key(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory) / "tailscale-workshop.state"
+            state.write_text('{"_current-profile": "1"}', encoding="utf-8")
+            fake_conn = Mock()
+            fake_server = Mock()
+            on_ready = Mock()
+
+            class SyncThread:
+                def __init__(self, target, **_kwargs):
+                    self._target = target
+
+                def start(self):
+                    self._target()
+
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(tailscale, "Tailscale", return_value=fake_conn) as ts_cls,
+                patch("threading.Thread", SyncThread),
+                patch("uvicorn.Server", return_value=fake_server),
+            ):
+                os.environ.pop("tailscale_persistent", None)
+                os.environ.pop("TAILSCALE_PERSISTENT", None)
+                tailscale.start_workshop(object(), state, on_ready=on_ready)
+
+            ts_cls.assert_called_once_with("", state=state)
+            fake_conn.serve.assert_called_once()
+            on_ready.assert_called_once()
+            fake_server.run.assert_called_once()
+            fake_conn.close.assert_called_once()
 
 
 if __name__ == "__main__":

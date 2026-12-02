@@ -1,0 +1,8 @@
+[1202/153821.307:WARNING:dns_config_service_win.cc(605)] Failed to read DnsConfig.
+[1202/153821.561:ERROR:angle_platform_impl.cc(49)] vulkan_icd.cpp:154 (angle::vk::ScopedVkLoaderEnvironment::ScopedVkLoaderEnvironment): Error setting CWD for Vulkan layers init.
+[1202/153821.736:WARNING:angle_platform_impl.cc(54)] vulkan_icd.cpp:384 (angle::vk::ChoosePhysicalDevice): Preferred device ICD not found. Using default physicalDevice instead.
+[1202/153821.764:WARNING:viz_main_impl.cc(85)] VizNullHypothesis is disabled (not a warning)
+[1202/153947.058:WARNING:dns_config_service_win.cc(605)] Failed to read DnsConfig.
+[1202/153947.072:ERROR:angle_platform_impl.cc(49)] vulkan_icd.cpp:154 (angle::vk::ScopedVkLoaderEnvironment::ScopedVkLoaderEnvironment): Error setting CWD for Vulkan layers init.
+[1202/153947.109:WARNING:angle_platform_impl.cc(54)] vulkan_icd.cpp:384 (angle::vk::ChoosePhysicalDevice): Preferred device ICD not found. Using default physicalDevice instead.
+[1202/153947.119:WARNING:viz_main_impl.cc(85)] VizNullHypothesis is disabled (not a warning)

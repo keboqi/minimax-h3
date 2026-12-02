@@ -756,7 +756,9 @@ def link_studio_media(runtime) -> None:
 
 
 def _start_private_project_transfer(runtime, store, on_imported=None):
-    if not (os.getenv("tailscale_persistent") or os.getenv("TAILSCALE_PERSISTENT")):
+    state = store.database.parent / "tailscale-workshop.state"
+    has_saved_state = isinstance(state, Path) and state.is_file() and state.stat().st_size > 0
+    if not (os.getenv("tailscale_persistent") or os.getenv("TAILSCALE_PERSISTENT")) and not has_saved_state:
         return
 
     from fastapi import FastAPI
@@ -768,7 +770,7 @@ def _start_private_project_transfer(runtime, store, on_imported=None):
         private_app, store=store, runtime_config=lambda: runtime,
         on_imported=on_imported, private_workshop=True,
     )
-    start_workshop(private_app, store.database.parent / "tailscale-workshop.state", on_ready=on_imported)
+    start_workshop(private_app, state, on_ready=on_imported)
 
 
 def serve(data: Path, volume, *, port: int, script_dir: Path, workspace_data: Path | None = None) -> None:
