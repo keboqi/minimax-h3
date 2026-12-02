@@ -1795,8 +1795,8 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
                 patch.object(comfy_mod, "ensure_models") as ensure, \
                 patch.object(comfy_mod.server, "stop_all") as stop_sglang, \
                 patch.object(comfy_mod.server, "reclaim_audio_tools") as reclaim, \
-                patch.object(comfy_mod, "ExecutionRunner", return_value=fake_runner), \
-                patch.object(audio, "load_audio_file", return_value=np.zeros(100, dtype=np.float32)):
+                patch.object(comfy_mod.comfy_speech, "ExecutionRunner", return_value=fake_runner), \
+                patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", return_value=np.zeros(100, dtype=np.float32)):
             backend.ensure_ready(free_gpu, lambda _m: None, warmup=True)
 
         free_gpu.assert_not_called()
@@ -1841,8 +1841,8 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
         active_job = Job("owner", "drama3")
         token = CURRENT_JOB.set(active_job)
         try:
-            with patch.object(comfy_mod, "ExecutionRunner", return_value=fake_runner), \
-                    patch.object(audio, "load_audio_file", side_effect=capture_load):
+            with patch.object(comfy_mod.comfy_speech, "ExecutionRunner", return_value=fake_runner), \
+                    patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", side_effect=capture_load):
                 attempt = generate.best_take(
                     backend, text="Hello world.", reference=None, transcript=None,
                     max_new_tokens=400, sampling={"temperature": 1.0, "top_p": 0.9, "top_k": 0},
@@ -1902,8 +1902,8 @@ class A100StartupAndComfyGlobalTests(unittest.TestCase):
                 patch.object(comfy_mod, "ensure_models"), \
                 patch.object(comfy_mod.server, "stop_all"), \
                 patch.object(comfy_mod.server, "reclaim_audio_tools"), \
-                patch.object(comfy_mod, "ExecutionRunner", side_effect=lambda *_a, **_k: make_fake_runner()), \
-                patch.object(audio, "load_audio_file", side_effect=lambda *_a, **_k: tone(1.0)), \
+                patch.object(comfy_mod.comfy_speech, "ExecutionRunner", side_effect=lambda *_a, **_k: make_fake_runner()), \
+                patch.object(comfy_mod.comfy_speech.pcm, "load_audio_file", side_effect=lambda *_a, **_k: tone(1.0)), \
                 patch.object(audio, "save_mp3"), \
                 patch.object(generate, "write_snapshot") as snap, \
                 patch.object(generate, "persist_caches") as persist:

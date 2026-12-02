@@ -1142,16 +1142,12 @@ class LipSyncTests(unittest.TestCase):
         ]
         replies = io.StringIO()
 
-        def fake_handle(worker_self, req):
-            if req["op"] == "render_musetalk":
-                worker_self.progress("Synthesizing")
-                worker_self._models["musetalk_v15"] = object()
-                return {"output_path": "out.mp4", "frames": 12}
-            if req["op"] == "unload":
-                return worker_self._unload(req.get("model"))
-            raise ValueError("bad op")
+        def render(worker_self, req):
+            worker_self.progress("Synthesizing")
+            worker_self._models["musetalk_v15"] = object()
+            return {"output_path": "out.mp4", "frames": 12}
 
-        with patch.object(lip_sync_worker.Worker, "handle", fake_handle):
+        with patch.object(lip_sync_worker.Worker, "_render_musetalk", render):
             lip_sync_worker.serve(str(self.dub.parent), requests=requests, replies=replies)
         lines = [json.loads(line) for line in replies.getvalue().splitlines()]
         self.assertEqual(lines[0], {"id": 1, "event": "progress", "status": "Synthesizing"})
@@ -1160,7 +1156,7 @@ class LipSyncTests(unittest.TestCase):
         self.assertTrue(lines[2]["ok"])
         self.assertEqual(lines[2]["loaded"], [])
         self.assertFalse(lines[3]["ok"])
-        self.assertIn("ValueError: bad op", lines[3]["error"])
+        self.assertIn("ValueError: Unknown lip-sync worker operation", lines[3]["error"])
 
     def test_chunked_long_turn_uses_per_window_visual_hints_without_tracks(self):
         from h3_app.dubbing.lip_sync_match import Shot, SourceScan, assign_speakers_to_shots

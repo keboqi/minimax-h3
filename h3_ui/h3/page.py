@@ -38,10 +38,13 @@ from h3_app.storyboard.model import request_defaults
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    SECRET_FIELDS, UI_LIMIT, library_items, library_source, owned_file, path_of as _path_of, plain,
+    library_source, path_of as _path_of, plain,
     quote_path as _quote, spool_upload as _spool, update_value as _update_value,
 )
-from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of, validate_ui_patch
+from ..page_routes import (
+    install_media_routes, install_static_page, interrupt_active_run,
+    owner_of, session_of, validate_ui_patch,
+)
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
 from ..presentation import generation_readiness
@@ -69,13 +72,11 @@ REFERENCE_SLOTS = tuple(name for name in MEDIA_FIELDS if name.startswith("ref_")
 # Everything a run takes that is neither the prompt nor media, plus the recipe and the variant count.
 SETTING_FIELDS = (*(name for name in GENERATION_FIELDS if name not in MEDIA_FIELDS and name != "prompt"),
                   "preset", "batch_count")
-SECRET_FIELDS = ("gemini_api_key", "openai_api_key")
 INTEGER_FIELDS = frozenset({"width", "height", "steps", "seed", "sol_dense_steps", "sol_sink_tokens",
                             "fbcache_max_hits", "latent_upscale_refine_steps", "batch_count", "image_frames",
                             "local_prompt_max_tokens", "local_prompt_seed"})
 DECODER_FLAGS = ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae")
 FBCACHE_VALUES = ("fbcache_threshold", "fbcache_start", "fbcache_end", "fbcache_max_hits")
-UI_LIMIT = 4096
 # ``upscale_selected_input_images`` answers with these eleven pictures, then the files and a status.
 UPSCALE_OUTPUTS = IMAGE_SLOTS
 
@@ -284,7 +285,6 @@ class H3PageState(OwnerPageState):
             elif latent_upscale is not None:
                 changes["latent_upscale"] = bool(latent_upscale)
             self.apply(state, "width", changes)
-            self.references(state)
             self.save(owner, state)
             rollback.pop_all()
 
@@ -306,6 +306,7 @@ class H3PageState(OwnerPageState):
             ]
 
     def save(self, owner: str, state: dict[str, Any]) -> None:
+        self.references(state)
         self.write_saved(owner, state)
         self.follow(owner, state)
 
@@ -535,21 +536,10 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
         return {"state": pages.describe(owner, state), "runs": run_payloads(owner), **extra}
 
     def run_payloads(owner: str) -> dict[str, Any]:
-        found = {}
-        for kind, items in runs.items():
-            run = items.latest(owner, RUN_KEY)
-            found[kind] = run.public() if run is not None else None
-        return found
+        return {kind: items.latest_public(owner, RUN_KEY) for kind, items in runs.items()}
 
     def edit(request: Request, change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-        owner = owner_of(request)
-        with pages.lock:
-            state = pages.load(owner)
-            change(state)
-            # References are rebuilt before saving so a replaced card is remembered.
-            pages.references(state)
-            pages.save(owner, state)
-            return answer(owner, state)
+        return pages.edit(owner_of(request), change, answer)
 
     # The page --------------------------------------------------------------
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
@@ -737,15 +727,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
 
         return edit(request, change)
 
-    @app.get(f"{API}/library", include_in_schema=False)
-    @guarded
-    def library_page(request: Request, query: str = "", limit: int = 24):
-        owner_of(request)
-        return library_items(services.library(), query, limit)
-
-    @app.get(f"{API}/file", include_in_schema=False)
-    def read_file(path: str, request: Request, download: bool = False):
-        return owned_file(lambda: owner_of(request), pages.may_read, path, download)
+    install_media_routes(app, API, pages)
 
     # Long work -------------------------------------------------------------
     def start(owner: str, kind: str, work: Callable[[H3Run], None]) -> dict[str, Any]:
@@ -987,7 +969,6 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                         target = pages.uploads(owner) / f"{uuid.uuid4().hex[:12]}-{Path(path).name}"
                         shutil.copy2(path, target)
                         latest["media"][name] = str(target)
-                    pages.references(latest)
                     pages.save(owner, latest)
 
         return start(owner, UPSCALE, work)

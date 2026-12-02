@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Mapping
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, OPENAI_PROMPT_MODELS
@@ -19,8 +19,8 @@ from h3_app.jobs import JOBS, JobCancelled
 from h3_app.workspace_store import request_owner
 
 from .job_admission import execute_accepted
-from .page_fields import UI_LIMIT
-from .page_runs import Run
+from .page_fields import UI_LIMIT, library_items, library_source, spool_image
+from .page_runs import Run, guarded
 
 SKIP = object()
 
@@ -159,6 +159,43 @@ def install_static_page(
 
 def owner_of(request: Request) -> str:
     return request_owner(request, JOBS.store)
+
+
+def install_media_routes(app: FastAPI, api: str, pages) -> None:
+    @app.get(f"{api}/library", include_in_schema=False)
+    @guarded
+    def library_page(request: Request, query: str = "", limit: int = 24):
+        owner_of(request)
+        return library_items(pages.services.library(), query, limit)
+
+    @app.get(f"{api}/file", include_in_schema=False)
+    def read_file(path: str, request: Request, download: bool = False):
+        with found():
+            owner = owner_of(request)
+        if not pages.may_read(owner, path):
+            raise not_found()
+        return file_response(path, filename=Path(path).name if download else None)
+
+
+def install_reference_routes(app: FastAPI, api: str, pages, add, answer) -> None:
+    """Stage images outside the draft lock and commit their paths in one edit."""
+    @app.post(f"{api}/references/upload", include_in_schema=False)
+    @guarded
+    def upload_references(request: Request, files: list[UploadFile] = File(...)):
+        owner = owner_of(request)
+        folder = pages.uploads(owner)
+        with ExitStack() as rollback:
+            paths = [str(spool_image(upload, folder, rollback)) for upload in files]
+            return pages.edit(owner, lambda state: add(state, paths), answer, rollback=rollback)
+
+    @app.post(f"{api}/references/library", include_in_schema=False)
+    @guarded
+    def reference_from_library(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        source = library_source(pages.services.library(), str(body.get("source") or ""))
+        with ExitStack() as rollback:
+            path = pages.keep(owner, source, rollback)
+            return pages.edit(owner, lambda state: add(state, [path]), answer, rollback=rollback)
 
 
 def session_of(request: Request, *, session_hash: str | None = None, include_request: bool = False) -> SimpleNamespace:

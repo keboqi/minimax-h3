@@ -34,7 +34,7 @@ from .constants import (
     PROJECT_KINDS,
     TRANSFER_HEADER,
     _HTTP_MAX_ATTEMPTS,
-    _IO_CHUNK_BYTES,
+    IO_CHUNK_BYTES,
     _MAX_ARCHIVE_RANGE_WORKERS,
     _MAX_PARALLEL_DOWNLOADS,
     _MAX_PARALLEL_UPLOADS,
@@ -154,7 +154,7 @@ def _upload_archive_multipart(
     if not upload_id:
         raise H3Error("Workshop did not return a valid upload session.")
 
-    part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + _IO_CHUNK_BYTES - 1) // _IO_CHUNK_BYTES))
+    part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + IO_CHUNK_BYTES - 1) // IO_CHUNK_BYTES))
     span = (size + part_workers - 1) // part_workers
     sent_lock = threading.Lock()
     sent_total = 0
@@ -183,7 +183,7 @@ def _upload_archive_multipart(
                 with archive.open("rb") as handle:
                     handle.seek(first)
                     while remaining > 0:
-                        chunk = handle.read(min(_IO_CHUNK_BYTES, remaining))
+                        chunk = handle.read(min(IO_CHUNK_BYTES, remaining))
                         if not chunk:
                             break
                         remaining -= len(chunk)
@@ -374,7 +374,7 @@ def push_remote_projects(
                     sent = 0
                     last_report = time.monotonic()
                     with archive.open("rb") as handle:
-                        while chunk := handle.read(_IO_CHUNK_BYTES):
+                        while chunk := handle.read(IO_CHUNK_BYTES):
                             yield chunk
                             sent += len(chunk)
                             now = time.monotonic()
@@ -652,7 +652,7 @@ def _stream_archive_with_resume(
                         split_tail = True
 
                 last_reported_bytes = downloaded
-                with archive_path.open(mode, buffering=_IO_CHUNK_BYTES) as handle:
+                with archive_path.open(mode, buffering=IO_CHUNK_BYTES) as handle:
                     for chunk in response.iter_bytes():
                         if not chunk:
                             continue

@@ -101,7 +101,7 @@ def _strip_redundant_room_effects(effects: str, active_room: str, notes: dict[st
     return "".join(kept)
 
 
-def _repair_line(body: str, notes: dict[str, int], *, active_room: str = "") -> str:
+def repair_line(body: str, notes: dict[str, int], *, active_room: str = "") -> str:
     effects_match = _LEADING_EFFECTS_RE.match(body)
     effects = effects_match.group(1).strip() if effects_match else ""
     spoken = body[effects_match.end():] if effects_match else body
@@ -218,7 +218,7 @@ def lint_drama3_script(script: str) -> tuple[str, list[str]]:
         active_room = next((room for room in reversed(room_stack) if room), "")
         match = SPEAKER_TAG.match(body)
         if match:
-            line = f"{indent}{match.group(0)} {_repair_line(body[match.end():].strip(), notes, active_room=active_room)}"
+            line = f"{indent}{match.group(0)} {repair_line(body[match.end():].strip(), notes, active_room=active_room)}"
         elif narrator_match := _NARRATOR_LINE_RE.match(body):
             narrator_body = narrator_match.group("body")
             effects_match = _LEADING_EFFECTS_RE.match(narrator_body)

@@ -9,14 +9,13 @@ from h3_app.workflows.ming_image import (
 )
 from h3_models import MODEL_SPECS
 
-from .checks import check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job, size_note
+from .checks import check_image_dimensions, check_seed, whole_number
+from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job
 
 
 def validate_ming_image(request):
     check_seed(request.seed)
-    whole_number(request.width, 256, 2048, "Width", 16)
-    whole_number(request.height, 256, 2048, "Height", 16)
+    check_image_dimensions(request)
     whole_number(request.steps, 1, 50, "Steps")
     try:
         validate_ming_image_inputs(request.model_choice, request.text_encoder_choice, request.prompt, request.steps)
@@ -30,11 +29,10 @@ def _prepare(request, values, info, runtime):
     return PreparedImage(graph, keys, {
         "model": MODEL_SPECS[keys[0]].local_name,
         "text_encoder": MODEL_SPECS[keys[1]].local_name,
-    }, size_note(values))
-    yield  # a generator, like engines that report notes while preparing
+    })
 
 
-ENGINE = ImageEngine("Ming-Image 0.2 Design", "qwen_image", "Ming-Image 0.2 Design", validate_ming_image, _prepare)
+ENGINE = ImageEngine("Ming-Image 0.2 Design", "qwen_image", validate_ming_image, _prepare)
 
 
 def generate_ming_image(request, services, runtime, *, progress=no_progress):

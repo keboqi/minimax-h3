@@ -9,8 +9,8 @@ from h3_app.policy import collect_reference_slots
 from h3_app.progress import no_progress
 from h3_app.workflows.ph3_image import PH3_IMAGE_KEYS, build_ph3_image_graph
 
-from .checks import check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job, size_note
+from .checks import check_image_dimensions, check_seed
+from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job
 from .results import GenerationUpdate
 
 
@@ -28,8 +28,7 @@ def validate_ph3_image(request):
     if not request.prompt.strip():
         raise H3Error("Write an image prompt.")
     check_seed(request.seed)
-    whole_number(request.width, 256, 8192, "Width", 32)
-    whole_number(request.height, 256, 8192, "Height", 32)
+    check_image_dimensions(request, max_side=8192, grid=32)
     if len(request.reference_images) > 8:
         raise H3Error("P-H3-Image supports at most eight images.")
 
@@ -75,15 +74,14 @@ def generate_ph3_image(request, services, runtime, *, progress=no_progress):
             values["reference_images"] = tuple(services.media.stage_file(path, "ph3_images")
                                                for path in image_request.reference_images)
             graph = build_ph3_image_graph(**values, **output_naming())
-            yield from ()
             return PreparedImage(graph, PH3_IMAGE_KEYS, {
                 "model_profile": profile.label, "steps": 8, "sampler": "euler",
                 "cfg": 1.0, "reference_count": len(references),
                 "adapter": "p-h3-image_lora_bf16.safetensors",
-            }, size_note(values), lambda: services.models.ensure_profile_model(
+            }, ensure_base_model=lambda: services.models.ensure_profile_model(
                 profile_key, profile, "Text to video"))
 
-        engine = ImageEngine("P-H3-Image", "minimax", "P-H3-Image", validate_ph3_image, prepare)
+        engine = ImageEngine("P-H3-Image", "minimax", validate_ph3_image, prepare)
         yield from run_image_job(engine, image_request, services, runtime, progress=progress)
     except Exception as exc:
         record_failure(exc)

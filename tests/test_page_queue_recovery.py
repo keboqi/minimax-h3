@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from queue import Queue
 
 from h3_app.errors import H3Error
 from h3_app.workspace_store import WorkspaceStore
@@ -135,16 +136,13 @@ class PageQueueRecoveryTests(unittest.TestCase):
         import numpy as np
         from h3_app.drama3.serving.audio import check_take, check_take_transcript
 
-        chained = []
+        chained = Queue()
         ran = []
         queues = _DemoQueues(self.store, ran)
         q = queues.start("owner-4", [QueueItem("a", "A"), QueueItem("b", "B")], session=None,
-                         chain_next=lambda done_q: chained.append(done_q.id))
-        deadline = time.time() + 5.0
-        while q.finished_at is None and time.time() < deadline:
-            time.sleep(0.02)
+                         chain_next=lambda done_q: chained.put(done_q.id))
+        self.assertEqual(chained.get(timeout=5), q.id)
         self.assertEqual(ran, ["a", "b"])
-        self.assertEqual(chained, [q.id])
         self.assertIsNotNone(q.items[0].duration_s)
 
         # ASR transcript check catches garbled speech even when RMS activity looks valid.

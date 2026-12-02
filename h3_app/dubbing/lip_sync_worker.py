@@ -18,14 +18,12 @@ from __future__ import annotations
 import contextlib
 import gc
 import inspect
-import json
 import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import traceback
 from typing import Any, Sequence
 import urllib.request
 
@@ -974,7 +972,8 @@ class Worker:
         _write_cfr_mp4(out_frames, output_path, src_fps)
         return {"output_path": str(output_path), "frames": len(out_frames)}
 
-    def handle(self, request: dict) -> dict:
+    def handle(self, request: dict, *, emit=None) -> dict:
+        self._report = emit
         op = request.get("op")
         if op == "unload":
             return self._unload(request.get("model"))
@@ -986,40 +985,17 @@ class Worker:
 
 
 def serve(models_dir: str, requests=None, replies=None) -> None:
+    from h3_app.workers.protocol import serve_worker
+
     if replies is None:
-        replies = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        sys.stdout = sys.stderr
         tempfile.tempdir = str(models_root(models_dir) / "tmp")
         Path(tempfile.tempdir).mkdir(parents=True, exist_ok=True)
-    worker = Worker(Path(models_dir))
-    for line in requests if requests is not None else sys.stdin.buffer:
-        line = line.decode("utf-8") if isinstance(line, bytes) else line
-        if not line.strip():
-            continue
-        request = json.loads(line)
-
-        def report(message: str) -> None:
-            replies.write(
-                json.dumps({"id": request.get("id"), "event": "progress", "status": message}, ensure_ascii=False)
-                + "\n"
-            )
-            replies.flush()
-
-        worker._report = report if request.get("progress") else None
-        try:
-            reply = {"ok": True, **worker.handle(request)}
-        except Exception as exc:
-            traceback.print_exc()
-            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        sys.stderr.flush()
-        replies.write(
-            json.dumps({"id": request.get("id"), "loaded": worker.loaded, **reply}, ensure_ascii=False) + "\n"
-        )
-        replies.flush()
+    serve_worker(Worker, models_dir, requests, replies)
 
 
 if __name__ == "__main__":
+    # The isolated interpreter launches this file by path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     if sys.argv[1] == "serve":
         serve(sys.argv[2])
     else:

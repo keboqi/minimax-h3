@@ -9,12 +9,11 @@ import math
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Iterable, Mapping
 from urllib.parse import quote
 import uuid
 
-from fastapi import HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import UploadFile
 
 from h3_app import catalog
 from h3_app.errors import H3Error
@@ -230,20 +229,6 @@ def library_items(library, query: str, limit: int) -> dict[str, Any]:
     return {"items": [{"path": str(path), "caption": caption,
                        "thumb": f"/media-previews/{Path(thumb).name}?v={version}"}
                       for path, (thumb, caption) in zip(page.paths, page.items)]}
-
-
-def owned_file(owner_of: Callable[[], str], may_read: Callable[[str, str], bool], path: str,
-               download: bool) -> FileResponse:
-    """``path`` for its owner only; every other answer is a plain 404."""
-    try:
-        owner = owner_of()
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail="File not found") from exc
-    file = Path(path)
-    if not may_read(owner, path) or not file.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(file, filename=file.name if download else None,
-                        headers={"Cache-Control": "private, max-age=3600"})
 
 
 def update_value(update) -> tuple[bool, Any]:

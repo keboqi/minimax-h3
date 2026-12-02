@@ -318,6 +318,25 @@ class ImagePageTests(unittest.TestCase):
         self.assertEqual(set(folder.iterdir()), before)
         self.assertEqual(self.boot_state()["references"], state["references"])
 
+    def test_failed_draft_replace_keeps_committed_settings_and_removes_copies(self):
+        pages = self.page_state()
+        owner, = self.pages_owner()
+        state = pages.load(owner)
+        state["writer"]["openai_api_key"] = "old-key"
+        pages.save(owner, state)
+        state["writer"]["openai_api_key"] = "new-key"
+        source = self.root / "source.png"
+        source.write_bytes(b"image")
+        with patch.object(Path, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                pages.save(owner, state)
+            with self.assertRaises(OSError):
+                pages.receive(owner, "qwen", str(source))
+        self.assertEqual(pages.load(owner)["writer"]["openai_api_key"], "old-key")
+        self.assertEqual(list(pages.owner_root(owner).glob("*.tmp")), [])
+        self.assertEqual(list(pages.uploads(owner).iterdir()), [])
+        self.assertEqual(pages.load(owner)["references"], [])
+
     def test_existing_draft_moves_outside_both_public_output_roots(self):
         from dataclasses import replace
         from h3_ui.image.page import ImagePageState

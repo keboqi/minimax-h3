@@ -7,14 +7,11 @@ import secrets
 import threading
 import uuid
 
-import numpy as np
 import requests
 
+from h3_app.audio import comfy_speech
 from h3_app.comfy import ComfyClient
 from h3_app.errors import H3Error
-from h3_app.execution import ExecutionRunner
-from h3_app.jobs import CURRENT_JOB, JOBS
-from h3_app.media import walk_saved_refs
 from h3_app.model_service import ensure_models
 from h3_app.workflows.drama3 import (
     DRAMA3_COMFY_REQUIRED_NODES,
@@ -25,7 +22,7 @@ from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 from h3_models import DEFAULT_DRAMA3_COMFY_MODEL, DRAMA3_COMFY_CODEC_KEY, DRAMA3_COMFY_MODELS, MODEL_SPECS
 from h3_requirements import DRAMA3_REF
 
-from . import audio, server
+from . import server
 
 COMFY_SAMPLE_RATE = 44100
 TEMP_AUDIO_PREFIX = ".processing/drama3_comfy"
@@ -71,19 +68,6 @@ class ComfyDrama3Server:
         from . import generate
 
         return generate.stage_reference(str(path), self.refs_dir)
-
-    def _comfy_input_name(self, reference: Path | str | None) -> str | None:
-        if reference is None:
-            return None
-        path = Path(reference)
-        input_root = Path(self.runtime.input_dir).resolve()
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
-        if not resolved.is_relative_to(input_root):
-            resolved = self.stage_reference(path).resolve()
-        return resolved.relative_to(input_root).as_posix()
 
     def ensure_ready(
         self,
@@ -145,7 +129,7 @@ class ComfyDrama3Server:
             seed = secrets.randbelow(1 << 53)
         return {
             "text": text,
-            "reference_audio": self._comfy_input_name(reference),
+            "reference_audio": comfy_speech.input_name(reference, self.runtime.input_dir, self.stage_reference),
             "reference_transcript": str(transcript or ""),
             "seed": int(seed),
             "temperature": float(sampling.get("temperature", 1.0)),
@@ -175,72 +159,7 @@ class ComfyDrama3Server:
                 experts=self.experts,
                 filename_prefix=prefix,
             )
-            client = ComfyClient(self.runtime.comfy_url, timeout=self.runtime.request_timeout)
-            runner = ExecutionRunner(self.runtime, client, JOBS)
-            saved_path: Path | None = None
-            active_prompt: str | None = None
-            job = CURRENT_JOB.get()
-            try:
-                if job is not None:
-                    job.check()
-                # Submit without mutating job.ledger/replay_stage across multi-chunk loops;
-                # attach job.check and bracket job.prompt_id so Interrupt cancels the chunk.
-                prompt_id = runner.submit(graph, str(uuid.uuid4()), job=None)
-                active_prompt = str(prompt_id)
-                if job is not None:
-                    job.prompt_id = active_prompt
-                submission = getattr(prompt_id, "submission", None)
-                if submission is not None:
-                    if job is not None:
-                        submission.check_cancelled = job.check
-                    for _update in submission.progress():
-                        pass
-                    history = submission.history()
-                else:
-                    raise H3Error("ComfyUI submission did not provide progress tracking.")
-                saved_path = self._resolve_saved_audio(history, save_node)
-                if saved_path is None or not saved_path.is_file():
-                    if allow_empty:
-                        return b""
-                    raise server.SpeechRequestError(
-                        "ComfyUI Drama 3 did not write an output audio file.", 500, no_audio=True
-                    )
-                samples = audio.load_audio_file(saved_path, COMFY_SAMPLE_RATE, stereo=False)
-                if samples.size == 0 or (
-                    samples.size <= 2048 and float(np.max(np.abs(samples))) == 0.0
-                ):
-                    if allow_empty:
-                        return b""
-                    raise server.SpeechRequestError(
-                        "ComfyUI Drama 3 generated no audio frames.", 500, no_audio=True
-                    )
-                return audio.encode_wav(samples, COMFY_SAMPLE_RATE)
-            except requests.HTTPError as exc:
-                status = exc.response.status_code if exc.response is not None else 500
-                body = exc.response.text[:500] if exc.response is not None else str(exc)
-                raise server.SpeechRequestError(
-                    f"{self.label} speech request failed (HTTP {status}): {body}",
-                    status,
-                    no_audio=server.NO_AUDIO_FRAMES in body,
-                ) from exc
-            finally:
-                if job is not None and active_prompt is not None and job.prompt_id == active_prompt:
-                    job.prompt_id = None
-                if saved_path is not None:
-                    saved_path.unlink(missing_ok=True)
-
-    def _resolve_saved_audio(self, history: dict, save_node: str) -> Path | None:
-        outputs = history.get("outputs", {}) or {}
-        scoped = outputs.get(save_node)
-        refs = list(walk_saved_refs(scoped)) or list(walk_saved_refs(outputs))
-        if not refs:
-            return None
-        ref = refs[0]
-        if ref["type"] == "temp":
-            base = (Path(self.runtime.comfy_dir) / "temp").resolve()
-        else:
-            base = Path(self.runtime.output_dir).resolve()
-        candidate = (base / ref["subfolder"] / ref["filename"]).resolve()
-        if not candidate.is_relative_to(base):
-            raise H3Error("ComfyUI returned an audio path outside its output directory.")
-        return candidate
+            return comfy_speech.render(
+                self.runtime, graph, save_node, engine="ComfyUI Drama 3",
+                http_label=self.label, rate=COMFY_SAMPLE_RATE, allow_empty=allow_empty,
+            )

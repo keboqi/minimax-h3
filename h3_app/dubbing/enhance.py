@@ -148,7 +148,7 @@ def clean_drama3_text(raw: str, plain_fallback: str = "", *, verify_words: bool 
          "redundant_room", "narrator_effects"),
         0,
     )
-    repaired = drama_lint._repair_line(text, notes)
+    repaired = drama_lint.repair_line(text, notes)
     repaired = re.sub(r"[ \t]{2,}", " ", repaired).strip()
     if not repaired or note_problems(repaired):
         return ""

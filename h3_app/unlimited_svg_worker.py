@@ -14,14 +14,11 @@ inside functions.
 
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
 import time
-import traceback
 from typing import Callable
 from xml.etree import ElementTree
 
@@ -424,39 +421,14 @@ class Worker:
 
 
 def serve(models_dir: str, requests=None, replies=None) -> None:
-    if replies is None:
-        replies = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        sys.stdout = sys.stderr
-    worker = Worker(Path(models_dir))
-    for line in requests if requests is not None else sys.stdin.buffer:
-        line = line.decode("utf-8") if isinstance(line, bytes) else line
-        if not line.strip():
-            continue
-        request = json.loads(line)
-        request_id = request.get("id")
-        emit = None
-        if request.get("progress"):
-            def emit(message: str, _req_id=request_id) -> None:
-                replies.write(
-                    json.dumps(
-                        {"id": _req_id, "event": "progress", "status": message},
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                )
-                replies.flush()
-        try:
-            reply = {"ok": True, **worker.handle(request, emit=emit)}
-        except Exception as exc:
-            traceback.print_exc()
-            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        sys.stderr.flush()
-        replies.write(json.dumps({"id": request_id, "loaded": worker.loaded, **reply}) + "\n")
-        replies.flush()
+    from h3_app.workers.protocol import serve_worker
+
+    serve_worker(Worker, models_dir, requests, replies)
 
 
 if __name__ == "__main__":
+    # The isolated interpreter launches this file by path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     if sys.argv[1] == "download":
         download(sys.argv[2])
     elif sys.argv[1] == "serve":

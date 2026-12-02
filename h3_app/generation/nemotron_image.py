@@ -9,14 +9,13 @@ from h3_app.workflows.nemotron_image import (
 )
 from h3_models import MODEL_SPECS
 
-from .checks import check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job, size_note
+from .checks import check_image_dimensions, check_seed, whole_number
+from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job
 
 
 def validate_nemotron_image(request):
     check_seed(request.seed)
-    whole_number(request.width, 256, 2048, "Width", 16)
-    whole_number(request.height, 256, 2048, "Height", 16)
+    check_image_dimensions(request)
     whole_number(request.top_k, 0, 196560, "Top-K")
     try:
         validate_nemotron_image_inputs(
@@ -32,11 +31,10 @@ def _prepare(request, values, info, runtime):
     return PreparedImage(graph, keys, {
         "model": MODEL_SPECS[keys[0]].local_name,
         "vae": MODEL_SPECS[keys[1]].local_name,
-    }, size_note(values))
-    yield  # a generator, like engines that report notes while preparing
+    })
 
 
-ENGINE = ImageEngine("Nemotron-Labs-Image 30B", None, "Nemotron-Labs-Image 30B", validate_nemotron_image, _prepare)
+ENGINE = ImageEngine("Nemotron-Labs-Image 30B", None, validate_nemotron_image, _prepare)
 
 
 def generate_nemotron_image(request, services, runtime, *, progress=no_progress):

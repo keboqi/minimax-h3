@@ -32,7 +32,7 @@ from .constants import (
     _EXTRACT_WORKERS,
     _FILE_TYPE_MASK,
     _INLINE_JSON_MAX_BYTES,
-    _IO_CHUNK_BYTES,
+    IO_CHUNK_BYTES,
     _MAX_METADATA_BYTES,
     _MEDIA_PREPARE_WORKERS,
     _PRECOMPRESSED_SUFFIXES,
@@ -199,7 +199,7 @@ def _is_transient_fs_name(name: str) -> bool:
 
 def _extract_member_direct(archive: zipfile.ZipFile, member: str | zipfile.ZipInfo, destination: Path) -> None:
     with archive.open(member, "r") as reader, destination.open("wb") as writer:
-        shutil.copyfileobj(reader, writer, length=_IO_CHUNK_BYTES)
+        shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
 
 
 def _extract_member_atomic(
@@ -251,7 +251,7 @@ def _link_or_copy_verified(
         hasher = hashlib.sha256() if expected_sha256 is not None else None
         written = 0
         with resolved.open("rb") as reader, destination.open("wb") as writer:
-            while chunk := reader.read(_IO_CHUNK_BYTES):
+            while chunk := reader.read(IO_CHUNK_BYTES):
                 if hasher is not None:
                     hasher.update(chunk)
                 writer.write(chunk)
@@ -287,7 +287,7 @@ def _same_file_as_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, ex
                 right = zip_handle.read(len(left))
                 if left != right:
                     return False
-                step = _IO_CHUNK_BYTES
+                step = IO_CHUNK_BYTES
     except OSError:
         return False
 
@@ -319,7 +319,7 @@ def _add_zip_file(
         with source.open("rb") as reader, archive.open(
             zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
         ) as writer:
-            shutil.copyfileobj(reader, writer, length=_IO_CHUNK_BYTES)
+            shutil.copyfileobj(reader, writer, length=IO_CHUNK_BYTES)
     added.add(arc_name)
     return True
 
@@ -1363,7 +1363,7 @@ def _write_planned_archive(
         manifest["storyboard_takes"] = plan.storyboard_takes
     try:
         copy_buffer = (
-            memoryview(bytearray(min(_IO_CHUNK_BYTES, max(entry.size for entry in plan.files))))
+            memoryview(bytearray(min(IO_CHUNK_BYTES, max(entry.size for entry in plan.files))))
             if any(entry.size > 0 for entry in plan.files)
             else None
         )

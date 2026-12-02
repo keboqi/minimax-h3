@@ -15,7 +15,7 @@ import re
 from typing import Any, Callable, Mapping
 import uuid
 
-from fastapi import Body, FastAPI, File, Request, UploadFile
+from fastapi import Body, FastAPI, Request
 
 from h3_app.h3_image import H3_IMAGE_OFFICIAL, H3_IMAGE_PRUNA
 from h3_app.gpt_image import (
@@ -46,10 +46,13 @@ from ..image_controller import (
 )
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, library_items, library_source, option_row, owned_file,
-    path_of as _path_of, plain, quote_path as _quote, review_row, spool_image, update_value, writer_rows,
+    FieldSpec, change_writer, coerce, option_row,
+    path_of as _path_of, plain, quote_path as _quote, review_row, update_value, writer_rows,
 )
-from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of, validate_ui_patch
+from ..page_routes import (
+    install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
+    owner_of, session_of, validate_ui_patch,
+)
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
 
@@ -275,11 +278,12 @@ class ImagePageState(OwnerPageState):
 
     def receive(self, owner: str, engine: str, path: str) -> None:
         """Another page hands over one picture to edit with ``engine``."""
-        with self.lock:
+        with self.lock, ExitStack() as rollback:
             state = self.load(owner)
             state.update(engine=engine if engine in self.services.engines else state["engine"],
-                         references=[self.keep(owner, path)], mode=EDIT_MODE)
+                         references=[self.keep(owner, path, rollback)], mode=EDIT_MODE)
             self.save(owner, state)
+            rollback.pop_all()
 
     # Options ---------------------------------------------------------------
     def job_options(self, owner: str) -> dict[str, Any]:
@@ -619,22 +623,13 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             raise H3Error("Open Image in Studio to generate on the GPU.")
 
     def run_payloads(owner: str) -> dict[str, Any]:
-        found = {}
-        for kind, items in runs.items():
-            run = items.latest(owner, RUN_KEY)
-            found[kind] = run.public() if run is not None else None
-        return found
+        return {kind: items.latest_public(owner, RUN_KEY) for kind, items in runs.items()}
 
     def answer(owner: str, state: dict[str, Any], **extra) -> dict[str, Any]:
         return {"state": pages.describe(owner, state), "runs": run_payloads(owner), **extra}
 
     def edit(request: Request, change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-        owner = owner_of(request)
-        with pages.lock:
-            state = pages.load(owner)
-            change(state)
-            pages.save(owner, state)
-            return answer(owner, state)
+        return pages.edit(owner_of(request), change, answer)
 
     # The page --------------------------------------------------------------
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
@@ -726,34 +721,13 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         return edit(request, lambda state: state.update(ui=ui))
 
     # Images to edit ----------------------------------------------------------
-    def add(owner: str, paths: list[str], rollback: ExitStack) -> dict[str, Any]:
-        with pages.lock:
-            state = pages.load(owner)
-            if len(state["references"]) + len(paths) > REFERENCE_LIMIT:
-                raise H3Error(f"Keep at most {REFERENCE_LIMIT} images in the draft.")
-            state["references"] += paths
-            state["mode"] = EDIT_MODE
-            pages.save(owner, state)
-            rollback.pop_all()
-            return answer(owner, state)
+    def add(state, paths: list[str]) -> None:
+        if len(state["references"]) + len(paths) > REFERENCE_LIMIT:
+            raise H3Error(f"Keep at most {REFERENCE_LIMIT} images in the draft.")
+        state["references"] += paths
+        state["mode"] = EDIT_MODE
 
-    @app.post(f"{API}/references/upload", include_in_schema=False)
-    @guarded
-    def upload_references(request: Request, files: list[UploadFile] = File(...)):
-        owner = owner_of(request)
-        folder = pages.uploads(owner)
-        with ExitStack() as rollback:
-            paths = [str(spool_image(upload, folder, rollback)) for upload in files]
-            return add(owner, paths, rollback)
-
-    @app.post(f"{API}/references/library", include_in_schema=False)
-    @guarded
-    def reference_from_library(request: Request, body: dict = Body(...)):
-        owner = owner_of(request)
-        source = library_source(services.library(), str(body.get("source") or ""))
-        with ExitStack() as rollback:
-            path = pages.keep(owner, source, rollback)
-            return add(owner, [path], rollback)
+    install_reference_routes(app, API, pages, add, answer)
 
     def position(state: dict[str, Any], value) -> int:
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < len(state["references"]):
@@ -785,24 +759,17 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         owner = owner_of(request)
         path = str(body.get("path") or "")
 
-        def change(state):
-            if state["engine"] == "moss_image":
-                raise H3Error("MOSS-Image supports generation only. Choose an edit-capable model first.")
-            if path not in state["results"] or not Path(path).is_file():
-                raise H3Error("Select an image result first.")
-            state.update(references=[pages.keep(owner, path)], mode=EDIT_MODE)
+        with ExitStack() as rollback:
+            def change(state):
+                if state["engine"] == "moss_image":
+                    raise H3Error("MOSS-Image supports generation only. Choose an edit-capable model first.")
+                if path not in state["results"] or not Path(path).is_file():
+                    raise H3Error("Select an image result first.")
+                state.update(references=[pages.keep(owner, path, rollback)], mode=EDIT_MODE)
 
-        return edit(request, change)
+            return pages.edit(owner, change, answer, rollback=rollback)
 
-    @app.get(f"{API}/library", include_in_schema=False)
-    @guarded
-    def library_page(request: Request, query: str = "", limit: int = 24):
-        owner_of(request)
-        return library_items(services.library(), query, limit)
-
-    @app.get(f"{API}/file", include_in_schema=False)
-    def read_file(path: str, request: Request, download: bool = False):
-        return owned_file(lambda: owner_of(request), pages.may_read, path, download)
+    install_media_routes(app, API, pages)
 
     # Long work -------------------------------------------------------------
     def start(owner: str, kind: str, work: Callable[[ImageRun], None]) -> dict[str, Any]:

@@ -10,8 +10,8 @@ from h3_app.workflows.moss_image import (
 )
 from h3_app.workflows.moss_image_prompt import is_layout_prompt
 
-from .checks import check_cfg, check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job, size_note
+from .checks import check_cfg, check_image_dimensions, check_seed, whole_number
+from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job
 from .results import GenerationUpdate
 
 MOSS_IMAGE_FAMILY = "MOSS-Image"
@@ -21,8 +21,7 @@ def validate_moss_image(request):
     check_seed(request.seed)
     if not request.prompt.strip():
         raise H3Error("Write an image prompt.")
-    whole_number(request.width, 256, 2048, "Width", 16)
-    whole_number(request.height, 256, 2048, "Height", 16)
+    check_image_dimensions(request)
     whole_number(request.steps, 1, 100, "Steps")
     check_cfg(request.cfg, 1, 10, "MOSS-Image CFG must be between 1 and 10.")
     try:
@@ -54,10 +53,10 @@ def _prepare(request, values, info, runtime):
         "layout_box_count": len(parse_flux3_layout(request.layout)),
         "spectrum_applied": spectrum,
         "scheduler": "sgm_uniform" if spectrum else "simple",
-    }, size_note(values))
+    })
 
 
-ENGINE = ImageEngine(MOSS_IMAGE_FAMILY, "moss_image", "MOSS-Image", validate_moss_image, _prepare)
+ENGINE = ImageEngine(MOSS_IMAGE_FAMILY, "moss_image", validate_moss_image, _prepare)
 
 
 def generate_moss_image(request, services, runtime, *, progress=no_progress):

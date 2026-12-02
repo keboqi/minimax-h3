@@ -9,8 +9,8 @@ from h3_app.workflows.fibo2 import (
 )
 from h3_models import MODEL_SPECS
 
-from .checks import check_cfg, check_seed, whole_number
-from .image_jobs import ImageEngine, PreparedImage, aspect_edit_dimensions, output_naming, run_image_job, size_note
+from .checks import check_cfg, check_image_dimensions, check_seed, whole_number
+from .image_jobs import ImageEngine, PreparedImage, aspect_edit_dimensions, output_naming, run_image_job
 from .qwen import first_reference_dimensions
 
 
@@ -28,8 +28,7 @@ def resolve_fibo2_dimensions(request, *, input_dir=None):
 
 def validate_fibo2(request):
     check_seed(request.seed)
-    whole_number(request.width, 256, 2048, "Width", 16)
-    whole_number(request.height, 256, 2048, "Height", 16)
+    check_image_dimensions(request)
     whole_number(request.steps, 1, 100, "Steps")
     check_cfg(request.cfg, 1, 20, "Fibo CFG must be between 1 and 20.")
     if request.edit_size not in FIBO2_EDIT_SIZES:
@@ -49,11 +48,10 @@ def _prepare(request, values, info, runtime):
     return PreparedImage(graph, keys, {
         "reference_count": len(request.reference_images),
         "text_encoder": MODEL_SPECS[keys[1]].local_name,
-    }, " · trained size" if trained else size_note(values))
-    yield  # a generator, like engines that report notes while preparing
+    }, size_label="trained size" if trained else None)
 
 
-ENGINE = ImageEngine("Fibo 2.0", "fibo2", "Fibo 2.0", validate_fibo2, _prepare)
+ENGINE = ImageEngine("Fibo 2.0", "fibo2", validate_fibo2, _prepare)
 
 
 def generate_fibo2(request, services, runtime, *, progress=no_progress):

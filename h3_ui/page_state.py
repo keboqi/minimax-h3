@@ -100,7 +100,6 @@ class OwnerPageState:
 
     def write_saved(self, owner: str, state: Mapping[str, Any], *, merge_options: bool = False) -> None:
         writer = state.get("writer") or {}
-        self.secrets[owner] = {name: writer.get(name) or "" for name in SECRET_FIELDS}
         kept = {**state, "writer": {name: value for name, value in writer.items()
                                     if name not in SECRET_FIELDS}}
         target = self.owner_root(owner) / "settings.json"
@@ -110,12 +109,26 @@ class OwnerPageState:
                 kept["options"] = {**(previous.get("options") or {}), **kept["options"]}
             except (OSError, ValueError, AttributeError, TypeError):
                 pass
-        scratch = target.with_suffix(".tmp")
-        scratch.write_text(json.dumps(kept, default=str), encoding="utf-8")
-        scratch.replace(target)
+        scratch = target.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            scratch.write_text(json.dumps(kept, default=str), encoding="utf-8")
+            scratch.replace(target)
+        finally:
+            scratch.unlink(missing_ok=True)
+        self.secrets[owner] = {name: writer.get(name) or "" for name in SECRET_FIELDS}
 
     def save(self, owner: str, state: dict[str, Any]) -> None:
         self.write_saved(owner, state)
+
+    def edit(self, owner, change, answer, *, rollback: ExitStack | None = None):
+        """Apply one edit and build its response while holding the draft lock."""
+        with self.lock:
+            state = self.load(owner)
+            change(state)
+            self.save(owner, state)
+            if rollback is not None:
+                rollback.pop_all()
+            return answer(owner, state)
 
     def may_read(self, owner: str, path: Any) -> bool:
         if str(path) in self.granted.get(owner, ()):

@@ -50,9 +50,9 @@ from h3_app.project_transfer import (
     project_export_stamp,
     rename_local_project,
 )
-from h3_app.project_transfer.catalog import _find_existing_local_project
+from h3_app.project_transfer.catalog import find_existing_local_project
 from h3_app.workspace_store import request_owner
-from h3_app.project_transfer.constants import _IO_CHUNK_BYTES
+from h3_app.project_transfer.constants import IO_CHUNK_BYTES
 from h3_gpu import is_cpu_only
 
 _EXPORT_CACHE_TTL_SECONDS = 300.0
@@ -586,7 +586,7 @@ def install_project_transfer_routes(
                         raise H3Error(f"Unsupported project kind: {kind!r}")
                     normalize_storyboard_takes(storyboard_takes)
                     with PROJECT_TRANSFER_LOCK:
-                        found = _find_existing_local_project(
+                        found = find_existing_local_project(
                             kind, id, name or None, store=store, runtime=runtime_config()
                         )
                     if found is None:
@@ -671,7 +671,7 @@ def install_project_transfer_routes(
                             if cur_pos + len(buffer) + len(chunk) > session.size:
                                 raise HTTPException(status_code=413, detail="Upload part exceeds archive size.")
                             buffer.extend(chunk)
-                            if len(buffer) >= _IO_CHUNK_BYTES:
+                            if len(buffer) >= IO_CHUNK_BYTES:
                                 payload = bytes(buffer)
                                 buffer.clear()
                                 if pending_write is not None:
@@ -780,7 +780,7 @@ def install_project_transfer_routes(
                                 if size > max_archive_bytes:
                                     raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
                                 buffer.extend(chunk)
-                                if len(buffer) >= _IO_CHUNK_BYTES:
+                                if len(buffer) >= IO_CHUNK_BYTES:
                                     payload = bytes(buffer)
                                     buffer.clear()
                                     if pending_write is not None:

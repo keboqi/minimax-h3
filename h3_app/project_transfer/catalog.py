@@ -558,7 +558,7 @@ def _build_local_lookup(
     return lookup
 
 
-def _find_existing_local_project(
+def find_existing_local_project(
     kind: str,
     project_id: str,
     remote_name: str | None,
@@ -627,7 +627,7 @@ def inspect_local_project_for_delta(
 
     extra_candidates: list[tuple[Path, int, int]] = []
     with _PROJECT_TRANSFER_LOCK:
-        found = _find_existing_local_project(
+        found = find_existing_local_project(
             kind,
             project_id,
             remote_name,

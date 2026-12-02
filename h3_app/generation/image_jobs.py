@@ -1,4 +1,4 @@
-"""One ComfyUI job for the single-image engines: FLUX 3, MOSS-Image and Fibo 2.0.
+"""Shared ComfyUI job for the single-image engines.
 
 Each engine supplies its validation and graph; this module checks the backend
 before any download, retains retry seeds, and resolves only this job's output.
@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 import math
 import random
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Generator
 import uuid
 
 from h3_app.errors import H3Error
@@ -28,7 +28,7 @@ class PreparedImage:
     graph: dict[str, Any]
     model_keys: tuple[str, ...]
     settings: dict[str, Any]  # recorded beside the request's own values
-    size: str  # the queued status's size note, such as " · 1024×1024"
+    size_label: str | None = None
     ensure_base_model: Callable[[], Any] | None = None
 
 
@@ -36,19 +36,15 @@ class PreparedImage:
 class ImageEngine:
     family: str  # status and settings family
     clip_type: str | None  # CLIPLoader type the backend must offer, or None when no CLIPLoader is used
-    label: str  # the engine's name in the missing-encoder message
     validate: Callable[[Any], None]
     # (request, values, object_info, runtime) -> PreparedImage, yielding notes first.
     # ``values`` is the request with its seed; set the resolved size on it.
-    prepare: Callable[..., Iterator[GenerationUpdate]]
+    prepare: Callable[..., PreparedImage | Generator[GenerationUpdate, None, PreparedImage]]
+    encoder_label: str | None = None
 
 
 def output_naming() -> dict[str, str]:
     return {"output_stamp": str(int(time.time())), "output_nonce": uuid.uuid4().hex[:8]}
-
-
-def size_note(values) -> str:
-    return f" · {values['width']}×{values['height']}"
 
 
 def aspect_edit_dimensions(source_width, source_height, *, maximize, max_pixels, min_side, max_side, grid,
@@ -95,7 +91,9 @@ def run_image_job(engine: ImageEngine, request, services, runtime, *, progress=n
                             lambda: random.randrange(2**63 - 1) if request.seed < 0 else int(request.seed))
         values = {**asdict(request), "seed": seed}
         info = services.execution.object_info()
-        prepared = yield from engine.prepare(request, values, info, runtime)
+        prepared = engine.prepare(request, values, info, runtime)
+        if not isinstance(prepared, PreparedImage):
+            prepared = yield from prepared
         graph = prepared.graph
         missing = {node["class_type"] for node in graph.values()} - set(info)
         if missing:
@@ -103,7 +101,7 @@ def run_image_job(engine: ImageEngine, request, services, runtime, *, progress=n
         if engine.clip_type is not None:
             clip_types = info.get("CLIPLoader", {}).get("input", {}).get("required", {}).get("type", [[]])[0]
             if engine.clip_type not in clip_types:
-                raise H3Error(f"This backend lacks the {engine.label} text encoder. Update setup and restart ComfyUI.")
+                raise H3Error(f"This backend lacks the {engine.encoder_label or family} text encoder. Update setup and restart ComfyUI.")
         services.models.unload_prompt_rewriter()
         yield GenerationUpdate(None, f"Preparing {family} models; missing weights download on first use.")
         if prepared.ensure_base_model is not None:
@@ -111,7 +109,8 @@ def run_image_job(engine: ImageEngine, request, services, runtime, *, progress=n
         services.models.ensure_model_keys(prepared.model_keys)
         queued_at = time.time()
         prompt_id = services.execution.submit_prompt(graph, str(uuid.uuid4()))
-        yield GenerationUpdate(None, f"Queued {family} job {prompt_id} · seed {seed}{prepared.size}")
+        size = prepared.size_label or f"{values['width']}×{values['height']}"
+        yield GenerationUpdate(None, f"Queued {family} job {prompt_id} · seed {seed} · {size}")
         for stage, done, total, step, steps in services.execution.poll_comfy_progress(prompt_id, graph):
             timings.transition(stage)
             if step is not None and steps:

@@ -13,11 +13,8 @@ The parent imports this module for weight paths, so keep heavy imports inside fu
 
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 import sys
-import traceback
 
 KANDINSKY_IMAGESR_ID = "kandinskylab/Kandinsky-ImageSR-2.0"
 KANDINSKY_IMAGESR_REVISION = "7b97cf49816622f60b1b5282dab0e1d24b553171"
@@ -113,7 +110,7 @@ class Worker:
         save_png(image, output_path)
         return {"output": str(output_path), "width": image.width, "height": image.height}
 
-    def handle(self, request: dict) -> dict:
+    def handle(self, request: dict, *, emit=None) -> dict:
         op = request.get("op")
         if op == "upscale":
             return self.upscale(request)
@@ -126,27 +123,14 @@ class Worker:
 
 
 def serve(models_dir: str, requests=None, replies=None) -> None:
-    if replies is None:
-        replies = os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8")
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        sys.stdout = sys.stderr
-    worker = Worker(Path(models_dir))
-    for line in requests if requests is not None else sys.stdin.buffer:
-        line = line.decode("utf-8") if isinstance(line, bytes) else line
-        if not line.strip():
-            continue
-        request = json.loads(line)
-        try:
-            reply = {"ok": True, **worker.handle(request)}
-        except Exception as exc:
-            traceback.print_exc()
-            reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        sys.stderr.flush()
-        replies.write(json.dumps({"id": request.get("id"), "loaded": worker.loaded, **reply}) + "\n")
-        replies.flush()
+    from h3_app.workers.protocol import serve_worker
+
+    serve_worker(Worker, models_dir, requests, replies)
 
 
 if __name__ == "__main__":
+    # The isolated interpreter launches this file by path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     if sys.argv[1] == "download":
         download(sys.argv[2])
     elif sys.argv[1] == "serve":

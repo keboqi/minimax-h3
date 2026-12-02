@@ -16,7 +16,7 @@ import re
 from typing import Any, Callable, Mapping
 import uuid
 
-from fastapi import Body, FastAPI, File, Request, UploadFile
+from fastapi import Body, FastAPI, Request
 
 from h3_app import song_brief
 from h3_app.capabilities import engines_for_task
@@ -29,10 +29,13 @@ from h3_app.reference_metadata import describe_reference
 from ..engine_readiness import song_issue
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, library_items, library_source, option_row, owned_file,
-    path_of as _path_of, plain, quote_path as _quote, spec_of, spool_image, update_value, writer_rows,
+    FieldSpec, change_writer, coerce, option_row,
+    path_of as _path_of, plain, quote_path as _quote, spec_of, update_value, writer_rows,
 )
-from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of, validate_ui_patch
+from ..page_routes import (
+    install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
+    owner_of, session_of, validate_ui_patch,
+)
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
 from ..song_controls import DURATION_PRESETS, QUICK_FIXES, SECTION_INSERTS, STARTERS, reused_score_lyrics
@@ -218,14 +221,15 @@ class SongPageState(OwnerPageState):
 
     def receive(self, owner: str, path: str) -> str:
         """Media hands over one picture for Music 3's writer to read."""
-        with self.lock:
+        with self.lock, ExitStack() as rollback:
             state = self.load(owner)
             references = state["drafts"]["music"]["references"]
             if len(references) >= REFERENCE_LIMIT:
                 raise H3Error("Visual inspiration is full. Remove a picture on the Song page first.")
-            references.append(self.keep(owner, path))
+            references.append(self.keep(owner, path, rollback))
             state["engine"] = "music"
             self.save(owner, state)
+            rollback.pop_all()
         return "Added image to Song · Visual inspiration. Open Song to use it."
 
     # The draft, as each model's generation and writer take it ----------------
@@ -427,20 +431,15 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
         return gpu and engine in JOBS.callbacks
 
     def run_payloads(owner: str, engine: str) -> dict[str, Any]:
-        take, written = runs[GENERATE].latest(owner, TAKE_KEY), runs[WRITE].latest(owner, engine)
-        return {GENERATE: take.public() if take else None, WRITE: written.public() if written else None}
+        return {GENERATE: runs[GENERATE].latest_public(owner, TAKE_KEY),
+                WRITE: runs[WRITE].latest_public(owner, engine)}
 
     def answer(owner: str, state: dict[str, Any], **extra) -> dict[str, Any]:
         return {"state": pages.describe(owner, state), "runs": run_payloads(owner, state["engine"]),
                 "gpu": can_generate(state["engine"]), **extra}
 
     def edit(request: Request, change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-        owner = owner_of(request)
-        with pages.lock:
-            state = pages.load(owner)
-            change(state)
-            pages.save(owner, state)
-            return answer(owner, state)
+        return pages.edit(owner_of(request), change, answer)
 
     # The page --------------------------------------------------------------
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
@@ -560,36 +559,15 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
         return edit(request, change)
 
     # Visual inspiration (Music 3) ---------------------------------------------
-    def add(owner: str, paths: list[str], rollback: ExitStack) -> dict[str, Any]:
-        with pages.lock:
-            state = pages.load(owner)
-            if state["engine"] != "music":
-                raise H3Error("Only Music 3's writer reads pictures.")
-            draft = state["drafts"]["music"]
-            if len(draft["references"]) + len(paths) > REFERENCE_LIMIT:
-                raise H3Error(f"Add at most {REFERENCE_LIMIT} pictures.")
-            draft["references"] += paths
-            pages.save(owner, state)
-            rollback.pop_all()
-            return answer(owner, state)
+    def add(state, paths: list[str]) -> None:
+        if state["engine"] != "music":
+            raise H3Error("Only Music 3's writer reads pictures.")
+        draft = state["drafts"]["music"]
+        if len(draft["references"]) + len(paths) > REFERENCE_LIMIT:
+            raise H3Error(f"Add at most {REFERENCE_LIMIT} pictures.")
+        draft["references"] += paths
 
-    @app.post(f"{API}/references/upload", include_in_schema=False)
-    @guarded
-    def upload_references(request: Request, files: list[UploadFile] = File(...)):
-        owner = owner_of(request)
-        folder = pages.uploads(owner)
-        with ExitStack() as rollback:
-            paths = [str(spool_image(upload, folder, rollback)) for upload in files]
-            return add(owner, paths, rollback)
-
-    @app.post(f"{API}/references/library", include_in_schema=False)
-    @guarded
-    def reference_from_library(request: Request, body: dict = Body(...)):
-        owner = owner_of(request)
-        source = library_source(services.library(), str(body.get("source") or ""))
-        with ExitStack() as rollback:
-            path = pages.keep(owner, source, rollback)
-            return add(owner, [path], rollback)
+    install_reference_routes(app, API, pages, add, answer)
 
     @app.post(f"{API}/references/remove", include_in_schema=False)
     @guarded
@@ -607,15 +585,7 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
         forget(dropped)
         return answered
 
-    @app.get(f"{API}/library", include_in_schema=False)
-    @guarded
-    def library_page(request: Request, query: str = "", limit: int = 24):
-        owner_of(request)
-        return library_items(services.library(), query, limit)
-
-    @app.get(f"{API}/file", include_in_schema=False)
-    def read_file(path: str, request: Request, download: bool = False):
-        return owned_file(lambda: owner_of(request), pages.may_read, path, download)
+    install_media_routes(app, API, pages)
 
     # Takes -------------------------------------------------------------------
     @app.post(f"{API}/takes/select", include_in_schema=False)

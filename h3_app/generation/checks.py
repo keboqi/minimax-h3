@@ -15,6 +15,11 @@ def whole_number(value, low, high, name, multiple=1):
     return value
 
 
+def check_image_dimensions(request, *, max_side=2048, grid=16):
+    whole_number(request.width, 256, max_side, "Width", grid)
+    whole_number(request.height, 256, max_side, "Height", grid)
+
+
 def check_seed(seed):
     """-1 asks for a random seed."""
     whole_number(seed, -1, 2**63 - 2, "Seed")

@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,23 @@ from h3_app.workers import env
 
 
 class WorkerEnvironmentTests(unittest.TestCase):
+    def test_worker_scripts_can_serve_from_an_isolated_interpreter(self):
+        app = Path(__file__).resolve().parents[1] / "h3_app"
+        scripts = ("audio_tools_worker.py", "kandinsky_imagesr_worker.py", "unlimited_svg_worker.py",
+                   "dubbing/tools_worker.py", "dubbing/lip_sync_worker.py")
+        for script in scripts:
+            with self.subTest(script=script), TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    [sys.executable, "-I", str(app / script), "serve", directory],
+                    cwd=directory, input='{"op":"unknown","id":1}\n', text=True,
+                    capture_output=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reply = json.loads(result.stdout)
+                self.assertEqual(reply["id"], 1)
+                self.assertFalse(reply["ok"])
+                self.assertIn("ValueError", reply["error"])
+
     def test_setup_output_reaches_console_and_ui_before_process_exits(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

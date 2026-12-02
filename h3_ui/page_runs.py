@@ -100,6 +100,10 @@ class Runs:
                          if (owner is None or self.shared or run.owner == owner)
                          and run.storyboard_id == storyboard_id), None)
 
+    def latest_public(self, owner, storyboard_id) -> dict[str, Any] | None:
+        run = self.latest(owner, storyboard_id)
+        return run.public(None) if run is not None else None
+
 
 def guarded(endpoint):
     """Every refusal reaches the page as ``{"error": message}``."""

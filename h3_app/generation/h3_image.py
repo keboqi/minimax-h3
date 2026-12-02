@@ -10,7 +10,7 @@ from h3_app.h3_image import (H3_IMAGE_OFFICIAL, H3_IMAGE_MAX_REFERENCES,
 from h3_app.prompt_writers.common import read_system_prompt
 
 from .checks import check_seed
-from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job, size_note
+from .image_jobs import ImageEngine, PreparedImage, output_naming, run_image_job
 
 
 @dataclass(frozen=True)
@@ -44,13 +44,12 @@ def generate_h3_image(request, services, runtime, *, progress=no_progress):
             system_prompt = read_system_prompt(path, target)
         graph = build_h3_image_graph(**values, system_prompt=system_prompt, **output_naming())
         keys = H3_IMAGE_KEYS + (("h3_image_upsampler",) if request.expand_prompt else ())
-        yield from ()
         return PreparedImage(graph, keys, {
             "backend": H3_IMAGE_OFFICIAL, "steps": 6, "sampler": "euler", "scheduler": "simple",
             "cfg": 1.0, "reference_count": len(request.reference_images),
-        }, size_note(values))
+        })
 
-    engine = ImageEngine(H3_IMAGE_OFFICIAL, "minimax", H3_IMAGE_OFFICIAL, validate_h3_image, prepare)
+    engine = ImageEngine(H3_IMAGE_OFFICIAL, "minimax", validate_h3_image, prepare)
     yield from run_image_job(engine, request, services, runtime, progress=progress)
 
 

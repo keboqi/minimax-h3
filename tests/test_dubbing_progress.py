@@ -58,7 +58,7 @@ class WorkerProgressTests(unittest.TestCase):
             worker.progress("Separating vocals from the background")
             return {"vocals": "vocals.wav", "backing": "backing.wav"}
 
-        with TemporaryDirectory() as directory, patch.object(tools_worker.Worker, "handle", work):
+        with TemporaryDirectory() as directory, patch.object(tools_worker.Worker, "separate", work):
             tools_worker.serve(directory, requests=[json.dumps({"id": 7, "op": "separate", "progress": True})],
                                replies=output)
         progress, final = map(json.loads, output.getvalue().splitlines())

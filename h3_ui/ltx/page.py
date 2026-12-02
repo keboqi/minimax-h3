@@ -28,10 +28,13 @@ from h3_app.reference_metadata import describe_reference
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, library_items, library_source, option_row, owned_file,
+    FieldSpec, change_writer, coerce, library_source, option_row,
     path_of as _path_of, plain, quote_path as _quote, spool_image, update_value, writer_rows,
 )
-from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of, validate_ui_patch
+from ..page_routes import (
+    install_media_routes, install_static_page, interrupt_active_run,
+    owner_of, session_of, validate_ui_patch,
+)
 from ..page_runs import Run, Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
 
@@ -351,22 +354,13 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
             raise H3Error("Open LTX 2.5 in Studio to generate on the GPU.")
 
     def run_payloads(owner: str) -> dict[str, Any]:
-        found = {}
-        for kind, items in runs.items():
-            run = items.latest(owner, RUN_KEY)
-            found[kind] = run.public() if run is not None else None
-        return found
+        return {kind: items.latest_public(owner, RUN_KEY) for kind, items in runs.items()}
 
     def answer(owner: str, state: dict[str, Any], **extra) -> dict[str, Any]:
         return {"state": pages.describe(owner, state), "runs": run_payloads(owner), **extra}
 
     def edit(request: Request, change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-        owner = owner_of(request)
-        with pages.lock:
-            state = pages.load(owner)
-            change(state)
-            pages.save(owner, state)
-            return answer(owner, state)
+        return pages.edit(owner_of(request), change, answer)
 
     def workflows() -> dict[str, Any]:
         rows = services.workflows()
@@ -478,15 +472,7 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
 
         return edit(request, change)
 
-    @app.get(f"{API}/library", include_in_schema=False)
-    @guarded
-    def library_page(request: Request, query: str = "", limit: int = 24):
-        owner_of(request)
-        return library_items(services.library(), query, limit)
-
-    @app.get(f"{API}/file", include_in_schema=False)
-    def read_file(path: str, request: Request, download: bool = False):
-        return owned_file(lambda: owner_of(request), pages.may_read, path, download)
+    install_media_routes(app, API, pages)
 
     # Long work -------------------------------------------------------------
     def start(owner: str, kind: str, work: Callable[[LtxRun], None], status: str = "Starting…") -> dict[str, Any]:
