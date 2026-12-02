@@ -71,7 +71,12 @@ class SetupReuseTests(unittest.TestCase):
             self.assertFalse(setup.setup_is_current(self.install))
 
     def test_gpu_reassignment_invalidates_setup_in_both_directions(self):
-        for source, target in (("default", "a100"), ("a100", "default")):
+        transitions = (
+            ("default", "a100"), ("a100", "default"),
+            ("default", "h100"), ("h100", "h200"),
+            ("h200", "b200"), ("b200", "default"),
+        )
+        for source, target in transitions:
             with patch.dict(os.environ, H3_GPU_PROFILE=source):
                 setup.record_setup_state(self.install)
                 self.assertTrue(setup.setup_is_current(self.install))

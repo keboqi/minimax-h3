@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+from h3_gpu import uses_pytorch_attention
+
 from .h3_image import h3_image_prompt_path
 
 
@@ -118,6 +120,7 @@ class RuntimeConfig:
             )
         )
         gallery_limit = max(1, int(env.get("GRADIO_GALLERY_LIMIT", "200")))
+        pytorch_attention = uses_pytorch_attention(env)
         return cls(
             script_dir,
             env.get("COMFY_URL", "http://127.0.0.1:8188").rstrip("/"),
@@ -128,8 +131,8 @@ class RuntimeConfig:
             Path(env.get("GRADIO_OUTPUT_DIR", str(comfy.parent / "gradio_outputs")))
             .expanduser()
             .resolve(),
-            env.get("SERVER_ATTENTION_BACKEND", "sol").lower(),
-            env.get("SERVER_DENSE_ATTENTION_BACKEND", "comfy-kitchen").lower(),
+            env.get("SERVER_ATTENTION_BACKEND", "sla" if pytorch_attention else "sol").lower(),
+            env.get("SERVER_DENSE_ATTENTION_BACKEND", "pytorch" if pytorch_attention else "comfy-kitchen").lower(),
             env.get("SERVER_MEMORY_PROFILE", "unknown").lower(),
             float(env.get("REQUEST_TIMEOUT", "60")),
             float(env.get("GENERATION_TIMEOUT", "10800")),

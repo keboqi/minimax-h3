@@ -242,7 +242,7 @@ def generate(
                 else "SLA" if prepared.effective_sla
                 else "Sage 2" if prepared.effective_sage
                 else "Sol-Attn" if prepared.effective_sol
-                else "Kitchen"
+                else ("PyTorch" if runtime.dense_attention_backend == "pytorch" else "Kitchen")
             ),
             fl2va_voice_reference_count=len(prepared.voice_refs),
             fl2va_voice_reference_mode="Hybrid/native" if prepared.voice_refs else None,
@@ -310,7 +310,7 @@ def generate(
                     f"zero-copy on ({request.sampling.sol_thresh_type}, τ={float(request.sampling.sol_tau):.1f}, "
                     f"{request.sampling.sol_exact_mode}, dense-tail-blocks={int(request.sampling.sol_dense_steps)})"
                     if prepared.effective_sol
-                    else "Comfy Kitchen"
+                    else ("PyTorch" if runtime.dense_attention_backend == "pytorch" else "Comfy Kitchen")
                 )
             )
         )

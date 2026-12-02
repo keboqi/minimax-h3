@@ -34,6 +34,7 @@ from h3_app.provenance import render_snapshot
 from h3_app.reference_metadata import describe_reference
 from h3_app.workflows.flux3 import flux3_sampling_defaults
 from h3_app.workflows.moss_image_prompt import is_layout_prompt
+from h3_gpu import supports_nvfp4
 
 from ..engines.controls import resolution_preset_values
 from ..engines.moss_image import moss_image_turbo_defaults, moss_image_turbo_size_steps
@@ -241,6 +242,13 @@ class ImagePageState(OwnerPageState):
                 else gpt_image_credentials().default_endpoints
             )
         _clamp_gpt_image_options(options)
+        if not supports_nvfp4():
+            flux3_model = options.get("flux3__model_choice")
+            if isinstance(flux3_model, str):
+                options["flux3__model_choice"] = {
+                    "NVFP4 (Blackwell)": "INT8 ConvRot (lower VRAM)",
+                    "Base NVFP4 (Blackwell)": "Base INT8 ConvRot",
+                }.get(flux3_model, flux3_model)
         for engine, provider in HOSTED_IMAGE_PROVIDERS.items():
             model, resolution = key_of(engine, "model_choice"), key_of(engine, "resolution")
             if resolution in options:

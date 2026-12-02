@@ -21,6 +21,7 @@ from fastapi import Body, FastAPI, File, Request, UploadFile
 from h3_app import catalog, media_review, take_review
 from h3_app.capabilities import engines_for_task
 from h3_app.config import RuntimeConfig
+from h3_gpu import attention_choices, normalize_attention_mode, supports_nvfp4, uses_pytorch_attention
 from h3_models import (
     H3_LATENT_UPSCALER_MODEL_CHOICES, H3_TEXT_ENCODER_CHOICES, LTX25_MODEL_CHOICES, SEEDVR2_MODEL_CHOICES,
 )
@@ -34,6 +35,12 @@ from h3_app.reference_metadata import describe_reference
 from h3_app.settings import DEFAULT_PRESET, PRESET_CHOICES, transition_modes
 from h3_app.storyboard import PROFILE_FIELDS
 from h3_app.storyboard.model import request_defaults
+from h3_gpu import (
+    attention_choices,
+    normalize_attention_mode,
+    supports_nvfp4,
+    uses_pytorch_attention,
+)
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
@@ -204,6 +211,18 @@ def _map_to(mapping: ReferenceMap) -> dict:
                           "engine_ordinal": b.engine_ordinal, "unresolved": b.unresolved} for b in mapping.bindings]}
 
 
+def _migrate_gpu_values(values: dict[str, Any]) -> None:
+    """Keep saved browser settings compatible when moving between GPU profiles."""
+    if not supports_nvfp4() and values.get("text_encoder") == "NVFP4 / AWQ":
+        values["text_encoder"] = "INT8 ConvRot"
+    attention = values.get("attention_mode")
+    if isinstance(attention, str):
+        attention = normalize_attention_mode(attention)
+        if uses_pytorch_attention() and attention not in attention_choices():
+            attention = "SLA"
+        values["attention_mode"] = attention
+
+
 class H3PageState(OwnerPageState):
     """Each owner's settings, prompt and media, saved as one JSON file."""
 
@@ -217,7 +236,19 @@ class H3PageState(OwnerPageState):
                     values[name] = coerce(name, value, defaults[name])
                 except H3Error:
                     continue
+        _migrate_gpu_values(values)
         values["result_format"] = "Video"
+        memory = saved.get("memory") or None
+        if isinstance(memory, dict) and isinstance(memory.get("modes"), dict):
+            modes = {}
+            for mode_name, snapshot in memory["modes"].items():
+                if isinstance(snapshot, dict):
+                    migrated = dict(snapshot)
+                    _migrate_gpu_values(migrated)
+                    modes[mode_name] = migrated
+                else:
+                    modes[mode_name] = snapshot
+            memory = {**memory, "modes": modes}
         writer = self.load_writer(owner, saved, writer_defaults())
         media = {name: path for name, path in (saved.get("media") or {}).items()
                  if name in MEDIA_FIELDS and path and Path(path).is_file()}
@@ -227,7 +258,7 @@ class H3PageState(OwnerPageState):
             {path: ctx for path, ctx in raw_context.items() if path in results and isinstance(ctx, dict)}
             if isinstance(raw_context, dict) else {}
         )
-        return {"values": values, "memory": saved.get("memory") or None, "writer": writer, "media": media,
+        return {"values": values, "memory": memory, "writer": writer, "media": media,
                 "prompt": str(saved.get("prompt") or ""), "references": saved.get("references") or {},
                 "results": results, "result_context": result_context,
                 "storyboard_edit": saved.get("storyboard_edit"),
@@ -555,7 +586,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 "turbo_variant": list(catalog.TURBO_SETTINGS),
                 "scheduler": ["simple", "beta", "normal"],
                 "auto_megapixels": list(catalog.AUTO_RESOLUTION_MEGAPIXEL_PRESETS),
-                "attention_mode": ["Sage 2", "Kitchen", "SLA", "Veda", "Sol-Attn", "Auto"],
+                "attention_mode": attention_choices(),
                 "sla_preset": list(catalog.SLA_PRESET_INPUTS),
                 "sol_thresh_type": ["diag", "exact"],
                 "sol_exact_mode": ["off", "exact_kv", "exact_kv_and_rows"],
@@ -589,7 +620,8 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                                   "fixed_scale": list(catalog.RECAVSR_OPTIONS),
                                   "ltx": [catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE],
                                   "regenerate": list(catalog.H3_REGENERATE_MODELS)},
-            "attention_locked": services.attention_backend != "sol",
+            "attention_locked": services.attention_backend not in {"sol", "sla"},
+            "uses_pytorch_attention": uses_pytorch_attention(),
             "input_kandinsky_models": list(catalog.INPUT_IMAGE_KANDINSKY_OPTIONS),
             "default_input_model": catalog.DEFAULT_INPUT_IMAGE_UPSCALE_MODEL,
         }

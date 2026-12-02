@@ -61,6 +61,15 @@ else
 fi
 export PYTHONPATH="$SCRIPT_DIR:${PYTHONPATH:-}"
 
+# Load repo .env into the standalone environment (excluding Modal-only tailscale_persistent)
+# without overriding variables already set in the shell.
+if [[ -f "$SCRIPT_DIR/h3_runtime.py" ]]; then
+  while IFS= read -r -d '' _dotenv_key && IFS= read -r -d '' _dotenv_val; do
+    export "$_dotenv_key=$_dotenv_val"
+  done < <("$PYTHON_BIN" "$SCRIPT_DIR/h3_runtime.py" --print-dotenv-env "$SCRIPT_DIR")
+  unset _dotenv_key _dotenv_val
+fi
+
 # Resolve before setup and the early model downloader import their defaults.
 H3_GPU_PROFILE="default"
 if [[ "$APP" == studio ]]; then
@@ -81,7 +90,7 @@ GRADIO_OUTPUT_DIR="$INSTALL_DIR/gradio_outputs"
 SERVER_ATTENTION_BACKEND="sol"
 SERVER_DENSE_ATTENTION_BACKEND="comfy-kitchen"
 COMFY_ATTENTION_ARGS=(--use-ck-attention)
-if [[ "$H3_GPU_PROFILE" == a100 ]]; then
+if [[ "$H3_GPU_PROFILE" != default ]]; then
   SERVER_ATTENTION_BACKEND="sla"
   SERVER_DENSE_ATTENTION_BACKEND="pytorch"
   COMFY_ATTENTION_ARGS=(--use-pytorch-cross-attention)

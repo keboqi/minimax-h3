@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from h3_gpu import attention_choices, is_a100
+from h3_gpu import attention_choices, uses_pytorch_attention
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
@@ -86,8 +86,8 @@ def build_performance_section(
             label="Attention",
             interactive=services.SERVER_ATTENTION_BACKEND in {"sol", "sla"},
             info=(
-                "A100 uses SLA sparse attention or PyTorch dense attention. Auto uses PyTorch."
-                if is_a100() else
+                "This GPU uses SLA sparse attention or PyTorch dense attention. Auto uses PyTorch."
+                if uses_pytorch_attention() else
                 f"Auto enables Sol-Attn for Reference mode or when estimated "
                 f"packed target tokens reach {services.AUTO_SOL_TOKEN_THRESHOLD:,}; "
                 "Sage 2 applies the pinned KJNodes model override. Kitchen "
@@ -122,7 +122,7 @@ def build_performance_section(
             )
 
         with gr.Row(
-            visible=defaults["attention_mode"] in {"Sol-Attn", "Auto"}
+            visible=not uses_pytorch_attention() and defaults["attention_mode"] in {"Sol-Attn", "Auto"}
         ) as sol_settings:
             sol_tau = gr.Slider(
                 0.5,
@@ -140,7 +140,7 @@ def build_performance_section(
         with gr.Accordion(
             "Sol-Attn quality controls",
             open=False,
-            visible=defaults["attention_mode"] in {"Sol-Attn", "Auto"},
+            visible=not uses_pytorch_attention() and defaults["attention_mode"] in {"Sol-Attn", "Auto"},
         ) as sol_quality_settings:
             sol_exact_mode = gr.Radio(
                 ["off", "exact_kv", "exact_kv_and_rows"],

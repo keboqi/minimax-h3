@@ -1,4 +1,4 @@
-"""A100 deployment defaults and graph routing without CUDA or downloads."""
+"""GPU deployment defaults and graph routing without CUDA or downloads."""
 import contextlib
 import ast
 import io
@@ -14,17 +14,18 @@ import h3_gpu
 
 
 class GpuProfileTests(unittest.TestCase):
-    def test_a100_driver_requires_cuda13_compatible_release(self):
-        for driver in ("580.65.06", "580.126.16", "590.10.1"):
-            with patch.object(subprocess, "check_output", return_value=driver):
-                h3_gpu.verify_a100_driver()
-        for driver in ("550.54.15", "580.64.00", "580.65.05"):
-            with patch.object(subprocess, "check_output", return_value=driver):
-                with self.assertRaisesRegex(SystemExit, 'driver 580'):
-                    h3_gpu.verify_a100_driver()
-        with patch.object(subprocess, "check_output", return_value=""):
-            with self.assertRaisesRegex(SystemExit, 'Cannot verify'):
-                h3_gpu.verify_a100_driver()
+    def test_datacenter_drivers_require_cuda13_compatible_release(self):
+        for profile in ("a100", "h100", "h200", "b200"):
+            for driver in ("580.65.06", "580.126.16", "590.10.1"):
+                with patch.object(subprocess, "check_output", return_value=driver):
+                    h3_gpu.verify_cuda13_driver(profile)
+            for driver in ("550.54.15", "580.64.00", "580.65.05"):
+                with patch.object(subprocess, "check_output", return_value=driver):
+                    with self.assertRaisesRegex(SystemExit, rf"{profile.upper()} needs NVIDIA driver 580"):
+                        h3_gpu.verify_cuda13_driver(profile)
+            with patch.object(subprocess, "check_output", return_value=""):
+                with self.assertRaisesRegex(SystemExit, rf"Cannot verify {profile.upper()}"):
+                    h3_gpu.verify_cuda13_driver(profile)
 
     def test_notebook_hardware_summary_recognizes_supported_single_gpu(self):
         from tests.test_colab_runtime import cell_source
@@ -32,26 +33,39 @@ class GpuProfileTests(unittest.TestCase):
         end = next(i for i, node in enumerate(tree.body)
                    if isinstance(node, ast.FunctionDef) and node.name == 'meminfo_bytes')
         tree.body = tree.body[:end]
-        for gpu, supported, a100 in (
-            ('NVIDIA A100-SXM4-80GB, 81920 MiB, 580.126.16', True, True),
-            ('NVIDIA A100 80GB PCIe, 81159 MiB, 580.126.16', True, True),
-            ('NVIDIA A100-SXM4-40GB, 40960 MiB, 580.126.16', False, False),
-            ('NVIDIA RTX PRO 6000, 97887 MiB, 580.126.16', True, False),
-            ('NVIDIA A100, unknown, 580.126.16', False, False),
-            ('NVIDIA A100, 81920 MiB, 580\nNVIDIA A100, 81920 MiB, 580', False, False),
-            ('', False, False),
+        for gpu, supported, a100, datacenter in (
+            ('NVIDIA A100-SXM4-80GB, 81920 MiB, 580.126.16', True, True, ''),
+            ('NVIDIA A100 80GB PCIe, 81159 MiB, 580.126.16', True, True, ''),
+            ('NVIDIA A100-SXM4-40GB, 40960 MiB, 580.126.16', False, False, ''),
+            ('NVIDIA RTX PRO 6000, 97887 MiB, 580.126.16', True, False, ''),
+            ('NVIDIA H100 80GB HBM3, 81559 MiB, 580.126.16', True, False, 'H100'),
+            ('NVIDIA H200 NVL, 143771 MiB, 580.126.16', True, False, 'H200'),
+            ('NVIDIA B200, 183359 MiB, 580.126.16', True, False, 'B200'),
+            ('NVIDIA GH200, 97887 MiB, 580.126.16', False, False, ''),
+            ('NVIDIA GB200, 192000 MiB, 580.126.16', False, False, ''),
+            ('NVIDIA A100, unknown, 580.126.16', False, False, ''),
+            ('NVIDIA A100, 81920 MiB, 580\nNVIDIA A100, 81920 MiB, 580', False, False, ''),
+            ('', False, False, ''),
         ):
             namespace = {}
             with patch.object(subprocess, 'check_output', return_value=gpu), contextlib.redirect_stdout(io.StringIO()):
                 exec(compile(tree, '<hardware cell>', 'exec'), namespace)
             self.assertEqual(namespace['COLAB_STUDIO_SUPPORTED'], supported, gpu)
             self.assertEqual(namespace['COLAB_A100'], a100, gpu)
+            self.assertEqual(namespace['COLAB_DATACENTER_GPU'], datacenter, gpu)
 
     def test_detection_handles_missing_or_multiple_gpus(self):
         for output, expected in (
             ("NVIDIA A100-SXM4-80GB\n", "a100"),
+            ("NVIDIA H100 80GB HBM3\n", "h100"),
+            ("NVIDIA H100 NVL\n", "h100"),
+            ("NVIDIA H200\n", "h200"),
+            ("NVIDIA B200\n", "b200"),
+            ("NVIDIA GH200 480GB\n", "default"),
+            ("NVIDIA GB200\n", "default"),
             ("NVIDIA RTX PRO 6000 Blackwell\n", "default"),
             ("NVIDIA A100\nNVIDIA A100\n", "default"),
+            ("NVIDIA H100\nNVIDIA H100\n", "default"),
         ):
             with patch.object(subprocess, "check_output", return_value=output):
                 self.assertEqual(h3_gpu.detect_profile(), expected)
@@ -61,30 +75,39 @@ class GpuProfileTests(unittest.TestCase):
     def test_colab_detection_rejects_small_unknown_missing_and_multiple_gpus(self):
         for gpu in ("", "NVIDIA T4, 15360", "NVIDIA A100-SXM4-40GB, 40960",
                     "NVIDIA A100, unknown", "NVIDIA RTX A1000, 81920",
-                    "NVIDIA A100, 81920\nNVIDIA A100, 81920"):
+                    "NVIDIA GH200, 97887", "NVIDIA GB200, 192000",
+                    "NVIDIA A100, 81920\nNVIDIA A100, 81920",
+                    "NVIDIA H100 80GB HBM3, 81559\nNVIDIA H100 80GB HBM3, 81559"):
             with patch.object(subprocess, "check_output", return_value=gpu):
                 with self.assertRaisesRegex(ValueError, 'Studio needs'):
                     h3_gpu.detect_profile(colab=True)
         for gpu, profile in (("NVIDIA A100-SXM4-80GB, 81920", "a100"),
                              ("NVIDIA A100 80GB PCIe, 81159", "a100"),
+                             ("NVIDIA H100 80GB HBM3, 81559", "h100"),
+                             ("NVIDIA H100 PCIe, 81559", "h100"),
+                             ("NVIDIA H200 NVL, 143771", "h200"),
+                             ("NVIDIA B200, 183359", "b200"),
                              ("NVIDIA RTX PRO 6000, 97887", "default")):
             with patch.object(subprocess, "check_output", return_value=gpu):
                 self.assertEqual(h3_gpu.detect_profile(colab=True), profile)
 
-    def test_a100_attention_aliases_resolve_before_generation(self):
+    def test_datacenter_attention_aliases_resolve_and_deactivate_sol_controls(self):
         from h3_app.settings import GenerationRequest, SamplingSettings, resolve_settings
-        with patch.dict(os.environ, H3_GPU_PROFILE="a100"):
-            for mode, expected in (("sla", "SLA"), (" sparse-linear ", "SLA"),
-                                   ("Auto", "Auto"), ("dense", "PyTorch"),
-                                   ("Kitchen", "PyTorch"), ("pytorch", "PyTorch")):
-                plan = resolve_settings(GenerationRequest(sampling=SamplingSettings(attention_mode=mode)))
-                self.assertFalse(plan.issues, plan.issues)
-                self.assertEqual(plan.effective.sampling.attention_mode, expected)
-            for mode in ("Sol-Attn", "sage2", "Veda"):
-                plan = resolve_settings(GenerationRequest(sampling=SamplingSettings(attention_mode=mode)))
-                self.assertTrue(any('A100 supports' in issue for issue in plan.issues))
+        sol_fields = {"sol_tau", "sol_thresh_type", "sol_exact_mode", "sol_dense_steps"}
+        for profile in ("a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile):
+                for mode, expected in (("sla", "SLA"), (" sparse-linear ", "SLA"),
+                                       ("Auto", "Auto"), ("dense", "PyTorch"),
+                                       ("Kitchen", "PyTorch"), ("pytorch", "PyTorch")):
+                    plan = resolve_settings(GenerationRequest(sampling=SamplingSettings(attention_mode=mode)))
+                    self.assertFalse(plan.issues, (profile, mode, plan.issues))
+                    self.assertEqual(plan.effective.sampling.attention_mode, expected)
+                    self.assertTrue(sol_fields.issubset(plan.inactive))
+                for mode in ("Sol-Attn", "sage2", "Veda"):
+                    plan = resolve_settings(GenerationRequest(sampling=SamplingSettings(attention_mode=mode)))
+                    self.assertTrue(any(f"{profile.upper()} supports" in issue for issue in plan.issues))
 
-    def test_defaults_and_preloads_in_fresh_process_for_both_profiles(self):
+    def test_defaults_and_preloads_in_fresh_process_for_each_profile(self):
         code = """
 import json
 from types import SimpleNamespace
@@ -104,7 +127,7 @@ print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['
     drama_prefill=ServerSettings.from_environment(runtime).prefill_cuda_graph,
     preload=PRELOAD_MODEL_KEYS, prepare=h3_model_keys(), attention=attention_choices())))
 """
-        for profile in ("default", "a100"):
+        for profile in ("default", "a100", "h100", "h200", "b200"):
             env = dict(os.environ, H3_GPU_PROFILE=profile)
             env.pop("H3_DRAMA3_SGLANG_CHECKPOINT", None)
             env.pop("H3_DRAMA3_SGLANG_PREFILL_GRAPH", None)
@@ -112,47 +135,52 @@ print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['
                                     capture_output=True, text=True)
             data = json.loads(result.stdout)
             a100 = profile == "a100"
-            encoder = "INT8 ConvRot" if a100 else "NVFP4 / AWQ"
+            use_int8 = profile in {"a100", "h100", "h200"}
+            offload = profile in {"a100", "h100"}
+            encoder = "INT8 ConvRot" if use_int8 else "NVFP4 / AWQ"
             self.assertEqual(data['encoder'], "INT8 ConvRot")
             self.assertEqual(data['preset'], encoder)
-            self.assertEqual(data['offload'], a100)
-            self.assertEqual(data['preset_offload'], a100)
-            self.assertEqual(data['flux'], "INT8 ConvRot (lower VRAM)" if a100 else "NVFP4 (Blackwell)")
+            self.assertEqual(data['offload'], offload)
+            self.assertEqual(data['preset_offload'], offload)
+            self.assertEqual(data['flux'], "INT8 ConvRot (lower VRAM)" if use_int8 else "NVFP4 (Blackwell)")
             self.assertEqual(data['drama'], "int4" if a100 else "fp8")
             self.assertEqual(data['drama_prefill'], "disabled" if a100 else "breakable")
             for keys in (data['preload'], data['prepare']):
                 self.assertIn("text_encoder_int8", keys)
                 self.assertNotIn("text_encoder", keys)
-            if a100:
+            if profile != 'default':
                 self.assertEqual(data['attention'], ["PyTorch", "SLA", "Auto"])
 
-    def test_a100_skips_blackwell_wheel_and_blocks_nemotron(self):
+    def test_datacenter_profiles_skip_sm120_wheel_and_gate_nemotron(self):
         import setup_h3
         from h3_app.dubbing import nemotron
-        with patch.dict(os.environ, H3_GPU_PROFILE="a100"), patch.object(setup_h3, "run") as run:
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertFalse(setup_h3.ensure_sageattention(Path("unused")))
-            run.assert_not_called()
-            self.assertFalse(nemotron.supported())
+        for profile in ("a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile), patch.object(setup_h3, "run") as run:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertFalse(setup_h3.ensure_sageattention(Path("unused")))
+                run.assert_not_called()
+                with patch.object(nemotron.os, 'name', 'posix'):
+                    self.assertEqual(nemotron.supported(), profile == 'b200')
 
-    def test_a100_auto_never_selects_sol_and_sla_uses_pytorch_dense(self):
+    def test_datacenter_auto_never_selects_sol_and_sla_uses_pytorch_dense(self):
         from h3_app import catalog, policy
         from h3_app.workflows import h3
         from h3_app.errors import H3Error
         from tests.workflow_cases import H3_DEFAULTS, AVAILABLE_NODES
-        with patch.dict(os.environ, H3_GPU_PROFILE="a100"):
-            selected, _, _ = policy.resolve_sol_policy(
-                "Auto", "Reference media", 1376, 768, 10, None, None)
-            self.assertFalse(selected)
-            graph = h3.build_fl2va_graph(**dict(H3_DEFAULTS, use_sla=True, available_nodes=AVAILABLE_NODES))
-            sla = [node for node in graph.values() if node['class_type'] == catalog.SLA_ATTENTION_NODE]
-            self.assertTrue(sla)
-            self.assertTrue(all(node['inputs']['dense_backend'] == 'pytorch' for node in sla))
-            for backend in ('use_sol', 'use_sage', 'use_veda'):
-                with self.assertRaisesRegex(H3Error, 'A100 supports'):
-                    h3.build_fl2va_graph(**dict(H3_DEFAULTS, **{backend: True}, available_nodes=AVAILABLE_NODES))
+        for profile in ("a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile):
+                selected, _, _ = policy.resolve_sol_policy(
+                    "Auto", "Reference media", 1376, 768, 10, None, None)
+                self.assertFalse(selected)
+                graph = h3.build_fl2va_graph(**dict(H3_DEFAULTS, use_sla=True, available_nodes=AVAILABLE_NODES))
+                sla = [node for node in graph.values() if node['class_type'] == catalog.SLA_ATTENTION_NODE]
+                self.assertTrue(sla)
+                self.assertTrue(all(node['inputs']['dense_backend'] == 'pytorch' for node in sla))
+                for backend in ('use_sol', 'use_sage', 'use_veda'):
+                    with self.assertRaisesRegex(H3Error, f"{profile.upper()} supports"):
+                        h3.build_fl2va_graph(**dict(H3_DEFAULTS, **{backend: True}, available_nodes=AVAILABLE_NODES))
 
-    def test_a100_restores_blackwell_preferences_to_compatible_choices(self):
+    def test_datacenter_restores_blackwell_preferences_to_compatible_choices(self):
         from types import SimpleNamespace
         from h3_ui.persistence import restore_preferences
         choices = {
@@ -164,15 +192,138 @@ print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['
                       for key, values in choices.items()}
         saved = {'h3.text_encoder': 'NVFP4 / AWQ', 'h3.attention_mode': 'Sol-Attn',
                  'flux3.model': 'NVFP4 (Blackwell)'}
-        with patch.dict(os.environ, H3_GPU_PROFILE='a100'):
-            restored, _ = restore_preferences(saved, components)
-        self.assertEqual(restored['h3.text_encoder'], 'INT8 ConvRot')
-        self.assertEqual(restored['h3.attention_mode'], 'SLA')
-        self.assertEqual(restored['flux3.model'], 'INT8 ConvRot (lower VRAM)')
+        for profile in ("a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile):
+                restored, _ = restore_preferences(saved, components)
+            self.assertEqual(restored['h3.attention_mode'], 'SLA')
+            self.assertEqual(restored['h3.text_encoder'], 'NVFP4 / AWQ' if profile == 'b200' else 'INT8 ConvRot')
+            self.assertEqual(restored['flux3.model'], 'NVFP4 (Blackwell)' if profile == 'b200' else 'INT8 ConvRot (lower VRAM)')
         with patch.dict(os.environ, H3_GPU_PROFILE='a100'):
             for invalid in ([], {}, ['Sol-Attn']):
                 restored, _ = restore_preferences({key: invalid for key in choices}, components)
                 self.assertEqual(restored, {key: component.value for key, component in components.items()})
+
+    def test_runtime_config_defaults_follow_gpu_profile(self):
+        from h3_app.config import RuntimeConfig
+        root = Path.cwd()
+        for profile in ("default", "a100", "h100", "h200", "b200"):
+            cfg = RuntimeConfig.from_environment(root, {"H3_GPU_PROFILE": profile})
+            if profile == "default":
+                self.assertEqual(cfg.attention_backend, "sol")
+                self.assertEqual(cfg.dense_attention_backend, "comfy-kitchen")
+            else:
+                self.assertEqual(cfg.attention_backend, "sla")
+                self.assertEqual(cfg.dense_attention_backend, "pytorch")
+
+    def test_drama3_sglang_fp8_allowed_on_hopper_and_blackwell_only(self):
+        from h3_app.drama3.serving import config as drama3_config
+        from h3_app.errors import H3Error
+        fp8 = drama3_config.Drama3GlobalSettings(backend=drama3_config.BACKEND_SGLANG, sglang_checkpoint="fp8")
+        for profile in ("default", "a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile):
+                choices = [value for _label, value in drama3_config.sglang_model_choices()]
+                if profile == "a100":
+                    self.assertNotIn("fp8", choices)
+                    with self.assertRaisesRegex(H3Error, "SM89\\+"):
+                        drama3_config.validate_drama3_settings(fp8)
+                else:
+                    self.assertIn("fp8", choices)
+                    self.assertEqual(drama3_config.validate_drama3_settings(fp8).sglang_checkpoint, "fp8")
+
+    def test_h3_page_boot_and_saved_state_migration_across_profiles(self):
+        from tempfile import TemporaryDirectory
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from h3_app.jobs import JOBS
+        from h3_app.settings import GenerationRequest, resolve_settings
+        from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+        from h3_ui.h3 import page as h3_page
+
+        for profile in ("default", "a100", "h100", "h200", "b200"):
+            backend = "sol" if profile == "default" else "sla"
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
+                root = Path(directory)
+                store = WorkspaceStore(root / "state")
+                services = h3_page.H3PageServices(
+                    root=lambda r=root: r / "pages",
+                    resolve=lambda values: resolve_settings(GenerationRequest.from_values(values)),
+                    describe=lambda values: "",
+                    enhance=lambda *a, **k: ("", ""),
+                    attention_backend=backend,
+                )
+                app = FastAPI()
+                install_owner_cookie(app, store)
+                pages = h3_page.install_h3_page(app, services)
+                with patch.object(JOBS, "store", store):
+                    client = TestClient(app)
+                    response = client.get(f"{h3_page.API}/boot")
+                    self.assertEqual(response.status_code, 200, response.text)
+                    boot = response.json()
+                self.assertEqual(boot["choices"]["attention_mode"], h3_gpu.attention_choices(), profile)
+                self.assertFalse(boot["attention_locked"], profile)
+                self.assertEqual(boot["uses_pytorch_attention"], profile != "default", profile)
+                # Simulate saved RTX PRO 6000 settings loaded on this GPU profile.
+                owner = "owner"
+                saved = {
+                    "values": {
+                        "attention_mode": "Sol-Attn",
+                        "text_encoder": "NVFP4 / AWQ",
+                    },
+                    "memory": {
+                        "active": "Turbo",
+                        "modes": {
+                            "Normal": {"attention_mode": "Kitchen", "text_encoder": "NVFP4 / AWQ"},
+                            "Turbo": {"attention_mode": "Sage 2", "text_encoder": "NVFP4 / AWQ"},
+                        },
+                    },
+                }
+                pages.write_saved(owner, saved)
+                loaded = pages.load(owner)
+                expected_encoder = "NVFP4 / AWQ" if profile in {"default", "b200"} else "INT8 ConvRot"
+                self.assertEqual(loaded["values"]["text_encoder"], expected_encoder, profile)
+                self.assertEqual(
+                    loaded["values"]["attention_mode"],
+                    "Sol-Attn" if profile == "default" else "SLA",
+                    profile,
+                )
+                self.assertEqual(
+                    loaded["memory"]["modes"]["Normal"]["attention_mode"],
+                    "Kitchen" if profile == "default" else "PyTorch",
+                    profile,
+                )
+                self.assertEqual(
+                    loaded["memory"]["modes"]["Turbo"]["attention_mode"],
+                    "Sage 2" if profile == "default" else "SLA",
+                    profile,
+                )
+                self.assertEqual(loaded["memory"]["modes"]["Turbo"]["text_encoder"], expected_encoder, profile)
+
+    def test_image_page_migrates_flux3_nvfp4_on_non_blackwell_profiles(self):
+        from tempfile import TemporaryDirectory
+        from h3_models import FLUX3_MODEL_CHOICES
+        from h3_ui.image.page import ImagePageServices, ImagePageState
+        from h3_ui.page_fields import FieldSpec
+
+        field = FieldSpec(
+            kind="choice", label="Image model",
+            default="NVFP4 (Blackwell)", choices=tuple((k, k) for k in FLUX3_MODEL_CHOICES),
+        )
+        for profile in ("default", "a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
+                root = Path(directory)
+                state = ImagePageState(ImagePageServices(
+                    root=lambda: root, fields={"flux3__model_choice": field},
+                    job_fields=("flux3__model_choice",), presets={}, suggest=lambda *a, **k: ("", ""),
+                    engines=("flux3",),
+                ))
+                for saved_model, non_blackwell in (
+                    ("NVFP4 (Blackwell)", "INT8 ConvRot (lower VRAM)"),
+                    ("Base NVFP4 (Blackwell)", "Base INT8 ConvRot"),
+                ):
+                    state.write_saved("owner", {"options": {"flux3__model_choice": saved_model}})
+                    loaded = state.load("owner")
+                    expected = saved_model if profile in {"default", "b200"} else non_blackwell
+                    self.assertEqual(loaded["options"]["flux3__model_choice"], expected, (profile, saved_model))
 
 
 if __name__ == '__main__':

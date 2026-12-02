@@ -3,14 +3,78 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import sysconfig
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+
+UV_INSTALLER_URL = "https://astral.sh/uv/install.sh"
+UV_INSTALLER_USER_AGENT = "MiniMax-H3-Setup"
+DOTENV_EXCLUDED_KEYS = frozenset({"TAILSCALE_PERSISTENT"})
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _strip_dotenv_quotes(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] in ("'", '"'):
+        quote = value[0]
+        end = value.find(quote, 1)
+        if end != -1:
+            tail = value[end + 1 :].strip()
+            if not tail or tail.startswith("#"):
+                return value[1:end].strip()
+    for sep in (" #", "\t#"):
+        if sep in value:
+            value = value.split(sep, 1)[0].rstrip()
+    return value
+
+
+def load_standalone_dotenv(
+    repo_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    dotenv_path: Path | None = None,
+) -> dict[str, str]:
+    """Return .env entries to export for standalone launches, excluding Modal-only keys."""
+    source = os.environ if env is None else env
+    if dotenv_path is not None:
+        path = Path(dotenv_path)
+    else:
+        configured = str(source.get("H3_DOTENV_PATH") or "").strip()
+        path = Path(configured).expanduser() if configured else Path(repo_root) / ".env"
+    try:
+        if not path.is_file():
+            return {}
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+
+    entries: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not _ENV_KEY_RE.match(key):
+            continue
+        normalized = key.upper()
+        if normalized in DOTENV_EXCLUDED_KEYS:
+            continue
+        if normalized in source or key in source:
+            continue
+        entries[normalized] = _strip_dotenv_quotes(value)
+    return entries
 
 
 def python_version(executable: Path) -> str | None:
@@ -51,7 +115,12 @@ def ensure_uv(install_dir: Path) -> str:
             print("[h3-run] Installing uv into the local bootstrap cache", file=sys.stderr)
             with TemporaryDirectory(dir=bootstrap) as directory:
                 installer = Path(directory) / "install.sh"
-                with urlopen("https://astral.sh/uv/install.sh", timeout=60) as response:
+                # releases.astral.sh rejects urllib's default Python-urllib User-Agent with 403.
+                request = Request(
+                    UV_INSTALLER_URL,
+                    headers={"User-Agent": UV_INSTALLER_USER_AGENT},
+                )
+                with urlopen(request, timeout=60) as response:
                     with installer.open("wb") as output:
                         shutil.copyfileobj(response, output)
                 run("sh", installer, env={**os.environ, "UV_UNMANAGED_INSTALL": str(cached_uv.parent)})
@@ -89,8 +158,15 @@ def ensure_python312(install_dir: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--install-dir", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--install-dir")
+    mode.add_argument("--print-dotenv-env")
     args = parser.parse_args()
+    if args.print_dotenv_env:
+        entries = load_standalone_dotenv(Path(args.print_dotenv_env).expanduser().resolve())
+        for key, value in entries.items():
+            sys.stdout.buffer.write(key.encode("utf-8") + b"\0" + value.encode("utf-8") + b"\0")
+        return
     try:
         python = ensure_python312(Path(args.install_dir).expanduser().resolve())
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:

@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from h3_gpu import is_a100, normalize_attention_mode
+from h3_gpu import uses_pytorch_attention, normalize_attention_mode
 
 from h3_app.catalog import (
     AUTO_RESOLUTION_MEGAPIXEL_PRESETS,
@@ -540,7 +540,7 @@ def resolve_sol_policy(
         return (False, tokens, "forced Veda")
     if requested == "sla":
         return (False, tokens, "forced SLA")
-    if attention_backend != "sol" or is_a100():
+    if attention_backend != "sol" or uses_pytorch_attention():
         return (False, tokens, "Sol backend unavailable")
     if requested == "sol-attn":
         return (True, tokens, "forced Sol-Attn")

@@ -97,7 +97,10 @@ UI_PORT = 7860
 
 APP = os.getenv("H3_MODAL_APP_NAME", "minimax-h3")
 VOL = os.getenv("H3_MODAL_VOLUME", "minimax-h3-data")
-GPU = "RTX-PRO-6000"
+GPU = os.getenv("H3_MODAL_GPU", "RTX-PRO-6000").strip().upper()
+GPU_PROFILES = {"RTX-PRO-6000": "default", "A100-80GB": "a100", "H100": "h100", "H200": "h200", "B200": "b200"}
+if GPU not in GPU_PROFILES:
+    raise ValueError(f"H3_MODAL_GPU must be one of {', '.join(GPU_PROFILES)}")
 MIN_CONTAINERS = int(os.getenv("H3_MODAL_MIN_CONTAINERS", "0"))
 SCALEDOWN_WINDOW = int(
     os.getenv("H3_MODAL_SCALEDOWN_WINDOW", "300")
@@ -557,44 +560,52 @@ def build(revision: str) -> None:
             f"{_torch.__version__}; expected {TORCH_VERSION}+cu130"
         )
 
-    print(
-        f"[modal-h3] Installing prebuilt SageAttention wheel: "
-        f"{SAGE_WHEEL_NAME}",
-        flush=True,
-    )
-    _run(
-        "uv",
-        "pip",
-        "install",
-        "--system",
-        "--upgrade",
-        "--force-reinstall",
-        "--no-deps",
-        SAGE_WHEEL_URL,
-    )
-    sage_import = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sageattention; "
-                "print(getattr(sageattention, '__version__', 'unknown')); "
-                "print(sageattention.__file__)"
-            ),
-        ],
-        text=True,
-        capture_output=True,
-    )
-    if sage_import.returncode != 0:
-        raise RuntimeError(
-            "Prebuilt SageAttention wheel failed fresh-process import: "
-            + (sage_import.stderr or sage_import.stdout).strip()
+    gpu_profile = os.environ.get("H3_GPU_PROFILE", "default")
+    if gpu_profile == "default":
+        print(
+            f"[modal-h3] Installing prebuilt SageAttention wheel: "
+            f"{SAGE_WHEEL_NAME}",
+            flush=True,
         )
-    print(
-        "[modal-h3] SageAttention fresh-import OK: "
-        + sage_import.stdout.strip().replace("\\n", " | "),
-        flush=True,
-    )
+        _run(
+            "uv",
+            "pip",
+            "install",
+            "--system",
+            "--upgrade",
+            "--force-reinstall",
+            "--no-deps",
+            SAGE_WHEEL_URL,
+        )
+        sage_import = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sageattention; "
+                    "print(getattr(sageattention, '__version__', 'unknown')); "
+                    "print(sageattention.__file__)"
+                ),
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if sage_import.returncode != 0:
+            raise RuntimeError(
+                "Prebuilt SageAttention wheel failed fresh-process import: "
+                + (sage_import.stderr or sage_import.stdout).strip()
+            )
+        print(
+            "[modal-h3] SageAttention fresh-import OK: "
+            + sage_import.stdout.strip().replace("\\n", " | "),
+            flush=True,
+        )
+    else:
+        print(
+            f"[modal-h3] {gpu_profile.upper()}: using PyTorch dense attention; "
+            "skipping SM120 SageAttention wheel",
+            flush=True,
+        )
 
     custom_requirements = [
         kandinsky_vsr_dir / "requirements.txt",
@@ -848,7 +859,7 @@ if IS_LOCAL:
             copy=True,
         )
 
-image = image.run_function(
+image = image.env({"H3_MODAL_GPU": GPU, "H3_GPU_PROFILE": GPU_PROFILES[GPU]}).run_function(
     build,
     timeout=7200,
     kwargs={"revision": REVISION},
@@ -1030,6 +1041,7 @@ def prepare_runtime_models() -> None:
 
 def service_env() -> dict[str, str]:
     env = os.environ.copy()
+    pytorch_attention = env.get("H3_GPU_PROFILE", "default") != "default"
     env.update(
         {
             "COMFY_DIR": COMFY.as_posix(),
@@ -1053,8 +1065,8 @@ def service_env() -> dict[str, str]:
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,
-            "SERVER_ATTENTION_BACKEND": "sol",
-            "SERVER_DENSE_ATTENTION_BACKEND": "comfy-kitchen",
+            "SERVER_ATTENTION_BACKEND": "sla" if pytorch_attention else "sol",
+            "SERVER_DENSE_ATTENTION_BACKEND": "pytorch" if pytorch_attention else "comfy-kitchen",
             # Modal already provides the public endpoint.
             "ENABLE_CLOUDFLARE_TUNNEL": "false",
             "GRADIO_SHARE": "false",
@@ -1195,7 +1207,7 @@ def start_comfy() -> subprocess.Popen:
         str(COMFY_PORT),
         "--fast",
         "fp16_accumulation",
-        "--use-ck-attention",
+        "--use-pytorch-cross-attention" if env.get("SERVER_DENSE_ATTENTION_BACKEND") == "pytorch" else "--use-ck-attention",
         # ComfyUI's default RAM-pressure cache keeps every node result until free RAM
         # runs low. Inside a Modal container it measures the whole host's RAM, so the
         # decoded frames and latents of every render pile up (hundreds of GiB over a
@@ -1203,7 +1215,16 @@ def start_comfy() -> subprocess.Popen:
         # prompt's results, which is all the unchanged-node reuse between renders needs.
         "--cache-classic",
     ]
-    print("[modal-h3] Dense/fallback attention: Comfy Kitchen", flush=True)
+    dense_label = (
+        "PyTorch"
+        if env.get("SERVER_DENSE_ATTENTION_BACKEND") == "pytorch"
+        else "Comfy Kitchen"
+    )
+    print(
+        f"[modal-h3] GPU profile: {env.get('H3_GPU_PROFILE', 'default')}; "
+        f"dense/fallback attention: {dense_label}",
+        flush=True,
+    )
     comfy_args += ["--enable-cors-header", "*"]
 
     print("[modal-h3] Launching ComfyUI", flush=True)

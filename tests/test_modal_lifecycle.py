@@ -48,6 +48,59 @@ class ModalImageSetupTests(unittest.TestCase):
             marker = (ns[f"{prefix}_VENV"] / ns[f"{prefix}_READY_MARKER"]).as_posix()
             self.assertIn(f"echo {ns[f'{fingerprint}_fingerprint']()} > {marker}", self.commands)
 
+    def test_modal_gpu_profile_mapping_and_validation(self):
+        import os
+        from unittest.mock import patch
+
+        path = Path(__file__).resolve().parents[1] / "modal_h3.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        expected = {
+            "RTX-PRO-6000": "default",
+            "A100-80GB": "a100",
+            "H100": "h100",
+            "H200": "h200",
+            "B200": "b200",
+        }
+        self.assertEqual(self.namespace["GPU_PROFILES"], expected)
+        for gpu_arg, expected_profile in (
+            ("rtx-pro-6000", "default"),
+            ("a100-80gb", "a100"),
+            ("h100", "h100"),
+            ("h200", "h200"),
+            ("b200", "b200"),
+        ):
+            image = Mock()
+            for method in ("entrypoint", "apt_install", "uv_pip_install", "run_commands", "env",
+                           "add_local_file", "add_local_dir", "run_function"):
+                getattr(image, method).return_value = image
+            ns = {"__file__": str(path), "modal": SimpleNamespace(
+                is_local=lambda: True, Image=SimpleNamespace(from_registry=lambda *a, **k: image))}
+            body = []
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(
+                        getattr(target, "id", None) == "volume" for target in node.targets):
+                    break
+                if isinstance(node, ast.Import) and any(alias.name == "modal" for alias in node.names):
+                    continue
+                body.append(node)
+            with patch.dict(os.environ, {"H3_MODAL_GPU": gpu_arg}, clear=False):
+                exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), ns)
+            self.assertEqual(ns["GPU"], gpu_arg.upper())
+            env_calls = [call.args[0] for call in image.env.call_args_list if call.args]
+            self.assertIn({"H3_MODAL_GPU": gpu_arg.upper(), "H3_GPU_PROFILE": expected_profile}, env_calls)
+
+        with patch.dict(os.environ, {"H3_MODAL_GPU": "T4"}, clear=False):
+            ns = {"__file__": str(path), "modal": SimpleNamespace(is_local=lambda: True)}
+            header = []
+            for node in tree.body:
+                if isinstance(node, ast.Import) and any(alias.name == "modal" for alias in node.names):
+                    continue
+                header.append(node)
+                if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
+                    break
+            with self.assertRaisesRegex(ValueError, "H3_MODAL_GPU must be one of"):
+                exec(compile(ast.Module(body=header, type_ignores=[]), str(path), "exec"), ns)
+
 
 class ModalLifecycleTests(unittest.TestCase):
     def setUp(self):
@@ -301,6 +354,68 @@ class ModalLifecycleTests(unittest.TestCase):
             port=7860,
             script_dir=Path(PurePosixPath("/opt/h3")),
         )
+
+    def test_start_comfy_attention_flag_and_log_follow_dense_backend(self):
+        for profile, dense, expected_flag, expected_label in (
+            ("default", "comfy-kitchen", "--use-ck-attention", "Comfy Kitchen"),
+            ("a100", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+            ("h100", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+            ("h200", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+            ("b200", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+        ):
+            self.calls.reset_mock()
+            self.calls.launch.side_effect = [self.comfy]
+            self.env["print"].reset_mock()
+            self.env["service_env"].return_value = {
+                "H3_GPU_PROFILE": profile,
+                "SERVER_DENSE_ATTENTION_BACKEND": dense,
+            }
+            self.env["start_comfy"]()
+            cmd = self.calls.launch.call_args.args[0]
+            self.assertIn(expected_flag, cmd, profile)
+            logged = "\n".join(str(call.args[0]) for call in self.env["print"].call_args_list if call.args)
+            self.assertIn(f"GPU profile: {profile}; dense/fallback attention: {expected_label}", logged)
+
+    def test_service_env_sets_attention_backends_per_gpu_profile(self):
+        import os
+        from unittest.mock import patch
+
+        path = Path(__file__).resolve().parents[1] / "modal_h3.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "service_env")
+        ns = {
+            "os": os,
+            "COMFY": PurePosixPath("/opt/h3/ComfyUI"),
+            "COMFY_PORT": 8188,
+            "CONFIG": PurePosixPath("/data/h3_models.json"),
+            "OUTPUT": PurePosixPath("/data/output"),
+            "DATA": PurePosixPath("/data"),
+            "MODELS": PurePosixPath("/data/models"),
+            "VOL": "minimax-h3-data",
+            "DRAMA3_SGLANG_VENV": PurePosixPath("/opt/h3/drama3-sglang-venv"),
+            "DRAMA3_SGLANG_DATA": PurePosixPath("/data/drama3-serving"),
+            "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
+            "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
+            "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/moss-python-venv"),
+            "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
+            "KANDINSKY_IMAGESR_VENV": PurePosixPath("/opt/h3/kandinsky-imagesr-venv"),
+            "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
+            "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
+            "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
+            "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/breeze-omni-venv"),
+            "BREEZE_OMNI_DATA": PurePosixPath("/data/breeze-serving"),
+            "GPT_IMAGE_SECRET_ENVS": (),
+        }
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
+        for profile in ("default", "a100", "h100", "h200", "b200"):
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
+                env = ns["service_env"]()
+            if profile == "default":
+                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sol")
+                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "comfy-kitchen")
+            else:
+                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla")
+                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch")
 
 
 if __name__ == "__main__":

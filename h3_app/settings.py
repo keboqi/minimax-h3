@@ -9,7 +9,12 @@ import math
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping
 
-from h3_gpu import default_text_encoder, is_a100, validate_attention_mode
+from h3_gpu import (
+    default_stage_model_offload,
+    default_text_encoder,
+    uses_pytorch_attention,
+    validate_attention_mode,
+)
 from h3_models import is_baked_turbo_profile
 
 from .resources import resolve_decoders
@@ -67,7 +72,7 @@ class SamplingSettings:
     sla_preset: str = "Balanced"
     latent_upscale_refine_steps: int = 2
     text_encoder: str = "INT8 ConvRot"
-    stage_model_offload: bool = is_a100()
+    stage_model_offload: bool = default_stage_model_offload()
     encoder_small_input: bool = False
 
 
@@ -440,7 +445,7 @@ def resolve_settings(
         finishing = replace(finishing, face_refine_strength=FinishingSettings.face_refine_strength)
     if generation_mode != "Turbo":
         inactive.add("turbo_variant")
-    if sampling.attention_mode not in {"Sol-Attn", "Auto"}:
+    if sampling.attention_mode not in {"Sol-Attn", "Auto"} or uses_pytorch_attention():
         inactive.update(
             {"sol_tau", "sol_thresh_type", "sol_exact_mode", "sol_dense_steps"}
         )

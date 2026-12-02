@@ -233,13 +233,24 @@ class ColabLauncherTests(unittest.TestCase):
                                           env=dict(env, TEST_GPU=gpu, H3_DRAMA3_SGLANG_CHECKPOINT="fp8"),
                                           capture_output=True, text=True, check=True)
                 self.assertEqual(override.stdout.splitlines()[-1], "fp8")
+            for gpu in ("NVIDIA H100 80GB HBM3, 81559", "NVIDIA H200 NVL, 143771", "NVIDIA B200, 183359"):
+                datacenter = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
+                                            capture_output=True, text=True, check=True)
+                self.assertEqual(datacenter.stdout.splitlines()[-1], "fp8")
+                old_driver = subprocess.run([str(bash), launcher.as_posix()],
+                                            env=dict(env, TEST_GPU=gpu, TEST_DRIVER="550.54.15"),
+                                            capture_output=True, text=True)
+                self.assertNotEqual(old_driver.returncode, 0)
+                self.assertIn("driver 580", old_driver.stderr)
+                self.assertEqual(old_driver.stdout, "")
             old_driver = subprocess.run([str(bash), launcher.as_posix()],
                                         env=dict(env, TEST_GPU="NVIDIA A100-SXM4-80GB, 81920", TEST_DRIVER="550.54.15"),
                                         capture_output=True, text=True)
             self.assertNotEqual(old_driver.returncode, 0)
             self.assertIn("driver 580", old_driver.stderr)
             self.assertEqual(old_driver.stdout, "")
-            for gpu in ("", "NVIDIA T4, 15360", "NVIDIA A100-SXM4-40GB, 40960", "RTX PRO 6000, 97887\nRTX PRO 6000, 97887"):
+            for gpu in ("", "NVIDIA T4, 15360", "NVIDIA A100-SXM4-40GB, 40960",
+                        "NVIDIA GH200, 97887", "RTX PRO 6000, 97887\nRTX PRO 6000, 97887"):
                 failed = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                         capture_output=True, text=True)
                 self.assertNotEqual(failed.returncode, 0)

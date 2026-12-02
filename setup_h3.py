@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from h3_gpu import gpu_profile, is_a100
+from h3_gpu import gpu_profile, uses_pytorch_attention
 
 from h3_sources import (
     COMFY_REPO,
@@ -730,8 +730,8 @@ def sageattention_importable() -> bool:
 
 def ensure_sageattention(install_dir: Path) -> bool:
     """Require the prebuilt SageAttention wheel; never compile Sage source."""
-    if is_a100():
-        print("[h3-setup] A100: using PyTorch dense attention; skipping Blackwell Sage wheel", flush=True)
+    if uses_pytorch_attention():
+        print(f"[h3-setup] {gpu_profile().upper()}: using PyTorch dense attention; skipping Blackwell Sage wheel", flush=True)
         return False
     if sageattention_importable():
         print("[h3-setup] Reusing working SageAttention installation", flush=True)

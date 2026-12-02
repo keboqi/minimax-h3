@@ -94,12 +94,12 @@
     [2, null, "Result review", "head"],
     [2, "review", "Score videos and tag them", "bool", {store: "writer", hint: "After each video is saved, Gemini Decision scores how well it fits the prompt and adds Media library tags, in the background. Uses the session Gemini API key from System, or server GEMINI_API_KEY."}],
 
-    [3, "attention_mode", "Attention", "choice", {locked: () => app.boot.attention_locked, hint: "SLA is the default: block-sparse, audio-safe, and dense for short sequences. Veda is experimental learned sparse attention. Auto enables Sol-Attn for Reference mode or large jobs and uses Kitchen for smaller ones. Sage 2 applies the pinned KJNodes override."}],
+    [3, "attention_mode", "Attention", "choice", {locked: () => app.boot.attention_locked, hint: () => app.boot.uses_pytorch_attention ? "This GPU uses SLA sparse attention or PyTorch dense attention. Auto uses PyTorch." : "SLA is the default: block-sparse, audio-safe, and dense for short sequences. Veda is experimental learned sparse attention. Auto enables Sol-Attn for Reference mode or large jobs and uses Kitchen for smaller ones. Sage 2 applies the pinned KJNodes override."}],
     [3, "sla_preset", "SLA / Veda preset", "choice", {when: is("attention_mode", "SLA", "Veda"), hint: "Fast uses validated 0.90 sparsity. Balanced uses the LoRA-distilled 0.85 sparsity. Quality also runs the final sampling step dense to recover fine detail."}],
-    [3, "sol_tau", "Sol-Attn tau", "num", {when: is("attention_mode", "Sol-Attn", "Auto"), range: "0.5 – 1.5"}],
-    [3, "sol_thresh_type", "Sol threshold", "choice", {when: is("attention_mode", "Sol-Attn", "Auto"), hint: "diag is faster; exact calculates a more precise routing threshold."}],
-    [3, "sol_exact_mode", "Exact H3 prefix mode", "choice", {when: is("attention_mode", "Sol-Attn", "Auto"), hint: "exact_kv preserves text/condition/reference/audio KV rows at low cost. exact_kv_and_rows also keeps prefix query rows dense for maximum audio/conditioning fidelity."}],
-    [3, "sol_dense_steps", "Dense final transformer blocks", "num", {when: is("attention_mode", "Sol-Attn", "Auto"), range: "0 – 4", hint: "Keep the final N H3 transformer blocks dense. The final block is the most approximation-sensitive."}],
+    [3, "sol_tau", "Sol-Attn tau", "num", {when: () => !app.boot.uses_pytorch_attention && ["Sol-Attn", "Auto"].includes(v("attention_mode")), range: "0.5 – 1.5"}],
+    [3, "sol_thresh_type", "Sol threshold", "choice", {when: () => !app.boot.uses_pytorch_attention && ["Sol-Attn", "Auto"].includes(v("attention_mode")), hint: "diag is faster; exact calculates a more precise routing threshold."}],
+    [3, "sol_exact_mode", "Exact H3 prefix mode", "choice", {when: () => !app.boot.uses_pytorch_attention && ["Sol-Attn", "Auto"].includes(v("attention_mode")), hint: "exact_kv preserves text/condition/reference/audio KV rows at low cost. exact_kv_and_rows also keeps prefix query rows dense for maximum audio/conditioning fidelity."}],
+    [3, "sol_dense_steps", "Dense final transformer blocks", "num", {when: () => !app.boot.uses_pytorch_attention && ["Sol-Attn", "Auto"].includes(v("attention_mode")), range: "0 – 4", hint: "Keep the final N H3 transformer blocks dense. The final block is the most approximation-sensitive."}],
     [3, null, "Sampling acceleration", "head"],
     [3, "cache_mode", "Acceleration mode", "choice", {hint: "Spectrum is the normal H3 default. FirstBlockCache is the lower-memory fallback. Modes are mutually exclusive, and acceleration is off while native latent upscale is on."}],
     [3, "fbcache_preset", "FirstBlockCache preset", "choice", {when: is("cache_mode", "FirstBlockCache"), hint: "Fast is the recommended default. Named presets use a protected 10–95% denoising window and at most two consecutive cache hits."}],
@@ -197,7 +197,7 @@
         h("span", {class: "label"}, label,
           before ? h("span", {class: "chip warn", text: `recipe: ${before[0]}`}) : null,
           lockedValue !== undefined ? h("span", {class: "chip", text: "set automatically"}) : null),
-        extra.hint ? h("span", {class: "hint", text: extra.hint}) : null),
+        extra.hint ? h("span", {class: "hint", text: typeof extra.hint === "function" ? extra.hint() : extra.hint}) : null),
       control);
   };
 

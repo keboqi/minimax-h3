@@ -30,7 +30,7 @@ from h3_requirements import (
 from h3_app.drama3.serving import checkpoint, environment as sglang_environment
 from h3_app.drama3.serving.server import SglangOmniServer, gpu_memory, reclaim_audio_tools
 from h3_app.errors import H3Error
-from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only, supports_nvfp4
 from h3_app.workers.env import setup_lock, uv_command
 
 from . import segments as segment_tools
@@ -174,7 +174,7 @@ def ensure_model(settings: NemotronSettings, *, token=None, log=print) -> Path:
 
 
 def supported() -> bool:
-    return os.name == "posix" and not is_a100()
+    return os.name == "posix" and supports_nvfp4()
 
 
 def require_supported() -> None:

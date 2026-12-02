@@ -22,9 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from h3_gpu import is_a100
-
-
 from h3_model_catalog import *  # noqa: F401,F403
 from h3_model_catalog import _build_config, _profile_config  # noqa: F401
 

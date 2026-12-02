@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 import gradio as gr
 from h3_app.settings import MODE_MEMORY_FIELDS, valid_preference
-from h3_gpu import attention_choices, is_a100, normalize_attention_mode
+from h3_gpu import attention_choices, normalize_attention_mode, supports_nvfp4, uses_pytorch_attention
 from .settings_controller import SETTING_NAMES
 
 # Keep the transport key/secret so existing encrypted v3 values remain readable.
@@ -225,9 +225,8 @@ def restore_preferences(saved, components):
         )
         for name, value in values.items()
     }
-    if is_a100():
+    if not supports_nvfp4():
         # Browser settings survive GPU reassignment in Colab.
-        values = dict(values)
         if values.get("h3.text_encoder") == "NVFP4 / AWQ":
             values["h3.text_encoder"] = "INT8 ConvRot"
         model = values.get("flux3.model")
@@ -236,6 +235,7 @@ def restore_preferences(saved, components):
                 "NVFP4 (Blackwell)": "INT8 ConvRot (lower VRAM)",
                 "Base NVFP4 (Blackwell)": "Base INT8 ConvRot",
             }.get(model, model)
+    if uses_pytorch_attention():
         attention = values.get("h3.attention_mode")
         if isinstance(attention, str):
             attention = normalize_attention_mode(attention)

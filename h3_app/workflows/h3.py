@@ -230,7 +230,7 @@ def add_model_stack(
     sla_preset: str = DEFAULT_SLA_PRESET,
     adapter_lora_name: str | None = None,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
-    from h3_gpu import is_a100, validate_attention_mode
+    from h3_gpu import uses_pytorch_attention, validate_attention_mode
 
     try:
         for enabled, mode in ((use_sol, "Sol-Attn"), (use_sage, "Sage 2"), (use_veda, "Veda")):
@@ -318,7 +318,7 @@ def add_model_stack(
             # Preserve the audio-safe legacy sparse path and first-step anchor.
             # Kitchen's sparse engine cannot represent all audio/ref spans.
             engine="triton",
-            **({"dense_backend": "pytorch"} if is_a100() else {}),
+            **({"dense_backend": "pytorch"} if uses_pytorch_attention() else {}),
             use_int8_qk=False,
             tail_correction=False,
             dense_steps="0",

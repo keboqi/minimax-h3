@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import NamedTuple
 import unittest
 from unittest.mock import patch
+from urllib.request import Request
 
 import h3_runtime as runtime
 import setup_h3
@@ -108,7 +109,12 @@ class StandaloneRuntimeTests(unittest.TestCase):
             ):
                 selected = runtime.ensure_python312(root)
                 self.assertEqual(selected, root / ".venv/bin/python3")
-                download.assert_called_once_with("https://astral.sh/uv/install.sh", timeout=60)
+                download.assert_called_once()
+                request = download.call_args.args[0]
+                self.assertIsInstance(request, Request)
+                self.assertEqual(request.full_url, "https://astral.sh/uv/install.sh")
+                self.assertEqual(request.get_header("User-agent"), "MiniMax-H3-Setup")
+                self.assertEqual(download.call_args.kwargs, {"timeout": 60})
                 self.assertEqual(run.call_count, 2)
                 run.assert_called_with(str(cached), "venv", "--python", "3.12", "--seed", root / ".venv")
                 self.assertEqual(runtime.ensure_uv(root), str(cached))
@@ -134,6 +140,43 @@ class StandaloneRuntimeTests(unittest.TestCase):
         self.assertIn("bash run_h3.sh", error.getvalue())
         recover.assert_not_called()
         install.assert_not_called()
+
+    def test_load_standalone_dotenv_loads_all_except_tailscale_persistent(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text(
+                "\n".join([
+                    "# comment",
+                    "gemini_api_key=gem-secret",
+                    'OPENAI_API_KEY="oa-secret" # inline comment',
+                    "export HF_TOKEN='hf_abc123'",
+                    "tailscale_client=tskey-client",
+                    "tailscale_persistent=tskey-persistent",
+                    "TAILSCALE_PERSISTENT=tskey-persistent-upper",
+                    "EXISTING_VAR=from-dotenv",
+                ]),
+                encoding="utf-8",
+            )
+            loaded = runtime.load_standalone_dotenv(
+                root,
+                env={"EXISTING_VAR": "from-shell"},
+            )
+            self.assertEqual(
+                loaded,
+                {
+                    "GEMINI_API_KEY": "gem-secret",
+                    "OPENAI_API_KEY": "oa-secret",
+                    "HF_TOKEN": "hf_abc123",
+                    "TAILSCALE_CLIENT": "tskey-client",
+                },
+            )
+            self.assertNotIn("TAILSCALE_PERSISTENT", loaded)
+            self.assertNotIn("tailscale_persistent", loaded)
+
+    def test_run_h3_loads_dotenv_before_gpu_probe(self):
+        launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn("--print-dotenv-env", launcher)
+        self.assertLess(launcher.index("--print-dotenv-env"), launcher.index("h3_gpu.py"))
 
 
 if __name__ == "__main__":

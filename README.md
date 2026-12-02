@@ -1,7 +1,7 @@
 # Prism Studio
 
 A creative workspace for video, images, music, and audio production, with a
-standalone Gradio interface and deployment toolkit for NVIDIA Blackwell and A100 80 GB GPUs.
+standalone Gradio interface and deployment toolkit for RTX PRO 6000, A100 80 GB, H100, H200, and B200 GPUs.
 Prism Studio brings multiple generation engines together with shared media
 and jobs. It provisions ComfyUI, the required models, and acceleration
 tools for local and Modal deployments.
@@ -196,20 +196,28 @@ backends; GPU inference and deployment are validated separately.
 
 - Linux or WSL2 with Bash
 - Python 3.12
-- An NVIDIA Blackwell GPU or A100 80 GB, with a compatible CUDA 13 driver (580.65.06+ on Linux)
+- An RTX PRO 6000, A100 80 GB, H100, H200, or B200, with a compatible CUDA 13 driver (580.65.06+ on Linux)
 - Git, FFmpeg, and enough disk space for ComfyUI and the model set
 - An NVIDIA driver/GPU for generation; NVENC is optional for faster video encoding
 - Hugging Face access to every configured model repository
 
-The launcher detects A100 assignments before setup and model downloads. A100 uses
-Singularity INT8 with the INT8 ConvRot text encoder, stage offload, FLUX 3 INT8,
-and Drama 3 INT4 by default. Set the notebook's Drama 3 checkpoint to `auto`
-to follow the GPU; explicit checkpoint selections are preserved. A100 uses SLA
-or PyTorch attention, skips the Blackwell Sage wheel, and excludes Sol, Sage,
-Veda and Nemotron NVFP4 from the available backend choices. Video encoding
-automatically falls back to CPU libx264. Other model variants remain optional
-and may need more memory or dequantization. A100 GPU execution still needs a
-Colab smoke test; these defaults do not imply all optional engines are validated.
+The Terminal and Colab launchers detect the GPU before setup and model downloads.
+On Modal, set `H3_MODAL_GPU` at deploy time to `H100`, `H200`, `B200`, or
+`A100-80GB`. The default is `RTX-PRO-6000`.
+
+| GPU | FLUX 3 and profile-specific text encoder | Stage offload | Attention choices | Drama 3 default |
+| --- | --- | --- | --- | --- |
+| RTX PRO 6000 | NVFP4 | Off | Sage 2, Kitchen, SLA, Veda, Sol-Attn, Auto | FP8 |
+| A100 80 GB | INT8 ConvRot | On | PyTorch, SLA, Auto | INT4, eager prefill |
+| H100 | INT8 ConvRot | On | PyTorch, SLA, Auto | FP8 |
+| H200 | INT8 ConvRot | Off | PyTorch, SLA, Auto | FP8 |
+| B200 | NVFP4 | Off | PyTorch, SLA, Auto | FP8 |
+
+The Studio starts with the INT8 ConvRot text encoder on all five profiles.
+The pinned SageAttention wheel targets the RTX PRO 6000's SM120 architecture.
+B200 supports NVFP4 and uses PyTorch for dense attention. Nemotron NVFP4 is
+available on Linux with either Blackwell profile. Video encoding falls back to
+CPU libx264 when NVENC is unavailable.
 
 The installer pins the ABI-sensitive stack to Torch 2.11.0 + CUDA 13.0,
 NumPy 1.26.4, and SciPy 1.15.3, and installs the CUDA 13 TensorRT Python
@@ -355,6 +363,10 @@ Install and authenticate the Modal CLI, then run:
 modal secret create custom-secret HF_TOKEN="$HF_TOKEN"
 modal deploy modal_h3.py
 ```
+
+By default `modal_h3.py` provisions `RTX-PRO-6000`. Set `H3_MODAL_GPU` to
+`A100-80GB`, `H100`, `H200`, or `B200` before `modal deploy` to target another
+supported GPU profile.
 
 For fast CPU-only deployment focused on project review, media browsing, and
 backup/transfer without building the GPU image, Playwright, or URL

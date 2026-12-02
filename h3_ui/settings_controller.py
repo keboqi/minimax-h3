@@ -13,6 +13,7 @@ from h3_app.settings import (
     transition_modes,
 )
 from h3_app.contracts import GENERATION_COMPONENTS, GENERATION_FIELDS
+from h3_gpu import uses_pytorch_attention
 from .presentation import generation_readiness
 
 SETTING_NAMES = tuple(
@@ -392,8 +393,8 @@ class SettingsController:
         )
         visibility = (
             current["attention_mode"] in {"SLA", "Veda"},
-            current["attention_mode"] in {"Sol-Attn", "Auto"},
-            current["attention_mode"] in {"Sol-Attn", "Auto"},
+            not uses_pytorch_attention() and current["attention_mode"] in {"Sol-Attn", "Auto"},
+            not uses_pytorch_attention() and current["attention_mode"] in {"Sol-Attn", "Auto"},
             plan.effective.cache_mode == "FirstBlockCache",
             plan.effective.cache_mode == "EasyCache",
             fmt != "Audio",
