@@ -17,30 +17,35 @@ usage() {
   sed -n '6,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
+validate_launcher_options() {
+  case "${APP,,}" in
+    studio|workshop) APP="${APP,,}" ;;
+    *) printf '[h3-run error] Unknown app: %s (use studio or workshop)\n' "$APP" >&2; exit 2 ;;
+  esac
+  # Reject a typo now rather than in the background after setup.
+  for group in ${PREPARE_MODELS//,/ }; do
+    case "${group,,}" in
+      h3|minimax_h3|minimax-h3|drama3|drama|qwen_image|qwen-image|qwen|all|none|off|0|false|no) ;;
+      *) printf '[h3-run error] Unknown model group: %s (use h3, drama3, qwen_image, all or none)\n' "$group" >&2; exit 2 ;;
+    esac
+  done
+}
+
 PREPARE_MODELS="${H3_PREPARE_MODELS-h3}"
 APP="${H3_APP:-studio}"
+PREPARE_CLI_SET=0
+APP_CLI_SET=0
 while (( $# )); do
   case "$1" in
-    --prepare) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; PREPARE_MODELS="$2"; shift 2 ;;
-    --prepare=*) PREPARE_MODELS="${1#*=}"; shift ;;
-    --no-prepare) PREPARE_MODELS="none"; shift ;;
-    --workshop) APP="workshop"; shift ;;
+    --prepare) [[ $# -ge 2 ]] || { usage >&2; exit 2; }; PREPARE_MODELS="$2"; PREPARE_CLI_SET=1; shift 2 ;;
+    --prepare=*) PREPARE_MODELS="${1#*=}"; PREPARE_CLI_SET=1; shift ;;
+    --no-prepare) PREPARE_MODELS="none"; PREPARE_CLI_SET=1; shift ;;
+    --workshop) APP="workshop"; APP_CLI_SET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) printf '[h3-run error] Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
 done
-case "${APP,,}" in
-  studio|workshop) APP="${APP,,}" ;;
-  *) printf '[h3-run error] Unknown app: %s (use studio or workshop)
-' "$APP" >&2; exit 2 ;;
-esac
-# Reject a typo now rather than in the background after setup.
-for group in ${PREPARE_MODELS//,/ }; do
-  case "${group,,}" in
-    h3|minimax_h3|minimax-h3|drama3|drama|qwen_image|qwen-image|qwen|all|none|off|0|false|no) ;;
-    *) printf '[h3-run error] Unknown model group: %s (use h3, drama3, qwen_image, all or none)\n' "$group" >&2; exit 2 ;;
-  esac
-done
+validate_launcher_options
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="$SCRIPT_DIR/h3"
@@ -68,6 +73,9 @@ if [[ -f "$SCRIPT_DIR/h3_runtime.py" ]]; then
     export "$_dotenv_key=$_dotenv_val"
   done < <("$PYTHON_BIN" "$SCRIPT_DIR/h3_runtime.py" --print-dotenv-env "$SCRIPT_DIR")
   unset _dotenv_key _dotenv_val
+  (( PREPARE_CLI_SET )) || PREPARE_MODELS="${H3_PREPARE_MODELS-h3}"
+  (( APP_CLI_SET )) || APP="${H3_APP:-studio}"
+  validate_launcher_options
 fi
 
 # Resolve before setup and the early model downloader import their defaults.

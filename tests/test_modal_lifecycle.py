@@ -407,15 +407,15 @@ class ModalLifecycleTests(unittest.TestCase):
             "GPT_IMAGE_SECRET_ENVS": (),
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
-        for profile in ("default", "a100", "h100", "h200", "b200"):
+        for profile in ("default", "", "unknown", "a100", "h100", "h200", "b200"):
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
                 env = ns["service_env"]()
-            if profile == "default":
-                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sol")
-                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "comfy-kitchen")
+            if profile in {"default", "", "unknown"}:
+                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sol", profile)
+                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "comfy-kitchen", profile)
             else:
-                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla")
-                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch")
+                self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla", profile)
+                self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch", profile)
 
 
 if __name__ == "__main__":

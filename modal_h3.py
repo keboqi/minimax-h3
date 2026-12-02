@@ -560,7 +560,8 @@ def build(revision: str) -> None:
             f"{_torch.__version__}; expected {TORCH_VERSION}+cu130"
         )
 
-    gpu_profile = os.environ.get("H3_GPU_PROFILE", "default")
+    raw_profile = os.environ.get("H3_GPU_PROFILE", "").strip().lower()
+    gpu_profile = raw_profile if raw_profile in {"a100", "h100", "h200", "b200"} else "default"
     if gpu_profile == "default":
         print(
             f"[modal-h3] Installing prebuilt SageAttention wheel: "
@@ -1041,7 +1042,7 @@ def prepare_runtime_models() -> None:
 
 def service_env() -> dict[str, str]:
     env = os.environ.copy()
-    pytorch_attention = env.get("H3_GPU_PROFILE", "default") != "default"
+    pytorch_attention = env.get("H3_GPU_PROFILE", "").strip().lower() in {"a100", "h100", "h200", "b200"}
     env.update(
         {
             "COMFY_DIR": COMFY.as_posix(),

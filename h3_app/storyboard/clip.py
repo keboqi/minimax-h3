@@ -49,14 +49,17 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
-def _stream_end(stream: dict[str, Any] | None, format_start: float) -> float | None:
+def _stream_end(stream: dict[str, Any] | None, format_start: float, *, clamp_start: bool = True) -> float | None:
     if not isinstance(stream, dict):
         return None
     duration = _optional_float(stream.get("duration"))
     if duration is None or duration <= 0:
         return None
     stream_start = _optional_float(stream.get("start_time")) or 0.0
-    return max(0.0, stream_start - format_start) + duration
+    offset = stream_start - format_start
+    if clamp_start:
+        return max(0.0, offset) + duration
+    return max(0.0, offset + duration)
 
 
 def _probe_stream_ends(path: str | Path) -> tuple[float | None, float | None]:
@@ -77,7 +80,10 @@ def _probe_stream_ends(path: str | Path) -> tuple[float | None, float | None]:
     format_start = max(0.0, _optional_float(fmt.get("start_time")) or 0.0)
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    return _stream_end(video, format_start), _stream_end(audio, format_start)
+    return (
+        _stream_end(video, format_start, clamp_start=False),
+        _stream_end(audio, format_start, clamp_start=False),
+    )
 
 
 def probe(path: str | Path) -> dict[str, Any]:

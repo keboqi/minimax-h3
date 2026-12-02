@@ -8,8 +8,21 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from urllib.request import urlopen
+
+_share_attempt_lock = threading.Lock()
+_share_attempt_seq = 0
+
+
+class _ShareCancelled(Exception):
+    """Internal signal that shutdown was requested during a share attempt."""
+
+
+def _stop_is_set(stop) -> bool:
+    is_set = getattr(stop, "is_set", None)
+    return callable(is_set) and is_set() is True
 
 
 def public_url_settings() -> tuple[bool, bool]:
@@ -22,42 +35,93 @@ def public_url_settings() -> tuple[bool, bool]:
     return cloudflare, share
 
 
-def _run_share_attempt(setup, timeout: float | None):
+def _run_share_attempt(setup, timeout: float | None, *, stop=None):
     """Run one Gradio Share tunnel setup with a hard timeout against a stalled frpc read."""
+    global _share_attempt_seq
+    if _stop_is_set(stop):
+        raise _ShareCancelled()
     if timeout is None or timeout <= 0:
         return setup()
     current_tunnels = None
-    before = 0
+    seen_ids: set[int] = set()
     try:
         from gradio import tunneling as gradio_tunneling
 
         tunnels = getattr(gradio_tunneling, "CURRENT_TUNNELS", None)
         if isinstance(tunnels, list):
             current_tunnels = tunnels
-            before = len(tunnels)
+            seen_ids = {id(tunnel) for tunnel in list(tunnels)}
     except Exception:
         current_tunnels = None
 
+    with _share_attempt_lock:
+        _share_attempt_seq += 1
+        my_seq = _share_attempt_seq
+
     done = threading.Event()
+    state_lock = threading.Lock()
+    aborted = False
     result: list[object] = []
     error: list[BaseException] = []
 
+    def kill_new_tunnels(url: object = None, *, any_new: bool = False) -> None:
+        if current_tunnels is None:
+            return
+        to_kill = []
+        with state_lock:
+            for tunnel in list(current_tunnels):
+                tid = id(tunnel)
+                if tid in seen_ids:
+                    continue
+                if any_new or (isinstance(url, str) and getattr(tunnel, "url", None) == url):
+                    seen_ids.add(tid)
+                    to_kill.append(tunnel)
+        for tunnel in to_kill:
+            try:
+                tunnel.kill()
+            except Exception:
+                pass
+
     def runner() -> None:
+        outcome = None
         try:
-            result.append(setup())
+            outcome = setup()
+            with state_lock:
+                if not aborted:
+                    result.append(outcome)
+                    return
         except BaseException as exc:
-            error.append(exc)
+            with state_lock:
+                if not aborted:
+                    error.append(exc)
+                    return
         finally:
             done.set()
+        with _share_attempt_lock:
+            is_latest = _share_attempt_seq == my_seq
+        kill_new_tunnels(outcome, any_new=is_latest)
 
     threading.Thread(target=runner, name="gradio-share-setup", daemon=True).start()
-    if not done.wait(timeout):
-        if current_tunnels is not None:
-            for tunnel in list(current_tunnels[before:]):
-                try:
-                    tunnel.kill()
-                except Exception:
-                    pass
+    deadline = time.monotonic() + timeout
+    while not done.is_set():
+        if _stop_is_set(stop):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        done.wait(min(0.05, remaining))
+
+    cancelled = False
+    timed_out = False
+    with state_lock:
+        if not done.is_set():
+            aborted = True
+            cancelled = _stop_is_set(stop)
+            timed_out = not cancelled
+    if cancelled or timed_out:
+        kill_new_tunnels(any_new=True)
+        if cancelled:
+            raise _ShareCancelled()
         raise TimeoutError(f"Gradio share tunnel timed out after {timeout:g}s")
     if error:
         raise error[0]
@@ -76,12 +140,16 @@ def start_gradio_share(
 
     The share relay is sometimes briefly unreachable, from Colab especially.
     Returns None once every attempt fails, or as soon as ``stop`` is set while
-    waiting to retry, so the caller can fall back to another tunnel.
+    waiting or attempting to connect, so the caller can fall back or shut down.
     """
     for attempt in range(1, attempts + 1):
+        if _stop_is_set(stop):
+            return None
         print(f"[h3-ui] Creating Gradio share link (attempt {attempt} of {attempts})...", flush=True)
         try:
-            url = _run_share_attempt(setup, attempt_timeout)
+            url = _run_share_attempt(setup, attempt_timeout, stop=stop)
+        except _ShareCancelled:
+            return None
         except Exception as exc:
             reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
             print(f"[h3-ui] Gradio share link attempt {attempt} of {attempts} failed: {reason}", flush=True)

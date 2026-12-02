@@ -136,7 +136,7 @@ def _encode_mjpeg_pipe(batches, soundtrack: Path, output: Path, subtitles: str |
                     proc.wait()
             try:
                 proc.stdin.close()
-            except BrokenPipeError:
+            except OSError:
                 pass
 
 

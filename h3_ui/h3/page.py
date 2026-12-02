@@ -35,12 +35,6 @@ from h3_app.reference_metadata import describe_reference
 from h3_app.settings import DEFAULT_PRESET, PRESET_CHOICES, transition_modes
 from h3_app.storyboard import PROFILE_FIELDS
 from h3_app.storyboard.model import request_defaults
-from h3_gpu import (
-    attention_choices,
-    normalize_attention_mode,
-    supports_nvfp4,
-    uses_pytorch_attention,
-)
 
 from ..job_admission import execute_accepted
 from ..page_fields import (

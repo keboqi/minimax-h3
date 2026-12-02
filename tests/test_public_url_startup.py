@@ -121,6 +121,88 @@ class PublicUrlStartupTests(unittest.TestCase):
             release.set()
             gradio_tunneling.CURRENT_TUNNELS[:] = before
 
+    def test_share_cancels_promptly_on_stop_during_stalled_attempt(self):
+        import threading
+        import time
+        from gradio import tunneling as gradio_tunneling
+
+        stop = threading.Event()
+        started = threading.Event()
+        release = threading.Event()
+        stalled_tunnel = Mock()
+        stalled_tunnel.kill.side_effect = release.set
+
+        def hung_setup():
+            gradio_tunneling.CURRENT_TUNNELS.append(stalled_tunnel)
+            started.set()
+            release.wait(timeout=5)
+            return "https://never.gradio.live"
+
+        def trigger_stop():
+            started.wait(timeout=2)
+            stop.set()
+
+        before = list(gradio_tunneling.CURRENT_TUNNELS)
+        try:
+            threading.Thread(target=trigger_stop, daemon=True).start()
+            t0 = time.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(
+                    start_gradio_share(
+                        hung_setup,
+                        stop=stop,
+                        attempts=3,
+                        attempt_timeout=10.0,
+                    )
+                )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            stalled_tunnel.kill.assert_called_once()
+            self.assertNotIn("failed:", output.getvalue())
+        finally:
+            release.set()
+            gradio_tunneling.CURRENT_TUNNELS[:] = before
+
+    def test_share_kills_late_tunnel_after_timeout_without_killing_next_attempt(self):
+        import threading
+        from gradio import tunneling as gradio_tunneling
+
+        release_first = threading.Event()
+        first_cleaned = threading.Event()
+        late_tunnel = Mock(url="https://late.gradio.live")
+        late_tunnel.kill.side_effect = first_cleaned.set
+        active_tunnel = Mock(url="https://good.gradio.live")
+        calls = 0
+
+        def flaky_setup():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Simulates stalling in HTTP/download before appending to CURRENT_TUNNELS.
+                release_first.wait(timeout=5)
+                gradio_tunneling.CURRENT_TUNNELS.append(late_tunnel)
+                return late_tunnel.url
+            gradio_tunneling.CURRENT_TUNNELS.append(active_tunnel)
+            release_first.set()
+            return active_tunnel.url
+
+        before = list(gradio_tunneling.CURRENT_TUNNELS)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                url = start_gradio_share(
+                    flaky_setup,
+                    stop=Mock(wait=Mock(return_value=False)),
+                    attempts=2,
+                    delays=(0,),
+                    attempt_timeout=0.05,
+                )
+            self.assertEqual(url, "https://good.gradio.live")
+            self.assertTrue(first_cleaned.wait(timeout=2))
+            late_tunnel.kill.assert_called_once()
+            active_tunnel.kill.assert_not_called()
+        finally:
+            release_first.set()
+            gradio_tunneling.CURRENT_TUNNELS[:] = before
+
     def test_share_gives_up_after_its_attempts_or_on_shutdown(self):
         setup = Mock(side_effect=ValueError("refused\nfrpc log"))
         with contextlib.redirect_stdout(io.StringIO()):

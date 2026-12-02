@@ -518,6 +518,24 @@ class MediaSceneServiceTests(unittest.TestCase):
         )
         self.assertEqual(sb.clip.video_frame_total(silent_conformed), 120)
 
+    def test_probe_stream_ends_accounts_for_negative_stream_start_without_shrinking_probe(self):
+        import json
+
+        payload = json.dumps({
+            "format": {"start_time": "0.000000", "duration": "4.000000"},
+            "streams": [
+                {"codec_type": "video", "width": 320, "height": 192, "start_time": "-0.025000", "duration": "4.000000"},
+                {"codec_type": "audio", "start_time": "-0.025000", "duration": "4.000000"},
+            ],
+        })
+        fake_proc = SimpleNamespace(returncode=0, stdout=payload, stderr="")
+        with patch.object(sb.clip, "_run_media", return_value=fake_proc):
+            video_end, audio_end = sb.clip._probe_stream_ends("fake.mp4")
+            info = sb.clip.probe("fake.mp4")
+        self.assertAlmostEqual(video_end, 3.975, places=6)
+        self.assertAlmostEqual(audio_end, 3.975, places=6)
+        self.assertEqual(info["seconds"], 4.0)
+
     def test_payload_carries_the_clip_canvas_fit_and_preview_frames(self):
         source = make_video(self.root / "clip.mp4", seconds=4)
         self.service.set_scene_video("a", self.storyboard_id, self.media_id, str(source))
