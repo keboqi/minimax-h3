@@ -23,14 +23,12 @@ from .constants import (
     _MAX_METADATA_BYTES,
     _PROJECT_TRANSFER_LOCK,
     normalize_storyboard_takes,
-    serialize_project_transfer,
 )
 from .dubbing import _export_dubbing, _import_dubbing
 from .remake import _export_remake, _import_remake
 from .soundstage import _export_soundstage, _import_soundstage
 from .storyboard import _export_storyboard, _import_storyboard
 
-@serialize_project_transfer
 def build_project_export_plan(
     kind: str,
     project_id: str,
@@ -46,26 +44,26 @@ def build_project_export_plan(
     takes_mode = normalize_storyboard_takes(storyboard_takes)
     plan = _ExportPlan(kind, project_id)
     plan.storyboard_takes = takes_mode if kind == "storyboard" else "all"
-    if kind == "soundstage":
-        if store is None:
-            raise H3Error("Workspace store is unavailable.")
-        plan.display_name = _export_soundstage(plan, project_id, store=store, runtime=runtime)
-    elif kind == "storyboard":
-        if store is None:
-            raise H3Error("Workspace store is unavailable.")
-        plan.display_name = _export_storyboard(
-            plan, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
-        )
-    elif kind == "dubbing":
-        plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
-    else:
-        plan.display_name = _export_remake(plan, project_id, runtime=runtime)
+    with _PROJECT_TRANSFER_LOCK:
+        if kind == "soundstage":
+            if store is None:
+                raise H3Error("Workspace store is unavailable.")
+            plan.display_name = _export_soundstage(plan, project_id, store=store, runtime=runtime)
+        elif kind == "storyboard":
+            if store is None:
+                raise H3Error("Workspace store is unavailable.")
+            plan.display_name = _export_storyboard(
+                plan, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
+            )
+        elif kind == "dubbing":
+            plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
+        else:
+            plan.display_name = _export_remake(plan, project_id, runtime=runtime)
     if compute_digests:
         plan.populate_digests()
     return plan
 
 
-@serialize_project_transfer
 def export_project_archive(
     kind: str,
     project_id: str,
@@ -74,15 +72,16 @@ def export_project_archive(
     store,
     runtime,
     storyboard_takes: str = "all",
+    plan: _ExportPlan | None = None,
 ) -> Path:
     """Export one project and all of its media, sidecars, and presets into a portable zip archive."""
-    plan = build_project_export_plan(
-        kind, project_id, store=store, runtime=runtime, compute_digests=False, storyboard_takes=storyboard_takes
-    )
+    if plan is None:
+        plan = build_project_export_plan(
+            kind, project_id, store=store, runtime=runtime, compute_digests=False, storyboard_takes=storyboard_takes
+        )
     return _write_planned_archive(plan, destination)
 
 
-@serialize_project_transfer
 def export_project_delta_archive(
     kind: str,
     project_id: str,
@@ -153,7 +152,7 @@ def import_project_archive(
             if target is None or target.portable_digest != expected_local_digest:
                 raise H3Error("The destination project changed during transfer. Retry the push.")
             local_files = target.files_by_sha256
-        src = _ArchiveSource(archive, manifest, local_files=local_files)
+        src = _ArchiveSource(archive, manifest, local_files=local_files, archive_path=archive_path)
         if kind == "soundstage":
             if store is None:
                 raise H3Error("Workspace store is unavailable.")

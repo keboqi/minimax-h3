@@ -3334,3 +3334,335 @@ def test_clear_history_takes_refuses_active_jobs_and_batches_around_busy_project
     finally:
         with JOBS.lock:
             JOBS.records.pop(active_job.id, None)
+
+
+def test_export_range_resume_skips_stamp_and_does_not_block_behind_concurrent_build(tmp_path: Path, monkeypatch):
+    from h3_ui import project_transfer as transfer_routes
+
+    runtime, store = _make_workspace(tmp_path / "src")
+    h3_dir = runtime.output_dir / "h3"
+    h3_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("Fast A", "Slow B"):
+        audio = h3_dir / f"{name.replace(' ', '_')}.wav"
+        audio.write_bytes(os.urandom(64 << 10))
+        store.save_soundstage_project(name, {"text": f"[Host] {name}"})
+        store.mark_soundstage_generated(name, str(audio))
+
+    stamp_calls: list[str] = []
+    real_stamp = transfer_routes.project_export_stamp
+
+    def counting_stamp(kind: str, project_id: str, **kwargs) -> str:
+        stamp_calls.append(project_id)
+        return real_stamp(kind, project_id, **kwargs)
+
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    real_export = transfer_routes.export_project_archive
+
+    def gated_export(kind: str, project_id: str, destination: Path, **kwargs) -> Path:
+        if project_id == "Slow B":
+            slow_entered.set()
+            assert release_slow.wait(timeout=5.0)
+        return real_export(kind, project_id, destination, **kwargs)
+
+    monkeypatch.setattr(transfer_routes, "project_export_stamp", counting_stamp)
+    monkeypatch.setattr(transfer_routes, "export_project_archive", gated_export)
+
+    app = FastAPI()
+    install_project_transfer_routes(app, store=store, runtime_config=lambda: runtime)
+    with _serve_fastapi(app) as base_url:
+        first = httpx.get(
+            f"{base_url}/api/projects/transfer/export",
+            params={"kind": "soundstage", "id": "Fast A"},
+            headers={"Range": "bytes=0-1023"},
+        )
+        assert first.status_code == 206
+        etag = first.headers["etag"]
+        assert stamp_calls == ["Fast A"]
+
+        slow_resp_holder: list[httpx.Response] = []
+        slow_thread = threading.Thread(
+            target=lambda: slow_resp_holder.append(
+                httpx.get(
+                    f"{base_url}/api/projects/transfer/export",
+                    params={"kind": "soundstage", "id": "Slow B"},
+                )
+            ),
+            daemon=True,
+        )
+        slow_thread.start()
+        assert slow_entered.wait(timeout=5.0)
+
+        # While Slow B is actively building its zip, Fast A's Range tail resumes immediately in O(1)
+        # without waiting on Slow B or re-evaluating project_export_stamp.
+        t0 = time.monotonic()
+        tail = httpx.get(
+            f"{base_url}/api/projects/transfer/export",
+            params={"kind": "soundstage", "id": "Fast A"},
+            headers={"Range": "bytes=1024-", "If-Range": etag},
+        )
+        elapsed = time.monotonic() - t0
+        assert tail.status_code == 206
+        assert elapsed < 1.0
+        assert stamp_calls.count("Fast A") == 1
+        assert zipfile.is_zipfile(BytesIO(first.content + tail.content))
+
+        release_slow.set()
+        slow_thread.join(timeout=5.0)
+        assert slow_resp_holder and slow_resp_holder[0].status_code == 200
+
+
+def test_parallel_prefix_extraction_and_out_of_order_pull_pipeline(tmp_path: Path, monkeypatch):
+    from h3_app import project_transfer as pt_mod
+
+    src_runtime, src_store = _make_workspace(tmp_path / "src")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "dst")
+
+    # Storyboard with 10 takes (>=8 triggers parallel prefix extraction for both new dir and overwrite).
+    sb_service = StoryboardService(src_store, lambda: src_runtime)
+    board_id = sb_service.create(
+        "owner-s",
+        "Parallel Takes Board",
+        sb_model.make_profile(sb_model.request_defaults(), sb_model.request_defaults()),
+    )
+    board = sb_service.load("owner-s", board_id)
+    sc0_id = board["scenes"][0]["id"]
+    for idx in range(10):
+        tid = f"tk_par_{idx}"
+        prefix = sb_service.take_prefix(board_id, sc0_id, tid)
+        vid = sb_service.output_path(f"{prefix}.mp4")
+        vid.parent.mkdir(parents=True, exist_ok=True)
+        vid.write_bytes(os.urandom(40_000))
+        write_snapshot(vid, {"family": "MiniMax H3", "settings": {"prompt": f"Take {idx}"}})
+        sb_service.record_take(
+            "owner-s",
+            board_id,
+            sc0_id,
+            tid,
+            video=str(vid),
+            latents={"latent": None},
+            seed=idx,
+            inputs=sb_model.scene_inputs(sb_service.load("owner-s", board_id), 0),
+        )
+
+    for idx in range(3):
+        src_store.save_soundstage_project(f"Quick Stage {idx}", {"text": f"[Host] Fast {idx}"})
+
+    sb_started = threading.Event()
+    stage_imported = threading.Event()
+    real_import_archive = pt_mod.remote.import_project_archive
+
+    def tracking_import_archive(archive_path: Path, **kwargs):
+        res = real_import_archive(archive_path, **kwargs)
+        if res["kind"] == "soundstage" and res["source_id"] == "Quick Stage 1":
+            stage_imported.set()
+        return res
+
+    monkeypatch.setattr(pt_mod.remote, "import_project_archive", tracking_import_archive)
+
+    remote_app = FastAPI()
+
+    @remote_app.middleware("http")
+    async def delay_first_storyboard(request: Request, call_next):
+        if request.url.path == "/api/projects/transfer/export" and request.query_params.get("id") == board_id:
+            sb_started.set()
+            import asyncio
+
+            # Hold Storyboard download until Quick Stage 0 and 1 have ALREADY downloaded AND imported!
+            for _ in range(40):
+                if stage_imported.is_set():
+                    break
+                await asyncio.sleep(0.02)
+        return await call_next(request)
+
+    install_project_transfer_routes(remote_app, store=src_store, runtime_config=lambda: src_runtime)
+    with _serve_fastapi(remote_app) as remote_url:
+        selections = [
+            ("storyboard", board_id, "Parallel Takes Board"),
+            ("soundstage", "Quick Stage 0", "Quick Stage 0"),
+            ("soundstage", "Quick Stage 1", "Quick Stage 1"),
+            ("soundstage", "Quick Stage 2", "Quick Stage 2"),
+        ]
+        results = import_remote_projects(
+            remote_url,
+            selections,
+            store=dst_store,
+            runtime=dst_runtime,
+            conflict="rename",
+        )
+        assert stage_imported.is_set()
+        assert [(r["kind"], r["source_id"], r["status"]) for r in results] == [
+            ("storyboard", board_id, "imported"),
+            ("soundstage", "Quick Stage 0", "imported"),
+            ("soundstage", "Quick Stage 1", "imported"),
+            ("soundstage", "Quick Stage 2", "imported"),
+        ]
+        imported_board = dst_store.storyboard(None, board_id)
+        assert len(imported_board["takes"]) == 10
+
+        # Overwrite with 1 modified take exercises parallel stage_prefix in-place reuse + staging.
+        new_tid = "tk_par_extra"
+        new_vid = sb_service.output_path(f"{sb_service.take_prefix(board_id, sc0_id, new_tid)}.mp4")
+        new_vid.write_bytes(os.urandom(32_000))
+        sb_service.record_take(
+            "owner-s",
+            board_id,
+            sc0_id,
+            new_tid,
+            video=str(new_vid),
+            latents={"latent": None},
+            seed=99,
+            inputs=sb_model.scene_inputs(sb_service.load("owner-s", board_id), 0),
+        )
+        overwritten = import_remote_projects(
+            remote_url,
+            [("storyboard", board_id, "Parallel Takes Board")],
+            store=dst_store,
+            runtime=dst_runtime,
+            conflict="overwrite",
+        )
+        assert overwritten[0]["status"] == "overwritten"
+        assert overwritten[0]["reused_files"] >= 10
+        assert len(dst_store.storyboard(None, board_id)["takes"]) == 11
+
+
+def test_tailscale_push_multipart_skip_precheck_and_batched_commit(tmp_path: Path, monkeypatch):
+    from h3_app import project_transfer as pt_mod
+    from h3_app.project_transfer import remote
+    from h3_app.project_transfer.tailscale import DEFAULT_TAG, Peer, Tailscale
+
+    # 1. Verify Tailscale peer discovery caches status() calls and refreshes on demand / miss.
+    monkeypatch.delenv("H3_TAILSCALE_WORKSHOP_TAG", raising=False)
+    status_calls = 0
+    peer_map: dict[str, dict] = {
+        "one": {
+            "Online": True,
+            "Tags": [DEFAULT_TAG],
+            "ID": "one",
+            "HostName": "ws-one",
+            "DNSName": "ws-one.tail1.ts.net.",
+            "TailscaleIPs": ["100.64.0.10"],
+        }
+    }
+    ts = Tailscale.__new__(Tailscale)
+    ts._peers_lock = threading.Lock()
+    ts._peers_cache = None
+    ts.proxy = "http://127.0.0.1:1055"
+
+    def fake_status():
+        nonlocal status_calls
+        status_calls += 1
+        return {"Peer": peer_map}
+
+    monkeypatch.setattr(ts, "status", fake_status)
+    monkeypatch.setattr("h3_app.project_transfer.tailscale.client", lambda: ts)
+    assert ts.peers() == [Peer("one", "ws-one", "http://ws-one.tail1.ts.net:17680")]
+    assert ts.peers() == [Peer("one", "ws-one", "http://ws-one.tail1.ts.net:17680")]
+    assert status_calls == 1  # Served from TTL cache
+    peer_map["two"] = {
+        "Online": True,
+        "Tags": [DEFAULT_TAG],
+        "ID": "two",
+        "HostName": "ws-two",
+        "DNSName": "ws-two.tail1.ts.net.",
+        "TailscaleIPs": ["100.64.0.11"],
+    }
+    from h3_app.project_transfer.tailscale import peer_target
+
+    # Looking up newly online peer "two" misses cache and refreshes automatically.
+    found_peer, found_proxy = peer_target("two")
+    assert found_peer.id == "two" and found_proxy == "http://127.0.0.1:1055"
+    assert status_calls == 2
+
+    # 2. Verify Tailscale push multipart upload, 0-byte skip precheck, and single batched commit.
+    monkeypatch.setattr(pt_mod, "_PARALLEL_UPLOAD_MIN_BYTES", 64 << 10)
+    monkeypatch.setattr(pt_mod, "_retry_sleep_seconds", lambda *_a, **_kw: 0.01)
+
+    src_runtime, src_store = _make_workspace(tmp_path / "studio")
+    ws_runtime, ws_store = _make_workspace(tmp_path / "workshop")
+    h3_dir = src_runtime.output_dir / "h3"
+    h3_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(3):
+        audio = h3_dir / f"push_{idx}.wav"
+        audio.write_bytes(os.urandom(180_000))
+        src_store.save_soundstage_project(f"Push {idx}", {"text": f"[Host] Episode {idx}"})
+        src_store.mark_soundstage_generated(f"Push {idx}", str(audio))
+
+    commits = Mock()
+    part_offsets: list[int] = []
+    drop_first_part = True
+    put_upload_bytes = 0
+
+    ws_app = FastAPI()
+
+    @ws_app.middleware("http")
+    async def inspect_workshop_traffic(request: Request, call_next):
+        nonlocal drop_first_part, put_upload_bytes
+        if request.url.path == "/api/projects/transfer/upload/part":
+            offset = int(request.query_params.get("offset", "0"))
+            part_offsets.append(offset)
+            if offset > 0 and drop_first_part:
+                drop_first_part = False
+                return JSONResponse({"detail": "Transient gateway error"}, status_code=503)
+        if request.url.path == "/api/projects/transfer/upload" and request.method == "PUT":
+            body = await request.body()
+            put_upload_bytes += len(body)
+        return await call_next(request)
+
+    install_project_transfer_routes(
+        ws_app, store=ws_store, runtime_config=lambda: ws_runtime, on_imported=commits, private_workshop=True
+    )
+
+    with _serve_fastapi(ws_app) as ws_url:
+        monkeypatch.setattr(remote, "http_client_options", lambda _proxy: {"follow_redirects": False, "trust_env": False})
+
+        # Multi-item push uses multipart upload (/init + parallel /part + /complete) and commits ONCE!
+        pushed = remote.push_remote_projects(
+            ws_url,
+            [("soundstage", "Push 0"), ("soundstage", "Push 1"), ("soundstage", "Push 2")],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="rename",
+            storyboard_takes="all",
+            proxy="http://127.0.0.1:1055",
+            progress=lambda _msg: None,
+        )
+        assert [r["status"] for r in pushed] == ["imported", "imported", "imported"]
+        assert commits.call_count == 1
+        assert len(part_offsets) >= 7  # 3 archives x >=2 parts + 1 transient 503 retry
+        assert put_upload_bytes == 0  # All 3 used multipart /upload/part
+
+        # Pushing with conflict="skip" resolves via lightweight precheck with 0 bytes uploaded and 0 commits!
+        part_offsets.clear()
+        skipped = remote.push_remote_projects(
+            ws_url,
+            [("soundstage", "Push 0"), ("soundstage", "Push 1"), ("soundstage", "Push 2")],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="skip",
+            storyboard_takes="all",
+            proxy="http://127.0.0.1:1055",
+            progress=lambda _msg: None,
+        )
+        assert [r["status"] for r in skipped] == ["skipped", "skipped", "skipped"]
+        assert part_offsets == []
+        assert put_upload_bytes == 0
+        assert commits.call_count == 1
+
+        # Modifying Push 0 only and pushing [Push 0, Push 1 (up_to_date)] still commits via /upload/commit!
+        with src_store.edit_soundstage_project("Push 0") as payload:
+            payload["text"] = "[Host] Episode 0 revised"
+        mixed = remote.push_remote_projects(
+            ws_url,
+            [("soundstage", "Push 0"), ("soundstage", "Push 1")],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="overwrite",
+            storyboard_takes="all",
+            proxy="http://127.0.0.1:1055",
+            progress=lambda _msg: None,
+        )
+        assert [r["status"] for r in mixed] == ["overwritten", "up_to_date"]
+        assert commits.call_count == 2
+        assert ws_store.soundstage_project("Push 0")[0]["text"] == "[Host] Episode 0 revised"
+

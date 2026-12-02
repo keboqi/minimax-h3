@@ -21,6 +21,7 @@ from h3_app.errors import H3Error
 
 PORT = 17680
 DEFAULT_TAG = "tag:persistent"
+_PEERS_CACHE_TTL = 5.0
 TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 MAGIC_DNS_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net", re.ASCII)
 _lock = Lock()
@@ -41,6 +42,8 @@ class Tailscale:
         root = Path(self.directory.name)
         self.socket = root / "control.sock"
         self.process = None
+        self._peers_lock = Lock()
+        self._peers_cache: tuple[float, list[Peer]] | None = None
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -55,7 +58,7 @@ class Tailscale:
             while not self.socket.exists():
                 if self.process.poll() is not None or time.monotonic() >= deadline:
                     raise H3Error("Tailscale daemon failed to start.")
-                time.sleep(0.05)
+                time.sleep(0.01)
             if self.status().get("BackendState") != "Running":
                 key_path = root / "auth"
                 fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -99,7 +102,13 @@ class Tailscale:
     def serve(self, port: int) -> None:
         self.run("serve", "--bg", f"--http={PORT}", f"http://127.0.0.1:{port}")
 
-    def peers(self) -> list[Peer]:
+    def peers(self, *, refresh: bool = False) -> list[Peer]:
+        peers_lock = getattr(self, "_peers_lock", None)
+        if not refresh and peers_lock is not None:
+            with peers_lock:
+                cached = getattr(self, "_peers_cache", None)
+                if cached is not None and time.monotonic() - cached[0] < _PEERS_CACHE_TTL:
+                    return list(cached[1])
         tag = os.getenv("H3_TAILSCALE_WORKSHOP_TAG", DEFAULT_TAG)
         try:
             status = self.status()
@@ -122,7 +131,11 @@ class Tailscale:
                         host = dns_name
                     peers.append(Peer(peer["ID"], peer.get("HostName") or str(ip), f"http://{host}:{PORT}"))
                     break
-        return sorted(peers, key=lambda peer: (peer.name, peer.id))
+        ordered = sorted(peers, key=lambda peer: (peer.name, peer.id))
+        if peers_lock is not None:
+            with peers_lock:
+                self._peers_cache = (time.monotonic(), ordered)
+        return list(ordered)
 
 
 def client_enabled() -> bool:
@@ -153,9 +166,10 @@ def client() -> Tailscale:
 
 def peer_target(peer_id: str) -> tuple[Peer, str]:
     connection = client()
-    for peer in connection.peers():
-        if peer.id == peer_id:
-            return peer, connection.proxy
+    for refresh in (False, True):
+        for peer in connection.peers(refresh=refresh):
+            if peer.id == peer_id:
+                return peer, connection.proxy
     raise H3Error("The selected Workshop is no longer reachable on Tailscale.")
 
 
@@ -179,7 +193,7 @@ def start_workshop(app, state: Path, *, on_ready=None):
                 connection.serve(listener.getsockname()[1])
                 if on_ready is not None:
                     on_ready()
-                server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+                server = uvicorn.Server(uvicorn.Config(app, log_level="warning", timeout_keep_alive=60))
                 server.run(sockets=[listener])
         except (OSError, subprocess.SubprocessError, H3Error):
             logging.getLogger(__name__).warning("Private Workshop project transfer could not start.")

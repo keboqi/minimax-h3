@@ -20,6 +20,7 @@ from .constants import (
     TRANSFER_HEADER,
     TRANSFER_SCHEMA_VERSION,
     _ARCHIVE_FIRST_RANGE_BYTES,
+    _PARALLEL_UPLOAD_MIN_BYTES,
     build_auth_headers,
     build_clear_takes_outcome,
     clear_local_project_history_takes,

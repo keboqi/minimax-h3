@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
 import json
@@ -55,13 +56,18 @@ def _latest_soundstage_video(audio_path: Path) -> Path | None:
     return max(videos, key=lambda item: item[0])[1] if videos else None
 
 
-def _list_soundstage(store) -> list[dict[str, Any]]:
+def _list_soundstage(store, *, db=None) -> list[dict[str, Any]]:
     if store is None:
         return []
-    with store.connect() as db:
+    if db is not None:
         rows = db.execute(
             "SELECT name, result, updated, payload FROM soundstage_projects ORDER BY updated DESC"
         ).fetchall()
+    else:
+        with store.connect() as conn:
+            rows = conn.execute(
+                "SELECT name, result, updated, payload FROM soundstage_projects ORDER BY updated DESC"
+            ).fetchall()
     items: list[dict[str, Any]] = []
     for row in rows:
         try:
@@ -84,18 +90,22 @@ def _list_soundstage(store) -> list[dict[str, Any]]:
     return items
 
 
-def _list_storyboard(store) -> list[dict[str, Any]]:
+def _list_storyboard(store, *, db=None) -> list[dict[str, Any]]:
     if store is None:
         return []
-    with store.connect() as db:
-        rows = db.execute(
-            "SELECT id, name, updated, "
-            "CASE WHEN json_valid(payload) AND json_type(payload, '$.scenes') = 'array' "
-            "THEN json_array_length(payload, '$.scenes') ELSE 0 END AS scenes, "
-            "CASE WHEN json_valid(payload) AND json_type(payload, '$.takes') = 'object' "
-            "THEN (SELECT COUNT(*) FROM json_each(payload, '$.takes')) ELSE 0 END AS takes "
-            "FROM storyboards ORDER BY updated DESC"
-        ).fetchall()
+    sql = (
+        "SELECT id, name, updated, "
+        "CASE WHEN json_valid(payload) AND json_type(payload, '$.scenes') = 'array' "
+        "THEN json_array_length(payload, '$.scenes') ELSE 0 END AS scenes, "
+        "CASE WHEN json_valid(payload) AND json_type(payload, '$.takes') = 'object' "
+        "THEN (SELECT COUNT(*) FROM json_each(payload, '$.takes')) ELSE 0 END AS takes "
+        "FROM storyboards ORDER BY updated DESC"
+    )
+    if db is not None:
+        rows = db.execute(sql).fetchall()
+    else:
+        with store.connect() as conn:
+            rows = conn.execute(sql).fetchall()
     return [
         {
             "kind": "storyboard",
@@ -157,12 +167,31 @@ def _list_remake(runtime) -> list[dict[str, Any]]:
 
 def list_local_projects(store, runtime) -> list[dict[str, Any]]:
     """Return every local Soundstage, Storyboard, Dubbing, and Remake project, newest first."""
-    items = [
-        *_list_soundstage(store),
-        *_list_storyboard(store),
-        *_list_dubbing(runtime),
-        *_list_remake(runtime),
-    ]
+    from h3_app.dubbing import session as dub_sessions
+    from h3_app.remake.project import FOLDER as REMAKE_FOLDER
+
+    db_items: list[dict[str, Any]] = []
+    if store is not None:
+        with store.connect() as db:
+            db_items.extend(_list_soundstage(store, db=db))
+            db_items.extend(_list_storyboard(store, db=db))
+
+    dub_root = dub_sessions.sessions_dir(runtime).parent / "dubbing-projects"
+    remake_root = Path(runtime.output_dir) / REMAKE_FOLDER
+    has_dub = dub_root.is_dir()
+    has_remake = remake_root.is_dir()
+    if has_dub and has_remake:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-project-list") as pool:
+            dub_fut = pool.submit(_list_dubbing, runtime)
+            rem_fut = pool.submit(_list_remake, runtime)
+            fs_items = [*dub_fut.result(), *rem_fut.result()]
+    else:
+        fs_items = [
+            *(_list_dubbing(runtime) if has_dub else ()),
+            *(_list_remake(runtime) if has_remake else ()),
+        ]
+
+    items = [*db_items, *fs_items]
     items.sort(key=lambda item: item.get("updated") or 0, reverse=True)
     return items
 
@@ -466,6 +495,67 @@ def delete_local_project(
         if on_changed is not None:
             on_changed()
         return outcome
+
+
+def _build_local_lookup(
+    kinds: set[str], *, store, runtime
+) -> Callable[[str, str, str | None], tuple[str, str] | None]:
+    """Preload a single local project index across ``kinds`` to resolve batch skip conflicts in O(1)."""
+    ss_names: set[str] = set()
+    sb_by_id: dict[str, dict[str, Any]] = {}
+    sb_by_name: dict[str, dict[str, Any]] = {}
+    remake_by_key: dict[str, tuple[str, str | None]] = {}
+    remake_by_alias: dict[str, tuple[str, str | None]] = {}
+
+    with _PROJECT_TRANSFER_LOCK:
+        if store is not None and ("soundstage" in kinds or "storyboard" in kinds):
+            with store.connect() as db:
+                if "soundstage" in kinds:
+                    ss_names = {
+                        str(row["name"])
+                        for row in db.execute("SELECT name FROM soundstage_projects").fetchall()
+                    }
+                if "storyboard" in kinds:
+                    for row in db.execute("SELECT id, name FROM storyboards").fetchall():
+                        entry = {"id": str(row["id"]), "name": str(row["name"])}
+                        sb_by_id[entry["id"]] = entry
+                        sb_by_name.setdefault(entry["name"], entry)
+        if "remake" in kinds:
+            from h3_app.remake.project import Projects as RemakeProjects
+
+            for item in RemakeProjects(runtime.output_dir).list():
+                key = str(item.get("key") or "")
+                if not key:
+                    continue
+                pair = (key, str(item["name"]) if item.get("name") else None)
+                remake_by_key[key] = pair
+                for alias in item.get("aliases", ()):
+                    if alias:
+                        remake_by_alias.setdefault(str(alias), pair)
+
+    def lookup(kind: str, project_id: str, remote_name: str | None) -> tuple[str, str] | None:
+        if kind == "soundstage":
+            return (project_id, project_id) if project_id in ss_names else None
+        if kind == "storyboard":
+            match = sb_by_id.get(project_id) or (sb_by_name.get(remote_name) if remote_name else None)
+            return (match["id"], match["name"]) if match is not None else None
+        if kind == "dubbing":
+            from h3_app.dubbing import projects as dubbing_projects
+
+            return (
+                (project_id, project_id)
+                if dubbing_projects.project_mtime_ns(runtime, project_id) is not None
+                else None
+            )
+        if kind == "remake":
+            found = remake_by_key.get(project_id) or remake_by_alias.get(project_id)
+            if found is None:
+                return None
+            local_id, local_name = found
+            return local_id, (local_name or remote_name or local_id)
+        return None
+
+    return lookup
 
 
 def _find_existing_local_project(

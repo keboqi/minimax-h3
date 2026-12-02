@@ -50,9 +50,14 @@ _STORYBOARD_LIST_MEDIA_KEYS = ("ref_images", "ref_videos", "ref_audios")
 _SYMLINK_MODE = 0o120000
 _FILE_TYPE_MASK = 0o170000
 _IO_CHUNK_BYTES = 4 << 20
+_STREAM_CHUNK_BYTES = 256 << 10
 _ARCHIVE_FIRST_RANGE_BYTES = 2 << 20
 _HTTP_MAX_ATTEMPTS = 4
 _MAX_PARALLEL_DOWNLOADS = 3
+_MAX_ARCHIVE_RANGE_WORKERS = 8
+_PARALLEL_UPLOAD_MIN_BYTES = 8 << 20
+_MAX_PARALLEL_UPLOADS = 6
+_EXTRACT_WORKERS = 4
 _MEDIA_PREPARE_WORKERS = 4
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504})
 _PROJECT_TRANSFER_LOCK = PROJECT_TRANSFER_LOCK
@@ -65,6 +70,11 @@ _PRECOMPRESSED_SUFFIXES = frozenset(
         ".avi",
         ".ts",
         ".m2ts",
+        ".ogv",
+        ".3gp",
+        ".flv",
+        ".wmv",
+        ".mp2",
         ".mp3",
         ".m4a",
         ".aac",
@@ -72,6 +82,9 @@ _PRECOMPRESSED_SUFFIXES = frozenset(
         ".opus",
         ".webm",
         ".flac",
+        ".aiff",
+        ".aif",
+        ".pcm",
         # Uncompressed PCM WAVs are high-entropy; storing avoids heavy zlib CPU burn on low-CPU hosts.
         ".wav",
         ".jpg",
@@ -88,10 +101,15 @@ _PRECOMPRESSED_SUFFIXES = frozenset(
         ".pt",
         ".pth",
         ".ckpt",
+        ".onnx",
+        ".gguf",
         ".bin",
         ".zip",
+        ".tar",
         ".gz",
         ".zst",
+        ".lz4",
+        ".br",
         ".bz2",
         ".xz",
     }
@@ -102,7 +120,7 @@ _DUBBING_PLAYER_SKIP_DIRS = frozenset({"lip_sync_cache"})
 _TRANSIENT_FS_PREFIXES = (".saving-", ".replacing-", ".importing-")
 _TRANSIENT_FS_SUFFIXES = (".tmp", ".partial", ".importing", ".replacing")
 _DIGEST_CACHE_MAX_ENTRIES = 16384
-_DIGEST_WORKERS = 4
+_DIGEST_WORKERS = 8
 _INLINE_JSON_MAX_BYTES = 4 << 20
 _MAX_METADATA_BYTES = 64 << 20
 MAX_KNOWN_DIGESTS = 50000

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import hashlib
 import json
@@ -26,8 +27,9 @@ from h3_app.project_transfer import (
     CONFLICT_MODES,
     KIND_LABELS,
     MAX_KNOWN_DIGESTS,
+    PROJECT_KINDS,
+    PROJECT_TRANSFER_LOCK,
     STORYBOARD_TAKES_MODES,
-    serialize_project_transfer,
     TRANSFER_HEADER,
     TRANSFER_SCHEMA_VERSION,
     build_auth_headers,
@@ -48,6 +50,7 @@ from h3_app.project_transfer import (
     project_export_stamp,
     rename_local_project,
 )
+from h3_app.project_transfer.catalog import _find_existing_local_project
 from h3_app.workspace_store import request_owner
 from h3_app.project_transfer.constants import _IO_CHUNK_BYTES
 from h3_gpu import is_cpu_only
@@ -104,13 +107,28 @@ class _ExportArchiveCache:
                 if all(entry.path != path for entry in self._entries.values()):
                     self._discard_locked(path)
 
-    def resume(self, runtime, kind: str, project_id: str, etag: str) -> Path | None:
+    def resume(
+        self,
+        runtime,
+        kind: str,
+        project_id: str,
+        etag: str,
+        *,
+        takes_mode: str | None = None,
+        prefix: str | None = None,
+    ) -> Path | None:
         scope = (str(Path(runtime.output_dir).resolve()), str(Path(runtime.outputs_dir).resolve()), kind, project_id)
         with self._lock:
             now = time.monotonic()
             self._evict_locked(now)
             for key, entry in self._entries.items():
-                if key[:4] == scope and etag == f'"{entry.path.stem}"':
+                if key[:4] != scope or etag != f'"{entry.path.stem}"':
+                    continue
+                if takes_mode is not None and not key[4].endswith(f":{takes_mode}"):
+                    continue
+                if prefix is not None and not key[4].startswith(f"{prefix}:"):
+                    continue
+                if entry.path.is_file():
                     entry.last_access = now
                     return entry.path
         return None
@@ -200,6 +218,7 @@ class _ExportArchiveCache:
         store,
         runtime,
         storyboard_takes: str = "all",
+        plan: Any | None = None,
     ) -> Path:
         takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
         stamp = project_export_stamp(
@@ -213,6 +232,7 @@ class _ExportArchiveCache:
             f"full:{takes_mode}",
             stamp,
         )
+        extra_kwargs = {"plan": plan} if plan is not None else {}
         return self._build_cached(
             cache_key,
             stale_predicate=lambda k: k[:5] == cache_key[:5],
@@ -223,6 +243,7 @@ class _ExportArchiveCache:
                 store=store,
                 runtime=runtime,
                 storyboard_takes=takes_mode,
+                **extra_kwargs,
             ),
         )
 
@@ -268,7 +289,7 @@ class _ExportArchiveCache:
         matched = sorted(plan.reusable_digests & known_set)
         if not matched:
             return "archive", self.get_or_build(
-                kind, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode
+                kind, project_id, store=store, runtime=runtime, storyboard_takes=takes_mode, plan=plan
             )
         matched_hash = hashlib.sha256("\n".join(matched).encode("utf-8")).hexdigest()[:24]
         cache_key = (
@@ -389,15 +410,22 @@ def install_project_transfer_routes(
         }
 
     @app.get("/api/projects/transfer/export", include_in_schema=False)
-    @serialize_project_transfer
-    def transfer_export(kind: str, id: str, storyboard_takes: str = "all"):
+    def transfer_export(request: Request, kind: str, id: str, storyboard_takes: str = "all"):
         try:
+            takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
+            runtime = runtime_config()
+            if request.headers.get("range") and request.headers.get("if-range"):
+                cached = _EXPORT_CACHE.resume(
+                    runtime, kind, id, request.headers["if-range"], takes_mode=takes_mode, prefix="full"
+                )
+                if cached is not None:
+                    return _EXPORT_CACHE.response(cached, _archive_filename(kind, id))
             archive_path = _EXPORT_CACHE.get_or_build(
                 kind,
                 id,
                 store=store,
-                runtime=runtime_config(),
-                storyboard_takes=storyboard_takes,
+                runtime=runtime,
+                storyboard_takes=takes_mode,
             )
         except (H3Error, ValueError) as exc:
             status_code = 404 if _is_not_found_error(exc) else 400
@@ -409,7 +437,6 @@ def install_project_transfer_routes(
         return _EXPORT_CACHE.response(archive_path, _archive_filename(kind, id))
 
     @app.post("/api/projects/transfer/delta", include_in_schema=False)
-    @serialize_project_transfer
     def transfer_delta(request: Request, body: dict = Body(...)):
         if not isinstance(body, dict):
             raise HTTPException(
@@ -436,13 +463,19 @@ def install_project_transfer_routes(
             )
         if len(raw_digests) > MAX_KNOWN_DIGESTS:
             raise HTTPException(status_code=400, detail="Too many known_digests.", headers={TRANSFER_HEADER: "1"})
+        storyboard_takes = str(body.get("storyboard_takes") or "all")
+        try:
+            takes_mode = _effective_storyboard_takes(kind, storyboard_takes)
+        except (H3Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc), headers={TRANSFER_HEADER: "1"}) from exc
         runtime = runtime_config()
         if request.headers.get("range") and request.headers.get("if-range"):
-            cached = _EXPORT_CACHE.resume(runtime, kind, project_id, request.headers["if-range"])
+            cached = _EXPORT_CACHE.resume(
+                runtime, kind, project_id, request.headers["if-range"], takes_mode=takes_mode
+            )
             if cached is not None:
                 return _EXPORT_CACHE.response(cached, _archive_filename(kind, project_id))
         expected_tree_digest = str(body.get("expected_tree_digest") or "")
-        storyboard_takes = str(body.get("storyboard_takes") or "all")
         try:
             outcome, payload = _EXPORT_CACHE.get_or_build_delta(
                 kind,
@@ -451,7 +484,7 @@ def install_project_transfer_routes(
                 runtime=runtime,
                 known_digests=raw_digests,
                 expected_tree_digest=expected_tree_digest,
-                storyboard_takes=storyboard_takes,
+                storyboard_takes=takes_mode,
             )
         except (H3Error, ValueError) as exc:
             status_code = 404 if _is_not_found_error(exc) else 400
@@ -467,10 +500,85 @@ def install_project_transfer_routes(
 
     if private_workshop:
         upload_lock = threading.Lock()
+        uploads_lock = threading.Lock()
+        upload_ttl_seconds = 600.0
+        max_archive_bytes = 20 << 30
+
+        @dataclass
+        class _UploadSession:
+            upload_id: str
+            directory: tempfile.TemporaryDirectory
+            archive: Path
+            size: int
+            updated_at: float
+            intervals: list[tuple[int, int]]
+            active_writers: int = 0
+            aborted: bool = False
+
+            def record_range(self, start: int, end: int) -> None:
+                if end <= start:
+                    return
+                merged: list[tuple[int, int]] = []
+                placed = False
+                cur_s, cur_e = start, end
+                for iv_s, iv_e in self.intervals:
+                    if iv_e < cur_s:
+                        merged.append((iv_s, iv_e))
+                    elif cur_e < iv_s:
+                        if not placed:
+                            merged.append((cur_s, cur_e))
+                            placed = True
+                        merged.append((iv_s, iv_e))
+                    else:
+                        cur_s = min(cur_s, iv_s)
+                        cur_e = max(cur_e, iv_e)
+                if not placed:
+                    merged.append((cur_s, cur_e))
+                self.intervals = merged
+
+        active_uploads: dict[str, _UploadSession] = {}
+
+        def _cleanup_expired_uploads_locked(now: float) -> list[tempfile.TemporaryDirectory]:
+            reap: list[tempfile.TemporaryDirectory] = []
+            expired = [
+                uid
+                for uid, sess in active_uploads.items()
+                if sess.active_writers == 0 and (sess.aborted or now - sess.updated_at > upload_ttl_seconds)
+            ]
+            for uid in expired:
+                reap.append(active_uploads.pop(uid).directory)
+            return reap
+
+        def _cleanup_all_uploads() -> None:
+            with uploads_lock:
+                dirs = [sess.directory for sess in active_uploads.values()]
+                active_uploads.clear()
+            for d in dirs:
+                d.cleanup()
+
+        atexit.register(_cleanup_all_uploads)
 
         @app.get("/api/projects/transfer/upload/overwrite", include_in_schema=False)
-        def transfer_upload_overwrite(kind: str, id: str, name: str = "", storyboard_takes: str = "all"):
+        def transfer_upload_overwrite(
+            kind: str,
+            id: str,
+            name: str = "",
+            storyboard_takes: str = "all",
+            conflict: str = "overwrite",
+        ):
             try:
+                if conflict == "skip":
+                    if kind not in PROJECT_KINDS:
+                        raise H3Error(f"Unsupported project kind: {kind!r}")
+                    normalize_storyboard_takes(storyboard_takes)
+                    with PROJECT_TRANSFER_LOCK:
+                        found = _find_existing_local_project(
+                            kind, id, name or None, store=store, runtime=runtime_config()
+                        )
+                    if found is None:
+                        return {}
+                    local_id, local_name = found
+                    return {"exists": True, "id": local_id, "name": local_name}
                 target = inspect_local_project_for_delta(
                     kind, id, name, store=store, runtime=runtime_config(), storyboard_takes=storyboard_takes,
                 )
@@ -485,8 +593,160 @@ def install_project_transfer_routes(
                 "name": target.local_name,
             }
 
+        @app.post("/api/projects/transfer/upload/commit", include_in_schema=False)
+        async def transfer_upload_commit():
+            if not upload_lock.acquire(timeout=60.0):
+                raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
+            try:
+                if on_imported is not None:
+                    await run_in_threadpool(on_imported)
+                return {"committed": True}
+            finally:
+                upload_lock.release()
+
+        @app.post("/api/projects/transfer/upload/init", include_in_schema=False)
+        def transfer_upload_init(size: int):
+            if size <= 0 or size > max_archive_bytes:
+                raise HTTPException(status_code=413 if size > max_archive_bytes else 400, detail="Invalid archive size.")
+            now = time.monotonic()
+            with uploads_lock:
+                reap = _cleanup_expired_uploads_locked(now)
+                if len(active_uploads) >= 2:
+                    for d in reap:
+                        d.cleanup()
+                    raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
+                directory = tempfile.TemporaryDirectory(prefix="h3-workshop-mpupload-")
+                archive = Path(directory.name) / "project.zip"
+                with archive.open("wb") as handle:
+                    handle.truncate(size)
+                upload_id = uuid.uuid4().hex
+                active_uploads[upload_id] = _UploadSession(
+                    upload_id=upload_id,
+                    directory=directory,
+                    archive=archive,
+                    size=size,
+                    updated_at=now,
+                    intervals=[],
+                )
+            for d in reap:
+                d.cleanup()
+            return {"upload_id": upload_id}
+
+        @app.put("/api/projects/transfer/upload/part", include_in_schema=False)
+        async def transfer_upload_part(request: Request, upload_id: str, offset: int):
+            with uploads_lock:
+                session = active_uploads.get(upload_id)
+                if session is None or session.aborted:
+                    raise HTTPException(status_code=404, detail="Upload session expired or not found.")
+                if offset < 0 or offset >= session.size:
+                    raise HTTPException(status_code=400, detail="Invalid upload part offset.")
+                session.active_writers += 1
+                session.updated_at = time.monotonic()
+
+            reap_dir: tempfile.TemporaryDirectory | None = None
+            cur_pos = offset
+            try:
+                pending_write: asyncio.Task[int] | None = None
+                buffer = bytearray()
+                with session.archive.open("r+b", buffering=0) as handle:
+                    handle.seek(offset)
+                    try:
+                        async for chunk in request.stream():
+                            if not chunk:
+                                continue
+                            if cur_pos + len(buffer) + len(chunk) > session.size:
+                                raise HTTPException(status_code=413, detail="Upload part exceeds archive size.")
+                            buffer.extend(chunk)
+                            if len(buffer) >= _IO_CHUNK_BYTES:
+                                payload = bytes(buffer)
+                                buffer.clear()
+                                if pending_write is not None:
+                                    await pending_write
+                                cur_pos += len(payload)
+                                pending_write = asyncio.create_task(run_in_threadpool(handle.write, payload))
+                        if pending_write is not None:
+                            await pending_write
+                            pending_write = None
+                        if buffer:
+                            payload = bytes(buffer)
+                            buffer.clear()
+                            cur_pos += len(payload)
+                            await run_in_threadpool(handle.write, payload)
+                    finally:
+                        if pending_write is not None:
+                            await asyncio.gather(pending_write, return_exceptions=True)
+
+                with uploads_lock:
+                    session.updated_at = time.monotonic()
+                    session.record_range(offset, cur_pos)
+                return {"written": cur_pos - offset}
+            finally:
+                with uploads_lock:
+                    session.active_writers -= 1
+                    if session.aborted and session.active_writers == 0 and active_uploads.get(upload_id) is session:
+                        reap_dir = active_uploads.pop(upload_id).directory
+                if reap_dir is not None:
+                    reap_dir.cleanup()
+
+        @app.post("/api/projects/transfer/upload/complete", include_in_schema=False)
+        async def transfer_upload_complete(
+            upload_id: str,
+            conflict: str = "rename",
+            expected_local_digest: str | None = None,
+            commit: bool = True,
+        ):
+            if conflict not in CONFLICT_MODES:
+                raise HTTPException(status_code=400, detail="Invalid conflict policy.")
+            with uploads_lock:
+                session = active_uploads.get(upload_id)
+                if session is None or session.aborted:
+                    raise HTTPException(status_code=404, detail="Upload session expired or not found.")
+                if session.active_writers > 0 or session.intervals != [(0, session.size)]:
+                    raise HTTPException(status_code=400, detail="Incomplete project archive upload.")
+                active_uploads.pop(upload_id, None)
+
+            try:
+                if not upload_lock.acquire(timeout=60.0):
+                    raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
+                try:
+                    result = await run_in_threadpool(
+                        import_project_archive,
+                        session.archive,
+                        store=store,
+                        runtime=runtime_config(),
+                        conflict=conflict,
+                        expected_local_digest=expected_local_digest,
+                    )
+                    if commit and on_imported is not None and result["status"] in {"imported", "renamed", "overwritten"}:
+                        await run_in_threadpool(on_imported)
+                    return result
+                finally:
+                    upload_lock.release()
+            except (H3Error, ValueError, zipfile.BadZipFile) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            finally:
+                session.directory.cleanup()
+
+        @app.delete("/api/projects/transfer/upload/{upload_id}", include_in_schema=False)
+        def transfer_upload_abort(upload_id: str):
+            reap_dir: tempfile.TemporaryDirectory | None = None
+            with uploads_lock:
+                session = active_uploads.get(upload_id)
+                if session is not None:
+                    session.aborted = True
+                    if session.active_writers == 0:
+                        reap_dir = active_uploads.pop(upload_id).directory
+            if reap_dir is not None:
+                reap_dir.cleanup()
+            return {"aborted": True}
+
         @app.put("/api/projects/transfer/upload", include_in_schema=False)
-        async def transfer_upload(request: Request, conflict: str = "rename", expected_local_digest: str | None = None):
+        async def transfer_upload(
+            request: Request,
+            conflict: str = "rename",
+            expected_local_digest: str | None = None,
+            commit: bool = True,
+        ):
             if conflict not in CONFLICT_MODES:
                 raise HTTPException(status_code=400, detail="Invalid conflict policy.")
             if request.headers.get("content-type") != "application/zip":
@@ -497,23 +757,35 @@ def install_project_transfer_routes(
                 with tempfile.TemporaryDirectory(prefix="h3-workshop-upload-") as directory:
                     archive = Path(directory) / "project.zip"
                     size = 0
+                    pending_write: asyncio.Task[int] | None = None
                     buffer = bytearray()
-                    with archive.open("wb", buffering=_IO_CHUNK_BYTES) as handle:
-                        async for chunk in request.stream():
-                            size += len(chunk)
-                            if size > 20 << 30:
-                                raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
-                            buffer.extend(chunk)
-                            if len(buffer) >= _IO_CHUNK_BYTES:
-                                await run_in_threadpool(handle.write, buffer)
+                    with archive.open("wb", buffering=0) as handle:
+                        try:
+                            async for chunk in request.stream():
+                                size += len(chunk)
+                                if size > max_archive_bytes:
+                                    raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
+                                buffer.extend(chunk)
+                                if len(buffer) >= _IO_CHUNK_BYTES:
+                                    payload = bytes(buffer)
+                                    buffer.clear()
+                                    if pending_write is not None:
+                                        await pending_write
+                                    pending_write = asyncio.create_task(run_in_threadpool(handle.write, payload))
+                            if pending_write is not None:
+                                await pending_write
+                                pending_write = None
+                            if buffer:
+                                await run_in_threadpool(handle.write, bytes(buffer))
                                 buffer.clear()
-                        if buffer:
-                            await run_in_threadpool(handle.write, buffer)
+                        finally:
+                            if pending_write is not None:
+                                await asyncio.gather(pending_write, return_exceptions=True)
                     result = await run_in_threadpool(
                         import_project_archive, archive, store=store, runtime=runtime_config(), conflict=conflict,
                         expected_local_digest=expected_local_digest,
                     )
-                    if on_imported is not None and result["status"] in {"imported", "renamed", "overwritten"}:
+                    if commit and on_imported is not None and result["status"] in {"imported", "renamed", "overwritten"}:
                         await run_in_threadpool(on_imported)
                     return result
             except (H3Error, ValueError, zipfile.BadZipFile) as exc:

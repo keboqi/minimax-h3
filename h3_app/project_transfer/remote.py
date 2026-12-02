@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from itertools import count
 import json
 from pathlib import Path
 import re
@@ -12,7 +11,6 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-import uuid
 import zipfile
 
 import httpx
@@ -23,13 +21,12 @@ from h3_app.errors import H3Error
 from .archive import (
     _LocalOverwriteState,
     _MissingReusedFileError,
-    _archive_filename,
     _format_bytes,
     _plural,
     _register_imported_media_batch,
     _transfer_result,
 )
-from .catalog import _find_existing_local_project
+from .catalog import _build_local_lookup
 from .constants import (
     CONFLICT_MODES,
     KIND_LABELS,
@@ -38,8 +35,10 @@ from .constants import (
     TRANSFER_HEADER,
     _HTTP_MAX_ATTEMPTS,
     _IO_CHUNK_BYTES,
+    _MAX_ARCHIVE_RANGE_WORKERS,
     _MAX_PARALLEL_DOWNLOADS,
-    _PROJECT_TRANSFER_LOCK,
+    _MAX_PARALLEL_UPLOADS,
+    _STREAM_CHUNK_BYTES,
     _TRANSIENT_HTTP_STATUSES,
     normalize_server_url,
     normalize_storyboard_takes,
@@ -111,66 +110,266 @@ def fetch_remote_projects(
     return data
 
 
+@dataclass
+class _PreparedPush:
+    kind: str
+    project_id: str
+    display: str
+    immediate_result: dict[str, Any] | None = None
+    archive_path: Path | None = None
+    upload_params: dict[str, str] | None = None
+
+
+def _upload_archive_multipart(
+    client: httpx.Client,
+    upload_url: str,
+    base_url: str,
+    archive: Path,
+    size: int,
+    upload_params: Mapping[str, str],
+    display: str,
+    progress: Callable[[str], None],
+) -> dict[str, Any] | None:
+    """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
+    init_resp: httpx.Response | None = None
+    for attempt in range(_HTTP_MAX_ATTEMPTS):
+        try:
+            init_resp = client.post(f"{upload_url}/init", params={"size": str(size)})
+        except httpx.RequestError:
+            if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                time.sleep(_pkg._retry_sleep_seconds(attempt))
+                continue
+            raise
+        if init_resp.status_code in (404, 405):
+            return None
+        if init_resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
+            time.sleep(_pkg._retry_sleep_seconds(attempt, init_resp))
+            continue
+        break
+    assert init_resp is not None
+    if not init_resp.is_success:
+        raise _translate_http_error(init_resp, base_url)
+    init_payload = init_resp.json()
+    upload_id = str(init_payload.get("upload_id") or "") if isinstance(init_payload, dict) else ""
+    if not upload_id:
+        raise H3Error("Workshop did not return a valid upload session.")
+
+    part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + _IO_CHUNK_BYTES - 1) // _IO_CHUNK_BYTES))
+    span = (size + part_workers - 1) // part_workers
+    sent_lock = threading.Lock()
+    sent_total = 0
+    last_report = time.monotonic()
+
+    def report_delta(delta: int) -> None:
+        nonlocal sent_total, last_report
+        msg: str | None = None
+        with sent_lock:
+            sent_total += delta
+            now = time.monotonic()
+            if now - last_report >= 0.4:
+                last_report = now
+                msg = f"Uploading {display} · {_format_bytes(sent_total)} of {_format_bytes(size)}"
+        if msg is not None:
+            progress(msg)
+
+    def send_part(first: int, end_excl: int) -> None:
+        part_len = end_excl - first
+        for attempt in range(_HTTP_MAX_ATTEMPTS):
+            part_sent = 0
+
+            def part_chunks():
+                nonlocal part_sent
+                remaining = part_len
+                with archive.open("rb") as handle:
+                    handle.seek(first)
+                    while remaining > 0:
+                        chunk = handle.read(min(_IO_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        part_sent += len(chunk)
+                        yield chunk
+                        report_delta(len(chunk))
+
+            resp: httpx.Response | None = None
+            try:
+                resp = client.put(
+                    f"{upload_url}/part",
+                    params={"upload_id": upload_id, "offset": str(first)},
+                    headers={"Content-Type": "application/octet-stream", "Content-Length": str(part_len)},
+                    content=part_chunks(),
+                )
+                if resp.is_success:
+                    return
+                if resp.status_code not in _TRANSIENT_HTTP_STATUSES or attempt + 1 >= _HTTP_MAX_ATTEMPTS:
+                    raise _translate_http_error(resp, base_url)
+            except httpx.RequestError:
+                if attempt + 1 >= _HTTP_MAX_ATTEMPTS:
+                    raise
+            if part_sent:
+                with sent_lock:
+                    nonlocal sent_total
+                    sent_total = max(0, sent_total - part_sent)
+            time.sleep(_pkg._retry_sleep_seconds(attempt, resp))
+
+    completed = False
+    try:
+        with ThreadPoolExecutor(max_workers=part_workers, thread_name_prefix="h3-push-part") as pool:
+            futures = [
+                pool.submit(send_part, first, min(first + span, size))
+                for first in range(0, size, span)
+            ]
+            for fut in futures:
+                fut.result()
+        progress(f"Saving {display} on Workshop…")
+        comp_resp = client.post(
+            f"{upload_url}/complete",
+            params={**upload_params, "upload_id": upload_id},
+        )
+        if not comp_resp.is_success:
+            raise _translate_http_error(comp_resp, base_url)
+        completed = True
+        result = comp_resp.json()
+        if not isinstance(result, dict) or not result.get("message"):
+            raise H3Error("Workshop did not confirm the save.")
+        return result
+    finally:
+        if not completed:
+            try:
+                client.delete(f"{upload_url}/{upload_id}")
+            except httpx.RequestError:
+                pass
+
+
 def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
     storyboard_takes: str, proxy: str, progress: Callable[[str], None],
 ) -> list[dict[str, Any]]:
-    """Push selected projects, reusing content on an existing overwrite target."""
-    results = []
+    """Push selected projects, reusing content on overwrite, skipping existing fast, and pipelining prep."""
+    if conflict not in CONFLICT_MODES:
+        raise H3Error(f"Unsupported conflict mode: {conflict!r}")
+    takes_mode = normalize_storyboard_takes(storyboard_takes)
+    items = [_normalize_selection_item(entry) for entry in selections]
+    if not items:
+        return []
+
+    total_items = len(items)
+    results: list[dict[str, Any]] = []
     timeout = httpx.Timeout(60, connect=10, read=600)
+    limits = httpx.Limits(max_connections=16, max_keepalive_connections=12, keepalive_expiry=30.0)
+    normalized_base = base_url.rstrip("/")
+    upload_url = f"{normalized_base}/api/projects/transfer/upload"
+    multipart_supported = True
+    has_uncommitted_changes = False
+
     with (
         TemporaryDirectory(prefix="h3-project-push-") as directory,
-        httpx.Client(timeout=timeout, **http_client_options(proxy)) as client,
+        httpx.Client(timeout=timeout, limits=limits, **http_client_options(proxy)) as client,
     ):
-        archive = Path(directory) / "project.zip"
-        upload_url = f"{base_url}/api/projects/transfer/upload"
-        for selection in selections:
-            kind, project_id, name = _normalize_selection_item(selection)
-            display = name or project_id
-            try:
-                upload_params = {"conflict": conflict}
-                target = {}
-                if conflict == "overwrite":
-                    progress(f"Checking {display} on Workshop…")
-                    response = client.get(
-                        f"{upload_url}/overwrite",
-                        params={"kind": kind, "id": project_id, "name": name or "",
-                                "storyboard_takes": storyboard_takes},
-                    )
-                    if response.status_code not in (404, 405):
-                        if not response.is_success:
-                            raise _translate_http_error(response, base_url)
-                        target = response.json()
-                        if not isinstance(target, dict):
-                            raise H3Error("Workshop returned an invalid overwrite target.")
+        tmp_root = Path(directory)
 
+        def prepare_item(idx: int) -> _PreparedPush:
+            kind, project_id, name = items[idx]
+            display = name or project_id
+            archive = tmp_root / f"project_{idx}.zip"
+            upload_params: dict[str, str] = {"conflict": conflict}
+            target: dict[str, Any] = {}
+
+            if conflict in {"overwrite", "skip"}:
+                if idx == 0 or total_items == 1:
+                    progress(f"Checking {display} on Workshop…")
+                query_params: dict[str, str] = {
+                    "kind": kind,
+                    "id": project_id,
+                    "name": name or "",
+                    "storyboard_takes": takes_mode,
+                }
+                if conflict == "skip":
+                    query_params["conflict"] = "skip"
+                response = client.get(f"{upload_url}/overwrite", params=query_params)
+                if response.status_code not in (404, 405):
+                    if not response.is_success:
+                        raise _translate_http_error(response, normalized_base)
+                    parsed = response.json()
+                    if not isinstance(parsed, dict):
+                        raise H3Error("Workshop returned an invalid overwrite target.")
+                    target = parsed
+
+            if conflict == "skip" and target.get("id"):
+                local_id = str(target["id"])
+                local_name = str(target.get("name") or local_id)
+                orig_name = (name or local_name) if kind in {"storyboard", "remake"} else local_name
+                return _PreparedPush(
+                    kind=kind,
+                    project_id=project_id,
+                    display=display,
+                    immediate_result=_transfer_result(
+                        kind, project_id, orig_name, local_id, local_name, "skipped"
+                    ),
+                )
+
+            if idx == 0 or total_items == 1:
                 progress(f"Preparing {display}…")
-                if tree_digest := target.get("tree_digest"):
-                    plan = build_project_export_plan(
-                        kind, project_id, store=store, runtime=runtime,
-                        storyboard_takes=storyboard_takes, compute_digests=True,
-                    )
-                    if plan.portable_digest == tree_digest:
-                        results.append(_transfer_result(
+            plan = None
+            if conflict == "overwrite" and (tree_digest := target.get("tree_digest")):
+                plan = build_project_export_plan(
+                    kind, project_id, store=store, runtime=runtime,
+                    storyboard_takes=takes_mode, compute_digests=True,
+                )
+                if plan.portable_digest == tree_digest:
+                    return _PreparedPush(
+                        kind=kind,
+                        project_id=project_id,
+                        display=display,
+                        immediate_result=_transfer_result(
                             kind, project_id, plan.display_name,
                             target["id"], target["name"], "up_to_date",
-                        ))
-                        continue
-                    known = target["known_digests"]
-                    if plan.reusable_digests.intersection(known):
-                        export_project_delta_archive(
-                            kind, project_id, archive, store=store, runtime=runtime,
-                            storyboard_takes=storyboard_takes, known_digests=known, plan=plan,
-                        )
-                        upload_params["expected_local_digest"] = tree_digest
-                if not archive.exists():
-                    export_project_archive(
-                        kind, project_id, archive, store=store, runtime=runtime,
-                        storyboard_takes=storyboard_takes,
+                        ),
                     )
-                size = archive.stat().st_size
-                progress(f"Uploading {display} to Workshop…")
+                known = target.get("known_digests") or ()
+                if plan.reusable_digests.intersection(known):
+                    export_project_delta_archive(
+                        kind, project_id, archive, store=store, runtime=runtime,
+                        storyboard_takes=takes_mode, known_digests=known, plan=plan,
+                    )
+                    upload_params["expected_local_digest"] = str(tree_digest)
+            if not archive.exists():
+                extra = {"plan": plan} if plan is not None else {}
+                export_project_archive(
+                    kind, project_id, archive, store=store, runtime=runtime,
+                    storyboard_takes=takes_mode, **extra,
+                )
+            return _PreparedPush(
+                kind=kind,
+                project_id=project_id,
+                display=display,
+                archive_path=archive,
+                upload_params=upload_params,
+            )
 
+        def send_prepared(idx: int, prepared: _PreparedPush) -> dict[str, Any]:
+            nonlocal multipart_supported, has_uncommitted_changes
+            if prepared.immediate_result is not None:
+                return prepared.immediate_result
+            assert prepared.archive_path is not None and prepared.upload_params is not None
+            archive = prepared.archive_path
+            display = prepared.display
+            upload_params = dict(prepared.upload_params)
+            commit_now = idx == total_items - 1
+            if total_items > 1 and not commit_now:
+                upload_params["commit"] = "false"
+
+            size = archive.stat().st_size
+            progress(f"Uploading {display} to Workshop…")
+            result: dict[str, Any] | None = None
+            if multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES:
+                result = _upload_archive_multipart(
+                    client, upload_url, normalized_base, archive, size, upload_params, display, progress
+                )
+                if result is None:
+                    multipart_supported = False
+
+            if result is None:
                 def chunks():
                     sent = 0
                     last_report = time.monotonic()
@@ -190,18 +389,69 @@ def push_remote_projects(
                     content=chunks(),
                 )
                 if not response.is_success:
-                    raise _translate_http_error(response, base_url)
-                result = response.json()
-                if not isinstance(result, dict) or not result.get("message"):
+                    raise _translate_http_error(response, normalized_base)
+                parsed = response.json()
+                if not isinstance(parsed, dict) or not parsed.get("message"):
                     raise H3Error("Workshop did not confirm the save.")
-                results.append(result)
-            except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
-                results.append({
-                    "kind": kind, "source_id": project_id, "source_name": display,
-                    "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
-                })
-            finally:
-                archive.unlink(missing_ok=True)
+                result = parsed
+
+            if result.get("status") in {"imported", "renamed", "overwritten"}:
+                has_uncommitted_changes = not commit_now
+            return result
+
+        try:
+            if total_items == 1:
+                kind, project_id, name = items[0]
+                display = name or project_id
+                archive = tmp_root / "project_0.zip"
+                try:
+                    prepared = prepare_item(0)
+                    results.append(send_prepared(0, prepared))
+                except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
+                    results.append({
+                        "kind": kind, "source_id": project_id, "source_name": display,
+                        "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
+                    })
+                finally:
+                    archive.unlink(missing_ok=True)
+            else:
+                prep_workers = min(_MAX_PARALLEL_DOWNLOADS, total_items)
+                with ThreadPoolExecutor(max_workers=prep_workers, thread_name_prefix="h3-push-prep") as pool:
+                    in_flight: dict[int, Future[_PreparedPush]] = {}
+                    next_submit = 0
+
+                    def refill() -> None:
+                        nonlocal next_submit
+                        while len(in_flight) < prep_workers and next_submit < total_items:
+                            in_flight[next_submit] = pool.submit(prepare_item, next_submit)
+                            next_submit += 1
+
+                    refill()
+                    for idx in range(total_items):
+                        kind, project_id, name = items[idx]
+                        display = name or project_id
+                        archive = tmp_root / f"project_{idx}.zip"
+                        fut = in_flight.pop(idx)
+                        try:
+                            prepared = fut.result()
+                            results.append(send_prepared(idx, prepared))
+                        except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
+                            results.append({
+                                "kind": kind, "source_id": project_id, "source_name": display,
+                                "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
+                            })
+                        finally:
+                            archive.unlink(missing_ok=True)
+                            refill()
+        finally:
+            if has_uncommitted_changes:
+                progress("Saving pushed projects on Workshop…")
+                try:
+                    commit_resp = client.post(f"{upload_url}/commit")
+                    if commit_resp.status_code not in (404, 405) and not commit_resp.is_success:
+                        raise _translate_http_error(commit_resp, normalized_base)
+                except (H3Error, httpx.RequestError):
+                    pass
     return results
 
 
@@ -217,19 +467,6 @@ def _normalize_selection_item(raw: Any) -> tuple[str, str, str | None]:
         if len(raw) == 2:
             return str(raw[0]), str(raw[1]), None
     raise H3Error("Each selection item must specify kind and id.")
-
-
-def _precheck_skip_conflict(
-    kind: str, project_id: str, remote_name: str | None, *, store, runtime
-) -> dict[str, Any] | None:
-    """Return an immediate skip result when ``conflict == 'skip'`` can be resolved without downloading."""
-    with _PROJECT_TRANSFER_LOCK:
-        found = _find_existing_local_project(kind, project_id, remote_name, store=store, runtime=runtime)
-    if found is None:
-        return None
-    local_id, local_name = found
-    orig_name = (remote_name or local_name) if kind in {"storyboard", "remake"} else local_name
-    return _transfer_result(kind, project_id, orig_name, local_id, local_name, "skipped")
 
 
 def _parse_content_range_start(header_value: str | None) -> int | None:
@@ -255,7 +492,16 @@ def _download_archive_tail(
 ) -> None:
     """Write disjoint ranges of one immutable archive, keeping its contiguous prefix for retry."""
     remaining = total - start
-    workers = min(_MAX_PARALLEL_DOWNLOADS, (remaining + _pkg._ARCHIVE_FIRST_RANGE_BYTES - 1) // _pkg._ARCHIVE_FIRST_RANGE_BYTES)
+    max_range_workers = _MAX_PARALLEL_DOWNLOADS
+    if remaining >= (32 << 20):
+        max_range_workers = max(
+            _MAX_PARALLEL_DOWNLOADS,
+            min(_MAX_ARCHIVE_RANGE_WORKERS, remaining // (8 << 20)),
+        )
+    workers = min(
+        max_range_workers,
+        (remaining + _pkg._ARCHIVE_FIRST_RANGE_BYTES - 1) // _pkg._ARCHIVE_FIRST_RANGE_BYTES,
+    )
     span = (total - start + workers - 1) // workers
     done = start
     lock = threading.Lock()
@@ -275,14 +521,15 @@ def _download_archive_tail(
                                     or response.headers.get("content-range") != f"bytes {offset}-{last}/{total}"
                                     or response.headers.get("content-encoding", "identity") != "identity"):
                                 raise ValueError("Remote archive range changed or is unavailable")
-                            for chunk in response.iter_bytes(chunk_size=256 << 10):
+                            for chunk in response.iter_bytes(chunk_size=_STREAM_CHUNK_BYTES):
                                 if handle.tell() + len(chunk) > last + 1:
                                     raise ValueError("Oversized archive range")
                                 handle.write(chunk)
                                 if on_bytes:
                                     with lock:
                                         done += len(chunk)
-                                        on_bytes(done, total)
+                                        current_done = done
+                                    on_bytes(current_done, total)
                 except httpx.RequestError:
                     if attempt + 1 == _HTTP_MAX_ATTEMPTS:
                         raise
@@ -404,14 +651,21 @@ def _stream_archive_with_resume(
                             continue
                         split_tail = True
 
+                last_reported_bytes = downloaded
                 with archive_path.open(mode, buffering=_IO_CHUNK_BYTES) as handle:
                     for chunk in response.iter_bytes():
                         if not chunk:
                             continue
                         handle.write(chunk)
                         downloaded += len(chunk)
-                        if on_bytes is not None:
+                        if on_bytes is not None and (
+                            downloaded - last_reported_bytes >= _STREAM_CHUNK_BYTES
+                            or (total_bytes > 0 and downloaded >= total_bytes)
+                        ):
+                            last_reported_bytes = downloaded
                             on_bytes(downloaded, total_bytes)
+                if on_bytes is not None and downloaded > last_reported_bytes:
+                    on_bytes(downloaded, total_bytes)
 
             if split_tail and etag and downloaded == _pkg._ARCHIVE_FIRST_RANGE_BYTES:
                 try:
@@ -559,11 +813,17 @@ def import_remote_projects(
     pending_indices: list[int] = []
 
     if conflict == "skip":
+        check_kinds = {kind for kind, _pid, _name in items if kind in PROJECT_KINDS}
+        lookup = _build_local_lookup(check_kinds, store=store, runtime=runtime) if check_kinds else None
         for index, (kind, project_id, remote_name) in enumerate(items):
-            if kind in PROJECT_KINDS:
-                skipped = _precheck_skip_conflict(kind, project_id, remote_name, store=store, runtime=runtime)
-                if skipped is not None:
-                    ordered_results[index] = skipped
+            if lookup is not None and kind in PROJECT_KINDS:
+                found = lookup(kind, project_id, remote_name)
+                if found is not None:
+                    local_id, local_name = found
+                    orig_name = (remote_name or local_name) if kind in {"storyboard", "remake"} else local_name
+                    ordered_results[index] = _transfer_result(
+                        kind, project_id, orig_name, local_id, local_name, "skipped"
+                    )
                     continue
             pending_indices.append(index)
     else:
@@ -597,7 +857,7 @@ def import_remote_projects(
     changed = False
     deferred_media: list[tuple[Path, dict[str, Any] | None]] = []
     http_timeout = httpx.Timeout(connect=30.0, read=max(float(timeout), 600.0), write=60.0, pool=30.0)
-    http_limits = httpx.Limits(max_connections=8, max_keepalive_connections=4)
+    http_limits = httpx.Limits(max_connections=24, max_keepalive_connections=16, keepalive_expiry=30.0)
     workers = min(_MAX_PARALLEL_DOWNLOADS, len(pending_indices))
 
     try:
@@ -681,26 +941,47 @@ def import_remote_projects(
                 )
                 return _DownloadedItem(outcome="archive", archive_path=full_path, local_state=local_state)
 
-            in_flight: dict[int, Future[_DownloadedItem]] = {}
+            max_buffered = workers + 2
+            in_flight: dict[Future[_DownloadedItem], int] = {}
+            ready: dict[int, _DownloadedItem | Exception] = {}
+            unfinished: set[int] = set(pending_indices)
             next_submit_pos = 0
 
             def refill_window() -> None:
                 nonlocal next_submit_pos
-                while len(in_flight) < workers and next_submit_pos < len(pending_indices):
+                while (
+                    len(in_flight) < workers
+                    and (len(in_flight) + len(ready)) < max_buffered
+                    and next_submit_pos < len(pending_indices)
+                ):
                     idx = pending_indices[next_submit_pos]
                     next_submit_pos += 1
-                    in_flight[idx] = pool.submit(download_task, idx)
+                    in_flight[pool.submit(download_task, idx)] = idx
 
-            refill_window()
+            def can_finalize(item_idx: int) -> bool:
+                entry = ready[item_idx]
+                if isinstance(entry, Exception) or entry.outcome == "up_to_date":
+                    return True
+                head_idx = min(unfinished)
+                if item_idx == head_idx:
+                    return True
+                item_kind = items[item_idx][0]
+                return not any(
+                    earlier < item_idx and items[earlier][0] == item_kind
+                    for earlier in unfinished
+                )
 
-            for item_idx in pending_indices:
+            def finalize_item(item_idx: int) -> None:
+                nonlocal changed
                 kind, project_id, remote_name = items[item_idx]
                 label = KIND_LABELS.get(kind, kind)
                 display = remote_name or project_id
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
-                future = in_flight.pop(item_idx)
+                outcome_or_exc = ready.pop(item_idx)
                 try:
-                    downloaded = future.result()
+                    if isinstance(outcome_or_exc, Exception):
+                        raise outcome_or_exc
+                    downloaded = outcome_or_exc
                     if downloaded.outcome == "up_to_date" and downloaded.local_state is not None:
                         meta = downloaded.up_to_date_meta or {}
                         ls = downloaded.local_state
@@ -731,7 +1012,7 @@ def import_remote_projects(
                                 "reused_bytes": reused_bytes,
                             },
                         )
-                        continue
+                        return
 
                     assert downloaded.archive_path is not None
                     with progress_lock:
@@ -783,9 +1064,29 @@ def import_remote_projects(
                     }
                 finally:
                     archive_path.unlink(missing_ok=True)
+                    unfinished.discard(item_idx)
                     with progress_lock:
                         item_units[item_idx] = 1.0
                     refill_window()
+
+            refill_window()
+            while unfinished:
+                while True:
+                    eligible = [idx for idx in sorted(ready) if can_finalize(idx)]
+                    if not eligible:
+                        break
+                    for idx in eligible:
+                        finalize_item(idx)
+                if not unfinished:
+                    break
+                done_futs, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    idx = in_flight.pop(fut)
+                    try:
+                        ready[idx] = fut.result()
+                    except (H3Error, httpx.RequestError, zipfile.BadZipFile, KeyError, OSError, ValueError) as exc:
+                        ready[idx] = exc
+                refill_window()
     finally:
         if deferred_media:
             if progress is not None:

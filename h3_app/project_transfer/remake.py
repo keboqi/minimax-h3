@@ -113,7 +113,9 @@ def _import_remake(
     existing_list = projects.list()
     existing_keys = {str(item.get("key") or "") for item in existing_list}
     existing_names = {str(item.get("name") or "") for item in existing_list}
-    existing = projects.load(None, orig_key)
+    existing = next((item for item in existing_list if item.get("key") == orig_key), None)
+    if existing is None:
+        existing = next((item for item in existing_list if orig_key in item.get("aliases", ())), None)
 
     if existing is not None:
         if conflict == "skip":

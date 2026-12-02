@@ -778,7 +778,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
     @guarded
     def project_tailscale(request: Request):
         _owner(request)
-        peers = tailscale.client().peers() if tailscale.client_enabled() else []
+        peers = tailscale.client().peers(refresh=True) if tailscale.client_enabled() else []
         return {"peers": [{"id": peer.id, "name": peer.name} for peer in peers]}
 
     @app.post(f"{API}/projects/import", include_in_schema=False)

@@ -18,7 +18,6 @@ import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 import zipfile
-import zlib
 
 from h3_app.errors import H3Error
 from h3_app.provenance import snapshot_path
@@ -29,6 +28,7 @@ from .constants import (
     TRANSFER_SCHEMA_VERSION,
     _DIGEST_CACHE_MAX_ENTRIES,
     _DIGEST_WORKERS,
+    _EXTRACT_WORKERS,
     _FILE_TYPE_MASK,
     _INLINE_JSON_MAX_BYTES,
     _IO_CHUNK_BYTES,
@@ -99,16 +99,12 @@ class _FileDigestCache:
                 before = os.lstat(resolved)
                 if not stat_mod.S_ISREG(before.st_mode):
                     return None
-                hasher = hashlib.sha256()
-                read_total = 0
-                with resolved.open("rb") as reader:
-                    while chunk := reader.read(_IO_CHUNK_BYTES):
-                        hasher.update(chunk)
-                        read_total += len(chunk)
+                with resolved.open("rb", buffering=0) as reader:
+                    digest = hashlib.file_digest(reader, "sha256").hexdigest()
+                    read_total = reader.tell()
                 after = os.lstat(resolved)
             except OSError:
                 return None
-            digest = hasher.hexdigest()
             if (
                 before.st_mtime_ns == after.st_mtime_ns
                 and before.st_size == after.st_size == read_total
@@ -268,7 +264,7 @@ def _link_or_copy_verified(
 
 
 def _same_file_as_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, existing: Path) -> bool:
-    """Check whether ``existing`` already matches ``info`` byte-for-byte without writing."""
+    """Check whether ``existing`` already matches ``info`` byte-for-byte in a single streaming pass."""
     try:
         if existing.is_symlink():
             return False
@@ -278,25 +274,28 @@ def _same_file_as_zip_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo, ex
     if stat.st_size != info.file_size:
         return False
     try:
-        crc = 0
-        with existing.open("rb") as local_handle:
-            while chunk := local_handle.read(_IO_CHUNK_BYTES):
-                crc = zlib.crc32(chunk, crc)
-        if (crc & 0xFFFFFFFF) != (info.CRC & 0xFFFFFFFF):
-            return False
         with existing.open("rb") as local_handle, archive.open(info, "r") as zip_handle:
+            step = 64 << 10
             while True:
-                left = local_handle.read(_IO_CHUNK_BYTES)
-                right = zip_handle.read(len(left) if left else _IO_CHUNK_BYTES)
+                left = local_handle.read(step)
+                if not left:
+                    return zip_handle.read(1) == b""
+                right = zip_handle.read(len(left))
                 if left != right:
                     return False
-                if not left:
-                    return True
+                step = _IO_CHUNK_BYTES
     except OSError:
         return False
 
 
-def _add_zip_file(archive: zipfile.ZipFile, source: Path, arc_name: str, added: set[str]) -> bool:
+def _add_zip_file(
+    archive: zipfile.ZipFile,
+    source: Path,
+    arc_name: str,
+    added: set[str],
+    *,
+    copy_buffer: memoryview | None = None,
+) -> bool:
     if arc_name in added or not source.is_file() or source.is_symlink():
         return False
     zinfo = zipfile.ZipInfo.from_file(source, arc_name, strict_timestamps=False)
@@ -306,10 +305,17 @@ def _add_zip_file(archive: zipfile.ZipFile, source: Path, arc_name: str, added: 
     zinfo.compress_type = compress
     if compress == zipfile.ZIP_DEFLATED:
         zinfo._compresslevel = 1
-    with source.open("rb") as reader, archive.open(
-        zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
-    ) as writer:
-        shutil.copyfileobj(reader, writer, length=_IO_CHUNK_BYTES)
+    if copy_buffer is not None:
+        with source.open("rb", buffering=0) as reader, archive.open(
+            zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
+        ) as writer:
+            while n_read := reader.readinto(copy_buffer):
+                writer.write(copy_buffer[:n_read])
+    else:
+        with source.open("rb") as reader, archive.open(
+            zinfo, "w", force_zip64=zinfo.file_size >= (1 << 31)
+        ) as writer:
+            shutil.copyfileobj(reader, writer, length=_IO_CHUNK_BYTES)
     added.add(arc_name)
     return True
 
@@ -353,11 +359,12 @@ def _archive_filename(value: str) -> str:
     return value
 
 
-def _contained_path(root: Path, path: Path) -> Path:
+def _contained_path(root: Path, path: Path, *, root_is_resolved: bool = False) -> Path:
     resolved = path.resolve()
-    root = root.absolute()
-    relative = path.absolute().relative_to(root)
-    if not relative.parts or ".." in relative.parts or resolved != root.resolve() / relative:
+    abs_root = root if root_is_resolved else root.absolute()
+    resolved_root = root if root_is_resolved else root.resolve()
+    relative = path.absolute().relative_to(abs_root)
+    if not relative.parts or ".." in relative.parts or resolved != resolved_root / relative:
         raise H3Error(f"Unsafe import destination: {path.name!r}")
     return resolved
 
@@ -384,6 +391,7 @@ class _StagingTransaction:
     """Stage extracted files, obsolete deletions, and newly created directories with atomic rollback."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._file_swaps: list[tuple[Path, Path]] = []
         self._file_deletes: list[Path] = []
         self._tracked_dirs: list[Path] = []
@@ -415,6 +423,8 @@ class _StagingTransaction:
 
     def _ensure_parent_dir(self, directory: Path) -> None:
         resolved = directory.resolve()
+        if resolved in self._created_parent_set:
+            return
         missing: list[Path] = []
         cur = resolved
         while not cur.exists():
@@ -428,11 +438,12 @@ class _StagingTransaction:
                 self._created_parent_set.add(folder)
                 self._created_parents.append(folder)
 
-    def stage_file(self, target_file: Path) -> Path:
-        target = target_file.resolve()
-        self._ensure_parent_dir(target.parent)
+    def stage_file(self, target_file: Path, *, target_is_resolved: bool = False) -> Path:
+        target = target_file if target_is_resolved else target_file.resolve()
         staging = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.importing"
-        self._file_swaps.append((staging, target))
+        with self._lock:
+            self._ensure_parent_dir(target.parent)
+            self._file_swaps.append((staging, target))
         return staging
 
     def stage_delete_file(self, target_file: Path) -> None:
@@ -447,7 +458,7 @@ class _StagingTransaction:
         return resolved
 
     def commit(self, finalize: Callable[[], None] | None = None) -> None:
-        file_backups: list[tuple[Path, Path, bool]] = []
+        file_backups: list[tuple[Path | None, Path, bool]] = []
         delete_backups: list[tuple[Path, Path]] = []
         swapped_targets = {target for _staging, target in self._file_swaps}
         seen_deletes: set[Path] = set()
@@ -463,8 +474,9 @@ class _StagingTransaction:
                 if not staging.is_file():
                     continue
                 had_target = target.is_file()
-                backup = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.replacing"
+                backup: Path | None = None
                 if had_target:
+                    backup = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.replacing"
                     os.replace(target, backup)
                 os.replace(staging, target)
                 file_backups.append((backup, target, had_target))
@@ -490,19 +502,21 @@ class _StagingTransaction:
             for backup, target, had_target in reversed(file_backups):
                 try:
                     target.unlink(missing_ok=True)
-                    if had_target and backup.is_file():
+                    if had_target and backup is not None and backup.is_file():
                         os.replace(backup, target)
                 except OSError:
                     pass
                 finally:
-                    backup.unlink(missing_ok=True)
+                    if backup is not None:
+                        backup.unlink(missing_ok=True)
             raise
 
         self.deleted_paths = [target for _backup, target in delete_backups]
         for backup, _target in delete_backups:
             backup.unlink(missing_ok=True)
         for backup, _target, _had_target in file_backups:
-            backup.unlink(missing_ok=True)
+            if backup is not None:
+                backup.unlink(missing_ok=True)
         for prune_root, remove_root in self._prune_roots:
             if not prune_root.is_dir():
                 continue
@@ -525,10 +539,14 @@ class _ArchiveSource:
         archive: zipfile.ZipFile,
         manifest: dict[str, Any],
         local_files: dict[str, list[Path]] | None = None,
+        *,
+        archive_path: Path | None = None,
     ) -> None:
         self.archive = archive
+        self.archive_path = archive_path
         self.is_delta = bool(manifest.get("delta"))
         self.local_files = local_files or {}
+        self._stats_lock = threading.Lock()
         self._zip_infos: dict[str, zipfile.ZipInfo] = {
             info.filename: info for info in archive.infolist() if not info.is_dir()
         }
@@ -568,13 +586,16 @@ class _ArchiveSource:
 
     def _record_reuse(self, arc_name: str, size: int) -> None:
         if self._is_content_asset(arc_name, size):
-            self.reused_count += 1
-            self.reused_bytes += size
+            with self._stats_lock:
+                self.reused_count += 1
+                self.reused_bytes += size
 
     def _record_transfer(self, arc_name: str, size: int) -> None:
-        self.transferred_bytes += size
-        if self._is_content_asset(arc_name, size):
-            self.transferred_content_count += 1
+        is_content = self._is_content_asset(arc_name, size)
+        with self._stats_lock:
+            self.transferred_bytes += size
+            if is_content:
+                self.transferred_content_count += 1
 
     def all_entries(self) -> set[str]:
         return set(self._zip_infos) | set(self.reused_specs)
@@ -624,8 +645,9 @@ class _ArchiveSource:
                 continue
         raise _MissingReusedFileError(expected_sha)
 
-    def matches_existing(self, arc_name: str, target: Path) -> tuple[bool, int]:
-        """Check whether ``target`` on disk already matches ``arc_name`` byte-for-byte."""
+    def _matches_existing_with(
+        self, archive: zipfile.ZipFile, arc_name: str, target: Path
+    ) -> tuple[bool, int]:
         if not target.is_file() or target.is_symlink():
             return False, 0
         if arc_name in self.reused_specs:
@@ -642,10 +664,15 @@ class _ArchiveSource:
                 pass
             return False, size
         info = self._zip_infos[arc_name]
-        return _same_file_as_zip_member(self.archive, info, target), info.file_size
+        return _same_file_as_zip_member(archive, info, target), info.file_size
 
-    def materialize_direct(self, arc_name: str, destination: Path) -> bool:
-        """Write ``arc_name`` directly to ``destination`` (inside a newly created/temp folder)."""
+    def matches_existing(self, arc_name: str, target: Path) -> tuple[bool, int]:
+        """Check whether ``target`` on disk already matches ``arc_name`` byte-for-byte."""
+        return self._matches_existing_with(self.archive, arc_name, target)
+
+    def _materialize_direct_with(
+        self, archive: zipfile.ZipFile, arc_name: str, destination: Path
+    ) -> bool:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if arc_name in self.reused_specs:
             sha, size = self.reused_specs[arc_name]
@@ -654,9 +681,44 @@ class _ArchiveSource:
             self._record_reuse(arc_name, size)
             return True
         info = self._zip_infos[arc_name]
-        _extract_member_direct(self.archive, info, destination)
+        _extract_member_direct(archive, info, destination)
         self._record_transfer(arc_name, info.file_size)
         return False
+
+    def materialize_direct(self, arc_name: str, destination: Path) -> bool:
+        """Write ``arc_name`` directly to ``destination`` (inside a newly created/temp folder)."""
+        return self._materialize_direct_with(self.archive, arc_name, destination)
+
+    def _stage_resolved_target(
+        self,
+        archive: zipfile.ZipFile,
+        tx: _StagingTransaction,
+        arc_name: str,
+        target: Path,
+        *,
+        allow_in_place: bool | None = None,
+    ) -> tuple[Path, bool]:
+        if allow_in_place is None:
+            allow_in_place = target.suffix.lower() != ".json"
+
+        if allow_in_place:
+            same, size = self._matches_existing_with(archive, arc_name, target)
+            if same:
+                self._record_reuse(arc_name, size)
+                return target, True
+
+        staged = tx.stage_file(target, target_is_resolved=True)
+        if arc_name in self.reused_specs:
+            sha, size = self.reused_specs[arc_name]
+            donor = self._find_donor(sha, size, preferred=target if target.exists() else None)
+            _link_or_copy_verified(donor, staged, expected_sha256=sha, expected_size=size)
+            self._record_reuse(arc_name, size)
+            return staged, True
+
+        info = self._zip_infos[arc_name]
+        _extract_member_direct(archive, info, staged)
+        self._record_transfer(arc_name, info.file_size)
+        return staged, False
 
     def stage_entry(
         self,
@@ -668,27 +730,16 @@ class _ArchiveSource:
     ) -> tuple[Path, bool]:
         """Stage ``arc_name`` for ``destination``; returns ``(work_path, reused_unchanged)``."""
         target = _contained_path(destination.parent, destination)
-        if allow_in_place is None:
-            allow_in_place = target.suffix.lower() != ".json"
+        return self._stage_resolved_target(
+            self.archive, tx, arc_name, target, allow_in_place=allow_in_place
+        )
 
-        if allow_in_place:
-            same, size = self.matches_existing(arc_name, target)
-            if same:
-                self._record_reuse(arc_name, size)
-                return target, True
-
-        staged = tx.stage_file(target)
-        if arc_name in self.reused_specs:
-            sha, size = self.reused_specs[arc_name]
-            donor = self._find_donor(sha, size, preferred=target if target.exists() else None)
-            _link_or_copy_verified(donor, staged, expected_sha256=sha, expected_size=size)
-            self._record_reuse(arc_name, size)
-            return staged, True
-
-        info = self._zip_infos[arc_name]
-        _extract_member_direct(self.archive, info, staged)
-        self._record_transfer(arc_name, info.file_size)
-        return staged, False
+    def _should_parallelize(self, arc_names: Sequence[str]) -> bool:
+        if self.archive_path is None or len(arc_names) < 4:
+            return False
+        if len(arc_names) >= 8:
+            return True
+        return sum(self._entry_size(name) for name in arc_names) >= (256 << 10)
 
     def stage_prefix(
         self,
@@ -709,22 +760,57 @@ class _ArchiveSource:
         head = prefix.rstrip("/") + "/"
         work_paths: dict[str, Path] = {}
         final_paths: dict[str, Path] = {}
+        pending: list[tuple[str, Path]] = []
         for arc_name in self.prefix_entries(prefix):
             rel = arc_name[len(head) :]
             posix_rel = _validate_arc_entry_name(rel)
-            target = _contained_path(dest_root, dest_root.joinpath(*posix_rel.parts))
+            target = _contained_path(
+                dest_root, dest_root.joinpath(*posix_rel.parts), root_is_resolved=True
+            )
+            final_paths[arc_name] = target
             if not overwrite and target.exists():
                 self._record_reuse(arc_name, self._entry_size(arc_name))
                 work_paths[arc_name] = target
-                final_paths[arc_name] = target
                 continue
-            if direct_into_new_dir:
-                self.materialize_direct(arc_name, target)
-                work_paths[arc_name] = target
-            else:
-                staged, _reused = self.stage_entry(tx, arc_name, target)
-                work_paths[arc_name] = staged
-            final_paths[arc_name] = target
+            pending.append((arc_name, target))
+
+        if not pending:
+            return work_paths, final_paths
+
+        if not self._should_parallelize([arc for arc, _ in pending]):
+            for arc_name, target in pending:
+                if direct_into_new_dir:
+                    self._materialize_direct_with(self.archive, arc_name, target)
+                    work_paths[arc_name] = target
+                else:
+                    staged, _reused = self._stage_resolved_target(self.archive, tx, arc_name, target)
+                    work_paths[arc_name] = staged
+            return work_paths, final_paths
+
+        assert self.archive_path is not None
+        archive_path = self.archive_path
+        workers = min(_EXTRACT_WORKERS, len(pending))
+        shards = [pending[idx::workers] for idx in range(workers)]
+
+        def run_shard(items: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
+            out: list[tuple[str, Path]] = []
+            with zipfile.ZipFile(archive_path, "r") as local_zf:
+                for arc_name, target in items:
+                    if direct_into_new_dir:
+                        self._materialize_direct_with(local_zf, arc_name, target)
+                        out.append((arc_name, target))
+                    else:
+                        staged, _reused = self._stage_resolved_target(local_zf, tx, arc_name, target)
+                        out.append((arc_name, staged))
+            return out
+
+        shard_outputs: dict[str, Path] = {}
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-transfer-extract") as pool:
+            for pairs in pool.map(run_shard, shards):
+                for arc_name, work_path in pairs:
+                    shard_outputs[arc_name] = work_path
+        for arc_name, _target in pending:
+            work_paths[arc_name] = shard_outputs[arc_name]
         return work_paths, final_paths
 
     def extract_prefix_shared(self, prefix: str, dest_dir: Path, *, overwrite: bool = False) -> dict[str, Path]:
@@ -733,19 +819,27 @@ class _ArchiveSource:
         dest_root.mkdir(parents=True, exist_ok=True)
         head = prefix.rstrip("/") + "/"
         extracted: dict[str, Path] = {}
+        pending: list[tuple[str, Path]] = []
         for arc_name in self.prefix_entries(prefix):
             rel = arc_name[len(head) :]
             posix_rel = _validate_arc_entry_name(rel)
-            target = _contained_path(dest_root, dest_root.joinpath(*posix_rel.parts))
+            target = _contained_path(
+                dest_root, dest_root.joinpath(*posix_rel.parts), root_is_resolved=True
+            )
+            extracted[arc_name] = target
             if not overwrite and target.exists():
                 self._record_reuse(arc_name, self._entry_size(arc_name))
-                extracted[arc_name] = target
                 continue
-            same, size = self.matches_existing(arc_name, target)
+            pending.append((arc_name, target))
+
+        if not pending:
+            return extracted
+
+        def extract_one(archive: zipfile.ZipFile, arc_name: str, target: Path) -> None:
+            same, size = self._matches_existing_with(archive, arc_name, target)
             if same:
                 self._record_reuse(arc_name, size)
-                extracted[arc_name] = target
-                continue
+                return
             if arc_name in self.reused_specs:
                 sha, size = self.reused_specs[arc_name]
                 donor = self._find_donor(sha, size)
@@ -760,9 +854,27 @@ class _ArchiveSource:
                 self._record_reuse(arc_name, size)
             else:
                 info = self._zip_infos[arc_name]
-                _extract_member_atomic(self.archive, info, target)
+                _extract_member_atomic(archive, info, target)
                 self._record_transfer(arc_name, info.file_size)
-            extracted[arc_name] = target
+
+        if not self._should_parallelize([arc for arc, _ in pending]):
+            for arc_name, target in pending:
+                extract_one(self.archive, arc_name, target)
+            return extracted
+
+        assert self.archive_path is not None
+        archive_path = self.archive_path
+        workers = min(_EXTRACT_WORKERS, len(pending))
+        shards = [pending[idx::workers] for idx in range(workers)]
+
+        def run_shard(items: list[tuple[str, Path]]) -> None:
+            with zipfile.ZipFile(archive_path, "r") as local_zf:
+                for arc_name, target in items:
+                    extract_one(local_zf, arc_name, target)
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="h3-transfer-shared") as pool:
+            for _ in pool.map(run_shard, shards):
+                pass
         return extracted
 
 
@@ -1229,6 +1341,11 @@ def _write_planned_archive(
     if plan.kind == "storyboard" and plan.storyboard_takes != "all":
         manifest["storyboard_takes"] = plan.storyboard_takes
     try:
+        copy_buffer = (
+            memoryview(bytearray(min(_IO_CHUNK_BYTES, max(entry.size for entry in plan.files))))
+            if any(entry.size > 0 for entry in plan.files)
+            else None
+        )
         with zipfile.ZipFile(
             temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
         ) as archive:
@@ -1241,7 +1358,7 @@ def _write_planned_archive(
                 ):
                     reused_files[entry.arc_name] = {"sha256": entry.sha256, "size": entry.size}
                 else:
-                    _add_zip_file(archive, entry.source, entry.arc_name, added)
+                    _add_zip_file(archive, entry.source, entry.arc_name, added, copy_buffer=copy_buffer)
             for inline_entry in plan.inline:
                 archive.writestr(inline_entry.arc_name, inline_entry.data)
             if delta:
