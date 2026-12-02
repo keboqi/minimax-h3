@@ -22,7 +22,56 @@ def public_url_settings() -> tuple[bool, bool]:
     return cloudflare, share
 
 
-def start_gradio_share(setup, *, stop, attempts: int = 3, delays=(5, 15)) -> str | None:
+def _run_share_attempt(setup, timeout: float | None):
+    """Run one Gradio Share tunnel setup with a hard timeout against a stalled frpc read."""
+    if timeout is None or timeout <= 0:
+        return setup()
+    current_tunnels = None
+    before = 0
+    try:
+        from gradio import tunneling as gradio_tunneling
+
+        tunnels = getattr(gradio_tunneling, "CURRENT_TUNNELS", None)
+        if isinstance(tunnels, list):
+            current_tunnels = tunnels
+            before = len(tunnels)
+    except Exception:
+        current_tunnels = None
+
+    done = threading.Event()
+    result: list[object] = []
+    error: list[BaseException] = []
+
+    def runner() -> None:
+        try:
+            result.append(setup())
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=runner, name="gradio-share-setup", daemon=True).start()
+    if not done.wait(timeout):
+        if current_tunnels is not None:
+            for tunnel in list(current_tunnels[before:]):
+                try:
+                    tunnel.kill()
+                except Exception:
+                    pass
+        raise TimeoutError(f"Gradio share tunnel timed out after {timeout:g}s")
+    if error:
+        raise error[0]
+    return result[0]
+
+
+def start_gradio_share(
+    setup,
+    *,
+    stop,
+    attempts: int = 3,
+    delays=(5, 15),
+    attempt_timeout: float | None = 45.0,
+) -> str | None:
     """Open a Gradio Share link, retrying while its relay refuses connections.
 
     The share relay is sometimes briefly unreachable, from Colab especially.
@@ -30,8 +79,9 @@ def start_gradio_share(setup, *, stop, attempts: int = 3, delays=(5, 15)) -> str
     waiting to retry, so the caller can fall back to another tunnel.
     """
     for attempt in range(1, attempts + 1):
+        print(f"[h3-ui] Creating Gradio share link (attempt {attempt} of {attempts})...", flush=True)
         try:
-            url = setup()
+            url = _run_share_attempt(setup, attempt_timeout)
         except Exception as exc:
             reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
             print(f"[h3-ui] Gradio share link attempt {attempt} of {attempts} failed: {reason}", flush=True)

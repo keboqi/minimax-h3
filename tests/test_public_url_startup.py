@@ -88,7 +88,38 @@ class PublicUrlStartupTests(unittest.TestCase):
             self.assertEqual(start_gradio_share(setup, stop=stop), "https://x.gradio.live")
         self.assertEqual(setup.call_count, 3)
         self.assertEqual([call.args for call in stop.wait.call_args_list], [(5,), (15,)])
+        self.assertIn("Creating Gradio share link (attempt 1 of 3)...", output.getvalue())
         self.assertIn("attempt 2 of 3 failed: again", output.getvalue())
+
+    def test_share_times_out_stalled_tunnel_and_kills_it(self):
+        import threading
+        from gradio import tunneling as gradio_tunneling
+
+        release = threading.Event()
+        stalled_tunnel = Mock()
+        stalled_tunnel.kill.side_effect = release.set
+
+        def hung_setup():
+            gradio_tunneling.CURRENT_TUNNELS.append(stalled_tunnel)
+            release.wait(timeout=5)
+            return "https://never.gradio.live"
+
+        before = list(gradio_tunneling.CURRENT_TUNNELS)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertIsNone(
+                    start_gradio_share(
+                        hung_setup,
+                        stop=Mock(wait=Mock(return_value=False)),
+                        attempts=1,
+                        attempt_timeout=0.05,
+                    )
+                )
+            stalled_tunnel.kill.assert_called_once()
+            self.assertIn("timed out after", output.getvalue())
+        finally:
+            release.set()
+            gradio_tunneling.CURRENT_TUNNELS[:] = before
 
     def test_share_gives_up_after_its_attempts_or_on_shutdown(self):
         setup = Mock(side_effect=ValueError("refused\nfrpc log"))
@@ -121,7 +152,8 @@ class PublicUrlStartupTests(unittest.TestCase):
         namespace = dict(os=os, ROOT=ROOT, COMFY=ROOT, CONFIG=ROOT, OUTPUT=ROOT, DATA=ROOT, COMFY_PORT=8188,
                          DRAMA3_SGLANG_VENV=ROOT, DRAMA3_SGLANG_DATA=ROOT, AUDIO_TOOLS_VENV=ROOT, DUB_TOOLS_VENV=ROOT,
                          MOSS_PYTHON_VENV=ROOT, LIP_SYNC_VENV=ROOT, KANDINSKY_IMAGESR_VENV=ROOT,
-                         NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
+                         UNLIMITED_SVG_VENV=ROOT, NEMOTRON_VENV=ROOT, NEMOTRON_DATA=ROOT,
+                         BREEZE_OMNI_VENV=ROOT, BREEZE_OMNI_DATA=ROOT, GPT_IMAGE_SECRET_ENVS=(),
                          MODELS=ROOT, VOL="test-volume")
         exec(compile(ast.Module(body=[function], type_ignores=[]), "<modal env>", "exec"), namespace)
         environment = namespace["service_env"]()
