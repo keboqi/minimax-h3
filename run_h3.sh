@@ -133,6 +133,41 @@ ensure_ffmpeg() {
   command -v ffprobe >/dev/null 2>&1 || die "ffmpeg installation did not provide ffprobe"
 }
 
+ensure_tailscale() {
+  if [[ -z "${TAILSCALE_CLIENT:-}${tailscale_client:-}${TAILSCALE_PERSISTENT:-}${tailscale_persistent:-}" ]]; then
+    return
+  fi
+
+  local ts_path="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+  if PATH="$ts_path" command -v tailscale >/dev/null 2>&1 && PATH="$ts_path" command -v tailscaled >/dev/null 2>&1; then
+    return
+  fi
+
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    log "WARNING: Tailscale key is configured, but tailscale/tailscaled are not installed"
+    return
+  fi
+
+  log "Tailscale key is configured, but tailscale/tailscaled are missing; installing Tailscale"
+  local install_ok=0
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsSL https://tailscale.com/install.sh | sh; then
+      install_ok=1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if wget -qO- https://tailscale.com/install.sh | sh; then
+      install_ok=1
+    fi
+  else
+    log "WARNING: curl and wget are unavailable; install Tailscale manually from https://tailscale.com/download"
+    return
+  fi
+
+  if (( ! install_ok )) || ! PATH="$ts_path" command -v tailscale >/dev/null 2>&1 || ! PATH="$ts_path" command -v tailscaled >/dev/null 2>&1; then
+    log "WARNING: Tailscale installation did not provide tailscale and tailscaled; private Workshop transfers will be unavailable"
+  fi
+}
+
 # Report up front whether Drama 3's SGLang server can sleep (CUDA checkpoint)
 # or will stop/restart. The host owns the driver, so this only informs.
 report_sglang_sleep() {
@@ -436,6 +471,7 @@ if [[ "$PYTHON_BIN" == */.venv/bin/python3 ]]; then
 fi
 log "Runtime Python: $PYTHON_BIN"
 ensure_ffmpeg
+ensure_tailscale
 [[ "$APP" == "workshop" ]] && run_workshop
 report_sglang_sleep
 

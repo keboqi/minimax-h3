@@ -178,6 +178,26 @@ class StandaloneRuntimeTests(unittest.TestCase):
         self.assertIn("--print-dotenv-env", launcher)
         self.assertLess(launcher.index("--print-dotenv-env"), launcher.index("h3_gpu.py"))
 
+    def test_run_h3_ensures_tailscale_before_workshop_and_studio(self):
+        launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn("ensure_tailscale()", launcher)
+        self.assertIn("https://tailscale.com/install.sh", launcher)
+        self.assertLess(launcher.index("ensure_ffmpeg\nensure_tailscale"), launcher.index('[[ "$APP" == "workshop" ]] && run_workshop'))
+
+    def test_tailscale_find_binary_falls_back_to_sbin(self):
+        from h3_app.project_transfer import tailscale
+
+        def fake_which(name: str, path: str | None = None):
+            if path is None:
+                return None
+            if name == "tailscaled" and "/usr/sbin" in path:
+                return "/usr/sbin/tailscaled"
+            return None
+
+        with patch.object(tailscale.shutil, "which", side_effect=fake_which):
+            self.assertEqual(tailscale._find_binary("tailscaled"), "/usr/sbin/tailscaled")
+            self.assertIsNone(tailscale._find_binary("tailscale"))
+
 
 if __name__ == "__main__":
     unittest.main()

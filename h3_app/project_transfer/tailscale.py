@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
@@ -22,11 +23,28 @@ from h3_app.errors import H3Error
 PORT = 17680
 DEFAULT_TAG = "tag:persistent"
 _PEERS_CACHE_TTL = 5.0
+_EXTRA_BIN_DIRS = ("/usr/local/sbin", "/usr/sbin", "/sbin", "/usr/local/bin", "/usr/bin")
 TAILNET_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 MAGIC_DNS_NAME = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net", re.ASCII)
 _lock = Lock()
 _client = None
 _retry_at = 0.0
+_logger = logging.getLogger(__name__)
+
+
+def _find_binary(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    extra = os.pathsep.join(_EXTRA_BIN_DIRS)
+    return shutil.which(name, path=extra)
+
+
+def _redact(text: str, secret: str) -> str:
+    cleaned = text.strip()
+    if secret:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    return cleaned[:400]
 
 
 @dataclass(frozen=True)
@@ -38,19 +56,28 @@ class Peer:
 
 class Tailscale:
     def __init__(self, key: str, *, state: Path | None = None):
+        key = key.strip()
         self.directory = TemporaryDirectory(prefix="prism-tailscale-")
         root = Path(self.directory.name)
         self.socket = root / "control.sock"
         self.process = None
         self._peers_lock = Lock()
         self._peers_cache: tuple[float, list[Peer]] | None = None
+        self._tailscale_bin = _find_binary("tailscale") or "tailscale"
+        tailscaled_bin = _find_binary("tailscaled")
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         self.proxy = f"http://127.0.0.1:{port}"
         try:
+            if not tailscaled_bin or not _find_binary("tailscale"):
+                missing = [
+                    name for name, path in (("tailscale", _find_binary("tailscale")), ("tailscaled", tailscaled_bin))
+                    if not path
+                ]
+                raise H3Error(f"Tailscale binaries not found: {', '.join(missing)}.")
             self.process = subprocess.Popen(
-                ["tailscaled", "--tun=userspace-networking", f"--socket={self.socket}",
+                [tailscaled_bin, "--tun=userspace-networking", f"--socket={self.socket}",
                  f"--state={state or 'mem:'}", f"--outbound-http-proxy-listen=127.0.0.1:{port}"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -59,7 +86,16 @@ class Tailscale:
                 if self.process.poll() is not None or time.monotonic() >= deadline:
                     raise H3Error("Tailscale daemon failed to start.")
                 time.sleep(0.01)
-            if self.status().get("BackendState") != "Running":
+            status = None
+            while True:
+                try:
+                    status = self.status()
+                    break
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    if self.process.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            if status.get("BackendState") != "Running":
                 key_path = root / "auth"
                 fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
@@ -69,22 +105,28 @@ class Tailscale:
                 finally:
                     key_path.unlink(missing_ok=True)
         except (OSError, ValueError, subprocess.SubprocessError, H3Error) as exc:
+            _logger.warning("Tailscale connection failed: %s", _redact(str(exc), key))
             self.close()
             raise H3Error("Could not connect to Tailscale. Check the installation and enrollment key.") from exc
 
     def run(self, *args: str, timeout: float = 5) -> str:
+        tailscale_bin = getattr(self, "_tailscale_bin", None) or _find_binary("tailscale") or "tailscale"
         result = subprocess.run(
-            ["tailscale", f"--socket={self.socket}", *args], timeout=timeout,
+            [tailscale_bin, f"--socket={self.socket}", *args], timeout=timeout,
             check=False, capture_output=True, text=True,
         )
         if result.returncode:
+            detail = (result.stderr or result.stdout or "").strip()
+            if detail:
+                raise H3Error(f"Tailscale command failed: {detail}")
             raise H3Error("Tailscale command failed.")
         return result.stdout
 
     def status(self) -> dict:
+        tailscale_bin = getattr(self, "_tailscale_bin", None) or _find_binary("tailscale") or "tailscale"
         # status can exit nonzero before enrollment, while still returning valid JSON.
         result = subprocess.run(
-            ["tailscale", f"--socket={self.socket}", "status", "--json"],
+            [tailscale_bin, f"--socket={self.socket}", "status", "--json"],
             timeout=5, capture_output=True, text=True,
         )
         return json.loads(result.stdout)
