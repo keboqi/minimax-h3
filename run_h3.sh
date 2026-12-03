@@ -144,12 +144,19 @@ ensure_ffmpeg() {
 }
 
 ensure_python_headers() {
-  [[ "$(uname -s)" == "Linux" ]] || return
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    return 0
+  fi
 
   local py_ver="" py_include=""
   IFS=$'\t' read -r py_ver py_include < <(
-    "$PYTHON_BIN" -c 'import sys, sysconfig; print(f"{sys.version_info[0]}.{sys.version_info[1]}\t{sysconfig.get_path(\"include\") or \"\"}")' 2>/dev/null || true
-  )
+    "$PYTHON_BIN" - <<'PY' 2>/dev/null || true
+import sys
+import sysconfig
+
+print(f"{sys.version_info[0]}.{sys.version_info[1]}\t{sysconfig.get_path('include') or ''}")
+PY
+  ) || true
   local need_headers=0 need_gcc=0
   if [[ -z "$py_include" || ! -f "$py_include/Python.h" ]]; then
     need_headers=1
@@ -158,33 +165,39 @@ ensure_python_headers() {
     need_gcc=1
   fi
   if (( ! need_headers && ! need_gcc )); then
-    return
+    return 0
   fi
 
   local dev_pkg="python${py_ver:-3}-dev"
   if ! command -v apt-get >/dev/null 2>&1; then
     log "WARNING: Python C headers (${py_include:-unknown}/Python.h) or gcc are missing and apt-get is unavailable; Triton kernels will fall back to eager mode until $dev_pkg and gcc are installed"
-    return
+    return 0
   fi
 
   local -a apt_command=(apt-get)
   if (( EUID != 0 )); then
     if ! command -v sudo >/dev/null 2>&1; then
       log "WARNING: Python C headers (${py_include:-unknown}/Python.h) or gcc are missing; install $dev_pkg and gcc as root (or install sudo) so Triton kernels can compile"
-      return
+      return 0
     fi
     apt_command=(sudo apt-get)
   fi
 
   local -a packages=()
-  (( need_headers )) && packages+=("$dev_pkg")
-  (( need_gcc )) && packages+=(gcc)
+  if (( need_headers )); then
+    packages+=("$dev_pkg")
+  fi
+  if (( need_gcc )); then
+    packages+=(gcc)
+  fi
   log "Triton build prerequisites missing (${packages[*]}); installing via apt-get"
   if ! "${apt_command[@]}" update || ! "${apt_command[@]}" install -y "${packages[@]}"; then
     if (( need_headers )) && [[ "$dev_pkg" != "python3-dev" ]]; then
       log "Retrying Python header installation with python3-dev"
       packages=(python3-dev)
-      (( need_gcc )) && packages+=(gcc)
+      if (( need_gcc )); then
+        packages+=(gcc)
+      fi
       "${apt_command[@]}" install -y "${packages[@]}" || true
     fi
   fi
@@ -192,6 +205,7 @@ ensure_python_headers() {
   if [[ -z "$py_include" || ! -f "$py_include/Python.h" ]]; then
     log "WARNING: ${py_include:-Python.h} is still missing after apt-get; install $dev_pkg manually so Triton kernels can compile"
   fi
+  return 0
 }
 
 ensure_tailscale() {
