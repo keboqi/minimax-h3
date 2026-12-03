@@ -160,6 +160,25 @@ def _cap_value(raw: str | None) -> str:
     return cleaned
 
 
+_CAPABILITY_KEYS = frozenset({"sparse", "dense", "memory", "firstblockcache", "easycache"})
+_COMFY_DEVICE_PREFIX_RE = re.compile(r"^(?:cuda|rocm|mps|xpu|cpu)(?::\d+)?\s+", re.IGNORECASE)
+_COMFY_ALLOCATOR_SUFFIX_RE = re.compile(r"\s*:\s*[^:]+$")
+
+
+def _clean_gpu_name(raw_name: str) -> str:
+    """Normalize ComfyUI device strings like ``cuda:0 NVIDIA B200 : cudaMallocAsync``."""
+    name = str(raw_name or "").strip()
+    if not name:
+        return "unknown GPU"
+    match = _COMFY_DEVICE_PREFIX_RE.match(name)
+    if match:
+        stripped = name[match.end() :].strip()
+        stripped = _COMFY_ALLOCATOR_SUFFIX_RE.sub("", stripped).strip()
+        if stripped:
+            return stripped
+    return name
+
+
 def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[str, Any]:
     """Parse ``backend_status()`` text into structured GPU, VRAM, capability and profile fields."""
     raw = str(detail or "").strip()
@@ -195,10 +214,15 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
     if first.startswith("Connected"):
         parts = [part.strip() for part in first.split(" · ") if part.strip()]
         gpu = "unknown GPU"
-        for part in parts[1:]:
-            if "GiB VRAM" not in part and ":" not in part:
-                gpu = part
-                break
+        gpu_part_index: int | None = None
+        for idx, part in enumerate(parts[1:], start=1):
+            if "GiB VRAM" in part:
+                continue
+            if ":" in part and part.split(":", 1)[0].strip().lower() in _CAPABILITY_KEYS:
+                continue
+            gpu = _clean_gpu_name(part)
+            gpu_part_index = idx
+            break
 
         vram: dict[str, Any] | None = None
         free_match = _VRAM_FREE_RE.search(first)
@@ -224,7 +248,9 @@ def parse_backend_status(detail: str, *, cpu_only: bool | None = None) -> dict[s
                 }
 
         kv: dict[str, str] = {}
-        for part in parts[1:]:
+        for idx, part in enumerate(parts[1:], start=1):
+            if idx == gpu_part_index:
+                continue
             if ":" in part:
                 k, v = part.split(":", 1)
                 kv[k.strip().lower()] = v.strip()

@@ -184,6 +184,22 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(attention["status_label"], "Backend needs attention")
         self.assertFalse(attention["can_unload_vram"])
 
+    def test_parse_backend_status_handles_comfyui_cuda_device_format(self):
+        detail = (
+            "Connected · cuda:0 NVIDIA B200 : cudaMallocAsync · 170.5/180.0 GiB VRAM free · "
+            "sparse: sla · dense: pytorch · memory: dynamic · FirstBlockCache: available · EasyCache: available"
+        )
+        studio = parse_backend_status(detail, cpu_only=False)
+        self.assertEqual(studio["mode"], "studio")
+        self.assertEqual(studio["gpu"], "NVIDIA B200")
+        self.assertEqual(studio["headline"], "Connected · NVIDIA B200")
+        self.assertEqual(studio["vram"]["free_gib"], 170.5)
+        self.assertEqual(studio["vram"]["total_gib"], 180.0)
+        caps = {c["label"]: c["value"] for c in studio["capabilities"]}
+        self.assertEqual(caps["Sparse attention"], "sla")
+        self.assertEqual(caps["Dense attention"], "pytorch")
+        self.assertEqual(caps["Memory profile"], "dynamic")
+
     # 3. Boot & Backend telemetry ----------------------------------------------
     def test_boot_and_backend_endpoints_return_complete_state(self):
         self.assertEqual(self.boot["backend"]["mode"], "studio")

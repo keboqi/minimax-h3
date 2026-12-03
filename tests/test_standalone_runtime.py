@@ -184,6 +184,15 @@ class StandaloneRuntimeTests(unittest.TestCase):
         self.assertIn("https://tailscale.com/install.sh", launcher)
         self.assertLess(launcher.index("ensure_ffmpeg\nensure_tailscale"), launcher.index('[[ "$APP" == "workshop" ]] && run_workshop'))
 
+    def test_run_h3_ensures_python_headers_for_studio_triton_builds(self):
+        launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn("ensure_python_headers()", launcher)
+        self.assertIn("Python.h", launcher)
+        self.assertLess(
+            launcher.index('[[ "$APP" == "workshop" ]] && run_workshop'),
+            launcher.index("\nensure_python_headers\n"),
+        )
+
     def test_tailscale_find_binary_falls_back_to_sbin(self):
         from h3_app.project_transfer import tailscale
 

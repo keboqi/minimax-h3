@@ -244,3 +244,14 @@ class PublicUrlStartupTests(unittest.TestCase):
         self.assertEqual(environment["H3_AUDIO_TOOLS_VENV"], ROOT.as_posix())
         self.assertEqual(environment["H3_DUB_TOOLS_VENV"], ROOT.as_posix())
         self.assertEqual(environment["H3_MOSS_PYTHON_VENV"], ROOT.as_posix())
+
+    def test_run_h3_enables_both_cloudflare_and_gradio_share_by_default(self):
+        launcher = (ROOT / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn('ENABLE_CLOUDFLARE_TUNNEL="${ENABLE_CLOUDFLARE_TUNNEL:-true}"', launcher)
+        self.assertIn('GRADIO_SHARE="${GRADIO_SHARE:-true}"', launcher)
+        self.assertIn(
+            "export COMFY_DIR GRADIO_OUTPUT_DIR GRADIO_SERVER_NAME GRADIO_SERVER_PORT ENABLE_CLOUDFLARE_TUNNEL GRADIO_SHARE",
+            launcher,
+        )
+        self.assertIn('export ENABLE_CLOUDFLARE_TUNNEL="$ENABLE_CLOUDFLARE_TUNNEL"', launcher)
+        self.assertIn('export GRADIO_SHARE="$GRADIO_SHARE"', launcher)

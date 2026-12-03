@@ -94,6 +94,8 @@ COMFY_MEMORY_ARGS=()
 GRADIO_SERVER_NAME="0.0.0.0"
 GRADIO_SERVER_PORT="7860"
 GRADIO_OUTPUT_DIR="$INSTALL_DIR/gradio_outputs"
+ENABLE_CLOUDFLARE_TUNNEL="${ENABLE_CLOUDFLARE_TUNNEL:-true}"
+GRADIO_SHARE="${GRADIO_SHARE:-true}"
 
 SERVER_ATTENTION_BACKEND="sol"
 SERVER_DENSE_ATTENTION_BACKEND="comfy-kitchen"
@@ -139,6 +141,57 @@ ensure_ffmpeg() {
 
   command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg installation did not provide ffmpeg"
   command -v ffprobe >/dev/null 2>&1 || die "ffmpeg installation did not provide ffprobe"
+}
+
+ensure_python_headers() {
+  [[ "$(uname -s)" == "Linux" ]] || return
+
+  local py_ver="" py_include=""
+  IFS=$'\t' read -r py_ver py_include < <(
+    "$PYTHON_BIN" -c 'import sys, sysconfig; print(f"{sys.version_info[0]}.{sys.version_info[1]}\t{sysconfig.get_path(\"include\") or \"\"}")' 2>/dev/null || true
+  )
+  local need_headers=0 need_gcc=0
+  if [[ -z "$py_include" || ! -f "$py_include/Python.h" ]]; then
+    need_headers=1
+  fi
+  if ! command -v gcc >/dev/null 2>&1; then
+    need_gcc=1
+  fi
+  if (( ! need_headers && ! need_gcc )); then
+    return
+  fi
+
+  local dev_pkg="python${py_ver:-3}-dev"
+  if ! command -v apt-get >/dev/null 2>&1; then
+    log "WARNING: Python C headers (${py_include:-unknown}/Python.h) or gcc are missing and apt-get is unavailable; Triton kernels will fall back to eager mode until $dev_pkg and gcc are installed"
+    return
+  fi
+
+  local -a apt_command=(apt-get)
+  if (( EUID != 0 )); then
+    if ! command -v sudo >/dev/null 2>&1; then
+      log "WARNING: Python C headers (${py_include:-unknown}/Python.h) or gcc are missing; install $dev_pkg and gcc as root (or install sudo) so Triton kernels can compile"
+      return
+    fi
+    apt_command=(sudo apt-get)
+  fi
+
+  local -a packages=()
+  (( need_headers )) && packages+=("$dev_pkg")
+  (( need_gcc )) && packages+=(gcc)
+  log "Triton build prerequisites missing (${packages[*]}); installing via apt-get"
+  if ! "${apt_command[@]}" update || ! "${apt_command[@]}" install -y "${packages[@]}"; then
+    if (( need_headers )) && [[ "$dev_pkg" != "python3-dev" ]]; then
+      log "Retrying Python header installation with python3-dev"
+      packages=(python3-dev)
+      (( need_gcc )) && packages+=(gcc)
+      "${apt_command[@]}" install -y "${packages[@]}" || true
+    fi
+  fi
+
+  if [[ -z "$py_include" || ! -f "$py_include/Python.h" ]]; then
+    log "WARNING: ${py_include:-Python.h} is still missing after apt-get; install $dev_pkg manually so Triton kernels can compile"
+  fi
 }
 
 ensure_tailscale() {
@@ -458,7 +511,7 @@ PY
     "$PYTHON_BIN" -m pip install --quiet "${requirements[@]}"
   fi
   free_port "$GRADIO_SERVER_PORT"
-  export COMFY_DIR GRADIO_OUTPUT_DIR GRADIO_SERVER_NAME GRADIO_SERVER_PORT
+  export COMFY_DIR GRADIO_OUTPUT_DIR GRADIO_SERVER_NAME GRADIO_SERVER_PORT ENABLE_CLOUDFLARE_TUNNEL GRADIO_SHARE
   log "Starting Prism Workshop (no ComfyUI or models)"
   cd "$SCRIPT_DIR"
   exec "$PYTHON_BIN" -u -m h3_workshop
@@ -481,6 +534,7 @@ log "Runtime Python: $PYTHON_BIN"
 ensure_ffmpeg
 ensure_tailscale
 [[ "$APP" == "workshop" ]] && run_workshop
+ensure_python_headers
 report_sglang_sleep
 
 # start_prepare LABEL FLAG PYTHON...: run h3_prepare.py in the background (FLAG: --files-only,
@@ -608,6 +662,8 @@ export SERVER_DENSE_ATTENTION_BACKEND="$SERVER_DENSE_ATTENTION_BACKEND"
 export SERVER_MEMORY_PROFILE="$COMFYUI_MEMORY_MODE"
 export GRADIO_SERVER_NAME="$GRADIO_SERVER_NAME"
 export GRADIO_SERVER_PORT="$GRADIO_SERVER_PORT"
+export ENABLE_CLOUDFLARE_TUNNEL="$ENABLE_CLOUDFLARE_TUNNEL"
+export GRADIO_SHARE="$GRADIO_SHARE"
 export AUTO_START_COMFYUI="0"
 
 ensure_repo_integrity

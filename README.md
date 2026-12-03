@@ -303,14 +303,17 @@ single-job ComfyUI queue. Qwen Image 2.1 is available as
 `run_h3.sh` binds Gradio to `0.0.0.0`, so use host firewall rules or a trusted
 network when the machine is reachable by other devices.
 
-The standalone launcher creates a Cloudflare `*.trycloudflare.com` public URL by
-default and prints the ComfyUI proxy URL alongside it. It uses `cloudflared` from
-`PATH`, or downloads it into `.cache/cloudflared` on Linux and Windows.
-Set `ENABLE_CLOUDFLARE_TUNNEL=false` for local access only. To use Gradio Share,
-set `GRADIO_SHARE=true`; this disables Cloudflare unless explicitly enabled.
-Gradio's share relay sometimes refuses connections, from Colab especially, so the
-launcher tries three times, 5 and 15 seconds apart, then opens a Cloudflare URL
-instead.
+The standalone launcher (`run_h3.sh`) starts both a Cloudflare
+`*.trycloudflare.com` public URL (with the ComfyUI proxy URL alongside it) and a
+Gradio Share public link by default. It uses `cloudflared` from `PATH`, or
+downloads it into `.cache/cloudflared` on Linux and Windows. Set
+`ENABLE_CLOUDFLARE_TUNNEL=false` or `GRADIO_SHARE=false` to disable either link
+(set both to `false` for local access only). When invoking `gradio_app.py`
+directly, Cloudflare is on by default and setting `GRADIO_SHARE=true` replaces
+it unless `ENABLE_CLOUDFLARE_TUNNEL=true` is also set. Gradio's share relay
+sometimes refuses connections, from Colab especially, so the launcher tries
+three times, 5 and 15 seconds apart, then opens a Cloudflare URL instead when
+Cloudflare was not already started.
 Modal continues to use its own public endpoint.
 
 Cloudflare's [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations)
