@@ -23,10 +23,21 @@ SPEAKER_LINE_ERROR = ("Each script line must start with one speaker's name from 
                       'as in "Mia: Hello.", and contain speech.')
 
 
+_ESCAPED_DQ_ATTR_RE = re.compile(r'(\w+\s*=\s*)\\+"([^"]*?)\\+"')
+_ESCAPED_SQ_ATTR_RE = re.compile(r"(\w+\s*=\s*)\\+'([^']*?)\\+'")
+
+
+def _unescape_tag_attrs(tag: str) -> str:
+    """Unescape backslash-escaped attribute quotes (e.g. ``name=\\"rain\\"``) inside a tag."""
+    tag = _ESCAPED_DQ_ATTR_RE.sub(r'\1"\2"', tag)
+    return _ESCAPED_SQ_ATTR_RE.sub(r"\1'\2'", tag)
+
+
 def _one_line_sound(block: str) -> str:
     """``<sound ...>description</sound>`` on one line, with no space inside its tags."""
     opening, closing = block.index(">") + 1, block.lower().rindex("</sound")
-    return " ".join(block[:opening].split()) + " ".join(block[opening:closing].split()) + block[closing:]
+    head = _unescape_tag_attrs(" ".join(block[:opening].split()))
+    return head + " ".join(block[opening:closing].split()) + block[closing:]
 
 
 def _normalize_and_validate_script_lines(raw_script: str) -> str:
@@ -37,7 +48,7 @@ def _normalize_and_validate_script_lines(raw_script: str) -> str:
     text = script.replace("\r\n", "\n")
     # A <sound> whose description sits on its own lines is still one sound line.
     text = SOUND_BLOCK_RE.sub(lambda match: f"\n{_one_line_sound(match.group(1))}\n", text)
-    text = CONTAINER_TAG_RE.sub(r"\n\1\n", text)
+    text = CONTAINER_TAG_RE.sub(lambda match: f"\n{_unescape_tag_attrs(match.group(1))}\n", text)
     lines: list[str] = []
     has_speaker_line = False
     for raw_line in text.split("\n"):

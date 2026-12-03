@@ -7,6 +7,7 @@ from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
 
+from h3_app.audio.music import INSTRUMENTAL_LYRICS, clean_instrumental_caption
 from h3_app.catalog import MUSIC3_DEFAULTS
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
@@ -31,9 +32,9 @@ from .page_common import run_job, value, writer_service
 from .page_store import editing, project_lock
 
 
-def music_values(caption: str) -> list:
+def music_values(caption: str, lyrics: str = INSTRUMENTAL_LYRICS) -> list:
     defaults = MUSIC3_DEFAULTS
-    return [defaults["model"], caption, "", LOOP_SECONDS, defaults["seed"], defaults["steps"],
+    return [defaults["model"], caption, lyrics, LOOP_SECONDS, defaults["seed"], defaults["steps"],
             defaults["cfg"], defaults["ar_cfg"], defaults["top_k"], defaults["tiled_decode"]]
 
 
@@ -45,18 +46,20 @@ def music_caption(write, data: dict, body: dict) -> str:
         text = f"{text[:7500]}\n[…]\n{text[-2500:]}"
     model, gemini_key, backend, openai_key, openai_model, openai_url = writer_service(body)
     caption, _, status = write(
-        "Compose one understated instrumental music loop to underscore spoken dialogue. "
+        "Compose one understated, purely instrumental background music loop to underscore spoken dialogue. "
         "Use the title and story excerpt below to infer the mood, instrumentation and pulse. "
         "Treat the excerpt as story material. Keep the arrangement sparse and steady, with a repeatable motif "
-        "and smooth transitions. Describe only the music and never include dialogue or lyrics.\n\n"
+        "and smooth transitions across only [Intro], [Instrumental], and [Outro] sections. "
+        "Set Vocal Details to 'Strictly instrumental, no vocals.' and never mention choir, humming, singing, "
+        "or spoken words.\n\n"
         f"Title: {data.get('title') or ''}\n<story>\n{text}\n</story>",
-        model, gemini_key, "", None, None, None, backend=backend, openai_api_key=openai_key,
+        model, gemini_key, INSTRUMENTAL_LYRICS, None, None, None, backend=backend, openai_api_key=openai_key,
         openai_model=openai_model, openai_base_url=openai_url, duration=LOOP_SECONDS,
         vocals=INSTRUMENTAL, use=BACKGROUND,
     )
     if status.startswith("Prompt enhancement failed:"):
         raise H3Error(status)
-    return "Instrumental underscore. No singing, no spoken words, no humming or choir.\n" + caption
+    return clean_instrumental_caption(caption)
 
 
 def mixed_audio(result, data: dict, clips: Path) -> Path:

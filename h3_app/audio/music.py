@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Callable
 
 from h3_app import song_brief
@@ -10,7 +11,24 @@ from h3_app.errors import H3Error
 
 from . import pcm
 
-INSTRUMENTAL_UNDERSCORE_PREFIX = "Instrumental underscore. No singing, no spoken words, no humming or choir.\n"
+INSTRUMENTAL_LYRICS = "[Intro]\n\n[Instrumental]\n\n[Outro]"
+INSTRUMENTAL_UNDERSCORE_PREFIX = "Purely instrumental background music, no vocals.\n"
+
+_VOCAL_DETAILS_SECTION_RE = re.compile(
+    r"(?im)^Vocal\s+Details\s*:[ \t]*(?:\n(?!(?:Global\s+Metadata|Arrangement)\s*:).*)*"
+)
+
+
+def clean_instrumental_caption(caption: str) -> str:
+    """Enforce a vocal-free Music 3 caption without stuffing vocal terms into Vocal Details."""
+    text = str(caption or "").strip()
+    if not text:
+        return INSTRUMENTAL_UNDERSCORE_PREFIX.strip()
+    if _VOCAL_DETAILS_SECTION_RE.search(text):
+        text = _VOCAL_DETAILS_SECTION_RE.sub("Vocal Details:\nStrictly instrumental, no vocals.", text)
+    if not text.lower().startswith("purely instrumental"):
+        text = INSTRUMENTAL_UNDERSCORE_PREFIX + text
+    return text
 
 
 def build_underscore_caption(
@@ -24,11 +42,11 @@ def build_underscore_caption(
     if not cleaned:
         raise H3Error("Describe the instrumental underscore or add a script first.")
     if enhance_fn is None:
-        return INSTRUMENTAL_UNDERSCORE_PREFIX + cleaned
-    caption, _lyrics, status = enhance_fn(cleaned, "", **(writer_kwargs or {}))
+        return clean_instrumental_caption(cleaned)
+    caption, _lyrics, status = enhance_fn(cleaned, INSTRUMENTAL_LYRICS, **(writer_kwargs or {}))
     if str(status).startswith("Prompt enhancement failed:"):
         raise H3Error(str(status))
-    return INSTRUMENTAL_UNDERSCORE_PREFIX + str(caption or cleaned).strip()
+    return clean_instrumental_caption(str(caption or cleaned))
 
 
 def evaluate_song_brief(
@@ -73,8 +91,10 @@ def mix_underscore_bed(
 
 
 __all__ = [
+    "INSTRUMENTAL_LYRICS",
     "INSTRUMENTAL_UNDERSCORE_PREFIX",
     "build_underscore_caption",
+    "clean_instrumental_caption",
     "evaluate_song_brief",
     "mix_underscore_bed",
 ]

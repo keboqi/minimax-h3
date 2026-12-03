@@ -583,6 +583,38 @@ class Drama3CastSoundTests(unittest.TestCase):
         (sound,) = drama3_handlers._drama3_sounds((UPLOAD_SOUND, None, "", "Distant church bells", 90))
         self.assertEqual(sound, (node.name, "", "Distant church bells", 47))
 
+    def test_escaped_quotes_in_sound_and_parallel_tags_parse_cleanly(self):
+        from h3_app.drama3.serving.tree import extract_script_sounds, parse_parallel_attrs, parse_sound_tag
+
+        raw_tag = (
+            r'<sound name=\"evening_room_tone\" loop=\"true\" volume=\"0.25\" '
+            r'duration=\"25\" anchor=\"door shut\" edge=\"start\">Quiet room tone</sound>'
+        )
+        node = parse_sound_tag(raw_tag)
+        self.assertIsNotNone(node)
+        self.assertEqual(node.name, "evening_room_tone")
+        self.assertTrue(node.loop)
+        self.assertEqual(node.volume, 0.25)
+        self.assertEqual(node.duration, 25)
+        self.assertEqual(node.anchor, "door shut")
+        self.assertEqual(node.edge, "start")
+
+        (extracted,) = extract_script_sounds(raw_tag + "\n<|speaker:0|> Hello.")
+        self.assertEqual(extracted["name"], "evening_room_tone")
+        self.assertTrue(extracted["loop"])
+
+        parallel = parse_parallel_attrs(r'<parallel room=\"small_room\" stage=\"Mia=-0.4, Leo=0.5\">')
+        self.assertEqual(parallel["room"], "small_room")
+        self.assertEqual(parallel["stage"], (("Mia", -0.4), ("Leo", 0.5)))
+
+        script, _cast, sounds = self.parse(
+            [],
+            script=r'<parallel room=\"small_room\">' + "\n" + raw_tag + "\n<|speaker:0|> Hello.\n</parallel>",
+        )
+        self.assertIn('<parallel room="small_room">', script)
+        self.assertIn('<sound name="evening_room_tone" loop="true" volume="0.25"', script)
+        self.assertEqual(sounds[0]["name"], "evening_room_tone")
+
 
 class Drama3SoundAndEffectValidationTests(unittest.TestCase):
     def setUp(self):

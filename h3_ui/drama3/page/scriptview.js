@@ -91,8 +91,8 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
 
   function attrs(text) {
     const out = {};
-    for (const match of text.matchAll(/(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
-      out[match[1].toLowerCase()] = match[2] ?? match[3] ?? match[4] ?? "";
+    for (const match of text.matchAll(/(\w+)\s*=\s*(?:\\+"([^"]*?)\\+"|\\+'([^']*?)\\+'|"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+      out[match[1].toLowerCase()] = match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? "";
     }
     return out;
   }

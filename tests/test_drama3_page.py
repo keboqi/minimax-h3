@@ -157,7 +157,9 @@ class Drama3PageTests(unittest.TestCase):
         self.assertIn(data["text"], self.calls[0][1])
         self.assertEqual(self.calls[0][2]["vocals"], "Instrumental")
         self.assertEqual([call[0] for call in self.calls], ["music brief", "music", "remix"])
-        self.assertEqual(self.calls[1][1][2], "")
+        from h3_app.audio.music import INSTRUMENTAL_LYRICS
+        self.assertEqual(self.calls[1][1][2], INSTRUMENTAL_LYRICS)
+        self.assertIn("Purely instrumental background music, no vocals.", self.calls[1][1][1])
         project = self.ok(self.client.get(f"{API}/project", params=params))
         self.assertTrue(project["background_music"])
         self.assertEqual(project["result"]["music"], {"start": 0, "end": 6.0})
@@ -210,6 +212,31 @@ class Drama3PageTests(unittest.TestCase):
         project = self.ok(self.client.get(f"{API}/project", params=params))
         self.assertTrue(project["background_music"])
         self.assertIn("music", project["result"])
+
+    def test_background_music_caption_strips_verbose_vocal_details(self):
+        from h3_app.audio.music import INSTRUMENTAL_LYRICS, clean_instrumental_caption
+        from h3_ui.drama3.page_music import music_caption
+
+        raw = (
+            "Global Metadata:\nAmbient felt piano, 74 BPM, D minor.\n"
+            "Vocal Details:\nNo lead singer, no backing choir, no humming or ad-libs.\n"
+            "Arrangement:\n[Intro] Soft felt piano.\n[Instrumental] Warm cello.\n[Outro] Fade."
+        )
+        cleaned = clean_instrumental_caption(raw)
+        self.assertIn("Vocal Details:\nStrictly instrumental, no vocals.", cleaned)
+        self.assertNotIn("choir", cleaned)
+        self.assertNotIn("humming", cleaned)
+        self.assertIn("Arrangement:\n[Intro] Soft felt piano.", cleaned)
+
+        seen = []
+
+        def fake_write(prompt, _model, _key, lyrics, *_rest, **_kwargs):
+            seen.append((prompt, lyrics))
+            return raw, "", "ok"
+
+        out = music_caption(fake_write, {"text": "Mia: Rain tonight.", "title": "Storm"}, {})
+        self.assertEqual(seen[0][1], INSTRUMENTAL_LYRICS)
+        self.assertIn("Vocal Details:\nStrictly instrumental, no vocals.", out)
 
     def test_failed_music_encode_preserves_the_previous_mix(self):
         self.save_project(background_music="bed.wav", music_enabled=False)

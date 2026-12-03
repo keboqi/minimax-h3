@@ -25,7 +25,9 @@ SOUND_PARSE_RE = re.compile(
     r"^<sound(?P<attrs>\b[^>]*)>(?P<body>.*?)</sound\s*>$",
     re.IGNORECASE | re.DOTALL,
 )
-ATTR_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))')
+ATTR_RE = re.compile(
+    r'(\w+)\s*=\s*(?:\\+"([^"]*?)\\+"|\\+\'([^\']*?)\\+\'|"([^"]*)"|\'([^\']*)\'|([^\s>]+))'
+)
 # <#1.5#> holds a beat; <#-0.3#> makes what follows start that much before the previous line ends.
 PAUSE_TAG_RE = re.compile(r"<#\s*(-?\d+(?:\.\d+)?)\s*#>")
 MAX_OVERLAP_SECONDS = 2.0
@@ -103,11 +105,7 @@ def parse_sound_tag(raw_tag: str) -> SoundNode | None:
     body = " ".join((match.group("body") or "").split()).strip()
     if not body:
         return None
-    attrs: dict[str, str] = {}
-    for attr_match in ATTR_RE.finditer(attrs_raw):
-        key = attr_match.group(1).lower()
-        val = attr_match.group(2) or attr_match.group(3) or attr_match.group(4) or ""
-        attrs[key] = val.strip()
+    attrs = tag_attrs(attrs_raw)
 
     loop = attrs.get("loop", "").lower() in ("true", "1", "yes")
     try:
@@ -210,8 +208,11 @@ STAGE_ENTRY_RE = re.compile(r"\s*([^=,;]+?)\s*=\s*(-?\d*\.?\d+)\s*(?:[,;]|$)")
 
 def tag_attrs(tag: str) -> dict[str, str]:
     """A tag's attributes by lowercase name."""
-    return {match.group(1).lower(): (match.group(2) or match.group(3) or match.group(4) or "").strip()
-            for match in ATTR_RE.finditer(tag)}
+    attrs: dict[str, str] = {}
+    for match in ATTR_RE.finditer(tag):
+        val = next((group for group in match.groups()[1:] if group is not None), "")
+        attrs[match.group(1).lower()] = val.strip()
+    return attrs
 
 
 def staging_problems(tag: str) -> list[str]:
