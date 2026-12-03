@@ -109,7 +109,7 @@ def publish_mix(store, name: str, result, soundtrack: dict, clips: Path, *, stop
             data[APPLIED_MUSIC] = soundtrack
 
 
-def generate_track(run, owner, session, name, data, body, *, write, generate, store, clips):
+def generate_track(run, owner, session, name, data, body, *, write, generate, store, clips, result=None):
     run.status = "Writing a music brief from the script…"
     caption = music_caption(write, data, body)
     run.status = "Waiting for the music model…"
@@ -132,6 +132,7 @@ def generate_track(run, owner, session, name, data, body, *, write, generate, st
     clips.mkdir(parents=True, exist_ok=True)
     track = clips / f"music_{uuid4().hex}{path.suffix}"
     saved = False
+    soundtrack = {}
     try:
         copyfile(path, track)
         with editing(store, name) as project:
@@ -143,9 +144,16 @@ def generate_track(run, owner, session, name, data, body, *, write, generate, st
             remember_applied_music(project)
             project[MUSIC_FIELD] = track.name
             project["music_enabled"] = True
+            soundtrack = desired_music(project)
         saved = True
     finally:
         if not saved:
             track.unlink(missing_ok=True)
+    if result and Path(result).is_file() and soundtrack and not run.stop_requested:
+        run.status = "Mixing background music into timeline…"
+        try:
+            publish_mix(store, name, result, soundtrack, clips, stopped=lambda: run.stop_requested)
+        except H3Error:
+            pass  # Track is saved; leave music_pending so the user can still Remix.
     run.status = "Background music ready."
     return track.name

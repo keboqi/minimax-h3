@@ -146,7 +146,7 @@ def cast_voices(data: dict, runtime) -> dict[str, str]:
 
 def sounds_payload(name: str, data: dict, clip: Callable[[Any], str | None], runtime=None) -> list[dict]:
     """Every shown sound slot, with whether the script loops it and whether it has a clip."""
-    from h3_app.drama3.serving.tree import extract_script_sounds
+    from h3_app.drama3.serving.tree import clean_sound_slot_name, extract_script_sounds
 
     loops = {}
     if data.get("script_mode") == DRAMA3_SCRIPT_ADVANCED:
@@ -158,7 +158,7 @@ def sounds_payload(name: str, data: dict, clip: Callable[[Any], str | None], run
     for slot in range(min(int(data.get("shown_sound_slots") or 1), DRAMA3_SOUND_SLOTS)):
         preset = data.get(f"sound_{slot}_preset")
         entry = {"slot": slot, "preset": None, "source": "describe", "clip": None,
-                 "save_name": data.get(f"sound_{slot}_save_name") or "",
+                 "save_name": clean_sound_slot_name(data.get(f"sound_{slot}_save_name") or ""),
                  "description": data.get(f"sound_{slot}_description") or "",
                  "duration": int(data.get(f"sound_{slot}_duration") or 5)}
         if _is_saved(preset, UPLOAD_SOUND):

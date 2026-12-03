@@ -28,6 +28,14 @@ SOUND_PARSE_RE = re.compile(
 ATTR_RE = re.compile(
     r'(\w+)\s*=\s*(?:\\+"([^"]*?)\\+"|\\+\'([^\']*?)\\+\'|"([^"]*)"|\'([^\']*)\'|([^\s>]+))'
 )
+_LEGACY_ESCAPED_QUOTE_RE = re.compile(r'^\\+(["\'])(.*)\\+\1$')
+
+
+def clean_sound_slot_name(name: str) -> str:
+    """Strip legacy backslash-escaped quotes (e.g. ``\\"rain\\"``) from a saved sound slot name."""
+    cleaned = str(name or "").strip()
+    match = _LEGACY_ESCAPED_QUOTE_RE.fullmatch(cleaned)
+    return match.group(2).strip() if match else cleaned
 # <#1.5#> holds a beat; <#-0.3#> makes what follows start that much before the previous line ends.
 PAUSE_TAG_RE = re.compile(r"<#\s*(-?\d+(?:\.\d+)?)\s*#>")
 MAX_OVERLAP_SECONDS = 2.0

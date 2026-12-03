@@ -218,7 +218,7 @@ class WriterHandlers:
 
     def sync_drama3_script_sounds(self, text, script_mode, shown_sound_slots, *sound_meta_values):
         """Populate sound slot names, descriptions, and durations from <sound> tags in the script."""
-        from h3_app.drama3.serving.tree import extract_script_sounds
+        from h3_app.drama3.serving.tree import clean_sound_slot_name, extract_script_sounds
         from h3_ui.drama3.controls import DRAMA3_SOUND_SLOTS, DRAMA3_VISIBLE_SOUND_SLOTS, _sound_slot_visibility
 
         total_meta = 3 * DRAMA3_SOUND_SLOTS
@@ -235,7 +235,7 @@ class WriterHandlers:
         used_slots = set()
         for idx in range(DRAMA3_SOUND_SLOTS):
             triple = sound_meta_values[3 * idx:3 * idx + 3] if len(sound_meta_values) >= 3 * (idx + 1) else ("", "", 5)
-            s_name = str(triple[0] or "").strip()
+            s_name = clean_sound_slot_name(triple[0])
             s_desc = str(triple[1] or "").strip()
             s_dur = triple[2]
             if s_name:
@@ -270,7 +270,7 @@ class WriterHandlers:
         """Load the comprehensive Soundstage example story, its speakers, and its sounds/music beds."""
         from h3_app.drama3 import speakers as drama3_speakers
         from h3_app.drama3.example_story import example_story
-        from h3_app.drama3.serving.tree import extract_script_sounds
+        from h3_app.drama3.serving.tree import clean_sound_slot_name, extract_script_sounds
         from h3_app.workflows.drama3 import format_script
         from h3_ui.drama3.controls import (
             DRAMA3_SLOT_INPUT_NAMES,

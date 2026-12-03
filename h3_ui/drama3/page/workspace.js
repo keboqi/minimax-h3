@@ -506,7 +506,7 @@ export function startWorkspace() {
       if (preview) {
         preview.hidden = !project.background_music;
         if (project.background_music) {
-          const url = `${API}${named("/project/music/audio")}`;
+          const url = `${API}${named(`/project/music/audio?v=${encodeURIComponent(project.background_music_file || "")}`)}`;
           if (preview.dataset.url !== url) { preview.src = url; preview.dataset.url = url; }
         } else if (preview.dataset.url) {
           preview.pause();

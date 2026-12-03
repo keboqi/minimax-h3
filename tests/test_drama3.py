@@ -615,6 +615,32 @@ class Drama3CastSoundTests(unittest.TestCase):
         self.assertIn('<sound name="evening_room_tone" loop="true" volume="0.25"', script)
         self.assertEqual(sounds[0]["name"], "evening_room_tone")
 
+    def test_legacy_escaped_saved_sound_slot_names_clean_up_automatically(self):
+        from h3_app.prompt_writers.drama3 import DRAMA3_SCRIPT_ADVANCED
+        from h3_ui.application import drama3_handlers
+        from h3_ui.drama3.controls import UPLOAD_SOUND
+        from h3_ui.drama3.page_cast import sounds_payload
+
+        data = {
+            "script_mode": DRAMA3_SCRIPT_ADVANCED,
+            "text": '<sound name="evening_room_tone" loop="true">Quiet room tone</sound>\n<|speaker:0|> Hi.',
+            "shown_sound_slots": 1,
+            "sound_0_save_name": r'\"evening_room_tone\"',
+            "sound_0_description": "Quiet room tone",
+            "sound_0_duration": 10,
+            "sound_0_audio": "clip.wav",
+        }
+        (entry,) = sounds_payload("Demo", data, lambda value: f"/tmp/{value}")
+        self.assertEqual(entry["name"], "evening_room_tone")
+        self.assertEqual(entry["save_name"], "evening_room_tone")
+        self.assertTrue(entry["loop"])
+        self.assertTrue(entry["ready"])
+
+        (resolved,) = drama3_handlers._drama3_sounds(
+            (UPLOAD_SOUND, "/tmp/clip.wav", r'\"evening_room_tone\"', "Quiet room tone", 10)
+        )
+        self.assertEqual(resolved[0], "evening_room_tone")
+
 
 class Drama3SoundAndEffectValidationTests(unittest.TestCase):
     def setUp(self):

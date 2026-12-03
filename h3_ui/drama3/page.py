@@ -163,6 +163,7 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
                      "preset": _preset(data)},
         "result": mix,
         "background_music": bool(track),
+        "background_music_file": track,
         "music_settings": music_settings(data),
         "music_pending": bool(mix) and (mix_id != music_mix_id(desired)
                                          or needs_music_clip(clips, desired)),
@@ -653,14 +654,14 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def start_music(name: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         require_music()
-        data, _ = project(name)
+        data, result = project(name)
         if not (data.get("text") or "").strip():
             raise H3Error("Write or paste some text on Script first.")
         session = session_of(request)
         runs.start(SpeakRun(owner, name, RUN_KIND, task="music"),
                    lambda run: generate_track(run, owner, session, name, data, body,
                                               write=music.enhance_music3_prompt, generate=generate_music,
-                                              store=store, clips=clips))
+                                              store=store, clips=clips, result=result))
         return {"run": run_payload(owner, name)}
 
     @app.patch(f"{api}/project/music", include_in_schema=False)

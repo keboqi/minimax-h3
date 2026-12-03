@@ -326,6 +326,31 @@ class Drama3PageTests(unittest.TestCase):
         self.assertTrue(project["music_settings"]["music_enabled"])
         self.assertTrue(project["music_pending"])
 
+    @unittest.skipUnless(which("ffmpeg"), "Background music mixing needs FFmpeg")
+    def test_regenerating_music_updates_timeline_mix_immediately(self):
+        import numpy as np
+        from h3_app.drama3.serving import audio
+
+        rate = 48000
+        self.save_project(background_music="old.wav", music_enabled=True,
+                          applied_music={"background_music": "old.wav", "music_enabled": True,
+                                         "music_volume": 18, "music_ducking": True})
+        audio.save_mp3(np.zeros((2 * rate, 2), dtype=np.float32), rate, self.result)
+        old_wave = (0.3 * np.sin(np.arange(rate) * (2 * np.pi * 220 / rate))).astype(np.float32)
+        (self.clips / "old.wav").write_bytes(audio.encode_wav(old_wave, rate))
+        self.music_clip = self.root / "new.wav"
+        new_wave = (0.6 * np.sin(np.arange(rate) * (2 * np.pi * 880 / rate))).astype(np.float32)
+        self.music_clip.write_bytes(audio.encode_wav(new_wave, rate))
+        params = {"name": "Night Market"}
+        before = self.ok(self.client.get(f"{API}/project", params=params))
+
+        self.ok(self.client.post(f"{API}/project/music", params=params, json={}))
+        self.assertIsNone(self.wait()["error"])
+        after = self.ok(self.client.get(f"{API}/project", params=params))
+        self.assertFalse(after["music_pending"])
+        self.assertNotEqual(after["background_music_file"], before["background_music_file"])
+        self.assertNotEqual(after["result"]["version"], before["result"]["version"])
+
     def test_missing_music_clip_falls_back_to_speech_audio(self):
         self.save_project(background_music="missing.wav", music_enabled=True,
                           applied_music={"background_music": "missing.wav", "music_enabled": True,
