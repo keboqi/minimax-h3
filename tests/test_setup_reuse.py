@@ -74,7 +74,7 @@ class SetupReuseTests(unittest.TestCase):
         transitions = (
             ("default", "a100"), ("a100", "default"),
             ("default", "h100"), ("h100", "h200"),
-            ("h200", "b200"), ("b200", "default"),
+            ("h200", "b200"), ("b200", "b300"), ("b300", "default"),
         )
         for source, target in transitions:
             with patch.dict(os.environ, H3_GPU_PROFILE=source):

@@ -60,6 +60,7 @@ class ModalImageSetupTests(unittest.TestCase):
             "H100": "h100",
             "H200": "h200",
             "B200": "b200",
+            "B300": "b300",
         }
         self.assertEqual(self.namespace["GPU_PROFILES"], expected)
         for gpu_arg, expected_profile in (
@@ -68,6 +69,7 @@ class ModalImageSetupTests(unittest.TestCase):
             ("h100", "h100"),
             ("h200", "h200"),
             ("b200", "b200"),
+            ("b300", "b300"),
         ):
             image = Mock()
             for method in ("entrypoint", "apt_install", "uv_pip_install", "run_commands", "env",
@@ -362,6 +364,7 @@ class ModalLifecycleTests(unittest.TestCase):
             ("h100", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
             ("h200", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
             ("b200", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
+            ("b300", "pytorch", "--use-pytorch-cross-attention", "PyTorch"),
         ):
             self.calls.reset_mock()
             self.calls.launch.side_effect = [self.comfy]
@@ -407,7 +410,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "GPT_IMAGE_SECRET_ENVS": (),
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
-        for profile in ("default", "", "unknown", "a100", "h100", "h200", "b200"):
+        for profile in ("default", "", "unknown", "a100", "h100", "h200", "b200", "b300"):
             with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
                 env = ns["service_env"]()
             if profile in {"default", "", "unknown"}:

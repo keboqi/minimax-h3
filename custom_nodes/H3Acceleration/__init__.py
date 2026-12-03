@@ -1602,7 +1602,7 @@ class H3SaveVideoNVENC:
             # Release the probe's hardware session before opening the output.
             del context
 
-    _NVENC_UNAVAILABLE_PROFILES = frozenset({"a100", "h100", "h200", "b200"})
+    _NVENC_UNAVAILABLE_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
     _nvenc_available = None
     _nvenc_error = None
 

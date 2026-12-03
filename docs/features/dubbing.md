@@ -116,7 +116,7 @@ audible.
   default on Linux and is suited to longer recordings. Windows uses Python.
 - **Nemotron on this server** is for complex conversations where people talk
   over each other. Nemotron 3.5 Transcribe (NVFP4, Blackwell GPUs such as the RTX
-  PRO 6000 and B200) transcribes up to 60 minutes in one pass and tags each word with its
+  PRO 6000, B200, and B300) transcribes up to 60 minutes in one pass and tags each word with its
   speaker and time. Lines are cut from one speaker's consecutive words, so two
   people talking at once stay two lines at the same time. The words and when
   each speaker talks are kept with the session; they set the Nearest clean voice

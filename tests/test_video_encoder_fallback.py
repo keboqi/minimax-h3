@@ -78,15 +78,16 @@ class EncoderSelectionTests(unittest.TestCase):
             self.assertEqual(hardware.open.call_count, 1)
 
     def test_datacenter_gpu_profile_skips_nvenc_probe(self):
-        software = Mock()
-        module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(return_value=software)))
-        node, _ = load_saver(module)
-        with patch.dict(os.environ, {"H3_GPU_PROFILE": "b200"}, clear=False):
-            os.environ.pop("H3_LIBX264_PRESET", None)
-            encoder, options = node._select_encoder(1280, 720, Fraction(24), "p4", 23)
-        self.assertEqual(encoder, "libx264")
-        self.assertEqual(options, {"preset": "fast", "crf": "23"})
-        module.CodecContext.create.assert_called_once_with("libx264", "w")
+        for profile in ("b200", "b300"):
+            software = Mock()
+            module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(return_value=software)))
+            node, _ = load_saver(module)
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False):
+                os.environ.pop("H3_LIBX264_PRESET", None)
+                encoder, options = node._select_encoder(1280, 720, Fraction(24), "p4", 23)
+            self.assertEqual(encoder, "libx264")
+            self.assertEqual(options, {"preset": "fast", "crf": "23"})
+            module.CodecContext.create.assert_called_once_with("libx264", "w")
 
     def test_missing_both_encoders_reports_both_errors(self):
         module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(side_effect=ValueError("codec missing"))))

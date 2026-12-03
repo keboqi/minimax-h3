@@ -665,16 +665,16 @@ and `h3_requirements.py` rather than in this guide.
 
 Drama 3 supports two global serving backends configured under **System → Drama 3 serving** (persisted server-side for Soundstage, Voice Design, and Dubbing):
 
-- **SGLang-Omni (parallel)**: Best for parallel batch throughput; supports `fp8` (`fishaudio/drama-3`, SM89+: RTX PRO 6000, H100, H200, and B200) and `int4` (`fishaudio/drama-3-int4`, default on A100). Requires Linux and a CUDA GPU.
-- **ComfyUI (sequential, fast start)**: Uses [`PedroMarinhoDev/Drama-3-ComfyUI`](https://huggingface.co/PedroMarinhoDev/Drama-3-ComfyUI) (`FP8`, `INT8`, `W6A8`, and `W4A8` expert quantizations + `drama3_codec.safetensors`) via the `ComfyUI-Drama3` custom nodes. Generates chunks sequentially one by one, trading parallel batching for fast startup across all supported GPUs (RTX PRO 6000, A100, H100, H200, and B200).
+- **SGLang-Omni (parallel)**: Best for parallel batch throughput; supports `fp8` (`fishaudio/drama-3`, SM89+: RTX PRO 6000, H100, H200, B200, and B300) and `int4` (`fishaudio/drama-3-int4`, default on A100). Requires Linux and a CUDA GPU.
+- **ComfyUI (sequential, fast start)**: Uses [`PedroMarinhoDev/Drama-3-ComfyUI`](https://huggingface.co/PedroMarinhoDev/Drama-3-ComfyUI) (`FP8`, `INT8`, `W6A8`, and `W4A8` expert quantizations + `drama3_codec.safetensors`) via the `ComfyUI-Drama3` custom nodes. Generates chunks sequentially one by one, trading parallel batching for fast startup across all supported GPUs (RTX PRO 6000, A100, H100, H200, B200, and B300).
 
 SGLang configuration uses these environment variables:
 
 | Variable | Default |
 | --- | --- |
 | `H3_DRAMA3_BACKEND` | `sglang` (`sglang` or `comfyui`) |
-| `H3_DRAMA3_SGLANG_CHECKPOINT` | `fp8` (official `fishaudio/drama-3` on RTX PRO 6000, H100, H200, B200); `int4` for official `fishaudio/drama-3-int4` (default on A100) |
-| `H3_DRAMA3_SGLANG_PREFILL_GRAPH` | `disabled` on A100 (eager prefill); `breakable` on RTX PRO 6000, H100, H200, and B200 |
+| `H3_DRAMA3_SGLANG_CHECKPOINT` | `fp8` (official `fishaudio/drama-3` on RTX PRO 6000, H100, H200, B200, B300); `int4` for official `fishaudio/drama-3-int4` (default on A100) |
+| `H3_DRAMA3_SGLANG_PREFILL_GRAPH` | `disabled` on A100 (eager prefill); `breakable` on RTX PRO 6000, H100, H200, B200, and B300 |
 | `H3_DRAMA3_COMFY_MODEL` | `drama3_comfy_fp8` (`drama3_comfy_fp8`, `drama3_comfy_int8`, `drama3_comfy_w6a8`, `drama3_comfy_w4a8`) |
 | `H3_DRAMA3_COMFY_EXPERTS` | `in VRAM` (`in VRAM` or `in RAM`) |
 | `H3_DRAMA3_SGLANG_ENGINE_MEMORY` | the checkpoint's weights plus 12 GiB, as a share of GPU memory |
@@ -692,7 +692,7 @@ of engine weights. `H3_DRAMA3_SGLANG_CHECKPOINT=int4` switches to Fish Audio's o
 4-bit GPTQ release, which downloads 24 GB and holds 20.8 GiB of weights. In SGLang-Omni's
 benchmark it was about 8% slower per request at the same WER. Each checkpoint has its
 own pinned revision and folder, and the Library Console can fetch either. The Colab notebook uses `auto` by default (`int4` on A100, `fp8` on RTX PRO 6000,
-H100, H200, and B200); its launch cell has a Drama 3 checkpoint option, and
+H100, H200, B200, and B300); its launch cell has a Drama 3 checkpoint option, and
 `run_h3_colab.sh` keeps an `H3_DRAMA3_SGLANG_CHECKPOINT` already set in the Terminal.
 
 The engine's memory share is sized to its checkpoint: the weights plus 12 GiB for the
@@ -712,7 +712,7 @@ log) lists a startup breakdown: when the server first printed output, and
 SGLang's own weight-load and CUDA graph capture timings, each stamped with its
 time since launch. The stage processes start concurrently, so their timings
 overlap.
-The launcher keeps upstream's decode and first-frame CUDA graphs (up to 16 requests), sets `SGLANG_OMNI_STARTUP_TIMEOUT` to match `start_timeout` (1800 s by default, avoiding 600 s cold-compile stalls), and defaults prefill graphs to `breakable` on RTX PRO 6000, H100, H200, and B200 GPUs and `disabled` (eager prefill) on A100 to prevent SM80 prefill graph capture stalls. Streaming vocoder window graphs are disabled because the app requests complete WAVs.
+The launcher keeps upstream's decode and first-frame CUDA graphs (up to 16 requests), sets `SGLANG_OMNI_STARTUP_TIMEOUT` to match `start_timeout` (1800 s by default, avoiding 600 s cold-compile stalls), and defaults prefill graphs to `breakable` on RTX PRO 6000, H100, H200, B200, and B300 GPUs and `disabled` (eager prefill) on A100 to prevent SM80 prefill graph capture stalls. Streaming vocoder window graphs are disabled because the app requests complete WAVs.
 
 When another engine needs the GPU, SGLang sleeps instead of stopping: NVIDIA
 CUDA process checkpointing moves every Omni worker's GPU state to host RAM while

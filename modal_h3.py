@@ -98,7 +98,7 @@ UI_PORT = 7860
 APP = os.getenv("H3_MODAL_APP_NAME", "minimax-h3")
 VOL = os.getenv("H3_MODAL_VOLUME", "minimax-h3-data")
 GPU = os.getenv("H3_MODAL_GPU", "RTX-PRO-6000").strip().upper()
-GPU_PROFILES = {"RTX-PRO-6000": "default", "A100-80GB": "a100", "H100": "h100", "H200": "h200", "B200": "b200"}
+GPU_PROFILES = {"RTX-PRO-6000": "default", "A100-80GB": "a100", "H100": "h100", "H200": "h200", "B200": "b200", "B300": "b300"}
 if GPU not in GPU_PROFILES:
     raise ValueError(f"H3_MODAL_GPU must be one of {', '.join(GPU_PROFILES)}")
 MIN_CONTAINERS = int(os.getenv("H3_MODAL_MIN_CONTAINERS", "0"))
@@ -561,7 +561,7 @@ def build(revision: str) -> None:
         )
 
     raw_profile = os.environ.get("H3_GPU_PROFILE", "").strip().lower()
-    gpu_profile = raw_profile if raw_profile in {"a100", "h100", "h200", "b200"} else "default"
+    gpu_profile = raw_profile if raw_profile in {"a100", "h100", "h200", "b200", "b300"} else "default"
     if gpu_profile == "default":
         print(
             f"[modal-h3] Installing prebuilt SageAttention wheel: "
@@ -1043,7 +1043,7 @@ def prepare_runtime_models() -> None:
 
 def service_env() -> dict[str, str]:
     env = os.environ.copy()
-    pytorch_attention = env.get("H3_GPU_PROFILE", "").strip().lower() in {"a100", "h100", "h200", "b200"}
+    pytorch_attention = env.get("H3_GPU_PROFILE", "").strip().lower() in {"a100", "h100", "h200", "b200", "b300"}
     env.update(
         {
             "COMFY_DIR": COMFY.as_posix(),

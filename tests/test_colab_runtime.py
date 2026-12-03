@@ -233,7 +233,7 @@ class ColabLauncherTests(unittest.TestCase):
                                           env=dict(env, TEST_GPU=gpu, H3_DRAMA3_SGLANG_CHECKPOINT="fp8"),
                                           capture_output=True, text=True, check=True)
                 self.assertEqual(override.stdout.splitlines()[-1], "fp8")
-            for gpu in ("NVIDIA H100 80GB HBM3, 81559", "NVIDIA H200 NVL, 143771", "NVIDIA B200, 183359"):
+            for gpu in ("NVIDIA H100 80GB HBM3, 81559", "NVIDIA H200 NVL, 143771", "NVIDIA B200, 183359", "NVIDIA B300, 294912"):
                 datacenter = subprocess.run([str(bash), launcher.as_posix()], env=dict(env, TEST_GPU=gpu),
                                             capture_output=True, text=True, check=True)
                 self.assertEqual(datacenter.stdout.splitlines()[-1], "fp8")

@@ -23,7 +23,7 @@ def is_cpu_only() -> bool:
     return os.environ.get(CPU_ONLY_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200"})
+DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
 
 
 def gpu_profile(env: Mapping[str, str] | None = None) -> str:
@@ -38,7 +38,7 @@ def is_a100() -> bool:
 
 
 def supports_nvfp4() -> bool:
-    return gpu_profile() in {"default", "b200"}
+    return gpu_profile() in {"default", "b200", "b300"}
 
 
 def uses_pytorch_attention(env: Mapping[str, str] | None = None) -> bool:
@@ -106,12 +106,12 @@ def detect_profile(*, colab: bool = False) -> str:
                 enough_memory = False
             if enough_memory or not colab:
                 return "a100"
-        elif match := re.search(r"\b(H100|H200|B200)\b", name.upper()):
+        elif match := re.search(r"\b(H100|H200|B200|B300)\b", name.upper()):
             return match.group(1).lower()
         elif "RTX PRO 6000" in name.upper():
             return "default"
     if colab:
-        raise ValueError("The Studio needs RTX PRO 6000, A100 80 GB, H100, H200 or B200. Select a supported GPU or use Workshop.")
+        raise ValueError("The Studio needs RTX PRO 6000, A100 80 GB, H100, H200, B200 or B300. Select a supported GPU or use Workshop.")
     return "default"
 
 
