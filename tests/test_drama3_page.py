@@ -175,18 +175,13 @@ class Drama3PageTests(unittest.TestCase):
         self.assertEqual(len(samples), 6 * rate)
         self.assertGreater(np.max(np.abs(samples[5 * rate:5 * rate + rate // 2])), 0.05)
 
-        pending = self.ok(self.client.patch(f"{API}/project/music", params=params, json={"music_enabled": False}))
-        self.assertTrue(pending["music_pending"])
-        self.assertEqual(self.client.get(f"{API}/audio", params=params).content, scored.content)
-        self.ok(self.client.post(f"{API}/speak", params=params, json={"action": "remix"}))
-        self.assertIsNone(self.wait()["error"])
-        project = self.ok(self.client.get(f"{API}/project", params=params))
-        self.assertTrue(project["background_music"])
-        self.assertEqual(project["result"], original)
+        disabled = self.ok(self.client.patch(f"{API}/project/music", params=params, json={"music_enabled": False}))
+        self.assertFalse(disabled["music_pending"])
+        self.assertTrue(disabled["background_music"])
+        self.assertEqual(disabled["result"], original)
         self.assertEqual(self.client.get(f"{API}/audio", params=params).content, self.result.read_bytes())
-        self.ok(self.client.patch(f"{API}/project/music", params=params, json={"music_enabled": True}))
-        self.ok(self.client.post(f"{API}/speak", params=params, json={"action": "remix"}))
-        self.assertIsNone(self.wait()["error"])
+        reenabled = self.ok(self.client.patch(f"{API}/project/music", params=params, json={"music_enabled": True}))
+        self.assertFalse(reenabled["music_pending"])
         self.assertEqual([call[0] for call in self.calls].count("music"), 1)
         self.assertEqual(self.client.get(f"{API}/audio", params=params).content, scored.content)
 
@@ -377,6 +372,24 @@ class Drama3PageTests(unittest.TestCase):
                 refused = client.post(f"{API}/project/music", params={"name": "Night Market"}, json={})
                 self.assertEqual(refused.status_code, 400)
                 self.assertEqual(refused.json()["error"], expected)
+
+    def test_workshop_allows_cpu_remix_while_blocking_gpu_speak(self):
+        self.save_project()
+        actions = SimpleNamespace(generate_drama3=self.generate, remix_drama3=self.remix,
+                                  regenerate_drama3_line=self.regenerate)
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_soundstage_page(app, actions, store=self.store, output_dir=self.output_dir,
+                                takes_dir=lambda: self.takes, gpu=False, music=None)
+        client = TestClient(app)
+        params = {"name": "Night Market"}
+
+        blocked = client.post(f"{API}/speak", params=params, json={"action": "generate"})
+        self.assertEqual(blocked.status_code, 400)
+        self.assertIn("GPU", blocked.json()["error"])
+
+        remixed = client.post(f"{API}/speak", params=params, json={"action": "remix"})
+        self.assertEqual(remixed.status_code, 200)
 
     def test_run_revision_waits_until_publish_mix_finishes(self):
         self.save_project(generated=False)

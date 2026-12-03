@@ -664,6 +664,18 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                                               store=store, clips=clips, result=result))
         return {"run": run_payload(owner, name)}
 
+    def _sync_applied_music(name: str, data: dict, result) -> None:
+        """Apply music setting changes to an existing mix immediately on CPU when no new track is needed."""
+        if not result or not Path(result).is_file():
+            return
+        soundtrack = desired_music(data)
+        if needs_music_clip(clips, soundtrack):
+            return
+        try:
+            publish_mix(store, name, result, soundtrack, clips, stopped=lambda: False)
+        except H3Error:
+            pass
+
     @app.patch(f"{api}/project/music", include_in_schema=False)
     @guarded
     def save_music_settings(name: str, request: Request, body: dict = Body(...)):
@@ -676,6 +688,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                          {"music_volume": (0, 100)})
             remember_applied_music(data)
             data.update(settings)
+        data, result = project(name)
+        _sync_applied_music(name, data, result)
         return payload(owner, name)
 
     @app.delete(f"{api}/project/music", include_in_schema=False)
@@ -689,6 +703,8 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 remember_applied_music(data)
                 data.pop(MUSIC_FIELD, None)
                 data["music_enabled"] = False
+        data, result = project(name)
+        _sync_applied_music(name, data, result)
         return payload(owner, name)
 
     def speak_job(run, owner: str, session, name: str, action: str, line=None, body=None) -> None:
@@ -790,12 +806,12 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     @app.post(f"{api}/speak", include_in_schema=False)
     @guarded
     def speak(name: str, request: Request, body: dict = Body(...)):
-        if not gpu:
-            raise H3Error("Open Soundstage in Studio to speak on the GPU.")
         owner = owner_of(request)
         action = body.get("action")
         if not callbacks.get(action):
             raise H3Error("Unknown speech request.")
+        if not gpu and action != REMIX:
+            raise H3Error("Open Soundstage in Studio to speak on the GPU.")
         _, result = project(name)
         if action == REGENERATE:
             keys = {take["key"] for take in (result_payload(result) or {}).get("takes", [])}

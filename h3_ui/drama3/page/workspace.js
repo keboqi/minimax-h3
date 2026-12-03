@@ -477,11 +477,19 @@ export function startWorkspace() {
       await flushEdits();
       const project = await api(named("/project/music"), {method: "DELETE"});
       reconcile(project);
-      renderBackgroundMusic();
+      musicUpdated();
       renderActions();
       toast("Background music removed.");
     } catch (error) {
       toast(error.message);
+    }
+  }
+
+  function musicUpdated() {
+    renderBackgroundMusic();
+    if (state.project && loadedMixVersion !== state.project.result?.version) {
+      loadMixAudio(state.project.name, state.project.result);
+      renderMix();
     }
   }
 
@@ -535,7 +543,8 @@ export function startWorkspace() {
       : project.result ? "Loops under the full timeline." : "Applied when you speak the project.";
     const remix = $("remix-background-music");
     remix.hidden = !project.music_pending;
-    remix.disabled = !state.boot.gpu || isRunning() || videoRunning() || (!available && settings.music_enabled);
+    const needsMusicGen = settings.music_enabled && !project.background_music;
+    remix.disabled = isRunning() || videoRunning() || (needsMusicGen && !state.boot.gpu) || (!available && settings.music_enabled);
   }
 
   function renderActions() {
@@ -612,8 +621,9 @@ export function startWorkspace() {
     }
     $("speak").textContent = result ? "Speak again" : "Speak";
     $("speak").disabled = running || savingVideo || !state.boot.gpu;
-    $("remix").disabled = running || savingVideo || !state.boot.gpu || !result;
-    $("speak").title = $("remix").title = state.boot.gpu ? "" : NO_GPU;
+    $("remix").disabled = running || savingVideo || !result;
+    $("speak").title = state.boot.gpu ? "" : NO_GPU;
+    $("remix").title = "";
     $("remix").hidden = !result;
     $("interrupt").hidden = !running;
     $("video-interrupt").hidden = !savingVideo;
@@ -1794,7 +1804,7 @@ export function startWorkspace() {
   });
 
   const {saves, reconcile, saveSettings, flushEdits} = createProjects({
-    state, api, named, scope, renderSaveState, renderHeader, renderSteps, renderSettings, renderScript, queueEstimate, renderVideo, renderActions, renderPlayer, sync, castAnswered, musicSaved: renderBackgroundMusic, toast
+    state, api, named, scope, renderSaveState, renderHeader, renderSteps, renderSettings, renderScript, queueEstimate, renderVideo, renderActions, renderPlayer, sync, castAnswered, musicSaved: musicUpdated, toast
   });
 
   return start();
