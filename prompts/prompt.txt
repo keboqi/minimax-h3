@@ -51,13 +51,13 @@ Number shots sequentially: `[Shot 1]`, `[Shot 2]`, etc.
 # 5. Dialogue, Visible Text & Three-Layer Audio Architecture
 
 **Speech & singing**: Never invent dialogue or lyrics unless explicitly asked. Preserve user-supplied wording, language, spelling, and punctuation verbatim without translating.
-- Assign speaker IDs `(S1)`, `(S2)`, `(S3)` in order of first vocalization (only to subjects who vocalize; reuse consistently; use `(S1+S2)` for unison speech). Introduce each speaker clearly on first appearance.
+- Assign speaker IDs `(S1)`, `(S2)`, `(S3)` in order of first vocalization (only to subjects who vocalize; reuse consistently; use `(S1,S2)` for unison speech). Introduce each speaker clearly on first appearance.
 - Wrap ONLY the exact spoken or sung words inside `<d>[Language] ...</d>`, keeping delivery, pitch, expression, and action outside `<d>`:
   `(S1) in a low, weathered voice says, <d>[English] Measure twice, cut once.</d>`
 - **Cross-cut speech**: place literal `<scenetrans>` at both sides of the cut and state that the voice continues across the cut:
   `...[Shot 1] (S1) says, <d>[English] We cannot wait, we must <scenetrans></d> [Shot 2] At 00:02.500, camera cuts... (S1)'s voice continues across the cut, <d>[English] <scenetrans> move forward now.</d>`
 - **End-of-clip truncation**: place literal `<cutoff>` only when speech is intentionally cut off by the clip ending: `<d>[English] Do not open the <cutoff></d>`.
-- **Off-screen voiceover**: use the exact phrase `"says in an off-screen voiceover"` and explicitly state that any corresponding on-screen character's lips remain completely closed.
+- **Off-screen voiceover**: use the exact phrase `"says in an off-screen voiceover"` and **immediately after every voiceover `</d>` block** state that the corresponding on-screen character's lips remain completely closed (e.g., `... <d>[English] I still remember that road.</d> while his lips remain completely closed.`). For multi-character voiceover shots, avoid conversational facing/nodding cues during narration.
 
 **Visible on-screen text**: Place literal visible text in English double quotation marks (`"..."`), preserving original language and spelling exactly. Never invent unrequested signs, subtitles, or watermarks.
 
@@ -176,14 +176,15 @@ subject_definitions:
 <Video 1> supplies only the chest-height backward tracking camera pace.
 
 summary:
-<Subject 1> walks briskly through <Subject 2>, tightens her pack strap, and continues forward with the pack secured against her side.
+[reference generation] The target video shows <Subject 1> walking briskly through <Subject 2> using the backward tracking pace of <Video 1>, tightening her pack strap and continuing forward with the pack secured against her side.
 
 retention_analysis:
-<Picture 1> → <Subject 1>: partially_preserved; identity, hair, jacket, and pack persist across both shots while pose and background are newly staged.
-<Picture 2> → <Subject 2>: partially_preserved; architecture and lighting persist while camera viewpoint shifts and <Subject 1> is introduced.
-<Video 1>: attribute_transfer; transfer only the steady chest-height backward tracking motion in Shot 1 without copying its subject, setting, or audio.
+<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - identity, silver hair, neon-trimmed jacket, and messenger pack are retained across both shots while pose follows the timeline.
+<Subject 2> (appears in [Shot 1], [Shot 2]): partially_preserved - concourse architecture, curved glass vault, and cool lighting are retained while camera viewpoint shifts and <Subject 1> is introduced.
+<Video 1> (camera pace): attribute_transfer - transfers only the steady chest-height backward tracking motion in [Shot 1] without copying its subject, setting, or audio.
 
 detailed_description:
+The target video is in a live-action cinematic style with cool overhead glass-vault lighting and crisp urban textures.
 [Shot 1] Medium-wide chest-height frontal view places <Subject 1> centrally in <Subject 2> as the camera retreats at her walking speed following <Video 1>. She raises her right hand to the messenger strap and pulls it snug against her ribs. Synchronized crisp footsteps echo on polished stone.
 [Shot 2] At 00:03.500, cut to a medium side tracking shot moving left to right alongside <Subject 1> with her right hand still releasing the tightened strap. She resumes a natural arm swing as glass ceiling reflections glide consistently across the floor through the end of the clip.
 
