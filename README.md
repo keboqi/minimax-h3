@@ -254,18 +254,21 @@ preserved. The quality value maps to NVENC CQ or software CRF, with `fast` as
 the default software preset (override via `H3_LIBX264_PRESET`). 48 fps interpolation also checks whether its encoder can
 actually run, rather than relying on FFmpeg's codec list.
 
-The first run creates `h3/` and installs ComfyUI and dependencies. `h3_prepare.py`
-downloads default models in the background from the start, alongside setup (in a
-small uv environment with only `huggingface_hub`), while the environments and
-checkpoints in `drama3` prepare once setup is done. Gradio starts beside ComfyUI
-and opens before ComfyUI's API is up; a job started that early waits for it.
-Startup never waits for the downloads, and a failed download only logs a warning.
-Choose the groups with `--prepare` or `H3_PREPARE_MODELS`:
+The first run creates `h3/` and installs ComfyUI and dependencies. By default,
+`run_h3.sh` does not pre-download models at startup; models download on first
+use. To pre-download default model groups in the background from the start
+alongside setup (via `h3_prepare.py` in a small uv environment with only
+`huggingface_hub`, while the environments and checkpoints in `drama3` prepare
+once setup is done), pass `--prepare` or set `H3_PREPARE_MODELS`. Gradio starts
+beside ComfyUI and opens before ComfyUI's API is up; a job started that early
+waits for it. Startup never waits for background downloads, and a failed
+download only logs a warning:
 
 ```bash
-bash run_h3.sh                                # MiniMax H3 defaults (the default)
+bash run_h3.sh                                # download models on first use (the default)
+bash run_h3.sh --prepare h3                   # pre-download MiniMax H3 defaults
 bash run_h3.sh --prepare h3,drama3,qwen_image # also Drama 3 and Qwen Image 2.1
-bash run_h3.sh --no-prepare                   # download everything on first use
+bash run_h3.sh --no-prepare                   # explicitly disable background preparation
 ```
 
 `h3` is the MiniMax H3 tab's default Video workflow, `drama3` the SGLang-Omni

@@ -5,11 +5,11 @@ set -Eeuo pipefail
 #
 #   bash run_h3.sh [--prepare GROUPS | --no-prepare] [--workshop]
 #
-# Default models download in the background from the start, alongside setup,
-# ComfyUI and Gradio.
+# Optional background model preparation can download default models alongside
+# setup, ComfyUI and Gradio when requested with --prepare or H3_PREPARE_MODELS.
 # GROUPS is a comma-separated list of h3 (MiniMax H3), drama3 (Drama 3) and
 # qwen_image (Qwen Image 2.1), or all / none; H3_PREPARE_MODELS sets the same
-# list. The default is h3. Models left out still download on first use.
+# list. The default is none (all models download on first use).
 # --workshop (or H3_APP=workshop) starts the Prism Workshop instead: media and
 # storyboards on the same folders, without ComfyUI, models or a GPU.
 
@@ -31,7 +31,7 @@ validate_launcher_options() {
   done
 }
 
-PREPARE_MODELS="${H3_PREPARE_MODELS-h3}"
+PREPARE_MODELS="${H3_PREPARE_MODELS-none}"
 APP="${H3_APP:-studio}"
 PREPARE_CLI_SET=0
 APP_CLI_SET=0
@@ -73,7 +73,7 @@ if [[ -f "$SCRIPT_DIR/h3_runtime.py" ]]; then
     export "$_dotenv_key=$_dotenv_val"
   done < <("$PYTHON_BIN" "$SCRIPT_DIR/h3_runtime.py" --print-dotenv-env "$SCRIPT_DIR")
   unset _dotenv_key _dotenv_val
-  (( PREPARE_CLI_SET )) || PREPARE_MODELS="${H3_PREPARE_MODELS-h3}"
+  (( PREPARE_CLI_SET )) || PREPARE_MODELS="${H3_PREPARE_MODELS-none}"
   (( APP_CLI_SET )) || APP="${H3_APP:-studio}"
   validate_launcher_options
 fi
