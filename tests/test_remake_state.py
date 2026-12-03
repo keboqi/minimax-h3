@@ -13,6 +13,7 @@ from h3_app.generation.results import GenerationUpdate
 from h3_app.media_tools import probe_video_metadata
 from h3_app.remake.media import join_windows
 from h3_app.remake.project import OPTION_DEFAULTS, mark_chain, record_take, resize_project, select_take
+from h3_app.remake.project import Selection
 from h3_app.remake.runner import RunOptions, WindowRunner
 
 
@@ -203,11 +204,12 @@ class RemakeStateTests(unittest.TestCase):
         )
         resized = self.runner.projects.edit(
             self.project,
-            lambda current: resize_project(current, short_edge=736, width=1280, height=736, latent_upscale=None, alias="newkey"),
+            lambda current: resize_project(current, short_edge=736, width=1280, height=736, latent_upscale=None),
         )
         self.assertEqual((resized["width"], resized["height"]), (1280, 736))
         self.assertEqual(resized["selection"]["short_edge"], 736)
-        self.assertIn("newkey", resized["aliases"])
+        alias = Selection("abc", 0, 4, 736, 0, 226).key
+        self.assertEqual(self.runner.projects.load("local", alias)["key"], self.project["key"])
         self.assertEqual(resized["windows"][0]["state"], "changed")
 
 

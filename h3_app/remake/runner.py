@@ -7,7 +7,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from h3_app.errors import H3Error
 from h3_app.generation.results import GenerationUpdate
@@ -21,34 +21,11 @@ from .media import (
 )
 from .model import FPS, RemakeGraph, RenderSize, check_pins, render_size, request_overrides
 from .project import (
-    DONE, FAILED, OPTION_DEFAULTS, RENDERED, Projects, carry_position, fingerprint, record_take, save_editor,
+    DONE, FAILED, OPTION_DEFAULTS, RENDERED, Projects, Selection, carry_position, fingerprint, record_take, save_editor,
     save_options, select_take as select_window_take, store_picture,
     window_inputs,
 )
 from .windows import plan_windows, render_frames
-
-
-class Selection(NamedTuple):
-    """What identifies a long Remake: the same values reopen the same windows.
-
-    ``mix`` is 0 now. Only a project made before held frames has another value, which it keeps
-    so that it reopens and joins as it was split.
-    """
-
-    sha: str | None
-    start: float
-    end: float
-    short_edge: int
-    mix: int
-    max_window: int
-
-    @property
-    def key(self) -> str:
-        return fingerprint(self.sha, float(self.start or 0), float(self.end or 0), int(self.short_edge),
-                           int(self.mix), int(self.max_window))
-
-
-SELECTION_FIELDS = len(Selection._fields)
 
 
 @dataclass(frozen=True)
@@ -265,25 +242,15 @@ class WindowRunner:
             held = self._stage_held(project, index) if hold else None
         finally:
             clip.unlink(missing_ok=True)
-        values = {**self.defaults(), **options.h3_settings}
-        values.update(request_overrides(
-            prompt=text, first_picture=str(pictures[0]), width=project["width"], height=project["height"],
-            frames=frames, latent_upscale=RenderSize(project["width"], project["height"],
-                                                     project.get("latent_upscale")).upscale(
-                values.get("latent_upscale")),
-        ))
-        # Upscaling would change the size windows join at. Face refine keeps it, so it runs per window.
-        values["postprocess"] = "None"
+        size = RenderSize(project["width"], project["height"], project.get("latent_upscale"))
         prefix = Path(project["folder"]).relative_to(Path(self.runtime().output_dir)).as_posix()
         name = f"w{index + 1:02d}_{uuid.uuid4().hex[:8]}"
-        remake = RemakeGraph(
-            mode=options.mode, source_video=staged,
-            pictures=tuple(self.stage_file(str(path), "remake_pictures", reuse=True) for path in pictures),
-            pins=pinned, frames=frames, output_prefix=f"{prefix}/{name}",
-            held_frames=held,
-        )
         take = None
-        for update in self.take(values, remake, progress):
+        for update in self.render_take(
+            mode=options.mode, source=staged, pictures=pictures, pins=pinned, frames=frames, prompt=text,
+            size=size, settings=options.h3_settings, disable_postprocess=True,
+            output_prefix=f"{prefix}/{name}", held_frames=held, progress=progress,
+        ):
             if str(update.status).startswith("Error:"):
                 self.projects.edit(project, lambda current: current["windows"][index].update(state=FAILED))
                 raise H3Error(f"{label}: " + str(update.status).removeprefix("Error:").strip().split("\n\n")[0])
@@ -298,6 +265,25 @@ class WindowRunner:
         if index + 1 < len(windows):
             self._carry(project, index + 1)
         yield str(take), f"{label} done"
+
+    def render_take(self, *, mode: str, source: str, pictures: Sequence[str], pins: tuple[int | None, ...],
+                    frames: int, prompt: str, size: RenderSize, settings: Mapping[str, Any],
+                    disable_postprocess: bool, progress, output_prefix: str | None = None,
+                    held_frames: str | None = None) -> Iterator[GenerationUpdate]:
+        """Submit a staged clip and its edited pictures to the H3 generator."""
+        values = {**self.defaults(), **settings}
+        values.update(request_overrides(
+            prompt=prompt, first_picture=str(pictures[0]), width=size.width, height=size.height, frames=frames,
+            latent_upscale=size.upscale(values.get("latent_upscale")),
+        ))
+        if disable_postprocess:
+            values["postprocess"] = "None"
+        graph = RemakeGraph(
+            mode=mode, source_video=source, frames=frames, pins=pins, held_frames=held_frames,
+            pictures=tuple(self.stage_file(str(path), "remake_pictures", reuse=True) for path in pictures),
+            output_prefix=output_prefix,
+        )
+        return self.take(values, graph, progress)
 
     def _stage_held(self, project: dict[str, Any], index: int) -> str:
         """The frames of the previous render that this window starts on."""
@@ -341,9 +327,9 @@ class WindowRunner:
         output = Path(self.runtime().output_dir) / "h3" / f"remake_{project['key'][:8]}_{uuid.uuid4().hex[:8]}.mp4"
         output.parent.mkdir(parents=True, exist_ok=True)
         keep_rest = bool(project.get("keep_rest", False))
-        source_meta = probe_video_metadata(Path(project["source"]))
         splice_needed = keep_rest and any(
-            has_untouched_source(source_meta.duration, project["start"], project["frames"])
+            has_untouched_source(probe_video_metadata(Path(project["source"])).duration,
+                                 project["start"], project["frames"])
         )
         if splice_needed:
             joined = _scratch_clip()
@@ -359,7 +345,7 @@ class WindowRunner:
         else:
             join_windows(pieces, project["source"], start=project["start"], frames=project["frames"],
                          mix=project["mix"], output=output, has_audio=project["has_audio"])
-        first_snap = next((read_snapshot(Path(window["take"])) for window in windows if window.get("take")), None) or {}
+        first_snap = read_snapshot(windows[0]["take"] if windows else None) or {}
         first_remake = first_snap.get("remake") if isinstance(first_snap.get("remake"), dict) else {}
         combined_snapshot: dict[str, Any] = {
             **({key: first_snap[key] for key in ("preset", "settings", "sampling_profile") if key in first_snap}),

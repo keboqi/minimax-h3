@@ -8,7 +8,7 @@ import shutil
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from h3_app.catalog import VIDEO_EXTENSIONS
 from h3_app.errors import H3Error
@@ -67,6 +67,26 @@ def _copy(source: str | Path, target: Path) -> None:
 
 def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, default=str).encode("utf-8")).hexdigest()[:20]
+
+
+class Selection(NamedTuple):
+    """What identifies a long Remake: the same values reopen the same windows.
+
+    ``mix`` is 0 now. Only a project made before held frames has another value, which it keeps
+    so that it reopens and joins as it was split.
+    """
+
+    sha: str | None
+    start: float
+    end: float
+    short_edge: int
+    mix: int
+    max_window: int
+
+    @property
+    def key(self) -> str:
+        return fingerprint(self.sha, float(self.start or 0), float(self.end or 0), int(self.short_edge),
+                           int(self.mix), int(self.max_window))
 
 
 def new_window(index: int, plan: dict[str, Any]) -> dict[str, Any]:
@@ -286,16 +306,13 @@ def with_selection(projects: Projects, project: dict[str, Any]) -> dict[str, Any
     if "selection" in project:
         return project
     lengths = [window["render"][1] - window["render"][0] for window in project["windows"]]
-    selection = {
-        "sha": file_content_sha256(Path(project["source"])), "start": project["start"],
-        "end": project["start"] + project["frames"] / FPS, "short_edge": min(project["width"], project["height"]),
-        "mix": project["mix"], "max_window": max(lengths),
-    }
-    alias = fingerprint(selection["sha"], float(selection["start"]), float(selection["end"]),
-                        int(selection["short_edge"]), int(selection["mix"]), int(selection["max_window"]))
+    selection = Selection(
+        file_content_sha256(Path(project["source"])), project["start"], project["start"] + project["frames"] / FPS,
+        min(project["width"], project["height"]), project["mix"], max(lengths),
+    )
 
     def adopt(current):
-        current.update(selection=selection, aliases=[alias], name=Path(project["source"]).stem)
+        current.update(selection=selection._asdict(), aliases=[selection.key], name=Path(project["source"]).stem)
 
     return projects.edit(project, adopt)
 
@@ -426,23 +443,26 @@ def resize_project(
     selection = project.get("selection")
     if isinstance(selection, dict):
         selection["short_edge"] = int(short_edge)
-    if alias and alias != project.get("key"):
-        aliases = list(project.get("aliases") or ())
-        if alias not in aliases:
-            aliases.append(alias)
-            project["aliases"] = aliases
+        if alias is None and selection.get("sha"):
+            alias = Selection(selection["sha"], selection.get("start"), selection.get("end"), short_edge,
+                              selection.get("mix") or 0, selection.get("max_window") or 0).key
+    aliases = project.get("aliases") or []
+    if alias and alias != project.get("key") and alias not in aliases:
+        project["aliases"] = [*aliases, alias]
     for window in project["windows"]:
         if window["state"] in RENDERED:
             window["state"] = CHANGED
 
 
-def window_inputs(project: dict[str, Any], index: int, *, pinned: bool, smart: bool) -> tuple[list[str], list]:
+def window_inputs(project: dict[str, Any], index: int, *, pinned: bool, smart: bool,
+                  window: dict[str, Any] | None = None) -> tuple[list[str], list]:
     """The pictures and pins a window renders with: yours first, so their tags stay put.
 
     Smart adds the frame carried from the previous window and, when a window has nothing of
     its own, the first window's picture to hold the identity across a chain.
     """
-    window = project["windows"][index]
+    if window is None:
+        window = project["windows"][index]
     pictures = list(window["pictures"])
     pins = [pin if pinned else None for pin in window["pins"]]
     if smart and index:

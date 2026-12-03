@@ -8,7 +8,6 @@ H3 settings, and passing pictures to and from Media and the Image task.
 from __future__ import annotations
 
 import hashlib
-import inspect
 import re
 import shutil
 import tempfile
@@ -34,16 +33,15 @@ from h3_app.prompt_writers.remake import enhance_remake_prompt
 from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
 from h3_app.remake import (
     AUTO_SHORT_EDGE, DEFAULT_SHORT_EDGE, EDIT, FPS, MAX_PICTURES, MIN_FRAMES, RECOMMENDED_MAX_FRAMES, SHORT_EDGES, SWAP,
-    RemakeGraph, RenderSize, check_pins, frames_for_seconds, missing_sections, output_size, render_size,
-    request_overrides,
+    RenderSize, check_pins, frames_for_seconds, missing_sections, output_size, render_size,
 )
 from h3_app.remake.align import align_image, comparison, load_image, measure_drift
 from h3_app.remake.media import extract_frame, filmstrip, frame_seconds, has_untouched_source, splice_into_source, trim_source
 from h3_app.remake.project import (
-    CHANGED, FOLDER as REMAKE_FOLDER, RENDERED, STATE_NAMES, fingerprint, mark_chain, resize_project as apply_project_resize,
+    CHANGED, FOLDER as REMAKE_FOLDER, RENDERED, STATE_NAMES, Selection, mark_chain, resize_project as apply_project_resize,
     window_inputs, window_takes, with_selection,
 )
-from h3_app.remake.runner import CONTINUE_REQUEST, RunOptions, Selection, WindowRunner
+from h3_app.remake.runner import CONTINUE_REQUEST, RunOptions, WindowRunner
 from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, needs_windows, render_frames, selection_frames
 from h3_app.staging import file_content_sha256
 from h3_app.storyboard import PROFILE_FIELDS
@@ -145,45 +143,14 @@ def open_engine_js(task: str, engine: str, h3_mode: str | None = None) -> str:
 class RemakeView:
     """The hidden bridge: nothing here is seen; the page in the frame is the tab."""
 
-    mode: gr.Radio
-    source_video: gr.Video
-    start: gr.Number
-    end: gr.Number
-    picture_1: gr.Image
-    picture_2: gr.Image
-    picture_3: gr.Image
-    picture_4: gr.Image
-    pin_1: gr.Number
-    pin_2: gr.Number
-    pin_3: gr.Number
-    pin_4: gr.Number
-    pin_frames: gr.Checkbox
-    request: gr.Textbox
-    prompt: gr.Textbox
-    short_edge: gr.Dropdown
-    max_window: gr.Dropdown
-    smart: gr.Checkbox
-    auto_prompts: gr.Checkbox
-    mix: gr.Number
-    window_index: gr.Number
-    use_carried: gr.Checkbox
-    writer_model: gr.Textbox
-    writer_backend: gr.Textbox
-    openai_model: gr.Textbox
-    source_sha: gr.Textbox
-    keep_rest: gr.Checkbox
+    generation_inputs: list
+    pictures: list[gr.Image]
     output: gr.Video
     run: gr.Button
     stop: gr.Button
     status: gr.Textbox
     edit_bridges: dict[str, gr.Button]
     settings_bridge: gr.Button
-
-    def pictures(self):
-        return [getattr(self, f"picture_{slot}") for slot in SLOTS]
-
-    def pins(self):
-        return [getattr(self, f"pin_{slot}") for slot in SLOTS]
 
 
 def _scratch_path(suffix: str) -> Path:
@@ -407,8 +374,6 @@ class RemakeHandlers:
         self.outgoing: dict[str, str] = {}
         # Source clips handed over from another page (such as Storyboard) waiting for Remake to collect.
         self.incoming_source: dict[str, dict[str, Any]] = {}
-        # Spliced final outputs so runs know when Result covers the full source timeline.
-        self.spliced_outputs: set[str] = set()
         # Files outside this owner's Remake folder that the page may show, such as joined videos.
         self.granted: dict[str, set[str]] = {}
         # The Media library, set once Media is built.
@@ -439,13 +404,9 @@ class RemakeHandlers:
         _maybe_sweep(folder, UPLOAD_LIFETIME, recursive=True)
         return folder / f"{uuid.uuid4().hex}{suffix}"
 
-    def is_spliced_output(self, output: str | Path | None) -> bool:
-        if not output:
-            return False
-        key = str(output)
-        if key in self.spliced_outputs:
-            return True
-        snap = read_snapshot(Path(key))
+    @staticmethod
+    def is_spliced_output(output: str | Path | None) -> bool:
+        snap = read_snapshot(output)
         return bool(isinstance(snap, dict) and isinstance(snap.get("remake"), dict) and snap["remake"].get("reused_rest"))
 
     def grant(self, owner, path) -> str:
@@ -667,11 +628,6 @@ class RemakeHandlers:
         project = self._named_project(owner, key)
         short_edge = int(short_edge)
         size = _render_size(project["source"], short_edge)
-        chosen = project.get("selection")
-        alias = None
-        if isinstance(chosen, dict) and chosen.get("sha"):
-            alias = fingerprint(chosen["sha"], float(chosen.get("start") or 0), float(chosen.get("end") or 0),
-                                short_edge, int(chosen.get("mix") or 0), int(chosen.get("max_window") or 0))
         updated = self.runner.projects.edit(
             project,
             lambda current: apply_project_resize(
@@ -680,7 +636,6 @@ class RemakeHandlers:
                 width=size.width,
                 height=size.height,
                 latent_upscale=size.latent_upscale,
-                alias=alias,
             ),
         )
         return project_payload(updated)
@@ -760,8 +715,6 @@ class RemakeHandlers:
         output = self.grant(owner, runner.combine(project))
         updated = runner.projects.load(owner, project["key"]) or project
         spliced = bool((updated.get("combined") or {}).get("spliced", False))
-        if spliced:
-            self.spliced_outputs.add(output)
         return {"output": output, "status": runner.combined_status(updated), "spliced": spliced}
 
     # Frames ----------------------------------------------------------------
@@ -824,10 +777,7 @@ class RemakeHandlers:
         if project is not None and index:
             window = {**project["windows"][index], "pictures": list(pictures), "pins": list(pins),
                       "use_carried": bool(use_carried)}
-            windows = [*project["windows"]]
-            windows[index] = window
-            pictures, pins = window_inputs({**project, "windows": windows}, index, pinned=bool(pin_frames),
-                                           smart=bool(smart))
+            pictures, pins = window_inputs(project, index, window=window, pinned=bool(pin_frames), smart=bool(smart))
             previous = project["windows"][index - 1]["prompt"]
             request = str(request or "").strip() or (CONTINUE_REQUEST if previous.strip() else "")
             carried = pictures.index(window["carried"]) + 1 if window["carried"] in pictures else None
@@ -909,24 +859,18 @@ class RemakeHandlers:
         owner = job.owner if job is not None else "local"
         sha = source_sha or file_content_sha256(Path(source_video))
         selection = Selection(sha, start, end, short_edge, mix, max_window)
-        if needs_windows(start, end, max_window) or self.runner.saved(owner, selection) is not None:
+        runner = self.runner
+        if needs_windows(start, end, max_window) or runner.saved(owner, selection) is not None:
             yield None, "Scanning the source for cuts"
-            runner = self.runner
             project = runner.plan(owner, source_video, selection)
             project = runner.store_editor(project, window_index, prompt, use_carried, *slots, options=dict(
                 mode=mode, request=str(edit_request or ""), smart=bool(smart), pinned=bool(pin_frames),
                 auto_prompts=bool(auto_prompts), keep_rest=bool(keep_rest),
             ))
-            for output, status in runner.run(project, RunOptions(
+            yield from runner.run(project, RunOptions(
                 mode, bool(pin_frames), bool(smart), str(edit_request or ""), writer_model, writer_backend,
                 openai_model, self.writer_keys.get(owner, {}), self.captured(owner), bool(auto_prompts),
-            ), progress):
-                if output:
-                    updated = runner.projects.load(owner, project["key"])
-                    combined = (updated or {}).get("combined") or {}
-                    if combined.get("output") == str(output) and combined.get("spliced"):
-                        self.spliced_outputs.add(str(output))
-                yield output, status
+            ), progress)
             return
         if not pictures:
             raise H3Error("Add at least one edited frame.")
@@ -943,14 +887,6 @@ class RemakeHandlers:
 
         yield None, "Trimming the source to the selection"
         captured = self.captured(owner) if job is not None else {}
-        values = {**self.deps.h3_defaults(), **captured}
-        values.update(request_overrides(
-            prompt=prompt, first_picture=str(pictures[0]), width=width, height=height, frames=frames,
-            latent_upscale=size.upscale(values.get("latent_upscale")),
-        ))
-        if int(short_edge) == AUTO_SHORT_EDGE:
-            # Finishing can change the size, and Auto's size is the source's.
-            values["postprocess"] = "None"
         clip = _scratch_path(".mp4")
         try:
             trim_source(source_video, clip, start=trim_start, frames=frames, width=width, height=height)
@@ -958,18 +894,17 @@ class RemakeHandlers:
         finally:
             clip.unlink(missing_ok=True)
         splice_tag = f"s_{uuid.uuid4().hex[:10]}" if splice_needed else None
-        remake = RemakeGraph(
-            mode=mode, source_video=staged,
-            pictures=tuple(self.deps.stage_file(str(path), "remake_pictures", reuse=True) for path in pictures),
-            pins=pinned, frames=frames,
-            output_prefix=f"{REMAKE_FOLDER}/_splice/{splice_tag}" if splice_tag else None,
+        updates = runner.render_take(
+            mode=mode, source=staged, pictures=pictures, pins=pinned, frames=frames, prompt=prompt,
+            size=size, settings=captured, disable_postprocess=int(short_edge) == AUTO_SHORT_EDGE,
+            output_prefix=f"{REMAKE_FOLDER}/_splice/{splice_tag}" if splice_tag else None, progress=progress,
         )
         if not splice_needed:
-            yield from self.deps.h3_take(values, remake, progress)
+            yield from updates
             return
         raw_take = None
         last_status = "done"
-        for update in self.deps.h3_take(values, remake, progress):
+        for update in updates:
             status = str(update.status)
             if status.startswith("Error:"):
                 yield update
@@ -1005,7 +940,6 @@ class RemakeHandlers:
             for extra in splice_dir.glob(f"{splice_tag}*"):
                 if extra.is_file():
                     extra.unlink(missing_ok=True)
-        self.spliced_outputs.add(str(output))
         yield GenerationUpdate(str(output), f"{last_status} · reused untouched source")
 
 
@@ -1044,35 +978,18 @@ def build_remake_view(root) -> RemakeView:
             edit_bridges = {model.id: gr.Button(f"Edit in {model.label}", elem_id=EDIT_BRIDGE.format(model.id))
                             for model in EDIT_MODELS}
             settings_bridge = gr.Button("Open MiniMax H3 settings", elem_id=SETTINGS_BRIDGE)
-    return RemakeView(
-        mode, source_video, start, end, *pictures, *pins, pin_frames, request, prompt, short_edge, max_window, smart,
-        auto_prompts, mix, window_index, use_carried, writer_model, writer_backend, openai_model, source_sha, keep_rest,
-        output, run, stop, status, edit_bridges, settings_bridge,
-    )
-
-
-def _with_request(function, inputs: int):
-    """``function(*values, request)`` with the signature Gradio reads to inject the request."""
-    function.__signature__ = inspect.Signature([
-        *(inspect.Parameter(f"value_{index}", inspect.Parameter.POSITIONAL_OR_KEYWORD) for index in range(inputs)),
-        inspect.Parameter("request", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=gr.Request, default=None),
-    ])
-    # Gradio injects the request from annotations; without this it passes None.
-    function.__annotations__ = {"request": gr.Request}
-    return function
-
-
-def generation_inputs(view: RemakeView) -> list:
-    """``generate_remake``'s inputs, in the order of its parameters."""
-    return [view.mode, view.source_video, view.start, view.end, view.short_edge, view.prompt, view.pin_frames,
-            *view.pictures(), *view.pins(), view.max_window, view.request, view.smart, view.mix, view.window_index,
-            view.use_carried, view.writer_model, view.writer_backend, view.openai_model, view.source_sha,
-            view.auto_prompts, view.keep_rest]
+    # Positional API used by generate_remake and saved job retries.
+    inputs = [
+        mode, source_video, start, end, short_edge, prompt, pin_frames, *pictures, *pins,
+        max_window, request, smart, mix, window_index, use_carried, writer_model, writer_backend,
+        openai_model, source_sha, auto_prompts, keep_rest,
+    ]
+    return RemakeView(inputs, pictures, output, run, stop, status, edit_bridges, settings_bridge)
 
 
 def _receiver(handlers: RemakeHandlers, slot: int):
     """Keep a picture set from Media until the page's next pulse collects it."""
-    def received(path, request):
+    def received(path, request: gr.Request):
         if path:
             owner = require_owner(request)
             handlers.inbox.setdefault(owner, {})[slot] = handlers.adopt_picture(owner, path)
@@ -1098,10 +1015,10 @@ def media_targets(handlers: RemakeHandlers) -> dict[str, Callable[[str, str], st
 def bind_remake(view: RemakeView, deps: EngineDeps) -> RemakeHandlers:
     handlers = RemakeHandlers(deps)
 
-    for slot, picture in zip(SLOTS, view.pictures()):
-        picture.change(_with_request(_receiver(handlers, slot), 1), inputs=picture, outputs=None, **QUIET)
+    for slot, picture in zip(SLOTS, view.pictures):
+        picture.change(_receiver(handlers, slot), inputs=picture, outputs=None, **QUIET)
     view.settings_bridge.click(None, js=open_engine_js("Video", "MiniMax H3"), queue=False, api_name=False)
-    bind_generation(view, "remake", handlers.generate_remake, deps.interrupt, generation_inputs(view))
+    bind_generation(view, "remake", handlers.generate_remake, deps.interrupt, view.generation_inputs)
     return handlers
 
 
@@ -1122,23 +1039,23 @@ class EditTarget:
 
 
 def _bind_edit_bridge(button, target: EditTarget, label: str, handlers: RemakeHandlers) -> None:
-    def outgoing(request):
+    def outgoing(request: gr.Request):
         path = handlers.outgoing.pop(require_owner(request), None)
         if not path:
             return gr.update()
         return [path] if target.multiple else path
 
     if target.receive is not None:
-        def hand_over(request):
+        def hand_over(request: gr.Request):
             owner = require_owner(request)
             path = handlers.outgoing.pop(owner, None)
             if path:
                 target.receive(owner, path)
 
-        step = button.click(_with_request(hand_over, 0), outputs=None, queue=False, api_name=False, show_progress="hidden")
+        step = button.click(hand_over, outputs=None, queue=False, api_name=False, show_progress="hidden")
         step.then(None, js=open_engine_js("Image", ""), queue=False, api_name=False)
         return
-    step = button.click(_with_request(outgoing, 0), outputs=target.picture, queue=False, api_name=False, show_progress="hidden")
+    step = button.click(outgoing, outputs=target.picture, queue=False, api_name=False, show_progress="hidden")
     if target.mode is not None:
         step = step.then(lambda: target.mode_value, outputs=target.mode, queue=False, api_name=False,
                          show_progress="hidden")
@@ -1156,12 +1073,11 @@ def bind_h3_settings(view: RemakeView, handlers: RemakeHandlers, h3_values: Mapp
     finishing = {name: control for name, control in FINISHING_CONTROLS.items() if control in h3_values}
     controls = [h3_values[name] for name in names] + [h3_values[control] for control in finishing.values()]
 
-    def capture(*args):
-        *values, request = args
+    def capture(request: gr.Request, *values):
         handlers.settings[require_owner(request)] = dict(zip([*names, *finishing], values, strict=True))
 
     if triggers:
-        gr.on(triggers=list(triggers), fn=_with_request(capture, len(controls)), inputs=controls, outputs=None,
+        gr.on(triggers=list(triggers), fn=capture, inputs=controls, outputs=None,
               queue=False, api_name=False, show_progress="hidden")
     for model in EDIT_MODELS:
         if model.id in (edit_targets or {}):
@@ -1169,4 +1085,4 @@ def bind_h3_settings(view: RemakeView, handlers: RemakeHandlers, h3_values: Mapp
 
 
 FEATURE = EngineFeature("remake", lambda root, deps: build_remake_view(root), bind_remake, library_label="Remake",
-                        settings=lambda view: {}, library_inputs=lambda view: tuple(view.pictures()))
+                        settings=lambda view: {}, library_inputs=lambda view: tuple(view.pictures))

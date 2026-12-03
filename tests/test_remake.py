@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import torch
 from PIL import Image, ImageChops
 
 from h3_app.errors import H3Error
@@ -629,7 +628,7 @@ class HandlerTests(unittest.TestCase):
         snap = read_snapshot(final_path)
         self.assertTrue(snap["remake"]["reused_rest"])
         self.assertEqual(snap["remake"]["window_frames"], 90)
-        self.assertIn(str(final_path), self.handlers.spliced_outputs)
+        self.assertTrue(self.handlers.is_spliced_output(final_path))
         splice_dir = self.root / "output" / "h3" / ".remake" / "_splice"
         self.assertEqual(list(splice_dir.glob("*")) if splice_dir.exists() else [], [])
 
@@ -720,6 +719,9 @@ class HandlerTests(unittest.TestCase):
 
 class HoldFramesNodeTests(unittest.TestCase):
     def setUp(self):
+        import torch
+
+        self.torch = torch
         package = types.ModuleType("h3remake_under_test")
         package.__path__ = [str(ROOT / "custom_nodes/H3Remake")]
         nested = types.ModuleType("comfy.nested_tensor")
@@ -731,7 +733,7 @@ class HoldFramesNodeTests(unittest.TestCase):
 
         def lanczos(image, width, height):
             self.resized.append((width, height))
-            return torch.zeros(image.shape[0], height, width, image.shape[3])
+            return self.torch.zeros(image.shape[0], height, width, image.shape[3])
 
         nodes_module.lanczos = lanczos
         with patch.dict(sys.modules, {
@@ -744,16 +746,16 @@ class HoldFramesNodeTests(unittest.TestCase):
 
     def encode(self, pixels):
         self.encoded.append(pixels)
-        return torch.full((1, 24, 7, 30, 52), 3.0, dtype=torch.float64)
+        return self.torch.full((1, 24, 7, 30, 52), 3.0, dtype=self.torch.float64)
 
     def run_node(self, frames):
-        video, audio = torch.zeros(1, 24, 37, 30, 52), torch.ones(1, 32, 2, 400)
+        video, audio = self.torch.zeros(1, 24, 37, 30, 52), self.torch.ones(1, 32, 2, 400)
         latent = {"samples": NestedTensor((video, audio)),
-                  "noise_mask": NestedTensor((torch.ones_like(video), torch.zeros_like(audio)))}
+                  "noise_mask": NestedTensor((self.torch.ones_like(video), self.torch.zeros_like(audio)))}
         return self.node.run(latent, SimpleNamespace(encode=self.encode), frames)[0]
 
     def test_seventeen_frames_become_five_held_latents_and_leave_the_audio_alone(self):
-        out = self.run_node(torch.ones(17, 480, 832, 3))
+        out = self.run_node(self.torch.ones(17, 480, 832, 3))
         video, audio = out["samples"].unbind()
         video_mask, audio_mask = out["noise_mask"].unbind()
         self.assertEqual(self.encoded[0].shape[0], 22)
@@ -766,12 +768,12 @@ class HoldFramesNodeTests(unittest.TestCase):
         self.assertEqual(self.resized, [])
 
     def test_a_render_at_another_size_is_scaled_to_the_target(self):
-        self.run_node(torch.ones(17, 960, 1664, 3))
+        self.run_node(self.torch.ones(17, 960, 1664, 3))
         self.assertEqual(self.resized, [(832, 480)])
 
     def test_only_whole_chunks_can_be_held(self):
         with self.assertRaises(AssertionError):
-            self.run_node(torch.ones(12, 480, 832, 3))
+            self.run_node(self.torch.ones(12, 480, 832, 3))
 
 
 class PlanTests(unittest.TestCase):

@@ -25,7 +25,7 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_app.remake import DEFAULT_SHORT_EDGE, FPS, MAX_PICTURES, SHORT_EDGES
 from h3_app.remake.model import SECTIONS
-from h3_app.remake.runner import Selection
+from h3_app.remake.project import Selection
 from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, LENGTHS, needs_windows
 
 from .engines.remake import EDIT_MODELS, READY, RemakeHandlers, next_run_details, readiness_message, readiness_step
@@ -286,15 +286,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         owner, _pictures, _pins = editor_of(request, body)
         return handlers.split(owner, _selection(body), body.get("video"))
 
-    def window_action(action, request, body):
-        owner, pictures, pins = editor_of(request, body)
-        return action(owner, _selection(body), int(body.get("window") or 0), body.get("prompt", ""),
-                      bool(body.get("use_carried")), pictures, pins)
-
     @app.post(f"{api}/window/save", include_in_schema=False)
     @guarded
     def save_window(request: Request, body: dict = Body(...)):
-        return window_action(handlers.save_window, request, body)
+        owner, pictures, pins = editor_of(request, body)
+        return handlers.save_window(owner, _selection(body), int(body.get("window") or 0), body.get("prompt", ""),
+                                    bool(body.get("use_carried")), pictures, pins)
 
     @app.post(f"{api}/window/mark", include_in_schema=False)
     @guarded
@@ -323,8 +320,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @app.post(f"{api}/combine", include_in_schema=False)
     @guarded
     def combine(request: Request, body: dict = Body(...)):
-        keep_rest = body["keep_rest"] if "keep_rest" in body else None
-        return handlers.combine(owner_of(request), _selection(body), keep_rest=keep_rest)
+        return handlers.combine(owner_of(request), _selection(body), keep_rest=body.get("keep_rest"))
 
     # Frames and pictures ---------------------------------------------------
     @app.post(f"{api}/extract", include_in_schema=False)
@@ -350,19 +346,9 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     def library(request: Request, query: str = "", limit: int = 24, kind: str = "image"):
         owner_of(request)
         kind_key = str(kind or "image").strip().lower()
-        if kind_key == "image":
-            return library_items(handlers.library, query, limit)
         if kind_key not in LIBRARY_KINDS:
             raise H3Error("The library lists images or videos.")
-        if handlers.library is None:
-            raise H3Error("The media library isn't available here.")
-        mode = LIBRARY_KINDS[kind_key]
-        limit = max(1, min(limit, 240))
-        page = handlers.library.refresh_page(mode, limit, paths=handlers.library.index.inventory(mode, query, limit=limit))
-        version = handlers.library.index.versions.get(mode, 0)
-        return {"items": [{"path": str(path), "caption": caption,
-                           "thumb": f"/media-previews/{Path(thumb).name}?v={version}"}
-                          for path, (thumb, caption) in zip(page.paths, page.items)]}
+        return library_items(handlers.library, query, limit, mode=LIBRARY_KINDS[kind_key])
 
     @app.post(f"{api}/align/check", include_in_schema=False)
     @guarded
