@@ -227,6 +227,15 @@ def _settings_snapshot(
     }
 
 
+def _build_take_preview(dub, shot_index, take_id, windows, shot_start, shot_end) -> Path:
+    from . import lip_sync
+
+    name = f"shot_{shot_index:03d}_{take_id}_{uuid4().hex[:6]}.mp4"
+    destination = _takes_dir(dub) / name
+    lip_sync.build_shot_preview_clip(dub, windows, destination, shot_start=shot_start, shot_end=shot_end)
+    return destination
+
+
 def _record_shot_take(
     dub: Path,
     registry: dict[str, Any],
@@ -239,10 +248,9 @@ def _record_shot_take(
     shot_windows: Sequence[tuple[LipSyncWindow, Path]],
     shot_start: float | None = None,
     shot_end: float | None = None,
-    build_preview: bool = True,
     force_new: bool = False,
 ) -> dict[str, Any]:
-    """Record a rendered shot take in the registry and optionally build its preview clip."""
+    """Select a matching take or record a new one, building its preview when missing."""
     key = shot_key_str(shot_index, speaker)
     shots = registry.setdefault("shots", {})
     entry = shots.get(key)
@@ -251,63 +259,47 @@ def _record_shot_take(
         shots[key] = entry
     takes: list[dict[str, Any]] = entry.setdefault("takes", [])
     cache_files = [path.name for _, path in shot_windows]
+    take = None
     if not force_new:
         for existing in reversed(takes):
             ex_files = [item.get("cache_file") for item in existing.get("windows") or ()]
             if ex_files == cache_files and existing.get("engine") == engine and existing.get("track_id") == track_id:
-                if build_preview and not existing.get("preview_file"):
-                    preview_name = f"shot_{shot_index:03d}_{existing['id']}_{uuid4().hex[:6]}.mp4"
-                    try:
-                        from . import lip_sync as _ls
-                        _ls.build_shot_preview_clip(
-                            dub, shot_windows, _takes_dir(dub) / preview_name,
-                            shot_start=shot_start, shot_end=shot_end,
-                        )
-                        existing["preview_file"] = preview_name
-                    except Exception:
-                        pass
-                entry["active_take_id"] = existing["id"]
-                return existing
+                take = existing
+                break
 
-    number = max(
-        int(entry.get("next_number") or 1),
-        max((int(tk.get("number") or 0) for tk in takes), default=0) + 1,
-    )
-    take_id = f"t{number}"
-    entry["next_number"] = number + 1
-    preview_file: str | None = None
-    if build_preview:
-        preview_name = f"shot_{shot_index:03d}_{take_id}_{uuid4().hex[:6]}.mp4"
+    if take is None:
+        number = max(
+            int(entry.get("next_number") or 1),
+            max((int(tk.get("number") or 0) for tk in takes), default=0) + 1,
+        )
+        take_id = f"t{number}"
+        entry["next_number"] = number + 1
+        first_win = shot_windows[0][0]
+        take = {
+            "id": take_id,
+            "number": number,
+            "shot_index": int(shot_index),
+            "speaker": str(speaker),
+            "created_at": time.time(),
+            "engine": str(engine),
+            "settings": dict(settings),
+            "track_id": track_id,
+            "face_target": list(first_win.face_target) if first_win.face_target is not None else None,
+            "preview_file": None,
+            "windows": [
+                {"window": asdict(win), "cache_file": path.name}
+                for win, path in shot_windows
+            ],
+        }
+        takes.append(take)
+    if not take.get("preview_file"):
         try:
-            from . import lip_sync as _ls
-            _ls.build_shot_preview_clip(
-                dub, shot_windows, _takes_dir(dub) / preview_name,
-                shot_start=shot_start, shot_end=shot_end,
-            )
-            preview_file = preview_name
+            preview = _build_take_preview(dub, shot_index, take["id"], shot_windows, shot_start, shot_end)
+            take["preview_file"] = preview.name
         except Exception:
-            preview_file = None
-
-    first_win = shot_windows[0][0]
-    take_record = {
-        "id": take_id,
-        "number": number,
-        "shot_index": int(shot_index),
-        "speaker": str(speaker),
-        "created_at": time.time(),
-        "engine": str(engine),
-        "settings": dict(settings),
-        "track_id": track_id,
-        "face_target": list(first_win.face_target) if first_win.face_target is not None else None,
-        "preview_file": preview_file,
-        "windows": [
-            {"window": asdict(win), "cache_file": path.name}
-            for win, path in shot_windows
-        ],
-    }
-    takes.append(take_record)
-    entry["active_take_id"] = take_id
-    return take_record
+            pass  # The cached windows still form a usable take.
+    entry["active_take_id"] = take["id"]
+    return take
 
 
 def select_lip_sync_shot_take(dub: Path, shot_key: str, take_id: str) -> dict[str, Any]:

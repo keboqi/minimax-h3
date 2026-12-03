@@ -205,11 +205,8 @@ def install_dubbing_page(
     def payload(request: Request, session: sessions.Session, *, include_player: bool = True) -> dict:
         speakers = None
         if pipeline.speaker_settings_available(session):
-            cards = presenters.speakers_value(session, handlers._voice_choices())
-            speakers = {"cards": [{**card, "label": _plain(card["label"]), "detail": _plain(card["detail"]),
-                                   "initials": _plain(card["initials"]), "voice": _plain(card["voice"])}
-                                  for card in cards["speakers"]],
-                        "voices": [[_plain(label), _plain(key)] for label, key in cards["voices"]]}
+            cards = presenters.speakers_value(session, handlers._voice_choices(), plain_text=True)
+            speakers = {"cards": cards["speakers"], "voices": cards["voices"]}
         data = session.data
         source = source_info(session.path("source"))
         if source and data.get("name"):

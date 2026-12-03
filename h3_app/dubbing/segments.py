@@ -23,6 +23,25 @@ TARGET_LANGUAGES = ("English", "Chinese", "Japanese", "Korean", "Spanish", "Fren
 MIN_SEGMENT_SECONDS = 0.05
 
 
+def matching_updates(lines, updates, identity):
+    """Match delayed results once each, preferring the old position and skipping ambiguous moves."""
+    positions = {}
+    for index, line in enumerate(lines):
+        positions.setdefault(identity(line), set()).add(index)
+    for (old_index, *key), update in updates.items():
+        candidates = positions.get(tuple(key))
+        if not candidates:
+            continue
+        if old_index in candidates:
+            index = old_index
+        elif len(candidates) == 1:
+            index = next(iter(candidates))
+        else:
+            continue
+        candidates.remove(index)
+        yield lines[index], update
+
+
 def parse_time(value: Any) -> float | None:
     """Seconds from ``73.5``, ``"01:13.500"``, ``"0:01:13,5"`` or ``"73.5s"``; None when unreadable."""
     if value is None or isinstance(value, bool):

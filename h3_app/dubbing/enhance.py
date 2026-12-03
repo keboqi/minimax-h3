@@ -262,8 +262,8 @@ def _request_drama3_batch(
     return found
 
 
-def _line_match_key(index: int, line: dict) -> tuple[int, float, str, str]:
-    return index, round(float(line["start"]), 3), str(line.get("speaker") or ""), str(line.get("translation") or "")
+def _enhancement_identity(line: dict) -> tuple[float, str, str]:
+    return round(float(line["start"]), 3), str(line.get("speaker") or ""), str(line.get("translation") or "")
 
 
 def _save_enhancements(
@@ -277,19 +277,7 @@ def _save_enhancements(
     def apply(latest: sessions.Session) -> None:
         nonlocal applied
         segments = latest.segments
-        used: set[int] = set()
-        for (index, start, speaker, translation), patch_fields in updates.items():
-            matches = [
-                i
-                for i, seg in enumerate(segments)
-                if i not in used
-                and (round(float(seg["start"]), 3), str(seg.get("speaker") or ""), str(seg.get("translation") or ""))
-                == (start, speaker, translation)
-            ]
-            chosen = index if index in matches else matches[0] if len(matches) == 1 else None
-            if chosen is None:
-                continue
-            seg = segments[chosen]
+        for seg, patch_fields in segment_tools.matching_updates(segments, updates, _enhancement_identity):
             for field, val in patch_fields.items():
                 if val:
                     seg[field] = val
@@ -297,7 +285,6 @@ def _save_enhancements(
                     seg.pop(field, None)
             if is_same and unchanged(seg) and any(patch_fields.values()):
                 seg["dub"] = True
-            used.add(chosen)
             applied += 1
         latest.segments = segments
 
@@ -399,7 +386,7 @@ def enhance_session_lines(
 
         if resolved_target == ENHANCE_DRAMA3:
             patch_map = {
-                _line_match_key(idx, lines[idx]): {"drama3_text": drama3_results[idx]}
+                (idx, *_enhancement_identity(lines[idx])): {"drama3_text": drama3_results[idx]}
                 for idx in chosen
                 if idx in drama3_results
             }
@@ -483,7 +470,7 @@ def enhance_session_lines(
         }
         if idx in drama3_results:
             fields["drama3_text"] = drama3_results[idx]
-        patch_map[_line_match_key(idx, lines[idx])] = fields
+        patch_map[(idx, *_enhancement_identity(lines[idx]))] = fields
 
     applied = _save_enhancements(session, patch_map)
     session = sessions.load(runtime, session_id)

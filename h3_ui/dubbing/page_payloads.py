@@ -137,21 +137,7 @@ def source_info(path) -> dict | None:
 
 def lines_payload(session: sessions.Session) -> dict:
     """The board's lines with their flags, as plain text for the page to show."""
-    board = presenters.board_value(session)
-    for item, line in zip(board["lines"], session.segments):
-        item.update(source=line["source"], translation=line["translation"], speakerId=line["speaker"],
-                    drama3_text=line.get("drama3_text", ""),
-                    breeze_text=line.get("breeze_text", ""),
-                    breeze_instructions=line.get("breeze_instructions", ""),
-                    label=presenters.speaker_label(line["speaker"]), problem=_plain(item["problem"]),
-                    check=_plain(item["check"]),
-                    timing=_plain(item["timing"]), fit=presenters.fit_note(line),
-                    fit_speed=presenters.fit_speed(line),
-                    edited=not pipeline.unchanged(line))
-    for speaker in board["speakers"]:
-        speaker["label"] = _plain(speaker["label"])
-    board.pop("summary", None)
-    return board
+    return presenters.board_value(session, plain_text=True)
 
 
 def readiness_payload(session: sessions.Session) -> dict:

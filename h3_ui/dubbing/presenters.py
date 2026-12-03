@@ -1,12 +1,13 @@
 """What the Dubbing page shows: pure functions from sessions and settings.
 
 The line board, speaker cards and earlier sessions render in the browser from the
-values built here; every text in those values is HTML-escaped already. The step
+values built here. Gradio consumes escaped text and the standalone page consumes plain text. The step
 plan, source card and dub readiness are plain HTML.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from html import escape
 from pathlib import Path
 import re
@@ -78,8 +79,8 @@ def summary_html(session: sessions.Session, long: set[int] | None = None) -> str
 
 
 def board_value(session: sessions.Session, previous=None, *, focus: int | None = None,
-                picked: list[int] | None = None, keep_focus: bool = False) -> dict:
-    """The line board: escaped lines with their flags, the speakers, and the viewer's focus, picks and filter.
+                picked: list[int] | None = None, keep_focus: bool = False, plain_text: bool = False) -> dict:
+    """The line board, with plain text and fit details for the page or escaped text for Gradio.
 
     The focus, picks and filter carry over from ``previous`` while it shows the same session.
     With ``keep_focus`` the browser keeps whatever line the viewer has focused since
@@ -87,14 +88,16 @@ def board_value(session: sessions.Session, previous=None, *, focus: int | None =
     """
     lines = session.segments
     previous = previous if isinstance(previous, dict) and previous.get("session") == session.id else {}
-    order = list(dict.fromkeys(s["speaker"] for s in lines))
-    index = {speaker: number for number, speaker in enumerate(order)}
+    display = str if plain_text else escape
+    counts = Counter(s["speaker"] for s in lines)
+    index = {speaker: number for number, speaker in enumerate(counts)}
     long = set(pipeline.long_lines(lines))
     failed = pipeline.take_problems(session)
     rushed = pipeline.timing_problems(session)
     items = []
     checks = review_checks.translation_checks(session)
-    issues = set(pipeline.translation_issues(lines)) | set(checks)
+    suspect = set(pipeline.translation_issues(lines))
+    issues = suspect | set(checks)
     for number, line in enumerate(lines):
         flags = []
         if not line.get("dub", True):
@@ -110,18 +113,23 @@ def board_value(session: sessions.Session, previous=None, *, focus: int | None =
                 flags.append("rushed")
             if number in long:
                 flags.append("long")
-        items.append({
+        item = {
             "s": line["start"], "e": line["end"], "time": f"{clock(line['start'])} – {clock(line['end'])}",
-            "speaker": index[line["speaker"]], "label": escape(speaker_label(line["speaker"])),
-            "tone": index[line["speaker"]] % TONES, "source": escape(line["source"]),
-            "translation": escape(line["translation"]), "dub": bool(line.get("dub", True)), "flags": flags,
-            "drama3_text": escape(line.get("drama3_text", "")),
-            "breeze_text": escape(line.get("breeze_text", "")),
-            "breeze_instructions": escape(line.get("breeze_instructions", "")),
-            "problem": escape(failed.get(number, ""), quote=True),
-            "check": escape(checks.get(number, ""), quote=True),
-            "timing": escape(rushed.get(number, ""), quote=True),
-        })
+            "speaker": index[line["speaker"]], "label": display(speaker_label(line["speaker"])),
+            "tone": index[line["speaker"]] % TONES, "source": display(line["source"]),
+            "translation": display(line["translation"]), "dub": bool(line.get("dub", True)), "flags": flags,
+            "drama3_text": display(line.get("drama3_text", "")),
+            "breeze_text": display(line.get("breeze_text", "")),
+            "breeze_instructions": display(line.get("breeze_instructions", "")),
+            "problem": display(failed.get(number, "")),
+            "check": display(checks.get(number, "")),
+            "timing": display(rushed.get(number, "")),
+        }
+        if plain_text:
+            speed = fit_speed(line)
+            item.update(speakerId=line["speaker"], edited=not pipeline.unchanged(line),
+                        fit_speed=speed, fit=_fit_note(line, speed, suspect=number in suspect))
+        items.append(item)
     count = len(items)
     focus = previous.get("focus") if focus is None else focus
     if count:
@@ -130,12 +138,15 @@ def board_value(session: sessions.Session, previous=None, *, focus: int | None =
         focus = None
     picked = (previous.get("picked") or []) if picked is None else picked
     picked = sorted({int(number) for number in picked if isinstance(number, (int, float)) and 0 <= number < count})
-    speakers = [{"k": number, "label": escape(speaker_label(speaker)), "tone": number % TONES,
-                 "count": sum(line["speaker"] == speaker for line in lines)} for number, speaker in enumerate(order)]
+    speakers = [{"k": number, "label": display(speaker_label(speaker)), "tone": number % TONES,
+                 "count": counts[speaker]} for number, speaker in enumerate(counts)]
     duration = float(session.data.get("duration") or 0.0)
-    return {"session": session.id, "rev": lines_revision(lines), "lines": items, "speakers": speakers,
-            "duration": max([duration] + [line["end"] for line in lines]), "summary": summary_html(session, long),
+    board = {"session": session.id, "rev": lines_revision(lines), "lines": items, "speakers": speakers,
+            "duration": max([duration] + [line["end"] for line in lines]),
             "focus": focus, "picked": picked, "filter": previous.get("filter") or "all", "keepFocus": keep_focus}
+    if not plain_text:
+        board["summary"] = summary_html(session, long)
+    return board
 
 
 def lines_revision(lines: list[dict]) -> str:
@@ -178,11 +189,7 @@ def line_numbers(numbers: list[int]) -> str:
 
 
 def fit_note(line: dict) -> str:
-    note = _fit_note(line)
-    if pipeline.translation_issues([line]):
-        return ("**Review translation:** this text may contain an explanation instead of only the translation. "
-                "Edit it or translate again before dubbing.\n\n" + note)
-    return note
+    return _fit_note(line, fit_speed(line), suspect=bool(pipeline.translation_issues([line])))
 
 
 def fit_speed(line: dict) -> float | None:
@@ -196,20 +203,23 @@ def fit_speed(line: dict) -> float | None:
     return round(expected_seconds(spoken_estimate_text(line)) / slot, 3)
 
 
-def _fit_note(line: dict) -> str:
+def _fit_note(line: dict, speed: float | None, *, suspect: bool) -> str:
     """How the translation fits its line's time, from Drama 3's estimate of spoken length."""
-    if not line.get("translation"):
-        return "No translation yet: translate this line to dub it."
-    if not line.get("dub", True):
-        return "This line keeps its original voice."
+    if speed is None:
+        return ("This line keeps its original voice." if line.get("translation")
+                else "No translation yet: translate this line to dub it.")
     slot = max(0.05, line["end"] - line["start"])
-    speed = fit_speed(line) or 0.0
     if speed > pipeline.TEMPO_WARNING[1]:
-        return (f"**May sound rushed:** the translation needs about {speed:.1f}× speed to fit {slot:.1f} s. "
+        note = (f"**May sound rushed:** the translation needs about {speed:.1f}× speed to fit {slot:.1f} s. "
                 "Shorter wording sounds more natural than more speed.")
-    if speed < pipeline.TEMPO_WARNING[0]:
-        return f"**May sound slow:** the translation fills only about {speed:.0%} of its {slot:.1f} s."
-    return f"Fits its {slot:.1f} s naturally (about {speed:.1f}× speed)."
+    elif speed < pipeline.TEMPO_WARNING[0]:
+        note = f"**May sound slow:** the translation fills only about {speed:.0%} of its {slot:.1f} s."
+    else:
+        note = f"Fits its {slot:.1f} s naturally (about {speed:.1f}× speed)."
+    if suspect:
+        return ("**Review translation:** this text may contain an explanation instead of only the translation. "
+                "Edit it or translate again before dubbing.\n\n" + note)
+    return note
 
 
 def inspector_heading(session: sessions.Session | None, focus: int | None) -> str:
@@ -337,23 +347,26 @@ def recent_value(runtime, limit: int = 30) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def speakers_value(session: sessions.Session, voices: list[tuple[str, str]]) -> dict:
+def speakers_value(session: sessions.Session, voices: list[tuple[str, str]], *, plain_text: bool = False) -> dict:
     """One card per speaker: its line count, description, voice and volume."""
     settings = pipeline.speaker_settings(session)
     described = session.data.get("speakers") or {}
+    display = str if plain_text else escape
+    counts = Counter(line["speaker"] for line in session.segments)
     cards = []
     choices = list(voices)
-    for number, speaker in enumerate(pipeline.session_speakers(session)):
+    voice_ids = {key for _label, key in choices}
+    for number, (speaker, count) in enumerate(counts.items()):
         entry = settings.get(speaker, {"voice": pipeline.ORIGINAL_VOICE, "volume": 100.0})
-        if entry["voice"] and entry["voice"] not in {key for _label, key in choices}:
+        if entry["voice"] and entry["voice"] not in voice_ids:
+            voice_ids.add(entry["voice"])
             choices.append((f"{entry['voice']} (no longer saved)", entry["voice"]))
-        count = sum(line["speaker"] == speaker for line in session.segments)
         detail = _plural(count, "line") + (f" · {described[speaker]}" if described.get(speaker) else "")
         label = speaker_label(speaker)
-        cards.append({"k": number, "label": escape(label), "detail": escape(detail), "tone": number % TONES,
-                      "initials": escape("".join(part[0] for part in label.split()[:2]).upper() or "S"),
-                      "voice": escape(entry["voice"], quote=True), "volume": entry["volume"]})
-    return {"speakers": cards, "voices": [[escape(label), escape(key, quote=True)] for label, key in choices],
+        cards.append({"k": number, "label": display(label), "detail": display(detail), "tone": number % TONES,
+                      "initials": display("".join(part[0] for part in label.split()[:2]).upper() or "S"),
+                      "voice": display(entry["voice"]), "volume": entry["volume"]})
+    return {"speakers": cards, "voices": [[display(label), display(key)] for label, key in choices],
             "changed": None}
 
 

@@ -8,7 +8,6 @@ import subprocess
 import threading
 import time
 from typing import Any, Sequence
-from uuid import uuid4
 
 from h3_app.errors import H3Error
 from h3_app.processes import run_media_process
@@ -17,6 +16,7 @@ from h3_app.workflows.lip_sync import FPS
 
 from .lip_sync_plan import LipSyncWindow, load_lip_sync_plan
 from .lip_sync_takes import (
+    _build_take_preview,
     _plan_shot_bounds,
     _takes_dir,
     _window_cache_dir,
@@ -422,16 +422,10 @@ def lip_sync_take_preview_path(dub: Path, shot_key: str, take_id: str, *, build_
         if not win_pairs:
             return None
         plan = load_lip_sync_plan(dub)
-        bounds = _plan_shot_bounds(plan).get(int(take.get("shot_index", 0))) if plan else None
-        preview_name = f"shot_{int(take.get('shot_index', 0)):03d}_{take_id}_{uuid4().hex[:6]}.mp4"
-        dest = _takes_dir(dub) / preview_name
-        from . import lip_sync as _ls
-        _ls.build_shot_preview_clip(
-            dub, win_pairs, dest,
-            shot_start=bounds[0] if bounds else None,
-            shot_end=bounds[1] if bounds else None,
-        )
-        take["preview_file"] = preview_name
+        shot_index = int(take.get("shot_index", 0))
+        bounds = _plan_shot_bounds(plan).get(shot_index) if plan else None
+        dest = _build_take_preview(dub, shot_index, take_id, win_pairs, *(bounds or (None, None)))
+        take["preview_file"] = dest.name
         save_lip_sync_takes(dub, registry)
         return dest
     return None

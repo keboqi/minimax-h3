@@ -272,6 +272,131 @@ def _render_window_via_comfy(
     return rendered_path
 
 
+class _WindowRenderError(Exception):
+    """A single render failed after the run and its models were prepared."""
+
+
+def _window_renderer(dub, plan, cache_dir, *, services, engine, runtime, free_gpu, hf_token,
+                     refinement, crop_size, strength, feather, bbox_shift, inference_steps, guidance_scale):
+    """Prepare the backend once and return a renderer yielding progress for each window.
+
+    It returns the rendered file and its optional cache destination. On a cache hit
+    both paths point to the existing file. Only render failures are recoverable.
+    """
+    is_h3 = engine == "h3"
+    models = None
+    free_gpu_cb = None
+    h3_models_ready = False
+    if is_h3:
+        if services is None:
+            raise H3Error("Generation services are required for H3 lip sync.")
+        lip_sync_runtime.stop()
+        models = services.models.load_model_config()
+    else:
+        if runtime is None:
+            raise H3Error("Lip sync runtime is not configured.")
+        free_gpu_cb = free_gpu or (services.models.unload_comfy_models if services is not None else (lambda: None))
+
+    width, height = plan.get("width"), plan.get("height")
+    video_size = (int(width), int(height)) if width and height else None
+
+    options = None if is_h3 else _engine_options(
+        engine,
+        feather=feather,
+        bbox_shift=bbox_shift,
+        inference_steps=inference_steps,
+        guidance_scale=guidance_scale,
+    )
+
+    def render(window: LipSyncWindow, work_dir: Path, stem: str, *, index, total, seed_offset, cache, reuse,
+               prepare_message, cache_message, worker_message):
+        nonlocal h3_models_ready
+        check_cancelled()
+        frame_count = window.render_frames if is_h3 else window.source_frames
+        dialogue = fitted_dialogue(dub, window.speaker, window.first_frame, frame_count, allow_silence=True)
+        config = {
+            **(refinement or {}),
+            "_source_duration": frame_count / FPS,
+            "_feather": int(feather),
+        }
+        effective_crop_size = resolve_lip_sync_crop_size(window, video_size, crop_size) if is_h3 else 0
+        window_seed = seed_offset + window.first_frame
+        cache_path = None
+        if cache:
+            key = window_cache_key(
+                dub,
+                window,
+                dialogue,
+                crop_size=effective_crop_size,
+                strength=strength if is_h3 else 0.0,
+                seed=window_seed,
+                refinement=config,
+                engine=engine,
+                engine_options=options,
+            )
+            cache_path = cache_dir / f"{key}.mp4"
+            if reuse and cache_path.is_file() and cache_path.stat().st_size > 0:
+                yield cache_message
+                return cache_path, cache_path
+
+        yield prepare_message
+        if is_h3 and not h3_models_ready:
+            assert services is not None
+            yield "Preparing H3 lip-sync models"
+            check_cancelled()
+            _prepare_h3_lip_sync_models(services.models, models, config)
+            services.models.ensure_model_keys(("face_yolov8m",))
+            h3_models_ready = True
+
+        try:
+            wav_path = work_dir / f"{stem}.wav"
+            wav_path.write_bytes(encode_wav(dialogue, FITTED_AUDIO_RATE))
+            slice_path = _extract_window_slice(dub, window, work_dir / f"{stem}.mp4", pad=is_h3)
+            if is_h3:
+                assert services is not None
+                rendered_path = yield from _render_window_via_comfy(
+                    index=index,
+                    total=total,
+                    window=window,
+                    slice_path=slice_path,
+                    wav_path=wav_path,
+                    services=services,
+                    models=models,
+                    config=config,
+                    crop_size=effective_crop_size,
+                    seed=window_seed,
+                    strength=strength,
+                    feather=feather,
+                )
+            else:
+                yield worker_message
+                check_cancelled()
+                rendered_path = yield from blocking(worker_message, lambda report: _render_window_via_worker(
+                    engine=engine,
+                    window=window,
+                    slice_path=slice_path,
+                    wav_path=wav_path,
+                    output_path=work_dir / f"{stem}_rendered.mp4",
+                    feather=feather,
+                    seed=window_seed,
+                    bbox_shift=bbox_shift,
+                    inference_steps=inference_steps,
+                    guidance_scale=guidance_scale,
+                    runtime=runtime,
+                    free_gpu=free_gpu_cb,
+                    hf_token=hf_token,
+                    report=report,
+                ))
+                check_cancelled()
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            raise _WindowRenderError(str(exc)) from exc
+        return rendered_path, cache_path
+
+    return render
+
+
 def render_dub_lip_sync(
     *,
     dub: Path,
@@ -310,9 +435,6 @@ def render_dub_lip_sync(
         inference_steps=inference_steps,
         guidance_scale=guidance_scale,
     )
-    bbox_shift = validated_options["bbox_shift"]
-    inference_steps = validated_options["inference_steps"]
-    guidance_scale = validated_options["guidance_scale"]
     min_size, max_size = validate_face_size_range(min_face_size, max_face_size)
     if reviewed_plan is None:
         for update in detect_lip_sync_plan(
@@ -342,122 +464,31 @@ def render_dub_lip_sync(
     if filtered_windows > 0:
         yield f"Filtered {filtered_windows} window(s) outside face size range ({len(windows)} to render)"
 
-    is_h3 = engine == "h3"
-    models = None
-    free_gpu_cb = None
-    h3_models_ready = False
-    if is_h3:
-        if services is None:
-            raise H3Error("Generation services are required for H3 lip sync.")
-        lip_sync_runtime.stop()
-        models = services.models.load_model_config()
-    else:
-        if runtime is None:
-            raise H3Error("Lip sync runtime is not configured.")
-        free_gpu_cb = free_gpu or (services.models.unload_comfy_models if services is not None else (lambda: None))
+    cache_dir = _window_cache_dir(dub)
+    render_window = _window_renderer(
+        dub, reviewed_plan, cache_dir, services=services, engine=engine, runtime=runtime, free_gpu=free_gpu,
+        hf_token=hf_token, refinement=refinement, crop_size=crop_size, strength=strength, feather=feather,
+        **validated_options,
+    )
 
     rendered_windows: list[tuple[LipSyncWindow, Path]] = []
     cached_hits = 0
     skipped_windows = 0
     failed_windows: list[dict[str, Any]] = []
-    cache_dir = _window_cache_dir(dub)
-    plan_w, plan_h = reviewed_plan.get("width"), reviewed_plan.get("height")
-    video_size = (int(plan_w), int(plan_h)) if plan_w and plan_h else None
 
     with TemporaryDirectory(prefix="h3-lip-sync-auto-") as directory:
         work_dir = Path(directory)
         total = len(windows)
         for index, window in enumerate(windows, start=1):
-            check_cancelled()
-            frame_count = window.render_frames if is_h3 else window.source_frames
-            dialogue = fitted_dialogue(dub, window.speaker, window.first_frame, frame_count, allow_silence=True)
-            config = {
-                **(refinement or {}),
-                "_source_duration": frame_count / FPS,
-                "_feather": int(feather),
-            }
-            options = None if is_h3 else _engine_options(
-                engine,
-                feather=feather,
-                bbox_shift=bbox_shift,
-                inference_steps=inference_steps,
-                guidance_scale=guidance_scale,
-            )
-            effective_crop_size = resolve_lip_sync_crop_size(window, video_size, crop_size) if is_h3 else 0
-            window_seed = seed + window.first_frame
-            cache_path = None
-            if use_cache:
-                key = window_cache_key(
-                    dub,
-                    window,
-                    dialogue,
-                    crop_size=effective_crop_size,
-                    strength=strength if is_h3 else 0.0,
-                    seed=window_seed,
-                    refinement=config,
-                    engine=engine,
-                    engine_options=options,
-                )
-                cache_path = cache_dir / f"{key}.mp4"
-                if cache_path.is_file() and cache_path.stat().st_size > 0:
-                    cached_hits += 1
-                    yield f"Reusing cached window {index}/{total}"
-                    rendered_windows.append((window, cache_path))
-                    continue
-
-            yield f"Preparing lip-sync window {index}/{total} ({_window_location(window)})"
-            if is_h3 and not h3_models_ready:
-                assert services is not None
-                yield "Preparing H3 lip-sync models"
-                check_cancelled()
-                _prepare_h3_lip_sync_models(services.models, models, config)
-                services.models.ensure_model_keys(("face_yolov8m",))
-                h3_models_ready = True
-
             try:
-                wav_path = work_dir / f"window_{index:03d}.wav"
-                wav_path.write_bytes(encode_wav(dialogue, FITTED_AUDIO_RATE))
-                slice_path = _extract_window_slice(dub, window, work_dir / f"window_{index:03d}.mp4", pad=is_h3)
-                if is_h3:
-                    assert services is not None
-                    rendered_path = yield from _render_window_via_comfy(
-                        index=index,
-                        total=total,
-                        window=window,
-                        slice_path=slice_path,
-                        wav_path=wav_path,
-                        services=services,
-                        models=models,
-                        config=config,
-                        crop_size=effective_crop_size,
-                        seed=window_seed,
-                        strength=strength,
-                        feather=feather,
-                    )
-                else:
-                    status = f"Rendering lip-sync window {index}/{total} ({engine})"
-                    yield status
-                    check_cancelled()
-                    rendered_path = yield from blocking(status, lambda report: _render_window_via_worker(
-                        engine=engine,
-                        window=window,
-                        slice_path=slice_path,
-                        wav_path=wav_path,
-                        output_path=work_dir / f"rendered_{index:03d}.mp4",
-                        feather=feather,
-                        seed=window_seed,
-                        bbox_shift=bbox_shift,
-                        inference_steps=inference_steps,
-                        guidance_scale=guidance_scale,
-                        runtime=runtime,
-                        free_gpu=free_gpu_cb,
-                        hf_token=hf_token,
-                        report=report,
-                    ))
-                    check_cancelled()
-            except JobCancelled:
-                raise
-            except Exception as exc:
+                rendered_path, cache_path = yield from render_window(
+                    window, work_dir, f"window_{index:03d}", index=index, total=total, seed_offset=seed,
+                    cache=use_cache, reuse=use_cache, cache_message=f"Reusing cached window {index}/{total}",
+                    prepare_message=f"Preparing lip-sync window {index}/{total} ({_window_location(window)})",
+                    worker_message=f"Rendering lip-sync window {index}/{total} ({engine})",
+                )
+            except _WindowRenderError as failure:
+                exc = failure.__cause__
                 if _is_no_face_error(exc):
                     skipped_windows += 1
                     yield f"Window {index}/{total} ({_window_location(window)}): no face detected, keeping original frames"
@@ -478,7 +509,9 @@ def render_dub_lip_sync(
                 yield f"Window {index}/{total} ({_window_location(window)}) failed: {reason} — keeping original frames"
                 continue
 
-            if cache_path is not None:
+            if rendered_path == cache_path:
+                cached_hits += 1
+            elif cache_path is not None:
                 try:
                     rendered_path = _store_cached_window(rendered_path, cache_path)
                 except OSError:
@@ -517,9 +550,7 @@ def render_dub_lip_sync(
                 engine,
                 strength=strength,
                 feather=feather,
-                bbox_shift=bbox_shift,
-                inference_steps=inference_steps,
-                guidance_scale=guidance_scale,
+                **validated_options,
             )
             shot_takes_map: dict[str, str] = {}
             for (s_idx, spk), win_list in grouped.items():
@@ -536,7 +567,6 @@ def render_dub_lip_sync(
                     shot_windows=win_list,
                     shot_start=bounds[0] if bounds else None,
                     shot_end=bounds[1] if bounds else None,
-                    build_preview=True,
                     force_new=False,
                 )
                 shot_takes_map[shot_key_str(s_idx, spk)] = take["id"]
@@ -579,17 +609,8 @@ def render_lip_sync_shots(
         inference_steps=inference_steps,
         guidance_scale=guidance_scale,
     )
-    bbox_shift = validated_options["bbox_shift"]
-    inference_steps = validated_options["inference_steps"]
-    guidance_scale = validated_options["guidance_scale"]
 
-    parsed_keys: list[tuple[int, str]] = []
-    seen_keys: set[tuple[int, str]] = set()
-    for raw in shot_keys or ():
-        key = parse_shot_key(raw)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            parsed_keys.append(key)
+    parsed_keys = dict.fromkeys(parse_shot_key(raw) for raw in shot_keys or ())
     if not parsed_keys:
         raise H3Error("Select at least one shot to render.")
 
@@ -605,7 +626,7 @@ def render_lip_sync_shots(
     windows_by_key: dict[tuple[int, str], list[LipSyncWindow]] = {}
     for win in all_windows:
         k = (win.shot_index, win.speaker)
-        if k in seen_keys:
+        if k in parsed_keys:
             windows_by_key.setdefault(k, []).append(win)
 
     ordered_shot_keys = [k for k in parsed_keys if windows_by_key.get(k)]
@@ -619,32 +640,20 @@ def render_lip_sync_shots(
             raise H3Error("Selected shot(s) have no non-overlapping dubbed speaking frames to render in this shot.")
         raise H3Error("Selected shot(s) have no on-screen speaking windows. Assign a visible face first.")
 
-    is_h3 = engine == "h3"
-    models = None
-    free_gpu_cb = None
-    h3_models_ready = False
-    if is_h3:
-        if services is None:
-            raise H3Error("Generation services are required for H3 lip sync.")
-        lip_sync_runtime.stop()
-        models = services.models.load_model_config()
-    else:
-        if runtime is None:
-            raise H3Error("Lip sync runtime is not configured.")
-        free_gpu_cb = free_gpu or (services.models.unload_comfy_models if services is not None else (lambda: None))
+    cache_dir = _window_cache_dir(dub)
+    render_window = _window_renderer(
+        dub, plan, cache_dir, services=services, engine=engine, runtime=runtime, free_gpu=free_gpu,
+        hf_token=hf_token, refinement=refinement, crop_size=crop_size, strength=strength, feather=feather,
+        **validated_options,
+    )
 
     registry = load_lip_sync_takes(dub)
-    cache_dir = _window_cache_dir(dub)
-    plan_w, plan_h = plan.get("width"), plan.get("height")
-    video_size = (int(plan_w), int(plan_h)) if plan_w and plan_h else None
     shot_bounds = _plan_shot_bounds(plan)
     settings_snapshot = _settings_snapshot(
         engine,
         strength=strength,
         feather=feather,
-        bbox_shift=bbox_shift,
-        inference_steps=inference_steps,
-        guidance_scale=guidance_scale,
+        **validated_options,
     )
 
     total_shots = len(ordered_shot_keys)
@@ -664,94 +673,18 @@ def render_lip_sync_shots(
             first_failure = len(failed_windows)
 
             for w_idx, window in enumerate(shot_wins, start=1):
-                check_cancelled()
-                frame_count = window.render_frames if is_h3 else window.source_frames
-                dialogue = fitted_dialogue(dub, window.speaker, window.first_frame, frame_count, allow_silence=True)
-                config = {
-                    **(refinement or {}),
-                    "_source_duration": frame_count / FPS,
-                    "_feather": int(feather),
-                }
-                options = None if is_h3 else _engine_options(
-                    engine,
-                    feather=feather,
-                    bbox_shift=bbox_shift,
-                    inference_steps=inference_steps,
-                    guidance_scale=guidance_scale,
-                )
-                effective_crop_size = resolve_lip_sync_crop_size(window, video_size, crop_size) if is_h3 else 0
-                window_seed = seed + window.first_frame + (next_num * 1009 if fresh else 0)
-                key = window_cache_key(
-                    dub,
-                    window,
-                    dialogue,
-                    crop_size=effective_crop_size,
-                    strength=strength if is_h3 else 0.0,
-                    seed=window_seed,
-                    refinement=config,
-                    engine=engine,
-                    engine_options=options,
-                )
-                cache_path = cache_dir / f"{key}.mp4"
-                if not fresh and cache_path.is_file() and cache_path.stat().st_size > 0:
-                    yield f"Shot {s_idx + 1} ({shot_pos}/{total_shots}): reusing cached window"
-                    shot_rendered.append((window, cache_path))
-                    continue
-
-                yield f"Rendering Shot {s_idx + 1} ({shot_pos}/{total_shots}, {_window_location(window)})"
-                if is_h3 and not h3_models_ready:
-                    assert services is not None
-                    yield "Preparing H3 lip-sync models"
-                    check_cancelled()
-                    _prepare_h3_lip_sync_models(services.models, models, config)
-                    services.models.ensure_model_keys(("face_yolov8m",))
-                    h3_models_ready = True
-
+                shot_label = f"Shot {s_idx + 1}"
+                progress = f"{shot_pos}/{total_shots}"
                 try:
-                    wav_path = work_dir / f"shot_{s_idx}_{w_idx}.wav"
-                    wav_path.write_bytes(encode_wav(dialogue, FITTED_AUDIO_RATE))
-                    slice_path = _extract_window_slice(dub, window, work_dir / f"shot_{s_idx}_{w_idx}.mp4", pad=is_h3)
-                    if is_h3:
-                        assert services is not None
-                        rendered_path = yield from _render_window_via_comfy(
-                            index=shot_pos,
-                            total=total_shots,
-                            window=window,
-                            slice_path=slice_path,
-                            wav_path=wav_path,
-                            services=services,
-                            models=models,
-                            config=config,
-                            crop_size=effective_crop_size,
-                            seed=window_seed,
-                            strength=strength,
-                            feather=feather,
-                        )
-                    else:
-                        status = f"Rendering Shot {s_idx + 1} ({shot_pos}/{total_shots}, {engine})"
-                        yield status
-                        check_cancelled()
-                        rendered_path = yield from blocking(status, lambda report: _render_window_via_worker(
-                            engine=engine,
-                            window=window,
-                            slice_path=slice_path,
-                            wav_path=wav_path,
-                            output_path=work_dir / f"rendered_{s_idx}_{w_idx}.mp4",
-                            feather=feather,
-                            seed=window_seed,
-                            bbox_shift=bbox_shift,
-                            inference_steps=inference_steps,
-                            guidance_scale=guidance_scale,
-                            runtime=runtime,
-                            free_gpu=free_gpu_cb,
-                            hf_token=hf_token,
-                            report=report,
-                        ))
-                        check_cancelled()
-                except JobCancelled:
-                    raise
-                except Exception as exc:
-                    reason = _short_error(exc)
+                    rendered_path, cache_path = yield from render_window(
+                        window, work_dir, f"shot_{s_idx}_{w_idx}", index=shot_pos, total=total_shots,
+                        seed_offset=seed + (next_num * 1009 if fresh else 0), cache=True, reuse=not fresh,
+                        cache_message=f"{shot_label} ({progress}): reusing cached window",
+                        prepare_message=f"Rendering {shot_label} ({progress}, {_window_location(window)})",
+                        worker_message=f"Rendering {shot_label} ({progress}, {engine})",
+                    )
+                except _WindowRenderError as failure:
+                    reason = _short_error(failure.__cause__)
                     failed_windows.append({
                         "shot_index": window.shot_index,
                         "speaker": window.speaker,
@@ -762,7 +695,8 @@ def render_lip_sync_shots(
                     yield f"Shot {s_idx + 1} ({_window_location(window)}) failed: {reason}"
                     continue
 
-                rendered_path = _store_cached_window(rendered_path, cache_path)
+                if rendered_path != cache_path:
+                    rendered_path = _store_cached_window(rendered_path, cache_path)
                 shot_rendered.append((window, rendered_path))
 
             if shot_rendered:
@@ -780,7 +714,6 @@ def render_lip_sync_shots(
                     shot_windows=shot_rendered,
                     shot_start=bounds[0] if bounds else None,
                     shot_end=bounds[1] if bounds else None,
-                    build_preview=True,
                     force_new=fresh,
                 )
                 save_lip_sync_takes(dub, registry)

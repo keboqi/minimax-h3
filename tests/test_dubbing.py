@@ -760,6 +760,17 @@ class TranslationMatchingTests(Workspace):
                                                   runtime=self.runtime)
         self.assertEqual([line["translation"] for line in result.session.segments], ["Oui !", "Oui ?"])
 
+    def test_pasted_reply_skips_an_ambiguous_moved_line(self):
+        request = pipeline.translation_request(self.session, [0], "French")[1]
+        line = self.session.segments[0]
+        sessions.update_segments(self.runtime, self.session.id, [
+            {"start": 0, "end": 0.5, "source": "Before"},
+            line, {**line, "translation": "Duplicate"},
+        ])
+        result = pipeline.apply_translation_reply(self.session.id, request, '["Oui"]', runtime=self.runtime)
+        self.assertEqual([s["translation"] for s in result.session.segments], ["", "One", "Duplicate"])
+        self.assertIn("Applied 0 translation(s)", result.message)
+
     def test_automatic_translation_updates_only_the_selected_speaker(self):
         request = pipeline.AnalyzeRequest("", target_language="French", translator=pipeline.TRANSLATOR_GEMINI)
         with patch.object(pipeline.gemini, "translate", return_value=["Oui"]):
@@ -857,6 +868,18 @@ class HandlerTests(Workspace):
         self.assertEqual((kept["focus"], kept["picked"], kept["filter"]), (2, [1, 2], "empty"))
         other = self.handlers.board_for(created.id, {**board, "session": "x", "focus": 2})
         self.assertEqual(other["focus"], 0)
+
+    def test_page_board_preserves_literal_entities_and_tags(self):
+        from h3_ui.dubbing.page_payloads import lines_payload
+
+        session = self.board_session()
+        session.segments[0].update(source="A &lt; B", translation="<tag> & C")
+        board = lines_payload(session)
+        line = board["lines"][0]
+        self.assertEqual((line["source"], line["translation"]), ("A &lt; B", "<tag> & C"))
+        self.assertIsInstance(line["fit_speed"], float)
+        self.assertIsNone(board["lines"][1]["fit_speed"])
+        self.assertNotIn("summary", board)
 
     def test_the_inspector_follows_the_focus_and_picks_drive_the_line_actions(self):
         created = self.board_session()

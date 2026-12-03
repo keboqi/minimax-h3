@@ -650,73 +650,50 @@ def _link_or_copy(source: Path, target: Path) -> Path:
     return target
 
 
+def _language_options(session, target, style):
+    if target == SAME_LANGUAGE:
+        return {"language": spoken_language(session), "style": rewrite_style_text(style)}
+    return {"target_language": target, "source_language": session.data.get("source_language", ""),
+            "style": style_text(style)}
+
+
 def _translate(session: sessions.Session, indices: list[int], request, *, runtime, free_gpu,
                hf_token=None) -> Iterator[str]:
     lines = session.segments
     texts = [lines[i]["source"] for i in indices]
     target = session.data.get("target_language") or request.target_language
-    if target == SAME_LANGUAGE:
-        yield from _rewrite(session, indices, request, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
-        return
+    rewrite = target == SAME_LANGUAGE
+    options = _language_options(session, target, request.style)
     if request.translator == TRANSLATOR_GEMINI:
-        # Each line's time on screen, so Gemini can word its translation to fit it.
+        generate = gemini.rewrite if rewrite else gemini.translate
+        action = "Rewriting" if rewrite else "Translating"
         seconds = [lines[i]["end"] - lines[i]["start"] for i in indices]
         translated = []
         for first in range(0, len(texts), GEMINI_TRANSLATE_BATCH):
             batch = texts[first:first + GEMINI_TRANSLATE_BATCH]
             translated += yield from blocking(
-                f"Translating lines {first + 1}-{first + len(batch)} of {len(texts)} with Gemini",
-                lambda _report, batch=batch, first=first: gemini.translate(
-                    batch, model=request.gemini_model, api_key=request.api_key, target_language=target,
-                    source_language=session.data.get("source_language", ""), notes=request.notes,
-                    seconds=seconds[first:first + len(batch)], style=style_text(request.style),
-                    shorten=request.shorten_lines, readings=request.readings))
+                f"{action} lines {first + 1}-{first + len(batch)} of {len(texts)} with Gemini",
+                lambda _report, batch=batch, first=first: generate(
+                    batch, model=request.gemini_model, api_key=request.api_key, notes=request.notes,
+                    seconds=seconds[first:first + len(batch)], shorten=request.shorten_lines,
+                    readings=request.readings, **options))
     else:
-        # Hy-MT translates one line at a time; the lines before it give it the conversation so far.
-        contexts = ["\n".join(s["source"] for s in lines[max(0, i - CONTEXT_LINES):i] if s["source"])
-                    if request.translation_context else ""
-                    for i in indices]
-        reply = yield from blocking(
-            f"Translating {len(texts)} line(s) into {target} with Hy-MT",
-            lambda report: tools.run("translate", {"texts": texts, "contexts": contexts, "target_language": target,
-                                                   "notes": request.notes, "style": style_text(request.style)},
-                                     runtime, free_gpu=free_gpu, hf_token=hf_token, report=report))
+        contexts = [""] * len(texts)
+        if rewrite:
+            language = options["language"] or "the same language"
+            status = f"Rewriting {len(texts)} line(s) with Hy-MT (experimental)"
+        else:
+            language = target
+            status = f"Translating {len(texts)} line(s) into {target} with Hy-MT"
+            if request.translation_context:
+                contexts = ["\n".join(s["source"] for s in lines[max(0, i - CONTEXT_LINES):i] if s["source"])
+                            for i in indices]
+        reply = yield from blocking(status, lambda report: tools.run(
+            "translate", {"texts": texts, "contexts": contexts, "target_language": language,
+                          "notes": request.notes, "style": options["style"]},
+            runtime, free_gpu=free_gpu, hf_token=hf_token, report=report))
         translated = reply["texts"]
-    # The editor may have saved lines meanwhile: apply each translation to the line that still
-    # has the same start, speaker and original text, on top of the latest saved lines.
-    _save_translations(session, {_translation_key(i, lines[i]): text
-                                 for i, text in zip(indices, translated)}, target)
-
-
-def _rewrite(session: sessions.Session, indices: list[int], request, *, runtime, free_gpu,
-             hf_token=None) -> Iterator[str]:
-    """Retell the lines in their own language for ``request.style``; changed lines are voiced."""
-    lines = session.segments
-    texts = [lines[i]["source"] for i in indices]
-    language = spoken_language(session)
-    style = rewrite_style_text(request.style)
-    if request.translator == TRANSLATOR_GEMINI:
-        seconds = [lines[i]["end"] - lines[i]["start"] for i in indices]
-        rewritten = []
-        for first in range(0, len(texts), GEMINI_TRANSLATE_BATCH):
-            batch = texts[first:first + GEMINI_TRANSLATE_BATCH]
-            rewritten += yield from blocking(
-                f"Rewriting lines {first + 1}-{first + len(batch)} of {len(texts)} with Gemini",
-                lambda _report, batch=batch, first=first: gemini.rewrite(
-                    batch, model=request.gemini_model, api_key=request.api_key, language=language,
-                    notes=request.notes, seconds=seconds[first:first + len(batch)], style=style,
-                    shorten=request.shorten_lines, readings=request.readings))
-    else:
-        # Experimental: Hy-MT is a translator, asked here to translate into the same language in the style.
-        reply = yield from blocking(
-            f"Rewriting {len(texts)} line(s) with Hy-MT (experimental)",
-            lambda report: tools.run("translate", {"texts": texts, "contexts": [""] * len(texts),
-                                                   "target_language": language or "the same language",
-                                                   "notes": request.notes, "style": style},
-                                     runtime, free_gpu=free_gpu, hf_token=hf_token, report=report))
-        rewritten = reply["texts"]
-    _save_translations(session, {_translation_key(i, lines[i]): text for i, text in zip(indices, rewritten)},
-                       SAME_LANGUAGE)
+    _save_translations(session, {_translation_key(i, lines[i]): text for i, text in zip(indices, translated)}, target)
 
 
 def _same_language_lines(session: sessions.Session, request, *, runtime, free_gpu,
@@ -724,15 +701,19 @@ def _same_language_lines(session: sessions.Session, request, *, runtime, free_gp
     """Fill each line's new text: a copy of what was said, or a rewrite."""
     indices = [i for i, s in enumerate(session.segments) if s["source"]]
     if request.rewrite and (request.translator == TRANSLATOR_GEMINI or not request.cloud_only):
-        yield from _rewrite(session, indices, request, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
+        yield from _translate(session, indices, request, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
     else:
         # Workshop has no Hy-MT: there the lines start as said, to rewrite in Studio or by hand.
         yield "Copying the lines as said"
         _copy_lines(session, indices)
 
 
+def _source_identity(line: dict) -> tuple:
+    return line["start"], line["speaker"], line["source"]
+
+
 def _translation_key(index: int, line: dict) -> tuple:
-    return index, line["start"], line["speaker"], line["source"]
+    return (index, *_source_identity(line))
 
 
 def _save_translations(session: sessions.Session, results: dict, target: str) -> int:
@@ -742,21 +723,14 @@ def _save_translations(session: sessions.Session, results: dict, target: str) ->
     def apply(latest: sessions.Session) -> None:
         nonlocal applied
         updated = latest.segments
-        used = set()
-        for (index, start, speaker, source), text in results.items():
-            matches = [i for i, line in enumerate(updated)
-                       if i not in used and (line["start"], line["speaker"], line["source"])
-                       == (start, speaker, source)]
-            chosen = index if index in matches else matches[0] if len(matches) == 1 else None
-            if chosen is not None:
-                if updated[chosen]["translation"] != text:
-                    for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
-                        updated[chosen].pop(enhanced_key, None)
-                updated[chosen]["translation"] = text
-                if target == SAME_LANGUAGE:
-                    updated[chosen]["dub"] = bool(text.strip()) and not unchanged(updated[chosen])
-                used.add(chosen)
-                applied += 1
+        for line, text in segment_tools.matching_updates(updated, results, _source_identity):
+            if line["translation"] != text:
+                for enhanced_key in ("drama3_text", "breeze_text", "breeze_instructions"):
+                    line.pop(enhanced_key, None)
+            line["translation"] = text
+            if target == SAME_LANGUAGE:
+                line["dub"] = bool(text.strip()) and not unchanged(line)
+            applied += 1
         latest.segments = updated
         latest.data["target_language"] = target
 
@@ -780,14 +754,9 @@ def translation_request(session: sessions.Session, indices: list[int] | None, ta
         raise H3Error("Choose the language to dub into.")
     texts = [lines[i]["source"] for i in chosen]
     seconds = [lines[i]["end"] - lines[i]["start"] for i in chosen]
-    if target == SAME_LANGUAGE:
-        prompt = gemini.rewrite_prompt(texts, language=spoken_language(session), notes=str(notes or ""),
-                                       seconds=seconds, style=rewrite_style_text(style), shorten=shorten,
-                                       readings=readings)
-    else:
-        prompt = gemini.translation_prompt(
-            texts, target_language=target, source_language=session.data.get("source_language", ""),
-            notes=str(notes or ""), seconds=seconds, style=style_text(style), shorten=shorten, readings=readings)
+    build_prompt = gemini.rewrite_prompt if target == SAME_LANGUAGE else gemini.translation_prompt
+    prompt = build_prompt(texts, notes=str(notes or ""), seconds=seconds, shorten=shorten, readings=readings,
+                          **_language_options(session, target, style))
     return prompt, {"session": session.id, "target": target,
                     "lines": [list(_translation_key(i, lines[i])) for i in chosen]}
 
@@ -1134,31 +1103,35 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     serving = getattr(speaker, "settings" if is_breeze else "global_settings", None)
     from .enhance import breeze_line_for_segment, clean_drama3_text
 
-    breeze_lines = {}
-    drama3_lines: dict[int, str] = {}
+    lang_hint = dub_language(session) if is_breeze else ""
     if is_breeze:
-        lang_hint = dub_language(session)
         sampling.update(temperature=min(1.5, temperature), top_k=top_k or 50)
-        breeze_lines = {line.index: breeze_line_for_segment(line.segment, language_hint=lang_hint)
-                        for line in planned}
-    else:
-        for line in planned:
-            raw_d3 = str(line.segment.get("drama3_text") or "").strip()
-            cleaned_d3 = clean_drama3_text(raw_d3, plain_fallback=line.segment["translation"]) if raw_d3 else ""
-            drama3_lines[line.index] = cleaned_d3 or line.segment["translation"]
     store = take_store.takes_root(runtime)
     forced = set(request.regenerate)
     previous_problems = take_problems(session)
     occurrences: dict[str, int] = {}
     staged: dict[Path, Path] = {}
+    pending = []
+    speech_inputs = []
+    instructions = {}
     for line in planned:
-        staged.setdefault(line.reference, speaker.reference(line.reference))
-        adapted = breeze_lines.get(line.index)
-        text = adapted.text if adapted else drama3_lines[line.index]
-        line_sampling = {**sampling, "instructions": adapted.instructions} if adapted else sampling
+        if line.reference not in staged:
+            staged[line.reference] = speaker.reference(line.reference)
+        reference = staged[line.reference]
+        line_sampling = sampling
+        if is_breeze:
+            adapted = breeze_line_for_segment(line.segment, language_hint=lang_hint)
+            text = adapted.text
+            instructions[line.index] = adapted.instructions
+            line_sampling = {**sampling, "instructions": adapted.instructions}
+        else:
+            plain = line.segment["translation"]
+            tagged = str(line.segment.get("drama3_text") or "").strip()
+            text = (clean_drama3_text(tagged, plain_fallback=plain) or plain) if tagged else plain
+        budget = speaker.budget(text)
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
-                                      reference=staged[line.reference].stem, transcript=line.transcript,
-                                      sampling=line_sampling, max_new_tokens=speaker.budget(text),
+                                      reference=reference.stem, transcript=line.transcript,
+                                      sampling=line_sampling, max_new_tokens=budget,
                                       engine=getattr(speaker, "take_engine_id", None))
         occurrence = occurrences.get(content, 0)
         occurrences[content] = occurrence + 1
@@ -1169,12 +1142,14 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         if saved is not None:
             try:
                 check = audio.check_take(saved[0], saved[1], expected_seconds(text),
-                                         max_seconds=speaker.budget(text) / FRAMES_PER_SECOND)
+                                         max_seconds=budget / FRAMES_PER_SECOND)
                 if check.ok:
                     line.take = _resample(audio.tidy_take(*saved), saved[1], RATE)
             except ValueError:
                 pass
-    pending = [line for line in planned if line.take is None]
+        if line.take is None:
+            pending.append(line)
+            speech_inputs.append((line.index if is_breeze else line, text, reference, line.transcript))
     reused = len(planned) - len(pending)
     if not pending:
         _record_line_take_keys(session, planned)
@@ -1188,19 +1163,13 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     started, done = time.monotonic(), 0
     outcomes: dict[int, tuple[dict, str]] = {}
     pending_by_index = {line.index: line for line in pending}
-    if breeze_lines:
-        lines = [(line.index, breeze_lines[line.index].text, staged[line.reference], line.transcript)
-                 for line in pending]
-        speaker_options = {"line_instructions": {idx: adapted.instructions for idx, adapted in breeze_lines.items()}}
-    else:
-        lines = [(line, drama3_lines[line.index], staged[line.reference], line.transcript) for line in pending]
-        speaker_options = {}
+    speaker_options = {"line_instructions": instructions} if is_breeze else {}
     try:
-        with closing(speaker.speak(lines, sampling=sampling, parallel=request.parallel,
+        with closing(speaker.speak(speech_inputs, sampling=sampling, parallel=request.parallel,
                                    thread_prefix="dub-sglang", keep_going=True, **speaker_options)) as batches:
             for batch in batches:
                 for spoken in batch:
-                    line = pending_by_index[spoken.key] if breeze_lines else spoken.key
+                    line = pending_by_index[spoken.key] if is_breeze else spoken.key
                     problem = spoken.problem
                     if spoken.no_audio:
                         problem = KEPT_ORIGINAL
