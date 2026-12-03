@@ -81,9 +81,18 @@ class ModalWorkshopDeployTests(unittest.TestCase):
         from h3_workshop_requirements import WORKSHOP_MINIMAL_REQUIREMENTS
 
         joined = " ".join(WORKSHOP_MINIMAL_REQUIREMENTS).lower()
-        for excluded in ("playwright", "yt-dlp", "deno", "openai", "json-repair"):
+        for excluded in ("playwright", "yt-dlp", "deno"):
             self.assertNotIn(excluded, joined)
-        for required in ("gradio==", "huggingface-hub", "requests", "websocket-client", "aiohttp", "wsproto=="):
+        for required in (
+            "gradio==",
+            "huggingface-hub",
+            "requests",
+            "json-repair",
+            "openai",
+            "websocket-client",
+            "aiohttp",
+            "wsproto==",
+        ):
             self.assertIn(required, joined)
 
     def test_mounts_are_runtime_only_and_deduplicated(self):
