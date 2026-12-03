@@ -32,6 +32,7 @@ MAX_REFERENCE_IMAGES, MAX_REFERENCE_VIDEOS, MAX_REFERENCE_AUDIOS = 9, 3, 3
 # scene's voices in either mode: Reference media audio, or the FL2VA voices of a frames scene.
 MEDIA_FIELDS = ("first_image", "last_image", "ref_images", "ref_videos", "ref_audios")
 DONE, OUTDATED, DRAFT = "done", "outdated", "draft"
+READY, WAITING, BLOCKED, NEEDS_INPUT = "ready", "waiting", "blocked", "needs_input"
 STATE_NAMES = {DONE: "Done", OUTDATED: "Out of date", DRAFT: "Not generated"}
 # A scene that is a video from Media rather than a generated clip. Scenes without ``kind`` are generated.
 MEDIA = "media"
@@ -365,19 +366,19 @@ def runs_as(board: dict[str, Any], index: int) -> str:
 
 def picture_tags(board: dict[str, Any], scene: dict[str, Any]) -> list[str]:
     """Which ``<Picture n>`` each cast member and scene image becomes, in order."""
-    names = [name for name in scene["cast"] if name in {member["name"] for member in board["cast"]}][:MAX_CAST]
-    tags = [f"{name} = <Picture {number}>" for number, name in enumerate(names, 1)]
-    tags += [f"image {number} = <Picture {len(names) + number}>"
+    members = selected_cast(board, scene)
+    tags = [f"{name} = <Picture {number}>" for number, (name, _) in enumerate(members, 1)]
+    tags += [f"image {number} = <Picture {len(members) + number}>"
              for number in range(1, len(scene_media(scene)["ref_images"]) + 1)]
     return tags
 
 
 def cast_count(board: dict[str, Any], scene: dict[str, Any]) -> int:
-    names = {member["name"] for member in board["cast"]}
-    return len([name for name in scene["cast"] if name in names][:MAX_CAST])
+    return len(selected_cast(board, scene))
 
 
-def scene_issues(board: dict[str, Any], index: int, states: list[str] | None = None) -> list[str]:
+def scene_issues(board: dict[str, Any], index: int, states: list[str] | None = None, *,
+                 include_waiting: bool = True) -> list[str]:
     """What the scene still needs before it can be generated, in plain words.
 
     A continuing scene opens on the previous take, so its first frame is never
@@ -403,6 +404,8 @@ def scene_issues(board: dict[str, Any], index: int, states: list[str] | None = N
         if not pictures and not media["ref_videos"] and not media["ref_audios"]:
             issues.append("Pick at least one reference")
     if flow and (states if states is not None else scene_states(board))[index - 1] != DONE:
+        if not include_waiting:
+            return issues
         if is_media(board["scenes"][index - 1]):
             issues.append(f"Prepare scene {index} first: this scene continues its video")
         else:
@@ -446,20 +449,28 @@ def is_waiting(issue: str) -> bool:
 
 def own_issues(board: dict[str, Any], index: int, states: list[str] | None = None) -> list[str]:
     """What the scene itself still needs, leaving out waiting for the scene it continues from."""
-    return [issue for issue in scene_issues(board, index, states) if not is_waiting(issue)]
+    return scene_issues(board, index, states, include_waiting=False)
+
+
+def scene_readiness(board: dict[str, Any]) -> list[str]:
+    """Scheduling status in scene order. Waiting scenes can run later in this batch."""
+    states = scene_states(board)
+    readiness = []
+    for index, state in enumerate(states):
+        if state == DONE:
+            status = DONE
+        elif own_issues(board, index, states):
+            status = NEEDS_INPUT
+        elif flows_from_previous(board, index) and states[index - 1] != DONE:
+            status = BLOCKED if readiness[-1] in (NEEDS_INPUT, BLOCKED) else WAITING
+        else:
+            status = READY
+        readiness.append(status)
+    return readiness
 
 
 def runnable_scenes(board: dict[str, Any]) -> list[int]:
-    """Pending scenes a run can make: ready themselves, and not continuing from a scene that needs input."""
-    states = scene_states(board)
-    runnable: list[int] = []
-    for index, state in enumerate(states):
-        if state == DONE or own_issues(board, index, states):
-            continue
-        if flows_from_previous(board, index) and states[index - 1] != DONE and index - 1 not in runnable:
-            continue
-        runnable.append(index)
-    return runnable
+    return [index for index, status in enumerate(scene_readiness(board)) if status in (READY, WAITING)]
 
 
 def check_scene(board: dict[str, Any], index: int) -> None:

@@ -59,7 +59,11 @@
       const response = await fetch(`${apiBase}${path}`, options);
       let data = null;
       try { data = await response.json(); } catch { /* A proxy's error page has no JSON. */ }
-      if (!response.ok) throw new Error(data?.error || data?.detail || `The server answered ${response.status}.`);
+      if (!response.ok) {
+        const error = new Error(data?.error || data?.detail || `The server answered ${response.status}.`);
+        error.status = response.status;
+        throw error;
+      }
       return data;
     };
     const post = (path, body, extra) => request("POST", path, body, extra);

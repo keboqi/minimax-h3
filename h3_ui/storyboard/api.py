@@ -51,6 +51,33 @@ def _unknown(keys, allowed, where):
         raise H3Error(f"Unknown {where} field(s): {', '.join(extra)}.")
 
 
+def _media_plan(item):
+    planned = {"kind": sb.MEDIA}
+    for field in ("video_in", "video_out"):
+        if field in item:
+            planned[field] = None if item[field] is None else float(item[field])
+    if "fit" in item:
+        planned["fit"] = str(item["fit"])
+    return planned
+
+
+def _generated_plan(item, number, names):
+    prompt = str(item.get("prompt") or "").strip()
+    missing = sorted(set(item.get("cast") or []) - names)
+    if missing:
+        raise H3Error(f"Scene {number} casts {', '.join(missing)}, who is not in the cast.")
+    seconds = item.get("seconds", 5)
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != int(seconds):
+        raise H3Error(f"Scene {number}: a scene is {sb.SCENE_SECONDS[0]} to {sb.SCENE_SECONDS[-1]} "
+                      "whole seconds long.")
+    planned = {"prompt": prompt, "seconds": int(seconds), "link": item.get("link", sb.FLOW),
+               "mode": item.get("mode", sb.TEXT), "cast": list(item.get("cast") or ())}
+    for field in ("overlap", "seed", "takes_per_run"):
+        if item.get(field) is not None:
+            planned[field] = int(item[field])
+    return planned
+
+
 class StoryboardApiHandlers:
     """Import or update a storyboard, list storyboards and read one's scene states."""
 
@@ -73,6 +100,10 @@ class StoryboardApiHandlers:
     def _import(self, owner, spec, files):
         data = _spec(spec)
         profile = self._profile(data.get("settings") or {})
+        storyboard_id, changes = self._create_from_plan(owner, data, files, profile)
+        return {**self._details(owner, storyboard_id), "changes": changes}
+
+    def _create_from_plan(self, owner, data, files, profile):
         cast, scenes = self._plan(data, files, ())
         storyboard_id = self.service.create(owner, str(data.get("name") or ""), profile)
         try:
@@ -81,7 +112,7 @@ class StoryboardApiHandlers:
             # Nothing half-imported is left behind.
             self.service.delete(owner, storyboard_id)
             raise
-        return {**self._details(owner, storyboard_id), "changes": changes}
+        return storyboard_id, changes
 
     def _update(self, owner, storyboard_id, spec, files):
         data = _spec(spec)
@@ -130,50 +161,28 @@ class StoryboardApiHandlers:
                 keys.add(key)
             kind = item.get("kind")
             if kind == sb.MEDIA:
-                planned: dict[str, Any] = {"kind": sb.MEDIA}
-                if item.get("title"):
-                    planned["title"] = str(item["title"])[:120]
-                for field in ("video_in", "video_out"):
-                    if field in item:
-                        planned[field] = None if item[field] is None else float(item[field])
-                if "fit" in item:
-                    planned["fit"] = str(item["fit"])
-                try:
-                    sb.model.validate_scene({**sb.new_media_scene(), **planned})
-                except ValueError as exc:
-                    raise H3Error(f"Scene {number}: {exc}") from exc
-                if key is not None:
-                    planned["key"] = key
-                planned["media"] = {"video": upload(item["video"])} if item.get("video") else {}
-                scenes.append(planned)
-                continue
-            if kind is not None and kind != "generated":
+                planned = _media_plan(item)
+                defaults = sb.new_media_scene()
+                media_fields = ("video",)
+            elif kind in (None, "generated"):
+                planned = _generated_plan(item, number, names)
+                defaults = sb.new_scene()
+                media_fields = sb.MEDIA_FIELDS
+            else:
                 raise H3Error(f"Scene {number}: unknown scene kind {kind!r}.")
-            prompt = str(item.get("prompt") or "").strip()
-            missing = sorted(set(item.get("cast") or []) - names)
-            if missing:
-                raise H3Error(f"Scene {number} casts {', '.join(missing)}, who is not in the cast.")
-            seconds = item.get("seconds", 5)
-            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != int(seconds):
-                raise H3Error(f"Scene {number}: a scene is {sb.SCENE_SECONDS[0]} to {sb.SCENE_SECONDS[-1]} "
-                              "whole seconds long.")
-            planned = {"prompt": prompt, "seconds": int(seconds), "link": item.get("link", sb.FLOW),
-                       "mode": item.get("mode", sb.TEXT), "cast": list(item.get("cast") or ())}
             if item.get("title"):
                 planned["title"] = str(item["title"])[:120]
-            for field in ("overlap", "seed", "takes_per_run"):
-                if item.get(field) is not None:
-                    planned[field] = int(item[field])
-            try:
-                sb.model.validate_scene({**sb.new_scene(), **planned})
-            except ValueError as exc:
-                raise H3Error(f"Scene {number}: {exc}") from exc
             if key is not None:
                 planned["key"] = key
-            # Frames are one file; reference fields are lists of files.
-            planned["media"] = {field: ([upload(name) for name in item[field]] if isinstance(item[field], list)
-                                        else upload(item[field]))
-                                for field in sb.MEDIA_FIELDS if item.get(field)}
+            try:
+                sb.model.validate_scene({**defaults, **planned})
+            except ValueError as exc:
+                raise H3Error(f"Scene {number}: {exc}") from exc
+            planned["media"] = {
+                field: ([upload(name) for name in item[field]] if field != "video" and isinstance(item[field], list)
+                        else upload(item[field]))
+                for field in media_fields if item.get(field)
+            }
             scenes.append(planned)
         return cast, scenes
 
@@ -197,7 +206,7 @@ class StoryboardApiHandlers:
             "id": scene["id"], "key": scene.get("key"), "number": index + 1, "title": scene["title"],
             "seconds": round(sb.new_seconds(board, index), 3) if sb.is_media(scene) else int(scene["seconds"]),
             "kind": sb.MEDIA if sb.is_media(scene) else "generated", "link": scene["link"] if index else None, "runs_as": sb.runs_as(board, index),
-            "cast": list(scene["cast"]), "state": states[index], "issues": sb.scene_issues(board, index),
+            "cast": list(scene["cast"]), "state": states[index], "issues": sb.scene_issues(board, index, states),
             "takes": len(scene["takes"]),
         } for index, scene in enumerate(board["scenes"])]
         return {"id": storyboard_id, "name": board["name"], "settings": sb.profile_summary(board["profile"]),

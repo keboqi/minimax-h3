@@ -1119,12 +1119,11 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                 board = handlers.service.load(owner, row["id"])
             except (H3Error, ValueError, KeyError):
                 continue
-            states = sb.scene_states(board)
-            pending = sb.pending_scenes(board)
-            blocked = [index + 1 for index in pending if sb.own_issues(board, index, states)]
-            boards.append({"id": row["id"], "name": row["name"], "scenes": len(states),
-                           "pending": len(pending), "runnable": len(sb.runnable_scenes(board)),
-                           "needs_input": blocked})
+            readiness = sb.model.scene_readiness(board)
+            boards.append({"id": row["id"], "name": row["name"], "scenes": len(readiness),
+                           "pending": len(readiness) - readiness.count(sb.DONE),
+                           "runnable": readiness.count(sb.model.READY) + readiness.count(sb.model.WAITING),
+                           "needs_input": [i for i, status in enumerate(readiness, 1) if status == sb.model.NEEDS_INPUT]})
         return {"auto": auto_payload(owner), "boards": boards}
 
     @app.post(f"{api}/auto", include_in_schema=False)

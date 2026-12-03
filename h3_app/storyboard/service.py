@@ -382,6 +382,27 @@ class StoryboardService:
             board["profile"] = {**board["profile"], "width": width, "height": height}
         return self.change(owner, storyboard_id, edit)[0]
 
+    def _conform_take(self, cleanup, storyboard_id, scene_id, take_id, source, *,
+                      start, end, fit, width, height, has_audio):
+        """Prepare the video and continuation tail. The caller keeps the files after saving."""
+        prefix = self.output_path(self.take_prefix(storyboard_id, scene_id, take_id))
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        video = prefix.with_name(prefix.name + ".mp4")
+        tail = prefix.with_name(prefix.name + "_tail.mp4")
+        for path in (video, tail):
+            cleanup.callback(path.unlink, missing_ok=True)
+        clip.conform(source, video, start=start, end=end, fit=fit, width=width, height=height, has_audio=has_audio)
+        frames = clip.video_frame_total(video)
+        if frames < 1:
+            raise H3Error("Couldn't read any video frames from this clip.")
+        tail_path = clip.cut_tail(video, tail, frames=frames) if frames >= model.TAIL_FRAMES else None
+        meta = _bt709_video_meta(video, frames=frames, width=width, height=height)
+        return {
+            "id": take_id, "scene": scene_id, "video": str(video), "frames": frames,
+            "latent": None, "stage_latent": None, "tail": str(tail_path) if tail_path else None,
+            "job_id": None, **({"video_meta": meta} if meta else {}),
+        }
+
     def prepare_media_scene(self, owner, storyboard_id, scene_id):
         """Fit a Media scene's clip to the canvas and cut its tail; the result is the scene's take."""
         board = self.load(owner, storyboard_id)
@@ -394,47 +415,27 @@ class StoryboardService:
         start, end = model.video_range(scene)
         width, height = model.canvas(board["profile"])
         take_id = model.new_id()
-        prefix = self.output_path(self.take_prefix(storyboard_id, scene["id"], take_id))
-        prefix.parent.mkdir(parents=True, exist_ok=True)
-        video = prefix.with_name(prefix.name + ".mp4")
-        tail = prefix.with_name(prefix.name + "_tail.mp4")
-        try:
-            clip.conform(scene["video"], video, start=start, end=end, fit=scene.get("fit", model.RESIZE),
-                         width=width, height=height, has_audio=bool((scene.get("video_info") or {}).get("audio")))
-            actual_frames = clip.video_frame_total(video)
-            if actual_frames < 1:
-                raise H3Error("Couldn't read any video frames from this clip.")
-            tail_path = str(clip.cut_tail(video, tail, frames=actual_frames)) if actual_frames >= model.TAIL_FRAMES else None
-        except Exception:
-            video.unlink(missing_ok=True)
-            tail.unlink(missing_ok=True)
-            raise
-
-        video_meta = _bt709_video_meta(video, frames=actual_frames, width=width, height=height)
 
         def edit(current):
             target = current["scenes"][self.scene_index(current, scene_id)]
             current["takes"][take_id] = {
-                "id": take_id, "scene": scene_id, "created": time.time(), "video": str(video),
-                "latent": None, "stage_latent": None, "tail": tail_path, "prefix_frames": 0, "seed": 0,
-                "job_id": None, "inputs": inputs, "frames": actual_frames,
-                **({"video_meta": video_meta} if video_meta else {}),
+                **take, "created": time.time(), "prefix_frames": 0, "seed": 0, "inputs": inputs,
             }
             # A Media scene keeps one take: the clip as it is prepared now.
             replaced = [item for item in target["takes"] if item != take_id]
             target["takes"] = [take_id]
             target["in_use"] = take_id
-            kept = {item for version in current.get("versions", ()) for saved in version.get("scenes", ())
-                    for item in (*saved.get("takes", ()), saved.get("in_use")) if item}
+            kept = self._referenced_take_ids(current)
             return [current["takes"].pop(item) for item in replaced if item not in kept and item in current["takes"]]
 
-        with self.lock:
-            board, dropped = self.change(owner, storyboard_id, edit)
-            if dropped:
-                candidates = set().union(*(take_files(take) for take in dropped))
-                used = self._used_take_files(candidates)
-                for take in dropped:
-                    self._unlink_take_files(take, used)
+        with ExitStack() as cleanup:
+            take = self._conform_take(cleanup, storyboard_id, scene_id, take_id, scene["video"],
+                                      start=start, end=end, fit=scene.get("fit", model.RESIZE), width=width,
+                                      height=height, has_audio=bool((scene.get("video_info") or {}).get("audio")))
+            with self.lock:
+                board, dropped = self.change(owner, storyboard_id, edit)
+                cleanup.pop_all()
+                self._collect_take_files(dropped)
         return board
 
     def set_mode(self, owner, storyboard_id, scene_id, mode):
@@ -515,11 +516,7 @@ class StoryboardService:
             ]
             self.save(owner, storyboard_id, board)
             self._collect_media(before - self._scene_files(board))
-            if dropped_takes:
-                candidates = set().union(*(take_files(take) for take in dropped_takes))
-                used = self._used_take_files(candidates)
-                for take in dropped_takes:
-                    self._unlink_take_files(take, used)
+            self._collect_take_files(dropped_takes)
             return board
 
     def sync(self, owner, storyboard_id, scenes, *, name=None, profile=None, cast=None) -> dict[str, Any]:
@@ -696,20 +693,11 @@ class StoryboardService:
             raise H3Error("This video is too short to use as a take.")
 
         take_id = model.new_id()
-        prefix = self.output_path(self.take_prefix(storyboard_id, scene_id, take_id))
-        prefix.parent.mkdir(parents=True, exist_ok=True)
-        video = prefix.with_name(prefix.name + ".mp4")
-        tail = prefix.with_name(prefix.name + "_tail.mp4")
-        try:
-            clip.conform(
-                source, video, start=0.0, end=info["seconds"], fit=fit,
-                width=width, height=height, has_audio=bool(info.get("audio")),
-            )
-            actual_frames = clip.video_frame_total(video)
-            if actual_frames < 1:
-                raise H3Error("Couldn't read any video frames from this clip.")
-            tail_path = str(clip.cut_tail(video, tail, frames=actual_frames)) if actual_frames >= model.TAIL_FRAMES else None
-            video_meta = _bt709_video_meta(video, frames=actual_frames, width=width, height=height)
+        with ExitStack() as cleanup:
+            take = self._conform_take(cleanup, storyboard_id, scene_id, take_id, source,
+                                      start=0.0, end=info["seconds"], fit=fit, width=width, height=height,
+                                      has_audio=bool(info.get("audio")))
+            actual_frames = take["frames"]
 
             def edit(current):
                 index = self.scene_index(current, scene_id)
@@ -726,14 +714,10 @@ class StoryboardService:
                     inherited = edit_prefix_frames
                 prefix_frames = inherited if flow and inherited > 0 and actual_frames > inherited else 0
                 current["takes"][take_id] = {
-                    "id": take_id, "scene": scene_id, "created": time.time(), "video": str(video),
-                    "latent": None, "stage_latent": None, "tail": tail_path,
-                    "prefix_frames": prefix_frames, "seed": None, "job_id": None, "inputs": inputs,
+                    **take, "created": time.time(), "prefix_frames": prefix_frames, "seed": None, "inputs": inputs,
                     "source": source_kind,
                     "source_name": Path(str(source_name or source)).name,
                     "duration": round(actual_frames / model.FPS, 3),
-                    "frames": actual_frames,
-                    **({"video_meta": video_meta} if video_meta else {}),
                 }
                 if edit_result_id:
                     current["takes"][take_id]["edit_result_id"] = edit_result_id
@@ -744,13 +728,8 @@ class StoryboardService:
                 return take_id
 
             saved, recorded_id = self.change(owner, storyboard_id, edit)
-        except Exception:
-            video.unlink(missing_ok=True)
-            tail.unlink(missing_ok=True)
-            raise
-        if recorded_id != take_id:
-            video.unlink(missing_ok=True)
-            tail.unlink(missing_ok=True)
+            if recorded_id == take_id:
+                cleanup.pop_all()
         return saved, recorded_id
 
     def set_take_overlap(self, owner, storyboard_id, scene_id, take_id, trim_overlap: bool) -> dict[str, Any]:
@@ -862,7 +841,7 @@ class StoryboardService:
             removed = None if in_version else board["takes"].pop(take_id, None)
             self.save(owner, storyboard_id, board)
             if removed is not None:
-                self._unlink_take_files(removed, self._used_take_files(take_files(removed)))
+                self._collect_take_files([removed])
             return board
 
     def _resolve_owner(self, owner: str | None, storyboard_id: str) -> str:
@@ -888,29 +867,19 @@ class StoryboardService:
             if isinstance(dropped, dict):
                 dropped_takes.append(dropped)
 
-        for scene in board.get("scenes") or ():
-            if not isinstance(scene, dict):
+        for snapshot in (board, *(board.get("versions") or ())):
+            if not isinstance(snapshot, dict):
                 continue
-            filtered = [tid for tid in (scene.get("takes") or ()) if str(tid) in in_use_ids]
-            if filtered != list(scene.get("takes") or ()):
-                scene["takes"] = filtered
-                changed = True
-            if scene.get("in_use") and str(scene["in_use"]) not in in_use_ids:
-                scene["in_use"] = None
-                changed = True
-
-        for version in board.get("versions") or ():
-            if not isinstance(version, dict):
-                continue
-            for vscene in version.get("scenes") or ():
-                if not isinstance(vscene, dict):
+            for scene in snapshot.get("scenes") or ():
+                if not isinstance(scene, dict):
                     continue
-                filtered = [tid for tid in (vscene.get("takes") or ()) if str(tid) in in_use_ids]
-                if filtered != list(vscene.get("takes") or ()):
-                    vscene["takes"] = filtered
+                previous = list(scene.get("takes") or ())
+                filtered = [tid for tid in previous if str(tid) in in_use_ids]
+                if filtered != previous:
+                    scene["takes"] = filtered
                     changed = True
-                if vscene.get("in_use") and str(vscene["in_use"]) not in in_use_ids:
-                    vscene["in_use"] = None
+                if scene.get("in_use") and str(scene["in_use"]) not in in_use_ids:
+                    scene["in_use"] = None
                     changed = True
 
         partial = board.get("_partial_takes")
@@ -1078,11 +1047,7 @@ class StoryboardService:
             ]
             self.save(owner, storyboard_id, board)
             self._collect_media(before - self._scene_files(board))
-            if dropped_takes:
-                candidates = set().union(*(take_files(take) for take in dropped_takes))
-                used = self._used_take_files(candidates)
-                for take in dropped_takes:
-                    self._unlink_take_files(take, used)
+            self._collect_take_files(dropped_takes)
             return board
 
     def restore_version(self, owner, storyboard_id, version_id) -> dict[str, Any]:
@@ -1144,55 +1109,36 @@ class StoryboardService:
             if isinstance(scene, dict) and scene.get("in_use")
         }
         seen_all: set[Path] = set()
-        seen_in_use: set[Path] = set()
-        take_bytes = 0
-        unused_take_bytes = 0
         media_bytes = 0
         cast_bytes = 0
 
-        def file_size(raw: str | Path, bucket: set[Path]) -> int:
+        def file_size(raw: str | Path) -> int:
             try:
                 p = Path(raw)
                 resolved = (p if p.is_absolute() else self.output_path(str(p))).resolve()
-                if resolved in bucket or not resolved.is_file() or resolved.is_symlink():
+                if resolved in seen_all or not resolved.is_file() or resolved.is_symlink():
                     return 0
-                bucket.add(resolved)
+                seen_all.add(resolved)
                 return int(resolved.stat().st_size)
             except (OSError, H3Error):
                 return 0
 
-        takes = board.get("takes") or {}
-        # Account for in-use takes first so shared files count as in-use rather than reclaimable.
-        for tid in in_use_ids:
-            take = takes.get(tid)
-            if not isinstance(take, dict):
-                continue
-            for val in take_files(take):
-                take_bytes += file_size(val, seen_in_use)
-                seen_all.update(seen_in_use)
-                for sidecar in (f"{val}.settings.json", str(review_path(val))):
-                    take_bytes += file_size(sidecar, seen_in_use)
-                    seen_all.update(seen_in_use)
+        def take_size(take):
+            return sum(file_size(path) for value in take_files(take)
+                       for path in (value, f"{value}.settings.json", review_path(value)))
 
-        unused_takes = 0
-        for tid, take in takes.items():
-            if str(tid) in in_use_ids or not isinstance(take, dict):
-                continue
-            unused_takes += 1
-            for val in take_files(take):
-                sz = file_size(val, seen_all)
-                take_bytes += sz
-                unused_take_bytes += sz
-                for sidecar in (f"{val}.settings.json", str(review_path(val))):
-                    sc_sz = file_size(sidecar, seen_all)
-                    take_bytes += sc_sz
-                    unused_take_bytes += sc_sz
+        takes = board.get("takes") or {}
+        # Count shared files against active takes before measuring reclaimable history.
+        active_bytes = sum(take_size(takes[tid]) for tid in in_use_ids if isinstance(takes.get(tid), dict))
+        unused = [take for tid, take in takes.items() if str(tid) not in in_use_ids and isinstance(take, dict)]
+        unused_take_bytes = sum(take_size(take) for take in unused)
+        take_bytes = active_bytes + unused_take_bytes
 
         for raw in self._scene_files(board):
-            media_bytes += file_size(raw, seen_all)
+            media_bytes += file_size(raw)
         for member in board.get("cast") or ():
             if isinstance(member, dict) and member.get("image"):
-                cast_bytes += file_size(member["image"], seen_all)
+                cast_bytes += file_size(member["image"])
 
         return {
             "total_bytes": take_bytes + media_bytes + cast_bytes,
@@ -1201,7 +1147,7 @@ class StoryboardService:
             "media_bytes": media_bytes,
             "cast_bytes": cast_bytes,
             "total_takes": len(takes),
-            "unused_takes": unused_takes,
+            "unused_takes": len(unused),
         }
 
     @staticmethod
@@ -1266,6 +1212,13 @@ class StoryboardService:
             for take in other["takes"].values():
                 used |= take_files(take)
         return used
+
+    def _collect_take_files(self, dropped):
+        """Reclaim files after saving, preserving references from other boards."""
+        if dropped:
+            used = self._used_take_files({path for take in dropped for path in take_files(take)})
+            for take in dropped:
+                self._unlink_take_files(take, used)
 
     def _unlink_take_files(self, take: dict[str, Any], used: set[str]) -> None:
         for value in take_files(take):

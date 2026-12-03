@@ -5,17 +5,7 @@
   const SAVE_DELAY_MS = 400;
   const SAVE_RETRY_MS = 3000;
   const POLL_MS = 1500;
-  const {$, h, visibleArea, createToast, openStudio, scoreTone, scoreLevel: commonScoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard} = globalThis.H3PageCommon;
-  const scoreLevel = commonScoreLevel || ((value) => {
-    if (value === null || value === undefined || value === "") return "";
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) return "";
-    if (numeric >= 85) return "strong";
-    if (numeric >= 70) return "good";
-    if (numeric >= 55) return "fair";
-    if (numeric >= 40) return "weak";
-    return "poor";
-  });
+  const {$, h, visibleArea, createToast, createClient, openStudio, scoreTone, scoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard} = globalThis.H3PageCommon;
   const {toast} = createToast();
   const chip = (label, pressed, onclick) =>
     h("button", {type: "button", className: "chip", "aria-pressed": String(pressed), onclick}, label);
@@ -58,22 +48,7 @@
   const boardUrl = (path = "") => `${API}/boards/${state.board.id}${path}`;
   const sceneUrl = (path = "") => boardUrl(`/scenes/${state.sceneId}${path}`);
 
-  const request = async (method, url, body, {form = false, keepalive = false} = {}) => {
-    const options = {method, credentials: "same-origin", keepalive};
-    if (form) options.body = body;
-    else if (body !== undefined) {
-      options.headers = {"Content-Type": "application/json"};
-      options.body = JSON.stringify(body);
-    }
-    const response = await fetch(url, options);
-    let data = null;
-    try { data = await response.json(); } catch { /* A proxy's error page has no JSON. */ }
-    if (!response.ok) {
-      throw Object.assign(new Error(data?.error || data?.detail || `The server answered ${response.status}.`),
-        {refused: response.status < 500});
-    }
-    return data;
-  };
+  const {request} = createClient("");
 
   // Any action on the server: a failure reports itself and leaves the page as it is.
   const act = async (work, done) => {
@@ -133,7 +108,7 @@
       if (!dirty.size) setSaveLabel("All changes saved");
     } catch (error) {
       sending.delete(url);
-      if (error.refused) {
+      if (error.status < 500) {
         setSaveLabel("Couldn't save");
         toast(error.message, true);
         if (state.board?.id === boardId) refreshBoard();
@@ -147,10 +122,15 @@
       saveTimer = setTimeout(flush, SAVE_RETRY_MS);
     }
   };
-  const flush = () => {
+  const flush = async () => {
     clearTimeout(saveTimer);
     for (const url of dirty.keys()) saves = saves.then(() => saveEdit(url));
-    return saves;
+    // Another flush may queue edits while an earlier request is in flight.
+    let batch;
+    do {
+      batch = saves;
+      await batch;
+    } while (saves !== batch);
   };
   // The page is closing, so what's waiting can't take its turn behind the request under way.
   const flushNow = () => {
@@ -515,7 +495,6 @@
   const usePreviousEndingFrame = async () => {
     const url = sceneUrl("/use-previous-frame");
     await flush();
-    await saves;
     const data = await act(
       () => request("POST", url),
       "Switched to Start fresh with the previous scene's ending frame as First frame.",
@@ -782,7 +761,6 @@
     if ($("strip-actions")) renderStripActions();
     try {
       await flush();
-      await saves;
       if (state.board?.id !== boardId) return;
       const data = await request("POST", url, {writer: writerSettings()});
       if (state.board?.id !== boardId) return;
@@ -1226,7 +1204,6 @@
     let data;
     try {
       await flush();
-      await saves;
       if (state.board?.id !== boardId) return;
       data = await act(work);
     } finally {
@@ -1277,7 +1254,6 @@
     renderTakes();
     try {
       await flush();
-      await saves;
       if (state.board?.id !== boardId || state.sceneId !== item.id) return;
       const data = await act(() => request("POST", `${API}/boards/${boardId}/scenes/${item.id}/takes/${take.id}/edit-in-h3`));
       if (data && state.board?.id === boardId && state.sceneId === item.id) {
@@ -1377,7 +1353,6 @@
   const toggleSceneLink = async (item) => {
     const url = `${API}/boards/${state.board.id}/scenes/${item.id}`;
     await flush();
-    await saves;
     const data = await act(() => request("PATCH", url, {link: item.flow ? "cut" : "flow"}));
     if (data) applyBoard(data, {keepInspector: item.id !== state.sceneId});
   };
@@ -1421,7 +1396,6 @@
   const executeSceneMove = async (fromId, offset) => {
     state.pendingMove = null;
     await flush();
-    await saves;
     const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${fromId}/move`, {offset}));
     if (data) applyBoard(data, {keepInspector: true});
   };
@@ -2057,7 +2031,6 @@
   const choose = async (fields) => {
     const url = sceneUrl();  // Taken first: the selection can move during the wait.
     await flush();
-    await saves;
     const data = await act(() => request("PATCH", url, fields));
     if (data) applyBoard(data);
   };
@@ -2289,7 +2262,6 @@
   const matchShape = async () => {
     const url = sceneUrl("/match-shape");
     await flush();
-    await saves;
     const data = await act(() => request("POST", url), "The storyboard now has this video's shape.");
     if (data) applyBoard(data);
   };
@@ -2391,7 +2363,6 @@
   const libraryVideo = async (source, scope = "global") => {
     const url = sceneUrl("/video");
     await flush();
-    await saves;
     const body = scope === "project" ? {source, scope} : {source};
     const data = await act(() => request("PUT", url, body), "Video added.");
     if (data) applyBoard(data);
@@ -2399,7 +2370,6 @@
   const startPrepare = async () => {
     const url = sceneUrl("/prepare");
     await flush();
-    await saves;
     const data = await act(() => request("POST", url));
     if (data) followRun(data.run, {started: true});
     renderTakes();
@@ -2453,7 +2423,6 @@
     const previousPrompt = currentScene.prompt;
     const url = sceneUrl("/enhance");
     await flush();
-    await saves;
     const data = await act(() => request("POST", url, {writer: writerSettings()}));
     control.disabled = false;
     if (!data) return;
@@ -2814,51 +2783,9 @@
     openLibrary((path, scope) => libraryMedia(url, path, scope), "image", `Add image to Scene ${item.number}`, {defaultSource: "global"});
   };
 
-  // Panels ----------------------------------------------------------------
-  const {
-    castPanel,
-    versionsPanel,
-    autoSummary,
-    autoPanel,
-    writerSettings,
-    subtitleLanguage,
-    translationOptions,
-    bindSubtitleControls,
-    writerForm,
-    settingsPanel,
-  } = globalThis.H3StoryboardPanels.createStoryboardPanels({
-    state, h, $, button, chip, toast, stored, act, request, boardUrl,
-    scenes: (...a) => scenes(...a),
-    scene: (...a) => scene(...a),
-    closePanel: (...a) => closePanel(...a),
-    applyBoard: (...a) => applyBoard(...a),
-    adoptBoard: (...a) => adoptBoard(...a),
-    flush: (...a) => flush(...a),
-    dirty,
-    openBoard: (...a) => openBoard(...a),
-    showStart: (...a) => showStart(...a),
-    pickFiles: (...a) => pickFiles(...a),
-    openLibrary: (...a) => openLibrary(...a),
-    collectProjectMedia: (...a) => collectProjectMedia(...a),
-    projectMediaForKind: (...a) => projectMediaForKind(...a),
-    browseGlobalMedia: (...a) => browseGlobalMedia(...a),
-    posterImg,
-    queueSave: (...a) => queueSave(...a),
-    renderPreview: (...a) => renderPreview(...a),
-    renderInspector: (...a) => renderInspector(...a),
-    translateScene: (...a) => translateScene(...a),
-    translateBoard: (...a) => translateBoard(...a),
-    syncSubtitleVisibility: (...a) => syncSubtitleVisibility(...a),
-    startAuto: (...a) => startAuto(...a),
-    stopAuto: (...a) => stopAuto(...a),
-    resumeAuto: (...a) => resumeAuto(...a),
-    loadStorage: (...a) => loadStorage(...a),
-  });
-
   // Long work -------------------------------------------------------------
   const startGeneration = async (body) => {
     await flush();
-    await saves;
     const data = await act(() => request("POST", boardUrl("/generate"), body));
     if (data) followRun(data.run, {started: true});
     renderStage();
@@ -2867,7 +2794,6 @@
   };
   const joinPreview = async () => {
     await flush();
-    await saves;
     const data = await act(() => request("POST", boardUrl("/join"), {
       include_outdated: state.includeOutdated,
       export: false,
@@ -2877,7 +2803,6 @@
   };
   const exportToMedia = async () => {
     await flush();
-    await saves;
     const hasSubtitles = subtitleTakes().length > 0;
     const data = await act(() => request("POST", boardUrl("/join"), {
       include_outdated: state.includeOutdated,
@@ -2978,7 +2903,6 @@
   };
   const startAuto = async (options = {}) => {
     await flush();
-    await saves;
     const ids = state.autoBoards.filter((board) => state.autoSelected.has(board.id)).map((board) => board.id);
     const data = await act(() => request("POST", `${API}/auto`, {ids, ...options}), "Auto render started.");
     if (!data) return;
@@ -2995,7 +2919,6 @@
   };
   const resumeAuto = async () => {
     await flush();
-    await saves;
     const data = await act(() => request("POST", `${API}/auto/resume`), "Resumed auto render.");
     if (!data) return;
     followAuto(data.auto, {render: true});
@@ -3243,7 +3166,6 @@
   };
   const openBoard = async (storyboardId, preferredScene) => {
     await flush();
-    await saves;
     const data = await act(() => request("GET", `${API}/boards/${storyboardId}`));
     if (data) showBoard(data, preferredScene);
   };
@@ -3324,5 +3246,17 @@
     }
     $("loading").hidden = true;
   };
+  const {
+    castPanel, versionsPanel, autoSummary, autoPanel, writerSettings,
+    subtitleLanguage, translationOptions, bindSubtitleControls, writerForm, settingsPanel,
+  } = globalThis.H3StoryboardPanels.createStoryboardPanels({
+    state, h, $, button, chip, toast, stored, act, request, boardUrl,
+    scenes, scene, closePanel, applyBoard, adoptBoard, flush, dirty,
+    openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
+    projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
+    renderPreview, renderInspector, translateScene, translateBoard,
+    syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
+  });
+
   start();
 })();

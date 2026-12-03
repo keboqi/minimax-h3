@@ -202,6 +202,15 @@ class StoryboardApiTests(unittest.TestCase):
         self.assertEqual([s["runs_as"] for s in details["scenes"]], ["Reference media", "Text to video"])
         self.assertEqual([s["link"] for s in details["scenes"]], [None, "flow"])
 
+        self.store.save_soundstage_project("Harbor Mystery", project)
+        owner = "api:client"
+        self.handlers.capture_settings(owner, {"width": 1280}, {})
+        board_id = self.handlers.create_from_soundstage(owner, "Harbor Mystery")
+        board = self.service.load(owner, board_id)
+        self.assertEqual(board["profile"]["width"], 1280)
+        self.assertEqual([member["name"] for member in board["cast"]], ["Mei"])
+        self.assertEqual([scene["key"] for scene in board["scenes"]], ["shot_01", "shot_02"])
+
     def test_scripted_api_supports_media_scenes(self):
         from tests.test_storyboard_media import make_video
 

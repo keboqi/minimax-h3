@@ -134,6 +134,19 @@ class MediaSceneServiceTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_failed_prepare_save_removes_only_the_unpublished_take_files(self):
+        source = make_video(self.root / "intro.mp4", width=320, height=192)
+        self.service.set_scene_video("a", self.storyboard_id, self.media_id, source)
+        board = self.service.prepare_media_scene("a", self.storyboard_id, self.media_id)
+        original = sb.active_take(board, board["scenes"][0])
+        directory = Path(original["video"]).parent
+        before = set(directory.iterdir())
+        with patch.object(self.service, "save", side_effect=OSError("save failed")):
+            with self.assertRaisesRegex(OSError, "save failed"):
+                self.service.prepare_media_scene("a", self.storyboard_id, self.media_id)
+        self.assertEqual(set(directory.iterdir()), before)
+        self.assertEqual(self.service.load("a", self.storyboard_id)["takes"], board["takes"])
+
     def test_continuation_rewrite_sends_trimmed_media_in_the_writers_supported_format(self):
         source = self.root / "three-colors.mp4"
         subprocess.run(

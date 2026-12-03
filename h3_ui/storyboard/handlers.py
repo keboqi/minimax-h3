@@ -171,7 +171,7 @@ class StoryboardHandlers(StoryboardApiHandlers):
 
     def create_from_soundstage(self, owner: str, project_name: str, *, usual_seconds: int = 8) -> str:
         """Create a Storyboard from a saved Soundstage project using its visual shot plan and cast."""
-        from h3_app.storyboard.bridge import storyboard_spec_from_soundstage
+        from h3_app.storyboard.bridge import soundstage_plan
 
         store = getattr(self.service, "store", None)
         if store is None or not hasattr(store, "soundstage_project"):
@@ -180,29 +180,11 @@ class StoryboardHandlers(StoryboardApiHandlers):
             project_data, _ = store.soundstage_project(str(project_name or "").strip())
         except ValueError as exc:
             raise H3Error(str(exc)) from exc
-        spec_with_meta = storyboard_spec_from_soundstage(
-            str(project_name).strip(),
-            project_data,
-            usual_seconds=int(usual_seconds),
-            for_import=True,
-            include_metadata=True,
-        )
-        if not spec_with_meta.get("scenes"):
+        spec, cast_files = soundstage_plan(str(project_name).strip(), project_data,
+                                          for_import=True, usual_seconds=int(usual_seconds))
+        if not spec["scenes"]:
             raise H3Error(f'Soundstage project "{project_name}" has no visual shots or script text to import.')
-        cast_files = spec_with_meta.pop("cast_files", [])
-        clean_spec = {
-            "name": spec_with_meta["name"],
-            "cast": [{"name": m["name"], "image": m["image"]} for m in spec_with_meta.get("cast", [])],
-            "scenes": [{k: v for k, v in s.items() if k != "mode_rationale"} for s in spec_with_meta["scenes"]],
-        }
-        profile = self._profile_for(owner)
-        cast, scenes = self._plan(clean_spec, cast_files, ())
-        storyboard_id = self.service.create(owner, clean_spec["name"], profile)
-        try:
-            self.service.sync(owner, storyboard_id, scenes, cast=cast)
-        except Exception:
-            self.service.delete(owner, storyboard_id)
-            raise
+        storyboard_id, _ = self._create_from_plan(owner, spec, cast_files, self._profile_for(owner))
         return storyboard_id
 
     def request_stop_after_current(self, storyboard_id: str) -> None:
@@ -681,14 +663,12 @@ class StoryboardHandlers(StoryboardApiHandlers):
         if not storyboard_id:
             raise H3Error("Create a storyboard first.")
         board = self.service.load(owner, storyboard_id)
-        yield from self._generate_pending(owner, storyboard_id, board, sb.pending_scenes(board))
+        yield from self._generate_pending(owner, storyboard_id, board, range(len(board["scenes"])))
 
     def _generate_pending(self, owner, storyboard_id, board, indices):
         started = monotonic()
-        queue, skipped = [], []
-        for index in indices:
-            own = sb.own_issues(board, index)
-            (skipped if own else queue).append(index if own else board["scenes"][index]["id"])
+        selected = [board["scenes"][index]["id"] for index in indices]
+        queue, skipped, _ = self._plan_queue(board, selected)
         if not queue:
             yield ("Nothing to generate. " + (f"Scene {', '.join(str(i + 1) for i in skipped)} still need input."
                                               if skipped else "All selected scenes are done.")), None
@@ -702,11 +682,11 @@ class StoryboardHandlers(StoryboardApiHandlers):
                 board = self.service.load(owner, storyboard_id)
                 # Scenes stay editable during a run: drop queued ones since deleted, made current,
                 # or left needing input, instead of failing the rest of the run on them.
-                if self._prune_queue(board, queue, skipped):
+                retained, newly_skipped, index = self._plan_queue(board, queue)
+                skipped.extend(newly_skipped)
+                if retained != queue:
+                    queue = retained
                     self.service.set_queue(owner, storyboard_id, queue)
-                    if not queue:
-                        break
-                index = sb.next_runnable(board, queue)
                 if index is None:
                     break
                 scene_id = board["scenes"][index]["id"]
@@ -730,29 +710,30 @@ class StoryboardHandlers(StoryboardApiHandlers):
         yield f"Generated the remaining scenes. Total generation time {clock(monotonic() - started)}.{waiting}", None
 
     @staticmethod
-    def _prune_queue(board, queue: list[str], skipped: list[int]) -> bool:
-        """Remove queued scenes a run can no longer make; True when the queue changed."""
-        states = sb.scene_states(board)
+    def _plan_queue(board, queue):
+        """Keep queue order across live edits and pick the first scene ready to run now."""
+        readiness = sb.model.scene_readiness(board)
         positions = {scene["id"]: index for index, scene in enumerate(board["scenes"])}
-        changed = False
-        for scene_id in list(queue):
+        retained, skipped = [], []
+        next_index = None
+        for scene_id in queue:
             index = positions.get(scene_id)
-            if index is None or states[index] == sb.DONE:
-                queue.remove(scene_id)
-                changed = True
-            elif sb.own_issues(board, index, states):
-                queue.remove(scene_id)
+            if index is None or readiness[index] == sb.DONE:
+                continue
+            if readiness[index] == sb.model.NEEDS_INPUT:
                 skipped.append(index)
-                changed = True
-        return changed
+                continue
+            retained.append(scene_id)
+            if next_index is None and readiness[index] == sb.model.READY:
+                next_index = index
+        return retained, skipped, next_index
 
     def switch_and_regenerate(self, storyboard_id, scene_id, take_id, request=None):
         """Use the chosen take, then regenerate the scenes that continue from it."""
         owner = require_owner(request)
         board = self.service.use_take(owner, storyboard_id, scene_id, take_id)
         index = self.service.scene_index(board, scene_id)
-        pending = set(sb.pending_scenes(board))
-        affected = [later for later in self.depends_on(board, index) if later in pending]
+        affected = self.depends_on(board, index)
         yield from self._generate_pending(owner, storyboard_id, board, affected)
 
     def run_job(self, action, storyboard_id, scene_id, selection, request=None):

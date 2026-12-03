@@ -8,6 +8,14 @@ const vm = require("node:vm");
 const commonSource = fs.readFileSync(path.join(__dirname, "../h3_ui/page_static/common.js"), "utf8");
 const source = ["posters.js", "panels.js", "app.js"].map((f) => fs.readFileSync(path.join(__dirname, "../h3_ui/storyboard/page", f), "utf8")).join("\n");
 
+function pageContext(options) {
+  const context = vm.createContext(options);
+  const overrides = context.H3PageCommon;
+  vm.runInContext(commonSource, context);
+  Object.assign(context.H3PageCommon, overrides);
+  return context;
+}
+
 for (const kind of ["picture", "video", "upload-take", "library-take"]) {
   test(`a delayed ${kind} upload leaves the newly opened storyboard selected`, async () => {
     let finishUpload;
@@ -73,7 +81,7 @@ function inspectorFixture(fetch) {
   const library = h("dialog", {});
   const edits = h("dialog", {});
   const $ = (id) => ({inspector, library, "h3-edits": edits}[id] || find(inspector, (node) => node?.id === id));
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {$, h, visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}})},
     document: {addEventListener() {}, querySelector: (selector) => selector === "#inspector textarea"
       ? find(inspector, (node) => node?.tag === "textarea") : null},
@@ -211,7 +219,7 @@ test("missing video posters fall back to a deduplicated client-side frame and hi
     "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel,
   };
   const createdVideos = [];
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -333,7 +341,7 @@ test("renderTakes offers upload and Media library take actions and renders manua
   const takeReview = h("div", {id: "take-review"});
   const takesPanel = h("div", {id: "takes-panel"});
   const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel};
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -400,7 +408,7 @@ test("settingsPanel renders the auto_score checkbox and saves changes to /score-
     return nodes[id];
   };
   const requests = [];
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $, h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -481,7 +489,7 @@ test("renderTakes shows pending pill, polls when another take is pending, and re
   const takesPanel = h("div", {id: "takes-panel"});
   const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel};
   const scheduled = [];
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -654,7 +662,7 @@ test("Review shows the radar and loads generation settings for the previewed tak
   const nodes = {"take-row": takeRow, "take-confirm": takeConfirm, "take-review": takeReview, "takes-panel": takesPanel, inspector};
   const settingsRequests = [];
   const settingsText = '{"seed": 9223372036854775807, "steps": 14}';
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -791,7 +799,7 @@ function stageStripFixture({fetch, gpu = false} = {}) {
   };
   const scheduled = [];
   const toasts = [];
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id], h,
       visibleArea: () => ({top: 0, bottom: 800}),
@@ -1106,7 +1114,7 @@ test("autoPanel renders Resume button, ETA, recovered/blocked badges, and export
   const nodes = {inspector: h("aside", {id: "inspector"}), topbar: h("header", {id: "topbar"})};
   const $ = (id) => nodes[id] || h("div", {id});
   const calls = [];
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $, h, visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
       scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
@@ -1172,7 +1180,7 @@ test("renderTakes exposes Fit selector and A/B compare, and renderStripActions o
     "show-translation": h("input"), "translate-scene": h("button"), "translate-board": h("button"),
     "export-translation": h("input"), "burn-subtitles": h("input"), "subtitle-status": h("p"),
   };
-  const context = vm.createContext({
+  const context = pageContext({
     H3PageCommon: {
       $: (id) => nodes[id] || h("div", {id}), h,
       visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
