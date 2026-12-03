@@ -12,10 +12,12 @@ from contextlib import contextmanager
 from copy import deepcopy
 from threading import Lock, RLock
 from typing import Any, Callable, Iterator
+from weakref import WeakValueDictionary
 
 from .controls import DRAMA3_VOICE_SLOTS, DRAMA3_SOUND_SLOTS
 
-_LOCKS: dict[str, RLock] = {}
+# Holders and waiters keep the same lock alive across a rename or deletion.
+_LOCKS = WeakValueDictionary()
 _GUARD = Lock()
 
 
@@ -25,10 +27,21 @@ def project_lock(name: str) -> RLock:
         return _LOCKS.setdefault(str(name), RLock())
 
 
-def drop_project_lock(name: str) -> None:
-    """Release cached lock entry for a deleted or renamed project."""
-    with _GUARD:
-        _LOCKS.pop(str(name), None)
+def slot_contents(data: dict) -> dict:
+    """Index fields and visibility by slot, including empty slots and older project fields."""
+    slots = {}
+    for kind, count, shown_key in (("voice", DRAMA3_VOICE_SLOTS, "shown_slots"),
+                                    ("sound", DRAMA3_SOUND_SLOTS, "shown_sound_slots")):
+        shown = int(data.get(shown_key) or 1)
+        for index in range(count):
+            slots[f"{kind}:{index}"] = (index < shown, {})
+    for field, value in data.items():
+        parts = field.split("_", 2)
+        if len(parts) == 3:
+            slot = slots.get(f"{parts[0]}:{parts[1]}")
+            if slot is not None:
+                slot[1][parts[2]] = value
+    return slots
 
 
 @contextmanager
@@ -39,19 +52,12 @@ def editing(store, name: str, *, reset_result=False) -> Iterator[dict]:
     """
     with project_lock(name):
         with store.edit_soundstage_project(name, reset_result=reset_result) as data:
-            before = deepcopy(data)
+            before = deepcopy(slot_contents(data))
             yield data
-            for kind, count, shown in (("voice", DRAMA3_VOICE_SLOTS, "shown_slots"),
-                                       ("sound", DRAMA3_SOUND_SLOTS, "shown_sound_slots")):
-                for slot in range(count):
-                    prefix = f"{kind}_{slot}_"
-                    old = {key: val for key, val in before.items() if key.startswith(prefix)}
-                    new = {key: val for key, val in data.items() if key.startswith(prefix)}
-                    visibility_changed = (slot < int(before.get(shown) or 1)) != (slot < int(data.get(shown) or 1))
-                    if old != new or visibility_changed:
-                        versions = data.setdefault("_slot_versions", {})
-                        key = f"{kind}:{slot}"
-                        versions[key] = versions.get(key, 0) + 1
+            for key, current in slot_contents(data).items():
+                if before[key] != current:
+                    versions = data.setdefault("_slot_versions", {})
+                    versions[key] = versions.get(key, 0) + 1
 
 
 def edit_project(store, name: str, change: Callable[[dict], Any]) -> Any:

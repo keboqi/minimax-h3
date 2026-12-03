@@ -91,7 +91,7 @@ class SoundstageRefinementApiTests(unittest.TestCase):
             self.app,
             _FakeActions(),
             store=self.store,
-            output_dir=self.runtime.output_dir,
+            output_dir=self.root / "page-output",
             takes_dir=lambda: self.root / "takes",
             runtime_config=lambda: self.runtime,
             gpu=True,
@@ -148,6 +148,9 @@ class SoundstageRefinementApiTests(unittest.TestCase):
         plan_dir.mkdir(parents=True, exist_ok=True)
         old_plan = plan_dir / f".{digest_old}.visual_plan.json"
         old_plan.write_text('{"limit": 4}', encoding="utf-8")
+        stills_dir = self.runtime.output_dir / ".soundstage" / "stills"
+        (stills_dir / digest_old).mkdir(parents=True)
+        (stills_dir / digest_old / "shot.jpg").write_bytes(b"shot")
 
         ren = self.client.patch(
             "/soundstage/api/project/rename",
@@ -159,6 +162,7 @@ class SoundstageRefinementApiTests(unittest.TestCase):
         digest_new = hashlib.sha256(b"Chapter One").hexdigest()
         self.assertFalse(old_plan.exists())
         self.assertTrue((plan_dir / f".{digest_new}.visual_plan.json").is_file())
+        self.assertEqual((stills_dir / digest_new / "shot.jpg").read_bytes(), b"shot")
 
         dup = self.client.post(
             "/soundstage/api/project/duplicate",
@@ -171,6 +175,7 @@ class SoundstageRefinementApiTests(unittest.TestCase):
         dele = self.client.delete("/soundstage/api/project", params={"name": "Chapter One"})
         self.assertEqual(dele.status_code, 200, dele.text)
         self.assertFalse((plan_dir / f".{digest_new}.visual_plan.json").exists())
+        self.assertFalse((stills_dir / digest_new).exists())
 
     def test_cast_sync_from_script_rename_in_script_and_delete_any_slot(self):
         self.client.post("/soundstage/api/projects", json={"name": "Cast Demo"})

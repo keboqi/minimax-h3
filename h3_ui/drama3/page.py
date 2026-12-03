@@ -50,12 +50,12 @@ from .page_script import boot_payload, install_script_routes, rewrite_project, s
 from .page_library import install_library_routes
 from .page_music import (MUSIC_FIELD, applied_music, desired_music, generate_track, mixed_audio, music_clip,
                          music_mix_id, music_settings, music_track, needs_music_clip, publish_mix, remember_applied_music)
-from .page_store import drop_project_lock, editing, project_lock
+from .page_store import editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
 from .result_view import clean_line
-from .page_adapter import generation_values as generation_values, SpeechProgress
+from .page_adapter import generation_values, project_clip, SpeechProgress
 from .page_batch import Batches
-from .project_visuals import can_reuse_script, carry_project_stills, planning_mix
+from .project_visuals import can_reuse_script, carry_project_stills, planning_audio, planning_mix
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
@@ -100,14 +100,6 @@ class SpeakRun(PageRun):
                 "slots": dict(self.slots)}
 
 
-def _clip(clips: Path, value) -> str | None:
-    """A project clip's path, or None when it has none or the file is gone."""
-    if not value:
-        return None
-    clip = clips / Path(str(value)).name
-    return str(clip) if clip.is_file() else None
-
-
 def _take_status(chunk: dict) -> str:
     if not chunk.get("ok", True) or chunk.get("warnings"):
         return "flagged"
@@ -149,7 +141,7 @@ def _preset(data: dict) -> str | None:
 
 def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *, mix_settings=None) -> dict:
     text = str(speech_value(data, "text"))
-    speakers = speakers_payload(name, data, lambda value: _clip(clips, value), runtime)
+    speakers = speakers_payload(name, data, lambda value: project_clip(clips, value), runtime)
     track = music_track(data)
     desired = desired_music(data)
     mix = result_payload(result, mix_settings)
@@ -165,7 +157,7 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
         # The speakers who are someone: named, or with a voice.
         "cast": [speaker for speaker in speakers if speaker["save_name"] or speaker["saved_name"] or speaker["ready"]],
         "speakers": speakers,
-        "sounds": sounds_payload(name, data, lambda value: _clip(clips, value), runtime),
+        "sounds": sounds_payload(name, data, lambda value: project_clip(clips, value), runtime),
         "cast_settings": cast_settings(data),
         "settings": {**{key: kind(speech_value(data, key)) for key, kind in SETTING_FIELDS.items()},
                      "preset": _preset(data)},
@@ -238,7 +230,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     generate_music = owned_generation(music.generate_music3, "music") if gpu and music is not None else None
 
     def clip(value) -> str | None:
-        return _clip(clips, value)
+        return project_clip(clips, value)
 
     callbacks = {
         GENERATE: actions.generate_drama3,
@@ -371,13 +363,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         return payload(owner, name)
 
     def _plan_sidecar_paths(project_name: str) -> tuple[Path, Path]:
-        import hashlib
-        digest = hashlib.sha256(project_name.encode()).hexdigest()
-        root = Path(output_dir)
-        return (
-            root / ".soundstage" / "plans" / f".{digest}.visual_plan.json",
-            root / ".soundstage" / "stills" / digest,
-        )
+        from h3_app.drama3.visuals import plan_path, stills_dir
+
+        root = video_export.deps.runtime_config().output_dir if video_export else output_dir
+        audio = planning_audio(project_name, root)
+        return plan_path(audio), stills_dir(audio, root)
 
     @app.patch(f"{api}/project/rename", include_in_schema=False)
     @guarded
@@ -408,7 +398,6 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                             old_stills.replace(new_stills)
                         except OSError:
                             shutil.move(str(old_stills), str(new_stills))
-                    drop_project_lock(name)
         return {
             **payload(owner, new_name),
             "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()],
@@ -418,12 +407,10 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     @guarded
     def duplicate_project(name: str, request: Request, body: dict = Body(default={})):
         """Clone a Soundstage project's script, cast, sounds, and settings into a new project."""
-        from copy import deepcopy
         owner = owner_of(request)
         new_name = " ".join(str(body.get("new_name") or "").split()) or f"{name} (copy)"
         with project_lock(name):
-            data, _ = project(name)
-            cloned = deepcopy(data)
+            cloned, _ = store.soundstage_project(name)
         for ephemeral in ("_prepare_digest", "_prepare_revision", "_writer_proposal", "applied_music"):
             cloned.pop(ephemeral, None)
         with project_lock(new_name):
@@ -448,7 +435,6 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 old_plan.unlink(missing_ok=True)
                 if old_stills.is_dir():
                     shutil.rmtree(old_stills, ignore_errors=True)
-                drop_project_lock(name)
         return {"deleted": name, "projects": [{"name": n, "generated": g} for n, g in store.soundstage_projects()]}
 
     @app.post(f"{api}/project/prepare", include_in_schema=False)
@@ -456,7 +442,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def prepare_project(name: str, request: Request, body: dict = Body(...)):
         """Atomic CPU-safe validate-and-apply for Workshop handoffs with digest and revision checks."""
         from .controls import DRAMA3_VOICE_SLOTS
-        from .page_script import NEW_PROJECT, _apply_cast, _setting, failed as reply_failed, sync_sounds, writer_slots
+        from .page_script import NEW_PROJECT, apply_writer_reply, failed as reply_failed
         from .page_video import VIDEO_FIELDS, VIDEO_RANGES, video_settings
         from h3_app.drama3.visual_plan import check_plan_reply
 
@@ -498,20 +484,11 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                     data["voice_engine"] = str(body["engine"])
                 data["skip_existing"] = True
                 data["skip_existing_sounds"] = True
-                strict_source = bool(body.get("strict_source", False))
-                data["strict_source"] = strict_source
+                data["strict_source"] = bool(body.get("strict_source", False))
 
-                before = data.get("text") or ""
-                outputs = list(actions.apply_drama3_writer_reply(
-                    reply_raw, before, _setting(data, "speaker_mode"),
-                    *writer_slots(data, clip), strict_source=strict_source))
-                status = str(outputs[1])
+                status = apply_writer_reply(actions, data, reply_raw, clip)
                 if reply_failed(status):
                     raise H3Error(status)
-                data.pop("_writer_proposal", None)
-                _apply_cast(data, outputs)
-                data["prepared"] = True
-                sync_sounds(actions, data)
 
                 language = body.get("language")
                 if language:

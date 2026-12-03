@@ -167,6 +167,24 @@ class CastFixture(unittest.TestCase):
 
 
 class Drama3PageCastTests(CastFixture):
+    def test_slot_revisions_track_visibility_and_nested_fields_independently(self):
+        from h3_ui.drama3.page_store import editing
+
+        with editing(self.store, "Night Market") as data:
+            data["shown_slots"] = 2
+            data["voice_1_custom"] = {"notes": []}
+        versions = dict(data["_slot_versions"])
+        with editing(self.store, "Night Market") as data:
+            data["voice_1_custom"]["notes"].append("quiet")
+            data["title"] = "Updated"
+        versions["voice:1"] += 1
+        self.assertEqual(data["_slot_versions"], versions)
+        for shown in (1, 2):
+            with editing(self.store, "Night Market") as data:
+                data["shown_slots"] = shown
+            versions["voice:1"] += 1
+            self.assertEqual(data["_slot_versions"], versions)
+
     def test_a_deleted_sound_file_is_not_reported_ready(self):
         from h3_app.drama3 import sounds
         saved = sounds.save_sound("rain", write_wav(self.root / "rain.wav"), "Steady rain", 5, self.runtime)

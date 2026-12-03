@@ -14,19 +14,6 @@ VOICE_META = ("save_name", "description", "preview_text")
 SOUND_META = ("save_name", "description", "duration")
 
 @dataclass(frozen=True)
-class WriterAnswer:
-    outputs: list
-    status: str
-    failed: bool
-
-    @classmethod
-    def read(cls, outputs):
-        outputs = list(outputs)
-        status = str(outputs[1])
-        return cls(outputs, status, status.startswith(writer.DRAMA3_PROMPT_FAILED))
-
-
-@dataclass(frozen=True)
 class SpeechProgress:
     output: Any
     status: str
@@ -81,7 +68,7 @@ class CastProgress:
                      if item.status is not SKIP and "failed" in str(item.status).lower()), None)
 
 
-def _clip(clips: Path, current):
+def project_clip(clips: Path, current):
     if not current:
         return None
     path = clips / Path(str(current)).name
@@ -148,11 +135,11 @@ def _apply_sounds(data: dict, meta: list[Any], visibility: list[Any]) -> None:
 
 def generation_values(name: str, data: dict, clips: Path) -> list[Any]:
     """A saved project as ``generate_drama3``'s inputs, in the order the Speak step sends them."""
-    values: list[Any] = [speech_value(data, "text"), *voice_inputs(data, lambda value: _clip(clips, value))]
+    values: list[Any] = [speech_value(data, "text"), *voice_inputs(data, lambda value: project_clip(clips, value))]
     values += [speech_value(data, key) for key in ("temperature", "top_p", "top_k", "max_frames", "parallel",
                                                    "retries", "script_mode")]
     for slot in range(DRAMA3_SOUND_SLOTS):
-        values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, _clip(clips, data.get(f"sound_{slot}_audio")),
+        values += [data.get(f"sound_{slot}_preset") or UPLOAD_SOUND, project_clip(clips, data.get(f"sound_{slot}_audio")),
                    data.get(f"sound_{slot}_save_name") or "", data.get(f"sound_{slot}_description") or "",
                    data.get(f"sound_{slot}_duration") or 5]
     values.append(speech_value(data, "title"))

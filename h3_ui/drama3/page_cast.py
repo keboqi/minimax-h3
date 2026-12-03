@@ -30,7 +30,7 @@ from .controls import DRAMA3_SOUND_SLOTS, DRAMA3_VOICE_SLOTS, UPLOAD_SOUND, UPLO
 from .page_common import (SKIP, PageRun, apply_fields, check_proposal, proposal_token,
                           file_response, found, run_job, speech_value)
 from .page_adapter import CastProgress
-from .page_store import edit_project, editing
+from .page_store import edit_project, editing, slot_contents
 
 
 def _keep_clip(path, directory: Path) -> str:
@@ -581,40 +581,18 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                        data.get(f"sound_{slot}_duration") or 5]
         return values
 
-    def slot_source(data, kind, slot):
-        prefix = f"{kind}_{slot}_"
-        count = "shown_slots" if kind == "voice" else "shown_sound_slots"
-        return {"fields": {key: val for key, val in data.items() if key.startswith(prefix)},
-                "shown": slot < int(data.get(count) or 1),
-                "version": (data.get("_slot_versions") or {}).get(f"{kind}:{slot}", 0)}
-
     def save_generated(run, name, kind, slot, patch):
         key = f"{kind}:{slot}"
-        def change(data):
-            if slot_source(data, kind, slot) != run.expected_slots[key]:
+        with editing(store, name) as data:
+            version = (data.get("_slot_versions") or {}).get(key, 0)
+            if (version, slot_contents(data)[key]) != run.expected_slots[key]:
                 data.setdefault("_cast_proposals", {})[key] = {"id": uuid.uuid4().hex, "patch": patch}
-                return False
-            changed = any(data.get(field) != val for field, val in patch.items())
+                run.error = "The slot changed while generating. The result is kept for review in Cast & sounds."
+                return
             data.update(patch)
-            source = slot_source(data, kind, slot)
-            if changed:
-                source["version"] += 1
-            return source
-        source = edit(name, change)
-        if source is False:
-            run.error = "The slot changed while generating. The result is kept for review in Cast & sounds."
-        else:
-            run.expected_slots[key] = source
-
-    def apply_voice(run, name, slot, audio, transcript):
-        patch = {f"voice_{slot}_audio": keep(audio), f"voice_{slot}_preset": UPLOAD_VOICE}
-        if transcript is not SKIP and transcript is not None:
-            patch[f"voice_{slot}_transcript"] = str(transcript)
-        save_generated(run, name, "voice", slot, patch)
-
-    def apply_sound(run, name, slot, audio):
-        save_generated(run, name, "sound", slot,
-                       {f"sound_{slot}_audio": keep(audio), f"sound_{slot}_preset": UPLOAD_SOUND})
+        # editing() has now committed this snapshot and assigned its actual revision.
+        version = (data.get("_slot_versions") or {}).get(key, 0)
+        run.expected_slots[key] = (version, slot_contents(data)[key])
 
     def apply_outputs(run: CastRun, name: str, target: str, slot, update) -> None:
         """Apply named progress; the adapter owns Gradio's component layout."""
@@ -625,10 +603,11 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
                 clip_key = f"{item.kind}-clip:{item.slot}"
                 if run.slots.get(clip_key) != item.audio:
                     run.slots[clip_key] = item.audio
-                    if item.kind == "voice":
-                        apply_voice(run, name, item.slot, item.audio, item.transcript)
-                    else:
-                        apply_sound(run, name, item.slot, item.audio)
+                    prefix, upload = slot_keys(item.kind, item.slot)
+                    patch = {f"{prefix}_audio": keep(item.audio), f"{prefix}_preset": upload}
+                    if item.kind == VOICE and item.transcript is not SKIP and item.transcript is not None:
+                        patch[f"{prefix}_transcript"] = str(item.transcript)
+                    save_generated(run, name, item.kind, item.slot, patch)
             elif target == TRANSCRIBE and item.transcript is not SKIP and item.transcript is not None:
                 save_generated(run, name, "voice", item.slot, {f"voice_{item.slot}_transcript": str(item.transcript)})
             if item.status is not SKIP and item.status:
@@ -674,9 +653,9 @@ def install_cast_routes(app: FastAPI, actions, *, api: str, store, owner_of, ses
     def execute(run, owner: str, session, name: str, target: str, slot, family: str, callback, values, *, expected=None) -> None:
         """Run one cast job to its end on the usual job path, writing each frame into the project."""
         expected = expected if expected is not None else store.soundstage_project(name)[0]
-        run.expected_slots = {f"{kind}:{index}": slot_source(expected, kind, index)
-                              for kind, count in (("voice", DRAMA3_VOICE_SLOTS), ("sound", DRAMA3_SOUND_SLOTS))
-                              for index in range(count)}
+        versions = expected.get("_slot_versions") or {}
+        run.expected_slots = {key: (versions.get(key, 0), contents)
+                              for key, contents in slot_contents(expected).items()}
         for update in run_job(run, owner, session, family, values, owned_generation(callback, family)):
             apply_outputs(run, name, target, slot, update if isinstance(update, (list, tuple)) else (update,))
         if run.error is None:

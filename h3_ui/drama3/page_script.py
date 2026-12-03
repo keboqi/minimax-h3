@@ -29,7 +29,7 @@ from .page_store import edit_project, editing, project_lock
 from .result_view import clean_line, preview_source_lines, script_preview_settings
 
 from .page_adapter import (
-    VOICE_META, SOUND_META, WriterAnswer, voice_inputs as voice_inputs, writer_slots as legacy_writer_slots,
+    VOICE_META, SOUND_META, voice_inputs as voice_inputs, writer_slots as legacy_writer_slots,
     _apply_cast, _apply_sounds,
 )
 
@@ -85,6 +85,25 @@ def sync_sounds(actions, data: dict) -> None:
     outputs = list(actions.sync_drama3_script_sounds(data.get("text") or "", data.get("script_mode"),
                                                      int(data.get("shown_sound_slots") or 1), *meta))
     _apply_sounds(data, outputs[:3 * DRAMA3_SOUND_SLOTS], outputs[3 * DRAMA3_SOUND_SLOTS:])
+
+
+def apply_writer_answer(actions, data, outputs):
+    """Apply an accepted answer to the project, including its cast and sound slots."""
+    _apply_cast(data, outputs)
+    data["prepared"] = True
+    data.pop("_writer_proposal", None)
+    sync_sounds(actions, data)
+
+
+def apply_writer_reply(actions, data, reply, clip):
+    before = data.get("text") or ""
+    outputs = list(actions.apply_drama3_writer_reply(
+        reply, before, _setting(data, "speaker_mode"), *writer_slots(data, clip),
+        strict_source=bool(_setting(data, "strict_source"))))
+    status = str(outputs[1])
+    if not failed(status):
+        apply_writer_answer(actions, data, outputs)
+    return status
 
 
 def clear_cast_clips(data: dict) -> None:
@@ -171,24 +190,21 @@ def rewrite_project(actions, store, name: str, body: dict, clip) -> tuple[str, s
     if not before.strip():
         raise H3Error("Write or paste some text first.")
     try:
-        answer = WriterAnswer.read(actions.enhance_drama3_text(
+        outputs = list(actions.enhance_drama3_text(
             before, _setting(data, "speaker_mode"), *writer_service(body), *writer_slots(data, clip),
             _setting(data, "writer_workflow"), int(_setting(data, "max_batch_lines")),
             bool(_setting(data, "strict_source")), _setting(data, "smart_budget_profile")))
+        status = str(outputs[1])
     except Exception as exc:  # The writer calls out to hosted services and can fail any way.
         return before, f"{writer.DRAMA3_PROMPT_FAILED} {exc}", True
-    outputs, status = answer.outputs, answer.status
-    if answer.failed:
+    if failed(status):
         return before, status, True
 
     def keep(current):
         if writer_source(current) != writer_source(data):
             current["_writer_proposal"] = {"id": uuid.uuid4().hex, "outputs": outputs, "source": before}
             return False
-        _apply_cast(current, outputs)
-        current["prepared"] = True
-        current.pop("_writer_proposal", None)
-        sync_sounds(actions, current)
+        apply_writer_answer(actions, current, outputs)
         return True
 
     if not edit_project(store, name, keep):
@@ -338,11 +354,8 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
             if not proposal:
                 raise H3Error("There is no saved writer answer.")
             check_proposal(proposal, body.get("id"))
-            data.pop("_writer_proposal")
             before = data.get("text") or ""
-            _apply_cast(data, proposal["outputs"])
-            data["prepared"] = True
-            sync_sounds(actions, data)
+            apply_writer_answer(actions, data, proposal["outputs"])
         return answered(owner, name, before, "Applied the saved writer answer.", False)
 
     @app.post(f"{api}/project/reply", include_in_schema=False)
@@ -354,16 +367,7 @@ def install_script_routes(app: FastAPI, actions, *, api: str, store, owner_of, p
         with editing(store, name) as data:
             apply_fields(data, body, WRITER_FIELDS, ranges=WRITER_RANGES, choices=WRITER_CHOICES)
             before = data.get("text") or ""
-            # "Keep my exact words" decides, as for a rewrite: off keeps the reply and lists the changes.
-            outputs = list(actions.apply_drama3_writer_reply(reply, before, _setting(data, "speaker_mode"),
-                                                             *writer_slots(data, clip),
-                                                             strict_source=bool(_setting(data, "strict_source"))))
-            status = str(outputs[1])
-            if not failed(status):
-                data.pop("_writer_proposal", None)  # The pasted reply replaces any saved writer answer.
-                _apply_cast(data, outputs)
-                data["prepared"] = True
-                sync_sounds(actions, data)
+            status = apply_writer_reply(actions, data, reply, clip)
         return answered(owner_of(request), name, before, status, failed(status))
 
     @app.post(f"{api}/project/example", include_in_schema=False)

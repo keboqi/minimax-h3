@@ -45,9 +45,9 @@ class SoundHandlers:
             updates[:] = [gr.skip()] * len(updates)
             return (*current, status)
 
-        targets = []
-        for index in range(max(0, min(shown, DRAMA3_SOUND_SLOTS))):
-            preset, has_clip, save_name, description, duration = slots[5 * index:5 * index + 5]
+        targets = {}
+        for index in range(min(shown, DRAMA3_SOUND_SLOTS)):
+            preset, has_clip, _save_name, description, duration = slots[5 * index:5 * index + 5]
             if preset and preset != UPLOAD_SOUND:
                 continue
             if has_clip and skip_existing:
@@ -58,34 +58,31 @@ class SoundHandlers:
             elif not str(description or "").strip():
                 updates[2 * index + 1] = "Skipped: add a sound description first."
             else:
-                targets.append((index, str(save_name or f"sound_{index}"), str(description), duration))
+                targets[index] = (str(description), duration)
 
         if not targets:
             yield frame("No sounds to generate. Shown sound slots without a clip need a sound description.")
             return
 
-        for index, *_rest in targets:
+        for index in targets:
             updates[2 * index + 1] = "Waiting for Stable Audio 3 Medium…"
         yield frame(f"Generating {len(targets)} sound(s) with Stable Audio 3 Medium…")
 
         try:
-            items = [
-                (description, duration)
-                for _index, _name, description, duration in targets
-            ]
             results = list(stable_audio.generate_sound_references(
-                items, self._runtime_config(), free_gpu=self.free_comfy_vram, hf_token=resolve_hf_token(),
+                list(targets.values()), self._runtime_config(), free_gpu=self.free_comfy_vram,
+                hf_token=resolve_hf_token(),
             ))
         except JobCancelled:
             raise
         except Exception as exc:
-            for index, *_rest in targets:
+            for index in targets:
                 updates[2 * index + 1] = f"Sound generation failed: {exc}"
             yield frame(f"Sound generation failed: {exc}")
             return
 
         failed = []
-        for position, (index, _name, _description, _duration) in enumerate(targets):
+        for position, index in enumerate(targets):
             audio = results[position] if position < len(results) else None
             if audio and Path(str(audio)).is_file():
                 updates[2 * index:2 * index + 2] = [

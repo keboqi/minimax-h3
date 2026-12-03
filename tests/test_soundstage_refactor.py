@@ -38,7 +38,7 @@ class SoundstageRunTests(unittest.TestCase):
 
     def test_cancelled_run_does_not_accept_a_gpu_job(self):
         run = PageRun("owner", "project", "cast", stop_requested=True)
-        with patch("h3_ui.drama3.page_common.JOBS.accept") as accept:
+        with patch("h3_ui.page_routes.JOBS.accept") as accept:
             with self.assertRaises(JobCancelled):
                 list(run_job(run, "owner", None, "drama3_voice", [], lambda: None))
         accept.assert_not_called()

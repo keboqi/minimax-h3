@@ -12,6 +12,12 @@ from .page_cast import cast_voices, speakers_payload
 from .page_store import editing, project_lock
 
 
+def planning_audio(name, output_dir):
+    """Stable mix path used for plans and stills before a project has speech."""
+    digest = hashlib.sha256(name.encode()).hexdigest()
+    return Path(output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
+
+
 def project_cast(data, runtime=None):
     """Parser defaults shared by the script preview and illustration cue planner."""
     from h3_app.workflows.drama3 import resolve_speaker, speaker_label
@@ -74,9 +80,8 @@ def _planning_mix(name, data, result, export, *, strict, result_snapshot):
         audio = Path(result)
         settings = {**(result_settings(audio) if result_snapshot is None else result_snapshot), "voices": voices}
     else:
-        root = Path(export.deps.runtime_config().output_dir) / ".soundstage" / "plans"
-        root.mkdir(parents=True, exist_ok=True)
-        audio = root / (hashlib.sha256(name.encode()).hexdigest() + ".wav")
+        audio = planning_audio(name, export.deps.runtime_config().output_dir)
+        audio.parent.mkdir(parents=True, exist_ok=True)
         settings = preview_settings(data.get("text") or "", data.get("title") or "", voices,
                                     cues=project_cues(data, export.deps.runtime_config))
     saved = data.get("visual_plan")
@@ -124,8 +129,7 @@ def carry_project_stills(store, name, previous_result, result, export):
         return
     data = store.soundstage_project(name)[0]
     if not previous_result:
-        previous_result = Path(export.deps.runtime_config().output_dir) / ".soundstage" / "plans" / (
-            hashlib.sha256(name.encode()).hexdigest() + ".wav")
+        previous_result = planning_audio(name, export.deps.runtime_config().output_dir)
     audio, settings = planning_mix(name, data, result, export, strict=True, store=store)
     saved = visuals.read_plan(audio)
     old = visuals.read_plan(previous_result)
