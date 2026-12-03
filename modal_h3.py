@@ -107,7 +107,7 @@ SCALEDOWN_WINDOW = int(
 )
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret")
-TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
+TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_TAILSCALE_SECRET", "prism-tailscale-client").strip()
 WORKSHOP_TAILSCALE_SECRET_NAME = os.getenv("H3_MODAL_WORKSHOP_TAILSCALE_SECRET", "").strip()
 GPT_IMAGE_SECRET_ENVS = (
     "GPT_IMAGE_API_URL",
@@ -912,8 +912,9 @@ image = image.run_commands(
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
 
-def with_project_tailscale(image, *, secret_env="H3_MODAL_TAILSCALE_SECRET"):
-    secret_name = os.getenv(secret_env, "").strip()
+def with_project_tailscale(image, *, secret_env="H3_MODAL_TAILSCALE_SECRET", secret_name=None):
+    if secret_name is None:
+        secret_name = TAILSCALE_SECRET_NAME if secret_env == "H3_MODAL_TAILSCALE_SECRET" else os.getenv(secret_env, "").strip()
     if secret_name:
         return image.apt_install("curl", "ca-certificates").run_commands(
             "curl -fsSL https://tailscale.com/install.sh | sh",
