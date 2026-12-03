@@ -188,6 +188,8 @@ class StandaloneRuntimeTests(unittest.TestCase):
         launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")
         self.assertIn("ensure_python_headers()", launcher)
         self.assertIn("Python.h", launcher)
+        self.assertIn('export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$INSTALL_DIR/.cache/triton}"', launcher)
+        self.assertIn('export TRITON_DEFAULT_FP_FUSION="${TRITON_DEFAULT_FP_FUSION:-1}"', launcher)
         self.assertLess(
             launcher.index('[[ "$APP" == "workshop" ]] && run_workshop'),
             launcher.index("\nensure_python_headers\n"),

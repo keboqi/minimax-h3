@@ -1602,26 +1602,49 @@ class H3SaveVideoNVENC:
             # Release the probe's hardware session before opening the output.
             del context
 
+    _NVENC_UNAVAILABLE_PROFILES = frozenset({"a100", "h100", "h200", "b200"})
+    _nvenc_available = None
+    _nvenc_error = None
+
     @classmethod
     def _select_encoder(cls, width, height, frame_rate, preset, constant_quality):
         quality = str(int(constant_quality))
-        options = {"preset": str(preset), "tune": "hq", "rc": "vbr", "cq": quality}
-        try:
-            cls._probe_encoder("h264_nvenc", width, height, frame_rate, options)
-            return "h264_nvenc", options
-        except Exception as nvenc_error:
-            logging.warning(
-                "[H3 video] NVENC unavailable; using CPU libx264: %s", nvenc_error
-            )
-            options = {"preset": "medium", "crf": quality}
+        software_preset = os.environ.get("H3_LIBX264_PRESET", "fast").strip() or "fast"
+        if cls._nvenc_available is None:
+            profile = os.environ.get("H3_GPU_PROFILE", "").strip().lower()
+            if profile in cls._NVENC_UNAVAILABLE_PROFILES:
+                cls._nvenc_available = False
+                cls._nvenc_error = f"{profile.upper()} has no NVENC hardware"
+                logging.info(
+                    "[H3 video] %s has no NVENC; using CPU libx264 (preset=%s)",
+                    profile.upper(),
+                    software_preset,
+                )
+
+        if cls._nvenc_available is not False:
+            options = {"preset": str(preset), "tune": "hq", "rc": "vbr", "cq": quality}
             try:
-                cls._probe_encoder("libx264", width, height, frame_rate, options)
-            except Exception as software_error:
-                raise RuntimeError(
-                    "H3 video output requires a working h264_nvenc or libx264 encoder "
-                    f"in PyAV. NVENC: {nvenc_error}. libx264: {software_error}"
-                ) from software_error
-            return "libx264", options
+                cls._probe_encoder("h264_nvenc", width, height, frame_rate, options)
+                cls._nvenc_available = True
+                return "h264_nvenc", options
+            except Exception as nvenc_error:
+                cls._nvenc_available = False
+                cls._nvenc_error = nvenc_error
+                logging.warning(
+                    "[H3 video] NVENC unavailable; using CPU libx264 (preset=%s): %s",
+                    software_preset,
+                    nvenc_error,
+                )
+
+        options = {"preset": software_preset, "crf": quality}
+        try:
+            cls._probe_encoder("libx264", width, height, frame_rate, options)
+        except Exception as software_error:
+            raise RuntimeError(
+                "H3 video output requires a working h264_nvenc or libx264 encoder "
+                f"in PyAV. NVENC: {cls._nvenc_error}. libx264: {software_error}"
+            ) from software_error
+        return "libx264", options
 
     def save(
         self,

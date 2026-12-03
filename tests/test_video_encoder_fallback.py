@@ -61,14 +61,32 @@ class EncoderSelectionTests(unittest.TestCase):
     def test_registered_but_unusable_nvenc_uses_software(self):
         hardware, software = Mock(), Mock()
         hardware.open.side_effect = RuntimeError("No NVENC capable devices found")
-        module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(side_effect=[hardware, software])))
+        module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(side_effect=[hardware, software, software])))
         node, _ = load_saver(module)
-        with self.assertLogs(level="WARNING") as logs:
-            encoder, options = node._select_encoder(1280, 720, Fraction(24), "p7", 19)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("H3_GPU_PROFILE", None)
+            os.environ.pop("H3_LIBX264_PRESET", None)
+            with self.assertLogs(level="WARNING") as logs:
+                encoder, options = node._select_encoder(1280, 720, Fraction(24), "p7", 19)
+            self.assertEqual(encoder, "libx264")
+            self.assertEqual(options, {"preset": "fast", "crf": "19"})
+            self.assertEqual(software.open.call_count, 1)
+            self.assertIn("using CPU libx264", logs.output[0])
+            # Subsequent calls reuse the cached NVENC probe result without retrying h264_nvenc.
+            encoder2, options2 = node._select_encoder(1280, 720, Fraction(24), "p7", 19)
+            self.assertEqual((encoder2, options2), ("libx264", {"preset": "fast", "crf": "19"}))
+            self.assertEqual(hardware.open.call_count, 1)
+
+    def test_datacenter_gpu_profile_skips_nvenc_probe(self):
+        software = Mock()
+        module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(return_value=software)))
+        node, _ = load_saver(module)
+        with patch.dict(os.environ, {"H3_GPU_PROFILE": "b200"}, clear=False):
+            os.environ.pop("H3_LIBX264_PRESET", None)
+            encoder, options = node._select_encoder(1280, 720, Fraction(24), "p4", 23)
         self.assertEqual(encoder, "libx264")
-        self.assertEqual(options, {"preset": "medium", "crf": "19"})
-        software.open.assert_called_once()
-        self.assertIn("using CPU libx264", logs.output[0])
+        self.assertEqual(options, {"preset": "fast", "crf": "23"})
+        module.CodecContext.create.assert_called_once_with("libx264", "w")
 
     def test_missing_both_encoders_reports_both_errors(self):
         module = SimpleNamespace(CodecContext=SimpleNamespace(create=Mock(side_effect=ValueError("codec missing"))))

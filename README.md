@@ -249,8 +249,8 @@ Video saving opens an actual encoder session before choosing NVENC. GPUs without
 NVENC, including [H100/H200](https://docs.nvidia.com/dynamo/v1.4.0/multimodal/video-decode-gpu-requirements),
 automatically use CPU `libx264` for H.264 MP4 output;
 generation stays on the GPU. Audio, frame rate, frame count, and metadata are
-preserved. The quality value maps to NVENC CQ or software CRF, with `medium` as
-the software preset. 48 fps interpolation also checks whether its encoder can
+preserved. The quality value maps to NVENC CQ or software CRF, with `fast` as
+the default software preset (override via `H3_LIBX264_PRESET`). 48 fps interpolation also checks whether its encoder can
 actually run, rather than relying on FFmpeg's codec list.
 
 The first run creates `h3/` and installs ComfyUI and dependencies. `h3_prepare.py`

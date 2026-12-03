@@ -650,6 +650,10 @@ free_port "$GRADIO_SERVER_PORT"
 
 log "Setup finished after ${SECONDS}s; starting ComfyUI at $COMFY_URL"
 log "Memory profile: $COMFYUI_MEMORY_MODE"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$INSTALL_DIR/.cache/triton}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$INSTALL_DIR/.cache/torchinductor}"
+export TRITON_DEFAULT_FP_FUSION="${TRITON_DEFAULT_FP_FUSION:-1}"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR"
 (
   cd "$COMFY_DIR"
   # ComfyUI-H3-FaceRefine's face picker routes read any path a request names. Prism never
