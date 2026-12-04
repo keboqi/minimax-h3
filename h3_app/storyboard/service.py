@@ -1359,19 +1359,34 @@ class StoryboardService:
             clips.append({"video": take["video"], "trim_frames": trim, "blend": blend})
         return clips
 
+    def _take_total_frames(self, take: dict[str, Any]) -> int:
+        """Exact frame count of a take's video, matching ``render()`` so subtitle timelines never drift."""
+        video = take.get("video")
+        if video and Path(video).is_file():
+            meta = take.get("video_meta") if isinstance(take.get("video_meta"), dict) else None
+            sig = _file_sig(video)
+            if meta and sig is not None and meta.get("sig") == sig and int(meta.get("frames") or 0) > 0:
+                return int(meta["frames"])
+            frames = clip.video_frame_total(video)
+            if frames > 0:
+                return int(frames)
+        if int(take.get("frames") or 0) > 0:
+            return int(take["frames"])
+        seconds = float(take.get("duration") or (take.get("inputs") or {}).get("seconds") or 0)
+        return max(0, round(seconds * model.FPS))
+
     def board_captions(self, board, *, translation_language: str = "") -> list[dict]:
-        """Collect timeline-shifted subtitle cues across all scenes that currently have an in-use take."""
+        """Collect timeline-shifted subtitle cues across all scenes, matching ``render()`` frame-for-frame."""
         captions: list[dict] = []
-        elapsed = 0.0
+        elapsed_frames = 0
         for index, scene in enumerate(board["scenes"]):
             take = board["takes"].get(scene["in_use"]) if scene.get("in_use") else None
             if take is None:
                 continue
             flows = model.flows_from_previous(board, index)
             trim_frames = int(take.get("prefix_frames", 0)) if flows else 0
-            start = trim_frames / model.FPS
-            total = float(take.get("duration") or take.get("inputs", {}).get("seconds") or 0)
-            if total <= start:
+            total_frames = self._take_total_frames(take)
+            if total_frames <= trim_frames:
                 continue
             lines = subtitles.take_lines(take)
             if translation_language and lines:
@@ -1379,8 +1394,13 @@ class StoryboardService:
                 if cached:
                     lines = subtitles.with_translation(lines, cached)
             if lines:
-                captions.extend(subtitles.shifted_lines(lines, start, total, elapsed - start))
-            elapsed += max(0.0, total - start)
+                captions.extend(subtitles.shifted_lines(
+                    lines,
+                    trim_frames / model.FPS,
+                    total_frames / model.FPS,
+                    (elapsed_frames - trim_frames) / model.FPS,
+                ))
+            elapsed_frames += total_frames - trim_frames
         return captions
 
     def render(self, board, destination: Path, *, include_outdated=True, timeout=3600,

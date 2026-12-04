@@ -1440,3 +1440,40 @@ class StoryboardPageTests(unittest.TestCase):
         )
         self.assertNotIn("\\k", ass_plain)
         self.assertIn(",1,2,1,2,", ass_plain)
+
+    def test_board_captions_uses_actual_video_frame_count_matching_render(self):
+        from tests.test_storyboard_media import make_video
+
+        created = self.create("Scene one.\n\n---\n\nScene two.")
+        board_id = created["id"]
+        s0_id, s1_id = created["scenes"][0]["id"], created["scenes"][1]["id"]
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        # Scene 1 video is 4.5s (108 frames) even though inputs["seconds"] is 5 (or 3).
+        clip0 = make_video(self.root / "bc_s0.mp4", width=320, height=192, seconds=4.5, audio=True, rate=24)
+        clip1 = make_video(self.root / "bc_s1.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        t0 = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{s0_id}/takes",
+            files={"file": ("s0.mp4", clip0.read_bytes(), "video/mp4")},
+        ).json()["take_id"]
+        t1 = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{s1_id}/takes",
+            files={"file": ("s1.mp4", clip1.read_bytes(), "video/mp4")},
+        ).json()["take_id"]
+
+        # Simulate a generated take: strip cached duration/frames and set a shorter inputs.seconds (3s vs actual 4.5s).
+        def make_generated_like(doc):
+            doc["takes"][t0].pop("duration", None)
+            doc["takes"][t0].pop("frames", None)
+            doc["takes"][t0].pop("video_meta", None)
+            doc["takes"][t0]["inputs"]["seconds"] = 3
+            doc["takes"][t1]["prefix_frames"] = 24  # 1.0s overlap trimmed
+            doc["takes"][t0]["subtitles"] = [{"text": "First line", "start": 0.5, "end": 1.5, "words": []}]
+            doc["takes"][t1]["subtitles"] = [{"text": "Second line", "start": 1.5, "end": 2.5, "words": []}]
+
+        self.service.change(owner, board_id, make_generated_like)
+        board = self.service.load(owner, board_id)
+        captions = self.service.board_captions(board)
+        self.assertEqual(len(captions), 2)
+        # Scene 0 is 4.5s (108 frames), Scene 1 trims 1.0s (24 frames), so Scene 1 cue at 1.5s lands at 4.5 + (1.5 - 1.0) = 5.0s!
+        self.assertAlmostEqual(captions[1]["start"], 5.0, places=2)
+        self.assertAlmostEqual(captions[1]["end"], 6.0, places=2)
