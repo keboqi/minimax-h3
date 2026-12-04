@@ -2,16 +2,16 @@
 
 from typing import Any
 
-from h3_app.catalog import RECAVSR_MAX_OUTPUT_SIDE, RECAVSR_OPTIONS
+from h3_app.catalog import RECAVSR_BF16_OPTIONS, RECAVSR_MAX_OUTPUT_SIDE, RECAVSR_OPTIONS
 from h3_app.errors import H3Error
 from h3_app.graph import Graph
-from h3_models import MODEL_SPECS, RECAVSR_MODEL_KEYS
+from h3_models import MODEL_SPECS, RECAVSR_BF16_MODEL_KEYS, RECAVSR_MODEL_KEYS
 
 
 def recavsr_model_keys(option: str) -> tuple[str, ...]:
     if option not in RECAVSR_OPTIONS:
         raise H3Error(f"Unknown ReCaVSR method: {option}")
-    return RECAVSR_MODEL_KEYS
+    return RECAVSR_BF16_MODEL_KEYS if option in RECAVSR_BF16_OPTIONS else RECAVSR_MODEL_KEYS
 
 
 def check_recavsr_size(option: str, width: int, height: int) -> None:
@@ -33,15 +33,16 @@ def required_recavsr_nodes() -> set[str]:
 def build_recavsr_graph(
     *, option: str, source: str, seed: int, output_token: str = "0",
 ) -> dict[str, Any]:
-    """Stream-upscale a video with ReCaVSR INT8 ConvRot + FlashDecoder, preserving audio and fps."""
+    """Stream-upscale a video with ReCaVSR (INT8 ConvRot or BF16) + FlashDecoder, preserving audio and fps."""
     if option not in RECAVSR_OPTIONS:
         raise H3Error(f"Unknown ReCaVSR method: {option}")
     scale = float(RECAVSR_OPTIONS[option])
+    dit_key = "recavsr_dit_bf16" if option in RECAVSR_BF16_OPTIONS else "recavsr_dit"
     graph = Graph()
     loaded = graph.add("LoadVideo", file=source)
     model = graph.add(
         "ReCaVSRLoader",
-        transformer=MODEL_SPECS["recavsr_dit"].local_name,
+        transformer=MODEL_SPECS[dit_key].local_name,
     )
     upscaled = graph.add(
         "ReCaVSRUpscale",

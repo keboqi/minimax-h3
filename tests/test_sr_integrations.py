@@ -16,6 +16,7 @@ from h3_app.catalog import (
     KANDINSKY_VSR_OPTIONS,
     KANDINSKY_VSR_SCALES,
     POSTPROCESS_OPTIONS,
+    RECAVSR_BF16_OPTIONS,
     RECAVSR_OPTIONS,
     UI_DEFAULTS,
 )
@@ -35,7 +36,7 @@ from h3_app.workflows.recavsr import (
     required_recavsr_nodes,
 )
 from h3_app.workflows.upscale import build_upscale_graph, required_upscale_nodes
-from h3_models import KANDINSKY_VSR_MODEL_KEYS, MODEL_SPECS, RECAVSR_MODEL_KEYS
+from h3_models import KANDINSKY_VSR_MODEL_KEYS, MODEL_SPECS, RECAVSR_BF16_MODEL_KEYS, RECAVSR_MODEL_KEYS
 from h3_ui.media.page import IMAGE_METHODS, method_fields
 from h3_ui.media_controller import MediaController, MediaServices
 
@@ -180,7 +181,8 @@ class ReCaVSRTests(unittest.TestCase):
                 loader_id, loader_inputs = node(graph, "ReCaVSRLoader")
                 upscale_id, upscale_inputs = node(graph, "ReCaVSRUpscale")
                 _, save_inputs = node(graph, "SaveVideo")
-                self.assertEqual(loader_inputs["transformer"], MODEL_SPECS["recavsr_dit"].local_name)
+                expected_dit = "recavsr_dit_bf16" if option in RECAVSR_BF16_OPTIONS else "recavsr_dit"
+                self.assertEqual(loader_inputs["transformer"], MODEL_SPECS[expected_dit].local_name)
                 self.assertEqual(upscale_inputs["model"], [loader_id, 0])
                 self.assertEqual(upscale_inputs["video"], [loaded_id, 0])
                 self.assertEqual(upscale_inputs["scale"], float(scale))
@@ -208,8 +210,9 @@ class ReCaVSRTests(unittest.TestCase):
                 list(controller._postprocess_selected_video(
                     "clip.mp4", option, 42, "unused", "unused", "", False, "unused preset", None,
                 ))
-                services.ensure_model_keys.assert_called_once_with(RECAVSR_MODEL_KEYS)
-                self.assertEqual(recavsr_model_keys(option), RECAVSR_MODEL_KEYS)
+                expected_keys = RECAVSR_BF16_MODEL_KEYS if option in RECAVSR_BF16_OPTIONS else RECAVSR_MODEL_KEYS
+                services.ensure_model_keys.assert_called_once_with(expected_keys)
+                self.assertEqual(recavsr_model_keys(option), expected_keys)
                 snapshot = services.write_snapshot.call_args.args[1]["settings"]
                 self.assertEqual(snapshot["target_resolution"], f"{640 * scale}×{360 * scale}")
 

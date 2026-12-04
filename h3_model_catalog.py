@@ -108,6 +108,11 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "ReCaVSR · INT8 ConvRot DiT",
         revision="2fffebd4413433ad4b8be7aec44b7fb60c897d6a",
     ),
+    "recavsr_dit_bf16": ModelSpec(
+        "kopper/ReCaVSR", "recavsr", "transformer.safetensors",
+        "ReCaVSR · BF16 DiT",
+        revision="9c874580eedeea516f31ee1f7c562a311dbf9cf7",
+    ),
     "recavsr_prompt": ModelSpec(
         "kopper/ReCaVSR", "recavsr", "prompt.safetensors",
         "ReCaVSR · Prompt Embedding",
@@ -1204,6 +1209,11 @@ RECAVSR_MODEL_KEYS = (
     "recavsr_prompt",
     "recavsr_flashdecoder",
 )
+RECAVSR_BF16_MODEL_KEYS = (
+    "recavsr_dit_bf16",
+    "recavsr_prompt",
+    "recavsr_flashdecoder",
+)
 KANDINSKY_VSR_BUNDLE_DIR = "Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers"
 KANDINSKY_VSR_MODEL_KEYS = (
     "kandinsky_vsr_model_index",
@@ -1218,6 +1228,7 @@ KANDINSKY_VSR_MODEL_KEYS = (
 LAZY_POSTPROCESS_MODEL_KEYS = (
     *RELAYVSR_MODEL_KEYS,
     *RECAVSR_MODEL_KEYS,
+    "recavsr_dit_bf16",
     *KANDINSKY_VSR_MODEL_KEYS,
     *SEEDVR2_UPSCALE_MODEL_KEYS,
     "ltx25_pixel_upscaler_x2",

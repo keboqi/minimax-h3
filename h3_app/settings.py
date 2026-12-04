@@ -301,7 +301,9 @@ def resolve_settings(
     from .catalog import (
         LEGACY_TURBO_VARIANTS,
         RECAVSR_2X,
+        RECAVSR_2X_BF16,
         RECAVSR_4X,
+        RECAVSR_4X_BF16,
         RECAVSR_MAX_OUTPUT_SIDE,
         RECAVSR_OPTIONS,
     )
@@ -373,15 +375,16 @@ def resolve_settings(
         longest = max(output.width, output.height)
         scale = RECAVSR_OPTIONS[finishing.postprocess]
         if longest * scale > RECAVSR_MAX_OUTPUT_SIDE:
-            if finishing.postprocess == RECAVSR_4X and longest * RECAVSR_OPTIONS[RECAVSR_2X] <= RECAVSR_MAX_OUTPUT_SIDE:
+            downgrade = {RECAVSR_4X: RECAVSR_2X, RECAVSR_4X_BF16: RECAVSR_2X_BF16}.get(finishing.postprocess)
+            if downgrade and longest * RECAVSR_OPTIONS[downgrade] <= RECAVSR_MAX_OUTPUT_SIDE:
                 finishing = replace(
                     finishing,
                     postprocess=adjusted(
                         "postprocess",
-                        RECAVSR_4X,
-                        RECAVSR_2X,
-                        f"{RECAVSR_4X} exceeds the {RECAVSR_MAX_OUTPUT_SIDE}-pixel ReCaVSR limit at "
-                        f"{output.width}×{output.height}; using {RECAVSR_2X}.",
+                        finishing.postprocess,
+                        downgrade,
+                        f"{finishing.postprocess} exceeds the {RECAVSR_MAX_OUTPUT_SIDE}-pixel ReCaVSR limit at "
+                        f"{output.width}×{output.height}; using {downgrade}.",
                     ),
                 )
             else:
