@@ -162,6 +162,13 @@ export function startWorkspace() {
     gpu.dataset.ready = String(state.boot.gpu);
     gpu.textContent = state.boot.gpu ? "GPU ready" : "Prepare only";
     gpu.title = state.boot.gpu ? "" : "No GPU here: write, cast and manage voices, then speak the project in Studio.";
+    const engineChip = $("engine-chip");
+    if (engineChip) {
+      const engId = state.project?.settings?.tts_engine || "drama3";
+      const eng = state.boot.tts_engines?.find((item) => item.id === engId);
+      engineChip.hidden = !eng;
+      if (eng) engineChip.textContent = eng.label;
+    }
     layout.renderScriptOverview(state.project, state.estimate);
   }
 
@@ -185,6 +192,7 @@ export function startWorkspace() {
     $("step-cast").dataset.state = missing || !project.cast.length ? "needs" : "done";
     const result = project.result;
     $("mix-summary").textContent = result ? `${clock(result.duration)} · ${result.takes.length} takes` : "Not spoken yet";
+    $("step-mix").dataset.state = result ? "done" : "needs";
     // Illustrate is there only where images can be drawn or played.
     $("step-illustrate").hidden = !state.boot.video;
     $("step-illustrate").previousElementSibling.hidden = !state.boot.video;
@@ -545,6 +553,7 @@ export function startWorkspace() {
     remix.hidden = !project.music_pending;
     const needsMusicGen = settings.music_enabled && !project.background_music;
     remix.disabled = isRunning() || videoRunning() || (needsMusicGen && !state.boot.gpu) || (!available && settings.music_enabled);
+    layout.renderCastOverview(project);
   }
 
   function renderActions() {
@@ -621,9 +630,9 @@ export function startWorkspace() {
     }
     $("speak").textContent = result ? "Speak again" : "Speak";
     $("speak").disabled = running || savingVideo || !state.boot.gpu;
-    $("remix").disabled = running || savingVideo || !result;
+    $("remix").disabled = running || savingVideo || !result || !state.boot.gpu;
     $("speak").title = state.boot.gpu ? "" : NO_GPU;
-    $("remix").title = "";
+    $("remix").title = state.boot.gpu ? "" : NO_GPU;
     $("remix").hidden = !result;
     $("interrupt").hidden = !running;
     $("video-interrupt").hidden = !savingVideo;
@@ -637,6 +646,8 @@ export function startWorkspace() {
     $("screen-cast").hidden = state.screen !== "cast";
     $("screen-illustrate").hidden = state.screen !== "illustrate";
     $("layout").hidden = state.screen !== "script";
+    const kbdHints = $("kbd-hints");
+    if (kbdHints) kbdHints.hidden = !(PLAYER_SCREENS.includes(state.screen) && state.project?.result);
     // One player for the mix: it sits at the top of whichever step shows it.
     if (PLAYER_SCREENS.includes(state.screen)) {
       const host = $(`screen-${state.screen}`);
@@ -723,6 +734,10 @@ export function startWorkspace() {
     if (playhead && duration > 0) {
       playhead.hidden = false;
       playhead.style.left = `${Math.min(100, time / duration * 100)}%`;
+    }
+    const compactFill = $("compact-scrub-fill");
+    if (compactFill && duration > 0) {
+      compactFill.style.width = `${Math.min(100, time / duration * 100)}%`;
     }
     const clockText = $("clock");
     if (clockText) clockText.textContent = `${clock(time)} / ${clock(duration)}`;
@@ -1450,10 +1465,23 @@ export function startWorkspace() {
   function showEmpty() {
     $("loading").hidden = true;
     $("empty").hidden = false;
+    const examples = state.boot?.examples || [];
+    const startWithExample = async (example) => {
+      const base = example.label.replace(/^[^:：]+[:：]\s*/, "").trim() || "Example";
+      await createProject(base);
+      if (state.project) await loadExample(example);
+    };
     $("empty").replaceChildren(
-      h("h1", {}, "No Soundstage projects yet"),
-      h("p", {}, "Start one here: write or paste a story, and the writer turns it into a script."),
-      h("p", {}, h("button", {type: "button", class: "btn btn-primary", onclick: newProject}, "New project")));
+      h("h1", {}, "Start a Soundstage production"),
+      h("p", {}, "Write or paste a story, let the writer cast speakers and stage sounds, then speak and illustrate it."),
+      h("p", {style: {marginTop: "14px"}},
+        h("button", {type: "button", class: "btn btn-primary", onclick: newProject}, "New project")),
+      examples.length ? h("div", {class: "empty-examples"},
+        examples.map((example) => h("button", {type: "button", class: "empty-example-card", onclick: () => startWithExample(example)},
+          h("strong", {}, example.label),
+          h("span", {}, "Create project from built-in example")))) : null,
+      h("p", {class: "small muted"}, state.boot?.gpu ? "GPU ready · Full voice, speech, music and illustration pipeline available."
+        : "Prepare only (CPU Workshop) · Write scripts, cast voices and plan shots here, then open Studio to generate."));
   }
 
   async function start() {
@@ -1571,7 +1599,7 @@ export function startWorkspace() {
     window.addEventListener("pagehide", flushOnLeave);
     document.addEventListener("keydown", (event) => {
       const typing = Boolean(event.target.closest("input, select, textarea, [contenteditable]"));
-      if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && state.boot?.gpu && state.project && !isRunning()) {
+      if (!typing && (event.ctrlKey || event.metaKey) && event.key === "Enter" && state.boot?.gpu && state.project && !isRunning()) {
         event.preventDefault();
         if (state.screen === "mix") speak("generate");
         else if (state.screen === "script" || state.screen === "cast") { show("mix"); speak("generate"); }
@@ -1733,6 +1761,7 @@ export function startWorkspace() {
     toast,
     clearHistoryTakes,
     jumpToScript: (kind, index) => jump.jumpToScript(kind, index),
+    selectMixTab: (tabId) => layout.selectMixTab(tabId),
   });
   const {videoRunning, visualSource, setMediaMode, videoFileButton, paintStills, videoField, renderVideo,
          renderIllustrateActions, illustrateSummary, shotLanes} = createVideo({

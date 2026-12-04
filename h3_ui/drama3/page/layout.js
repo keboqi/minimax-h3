@@ -162,6 +162,17 @@ export function createLayout({$, shortMode, clock}) {
       soundsBadge.textContent = sounds.length ? `Sounds ${ready}/${sounds.length}` : "No sounds";
       soundsBadge.dataset.state = !sounds.length || ready === sounds.length ? "ready" : "needs";
     }
+    const musicBadge = $("cast-overview-music");
+    if (musicBadge) {
+      const ms = project.music_settings;
+      if (ms?.music_enabled) {
+        musicBadge.hidden = false;
+        musicBadge.textContent = ms.music_volume ? `Music On · ${ms.music_volume}%${ms.music_ducking ? " ducked" : ""}` : "Music On · muted";
+        musicBadge.dataset.state = project.background_music ? "ready" : "needs";
+      } else {
+        musicBadge.hidden = true;
+      }
+    }
   }
 
   return {bind, selectMixTab, setCastView, ensureCastSection, renderScriptOverview, renderCastOverview};

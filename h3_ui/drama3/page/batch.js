@@ -5,7 +5,7 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
   const LABELS = {waiting: "Waiting", producing: "Producing", done: "Done", failed: "Failed", stopped: "Stopped"};
   const STAGES = {script: "Script", cast: "Voices and sounds", music: "Background music", speak: "Speaking", plan: "Planning shots", illustrate: "Illustrating"};
   // ``followed`` is the batch and project the page last followed, so it follows each once.
-  const batchState = {batch: null, projects: null, selected: new Set(), timer: null, followed: null, illustrate: false};
+  const batchState = {batch: null, projects: null, selected: new Set(), timer: null, followed: null, illustrate: false, autoFollow: false, dismissedId: null};
 
   const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
@@ -39,7 +39,18 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
   }
 
   function queueView(batch) {
-    const nodes = [h("h3", {}, batch.active ? "Producing" : "Last batch"),
+    const nodes = [
+      h("div", {class: "batch-tools"},
+        h("h3", {}, batch.active ? "Producing" : "Last batch"),
+        h("span", {class: "spacer"}),
+        batch.active ? h("label", {class: "check small"},
+          h("input", {type: "checkbox", checked: batchState.autoFollow,
+            onchange: (event) => { batchState.autoFollow = event.target.checked; }}),
+          "Auto-follow active project") : null,
+        !batch.active ? h("button", {type: "button", class: "btn btn-small", onclick: () => {
+          batchState.dismissedId = batch.id;
+          render();
+        }}, "Dismiss") : null),
       h("div", {class: "batch-list"}, batch.items.map((item) => {
         const live = batch.active && item.name === batch.current;
         const note = live && batch.status ? `${STAGES[batch.stage] || "Starting"}: ${batch.status}` : item.detail;
@@ -81,10 +92,14 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
         h("h3", {}, "Choose projects"),
         h("span", {class: "spacer"}),
         h("button", {type: "button", class: "btn btn-small", onclick: () => {
+          projects.filter(selectable).forEach((project) => batchState.selected.add(project.name));
+          render();
+        }}, "Select all"),
+        h("button", {type: "button", class: "btn btn-small", onclick: () => {
           projects.filter((project) => selectable(project) && !project.generated)
             .forEach((project) => batchState.selected.add(project.name));
           render();
-        }}, "Select all not yet spoken"),
+        }}, "Not yet spoken"),
         h("button", {type: "button", class: "btn btn-small", disabled: !chosen.length,
           onclick: () => { batchState.selected.clear(); render(); }}, "Clear")),
       projects.length ? h("div", {class: "batch-list"}, projects.map((project) => {
@@ -113,8 +128,14 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
     renderChip();
     if (!$("batch-dialog").open) return;
     const batch = batchState.batch;
-    const nodes = [h("p", {class: "small muted"}, "Runs Auto-produce on each selected project in turn: rewrite the script if it needs it, make every missing voice and sound, then speak. It runs on the server, so this page can be closed; Jobs lists each step.")];
-    if (batch) nodes.push(...queueView(batch));
+    const svc = writerService?.() || {};
+    const writerDesc = svc.prompt_writer_backend === "OpenAI-compatible"
+      ? `OpenAI-compatible (${svc.openai_model || "default"})`
+      : `Gemini (${svc.gemini_prompt_model || state.boot?.writer?.gemini_model || "default"})`;
+    const nodes = [
+      h("p", {class: "small muted"}, `Runs Auto-produce on each selected project in turn using ${writerDesc} for unprepared scripts. Runs on the server, so this page can be closed.`),
+    ];
+    if (batch && (batch.active || batch.id !== batchState.dismissedId)) nodes.push(...queueView(batch));
     if (!batch?.active) nodes.push(...pickerView());
     $("batch-body").replaceChildren(...nodes.filter(Boolean));
   }
@@ -157,10 +178,9 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
       if (state.project?.name === before.current) openProject(before.current, {background: true});
     }
     const step = batch?.active && batch.current ? `${batch.id}:${batch.current}` : null;
-    if (step && step !== batchState.followed && state.project) {
+    if (step && step !== batchState.followed && state.project && batchState.autoFollow) {
       batchState.followed = step;
-      // The page moves on with the queue while it shows the project the queue just left, and
-      // picks up the run the queue started on the project it shows.
+      // Only switch the open project when the user opted into Auto-follow.
       if ((same && state.project.name === before.current) || (state.project.name === batch.current && !isRunning())) {
         openProject(batch.current, {background: true});
       }

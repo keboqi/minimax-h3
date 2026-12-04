@@ -945,11 +945,33 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       clearEffectPreview(modal.querySelector(".pass-preview canvas.still-effects"));
     };
     releasePreview();
+    const hasDraftChanges = () => {
+      if (mode !== "edit" || !shot || !draftSets) return false;
+      const catalog = state.boot.video.enhancement_presets || {};
+      const saved = setsToLayers(layersToSets(shot.effects ?? shot.default, catalog), catalog);
+      const current = setsToLayers(draftSets, catalog);
+      return JSON.stringify(saved) !== JSON.stringify(current);
+    };
+    const closeDialog = () => {
+      if (hasDraftChanges() && typeof confirm === "function" && !confirm("Discard unsaved visual effects changes for this shot?")) return;
+      stopPlayback();
+      closePresetDialog();
+      modal.close();
+    };
     modal.replaceChildren(h("div", {class: "library-head"},
+      mode === "edit" && shot && (panel()?.shots?.length || 0) > 1
+        ? button("← All shots", () => {
+          if (hasDraftChanges() && typeof confirm === "function" && !confirm("Leave this shot and discard unsaved effect changes?")) return;
+          stopPlayback();
+          mode = "batch";
+          refine = null;
+          render(true);
+        }, running) : null,
       h("h2", {id: "effect-pass-title"}, mode === "edit" && shot ? `Shot ${shot.index + 1} effects` : "Enhance visual effects"),
+      hasDraftChanges() ? h("span", {class: "chip"}, "Unsaved") : null,
       h("span", {class: "spacer"}),
       running ? button("Interrupt", interrupt) : null,
-      button("Close", () => { stopPlayback(); closePresetDialog(); modal.close(); })),
+      button("Close", closeDialog)),
     h("div", {class: "style-body pass-body"},
       running ? h("p", {role: "status"}, run.status) : null,
       ...(mode === "edit" && shot ? edit(shot, chatOpen) : batch())));

@@ -1,0 +1,617 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Soundstage — Mix &amp; Review Console</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #097261; text-decoration: none; }
+    a:hover { color: #065a4c; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Slim Studio Topbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 18px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}}">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="18" height="18" viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M5 15v-2M10 18v-8M14 21V7M18 17v-6M23 15v-2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">Soundstage</span>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <select aria-label="Active project" style="min-height: 34px; max-width: 240px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600">
+        <option selected="selected">Blackthorn Reef · Generated</option>
+        <option>Kunlun Echoes · Draft</option>
+      </select>
+      <span style="padding: 3px 9px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 11.5px; font-weight: 700">{{ activeEngineLabel }}</span>
+    </div>
+
+    <span style="flex: 1"></span>
+
+    <div style="display: flex; align-items: center; gap: 8px">
+      <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: {{ gpuBg }}; color: {{ gpuFg }}; font-size: 12px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ gpuDot }}"></span>
+        {{ gpuLabel }}
+      </span>
+      <a href="LibraryAndBatch.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Batch</a>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid {{t.ink}}; border-radius: 8px; background: {{t.ink}}; color: {{t.inkFg}}; font-size: 12.5px; font-weight: 600">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+        Auto-produce
+      </button>
+    </div>
+  </header>
+
+  <!-- Tier 2: 4-Step Pipeline Stepper -->
+  <nav aria-label="Production steps" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 18px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}}">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">1</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Script</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">32 lines</span></span>
+    </a>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <a href="CastAndSounds.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">2</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Cast &amp; sounds</strong><span style="font-size: 11.5px; color: {{t.muted}}">5 voices · 4 sounds</span></span>
+    </a>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <span aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Mix &amp; review</strong><span class="mono" style="font-size: 11.5px; color: {{t.accent}}; font-weight: 600">3:18 · 2 flagged</span></span>
+    </span>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <a href="IllustrateStudio.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 2px solid {{t.warn}}; color: {{t.warn}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Illustrate</strong><span style="font-size: 11.5px; color: {{t.warn}}">16 shots · 3 to draw</span></span>
+    </a>
+    <span style="flex: 1"></span>
+    <span class="mono" style="font-size: 11px; color: {{t.muted}}">Space Play · J/K Lines · C Captions</span>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px 18px; min-height: 0">
+
+    <!-- Master Transport, Video Stage & Multi-Track Timeline Card -->
+    <section aria-label="Mix player and timeline" style="border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; padding: 12px 16px; display: flex; flex-direction: column; gap: 12px">
+
+      <!-- Decluttered 3-Zone Transport Header -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px">
+        <!-- Zone 1: Play + Clock + Stereo Stage -->
+        <div style="display: flex; align-items: center; gap: 10px; min-width: 0">
+          <button type="button" onClick="{{ togglePlay }}" aria-label="{{ playBtnLabel }}" style="width: 42px; height: 42px; border-radius: 999px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center; flex: none; box-shadow: {{t.accentGlow}}">
+            <sc-if value="{{ playing }}" hint-placeholder-val="{{ false }}">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+            </sc-if>
+            <sc-if value="{{ paused }}" hint-placeholder-val="{{ true }}">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+            </sc-if>
+          </button>
+          <div style="display: flex; flex-direction: column; min-width: 0">
+            <strong style="font-size: 14.5px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">The Beacon of Blackthorn Reef</strong>
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span class="mono" style="font-size: 12px; font-weight: 600; color: {{t.accent}}">0:42 <span style="color: {{t.muted}}; font-weight: 400">/ 3:18</span></span>
+              <span style="display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 10.5px; color: {{t.muted}}" title="Stereo speaker pan (Left · Center · Right)">
+                L
+                <span style="position: relative; width: 46px; height: 8px; border-radius: 999px; background: {{t.lane}}">
+                  <span style="position: absolute; top: 1px; left: 26%; width: 6px; height: 6px; border-radius: 999px; background: {{t.tone0}}"></span>
+                  <span style="position: absolute; top: 1px; left: 50%; width: 6px; height: 6px; border-radius: 999px; background: {{t.toneNarrator}}"></span>
+                  <span style="position: absolute; top: 1px; left: 72%; width: 6px; height: 6px; border-radius: 999px; background: {{t.tone1}}"></span>
+                </span>
+                R
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <span style="flex: 1"></span>
+
+        <!-- Zone 2: Mode & Compact Timeline Controls -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+          <div role="group" aria-label="Player display mode" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+            <button type="button" onClick="{{ setAudioMode }}" aria-pressed="{{ isAudioStr }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{ audioTabBg }}; color: {{ audioTabFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ audioTabShadow }}">Audio</button>
+            <button type="button" onClick="{{ setVideoMode }}" aria-pressed="{{ isVideoStr }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{ videoTabBg }}; color: {{ videoTabFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ videoTabShadow }}">Video</button>
+          </div>
+          <button type="button" onClick="{{ toggleCompact }}" aria-pressed="{{ compactStr }}" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">{{ compactLabel }}</button>
+          <span style="width: 1px; height: 20px; background: {{t.lineSoft}}"></span>
+          <!-- Zone 3: Exports & Maintenance Overflow -->
+          <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12.5px; font-weight: 700">Save to Media · 1080p</button>
+          <button type="button" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">SRT</button>
+          <button type="button" title="14 unused history takes (48 MB) can be cleared" style="display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.muted}}; font-size: 12px; font-weight: 600">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>
+            Clean 14 takes
+          </button>
+        </div>
+      </div>
+
+      <!-- Player Deck: Video Stage (stays visible even in Compact timeline!) + Timeline -->
+      <div style="display: flex; flex-wrap: wrap; align-items: stretch; gap: 14px">
+        <!-- Video Stage (with its own sleek bottom micro-bar for Subtitles, FX & Speed!) -->
+        <sc-if value="{{ isVideo }}" hint-placeholder-val="{{ true }}">
+          <div style="flex: 0 0 326px; display: flex; flex-direction: column; gap: 7px">
+            <div style="position: relative; aspect-ratio: 16 / 9; width: 100%; border-radius: 10px; overflow: hidden; background: #0d1412; border: 1px solid {{t.line}}">
+              <img src="/_blob/cbb8df54e8a425e29c54c7fda3a9a4ad" alt="Shot 3 watchroom preview" style="width: 100%; height: 100%; object-fit: cover; display: block">
+              <span class="mono" style="position: absolute; top: 8px; left: 8px; padding: 2px 7px; border-radius: 6px; background: rgba(14, 22, 19, 0.78); color: #eaf2ee; font-size: 10.5px; font-weight: 600">Shot 3 · WebGPU FX</span>
+              <button type="button" aria-label="Fullscreen video" style="position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; border-radius: 6px; border: 0; background: rgba(14, 22, 19, 0.72); color: #eaf2ee; display: inline-flex; align-items: center; justify-content: center">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
+              </button>
+              <!-- Word-by-word karaoke caption -->
+              <div style="position: absolute; left: 10px; right: 10px; bottom: 8px; padding: 5px 10px; border-radius: 7px; background: rgba(10, 15, 13, 0.78); color: #ffffff; font-size: 12px; text-align: center; line-height: 1.35">
+                <span style="color: #7de0c5">Three nights. Look at the</span> <span style="background: rgba(125, 224, 197, 0.25); padding: 0 3px; border-radius: 3px; font-weight: 600">copper</span> voltmeter—
+              </div>
+            </div>
+            <!-- Video Stage Micro-Controls Bar -->
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; font-size: 11.5px">
+              <label style="display: inline-flex; align-items: center; gap: 5px; font-weight: 600; cursor: pointer">
+                <input type="checkbox" checked="checked" style="width: 14px; height: 14px; accent-color: {{t.accent}}">
+                <span>CC</span>
+              </label>
+              <div style="display: inline-flex; align-items: center; gap: 3px">
+                <button type="button" aria-label="Smaller captions" style="min-height: 22px; padding: 0 5px; border-radius: 4px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 11px; font-weight: 600">A−</button>
+                <span class="mono" style="font-size: 11px; color: {{t.muted}}; padding: 0 2px">100%</span>
+                <button type="button" aria-label="Larger captions" style="min-height: 22px; padding: 0 5px; border-radius: 4px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 11px; font-weight: 600">A+</button>
+              </div>
+              <label style="display: inline-flex; align-items: center; gap: 5px; font-weight: 600; cursor: pointer">
+                <input type="checkbox" checked="checked" style="width: 14px; height: 14px; accent-color: {{t.accent}}">
+                <span>FX</span>
+              </label>
+              <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11px; color: {{t.text}}">1.0×</span>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- Timeline Panel -->
+        <div style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; gap: 8px; justify-content: center">
+          <!-- Compact Scrub Bar (when Compact is ON) -->
+          <sc-if value="{{ compact }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}">
+              <div style="display: flex; justify-content: space-between; font-size: 11.5px; color: {{t.muted}}">
+                <span style="font-weight: 600; color: {{t.text}}">Compact scrub · Line 7 (Marcus)</span>
+                <span class="mono">0:42 / 3:18</span>
+              </div>
+              <div style="position: relative; height: 14px; border-radius: 999px; background: {{t.lane}}; overflow: hidden">
+                <span style="position: absolute; left: 0; top: 0; bottom: 0; width: 24%; background: {{t.accent}}; border-radius: 999px"></span>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Full Multi-Track DAW Timeline -->
+          <sc-if value="{{ showFullTimeline }}" hint-placeholder-val="{{ true }}">
+            <div style="display: grid; grid-template-columns: 98px minmax(0, 1fr); column-gap: 10px; row-gap: 5px; align-items: center">
+              <span></span>
+              <!-- Time Ruler -->
+              <div class="mono" style="display: flex; justify-content: space-between; font-size: 10.5px; color: {{t.muted}}; padding: 0 2px">
+                <span>0:00</span><span>0:30</span><span>1:00</span><span>1:30</span><span>2:00</span><span>2:30</span><span>3:00</span>
+              </div>
+
+              <!-- Shots Lane -->
+              <span style="font-size: 11px; font-weight: 700; color: {{t.accent}}; text-transform: uppercase; letter-spacing: 0.05em">Shots</span>
+              <div style="position: relative; height: 28px; display: grid; grid-template-columns: 16fr 15fr 20fr 18fr 17fr 14fr; gap: 3px">
+                <div style="border-radius: 4px; background: {{t.lane}}; border: 1px solid {{t.line}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.muted}}">1</div>
+                <div style="border-radius: 4px; background: {{t.lane}}; border: 1px solid {{t.line}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.muted}}">2</div>
+                <div style="border-radius: 4px; background: {{t.accentSoft}}; border: 1.5px solid {{t.accent}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.accent}}">3 · flicker</div>
+                <div style="border-radius: 4px; background: {{t.lane}}; border: 1px solid {{t.line}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.muted}}">4</div>
+                <div style="border-radius: 4px; background: {{t.lane}}; border: 1px dashed {{t.warn}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.warn}}">5</div>
+                <div style="border-radius: 4px; background: {{t.lane}}; border: 1px solid {{t.line}}; padding: 2px 5px; font-size: 10px; font-weight: 700; color: {{t.muted}}">6</div>
+                <span style="position: absolute; left: 36%; top: -4px; bottom: -116px; width: 2px; background: {{t.text}}; z-index: 4; pointer-events: none"></span>
+              </div>
+
+              <!-- Speaker Lanes -->
+              <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: {{t.tone0}}"><span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.tone0}}"></span>Elena</span>
+              <div style="position: relative; height: 22px; border-radius: 5px; background: {{t.lane}}">
+                <span style="position: absolute; left: 10%; top: 3px; width: 12%; height: 16px; border-radius: 3px; background: {{t.tone0}}"></span>
+                <span style="position: absolute; left: 48%; top: 3px; width: 14%; height: 16px; border-radius: 3px; background: {{t.tone0}}"></span>
+                <span style="position: absolute; left: 74%; top: 3px; width: 11%; height: 16px; border-radius: 3px; background: {{t.tone0}}"></span>
+              </div>
+
+              <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: {{t.tone1}}"><span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.tone1}}"></span>Marcus</span>
+              <div style="position: relative; height: 22px; border-radius: 5px; background: {{t.lane}}">
+                <span style="position: absolute; left: 24%; top: 3px; width: 18%; height: 16px; border-radius: 3px; background: {{t.tone1}}; box-shadow: 0 0 0 2px {{t.surface}}, 0 0 0 3.5px {{t.text}}"></span>
+                <span style="position: absolute; left: 63%; top: 3px; width: 10%; height: 16px; border-radius: 3px; background: {{t.tone1}}"></span>
+              </div>
+
+              <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: {{t.tone3}}"><span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.tone3}}"></span>Vance</span>
+              <div style="position: relative; height: 22px; border-radius: 5px; background: {{t.lane}}">
+                <span style="position: absolute; left: 43%; top: 3px; width: 9%; height: 16px; border-radius: 3px; background: {{t.tone3}}"></span>
+              </div>
+
+              <!-- Sounds & Music Lanes -->
+              <span style="font-size: 11px; font-weight: 700; color: {{t.muted}}; text-transform: uppercase; letter-spacing: 0.05em">Sounds</span>
+              <div style="position: relative; height: 22px; border-radius: 5px; background: {{t.lane}}">
+                <button type="button" onClick="{{ pickSoundClip }}" style="position: absolute; left: 1%; top: 3px; width: 52%; height: 16px; border: 0; border-radius: 3px; background: {{t.bedLine}}; color: {{t.new}}; font-size: 10px; font-weight: 700; text-align: left; padding: 0 6px">reef_storm</button>
+                <button type="button" onClick="{{ pickSoundClip }}" style="position: absolute; left: 41%; top: 3px; width: 9%; height: 16px; border: 0; border-radius: 3px; background: {{t.cueLine}}; color: {{t.cueInk}}; font-size: 10px; font-weight: 700; text-align: left; padding: 0 5px">radio</button>
+                <span style="position: absolute; left: 56%; top: 3px; width: 42%; height: 16px; border-radius: 3px; background: {{t.bedLine}}; color: {{t.new}}; font-size: 10px; font-weight: 700; padding: 0 6px; line-height: 16px">chamber_hum</span>
+              </div>
+
+              <span style="font-size: 11px; font-weight: 700; color: {{t.muted}}; text-transform: uppercase; letter-spacing: 0.05em">Music</span>
+              <div style="position: relative; height: 18px; border-radius: 5px; background: {{t.lane}}">
+                <span style="position: absolute; left: 0; right: 0; top: 3px; height: 12px; border-radius: 3px; background: {{t.bedSoft}}; border: 1px solid {{t.bedLine}}; font-size: 9.5px; color: {{t.new}}; padding: 0 6px; line-height: 10px">Background score · 18% ducked</span>
+              </div>
+            </div>
+
+            <!-- Timeline Footer: Legend + Zoom Pills -->
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 2px; font-size: 11.5px; color: {{t.muted}}">
+              <span>Click clip to inspect · double-click to jump to Script</span>
+              <span style="flex: 1"></span>
+              <div role="group" aria-label="Timeline zoom" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; background: {{t.lane}}">
+                <sc-for list="{{ zoomPills }}" as="zp" hint-placeholder-count="4">
+                  <button type="button" onClick="{{ zp.pick }}" aria-pressed="{{ zp.pressed }}" class="mono" style="min-height: 24px; padding: 0 8px; border: 0; border-radius: 5px; background: {{ zp.bg }}; color: {{ zp.fg }}; font-size: 11px; font-weight: 600; box-shadow: {{ zp.shadow }}">{{ zp.label }}</button>
+                </sc-for>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2-Column Lines Review & Inspector -->
+    <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px; min-height: 0; align-items: stretch">
+
+      <!-- Left: Timed Lines & Word-Level Karaoke List -->
+      <section aria-label="Spoken lines" style="flex: 999 1 580px; min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid {{t.lineSoft}}">
+          <h2 style="margin: 0; font-size: 15px; font-weight: 700; color: {{t.text}}">Lines</h2>
+          <div role="group" aria-label="Filter lines by take status" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+            <sc-for list="{{ filterTabs }}" as="ft" hint-placeholder-count="4">
+              <button type="button" onClick="{{ ft.pick }}" aria-pressed="{{ ft.pressed }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 7px; background: {{ ft.bg }}; color: {{ ft.fg }}; font-size: 12px; font-weight: 600; box-shadow: {{ ft.shadow }}">{{ ft.label }}</button>
+            </sc-for>
+          </div>
+          <span style="flex: 1"></span>
+          <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: {{t.muted}}; cursor: pointer">
+            <input type="checkbox" checked="checked" style="width: 16px; height: 16px; accent-color: {{t.accent}}">
+            <span>Follow playback</span>
+          </label>
+        </div>
+
+        <div style="flex: 1; display: flex; flex-direction: column; overflow: auto">
+          <sc-for list="{{ visibleLines }}" as="ln" hint-placeholder-count="6">
+            <button type="button" onClick="{{ ln.pick }}" aria-pressed="{{ ln.pressed }}" style="display: grid; grid-template-columns: 32px 92px 86px minmax(0, 1fr) auto; gap: 10px; align-items: baseline; width: 100%; min-height: 48px; padding: 10px 16px; border: 0; border-bottom: 1px solid {{t.lineSoft}}; background: {{ ln.bg }}; box-shadow: {{ ln.bar }}; text-align: left">
+              <span class="mono" style="font-size: 12px; color: {{t.muted}}">{{ ln.num }}</span>
+              <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: {{ ln.tone }}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ ln.tone }}; flex: none"></span>
+                {{ ln.speaker }}
+              </span>
+              <span class="mono" style="font-size: 11.5px; color: {{ ln.timeColor }}; font-weight: {{ ln.timeWeight }}">{{ ln.time }}</span>
+              <span style="font-size: 14px; color: {{t.text}}; line-height: 1.45">{{ ln.text }}</span>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{ ln.badgeBg }}; color: {{ ln.badgeFg }}; font-size: 11.5px; font-weight: 700">{{ ln.statusLabel }}</span>
+            </button>
+          </sc-for>
+        </div>
+      </section>
+
+      <!-- Right: Tabbed Mix Inspector + Illustrated Video Pointer -->
+      <aside aria-label="Mix inspector" style="flex: 0 0 396px; display: flex; flex-direction: column; gap: 10px">
+        <section style="flex: 1; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden">
+          <div role="tablist" aria-label="Inspector tabs" style="display: flex; gap: 18px; padding: 0 16px; border-bottom: 1px solid {{t.lineSoft}}">
+            <button type="button" role="tab" onClick="{{ setLineTab }}" aria-selected="{{ isLineTabStr }}" style="min-height: 40px; padding: 0 2px; border: 0; border-bottom: 2px solid {{ lineTabBorder }}; background: transparent; color: {{ lineTabColor }}; font-size: 13px; font-weight: 700">{{ inspectTabTitle }}</button>
+            <button type="button" role="tab" onClick="{{ setSoundTab }}" aria-selected="{{ isSoundTabStr }}" style="min-height: 40px; padding: 0 2px; border: 0; border-bottom: 2px solid {{ soundTabBorder }}; background: transparent; color: {{ soundTabColor }}; font-size: 13px; font-weight: 700">How it sounds</button>
+          </div>
+
+          <!-- TAB 1: PICKED LINE (OR PICKED SOUND) -->
+          <sc-if value="{{ isLineTab }}" hint-placeholder-val="{{ true }}">
+            <div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto">
+              <sc-if value="{{ isSoundPicked }}" hint-placeholder-val="{{ false }}">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                  <div style="display: flex; align-items: center; gap: 6px">
+                    <span style="padding: 2px 8px; border-radius: 999px; background: {{t.bedSoft}}; color: {{t.new}}; font-size: 11.5px; font-weight: 700">Looped bed</span>
+                    <strong class="mono" style="font-size: 14px">reef_storm</strong>
+                  </div>
+                  <button type="button" onClick="{{ backToLine }}" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Back to line</button>
+                </div>
+                <p style="margin: 0; font-size: 14px; color: {{t.text}}">Gale wind and Atlantic surf hammering stone walls.</p>
+                <span class="mono" style="font-size: 12px; color: {{t.muted}}">0:00 – 1:42 (102.0 s · vol 0.45)</span>
+                <div style="display: flex; gap: 8px">
+                  <button type="button" style="flex: 1; min-height: 38px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Play in mix</button>
+                  <a href="Main.dc.html" style="display: inline-flex; align-items: center; justify-content: center; flex: 1; min-height: 38px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600">View in Script</a>
+                </div>
+              </sc-if>
+
+              <sc-if value="{{ isLinePicked }}" hint-placeholder-val="{{ true }}">
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="mono" style="font-size: 12px; color: {{t.muted}}">Line {{ activeLine.num }}</span>
+                  <span style="color: {{t.muted}}">·</span>
+                  <strong style="font-size: 13.5px; color: {{ activeLine.tone }}">{{ activeLine.speaker }}</strong>
+                  <span style="flex: 1"></span>
+                  <button type="button" onClick="{{ prevLine }}" aria-label="Previous line" style="width: 32px; height: 32px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: inline-flex; align-items: center; justify-content: center">‹</button>
+                  <button type="button" onClick="{{ nextLine }}" aria-label="Next line" style="width: 32px; height: 32px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: inline-flex; align-items: center; justify-content: center">›</button>
+                </div>
+
+                <p style="margin: 0; font-size: 16.5px; font-weight: 500; line-height: 1.5; color: {{t.text}}">{{ activeLine.text }}</p>
+
+                <!-- Raw Take Audition Card -->
+                <div style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}">
+                  <button type="button" aria-label="Play isolated raw take" style="width: 34px; height: 34px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+                  </button>
+                  <div style="flex: 1; height: 6px; border-radius: 999px; background: {{t.lane}}; overflow: hidden">
+                    <span style="display: block; width: 46%; height: 100%; background: {{t.accent}}"></span>
+                  </div>
+                  <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">{{ activeLine.dur }}</span>
+                  <span style="padding: 2px 8px; border-radius: 999px; background: {{ activeLine.badgeBg }}; color: {{ activeLine.badgeFg }}; font-size: 11px; font-weight: 700">{{ activeLine.statusLabel }}</span>
+                </div>
+
+                <!-- Flagged Warning Alert -->
+                <sc-if value="{{ activeLine.hasWarn }}" hint-placeholder-val="{{ true }}">
+                  <div role="alert" style="padding: 10px 12px; border-radius: 10px; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 12.5px; line-height: 1.45">
+                    <strong>Quality check flagged:</strong> {{ activeLine.warnText }}
+                  </div>
+                </sc-if>
+
+                <!-- Breeze-TTS-2 Auto-Translation Preview -->
+                <sc-if value="{{ isBreeze }}" hint-placeholder-val="{{ false }}">
+                  <div style="padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 5px; font-size: 12px">
+                    <strong style="color: {{t.text}}">Breeze-TTS-2 translation</strong>
+                    <span style="color: {{t.muted}}"><strong>Direction:</strong> Weathered elderly keeper, calm and deliberate pacing</span>
+                    <span style="color: {{t.muted}}"><strong>Spoken:</strong> Three nights. Look at the copper voltmeter—the needle is still pinned high.</span>
+                  </div>
+                </sc-if>
+
+                <div style="display: flex; gap: 8px; margin-top: 2px">
+                  <button type="button" style="flex: 1; min-height: 40px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Regenerate line</button>
+                  <button type="button" style="min-height: 40px; padding: 0 14px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600">Play in mix</button>
+                </div>
+                <span style="font-size: 11.5px; color: {{t.muted}}">Regenerate renders a fresh take of this line and remixes automatically.</span>
+              </sc-if>
+            </div>
+          </sc-if>
+
+          <!-- TAB 2: HOW IT SOUNDS (Speech Engine, Breeze Auto-Translate, Presets & Word Timing) -->
+          <sc-if value="{{ isSoundTab }}" hint-placeholder-val="{{ false }}">
+            <div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto">
+              <div style="display: flex; flex-direction: column; gap: 5px">
+                <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Speech engine</span>
+                <div role="group" aria-label="Speech engine" style="display: flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+                  <button type="button" onClick="{{ setDrama3 }}" aria-pressed="{{ isDrama3Str }}" style="flex: 1; min-height: 30px; border: 0; border-radius: 7px; background: {{ d3Bg }}; color: {{ d3Fg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ d3Shadow }}">Drama 3</button>
+                  <button type="button" onClick="{{ setBreeze }}" aria-pressed="{{ isBreezeStr }}" style="flex: 1; min-height: 30px; border: 0; border-radius: 7px; background: {{ brBg }}; color: {{ brFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ brShadow }}">Breeze-TTS-2</button>
+                </div>
+              </div>
+
+              <sc-if value="{{ isBreeze }}" hint-placeholder-val="{{ false }}">
+                <div style="padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 8px">
+                  <span style="font-size: 11.5px; font-weight: 700; color: {{t.text}}">Auto-translate before speaking</span>
+                  <div style="display: flex; gap: 4px; flex-wrap: wrap">
+                    <span style="padding: 3px 9px; border-radius: 7px; background: {{t.surface}}; border: 1px solid {{t.accent}}; color: {{t.accent}}; font-size: 11.5px; font-weight: 700">Single request</span>
+                    <span style="padding: 3px 9px; border-radius: 7px; background: {{t.surface}}; border: 1px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600">Line by line</span>
+                    <span style="padding: 3px 9px; border-radius: 7px; background: {{t.surface}}; border: 1px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600">Skip</span>
+                  </div>
+                  <select aria-label="Translation LLM" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px">
+                    <option selected="selected">gemma-4-26b-a4b-it (default · single)</option>
+                    <option>gemma-4-31b-it (line by line)</option>
+                    <option>OpenAI-compatible (from Writer)</option>
+                  </select>
+                </div>
+              </sc-if>
+
+              <div style="display: flex; flex-direction: column; gap: 5px">
+                <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Speech preset</span>
+                <div style="display: flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+                  <button type="button" style="flex: 1; min-height: 28px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12px; font-weight: 600">{{ preset1 }}</button>
+                  <button type="button" style="flex: 1; min-height: 28px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12px; font-weight: 600">{{ preset2 }}</button>
+                  <button type="button" style="flex: 1; min-height: 28px; border: 0; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 700; box-shadow: {{t.shadowSm}}">Expressive</button>
+                </div>
+              </div>
+
+              <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer">
+                <input type="checkbox" checked="checked" style="width: 17px; height: 17px; accent-color: {{t.accent}}">
+                <span>Word-by-word subtitles</span>
+              </label>
+
+              <!-- Word Timing Repair Card -->
+              <div style="padding: 10px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 12.5px"><strong>Word timing:</strong> 30 of 32 lines timed</span>
+                <span style="font-size: 11.5px; color: {{t.muted}}">Aligns remaining words from saved takes without re-speaking.</span>
+                <button type="button" style="align-self: flex-start; min-height: 32px; padding: 0 11px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Repair 2 missing lines</button>
+              </div>
+            </div>
+          </sc-if>
+        </section>
+
+        <!-- Compact Next-Step Illustrated Video Pointer -->
+        <section aria-label="Illustrated video" style="padding: 12px 14px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; align-items: center; justify-content: space-between; gap: 10px">
+          <div style="min-width: 0">
+            <div style="font-size: 13.5px; font-weight: 700; color: {{t.text}}">Illustrated video</div>
+            <div style="font-size: 12px; color: {{t.muted}}">13 of 16 shots drawn · 3 ready to draw</div>
+          </div>
+          <a href="IllustrateStudio.dc.html" style="display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600; flex: none">Open Illustrate</a>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Anchored Actionbar -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 18px; background: {{t.surface}}; border-top: 1px solid {{t.line}}">
+    <div style="display: flex; flex-direction: column; gap: 1px">
+      <strong style="font-size: 13.5px; color: {{t.flag}}">2 takes flagged for review</strong>
+      <span style="font-size: 12px; color: {{t.muted}}">Speak again reuses unchanged lines. Remix rebuilds sounds, staging and effects only.</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px">
+      <button type="button" style="min-height: 40px; padding: 0 15px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600">Remix</button>
+      <button type="button" style="min-height: 40px; padding: 0 18px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Speak again</button>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"showGPU":{"editor":"boolean","default":true,"section":"Environment"},"speechEngine":{"editor":"enum","options":["drama3","breeze_tts2"],"default":"drama3","section":"Speech"},"$preview":{"width":1440,"height":1020}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      mediaMode: 'video',
+      compact: false,
+      playing: false,
+      zoom: 1,
+      filter: 'all',
+      pickedLine: 2,
+      pickedSound: false,
+      inspectorTab: 'line',
+      engineOverride: null
+    };
+  }
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const gpu = this.props.showGPU ?? true;
+    const engine = this.state.engineOverride ?? (this.props.speechEngine ?? 'drama3');
+    const isBreeze = engine === 'breeze_tts2';
+
+    const t = isDark ? {
+      bg: '#0f1815', surface: '#16221f', raised: '#1c2a26', line: '#2d3f39', lineSoft: '#23332e',
+      text: '#eaf2ee', muted: '#9eb5aa', accent: '#5cd6b8', accentInk: '#0a241d', accentSoft: '#1a3830',
+      accentGlow: '0 4px 14px rgba(92,214,184,0.28)',
+      ink: '#eaf2ee', inkFg: '#0e1714', inkAccent: '#097261',
+      ok: '#7de0a5', okBg: '#173726', okDot: '#4cd384', warn: '#f8b76e', warnBg: '#3e220f',
+      flag: '#ffa3c2', flagBg: '#461c2b', new: '#9ac2ff', newBg: '#1a2c47', reused: '#b8c7c0', reusedBg: '#24332e',
+      lane: '#22312c', bedSoft: '#172536', bedLine: '#2c4a73', cueSoft: '#31240e', cueLine: '#765418', cueInk: '#f4cc7e',
+      toneNarrator: '#94a3b8', tone0: '#ff8787', tone1: '#74c0fc', tone2: '#a9e34b', tone3: '#b197fc',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.4)'
+    } : {
+      bg: '#f3f6f4', surface: '#ffffff', raised: '#f6f9f7', line: '#d6dfdb', lineSoft: '#e6edea',
+      text: '#14201c', muted: '#4b5b55', accent: '#097261', accentInk: '#ffffff', accentSoft: '#e0f2ec',
+      accentGlow: '0 4px 14px rgba(9,114,97,0.28)',
+      ink: '#14201c', inkFg: '#ffffff', inkAccent: '#6ee7c8',
+      ok: '#176239', okBg: '#e3f4ea', okDot: '#23a35a', warn: '#8c400a', warnBg: '#fdecd9',
+      flag: '#9b1d47', flagBg: '#fce4ec', new: '#1a4b96', newBg: '#e3eefc', reused: '#475752', reusedBg: '#ebf0ee',
+      lane: '#eaeff0', bedSoft: '#eff5fd', bedLine: '#bfd6f4', cueSoft: '#fdf5e6', cueLine: '#eec982', cueInk: '#6a4000',
+      toneNarrator: '#55657a', tone0: '#c92a2a', tone1: '#1864ab', tone2: '#2b8a3e', tone3: '#6741d9',
+      shadowSm: '0 1px 2px rgba(20,32,28,0.14)'
+    };
+
+    const rawLines = [
+      { num: 5, speaker: 'Narrator', tone: t.toneNarrator, time: '0:00–0:09', dur: '8.4 s', status: 'reused', statusLabel: 'Reused', text: 'The granite tower stood dark above the breaking reef.', hasWarn: false, warnText: '' },
+      { num: 6, speaker: 'Elena', tone: t.tone0, time: '0:11–0:19', dur: '7.6 s', status: 'new', statusLabel: 'New', text: 'That latch barely held. Marcus—how long has the lantern crown been dead?', hasWarn: false, warnText: '' },
+      { num: 7, speaker: 'Marcus', tone: t.tone1, time: '0:20–0:29', dur: '9.1 s', status: 'flagged', statusLabel: 'Flagged', text: 'Three nights. Look at the copper voltmeter—the needle is still pinned high.', hasWarn: true, warnText: 'Trailing silence exceeded 0.8s after “pinned high”. Regenerate or tighten pause.' },
+      { num: 8, speaker: 'Vance', tone: t.tone3, time: '0:31–0:38', dur: '6.2 s', status: 'flagged', statusLabel: 'Flagged', text: 'Blackthorn Watch, do not open the lower vault bulkhead!', hasWarn: true, warnText: 'Mild radio clipping detected on “bulkhead”.' },
+      { num: 9, speaker: 'Elena', tone: t.tone0, time: '0:39–0:44', dur: '4.8 s', status: 'new', statusLabel: 'New', text: 'Vance, you are breaking up—what is down there?', hasWarn: false, warnText: '' },
+      { num: 10, speaker: 'Marcus', tone: t.tone1, time: '0:42–0:47', dur: '4.5 s', status: 'reused', statusLabel: 'Reused', text: 'Too late. Listen to the floorboards.', hasWarn: false, warnText: '' }
+    ];
+
+    const badgeStyle = (s) => s === 'flagged' ? [t.flagBg, t.flag] : s === 'new' ? [t.newBg, t.new] : [t.reusedBg, t.reused];
+
+    const allLines = rawLines.map((ln, idx) => {
+      const selected = !this.state.pickedSound && this.state.pickedLine === idx;
+      const [bBg, bFg] = badgeStyle(ln.status);
+      return {
+        ...ln,
+        badgeBg: bBg,
+        badgeFg: bFg,
+        pressed: String(selected),
+        bg: selected ? t.accentSoft : 'transparent',
+        bar: selected ? ('inset 3px 0 0 ' + t.accent) : 'none',
+        timeColor: selected ? t.accent : t.muted,
+        timeWeight: selected ? '700' : '400',
+        pick: () => this.setState({ pickedLine: idx, pickedSound: false, inspectorTab: 'line' })
+      };
+    });
+
+    const visibleLines = this.state.filter === 'all' ? allLines : allLines.filter((l) => l.status === this.state.filter);
+    const activeLine = allLines[this.state.pickedLine] || allLines[0];
+
+    const filterTabs = [
+      { id: 'all', label: 'All 32' },
+      { id: 'new', label: 'New 4' },
+      { id: 'reused', label: 'Reused 26' },
+      { id: 'flagged', label: 'Flagged 2' }
+    ].map((f) => {
+      const on = this.state.filter === f.id;
+      return {
+        ...f,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ filter: f.id })
+      };
+    });
+
+    const zoomPills = [1, 2, 4, 8].map((z) => {
+      const on = this.state.zoom === z;
+      return {
+        label: z === 1 ? 'Fit' : (z + '×'),
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ zoom: z })
+      };
+    });
+
+    const isVideo = this.state.mediaMode === 'video';
+    const isLineTab = this.state.inspectorTab === 'line';
+
+    return {
+      t,
+      visibleLines,
+      activeLine,
+      filterTabs,
+      zoomPills,
+      isVideo,
+      isVideoStr: String(isVideo),
+      isAudioStr: String(!isVideo),
+      audioTabBg: !isVideo ? t.surface : 'transparent',
+      audioTabFg: !isVideo ? t.text : t.muted,
+      audioTabShadow: !isVideo ? t.shadowSm : 'none',
+      videoTabBg: isVideo ? t.surface : 'transparent',
+      videoTabFg: isVideo ? t.text : t.muted,
+      videoTabShadow: isVideo ? t.shadowSm : 'none',
+      setAudioMode: () => this.setState({ mediaMode: 'audio' }),
+      setVideoMode: () => this.setState({ mediaMode: 'video' }),
+      compact: this.state.compact,
+      showFullTimeline: !this.state.compact,
+      compactStr: String(this.state.compact),
+      compactLabel: this.state.compact ? 'Expand timeline' : 'Compact timeline',
+      toggleCompact: () => this.setState({ compact: !this.state.compact }),
+      playing: this.state.playing,
+      paused: !this.state.playing,
+      playBtnLabel: this.state.playing ? 'Pause mix' : 'Play mix',
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      isLineTab,
+      isSoundTab: !isLineTab,
+      isLineTabStr: String(isLineTab),
+      isSoundTabStr: String(!isLineTab),
+      lineTabBorder: isLineTab ? t.ink : 'transparent',
+      lineTabColor: isLineTab ? t.text : t.muted,
+      soundTabBorder: !isLineTab ? t.ink : 'transparent',
+      soundTabColor: !isLineTab ? t.text : t.muted,
+      inspectTabTitle: this.state.pickedSound ? 'Picked sound' : 'Picked line',
+      setLineTab: () => this.setState({ inspectorTab: 'line' }),
+      setSoundTab: () => this.setState({ inspectorTab: 'sound' }),
+      isSoundPicked: this.state.pickedSound,
+      isLinePicked: !this.state.pickedSound,
+      pickSoundClip: () => this.setState({ pickedSound: true, inspectorTab: 'line' }),
+      backToLine: () => this.setState({ pickedSound: false }),
+      prevLine: () => this.setState({ pickedLine: Math.max(0, this.state.pickedLine - 1), pickedSound: false }),
+      nextLine: () => this.setState({ pickedLine: Math.min(allLines.length - 1, this.state.pickedLine + 1), pickedSound: false }),
+      isBreeze,
+      isBreezeStr: String(isBreeze),
+      isDrama3Str: String(!isBreeze),
+      activeEngineLabel: isBreeze ? 'Breeze-TTS-2' : 'Drama 3',
+      d3Bg: !isBreeze ? t.surface : 'transparent',
+      d3Fg: !isBreeze ? t.text : t.muted,
+      d3Shadow: !isBreeze ? t.shadowSm : 'none',
+      brBg: isBreeze ? t.surface : 'transparent',
+      brFg: isBreeze ? t.text : t.muted,
+      brShadow: isBreeze ? t.shadowSm : 'none',
+      setDrama3: () => this.setState({ engineOverride: 'drama3' }),
+      setBreeze: () => this.setState({ engineOverride: 'breeze_tts2' }),
+      preset1: isBreeze ? 'Calm' : 'Strict',
+      preset2: isBreeze ? 'Natural' : 'Balance',
+      gpuBg: gpu ? t.okBg : t.raised,
+      gpuFg: gpu ? t.ok : t.muted,
+      gpuDot: gpu ? t.okDot : t.muted,
+      gpuLabel: gpu ? 'GPU ready' : 'Prepare only'
+    };
+  }
+}
+</script>
+</body>
+</html>

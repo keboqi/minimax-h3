@@ -28,6 +28,7 @@
         </div>
       </details>
       <span id="project-state" class="chip" role="status"></span>
+      <span id="engine-chip" class="chip chip-quiet" title="Active speech engine (change in Mix &rarr; How it sounds)" hidden></span>
       <span id="save-state" class="muted small" role="status"></span>
       <div class="mini-player" id="mini-player" hidden>
         <button type="button" class="btn btn-small btn-icon" id="mini-play" aria-label="Play or pause mix">▶</button>
@@ -35,14 +36,6 @@
         <button type="button" class="btn btn-small" id="mini-open" title="Jump to Mix &amp; review">Mix</button>
       </div>
       <span class="spacer"></span>
-      <div class="seg layout-toggle" role="group" aria-label="Layout" id="layout">
-        <button type="button" id="toggle-outline" aria-pressed="true" aria-label="Show the outline column" title="Outline column">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16M5.5 8h1.5M5.5 11h1.5"></path></svg>
-        </button>
-        <button type="button" id="toggle-writer" aria-pressed="true" aria-label="Show the writer column" title="Writer column">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16M17 8h1.5M17 11h1.5"></path></svg>
-        </button>
-      </div>
       <div class="seg" role="group" aria-label="Script mode" id="mode"></div>
       <span id="gpu" class="gpu"></span>
       <div class="auto-status" id="auto-status" role="status" hidden>
@@ -93,6 +86,8 @@
         <span class="step-dot" aria-hidden="true">4</span>
         <span class="step-text"><strong>Illustrate</strong><span id="illustrate-summary"></span></span>
       </button>
+      <span class="spacer"></span>
+      <span class="kbd-hints muted small num" id="kbd-hints" hidden>Space Play · ←/→ 5s · J/K Lines · C Captions</span>
     </nav>
   </div>
 
@@ -131,7 +126,16 @@
             <summary class="btn btn-small">Examples</summary>
             <div class="menu-items" id="example-items"></div>
           </details>
+          <div class="seg layout-toggle" role="group" aria-label="Workspace panels" id="layout">
+            <button type="button" id="toggle-outline" aria-pressed="true" aria-label="Show the outline column" title="Toggle outline panel">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16M5.5 8h1.5M5.5 11h1.5"></path></svg>
+            </button>
+            <button type="button" id="toggle-writer" aria-pressed="true" aria-label="Show the writer column" title="Toggle writer panel">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M15 4v16M17 8h1.5M17 11h1.5"></path></svg>
+            </button>
+          </div>
         </div>
+        <div class="code-mode-warn small" id="code-sound-warn" role="note" hidden>Basic mode ignores &lt;sound&gt; tags. Switch to Advanced in the top bar to hear them.</div>
         <div class="script-scroll" id="script-scroll">
           <div class="editor" id="code-view">
             <div class="editor-body">
@@ -211,6 +215,7 @@
       <div class="cast-overview-badges">
         <span class="overview-badge" id="cast-overview-voices"></span>
         <span class="overview-badge" id="cast-overview-sounds"></span>
+        <span class="overview-badge" id="cast-overview-music" hidden></span>
       </div>
       <div class="seg" role="group" aria-label="Cast view" id="cast-view-filter">
         <button type="button" data-view="split" aria-pressed="true">Split view</button>
@@ -242,8 +247,14 @@
           </div>
           <div class="table-wrap"><table class="sound-table" id="sound-table"></table></div>
           <div class="card-foot"><button type="button" class="btn btn-small" id="add-sound">Add sound</button></div>
+        </section>
+        <section class="card music-card" id="cast-music-card" aria-labelledby="music-card-title">
+          <div class="card-head music-card-head">
+            <h2 id="music-card-title">Background music</h2>
+            <span class="spacer"></span>
+            <label class="check music-enable-check"><input type="checkbox" id="music-enabled"> Enable score</label>
+          </div>
           <div class="sound-settings music-settings">
-            <label class="check"><input type="checkbox" id="music-enabled"> Background music</label>
             <div class="music-controls" id="music-controls" hidden>
               <label class="range-row" for="music-volume">
                 <span>Music volume</span>
@@ -314,6 +325,9 @@
 
   <!-- Illustrate: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
   <main class="main" id="screen-illustrate" hidden>
+    <div class="illustrate-bar" id="illustrate-bar">
+      <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
+    </div>
     <div class="columns illustrate-columns">
       <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>
       <aside class="side illustrate-side">
@@ -323,7 +337,6 @@
   </main>
 
   <footer class="actionbar">
-    <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
     <div class="actionbar-text" id="action-text">
       <strong id="action-title"></strong>
       <span id="action-detail" class="muted small"></span>

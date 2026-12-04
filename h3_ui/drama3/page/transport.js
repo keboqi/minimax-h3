@@ -35,10 +35,11 @@ export function createPoller(step, {delay = 1500, failed = () => {}, scope = () 
   function again() {
     clearTimeout(timer);
     const token = generation, owner = scope();
-    const wait = document.hidden ? Math.max(delay * 4, 6000) : delay;
+    const isHidden = () => typeof document !== "undefined" && Boolean(document.hidden);
+    const wait = isHidden() ? Math.max(delay * 4, 6000) : delay;
     timer = setTimeout(() => {
       if (token !== generation || owner !== scope()) return;
-      if (document.hidden) { pendingWhileHidden = true; again(); return; }
+      if (isHidden()) { pendingWhileHidden = true; again(); return; }
       pendingWhileHidden = false;
       runNow(token, owner);
     }, wait);

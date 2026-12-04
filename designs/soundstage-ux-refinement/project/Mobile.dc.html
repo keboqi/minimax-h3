@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Soundstage — Mobile</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #097261; text-decoration: none; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="display: flex; flex-direction: column; min-height: 844px; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45">
+
+  <!-- Slim Mobile Topbar (48px — never wraps to 3 rows!) -->
+  <header style="display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}}">
+    <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+      <svg width="17" height="17" viewBox="0 0 28 28" aria-hidden="true">
+        <path d="M5 15v-2M10 18v-8M14 21V7M18 17v-6M23 15v-2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"></path>
+      </svg>
+    </div>
+    <select aria-label="Active project" style="flex: 1; min-width: 0; min-height: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600">
+      <option selected="selected">Blackthorn Reef</option>
+      <option>Kunlun Echoes</option>
+    </select>
+    <span style="width: 10px; height: 10px; border-radius: 999px; background: {{t.okDot}}; flex: none" title="GPU ready"></span>
+    <button type="button" aria-label="More studio actions" style="width: 44px; height: 44px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="5" cy="12" r="1.2" fill="currentColor"></circle><circle cx="12" cy="12" r="1.2" fill="currentColor"></circle><circle cx="19" cy="12" r="1.2" fill="currentColor"></circle></svg>
+    </button>
+  </header>
+
+  <!-- Compact 4-Step Segmented Pill Nav -->
+  <nav aria-label="Soundstage steps" style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 6px 10px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}}">
+    <sc-for list="{{ navTabs }}" as="nt" hint-placeholder-count="4">
+      <button type="button" onClick="{{ nt.pick }}" aria-pressed="{{ nt.pressed }}" style="min-height: 44px; padding: 4px 2px; border: 0; border-radius: 9px; background: {{ nt.bg }}; color: {{ nt.fg }}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; box-shadow: {{ nt.shadow }}">
+        <span style="font-size: 12px; font-weight: 700">{{ nt.label }}</span>
+        <span class="mono" style="font-size: 10px; color: {{ nt.subColor }}">{{ nt.sub }}</span>
+      </button>
+    </sc-for>
+  </nav>
+
+  <!-- Mobile Body -->
+  <main style="flex: 1; padding: 12px; display: flex; flex-direction: column; gap: 12px">
+
+    <!-- MOBILE MIX VIEW (Default) -->
+    <sc-if value="{{ isMix }}" hint-placeholder-val="{{ true }}">
+      <!-- Video Stage + Play Bar -->
+      <section style="border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden; display: flex; flex-direction: column">
+        <div style="position: relative; aspect-ratio: 16 / 9; background: #0d1412">
+          <img src="/_blob/cbb8df54e8a425e29c54c7fda3a9a4ad" alt="Shot 3 preview" style="width: 100%; height: 100%; object-fit: cover; display: block">
+          <div style="position: absolute; left: 8px; right: 8px; bottom: 8px; padding: 5px 9px; border-radius: 7px; background: rgba(10, 15, 13, 0.8); color: #ffffff; font-size: 12px; text-align: center">
+            <span style="color: #7de0c5">Three nights. Look at the</span> <strong>copper</strong> voltmeter—
+          </div>
+        </div>
+        <div style="padding: 10px 12px; display: flex; align-items: center; gap: 10px">
+          <button type="button" onClick="{{ togglePlay }}" aria-label="{{ playLabel }}" style="width: 44px; height: 44px; border-radius: 999px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+          </button>
+          <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px">
+            <div style="display: flex; justify-content: space-between; font-size: 12px">
+              <strong style="color: {{t.text}}">Shot 3 · Marcus</strong>
+              <span class="mono" style="color: {{t.muted}}">0:42 / 3:18</span>
+            </div>
+            <div style="height: 6px; border-radius: 999px; background: {{t.lane}}; overflow: hidden">
+              <span style="display: block; width: 32%; height: 100%; background: {{t.accent}}"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Flagged Take Review Card -->
+      <section style="border-radius: 14px; border: 1px solid {{t.flag}}; background: {{t.surface}}; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px">
+        <div style="display: flex; align-items: center; justify-content: space-between">
+          <span style="font-size: 12.5px; font-weight: 700; color: {{t.tone1}}">Line 7 · Marcus</span>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 11px; font-weight: 700">Flagged</span>
+        </div>
+        <p style="margin: 0; font-size: 14.5px; color: {{t.text}}">Three nights. Look at the copper voltmeter—the needle is still pinned high.</p>
+        <div style="padding: 8px 10px; border-radius: 8px; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 12px">Trailing silence 0.8s detected.</div>
+        <div style="display: flex; gap: 8px">
+          <button type="button" style="flex: 1; min-height: 44px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Regenerate line</button>
+          <button type="button" style="min-height: 44px; padding: 0 14px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 13px; font-weight: 600">Raw take</button>
+        </div>
+      </section>
+
+      <!-- Compact Line List -->
+      <section style="border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden; display: flex; flex-direction: column">
+        <div style="padding: 10px 14px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; justify-content: space-between; align-items: center">
+          <strong style="font-size: 14px">Lines · 32</strong>
+          <span style="font-size: 12px; color: {{t.flag}}; font-weight: 600">2 flagged</span>
+        </div>
+        <div style="padding: 10px 14px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 2px">
+          <div style="display: flex; justify-content: space-between; font-size: 12px"><strong style="color: {{t.tone0}}">6 · Elena</strong><span class="mono" style="color: {{t.muted}}">0:11</span></div>
+          <span style="font-size: 13.5px; color: {{t.text}}">That latch barely held. How long has the crown been dead?</span>
+        </div>
+        <div style="padding: 10px 14px; background: {{t.accentSoft}}; display: flex; flex-direction: column; gap: 2px">
+          <div style="display: flex; justify-content: space-between; font-size: 12px"><strong style="color: {{t.tone1}}">7 · Marcus</strong><span class="mono" style="color: {{t.accent}}; font-weight: 700">0:20</span></div>
+          <span style="font-size: 13.5px; color: {{t.text}}">Three nights. Look at the copper voltmeter—</span>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- MOBILE SCRIPT VIEW -->
+    <sc-if value="{{ isScript }}" hint-placeholder-val="{{ false }}">
+      <section style="border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px">
+        <div style="display: flex; align-items: center; justify-content: space-between">
+          <strong style="font-size: 15px">Scene 1 · Watchroom</strong>
+          <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">0:00–0:54</span>
+        </div>
+        <div style="padding: 8px 10px; border-radius: 9px; border: 1px solid {{t.bedLine}}; background: {{t.bedSoft}}; font-size: 12px; color: {{t.new}}">
+          <strong>reef_storm</strong> · loop · vol 0.45
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <div style="padding: 10px; border-radius: 10px; background: {{t.raised}}">
+            <div style="font-size: 12px; font-weight: 700; color: {{t.tone0}}; margin-bottom: 3px">Elena · [breathless]</div>
+            <div>That latch barely held. Marcus—how long has the lantern crown been dead?</div>
+          </div>
+          <div style="padding: 10px; border-radius: 10px; background: {{t.accentSoft}}">
+            <div style="font-size: 12px; font-weight: 700; color: {{t.tone1}}; margin-bottom: 3px">Marcus · [steady]</div>
+            <div>Three nights. Look at the copper voltmeter—the needle is still pinned high.</div>
+          </div>
+        </div>
+        <button type="button" style="min-height: 44px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px; font-weight: 600">Open AI Writer drawer</button>
+      </section>
+    </sc-if>
+
+    <!-- MOBILE CAST VIEW -->
+    <sc-if value="{{ isCast }}" hint-placeholder-val="{{ false }}">
+      <section style="display: flex; flex-direction: column; gap: 10px">
+        <div style="padding: 12px 14px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; align-items: center; gap: 10px">
+          <span style="width: 36px; height: 36px; border-radius: 999px; background: {{t.raised}}; color: {{t.tone0}}; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">E</span>
+          <div style="flex: 1"><strong style="font-size: 14px">Elena</strong><div style="font-size: 12px; color: {{t.ok}}">Voice ready · 11 lines</div></div>
+          <button type="button" aria-label="Play Elena" style="width: 44px; height: 44px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}">▶</button>
+        </div>
+        <div style="padding: 12px 14px; border-radius: 12px; border: 1.5px solid {{t.warn}}; background: {{t.surface}}; display: flex; align-items: center; gap: 10px">
+          <span style="width: 36px; height: 36px; border-radius: 999px; background: {{t.raised}}; color: {{t.tone3}}; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">V</span>
+          <div style="flex: 1"><strong style="font-size: 14px">Vance</strong><div style="font-size: 12px; color: {{t.warn}}">No voice yet · 2 lines</div></div>
+          <button type="button" style="min-height: 44px; padding: 0 12px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Generate</button>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- MOBILE ILLUSTRATE VIEW -->
+    <sc-if value="{{ isIllustrate }}" hint-placeholder-val="{{ false }}">
+      <section style="display: flex; flex-direction: column; gap: 10px">
+        <div style="padding: 10px 12px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; align-items: center; gap: 10px">
+          <img src="/_blob/d1ee5ebdca182106fdb31f5564943181" alt="Editorial style" style="width: 56px; height: 34px; border-radius: 6px; object-fit: cover">
+          <div style="flex: 1"><strong style="font-size: 13px">Editorial Illustration</strong><div class="mono" style="font-size: 11px; color: {{t.muted}}">16:9 · 1080p HD</div></div>
+        </div>
+        <div style="padding: 12px; border-radius: 12px; border: 1px solid {{t.accent}}; background: {{t.surface}}; display: flex; flex-direction: column; gap: 8px">
+          <img src="/_blob/cbb8df54e8a425e29c54c7fda3a9a4ad" alt="Shot 8 gallery" style="width: 100%; aspect-ratio: 16 / 9; border-radius: 8px; object-fit: cover">
+          <div style="display: flex; justify-content: space-between; align-items: center">
+            <strong style="font-size: 14px">Shot 8 · Exterior Gallery</strong>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700">Changed</span>
+          </div>
+          <span style="font-size: 12.5px; color: {{t.muted}}">Rain (Behind Elena) · Pan Right · Cold Tint</span>
+        </div>
+      </section>
+    </sc-if>
+  </main>
+
+  <!-- Compact Pinned Bottom Dock (44px target height) -->
+  <footer style="display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: {{t.surface}}; border-top: 1px solid {{t.line}}">
+    <button type="button" style="min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600">Remix</button>
+    <button type="button" style="flex: 1; min-height: 44px; border: 0; border-radius: 10px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13.5px; font-weight: 700">{{ mobileCta }}</button>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      step: 'mix',
+      playing: false
+    };
+  }
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const t = isDark ? {
+      bg: '#0f1815', surface: '#16221f', raised: '#1c2a26', line: '#2d3f39', lineSoft: '#23332e',
+      text: '#eaf2ee', muted: '#9eb5aa', accent: '#5cd6b8', accentInk: '#0a241d', accentSoft: '#1a3830',
+      ink: '#eaf2ee', inkAccent: '#097261', ok: '#7de0a5', okDot: '#4cd384',
+      warn: '#f8b76e', warnBg: '#3e220f', flag: '#ffa3c2', flagBg: '#461c2b',
+      new: '#9ac2ff', bedSoft: '#172536', bedLine: '#2c4a73', lane: '#22312c',
+      tone0: '#ff8787', tone1: '#74c0fc', tone3: '#b197fc', shadowSm: '0 1px 2px rgba(0,0,0,0.4)'
+    } : {
+      bg: '#f3f6f4', surface: '#ffffff', raised: '#f6f9f7', line: '#d6dfdb', lineSoft: '#e6edea',
+      text: '#14201c', muted: '#4b5b55', accent: '#097261', accentInk: '#ffffff', accentSoft: '#e0f2ec',
+      ink: '#14201c', inkAccent: '#6ee7c8', ok: '#176239', okDot: '#23a35a',
+      warn: '#8c400a', warnBg: '#fdecd9', flag: '#9b1d47', flagBg: '#fce4ec',
+      new: '#1a4b96', bedSoft: '#eff5fd', bedLine: '#bfd6f4', lane: '#eaeff0',
+      tone0: '#c92a2a', tone1: '#1864ab', tone3: '#6741d9', shadowSm: '0 1px 2px rgba(20,32,28,0.14)'
+    };
+
+    const navTabs = [
+      { id: 'script', label: 'Script', sub: '32 ln' },
+      { id: 'cast', label: 'Cast', sub: '4/5' },
+      { id: 'mix', label: 'Mix', sub: '3:18' },
+      { id: 'illustrate', label: 'Shots', sub: '13/16' }
+    ].map((tab) => {
+      const on = this.state.step === tab.id;
+      return {
+        ...tab,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.accent : t.text,
+        subColor: on ? t.accent : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ step: tab.id })
+      };
+    });
+
+    const ctaMap = {
+      script: 'Next: Cast & sounds',
+      cast: 'Make missing 2',
+      mix: 'Speak again',
+      illustrate: 'Draw 3 shots'
+    };
+
+    return {
+      t,
+      navTabs,
+      isScript: this.state.step === 'script',
+      isCast: this.state.step === 'cast',
+      isMix: this.state.step === 'mix',
+      isIllustrate: this.state.step === 'illustrate',
+      mobileCta: ctaMap[this.state.step] || 'Speak again',
+      playLabel: this.state.playing ? 'Pause mix' : 'Play mix',
+      togglePlay: () => this.setState({ playing: !this.state.playing })
+    };
+  }
+}
+</script>
+</body>
+</html>

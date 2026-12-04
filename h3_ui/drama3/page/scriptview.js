@@ -749,6 +749,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
     $("visual-view").hidden = code;
     $("code-hint").hidden = !code;
     $("visual-hint").hidden = code;
+    $("syntax-strip")?.classList.toggle("is-visual", !code);
     for (const button of $("script-view").querySelectorAll("button")) button.setAttribute("aria-pressed", String(button.dataset.view === view));
     if (code) {
       stopPreview();

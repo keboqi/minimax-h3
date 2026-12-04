@@ -103,21 +103,26 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       const isPlaying = Boolean(speaker.clip && previewAudio && !previewAudio.paused && playingUrl === speaker.clip);
       const statusClass = working ? "" : speaker.needs_transcript ? "needs-transcript" : speaker.ready ? "ready" : "missing";
       const statusText = working ? "Working…" : speaker.needs_transcript ? "Needs transcript" : speaker.ready ? "Voice ready" : "No voice yet";
-      return h("button", {
-        type: "button", class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
+      const selected = pick?.kind === "voice" && pick.slot === speaker.slot;
+      return h("div", {
+        class: `cast-card${working ? " working" : ""}${speaker.ready ? " has-voice" : ""}${speaker.needs_transcript ? " needs-transcript" : ""}`,
         style: {"--tone": toneColor(tone)},
-        "aria-pressed": String(pick?.kind === "voice" && pick.slot === speaker.slot),
-        onclick: () => pickSlot("voice", speaker.slot),
+        "data-selected": String(selected),
       },
+      h("button", {
+        type: "button", class: "cast-card-select",
+        "aria-pressed": String(selected),
+        "aria-label": `Select speaker ${speaker.name} (${statusText})`,
+        onclick: () => pickSlot("voice", speaker.slot),
+      }),
       h("span", {class: "cast-card-head"}, h("span", {class: "cast-avatar", "aria-hidden": "true"}, [...speaker.name.trim()][0] || "?"),
         h("strong", {}, speaker.name),
         h("span", {}, count ? `${count} line${count > 1 ? "s" : ""}` : "no lines"),
-        speaker.clip && previewAudio ? h("span", {
-          role: "button", tabindex: "0", class: `inline-play${isPlaying ? " is-playing" : ""}`,
+        speaker.clip && previewAudio ? h("button", {
+          type: "button", class: `inline-play${isPlaying ? " is-playing" : ""}`,
           title: isPlaying ? `Pause ${speaker.name}` : `Play ${speaker.name}'s voice`,
           "aria-label": isPlaying ? `Pause ${speaker.name}` : `Play ${speaker.name}'s voice`,
           onclick: (ev) => toggleInlinePreview(ev, speaker.clip),
-          onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleInlinePreview(ev, speaker.clip); } },
         }, ICONS ? svg(isPlaying ? ICONS.pause : ICONS.play, 12, true) : (isPlaying ? "❚❚" : "▶")) : null),
       h("span", {class: "cast-wave", "aria-hidden": "true"}),
       h("span", {class: statusClass}, statusText),
@@ -226,6 +231,12 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       sourceSwitch("voice", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved voice"]]),
     ];
     if (chosen === "describe") {
+      if (speaker.source === "saved") {
+        parts.push(h("div", {class: "slot-detach-banner"},
+          h("span", {}, `Linked to saved voice “${speaker.saved_name || speaker.name}”. Detach to edit description.`),
+          h("button", {type: "button", class: "btn btn-small",
+            onclick: () => saveSlot("voice", slot, {source: "upload"}, {now: true})}, "Detach")));
+      }
       parts.push(
         field("Voice description", h("textarea", {rows: 4, value: speaker.description, disabled: speaker.source === "saved",
           placeholder: "Who they are and how they sound: age, tone, pace, accent.", oninput: (event) => save({description: event.target.value})})),
@@ -276,7 +287,11 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       spoken.length > 3 ? h("span", {class: "muted small"}, `and ${spoken.length - 3} more`) : null));
     if (state.project.speakers.length > 1) {
       parts.push(h("button", {type: "button", class: "danger-link",
-        onclick: () => (deleteSlot ? deleteSlot("voice", slot) : resizeSlots("voice", false))},
+        onclick: () => {
+          const hasData = Boolean(speaker.clip || speaker.description || speaker.source === "saved");
+          if (hasData && typeof confirm === "function" && !confirm(`Remove speaker slot “${speaker.name}”?`)) return;
+          (deleteSlot ? deleteSlot("voice", slot) : resizeSlots("voice", false));
+        }},
         "Remove this speaker slot"));
     }
     return parts;
@@ -301,6 +316,12 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
       sourceSwitch("sound", slot, chosen, [["describe", "Describe"], ["upload", "Upload clip"], ["saved", "Saved sound"]]),
     ];
     if (chosen === "describe") {
+      if (sound.source === "saved") {
+        parts.push(h("div", {class: "slot-detach-banner"},
+          h("span", {}, `Linked to saved sound “${sound.save_name || sound.name}”. Detach to edit description.`),
+          h("button", {type: "button", class: "btn btn-small",
+            onclick: () => saveSlot("sound", slot, {source: "upload"}, {now: true})}, "Detach")));
+      }
       parts.push(
         field("What it sounds like", h("textarea", {rows: 3, value: sound.description, disabled: sound.source === "saved",
           placeholder: "Steady rain on canvas awnings, distant traffic", oninput: (event) => save({description: event.target.value})})),
@@ -329,7 +350,11 @@ export function createCast({state, $, h, toneColor, svg, NO_GPU, AUTO_STAGES, au
     }
     parts.push(noteBox("sound", slot));
     if (deleteSlot) {
-      parts.push(h("button", {type: "button", class: "danger-link", onclick: () => deleteSlot("sound", slot)}, "Remove this sound slot"));
+      parts.push(h("button", {type: "button", class: "danger-link", onclick: () => {
+        const hasData = Boolean(sound.clip || sound.description || sound.source === "saved");
+        if (hasData && typeof confirm === "function" && !confirm(`Remove sound slot “${sound.name || `Sound ${sound.slot + 1}`}”?`)) return;
+        deleteSlot("sound", slot);
+      }}, "Remove this sound slot"));
     }
     return parts;
   }

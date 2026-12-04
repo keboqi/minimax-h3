@@ -24,17 +24,19 @@ export function lineTakes(result) {
   return matches;
 }
 
-export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}}) {
+export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, takeAudio, mixVideo, clock, isRunning, lineTakes, named, pick, rows, saveSettings, saveVideo, seek, setMediaMode, speak, speakerTone, svg, sync, toggleTake, toneColor, videoFileButton, visualSource, shotLanes, getPlayer, toast, clearHistoryTakes = () => {}, jumpToScript = () => {}, selectMixTab = null}) {
   const box = $("player");
   const COMPACT_KEY = "h3-soundstage-player-compact";
+  const RATES = [1, 1.25, 1.5, 0.85];
   let compactPlayer = readPref(COMPACT_KEY) === "true";
   let compactButton = null;
   let timelineZoom = 1;
+  let playbackRate = 1;
   let pickedSound = null;
   const syncCompact = (enabled = Boolean(state.project?.result)) => {
     box.classList.toggle("is-compact", enabled && compactPlayer && document.fullscreenElement !== box);
     if (compactButton) {
-      compactButton.textContent = compactPlayer ? "Show timeline" : "Compact";
+      compactButton.textContent = compactPlayer ? "Expand timeline" : "Compact timeline";
       compactButton.setAttribute("aria-expanded", String(!compactPlayer));
     }
   };
@@ -93,7 +95,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       button.disabled = !video.subtitles || sizeLimit(button);
       return button;
     };
-    return h("div", {class: "subtitle-controls"},
+    return h("div", {class: "stage-controls subtitle-controls"},
       h("label", {class: "check", title: "Show or hide the subtitles (C)"},
         h("input", {type: "checkbox", id: "subtitles-on", checked: video.subtitles,
                     onchange: (event) => setSubtitles(event.target.checked)}),
@@ -114,10 +116,10 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             const hint = $("effects-motion-hint");
             if (hint) hint.hidden = true;
             sync();
-          }}), "Visual effects") : null,
-      visualSource() === "stills" ? h("span", {id: "effects-engine", class: "muted small"}, "Effects engine · Idle") : null,
+          }}), "FX") : null,
+      visualSource() === "stills" ? h("span", {id: "effects-engine", class: "muted small"}, "FX · Idle") : null,
       visualSource() === "stills" ? h("span", {id: "effects-motion-hint", class: "muted small", hidden: !motionPaused},
-        "Paused by reduced motion · turn on to play") : null);
+        "Reduced motion") : null);
   }
 
   function renderPlayer() {
@@ -145,12 +147,34 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
     syncCompact(true);
     const playButton = h("button", {type: "button", class: "play", id: "play", "aria-label": "Play",
                                     onclick: () => (getPlayer().paused ? getPlayer().play() : getPlayer().pause())}, svg(ICONS.play, 18, true));
+    const rateButton = h("button", {
+      type: "button", class: "btn btn-small player-rate num", id: "player-rate",
+      title: "Cycle playback speed",
+      onclick: () => {
+        playbackRate = RATES[(RATES.indexOf(playbackRate) + 1) % RATES.length];
+        const p = getPlayer();
+        if (p) p.playbackRate = playbackRate;
+        rateButton.textContent = `${playbackRate}×`;
+      },
+    }, `${playbackRate}×`);
     const head = h("div", {class: "player-head"},
       playButton,
       h("div", {class: "player-title"},
         h("strong", {}, result.title || state.project.title || state.project.name),
         h("span", {class: "muted small num", id: "clock"}, `0:00 / ${clock(result.duration)}`)),
       h("span", {class: "spacer"}),
+      rateButton,
+      source ? h("div", {class: "seg", role: "group", "aria-label": "Show"},
+        ["audio", "video"].map((mode) => h("button", {type: "button", "aria-pressed": String(state.mediaMode === mode),
+                                                       onclick: () => setMediaMode(mode)}, mode === "audio" ? "Audio" : "Video"))) : null,
+      compactButton,
+      showingVideo && fullscreen ? fullscreenButton : null,
+      showingVideo
+        ? videoFileButton()
+        : h("a", {class: "btn btn-small", href: `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`)}`, download: result.file}, "Download"),
+      result.lines?.length
+        ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
+        : null,
       h("button", {
         type: "button",
         class: "btn btn-small",
@@ -158,19 +182,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         disabled: isRunning(),
         title: "Remove unused history takes from disk while keeping this mix's takes and Media outputs",
         onclick: () => clearHistoryTakes(),
-      }, "Clear history takes"),
-      compactButton,
-      source ? h("div", {class: "seg", role: "group", "aria-label": "Show"},
-        ["audio", "video"].map((mode) => h("button", {type: "button", "aria-pressed": String(state.mediaMode === mode),
-                                                       onclick: () => setMediaMode(mode)}, mode === "audio" ? "Audio" : "Video"))) : null,
-      showingVideo ? subtitleControls() : null,
-      showingVideo && fullscreen ? fullscreenButton : null,
-      showingVideo
-        ? videoFileButton()
-        : h("a", {class: "btn btn-small", href: `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`)}`, download: result.file}, "Download"),
-      result.lines?.length
-        ? h("a", {class: "btn btn-small", href: `${API}${named("/subtitles?format=srt")}`, title: "Download SRT subtitles"}, "SRT")
-        : null);
+      }, "Clean takes"));
     let stage = null;
     if (showingVideo) {
       const playing = () => (getPlayer().paused ? getPlayer().play() : getPlayer().pause());
@@ -188,7 +200,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       stage = h("div", {class: tall ? "video-area is-portrait" : "video-area"},
         h("div", {class: tall ? "video-stage portrait" : "video-stage", id: "video-stage",
                   style: {"--caption-scale": String(state.project.video.subtitle_size / 100)}},
-          picture, h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"})));
+          picture, h("p", {class: "video-caption", id: "video-caption", "aria-live": "off"})),
+        subtitleControls());
     } else {
       mixVideo.hidden = true;
       document.body.append(mixVideo);
@@ -250,6 +263,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             for (const clip of document.querySelectorAll("#lanes .clip.picked")) clip.classList.remove("picked");
             event.currentTarget.classList.add("picked");
             pickedSound = sound;
+            selectMixTab?.("mix-tab-line");
             renderInspector();
             seek(sound.start);
           },
@@ -268,12 +282,15 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
           "aria-label": "Play from the start of background music", onclick: (event) => { event.stopPropagation(); seek(0); }},
         h("span", {"aria-hidden": "true"}, "Background music"))));
     }
-    const ticks = Math.min(24, Math.max(3, Math.floor(duration / 10) * timelineZoom));
-    const ruler = h("div", {class: "ruler num", "aria-hidden": "true"},
-      Array.from({length: ticks}, (_, index) => {
+    const renderRuler = () => {
+      const ticks = Math.min(24, Math.max(3, Math.floor(duration / 10) * timelineZoom));
+      ruler.replaceChildren(...Array.from({length: ticks}, (_, index) => {
         const at = duration * index / ticks;
         return h("span", {style: {left: `${at / duration * 100}%`}}, clock(at));
       }));
+    };
+    const ruler = h("div", {class: "ruler num", "aria-hidden": "true"});
+    renderRuler();
     const lanesBox = h("div", {class: "lanes", id: "lanes"}, tracks, h("span", {class: "playhead", id: "playhead", hidden: true}));
     const seekFromEvent = (event, target) => {
       const rect = target.getBoundingClientRect();
@@ -304,6 +321,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       class: "timeline", role: "group", "aria-label": "Mix timeline",
       style: timelineZoom > 1 ? {minWidth: `${timelineZoom * 100}%`} : null,
     }, h("span"), ruler, h("div", {class: "lane-names"}, lanes), lanesBox);
+    const scrollWrap = h("div", {class: `player-timeline-scroll${timelineZoom > 1 ? " is-zoomed" : ""}`}, timeline);
     const positioned = (result.speakers || []).filter((s) => typeof s.pan === "number");
     const stereoStage = positioned.length ? h("span", {class: "stereo-stage", title: "Stereo speaker placement (Left · Center · Right)"},
       "L",
@@ -317,7 +335,17 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       [1, 2, 4, 8].map((level) => h("button", {
         type: "button", "aria-pressed": String(timelineZoom === level),
         title: level === 1 ? "Fit full timeline" : `Zoom timeline ${level}×`,
-        onclick: () => { if (timelineZoom !== level) { timelineZoom = level; renderPlayer(); sync(); } },
+        onclick: () => {
+          if (timelineZoom === level) return;
+          timelineZoom = level;
+          timeline.style.minWidth = level > 1 ? `${level * 100}%` : "";
+          scrollWrap.classList.toggle("is-zoomed", level > 1);
+          renderRuler();
+          for (const btn of zoomControls.querySelectorAll("button")) {
+            btn.setAttribute("aria-pressed", String(btn.textContent === (level === 1 ? "Fit" : `${level}×`)));
+          }
+          sync();
+        },
       }, level === 1 ? "Fit" : `${level}×`)));
     const legend = h("div", {class: "legend"},
       result.speakers.map((speaker) => h("span", {}, h("i", {style: {background: toneColor(speaker.tone)}}), speaker.name)),
@@ -327,15 +355,25 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       h("span", {class: "spacer"}),
       zoomControls,
       h("span", {}, "Drag ruler to scrub · double-click clip to view in Script"));
+    const compactBar = h("div", {class: "compact-scrub-bar", title: "Click or drag to scrub mix"},
+      h("span", {class: "compact-scrub-fill", id: "compact-scrub-fill"}));
+    bindScrub(compactBar);
+    const compactScrub = h("div", {class: "compact-scrub-wrap"},
+      h("div", {class: "compact-scrub-head"},
+        h("span", {}, "Compact timeline · drag bar to scrub"),
+        stereoStage ? stereoStage.cloneNode(true) : null),
+      compactBar);
     const deck = h("div", {class: "player-deck"},
       stage,
+      compactScrub,
       h("div", {class: "player-timeline-wrap"},
-        h("div", {class: `player-timeline-scroll${timelineZoom > 1 ? " is-zoomed" : ""}`}, timeline),
+        scrollWrap,
         legend));
     box.replaceChildren(head, deck);
+    if (getPlayer()) getPlayer().playbackRate = playbackRate;
   }
 
-  function wordNodes(line) {
+  function wordNodes(line, lineIndex = null) {
     if (!line.words) return [line.text];
     return [line.words.lead, ...line.words.items.map((word) =>
       h("span", {
@@ -343,6 +381,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         title: `Jump to ${clock(word.start)}`,
         onclick: (event) => {
           event.stopPropagation();
+          pickedSound = null;
+          if (lineIndex !== null) pick(lineIndex, {seek: false});
           seek(Number(word.start));
         },
       }, word.text))];
@@ -380,7 +420,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
           h("span", {class: "line-number num"}, index + 1),
           h("span", {class: "line-speaker", style: {color: toneColor(speakerTone(line.speaker))}}, line.speaker),
           h("span", {class: "line-time num"}, timing),
-          h("span", {class: "line-text"}, wordNodes(line)),
+          h("span", {class: "line-text"}, wordNodes(line, index)),
           take ? h("span", {class: `status status-${take.status}`}, STATUS_LABELS[take.status]) : h("span")));
     }).filter(Boolean));
   }

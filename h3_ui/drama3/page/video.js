@@ -61,8 +61,9 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       return h("a", {class: "btn btn-small", id: "video-file", href: video.latest.url, download: video.latest.file,
                      title: "This video is in Media too."}, "Download video");
     }
+    const resLabel = video.export_resolution || "720p";
     return h("button", {type: "button", class: "btn btn-small", id: "video-file", disabled: saving || videoRunning("draw") || videoRunning("depth"),
-                        title: "Render a 720p video with the mix from these images, with the selected visual effects and subtitles, and add it to Media",
+                        title: `Render a ${resLabel} video with the mix from these images, with the selected visual effects and subtitles, and add it to Media`,
                         onclick: () => saveVideoToMedia(includeEffects)}, saving ? "Saving to Media…" : "Save to Media");
   }
 
@@ -297,7 +298,10 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
           const art = kind === "characters"
             ? h("span", {class: "look-portrait"}, item.portrait ? h("img", {src: item.portrait, alt: `Portrait of ${item.key}`}) : h("span", {class: "shot-empty"}, "Drawn with its first shot"))
             : null;
-          return h("article", {class: `look-card${item.conflicts?.length ? " look-warn" : ""}`},
+          return h("article", {
+            class: `look-card${item.conflicts?.length ? " look-warn" : ""}${state.focusSubject === item.key ? " look-highlight" : ""}`,
+            "data-subject": item.key,
+          },
             art,
             h("div", {class: "look-body"},
               h("div", {class: "look-head"},
@@ -353,7 +357,13 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
           h("span", {class: "muted small"}, "@name brings in a character, prop or place as Characters & places describes it.")),
         row.subjects.length ? h("div", {class: "field"}, h("span", {class: "label"}, "Shows"),
           h("div", {class: "shot-subjects"}, row.subjects.map((key) => h("button", {
-            type: "button", class: "chip chip-quiet", onclick: () => { state.illustrateView = "looks"; renderIllustrate(); },
+            type: "button", class: "chip chip-quiet", onclick: () => {
+              state.focusSubject = key;
+              state.illustrateView = "looks";
+              renderIllustrate();
+              const card = $("illustrate-main")?.querySelector?.(`[data-subject="${CSS?.escape ? CSS.escape(key) : key}"]`);
+              card?.scrollIntoView?.({behavior: "smooth", block: "center"});
+            },
             title: subjects.get(key)?.anchor || ""}, key)))) : null,
         h("div", {class: "field"}, h("span", {class: "label"}, "Comes in with"),
           h("div", {class: "seg", role: "group", "aria-label": "Transition"}, ["Cut", "Dissolve"].map((name) => h("button", {
@@ -512,7 +522,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
                 disabled: busy || !state.boot.gpu,
                 title: state.boot.gpu
                   ? `Estimate depth for ${plural(depthMissing, "drawn shot")} missing depth for this model`
-                  : "Open Sound Stage on the GPU server to estimate depth.",
+                  : "Open Soundstage in Studio to estimate depth.",
                 onclick: () => generateDepth(),
               }, estimatingDepth ? "Estimating depth…" : `Generate missing depth (${depthMissing})`) : null),
             h("span", {class: "muted small"},
@@ -660,7 +670,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     } else if (needs) {
       const counts = video.plan.counts;
       title.textContent = `${plural(needs, "shot")} need${needs === 1 ? "s" : ""} drawing`;
-      detail.textContent = video.timing_pending ? "Timing adapts after speech. GPT Image can draw the saved shot plan now." : [counts.changed ? `${counts.changed} changed since drawn (prompt, style, frame or portraits)` : null,
+      detail.textContent = video.timing_pending ? `Timing adapts after speech. ${engineLabel(video)} can draw the saved shot plan now.` : [counts.changed ? `${counts.changed} changed since drawn (prompt, style, frame or portraits)` : null,
                             counts.todo ? `${counts.todo} not drawn` : null].filter(Boolean).join(", ")
         + (counts.drawn ? `. The other ${counts.drawn} keep their images.` : ".");
     } else {

@@ -123,3 +123,76 @@ test("renderLines includes start-end timestamps formatted like illustrate", () =
     globalThis.document = prevDoc;
   }
 });
+
+test("clicking a timed word selects its line and seeks to the word timestamp", () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = {fullscreenEnabled: false, fullscreenElement: null};
+  try {
+    const h = (tag, attrs = {}, ...children) => ({tag, ...attrs, children: children.flat(Infinity).filter(Boolean)});
+    const surfaces = new Map();
+    const $ = (id) => {
+      if (!surfaces.has(id)) surfaces.set(id, {
+        children: [], addEventListener() {}, replaceChildren(...nodes) { this.children = nodes; },
+      });
+      return surfaces.get(id);
+    };
+    const picked = [];
+    const sought = [];
+    const state = {
+      filter: "all", picked: 0,
+      project: {
+        result: {
+          lines: [
+            {speaker: "Elena", text: "First.", start: 0, end: 1},
+            {speaker: "Marcus", text: "Three nights.", start: 2, end: 4,
+              words: {lead: "", items: [{text: "Three", start: 2.1, end: 2.5}, {text: " nights.", start: 2.6, end: 3.4}]}},
+          ],
+          takes: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/api", STATUS_LABELS: {new: "New"}, FILTERS: [["all", "All"]], ICONS: {},
+      clock: (s) => `0:0${Math.floor(s)}`, lineTakes, speakerTone: () => "0", toneColor: () => "#fff",
+      pick: (index, opts) => picked.push([index, opts]), seek: (t) => sought.push(t), svg: () => null,
+    });
+    mix.renderLines();
+    const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+    const word = walk($("lines")).find((node) => node.class === "word" && node.children.join("") === "Three");
+    word.onclick({stopPropagation() {}});
+    assert.deepEqual(picked, [[1, {seek: false}]]);
+    assert.deepEqual(sought, [2.1]);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("voice library keeps stable audio src across polling and marks unsaved drafts", async () => {
+  const h = (tag, attrs = {}, ...children) => ({tag, ...attrs, children: children.flat(Infinity).filter(Boolean)});
+  const surfaces = new Map();
+  const $ = (id) => {
+    if (!surfaces.has(id)) surfaces.set(id, {open: true, children: [], replaceChildren(...nodes) { this.children = nodes; }});
+    return surfaces.get(id);
+  };
+  const picked = {key: "elena", name: "Elena", group: "Global", description: "Calm", transcript: "Hello"};
+  const data = {groups: ["Global"], speakers: [picked], sounds: []};
+  const noop = () => {};
+  const lib = createLibrary({
+    state: {project: {name: "A", cast_settings: {speaker_group: "Global"}}}, $, h,
+    API: "/api", api: async () => ({takes_run: {id: "r", key: "elena", active: false, takes: [], status: "Done"}}),
+    castAnswered: noop, loadLibrary: noop, renderSlotEditor: noop,
+    field: (label, input) => h("label", {}, label, input), toast: noop,
+    poller: (cb) => () => cb(noop),
+  });
+  Object.assign(lib.libraryState, {data, picked: "elena"});
+  lib.renderLibrary();
+  const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+  const src1 = walk($("library-body")).find((n) => n.tag === "audio").src;
+  const textareas = walk($("library-body")).filter((n) => n.tag === "textarea");
+  textareas[0].oninput({target: {value: "Updated voice"}});
+  lib.renderLibrary();
+  const src2 = walk($("library-body")).find((n) => n.tag === "audio").src;
+  const dirtyBadge = walk($("library-body")).find((n) => n.class === "library-dirty-badge");
+  assert.equal(src1, src2);
+  assert.ok(dirtyBadge);
+});

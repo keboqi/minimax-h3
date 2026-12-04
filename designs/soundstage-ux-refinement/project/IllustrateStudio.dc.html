@@ -1,0 +1,510 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Soundstage — Illustrate, Cast Looks &amp; Style</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #097261; text-decoration: none; }
+    a:hover { color: #065a4c; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Slim Studio Topbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 18px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}}">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="18" height="18" viewBox="0 0 28 28" aria-hidden="true">
+          <path d="M5 15v-2M10 18v-8M14 21V7M18 17v-6M23 15v-2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">Soundstage</span>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <select aria-label="Active project" style="min-height: 34px; max-width: 240px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600">
+        <option selected="selected">Blackthorn Reef · Generated</option>
+        <option>Kunlun Echoes · Draft</option>
+      </select>
+    </div>
+
+    <div style="display: inline-flex; align-items: center; gap: 8px; padding: 3px 6px 3px 4px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; margin: 0 auto">
+      <button type="button" aria-label="Play illustrated video" style="width: 28px; height: 28px; border-radius: 999px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+      </button>
+      <span class="mono" style="font-size: 11.5px; font-weight: 600; color: {{t.text}}">Shot 8 · 1:14 / 3:18</span>
+      <a href="MixAndReview.dc.html" style="display: inline-flex; align-items: center; min-height: 26px; padding: 0 9px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Watch in Mix</a>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 8px">
+      <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: {{ gpuBg }}; color: {{ gpuFg }}; font-size: 12px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ gpuDot }}"></span>
+        {{ gpuLabel }}
+      </span>
+      <a href="LibraryAndBatch.dc.html" style="display: inline-flex; align-items: center; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Batch</a>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid {{t.ink}}; border-radius: 8px; background: {{t.ink}}; color: {{t.inkFg}}; font-size: 12.5px; font-weight: 600">Auto-produce</button>
+    </div>
+  </header>
+
+  <!-- Tier 2: 4-Step Pipeline Stepper -->
+  <nav aria-label="Production steps" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 18px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}}">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">1</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Script</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">32 lines</span></span>
+    </a>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <a href="CastAndSounds.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">2</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Cast &amp; sounds</strong><span style="font-size: 11.5px; color: {{t.muted}}">5 voices · 4 sounds</span></span>
+    </a>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <a href="MixAndReview.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Mix &amp; review</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">3:18 · 32 takes</span></span>
+    </a>
+    <span style="flex: 0 1 26px; min-width: 12px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <span aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+      <span style="display: flex; align-items: baseline; gap: 7px"><strong style="font-size: 13px">Illustrate</strong><span style="font-size: 11.5px; color: {{t.accent}}; font-weight: 600">16 shots · 3 to draw</span></span>
+    </span>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px 18px; min-height: 0">
+
+    <!-- Promoted Art Direction & Pipeline Summary Bar (moved up from hidden bottom chip!) -->
+    <section aria-label="Art direction and drawing settings summary" style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 9px 14px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.surface}}">
+      <div style="display: flex; align-items: center; gap: 11px; min-width: 0">
+        <img src="{{ activeStyleThumb }}" alt="{{ activeStyleName }} style preview" style="width: 68px; height: 38px; border-radius: 7px; object-fit: cover; border: 1px solid {{t.line}}; flex: none">
+        <div style="display: flex; flex-direction: column; gap: 1px; min-width: 0">
+          <div style="display: flex; align-items: center; gap: 7px">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}}">How it&apos;s drawn</span>
+            <strong style="font-size: 13.5px; color: {{t.text}}">{{ activeStyleName }}</strong>
+          </div>
+          <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">16:9 Landscape · 1080p HD · GPT Image · Depth Pro 2 · Continuity On</span>
+        </div>
+      </div>
+
+      <span style="flex: 1"></span>
+
+      <!-- Unified 3-View Switcher (Shot Plan | Characters & Places | Style & Settings) -->
+      <div role="group" aria-label="Illustrate workspace views" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+        <button type="button" onClick="{{ setShotsTab }}" aria-pressed="{{ isShotsStr }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ shotsTabBg }}; color: {{ shotsTabFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ shotsTabShadow }}">Shot plan · 16</button>
+        <button type="button" onClick="{{ setLooksTab }}" aria-pressed="{{ isLooksStr }}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ looksTabBg }}; color: {{ looksTabFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ looksTabShadow }}">
+          Characters &amp; places
+          <span class="mono" style="padding: 1px 6px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 10.5px; font-weight: 700">1</span>
+        </button>
+        <button type="button" onClick="{{ setStyleTab }}" aria-pressed="{{ isStyleStr }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ styleTabBg }}; color: {{ styleTabFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ styleTabShadow }}">Style &amp; settings</button>
+      </div>
+
+      <a href="EffectsPassStudio.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12.5px; font-weight: 700">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+        Enhance visual effects
+      </a>
+    </section>
+
+    <!-- SUB-VIEW 1: SHOT PLAN + SHOT INSPECTOR -->
+    <sc-if value="{{ isShots }}" hint-placeholder-val="{{ true }}">
+      <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px; min-height: 0; align-items: stretch">
+        <!-- Left: Shot Plan List -->
+        <section aria-label="Shot plan" style="flex: 999 1 600px; min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px; border-bottom: 1px solid {{t.lineSoft}}">
+            <div role="group" aria-label="Filter shots" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+              <button type="button" onClick="{{ filterAllShots }}" aria-pressed="{{ isAllShotsStr }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 7px; background: {{ allShBg }}; color: {{ allShFg }}; font-size: 12px; font-weight: 600; box-shadow: {{ allShShadow }}">All 16</button>
+              <button type="button" onClick="{{ filterNeedsShots }}" aria-pressed="{{ isNeedsShotsStr }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 7px; background: {{ needsShBg }}; color: {{ needsShFg }}; font-size: 12px; font-weight: 600; box-shadow: {{ needsShShadow }}">Needs drawing 3</button>
+            </div>
+            <span style="flex: 1"></span>
+            <button type="button" style="min-height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Draw every shot again</button>
+          </div>
+
+          <div style="flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 4px; overflow: auto">
+            <sc-for list="{{ visibleShots }}" as="sh" hint-placeholder-count="5">
+              <button type="button" onClick="{{ sh.pick }}" aria-pressed="{{ sh.pressed }}" style="display: flex; gap: 14px; width: 100%; padding: 9px; border: 0; border-radius: 11px; background: {{ sh.bg }}; box-shadow: {{ sh.ring }}; text-align: left; align-items: center">
+                <!-- Thumbnail -->
+                <span style="position: relative; width: 148px; height: 83px; border-radius: 8px; overflow: hidden; background: {{t.lane}}; flex: none; border: 1px solid {{t.lineSoft}}">
+                  <sc-if value="{{ sh.hasImg }}" hint-placeholder-val="{{ true }}">
+                    <img src="{{ sh.img }}" alt="Shot {{ sh.num }}" style="width: 100%; height: 100%; object-fit: cover; display: block">
+                  </sc-if>
+                  <sc-if value="{{ sh.noImg }}" hint-placeholder-val="{{ false }}">
+                    <span style="position: absolute; inset: 5px; border: 1.5px dashed {{t.line}}; border-radius: 5px; display: flex; align-items: center; justify-content: center; font-size: 11.5px; color: {{t.muted}}">Not drawn</span>
+                  </sc-if>
+                  <span class="mono" style="position: absolute; left: 5px; top: 5px; padding: 1px 6px; border-radius: 4px; background: rgba(14, 22, 19, 0.82); color: #ffffff; font-size: 10.5px; font-weight: 700">{{ sh.num }}</span>
+                </span>
+                <!-- Shot Body -->
+                <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+                  <span style="display: flex; flex-wrap: wrap; align-items: center; gap: 7px">
+                    <span class="mono" style="font-size: 12px; color: {{t.muted}}">{{ sh.time }}</span>
+                    <span style="padding: 1px 8px; border-radius: 999px; background: {{ sh.trBg }}; color: {{ sh.trFg }}; font-size: 11px; font-weight: 600">{{ sh.transition }}</span>
+                    <span style="padding: 1px 8px; border-radius: 999px; background: {{ sh.stBg }}; color: {{ sh.stFg }}; font-size: 11px; font-weight: 700">{{ sh.statusLabel }}</span>
+                    <span class="mono" style="font-size: 11px; color: {{t.tokEffect}}">{{ sh.fxSummary }}</span>
+                  </span>
+                  <strong style="font-size: 14px; color: {{t.text}}">{{ sh.beat }}</strong>
+                  <span style="font-size: 12.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ sh.prompt }}</span>
+                </span>
+              </button>
+            </sc-for>
+          </div>
+        </section>
+
+        <!-- Right: Shot Inspector -->
+        <aside aria-label="Selected shot inspector" style="flex: 0 0 404px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden">
+          <div style="display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid {{t.lineSoft}}">
+            <h2 style="margin: 0; font-size: 16px; font-weight: 700; color: {{t.text}}">Shot {{ activeShot.num }}</h2>
+            <span class="mono" style="font-size: 12px; color: {{t.muted}}">{{ activeShot.time }}</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{ activeShot.stBg }}; color: {{ activeShot.stFg }}; font-size: 11px; font-weight: 700">{{ activeShot.statusLabel }}</span>
+            <span style="flex: 1"></span>
+            <button type="button" onClick="{{ prevShot }}" aria-label="Previous shot" style="width: 30px; height: 30px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}">‹</button>
+            <button type="button" onClick="{{ nextShot }}" aria-label="Next shot" style="width: 30px; height: 30px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}">›</button>
+          </div>
+
+          <div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto">
+            <!-- Story Beat -->
+            <div style="display: flex; flex-direction: column; gap: 3px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Story beat</span>
+              <strong style="font-size: 14.5px; color: {{t.text}}; line-height: 1.4">{{ activeShot.beat }}</strong>
+            </div>
+
+            <!-- Image Prompt -->
+            <label style="display: flex; flex-direction: column; gap: 5px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Image prompt</span>
+              <textarea rows="4" style="padding: 9px 10px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 13px; line-height: 1.5; resize: vertical">{{ activeShot.prompt }}</textarea>
+              <span style="font-size: 11.5px; color: {{t.muted}}">Use <code class="mono">@name</code> to bind a character, place, or prop anchor.</span>
+            </label>
+
+            <!-- Clickable Subject Chips (jumps directly to highlighted card in Characters & Places!) -->
+            <div style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">References in this shot</span>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <button type="button" onClick="{{ jumpToElena }}" class="mono" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">@elena</button>
+                <button type="button" onClick="{{ jumpToMarcus }}" class="mono" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.warn}}; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11.5px; font-weight: 700">@marcus · conflict</button>
+                <button type="button" onClick="{{ setLooksTab }}" class="mono" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600">@gallery</button>
+                <button type="button" onClick="{{ setLooksTab }}" class="mono" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600">@lantern</button>
+              </div>
+            </div>
+
+            <!-- Transition -->
+            <div style="display: flex; flex-direction: column; gap: 5px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Comes in with</span>
+              <div style="display: inline-flex; align-self: flex-start; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+                <button type="button" style="min-height: 28px; padding: 0 12px; border: 0; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 700; box-shadow: {{t.shadowSm}}">Cut</button>
+                <button type="button" style="min-height: 28px; padding: 0 12px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12.5px; font-weight: 600">Dissolve</button>
+              </div>
+            </div>
+
+            <!-- Unified Visual Effects Card (links cleanly to Effects Pass Studio!) -->
+            <a href="EffectsPassStudio.dc.html" style="display: flex; flex-direction: column; gap: 8px; padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.accent}}; background: {{t.raised}}; color: {{t.text}}">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <strong style="font-size: 13px">Visual effects</strong>
+                  <span style="padding: 1px 7px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 11px; font-weight: 700">AI suggestion</span>
+                </div>
+                <span style="font-size: 12.5px; font-weight: 700; color: {{t.accent}}">Open studio →</span>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 5px">
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11.5px; font-weight: 600">Rain · Behind Elena</span>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11.5px; font-weight: 600">Pan Right</span>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11.5px; font-weight: 600">Cold Tint</span>
+              </div>
+            </a>
+          </div>
+
+          <div style="padding: 12px 16px; border-top: 1px solid {{t.lineSoft}}">
+            <button type="button" style="width: 100%; min-height: 40px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">{{ activeShot.drawCta }}</button>
+          </div>
+        </aside>
+      </div>
+    </sc-if>
+
+    <!-- SUB-VIEW 2: CHARACTERS & PLACES (with Conflict Detection!) -->
+    <sc-if value="{{ isLooks }}" hint-placeholder-val="{{ false }}">
+      <section aria-label="Characters, places and props" style="flex: 1; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; padding: 16px 18px; display: flex; flex-direction: column; gap: 18px; overflow: auto">
+        <div style="display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px">
+          <div>
+            <h2 style="margin: 0; font-size: 16px; font-weight: 700">Characters</h2>
+            <span style="font-size: 12.5px; color: {{t.muted}}">Portraits are drawn once as references; every shot referencing @name stays consistent.</span>
+          </div>
+          <span style="padding: 3px 10px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12px; font-weight: 700">1 voice/looks mismatch</span>
+        </div>
+
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr)); gap: 14px">
+          <!-- Character 1: @elena -->
+          <article style="display: flex; flex-wrap: wrap; gap: 14px; padding: 14px; border-radius: 12px; border: 1.5px solid {{ elenaCardBorder }}; background: {{t.raised}}">
+            <img src="/_blob/d1ee5ebdca182106fdb31f5564943181" alt="Elena reference portrait" style="width: 112px; height: 142px; border-radius: 9px; object-fit: cover; flex: none; border: 1px solid {{t.line}}">
+            <div style="flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 9px">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <strong class="mono" style="font-size: 15px; color: {{t.tone0}}">@elena</strong>
+                <span style="font-size: 12px; color: {{t.muted}}">In 9 shots</span>
+                <span style="margin-left: auto; padding: 2px 8px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700">Portrait locked</span>
+              </div>
+              <div style="padding: 8px 10px; border-radius: 8px; background: {{t.surface}}; border: 1px solid {{t.lineSoft}}">
+                <div style="font-size: 11px; font-weight: 700; color: {{t.muted}}">Voice from Cast &amp; sounds · Elena</div>
+                <div style="font-size: 12px; color: {{t.text}}">Woman in her early 30s, marine investigator. Crisp, focused mezzo.</div>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Looks in every shot</span>
+                <textarea rows="2" style="padding: 8px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">Elena, early 30s marine investigator, dark hair in a low ponytail, navy storm parka with brass compass clipped to chest.</textarea>
+              </label>
+            </div>
+          </article>
+
+          <!-- Character 2: @marcus (Conflict Alert!) -->
+          <article style="display: flex; flex-wrap: wrap; gap: 14px; padding: 14px; border-radius: 12px; border: 1.5px solid {{t.warn}}; background: {{t.raised}}">
+            <img src="/_blob/9f3795ed5655afa3c6ccb89b3a812384" alt="Marcus reference portrait" style="width: 112px; height: 142px; border-radius: 9px; object-fit: cover; flex: none; border: 1px solid {{t.warn}}">
+            <div style="flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 9px">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <strong class="mono" style="font-size: 15px; color: {{t.tone1}}">@marcus</strong>
+                <span style="font-size: 12px; color: {{t.muted}}">In 7 shots</span>
+                <span style="margin-left: auto; padding: 2px 8px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700">Looks changed</span>
+              </div>
+              <div role="alert" style="padding: 8px 10px; border-radius: 8px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12px; line-height: 1.4">
+                <strong>Conflict with Cast voice:</strong> Cast describes Marcus in his mid-60s, while Looks says &quot;late 30s&quot;. Align below or update in <a href="CastAndSounds.dc.html" style="color: {{t.warn}}; text-decoration: underline; font-weight: 700">Cast &amp; sounds</a>.
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Looks in every shot</span>
+                <textarea rows="2" style="padding: 8px; border-radius: 8px; border: 1px solid {{t.warn}}; background: {{t.surface}}; font-size: 12.5px">Marcus, mid-60s retired lighthouse keeper, broad shoulders, weathered face, close grey beard, olive oilskin coat.</textarea>
+              </label>
+            </div>
+          </article>
+        </div>
+
+        <!-- Places & Props Compact Grid -->
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <h3 style="margin: 0; font-size: 14.5px; font-weight: 700">Places &amp; props</h3>
+          <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px">
+            <div style="padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; justify-content: space-between"><strong class="mono" style="font-size: 13px">@watchroom</strong><span style="font-size: 11.5px; color: {{t.muted}}">5 shots</span></div>
+              <span style="font-size: 12px; color: {{t.muted}}">Round granite watchroom, rusted iron door, dark timber floor, porthole.</span>
+            </div>
+            <div style="padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; justify-content: space-between"><strong class="mono" style="font-size: 13px">@gallery</strong><span style="font-size: 11.5px; color: {{t.muted}}">3 shots</span></div>
+              <span style="font-size: 12px; color: {{t.muted}}">Slick exterior walkway with low granite parapet and iron railing above the reef.</span>
+            </div>
+            <div style="padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; justify-content: space-between"><strong class="mono" style="font-size: 13px">@lantern</strong><span style="font-size: 11.5px; color: {{t.muted}}">4 shots</span></div>
+              <span style="font-size: 12px; color: {{t.muted}}">Handheld brass storm lantern with heavy glass globe and amber flame.</span>
+            </div>
+            <div style="padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; justify-content: space-between"><strong class="mono" style="font-size: 13px">@core</strong><span style="font-size: 11.5px; color: {{t.muted}}">4 shots</span></div>
+              <span style="font-size: 12px; color: {{t.muted}}">Lighthouse beacon with rings of faceted prisms around a brass-caged sphere.</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- SUB-VIEW 3: INLINE STYLE & DRAW SETTINGS (replaces giant modal!) -->
+    <sc-if value="{{ isStyle }}" hint-placeholder-val="{{ false }}">
+      <section aria-label="Style and draw settings" style="flex: 1; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; padding: 16px 18px; display: flex; flex-direction: column; gap: 18px; overflow: auto">
+        <!-- Pipeline Basics Grid -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 14px 18px; padding-bottom: 16px; border-bottom: 1px solid {{t.lineSoft}}">
+          <label style="display: flex; flex-direction: column; gap: 5px">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Image model</span>
+            <select style="min-height: 36px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 13px; font-weight: 600">
+              <option selected="selected">GPT Image (API)</option>
+              <option>Nano Banana Pro</option>
+              <option>MAI Image 1</option>
+            </select>
+          </label>
+          <div style="display: flex; flex-direction: column; gap: 5px">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Depth model</span>
+            <div style="display: flex; gap: 6px">
+              <select aria-label="Depth model" style="flex: 1; min-height: 36px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 13px; font-weight: 600">
+                <option selected="selected">Depth Pro 2</option>
+                <option>Depth Anything v2</option>
+              </select>
+              <button type="button" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600; white-space: nowrap">Fill 2 depth</button>
+            </div>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 5px">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Frame &amp; export resolution</span>
+            <div style="display: flex; gap: 6px">
+              <span style="padding: 6px 10px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12px; font-weight: 700">16:9</span>
+              <span style="padding: 6px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.muted}}; font-size: 12px; font-weight: 600">9:16</span>
+              <span style="padding: 6px 10px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12px; font-weight: 700">1080p HD</span>
+            </div>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 5px">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Minimum shots · 16</span>
+            <input type="range" min="4" max="32" value="16" style="width: 100%; accent-color: {{t.accent}}">
+            <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer">
+              <input type="checkbox" checked="checked" style="width: 15px; height: 15px; accent-color: {{t.accent}}">
+              <span>Keep characters consistent</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Visual Style Gallery (Real Uploaded Style Previews!) -->
+        <div style="display: flex; flex-direction: column; gap: 10px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px">
+            <h3 style="margin: 0; font-size: 15px; font-weight: 700">Visual style · previewed with GPT Image</h3>
+            <span style="font-size: 12px; color: {{t.muted}}">Switching style keeps your shot plan; only redraws images</span>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr)); gap: 12px">
+            <sc-for list="{{ styleCards }}" as="st" hint-placeholder-count="6">
+              <button type="button" onClick="{{ st.pick }}" aria-pressed="{{ st.pressed }}" style="display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 12px; border: 1.5px solid {{ st.border }}; background: {{ st.bg }}; text-align: left">
+                <img src="{{ st.img }}" alt="{{ st.name }}" style="width: 100%; aspect-ratio: 16 / 9; border-radius: 7px; object-fit: cover; display: block">
+                <span style="display: flex; align-items: center; justify-content: space-between; gap: 6px">
+                  <strong style="font-size: 13px; color: {{t.text}}">{{ st.name }}</strong>
+                  <sc-if value="{{ st.isCurrent }}" hint-placeholder-val="{{ false }}">
+                    <span style="padding: 1px 7px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 10.5px; font-weight: 700">Current</span>
+                  </sc-if>
+                </span>
+                <span style="font-size: 11.5px; color: {{t.muted}}">{{ st.use }}</span>
+              </button>
+            </sc-for>
+          </div>
+        </div>
+      </section>
+    </sc-if>
+  </main>
+
+  <!-- Clean Focused Actionbar (Style Chip No Longer Crowds Footer!) -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 18px; background: {{t.surface}}; border-top: 1px solid {{t.line}}">
+    <div style="display: flex; flex-direction: column; gap: 1px">
+      <strong style="font-size: 13.5px; color: {{t.text}}">3 shots need drawing</strong>
+      <span style="font-size: 12px; color: {{t.muted}}">1 changed since drawn, 2 not drawn. The other 13 keep their images.</span>
+    </div>
+    <div style="display: flex; align-items: center; gap: 10px">
+      <button type="button" style="min-height: 40px; padding: 0 15px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600">Plan again</button>
+      <button type="button" style="min-height: 40px; padding: 0 18px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Draw 3 shots</button>
+    </div>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"showGPU":{"editor":"boolean","default":true,"section":"Environment"},"$preview":{"width":1440,"height":1020}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      tab: 'shots',
+      shotFilter: 'all',
+      pickedShot: 2,
+      pickedStyle: 0,
+      focusChar: null
+    };
+  }
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const gpu = this.props.showGPU ?? true;
+    const t = isDark ? {
+      bg: '#0f1815', surface: '#16221f', raised: '#1c2a26', line: '#2d3f39', lineSoft: '#23332e',
+      text: '#eaf2ee', muted: '#9eb5aa', accent: '#5cd6b8', accentInk: '#0a241d', accentSoft: '#1a3830',
+      ink: '#eaf2ee', inkFg: '#0e1714', inkAccent: '#097261',
+      ok: '#7de0a5', okBg: '#173726', okDot: '#4cd384', warn: '#f8b76e', warnBg: '#3e220f',
+      new: '#9ac2ff', newBg: '#1a2c47', reused: '#b8c7c0', reusedBg: '#24332e',
+      lane: '#22312c', cueSoft: '#31240e', cueInk: '#f4cc7e', tokEffect: '#68d0c2',
+      tone0: '#ff8787', tone1: '#74c0fc', shadowSm: '0 1px 2px rgba(0,0,0,0.4)'
+    } : {
+      bg: '#f3f6f4', surface: '#ffffff', raised: '#f6f9f7', line: '#d6dfdb', lineSoft: '#e6edea',
+      text: '#14201c', muted: '#4b5b55', accent: '#097261', accentInk: '#ffffff', accentSoft: '#e0f2ec',
+      ink: '#14201c', inkFg: '#ffffff', inkAccent: '#6ee7c8',
+      ok: '#176239', okBg: '#e3f4ea', okDot: '#23a35a', warn: '#8c400a', warnBg: '#fdecd9',
+      new: '#1a4b96', newBg: '#e3eefc', reused: '#475752', reusedBg: '#ebf0ee',
+      lane: '#eaeff0', cueSoft: '#fdf5e6', cueInk: '#6a4000', tokEffect: '#166678',
+      tone0: '#c92a2a', tone1: '#1864ab', shadowSm: '0 1px 2px rgba(20,32,28,0.14)'
+    };
+
+    const rawStyles = [
+      { name: 'Editorial Illustration', use: 'Atmospheric drama & maritime mysteries', img: '/_blob/d1ee5ebdca182106fdb31f5564943181' },
+      { name: 'Oil Painting', use: 'Rich painterly light & classic literature', img: '/_blob/9f3795ed5655afa3c6ccb89b3a812384' },
+      { name: 'Anime', use: 'Expressive character close-ups & kinetic action', img: '/_blob/4e36d488e81f88cd1fc805274f4da394' },
+      { name: 'Chinese Ink Painting', use: 'Wuxia, folklore & misty mountain scenes', img: '/_blob/9ea8dad9caf15c87458fd56954412edf' },
+      { name: 'Watercolor', use: 'Soft memoirs, fables & quiet journeys', img: '/_blob/fbe0331000b450dd18d74c75ec2db039' },
+      { name: 'Realistic Photo', use: 'Documentary thrillers & grounded realism', img: '/_blob/d624323cd694f9daff7c5ec7e4f21b46' }
+    ];
+
+    const styleCards = rawStyles.map((st, idx) => {
+      const cur = this.state.pickedStyle === idx;
+      return {
+        ...st,
+        isCurrent: cur,
+        pressed: String(cur),
+        border: cur ? t.accent : t.line,
+        bg: cur ? t.accentSoft : t.raised,
+        pick: () => this.setState({ pickedStyle: idx })
+      };
+    });
+
+    const rawShots = [
+      { num: 1, time: '0:00–0:11', transition: 'Cut', status: 'drawn', statusLabel: 'Drawn', fxSummary: 'rain · push_in', beat: 'The lighthouse stands dark above the breaking reef.', prompt: 'Unoccupied wide view of @reef(unlit crown), black rocks breaking the slate-blue sea against layered storm clouds.', img: '/_blob/33c237a0ef294683604657ab18872e11', drawCta: 'Draw this shot again' },
+      { num: 3, time: '0:20–0:31', transition: 'Cut', status: 'drawn', statusLabel: 'Drawn', fxSummary: 'flicker', beat: 'Marcus brings his lantern to the console.', prompt: 'Low medium view of @marcus(setting @lantern beside @console) in @watchroom, an amber pool on the wet boards.', img: '/_blob/c5b3e0d5504fe99c77d79ed9435355b6', drawCta: 'Draw this shot again' },
+      { num: 8, time: '1:14–1:28', transition: 'Cut', status: 'changed', statusLabel: 'Changed', fxSummary: 'rain · pan_right · cold_tint', beat: 'They step onto the exposed gallery.', prompt: 'Wide low angle of two figures emerging onto @gallery. @elena(in front, reaching for iron rail) braces against the gale. @marcus(holding @lantern low) shields the flame.', img: '/_blob/cbb8df54e8a425e29c54c7fda3a9a4ad', drawCta: 'Redraw with the new prompt' },
+      { num: 11, time: '1:54–2:05', transition: 'Cut', status: 'todo', statusLabel: 'Not drawn', fxSummary: 'impact_shake', beat: 'A prism shatters on the lantern room floor.', prompt: 'Object-only floor-level close-up in @chamber of a broken prism at the foot of @core, its brass rings rising into darkness.', img: '', drawCta: 'Draw this shot' },
+      { num: 13, time: '2:18–2:34', transition: 'Dissolve', status: 'todo', statusLabel: 'Not drawn', fxSummary: 'underwater · push_in', beat: 'Aegis opens the receiver to the flooded vault.', prompt: 'Unoccupied view through @vault with silvery bubbles below the arches and a faint cyan glow escaping the bulkhead seam.', img: '', drawCta: 'Draw this shot' }
+    ];
+
+    const stStyle = (s) => s === 'drawn' ? [t.okBg, t.ok] : s === 'changed' ? [t.warnBg, t.warn] : [t.reusedBg, t.reused];
+
+    const allShots = rawShots.map((sh, idx) => {
+      const selected = this.state.pickedShot === idx;
+      const [sBg, sFg] = stStyle(sh.status);
+      return {
+        ...sh,
+        hasImg: Boolean(sh.img),
+        noImg: !sh.img,
+        stBg: sBg,
+        stFg: sFg,
+        trBg: sh.transition === 'Cut' ? t.cueSoft : t.newBg,
+        trFg: sh.transition === 'Cut' ? t.cueInk : t.new,
+        pressed: String(selected),
+        bg: selected ? t.accentSoft : 'transparent',
+        ring: selected ? ('inset 0 0 0 1.5px ' + t.accent) : 'none',
+        pick: () => this.setState({ pickedShot: idx })
+      };
+    });
+
+    const visibleShots = this.state.shotFilter === 'all' ? allShots : allShots.filter((s) => s.status !== 'drawn');
+    const activeShot = allShots[this.state.pickedShot] || allShots[0];
+    const activeStyle = rawStyles[this.state.pickedStyle] || rawStyles[0];
+
+    const isShots = this.state.tab === 'shots';
+    const isLooks = this.state.tab === 'looks';
+    const isStyle = this.state.tab === 'style';
+
+    return {
+      t,
+      visibleShots,
+      activeShot,
+      styleCards,
+      activeStyleName: activeStyle.name,
+      activeStyleThumb: activeStyle.img,
+      isShots, isLooks, isStyle,
+      isShotsStr: String(isShots), isLooksStr: String(isLooks), isStyleStr: String(isStyle),
+      shotsTabBg: isShots ? t.surface : 'transparent', shotsTabFg: isShots ? t.text : t.muted, shotsTabShadow: isShots ? t.shadowSm : 'none',
+      looksTabBg: isLooks ? t.surface : 'transparent', looksTabFg: isLooks ? t.text : t.muted, looksTabShadow: isLooks ? t.shadowSm : 'none',
+      styleTabBg: isStyle ? t.surface : 'transparent', styleTabFg: isStyle ? t.text : t.muted, styleTabShadow: isStyle ? t.shadowSm : 'none',
+      setShotsTab: () => this.setState({ tab: 'shots' }),
+      setLooksTab: () => this.setState({ tab: 'looks' }),
+      setStyleTab: () => this.setState({ tab: 'style' }),
+      jumpToElena: () => this.setState({ tab: 'looks', focusChar: 'elena' }),
+      jumpToMarcus: () => this.setState({ tab: 'looks', focusChar: 'marcus' }),
+      elenaCardBorder: this.state.focusChar === 'elena' ? t.accent : t.line,
+      isAllShotsStr: String(this.state.shotFilter === 'all'),
+      isNeedsShotsStr: String(this.state.shotFilter === 'needs'),
+      allShBg: this.state.shotFilter === 'all' ? t.surface : 'transparent', allShFg: this.state.shotFilter === 'all' ? t.text : t.muted, allShShadow: this.state.shotFilter === 'all' ? t.shadowSm : 'none',
+      needsShBg: this.state.shotFilter === 'needs' ? t.surface : 'transparent', needsShFg: this.state.shotFilter === 'needs' ? t.text : t.muted, needsShShadow: this.state.shotFilter === 'needs' ? t.shadowSm : 'none',
+      filterAllShots: () => this.setState({ shotFilter: 'all' }),
+      filterNeedsShots: () => this.setState({ shotFilter: 'needs' }),
+      prevShot: () => this.setState({ pickedShot: Math.max(0, this.state.pickedShot - 1) }),
+      nextShot: () => this.setState({ pickedShot: Math.min(allShots.length - 1, this.state.pickedShot + 1) }),
+      gpuBg: gpu ? t.okBg : t.raised,
+      gpuFg: gpu ? t.ok : t.muted,
+      gpuDot: gpu ? t.okDot : t.muted,
+      gpuLabel: gpu ? 'GPU ready' : 'Prepare only'
+    };
+  }
+}
+</script>
+</body>
+</html>
