@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from h3_gpu import (
     default_stage_model_offload,
     default_text_encoder,
+    requires_bf16_stage_offload,
     uses_pytorch_attention,
     validate_attention_mode,
 )
@@ -97,7 +98,7 @@ PRESETS = {
         auto_megapixels="4 MP",
         turbo_variant=LIGHTX2V_FUSION_8STEP_FULL,
         sla_preset="Quality",
-        text_encoder="INT8 ConvRot",
+        text_encoder="BF16",
     ),
     "Fast": SamplingSettings(
         steps=15,
@@ -391,7 +392,7 @@ def resolve_settings(
     inactive.update({"image_frames", "image_vae"})
     if fmt == "Image":
         inactive.add("duration")
-    if sampling.text_encoder == "BF16":
+    if sampling.text_encoder == "BF16" and requires_bf16_stage_offload():
         offload = adjusted(
             "stage_model_offload",
             sampling.stage_model_offload,
@@ -554,6 +555,7 @@ def resolve_settings(
 
 def preset_vae_settings(preset: str) -> dict[str, Any]:
     decoder = {
+        "Quality": VideoDecoder.STANDARD,
         "Singularity": VideoDecoder.SOL_INT8,
         "10Eros": VideoDecoder.SOL_INT8,
         "Fast": VideoDecoder.SOL_INT8,

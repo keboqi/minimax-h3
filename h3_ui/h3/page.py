@@ -21,7 +21,9 @@ from fastapi import Body, FastAPI, File, Request, UploadFile
 from h3_app import catalog, media_review, take_review
 from h3_app.capabilities import engines_for_task
 from h3_app.config import RuntimeConfig
-from h3_gpu import attention_choices, normalize_attention_mode, supports_nvfp4, uses_pytorch_attention
+from h3_gpu import (
+    attention_choices, normalize_attention_mode, requires_bf16_stage_offload, supports_nvfp4, uses_pytorch_attention,
+)
 from h3_models import (
     H3_LATENT_UPSCALER_MODEL_CHOICES, H3_TEXT_ENCODER_CHOICES, LTX25_MODEL_CHOICES, SEEDVR2_MODEL_CHOICES,
 )
@@ -356,11 +358,11 @@ class H3PageState(OwnerPageState):
             memory = {**memory, **_memory}
         new_memory, current = transition_modes(memory, values, action)
         if action == "text_encoder":
-            if current["text_encoder"] == "BF16":
+            if current["text_encoder"] == "BF16" and requires_bf16_stage_offload():
                 new_memory["offload_preference"] = before["stage_model_offload"]
                 current["stage_model_offload"] = True
-            else:
-                current["stage_model_offload"] = memory.get("offload_preference", current["stage_model_offload"])
+            elif "offload_preference" in memory:
+                current["stage_model_offload"] = memory["offload_preference"]
         elif "offload_preference" in memory:
             new_memory["offload_preference"] = memory["offload_preference"]
         if action == "fbcache_preset":

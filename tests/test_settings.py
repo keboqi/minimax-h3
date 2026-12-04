@@ -86,7 +86,7 @@ class SettingsTests(unittest.TestCase):
                     "use_trt_vae": True,
                 }
                 _, applied = transition_modes(None, values, "preset")
-                self.assertEqual(applied["use_int8_vae"], preset in {"Balanced", "Quality"})
+                self.assertEqual(applied["use_int8_vae"], preset == "Balanced")
                 self.assertFalse(applied["use_lynnreal_vae"])
                 self.assertEqual(applied["video_encoder"], "LightVAE Lite" if preset in {"Singularity", "Fast"} else "Original")
                 self.assertEqual(applied["lightvae_decoder"], "none")
@@ -141,7 +141,7 @@ class SettingsTests(unittest.TestCase):
         for name in ("Balanced", "Quality"):
             self.assertEqual(preset_settings(name, "Turbo").turbo_variant, LIGHTX2V_FUSION_8STEP_FULL)
             self.assertEqual(preset_settings(name, "Turbo").steps, 8)
-        self.assertEqual(preset_settings("Quality", "Normal").text_encoder, "INT8 ConvRot")
+        self.assertEqual(preset_settings("Quality", "Normal").text_encoder, "BF16")
         self.assertFalse(preset_settings("Quality", "Normal").stage_model_offload)
 
     def test_manual_and_required_changes_are_distinct(self):

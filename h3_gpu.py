@@ -50,6 +50,10 @@ def default_stage_model_offload() -> bool:
     return gpu_profile() in {"a100", "h100"}
 
 
+def requires_bf16_stage_offload() -> bool:
+    return gpu_profile() not in {"h200", "b200", "b300"}
+
+
 def default_text_encoder() -> str:
     return "NVFP4 / AWQ" if supports_nvfp4() else "INT8 ConvRot"
 

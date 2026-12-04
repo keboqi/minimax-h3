@@ -116,7 +116,7 @@ class H3PageTests(unittest.TestCase):
     def test_a_recipe_sets_its_sampling_and_a_change_is_counted(self):
         state = self.change("preset", preset="Quality")
         self.assertEqual(state["values"]["model_profile"], "Original")
-        self.assertEqual(state["values"]["text_encoder"], "INT8 ConvRot")
+        self.assertEqual(state["values"]["text_encoder"], "BF16")
         self.assertEqual(state["values"]["sla_preset"], "Quality")
         self.assertEqual(state["differences"], {})
         state = self.change("sla_preset", sla_preset="Fast")

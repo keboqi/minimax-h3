@@ -330,6 +330,49 @@ print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['
                     expected = saved_model if profile in {"default", "b200", "b300"} else non_blackwell
                     self.assertEqual(loaded["options"]["flux3__model_choice"], expected, (profile, saved_model))
 
+    def test_bf16_text_encoder_stage_offload_only_forced_on_lower_vram_profiles(self):
+        from tempfile import TemporaryDirectory
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from h3_app.jobs import JOBS
+        from h3_app.settings import GenerationRequest, SamplingSettings, resolve_settings
+        from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+        from h3_ui.h3 import page as h3_page
+
+        for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
+            requires_offload = profile not in {"h200", "b200", "b300"}
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile), TemporaryDirectory() as directory:
+                self.assertEqual(h3_gpu.requires_bf16_stage_offload(), requires_offload, profile)
+                plan = resolve_settings(GenerationRequest(
+                    sampling=SamplingSettings(text_encoder="BF16", stage_model_offload=False),
+                ))
+                self.assertEqual(plan.effective.sampling.stage_model_offload, requires_offload, profile)
+                self.assertEqual("stage_model_offload" in plan.inactive, requires_offload, profile)
+
+                root = Path(directory)
+                store = WorkspaceStore(root / "state")
+                services = h3_page.H3PageServices(
+                    root=lambda r=root: r / "pages",
+                    resolve=lambda values: resolve_settings(GenerationRequest.from_values(values)),
+                    describe=lambda values: "",
+                    enhance=lambda *a, **k: ("", ""),
+                    attention_backend="sol" if profile == "default" else "sla",
+                )
+                app = FastAPI()
+                install_owner_cookie(app, store)
+                h3_page.install_h3_page(app, services)
+                with patch.object(JOBS, "store", store):
+                    client = TestClient(app)
+                    client.get(f"{h3_page.API}/boot")
+                    response = client.post(
+                        f"{h3_page.API}/settings",
+                        json={"action": "text_encoder", "changes": {"text_encoder": "BF16", "stage_model_offload": False}},
+                    )
+                    self.assertEqual(response.status_code, 200, response.text)
+                    payload = response.json()["state"]
+                self.assertEqual(payload["values"]["stage_model_offload"], requires_offload, profile)
+                self.assertEqual(bool(payload["locked"].get("stage_model_offload")), requires_offload, profile)
+
 
 if __name__ == '__main__':
     unittest.main()

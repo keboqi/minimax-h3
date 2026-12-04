@@ -13,7 +13,7 @@ from h3_app.settings import (
     transition_modes,
 )
 from h3_app.contracts import GENERATION_COMPONENTS, GENERATION_FIELDS
-from h3_gpu import uses_pytorch_attention
+from h3_gpu import requires_bf16_stage_offload, uses_pytorch_attention
 from .presentation import generation_readiness
 
 SETTING_NAMES = tuple(
@@ -227,13 +227,11 @@ class SettingsController:
         incoming.update(overrides or {})
         new_memory, current = transition_modes(memory, incoming, action)
         if action == "text_encoder":
-            if incoming["text_encoder"] == "BF16":
+            if incoming["text_encoder"] == "BF16" and requires_bf16_stage_offload():
                 new_memory["offload_preference"] = incoming["stage_model_offload"]
                 current["stage_model_offload"] = True
-            else:
-                current["stage_model_offload"] = (memory or {}).get(
-                    "offload_preference", incoming["stage_model_offload"]
-                )
+            elif "offload_preference" in (memory or {}):
+                current["stage_model_offload"] = memory["offload_preference"]
         elif "offload_preference" in (memory or {}):
             new_memory["offload_preference"] = memory["offload_preference"]
         cache_updates = {}
