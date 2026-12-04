@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Storyboard — Cast Roster &amp; Media Library Picker</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #2dd4bf; text-decoration: none; }
+    a:hover { color: #5eead4; }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="position: relative; min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Studio Header -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">← Director</a>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <h1 class="display" style="margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">Cast &amp; Media Library</h1>
+      <span class="mono" style="padding: 3px 9px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; font-size: 11px; color: {{t.muted}}">3 cast · 7 project assets</span>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 8px">
+      <button type="button" onClick="{{ togglePickerModal }}" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12.5px; font-weight: 700">{{ modalToggleLabel }}</button>
+    </div>
+  </header>
+
+  <!-- Two-Column Cast Roster + Project Media Workspace -->
+  <div style="flex: 1 1 auto; display: grid; grid-template-columns: minmax(340px, 460px) minmax(0, 1fr); gap: 18px; padding: 18px 20px; align-items: start">
+
+    <!-- LEFT: CAST ROSTER -->
+    <section aria-label="Cast roster" style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}; box-shadow: {{t.shadowSm}}">
+      <div>
+        <h2 class="display" style="margin: 0; font-size: 15px; font-weight: 700; color: {{t.text}}">Cast Roster</h2>
+        <p style="margin: 3px 0 0; font-size: 12px; color: {{t.muted}}">Attach one reference portrait per character. Scenes using Reference media tick cast members to keep faces consistent.</p>
+      </div>
+
+      <!-- Cast Member Cards -->
+      <div style="display: flex; flex-direction: column; gap: 9px">
+        <!-- Member 1 (Viewing) -->
+        <div style="display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}">
+          <div style="width: 52px; height: 52px; border-radius: 9px; background: linear-gradient(135deg, #1b5a52, #0d2b27); border: 1px solid {{t.accentBorder}}; color: #5eead4; font-weight: 700; font-size: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none">M</div>
+          <div style="flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px">
+            <div style="display: flex; align-items: center; gap: 6px">
+              <strong style="font-size: 13.5px; color: {{t.text}}">Mei</strong>
+              <span class="mono" style="padding: 1px 6px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 10px; font-weight: 700">Lead</span>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 4px">
+              <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.raised}}; color: {{t.muted}}; font-size: 10.5px">Scene 01</span>
+              <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.raised}}; color: {{t.muted}}; font-size: 10.5px">Scene 02</span>
+              <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.raised}}; color: {{t.muted}}; font-size: 10.5px">Scene 03</span>
+              <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.raised}}; color: {{t.muted}}; font-size: 10.5px">Scene 04</span>
+            </div>
+          </div>
+          <div style="display: flex; gap: 5px">
+            <button type="button" onClick="{{ toggleEditKen }}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Edit</button>
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 12px; font-weight: 600">Remove</button>
+          </div>
+        </div>
+
+        <!-- Member 2 (Inline Edit State Demonstrated!) -->
+        <div style="display: flex; align-items: flex-start; gap: 12px; padding: 11px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.accentBorder}}">
+          <div style="width: 52px; height: 52px; border-radius: 9px; background: linear-gradient(135deg, #2d3e52, #16202c); border: 1px solid {{t.line}}; color: #93c5fd; font-weight: 700; font-size: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none">K</div>
+          <div style="flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px">
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11px; font-weight: 600; color: {{t.muted}}">
+              Character name
+              <input type="text" value="Inspector Ken" style="min-height: 32px; padding: 4px 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px; font-weight: 600" />
+            </label>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px">
+              <button type="button" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700">Save name</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Replace portrait</button>
+              <button type="button" onClick="{{ togglePickerModal }}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">From library</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Member 3 -->
+        <div style="display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}">
+          <div style="width: 52px; height: 52px; border-radius: 9px; background: linear-gradient(135deg, #433223, #21170e); border: 1px solid {{t.line}}; color: #fcd34d; font-weight: 700; font-size: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none">D</div>
+          <div style="flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px">
+            <strong style="font-size: 13.5px; color: {{t.text}}">Drone Spotter</strong>
+            <span style="font-size: 11.5px; color: {{t.muted}}">Not yet assigned to a scene</span>
+          </div>
+          <div style="display: flex; gap: 5px">
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Edit</button>
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 12px; font-weight: 600">Remove</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Add New Cast Member Card -->
+      <div style="display: flex; flex-direction: column; gap: 9px; padding: 12px; border-radius: 10px; border: 1px dashed {{t.dash}}; background: {{t.control}}">
+        <label style="display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; font-weight: 600; color: {{t.muted}}">
+          Add character to cast
+          <input type="text" placeholder="e.g. Rooftop Courier" style="min-height: 34px; padding: 6px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px" />
+        </label>
+        <div style="display: flex; gap: 7px">
+          <button type="button" style="flex: 1 1 0; min-height: 32px; border-radius: 8px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12px; font-weight: 700">Upload portrait</button>
+          <button type="button" onClick="{{ togglePickerModal }}" style="flex: 1 1 0; min-height: 32px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Pick from library</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT: PROJECT MEDIA LIBRARY -->
+    <main aria-label="Project media library" style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}; box-shadow: {{t.shadowSm}}">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+        <div>
+          <h2 class="display" style="margin: 0; font-size: 15px; font-weight: 700; color: {{t.text}}">Project Media Library</h2>
+          <p style="margin: 2px 0 0; font-size: 12px; color: {{t.muted}}">Assets already referenced across "Rooftop Chase" — reuse without re-uploading.</p>
+        </div>
+        <button type="button" onClick="{{ togglePickerModal }}" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Browse Global Media →</button>
+      </div>
+
+      <!-- Filter Chips + Search Bar -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px">
+        <div style="display: flex; flex-wrap: wrap; gap: 5px">
+          <sc-for list="{{ kindFilters }}" as="kf" hint-placeholder-count="4">
+            <button type="button" onClick="{{ kf.pick }}" aria-pressed="{{ kf.pressedAttr }}" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid {{ kf.border }}; background: {{ kf.bg }}; color: {{ kf.color }}; font-size: 12px; font-weight: 600">{{ kf.label }}</button>
+          </sc-for>
+        </div>
+        <label style="flex: 1 1 200px; display: flex">
+          <span style="position: absolute; width: 1px; height: 1px; overflow: hidden">Filter project media</span>
+          <input type="search" placeholder="Filter by filename or scene…" style="width: 100%; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.control}}; color: {{t.text}}; font-size: 12.5px" />
+        </label>
+      </div>
+
+      <!-- Asset Cards Grid -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 11px">
+        <sc-for list="{{ projectAssets }}" as="asset" hint-placeholder-count="6">
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 9px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}">
+            <div style="position: relative; width: 100%; aspect-ratio: 16 / 10; border-radius: 7px; overflow: hidden; border: 1px solid {{t.line}}; background: {{ asset.thumbBg }}; display: flex; align-items: center; justify-content: center">
+              <span class="mono" style="position: absolute; top: 6px; left: 6px; padding: 1px 6px; border-radius: 5px; background: rgba(9,14,13,0.85); color: #eef4f1; font-size: 9.5px; font-weight: 700">{{ asset.kindBadge }}</span>
+              <span class="mono" style="position: absolute; bottom: 6px; right: 6px; padding: 1px 6px; border-radius: 5px; background: rgba(9,14,13,0.82); color: #cbd8d2; font-size: 9.5px">{{ asset.spec }}</span>
+              <span style="font-size: 12px; color: #cbd8d2; font-weight: 600">{{ asset.visualTag }}</span>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 3px; min-width: 0">
+              <strong style="font-size: 12.5px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ asset.name }}</strong>
+              <span style="font-size: 11.5px; color: {{t.muted}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ asset.usage }}</span>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+    </main>
+  </div>
+
+  <!-- REFINED MEDIA LIBRARY PICKER MODAL WITH PREVIEW SIDECAR -->
+  <sc-if value="{{ pickerOpen }}" hint-placeholder-val="{{ true }}">
+    <div role="dialog" aria-label="Media library picker" style="position: fixed; inset: 0; z-index: 30; background: rgba(6, 10, 9, 0.72); display: flex; align-items: center; justify-content: center; padding: 24px">
+      <div style="width: min(1040px, 100%); max-height: 90vh; display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 16px; background: {{t.surface}}; border: 1px solid {{t.line}}; box-shadow: {{t.shadowMd}}">
+
+        <!-- Modal Header -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+          <div style="display: inline-flex; padding: 3px; gap: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+            <button type="button" onClick="{{ setScopeProject }}" aria-pressed="{{ isScopeProject }}" style="min-height: 30px; padding: 0 13px; border: 0; border-radius: 6px; background: {{ projScopeBg }}; color: {{ projScopeColor }}; font-size: 12.5px; font-weight: 700">Project Library (4)</button>
+            <button type="button" onClick="{{ setScopeGlobal }}" aria-pressed="{{ isScopeGlobal }}" style="min-height: 30px; padding: 0 13px; border: 0; border-radius: 6px; background: {{ globScopeBg }}; color: {{ globScopeColor }}; font-size: 12.5px; font-weight: 700">Global Media Library (48)</button>
+          </div>
+          <button type="button" onClick="{{ togglePickerModal }}" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Close</button>
+        </div>
+
+        <!-- Search Bar -->
+        <div style="display: flex; gap: 8px">
+          <input type="search" placeholder="Search videos by filename, tags, or generation settings…" style="flex: 1 1 auto; min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.control}}; color: {{t.text}}; font-size: 13px" />
+          <button type="button" style="min-height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Search</button>
+        </div>
+
+        <!-- Modal Body: Selectable Grid (Left) + Rich Sidecar Preview (Right) -->
+        <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch">
+          <div style="flex: 1.55 1 480px; display: flex; flex-direction: column; gap: 10px">
+            <span style="font-size: 12px; color: {{t.muted}}">Select a video clip on the left to inspect canvas fit &amp; duration before adding as a take.</span>
+            <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px">
+              <sc-for list="{{ pickerItems }}" as="pi" hint-placeholder-count="6">
+                <button type="button" onClick="{{ pi.pick }}" aria-pressed="{{ pi.selectedAttr }}" style="padding: 8px; border-radius: 10px; border: {{ pi.border }}; background: {{ pi.bg }}; text-align: left; display: flex; flex-direction: column; gap: 7px">
+                  <div style="position: relative; width: 100%; aspect-ratio: 16 / 10; border-radius: 6px; overflow: hidden; background: {{ pi.thumbBg }}; border: 1px solid {{t.line}}">
+                    <span class="mono" style="position: absolute; bottom: 5px; right: 5px; padding: 1px 6px; border-radius: 5px; background: rgba(9,14,13,0.85); color: #eef4f1; font-size: 10px; font-weight: 600">{{ pi.dur }}</span>
+                  </div>
+                  <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
+                    <strong style="font-size: 12px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ pi.name }}</strong>
+                    <span style="font-size: 11px; color: {{t.muted}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">{{ pi.meta }}</span>
+                  </div>
+                </button>
+              </sc-for>
+            </div>
+          </div>
+
+          <!-- Sidecar Preview & Canvas Fit Confirmation -->
+          <aside aria-label="Selected media preview" style="flex: 1 1 280px; max-width: 330px; padding: 14px; border-radius: 12px; background: {{t.raised}}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; gap: 11px">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}}">Selected preview</span>
+            <div style="width: 100%; aspect-ratio: 16 / 10; border-radius: 8px; overflow: hidden; background: {{ selectedPicker.thumbBg }}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; justify-content: space-between; padding: 8px">
+              <span class="mono" style="align-self: flex-start; padding: 2px 7px; border-radius: 999px; background: rgba(9,14,13,0.84); color: #eef4f1; font-size: 10px; font-weight: 700">{{ selectedPicker.res }}</span>
+              <span class="mono" style="align-self: flex-end; padding: 2px 7px; border-radius: 999px; background: rgba(9,14,13,0.84); color: #5eead4; font-size: 10px; font-weight: 700">{{ selectedPicker.dur }} · 24fps</span>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 2px">
+              <strong style="font-size: 13.5px; color: {{t.text}}">{{ selectedPicker.name }}</strong>
+              <span style="font-size: 11.5px; color: {{t.muted}}">{{ selectedPicker.meta }}</span>
+            </div>
+
+            <!-- Fit to Storyboard Canvas Toggle inside Modal Sidecar -->
+            <div style="display: flex; flex-direction: column; gap: 5px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Fit to storyboard canvas (1280×720)</span>
+              <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border-radius: 8px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+                <button type="button" onClick="{{ setModalResize }}" aria-pressed="{{ isModalResize }}" style="min-height: 28px; border: 0; border-radius: 5px; background: {{ mResizeBg }}; color: {{ mResizeColor }}; font-size: 12px; font-weight: 700">Resize</button>
+                <button type="button" onClick="{{ setModalCrop }}" aria-pressed="{{ isModalCrop }}" style="min-height: 28px; border: 0; border-radius: 5px; background: {{ mCropBg }}; color: {{ mCropColor }}; font-size: 12px; font-weight: 700">Crop</button>
+              </div>
+            </div>
+
+            <div style="padding: 9px 10px; border-radius: 8px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; font-size: 11.5px; color: {{t.text}}">
+              Conforms on CPU to 1280×720 at 24 fps and retains the final 73 frames so Scene 04 can continue seamlessly.
+            </div>
+
+            <button type="button" onClick="{{ togglePickerModal }}" style="margin-top: auto; min-height: 36px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Add as new take to Scene 03</button>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark","section":"Appearance"},"showPickerModal":{"editor":"boolean","default":true,"section":"Overlay"},"$preview":{"width":1440,"height":960}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      pickerOpen: props.showPickerModal !== false,
+      kindFilter: 'all',
+      pickerScope: 'global',
+      selectedPickerIdx: 0,
+      modalFit: 'crop'
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const t = isLight ? {
+      bg: '#f1f4f2', surface: '#ffffff', raised: '#e8efec', control: '#ffffff',
+      line: '#d4dfda', dash: '#9fb6ac', text: '#15211e', muted: '#465953',
+      accent: '#0b7a67', accentInk: '#ffffff', accentSoft: '#dff2ec', accentBorder: '#0b7a67',
+      danger: '#991b1b', dangerLine: '#fca5a5',
+      shadowSm: '0 1px 2px rgba(16,28,24,0.06)', shadowMd: '0 14px 36px rgba(16,28,24,0.18)'
+    } : {
+      bg: '#0b100e', surface: '#121917', raised: '#192320', control: '#0e1513',
+      line: '#26342f', dash: '#3d544c', text: '#eef4f1', muted: '#9eb3aa',
+      accent: '#2dd4bf', accentInk: '#06211c', accentSoft: 'rgba(45,212,191,0.14)', accentBorder: 'rgba(45,212,191,0.45)',
+      danger: '#fca5a5', dangerLine: '#7f1d1d',
+      shadowSm: '0 1px 3px rgba(0,0,0,0.32)', shadowMd: '0 18px 42px rgba(0,0,0,0.58)'
+    };
+
+    const allAssets = [
+      { kind: 'image', kindBadge: 'IMAGE', name: 'neon_rooftop_gap.png', spec: '1280×720', usage: 'Scene 02 · Scene 03 (Ref)', visualTag: 'Neon Skyline', thumbBg: 'linear-gradient(135deg, #163038, #09151a)' },
+      { kind: 'image', kindBadge: 'IMAGE', name: 'alley_exit_endframe.png', spec: '1280×720', usage: 'Scene 06 (Last frame)', visualTag: 'Alley Exit', thumbBg: 'linear-gradient(135deg, #1d2c28, #0c1311)' },
+      { kind: 'video', kindBadge: 'VIDEO', name: 'drone_rooftop_sweep.mp4', spec: '14.4s', usage: 'Scene 05 (Media clip)', visualTag: 'Drone Sweep', thumbBg: 'linear-gradient(135deg, #1c283b, #0b111c)' },
+      { kind: 'audio', kindBadge: 'AUDIO', name: 'rooftop_rain_ambience.wav', spec: '0:08 · 48k', usage: 'Scene 01 · Scene 03 (Audio)', visualTag: 'Rain Stereo', thumbBg: 'linear-gradient(135deg, #163136, #0a181b)' },
+      { kind: 'image', kindBadge: 'IMAGE', name: 'wet_ledge_closeup.jpg', spec: '1280×720', usage: 'Scene 04 (Ref image)', visualTag: 'Wet Ledge', thumbBg: 'linear-gradient(135deg, #2d2417, #14100a)' },
+      { kind: 'video', kindBadge: 'VIDEO', name: 'parkour_vault_ref.mp4', spec: '6.0s', usage: 'Scene 03 (Ref video)', visualTag: 'Motion Ref', thumbBg: 'linear-gradient(135deg, #17342f, #0a1816)' }
+    ];
+
+    const projectAssets = this.state.kindFilter === 'all'
+      ? allAssets
+      : allAssets.filter((a) => a.kind === this.state.kindFilter);
+
+    const kindFilters = [
+      { key: 'all', label: 'All (6)' },
+      { key: 'image', label: 'Images (3)' },
+      { key: 'video', label: 'Videos (2)' },
+      { key: 'audio', label: 'Audio (1)' }
+    ].map((k) => {
+      const on = this.state.kindFilter === k.key;
+      return {
+        ...k,
+        pressedAttr: on ? 'true' : 'false',
+        border: on ? t.accent : t.line,
+        bg: on ? t.accentSoft : t.control,
+        color: on ? t.accent : t.muted,
+        pick: () => this.setState({ kindFilter: k.key })
+      };
+    });
+
+    const rawPicker = [
+      { name: 'rooftop_vault_v2_graded.mp4', res: '1920×1080', dur: '8.0s', meta: 'H3 Studio · Score 89', thumbBg: 'linear-gradient(135deg, #13312c, #081714)' },
+      { name: 'drone_rooftop_sweep.mp4', res: '1920×1080', dur: '14.4s', meta: 'Global Media · Aerial', thumbBg: 'linear-gradient(135deg, #1d2b40, #0b111c)' },
+      { name: 'mei_sprint_rain_take4.mp4', res: '1280×720', dur: '6.5s', meta: 'Remake Export · Stereo', thumbBg: 'linear-gradient(135deg, #192f38, #0a161b)' },
+      { name: 'neon_alley_dolly_edit.mp4', res: '1280×720', dur: '9.0s', meta: 'MiniMax H3 · FL2VA', thumbBg: 'linear-gradient(135deg, #2b2317, #130f0a)' },
+      { name: 'landing_puddle_slowmo.mp4', res: '1280×720', dur: '5.2s', meta: 'H3 Studio · 24fps', thumbBg: 'linear-gradient(135deg, #1f2937, #0d121a)' },
+      { name: 'sirens_overpass_cut.mp4', res: '1920×1080', dur: '11.0s', meta: 'Uploaded · Clean audio', thumbBg: 'linear-gradient(135deg, #271e36, #110d1a)' }
+    ];
+
+    const pickerItems = rawPicker.map((item, idx) => {
+      const sel = idx === this.state.selectedPickerIdx;
+      return {
+        ...item,
+        selectedAttr: sel ? 'true' : 'false',
+        border: sel ? '2px solid ' + t.accent : '1px solid ' + t.line,
+        bg: sel ? t.accentSoft : t.control,
+        pick: () => this.setState({ selectedPickerIdx: idx })
+      };
+    });
+
+    const isScopeProject = this.state.pickerScope === 'project';
+    const isModalCrop = this.state.modalFit === 'crop';
+
+    return {
+      t,
+      pickerOpen: this.state.pickerOpen,
+      modalToggleLabel: this.state.pickerOpen ? 'Hide Library Picker Modal' : 'Preview Library Picker Modal',
+      kindFilters,
+      projectAssets,
+      pickerItems,
+      selectedPicker: pickerItems[this.state.selectedPickerIdx] || pickerItems[0],
+      isScopeProject,
+      isScopeGlobal: !isScopeProject,
+      projScopeBg: isScopeProject ? t.surface : 'transparent',
+      projScopeColor: isScopeProject ? t.accent : t.muted,
+      globScopeBg: !isScopeProject ? t.surface : 'transparent',
+      globScopeColor: !isScopeProject ? t.accent : t.muted,
+      isModalResize: !isModalCrop,
+      isModalCrop,
+      mResizeBg: !isModalCrop ? t.accentSoft : 'transparent',
+      mResizeColor: !isModalCrop ? t.accent : t.muted,
+      mCropBg: isModalCrop ? t.accentSoft : 'transparent',
+      mCropColor: isModalCrop ? t.accent : t.muted,
+      togglePickerModal: () => this.setState({ pickerOpen: !this.state.pickerOpen }),
+      toggleEditKen: () => {},
+      setScopeProject: () => this.setState({ pickerScope: 'project' }),
+      setScopeGlobal: () => this.setState({ pickerScope: 'global' }),
+      setModalResize: () => this.setState({ modalFit: 'resize' }),
+      setModalCrop: () => this.setState({ modalFit: 'crop' })
+    };
+  }
+}
+</script>
+</body>
+</html>

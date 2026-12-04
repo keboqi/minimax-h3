@@ -99,7 +99,10 @@
           h("img", {src: member.thumb, alt: "", loading: "lazy"}),
           h("div", {className: "grow"},
             h("strong", {}, member.name),
-            h("div", {className: "small muted"}, usedIn.length ? `Used in ${usedIn.join(", ")}` : "Not yet assigned to a scene")),
+            usedIn.length
+              ? h("div", {className: "cast-usage-pills"},
+                usedIn.map((label) => h("span", {className: "cast-usage-pill mono"}, label)))
+              : h("div", {className: "small muted"}, "Not yet assigned to a scene")),
           h("div", {className: "chips"},
             button("Edit", () => { state.editingCast = member.name; renderInspector(); }, "btn sm"),
             button("Remove", async () => {
@@ -741,7 +744,18 @@
                   cue.words?.length
                     ? h("div", {className: "sub-word-chips"},
                       h("span", {className: "small muted"}, "Aligned words:"),
-                      ...cue.words.slice(0, 24).map((w) => h("span", {className: "sub-word-chip"},
+                      ...cue.words.slice(0, 24).map((w, wIdx) => h("button", {
+                        type: "button",
+                        className: "sub-word-chip",
+                        "data-active": idx === 0 && wIdx <= (state.subtitlePreviewWordIdx ?? 2) ? "true" : "false",
+                        title: `Preview karaoke timing at ${Number(w.start).toFixed(2)}s`,
+                        onclick: () => {
+                          if (idx === 0) {
+                            state.subtitlePreviewWordIdx = wIdx;
+                            renderInspector();
+                          }
+                        },
+                      },
                         h("span", {}, w.text),
                         h("span", {className: "mono"}, `${Number(w.start).toFixed(2)}s`))))
                     : null)),
@@ -764,8 +778,32 @@
       const layout = state.subtitleLayout || "bilingual";
       const size = Number(state.subtitleSize || 100);
       const exportSummary = `${state.burnSubtitles ? "Burned ASS" : "Soft SRT"} · ${layout} · ${size}%`;
+      const previewCue = cues[0] || null;
+      const previewOrig = (previewCue?.text || "Sample dialogue caption line").trim();
+      const previewTrans = (previewCue?.translation || `(${language} translation preview)`).trim();
+      const previewWords = previewCue?.words?.length
+        ? previewCue.words.map((w) => w.text)
+        : previewOrig.split(/\s+/).filter(Boolean);
+      const highlightCount = Math.min(previewWords.length, Math.max(1, (state.subtitlePreviewWordIdx ?? Math.floor(previewWords.length / 2)) + 1));
+      const pastText = previewWords.slice(0, highlightCount).join(" ") + (highlightCount < previewWords.length ? " " : "");
+      const restText = previewWords.slice(highlightCount).join(" ");
+      const origFontPx = size === 85 ? "12.5px" : size === 120 ? "17px" : "14.5px";
+      const transFontPx = size === 85 ? "10.5px" : size === 120 ? "14px" : "12px";
+      const showOrigRow = layout === "original" || layout === "bilingual";
+      const showTransRow = layout === "translated" || layout === "bilingual";
+      const liveCaptionMonitor = h("div", {className: "sub-live-preview", "aria-label": "Live caption appearance preview"},
+        h("div", {className: "sub-live-top"},
+          h("span", {className: "sub-live-tag mono"}, state.burnSubtitles ? "ASS BURN-IN" : "SOFT SRT TRACK"),
+          h("span", {className: "sub-live-tag mono"}, `${size}% · ${layout}`)),
+        h("div", {className: state.subtitleBackdrop === false ? "sub-live-caption no-backdrop" : "sub-live-caption"},
+          showOrigRow ? h("div", {className: "sub-live-orig", style: `font-size:${origFontPx}`},
+            state.subtitleKaraoke !== false
+              ? [h("span", {className: "sub-live-past"}, pastText), restText]
+              : previewOrig) : null,
+          showTransRow ? h("div", {className: "sub-live-trans", style: `font-size:${transFontPx}`}, previewTrans) : null));
       const rightCol = h("div", {className: "sub-studio-col"},
-        h("h3", {}, "Export & Burn-in"),
+        h("h3", {}, "Live Monitor & Export"),
+        liveCaptionMonitor,
         h("div", {className: "column", style: "gap:5px"},
           h("span", {className: "small muted"}, "Delivery mode"),
           h("div", {className: "sub-segmented"},
@@ -806,14 +844,14 @@
             h("input", {
               type: "checkbox",
               checked: state.subtitleKaraoke !== false,
-              onchange: (event) => { state.subtitleKaraoke = event.target.checked; },
+              onchange: (event) => { state.subtitleKaraoke = event.target.checked; renderInspector(); },
             }),
             "Karaoke word highlight (#8ee6cf)"),
           h("label", {className: "check-label small"},
             h("input", {
               type: "checkbox",
               checked: state.subtitleBackdrop !== false,
-              onchange: (event) => { state.subtitleBackdrop = event.target.checked; },
+              onchange: (event) => { state.subtitleBackdrop = event.target.checked; renderInspector(); },
             }),
             "Dark caption backdrop box")),
         h("div", {className: "sub-card-box"},
@@ -889,8 +927,7 @@
             `${alignedCount}/${withTake.length} aligned · ${promptCount} prompt-est. · ${translatedCount}/${captioned.length} ${language}`),
           h("label", {className: "field subtitle-language"}, "Target", targetSelect),
           h("div", {className: "grow"}),
-          h("a", {className: "btn sm", href: downloadUrl("vtt"), download: `${state.board.name || "storyboard"}.vtt`}, "Download .vtt"),
-          button("Export video with subtitles", exportToMedia, "btn primary sm", {disabled: busy})),
+          h("span", {className: "stat-pill mono small"}, exportSummary)),
         h("div", {className: "sub-studio-grid"}, leftCol, centerCol, rightCol),
       ];
     };
@@ -951,21 +988,25 @@
       ];
       return [
         panelHead("Storyboard settings"),
-        state.board.settings && h("p", {className: "small muted"}, `Uses: ${state.board.settings}`),
-        ...settingToggle(
-          "Automatically generate word-aligned subtitles after each take",
-          "Audio transcription runs on the GPU endpoint. Dialogue tagged in the prompt gets approximate subtitles until audio is analyzed.",
-          state.board.auto_subtitles,
-          "/subtitle-settings",
-          "auto_subtitles",
-        ),
-        ...settingToggle(
-          "Automatically score each take in the background after generation",
-          "Scores new takes asynchronously with Gemini Decision without delaying generation. Uses the session Gemini API key from System, or server GEMINI_API_KEY.",
-          state.board.auto_score,
-          "/score-settings",
-          "auto_score",
-        ),
+        state.board.settings && h("div", {className: "settings-card"},
+          h("span", {className: "settings-card-title"}, "MiniMax H3 Generation Profile"),
+          h("p", {className: "small mono muted"}, state.board.settings)),
+        h("div", {className: "settings-card"},
+          h("span", {className: "settings-card-title"}, "Post-generation automation"),
+          ...settingToggle(
+            "Automatically generate word-aligned subtitles after each take",
+            "Audio transcription runs on the GPU endpoint. Dialogue tagged in the prompt gets approximate subtitles until audio is analyzed.",
+            state.board.auto_subtitles,
+            "/subtitle-settings",
+            "auto_subtitles",
+          ),
+          ...settingToggle(
+            "Automatically score each take in the background after generation",
+            "Scores new takes asynchronously with Gemini Decision without delaying generation. Uses the session Gemini API key from System, or server GEMINI_API_KEY.",
+            state.board.auto_score,
+            "/score-settings",
+            "auto_score",
+          )),
         state.boot.gpu && [
           button("Use my current MiniMax H3 settings", () => {
             if (state.board.done > 0 && !state.confirmProfile) {
@@ -997,14 +1038,25 @@
           const storage = state.storage && state.storage.boardId === state.board.id ? state.storage.data : null;
           if (!storage) {
             return h("div", {className: "storage-summary small muted"},
-              "Disk usage: ",
-              button("Calculate", () => loadStorage?.(), "btn sm"));
+              h("div", {className: "row"},
+                h("span", {}, "Disk usage"),
+                button("Calculate", () => loadStorage?.(), "btn sm")));
           }
+          const total = Math.max(1, Number(storage.total_bytes || 0));
+          const unusedBytes = Math.max(0, Number(storage.unused_take_bytes || 0));
+          const usedBytes = Math.max(0, total - unusedBytes);
+          const usedPct = Math.round((usedBytes / total) * 100);
+          const unusedPct = Math.max(0, 100 - usedPct);
           const unusedNote = storage.unused_takes > 0
             ? ` · ${formatBytes(storage.unused_take_bytes)} in ${storage.unused_takes} unused take${storage.unused_takes === 1 ? "" : "s"}`
             : " · no unused takes";
-          return h("div", {className: "storage-summary small mono muted"},
-            `Disk usage: ${formatBytes(storage.total_bytes)} total (${storage.total_takes} take${storage.total_takes === 1 ? "" : "s"}${unusedNote})`);
+          return h("div", {className: "storage-summary small"},
+            h("div", {className: "row"},
+              h("strong", {}, `Disk usage · ${formatBytes(storage.total_bytes)}`),
+              h("span", {className: "mono muted"}, `${storage.total_takes} take${storage.total_takes === 1 ? "" : "s"}${unusedNote}`)),
+            h("div", {className: "storage-meter", "aria-hidden": "true"},
+              h("div", {className: "storage-meter-used", style: `width:${usedPct}%`}),
+              unusedPct > 0 ? h("div", {className: "storage-meter-unused", style: `width:${unusedPct}%`}) : null));
         })(),
         button("Clear history takes", () => {
           state.confirmClearTakes = !state.confirmClearTakes;

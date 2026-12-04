@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Storyboard — New Storyboard &amp; Operations Hub</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #2dd4bf; text-decoration: none; }
+    a:hover { color: #5eead4; }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #2dd4bf; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Header with Interactive Screen Switcher -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">← Director</a>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <h1 class="display" style="margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">{{ heading }}</h1>
+    </div>
+
+    <div role="group" aria-label="Operations screen selector" style="display: inline-flex; padding: 3px; gap: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+      <button type="button" onClick="{{ openStart }}" aria-pressed="{{ isStart }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: {{ startBg }}; color: {{ startColor }}; font-size: 12.5px; font-weight: 700">New Storyboard</button>
+      <button type="button" onClick="{{ openAuto }}" aria-pressed="{{ isAuto }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: {{ autoBg }}; color: {{ autoColor }}; font-size: 12.5px; font-weight: 700">Auto Render</button>
+      <button type="button" onClick="{{ openOps }}" aria-pressed="{{ isOps }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 6px; background: {{ opsBg }}; color: {{ opsColor }}; font-size: 12.5px; font-weight: 700">Versions &amp; Settings</button>
+    </div>
+
+    <div style="display: flex; align-items: center; gap: 8px">
+      <sc-if value="{{ isStart }}" hint-placeholder-val="{{ true }}">
+        <a href="Main.dc.html" style="min-height: 32px; padding: 0 14px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center">Create storyboard (4 scenes)</a>
+      </sc-if>
+      <sc-if value="{{ isNotStart }}" hint-placeholder-val="{{ false }}">
+        <span class="mono" style="padding: 4px 10px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; font-size: 11px; color: {{t.muted}}">GPU Studio · Shared Workspace</span>
+      </sc-if>
+    </div>
+  </header>
+
+  <!-- VIEW 1: NEW STORYBOARD (STORY COMPOSER + LIVE BREAKDOWN PREVIEW) -->
+  <sc-if value="{{ isStart }}" hint-placeholder-val="{{ true }}">
+    <div style="flex: 1 1 auto; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(380px, 0.95fr); align-items: stretch">
+      <!-- Left: Story Editor & AI Scene Writer -->
+      <main style="display: flex; flex-direction: column; gap: 14px; padding: 20px 24px">
+        <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+          Storyboard name
+          <input type="text" value="Rooftop Chase" style="min-height: 38px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 14.5px; font-weight: 700" />
+        </label>
+
+        <div style="display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto">
+          <div style="display: flex; align-items: center; justify-content: space-between">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Story &amp; scene prompts</span>
+            <span class="mono" style="font-size: 11px; color: {{t.accent}}">Use --- or ---N--- (5–15s) to split scenes</span>
+          </div>
+          <div class="mono" style="flex: 1 1 auto; min-height: 290px; padding: 14px 16px; border-radius: 10px; border: 1px solid {{t.accentBorder}}; background: {{t.control}}; font-size: 12.5px; line-height: 1.65; color: {{t.text}}; display: flex; flex-direction: column; gap: 10px">
+            <div><span style="padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}; font-weight: 700">---8---</span><br />Wide establishing push over rain-soaked neon rooftops at dusk. Mei pauses at the parapet as sirens rise from the canyon below.</div>
+            <div><span style="padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}; font-weight: 700">---6---</span><br />Low tracking shot as Mei sprints across wet corrugated steel, leaning into the turn toward the two-meter alley gap.</div>
+            <div><span style="padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}; font-weight: 700">---8---</span><br />She plants her boot and vaults across the glowing void. &lt;d&gt;[breathless] Don't look down—just clear the ledge!&lt;/d&gt;</div>
+            <div><span style="padding: 1px 6px; border-radius: 4px; background: {{t.accentSoft}}; color: {{t.accent}}; font-weight: 700">---7---</span><br />Close-up impact: boots slam into neon puddles, spraying water across the lens as she rolls into cover.</div>
+          </div>
+        </div>
+
+        <!-- Prompt Writer Action Bar -->
+        <div style="display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; padding: 13px 15px; border-radius: 11px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+          <label style="flex: 1 1 200px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+            <span>Usual scene length: <strong class="mono" style="color: {{t.text}}">8 s</strong></span>
+            <input type="range" min="5" max="15" value="8" style="accent-color: #2dd4bf" />
+          </label>
+          <label style="width: 116px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+            Scenes to write
+            <input type="number" min="2" max="24" value="4" class="mono" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.control}}; color: {{t.text}}" />
+          </label>
+          <button type="button" style="min-height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12.5px; font-weight: 700">Rewrite / extend into scenes</button>
+          <button type="button" style="min-height: 36px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.muted}}; font-size: 12px; font-weight: 600">Undo rewrite</button>
+        </div>
+
+        <!-- Soundstage Direct Import Bar -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 15px; border-radius: 11px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+          <div style="display: flex; flex-direction: column; gap: 2px">
+            <strong style="font-size: 12.5px; color: {{t.text}}">Or import from Soundstage</strong>
+            <span style="font-size: 11.5px; color: {{t.muted}}">Converts existing Soundstage scenes, cast portraits, and audio takes directly into a Storyboard.</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px">
+            <select aria-label="Soundstage project" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">
+              <option selected="selected">Night Train Ep.2 · Rendered</option>
+              <option>Harbor Dialogue Draft</option>
+            </select>
+            <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Import</button>
+          </div>
+        </div>
+      </main>
+
+      <!-- Right: Live Visual Scene Breakdown -->
+      <aside aria-label="Live scene breakdown preview" style="display: flex; flex-direction: column; gap: 12px; padding: 20px 24px; background: {{t.surface}}; border-left: 1px solid {{t.line}}">
+        <div style="display: flex; align-items: baseline; justify-content: space-between">
+          <h2 class="display" style="margin: 0; font-size: 16px; font-weight: 700; color: {{t.text}}">Scene Breakdown</h2>
+          <span class="mono" style="padding: 3px 9px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; font-size: 11.5px; color: {{t.accent}}; font-weight: 700">{{ breakdownTotal }}</span>
+        </div>
+
+        <!-- Connection Style Toggle -->
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 4px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <button type="button" onClick="{{ setStartFlow }}" aria-pressed="{{ isStartFlow }}" style="min-height: 32px; border: 0; border-radius: 6px; background: {{ sFlowBg }}; color: {{ sFlowColor }}; font-size: 12px; font-weight: 700">Continue one into the next</button>
+          <button type="button" onClick="{{ setStartCut }}" aria-pressed="{{ isStartCut }}" style="min-height: 32px; border: 0; border-radius: 6px; background: {{ sCutBg }}; color: {{ sCutColor }}; font-size: 12px; font-weight: 700">Every scene starts fresh</button>
+        </div>
+
+        <!-- Breakdown Cards -->
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <sc-for list="{{ previewScenes }}" as="ps" hint-placeholder-count="4">
+            <div style="display: flex; flex-direction: column; gap: 7px">
+              <sc-if value="{{ ps.hasConn }}" hint-placeholder-val="{{ true }}">
+                <span class="mono" style="align-self: flex-start; margin-left: 14px; padding: 2px 9px; border-radius: 999px; border: 1px {{ ps.connStyle }} {{ ps.connBorder }}; background: {{ ps.connBg }}; color: {{ ps.connColor }}; font-size: 10px; font-weight: 700">{{ ps.connLabel }}</span>
+              </sc-if>
+              <article style="padding: 11px 13px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; gap: 4px">
+                <div style="display: flex; justify-content: space-between; align-items: center">
+                  <strong style="font-size: 13px; color: {{t.text}}">{{ ps.head }}</strong>
+                  <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">{{ ps.dur }}</span>
+                </div>
+                <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}">{{ ps.body }}</p>
+              </article>
+            </div>
+          </sc-for>
+        </div>
+
+        <p style="margin: auto 0 0; font-size: 11.5px; color: {{t.muted}}; padding-top: 10px; border-top: 1px solid {{t.line}}">Copies your current MiniMax H3 profile (1280×720 · 24fps) so every generated clip shares matching cadence and color science.</p>
+      </aside>
+    </div>
+  </sc-if>
+
+  <!-- VIEW 2: AUTO RENDER BATCH QUEUE -->
+  <sc-if value="{{ isAuto }}" hint-placeholder-val="{{ false }}">
+    <div style="flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; padding: 20px 24px; align-items: start">
+      <!-- Active Batch Monitor -->
+      <section style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+        <div style="display: flex; align-items: center; justify-content: space-between">
+          <h2 class="display" style="margin: 0; font-size: 15.5px; font-weight: 700; color: {{t.text}}">Active Batch</h2>
+          <span class="mono" style="padding: 2px 9px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700">Running · 2/4</span>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 9px; padding: 13px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <div style="display: flex; justify-content: space-between; font-size: 12px">
+            <span class="mono" style="color: {{t.text}}; font-weight: 600">2 of 4 storyboards processed</span>
+            <span class="mono" style="color: {{t.accent}}">~6m 40s left</span>
+          </div>
+          <div style="height: 8px; border-radius: 999px; background: {{t.surface}}; overflow: hidden; border: 1px solid {{t.line}}">
+            <div style="width: 55%; height: 100%; background: {{t.accent}}"></div>
+          </div>
+          <div style="display: flex; gap: 8px">
+            <button type="button" style="min-height: 30px; padding: 0 12px; border-radius: 7px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 12px; font-weight: 600">Stop auto render</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.line}}">
+            <div style="flex: 1 1 auto"><strong style="font-size: 13px">Harbor Mist Teaser</strong><div style="font-size: 11.5px; color: {{t.muted}}">4/4 scenes rendered · Exported MP4 + saved v1</div></div>
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{t.doneBg}}; color: {{t.done}}; font-size: 11px; font-weight: 700">Exported</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.accentBorder}}">
+            <div style="flex: 1 1 auto"><strong style="font-size: 13px">Rooftop Chase</strong><div style="font-size: 11.5px; color: {{t.accent}}">Generating Scene 04/06 · step 18/30…</div></div>
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700">Rendering</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.line}}">
+            <div style="flex: 1 1 auto"><strong style="font-size: 13px">Night Market Documentary</strong><div style="font-size: 11.5px; color: {{t.muted}}">5 scenes pending · Queued next</div></div>
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{t.raised}}; color: {{t.muted}}; font-size: 11px; font-weight: 600">Waiting</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.warnLine}}">
+            <div style="flex: 1 1 auto"><strong style="font-size: 13px">Subway Escape Draft</strong><div style="font-size: 11.5px; color: {{t.warn}}">Scene 03 needs last frame input — will skip export</div></div>
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700">Not exported</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Queue Next Batch -->
+      <section style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+        <div style="display: flex; align-items: center; justify-content: space-between">
+          <h2 class="display" style="margin: 0; font-size: 15.5px; font-weight: 700; color: {{t.text}}">Queue Storyboards</h2>
+          <div style="display: flex; gap: 6px">
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Select all with scenes left</button>
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: transparent; color: {{t.muted}}; font-size: 11.5px; font-weight: 600">Clear</button>
+          </div>
+        </div>
+
+        <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.accentBorder}}; cursor: pointer">
+          <input type="checkbox" checked="checked" style="margin-top: 3px; accent-color: #2dd4bf" />
+          <div><strong style="font-size: 13px">Rooftop Chase</strong><div style="font-size: 11.5px; color: {{t.muted}}">2 of 6 scenes to render, then export MP4</div></div>
+        </label>
+        <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.accentBorder}}; cursor: pointer">
+          <input type="checkbox" checked="checked" style="margin-top: 3px; accent-color: #2dd4bf" />
+          <div><strong style="font-size: 13px">Night Market Documentary</strong><div style="font-size: 11.5px; color: {{t.muted}}">5 of 5 scenes to render, then export MP4</div></div>
+        </label>
+        <label style="display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 9px; background: {{t.control}}; border: 1px solid {{t.line}}; cursor: pointer">
+          <input type="checkbox" style="margin-top: 3px; accent-color: #2dd4bf" />
+          <div><strong style="font-size: 13px">Harbor Mist Teaser</strong><div style="font-size: 11.5px; color: {{t.muted}}">Every scene is done: exports only</div></div>
+        </label>
+
+        <div style="display: flex; flex-wrap: wrap; gap: 14px; padding: 10px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer"><input type="checkbox" style="accent-color: #2dd4bf" /> Burn in subtitles when available</label>
+          <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 12px; cursor: pointer"><input type="checkbox" checked="checked" style="accent-color: #2dd4bf" /> Translate subtitles on export</label>
+        </div>
+
+        <button type="button" style="min-height: 38px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Render and export 2 storyboards</button>
+      </section>
+    </div>
+  </sc-if>
+
+  <!-- VIEW 3: VERSIONS & STORYBOARD SETTINGS -->
+  <sc-if value="{{ isOps }}" hint-placeholder-val="{{ false }}">
+    <div style="flex: 1 1 auto; display: grid; grid-template-columns: minmax(340px, 0.95fr) minmax(0, 1.15fr); gap: 20px; padding: 20px 24px; align-items: start">
+
+      <!-- Left: Versions Snapshots -->
+      <section style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+        <div>
+          <h2 class="display" style="margin: 0; font-size: 15.5px; font-weight: 700; color: {{t.text}}">Versions</h2>
+          <p style="margin: 2px 0 0; font-size: 12px; color: {{t.muted}}">Save scene arrangements to restore in place, branch into a new storyboard, or prune old takes.</p>
+        </div>
+
+        <div style="display: flex; gap: 8px">
+          <input type="text" placeholder="e.g. Director cut v2" style="flex: 1 1 auto; min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.control}}; color: {{t.text}}; font-size: 13px" />
+          <button type="button" style="min-height: 34px; padding: 0 13px; border-radius: 8px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12.5px; font-weight: 700">Save version</button>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; align-items: center; gap: 10px; padding: 11px 12px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}">
+            <div style="flex: 1 1 auto">
+              <strong style="font-size: 13px">Export v2 · Bilingual</strong>
+              <div class="mono" style="font-size: 11px; color: {{t.muted}}">6 scenes · Dec 4, 14:20</div>
+            </div>
+            <div style="display: flex; gap: 5px">
+              <button type="button" onClick="{{ toggleRestoreConfirm }}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Restore</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Branch</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 11.5px; font-weight: 600">Delete</button>
+            </div>
+          </div>
+
+          <sc-if value="{{ showRestoreConfirm }}" hint-placeholder-val="{{ true }}">
+            <div role="alertdialog" aria-label="Confirm version restore" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 9px; background: {{t.warnBg}}; border: 1px solid {{t.warnLine}}; color: {{t.warn}}; font-size: 12px">
+              <span>Replace current scene list with "Export v2 · Bilingual"?</span>
+              <div style="display: flex; gap: 6px">
+                <button type="button" onClick="{{ toggleRestoreConfirm }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700">Restore in place</button>
+                <button type="button" onClick="{{ toggleRestoreConfirm }}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.warnLine}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Cancel</button>
+              </div>
+            </div>
+          </sc-if>
+
+          <div style="display: flex; align-items: center; gap: 10px; padding: 11px 12px; border-radius: 10px; background: {{t.control}}; border: 1px solid {{t.line}}">
+            <div style="flex: 1 1 auto">
+              <strong style="font-size: 13px">Rough cut v1</strong>
+              <div class="mono" style="font-size: 11px; color: {{t.muted}}">5 scenes · Dec 3, 21:05</div>
+            </div>
+            <div style="display: flex; gap: 5px">
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Restore</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600">Branch</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 11.5px; font-weight: 600">Delete</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Storyboard Settings & Visual Storage Breakdown -->
+      <section style="display: flex; flex-direction: column; gap: 14px; padding: 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+        <h2 class="display" style="margin: 0; font-size: 15.5px; font-weight: 700; color: {{t.text}}">Storyboard Settings</h2>
+
+        <!-- Automation Card -->
+        <div style="display: flex; flex-direction: column; gap: 10px; padding: 13px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <strong style="font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}">Post-Generation Automation</strong>
+          <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer">
+            <input type="checkbox" checked="checked" style="margin-top: 3px; accent-color: #2dd4bf" />
+            <div><div style="font-size: 13px; font-weight: 600">Auto-generate word-aligned subtitles after each take</div><div style="font-size: 11.5px; color: {{t.muted}}">Transcribes and aligns generated speech on the GPU endpoint automatically.</div></div>
+          </label>
+          <label style="display: flex; align-items: flex-start; gap: 8px; cursor: pointer">
+            <input type="checkbox" checked="checked" style="margin-top: 3px; accent-color: #2dd4bf" />
+            <div><div style="font-size: 13px; font-weight: 600">Auto-score each take with Gemini Decision in background</div><div style="font-size: 11.5px; color: {{t.muted}}">Evaluates all 10 quality dimensions without slowing down the next scene.</div></div>
+          </label>
+        </div>
+
+        <!-- H3 Profile Card -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 13px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <div>
+            <strong style="font-size: 13px">MiniMax H3 Generation Profile</strong>
+            <div class="mono" style="font-size: 11.5px; color: {{t.muted}}">1280×720 · 24 fps · 30 steps · Latent upscale off</div>
+          </div>
+          <button type="button" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Use my current H3 settings</button>
+        </div>
+
+        <!-- Visual Disk Storage Meter Card -->
+        <div style="display: flex; flex-direction: column; gap: 9px; padding: 13px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+          <div style="display: flex; justify-content: space-between; align-items: baseline">
+            <strong style="font-size: 13px">Disk Storage · 410 MB total</strong>
+            <span class="mono" style="font-size: 11.5px; color: {{t.warn}}">268 MB reclaimable (9 unused takes)</span>
+          </div>
+          <div style="display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: {{t.surface}}; border: 1px solid {{t.line}}">
+            <div style="width: 35%; background: {{t.done}}" title="In-use takes (142 MB)"></div>
+            <div style="width: 65%; background: {{t.warnLine}}" title="Unused history takes (268 MB)"></div>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+            <span class="mono" style="font-size: 11px; color: {{t.muted}}">In-use: 142 MB (5 takes) · History: 268 MB (9 takes)</span>
+            <button type="button" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid {{t.accentBorder}}; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12px; font-weight: 700">Clear history takes (free 268 MB)</button>
+          </div>
+        </div>
+
+        <!-- Rename / Duplicate / Danger Zone -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid {{t.line}}">
+          <div style="display: flex; gap: 7px">
+            <button type="button" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Duplicate storyboard</button>
+          </div>
+          <button type="button" style="min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.dangerLine}}; background: transparent; color: {{t.danger}}; font-size: 12px; font-weight: 600">Delete storyboard…</button>
+        </div>
+      </section>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark","section":"Appearance"},"initialTab":{"editor":"enum","options":["start","auto","ops"],"default":"start","section":"Screen"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      screen: props.initialTab || 'start',
+      startConnect: 'flow',
+      showRestoreConfirm: true
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const t = isLight ? {
+      bg: '#f1f4f2', surface: '#ffffff', raised: '#e8efec', control: '#ffffff',
+      line: '#d4dfda', text: '#15211e', muted: '#465953',
+      accent: '#0b7a67', accentInk: '#ffffff', accentSoft: '#dff2ec', accentBorder: '#0b7a67',
+      done: '#065f46', doneBg: '#d1fae5',
+      warn: '#78350f', warnBg: '#fef3c7', warnLine: '#d97706',
+      danger: '#991b1b', dangerLine: '#fca5a5'
+    } : {
+      bg: '#0b100e', surface: '#121917', raised: '#192320', control: '#0e1513',
+      line: '#26342f', text: '#eef4f1', muted: '#9eb3aa',
+      accent: '#2dd4bf', accentInk: '#06211c', accentSoft: 'rgba(45,212,191,0.14)', accentBorder: 'rgba(45,212,191,0.45)',
+      done: '#6ee7b7', doneBg: '#0f3329',
+      warn: '#fcd34d', warnBg: '#33240b', warnLine: '#b45309',
+      danger: '#fca5a5', dangerLine: '#7f1d1d'
+    };
+
+    const isStart = this.state.screen === 'start';
+    const isAuto = this.state.screen === 'auto';
+    const isOps = this.state.screen === 'ops';
+    const isStartFlow = this.state.startConnect === 'flow';
+
+    const raw = [
+      { n: 1, sec: 8, body: 'Wide establishing push over rain-soaked neon rooftops at dusk. Mei pauses at the parapet.' },
+      { n: 2, sec: 6, body: 'Low tracking shot as Mei sprints across wet corrugated steel toward the two-meter alley gap.' },
+      { n: 3, sec: 8, body: 'She plants her boot and vaults across the glowing void. <d>[breathless] Don\u2019t look down!</d>' },
+      { n: 4, sec: 7, body: 'Close-up impact: boots slam into neon puddles, spraying water across the lens.' }
+    ];
+
+    const previewScenes = raw.map((sc, idx) => {
+      const added = idx > 0 && isStartFlow ? (sc.sec - 1.6).toFixed(1) : null;
+      return {
+        hasConn: idx > 0,
+        connLabel: isStartFlow ? 'CONTINUE · 39f overlap' : 'CUT · Fresh shot',
+        connStyle: isStartFlow ? 'solid' : 'dashed',
+        connBorder: isStartFlow ? t.accentBorder : t.warnLine,
+        connBg: isStartFlow ? t.accentSoft : t.warnBg,
+        connColor: isStartFlow ? t.accent : t.warn,
+        head: 'Scene ' + sc.n + ' · ' + (idx === 0 ? 'Opening' : isStartFlow ? 'Continues' : 'Fresh start'),
+        dur: added ? sc.sec + 's (+' + added + 's)' : sc.sec + 's',
+        body: sc.body
+      };
+    });
+
+    return {
+      t,
+      isStart,
+      isAuto,
+      isOps,
+      isNotStart: !isStart,
+      heading: isStart ? 'New Storyboard' : isAuto ? 'Auto Render Batch Queue' : 'Versions & Storyboard Settings',
+      startBg: isStart ? t.surface : 'transparent',
+      startColor: isStart ? t.accent : t.muted,
+      autoBg: isAuto ? t.surface : 'transparent',
+      autoColor: isAuto ? t.accent : t.muted,
+      opsBg: isOps ? t.surface : 'transparent',
+      opsColor: isOps ? t.accent : t.muted,
+      isStartFlow,
+      isStartCut: !isStartFlow,
+      sFlowBg: isStartFlow ? t.surface : 'transparent',
+      sFlowColor: isStartFlow ? t.accent : t.muted,
+      sCutBg: !isStartFlow ? t.surface : 'transparent',
+      sCutColor: !isStartFlow ? t.warn : t.muted,
+      breakdownTotal: isStartFlow ? '4 scenes · 0:24 net' : '4 scenes · 0:29 total',
+      previewScenes,
+      showRestoreConfirm: this.state.showRestoreConfirm,
+      openStart: () => this.setState({ screen: 'start' }),
+      openAuto: () => this.setState({ screen: 'auto' }),
+      openOps: () => this.setState({ screen: 'ops' }),
+      setStartFlow: () => this.setState({ startConnect: 'flow' }),
+      setStartCut: () => this.setState({ startConnect: 'cut' }),
+      toggleRestoreConfirm: () => this.setState({ showRestoreConfirm: !this.state.showRestoreConfirm })
+    };
+  }
+}
+</script>
+</body>
+</html>

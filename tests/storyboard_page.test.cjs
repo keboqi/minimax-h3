@@ -1480,3 +1480,118 @@ test("Generate word-aligned subtitles button adapts to alignment status and pass
   btn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
   assert.equal(btn.textContent, "Generate missing subtitles (1)");
 });
+
+test("refined UI renders collision-free timeline, prompt syntax chips, timing meter, live subtitle monitor, and storage meter", () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props = {}, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}, add() {}, remove() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string" || typeof c === "number").map(String).join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n.filter(Boolean); },
+    replaceWith(node) { Object.assign(this, node); },
+    append(...n) { this.children.push(...n.flat(Infinity).filter(Boolean)); },
+    setAttribute(k, v) { this.props[k] = v; },
+    getAttribute(k) { return this[k] ?? this.props?.[k] ?? null; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const nodes = {
+    strip: h("div", {id: "strip"}),
+    "strip-heading": h("h2", {id: "strip-heading"}),
+    "filmstrip-ruler": h("div", {id: "filmstrip-ruler"}),
+    inspector: h("aside", {id: "inspector"}),
+    toast: h("div", {id: "toast"}),
+  };
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "good", scoreLevel: (v) => (v >= 85 ? "strong" : "good"),
+      decisionScoreChips: () => [], decisionScoreRadar: () => null, llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElementNS: () => h("svg", {}),
+    },
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderStrip, renderInspector};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, library: true, seconds: [5, 15], overlaps: [25, 39], max_takes: 4,
+    boards: [{id: "b1", name: "Chase", generated: true}],
+    subtitle_languages: ["Chinese"], subtitle_models: ["gemma-4-26b-a4b-it"],
+    writer: {gemini_models: ["gemini-2.5-flash"], gemini_default: "gemini-2.5-flash", openai_models: ["gpt-4o"]},
+  };
+  page.state.board = {
+    id: "b1", name: "Chase", subtitle_language: "Chinese", auto_subtitles: true, auto_score: false,
+    cast: [], versions: [],
+    scenes: [
+      {
+        id: "s1", number: 1, title: "Overlook", seconds: 8, added_seconds: 8, start_seconds: 0, end_seconds: 8,
+        flow: false, link: "cut", kind: "generated", mode: "Text to video", state: "done", state_label: "Done",
+        summary: "", prompt: "Wide shot", issues: [], overlap: 39, takes_per_run: 1, seed: 42,
+        cast: [], pictures: [], tags: [], ref_images: [], ref_videos: [], ref_audios: [],
+        in_use: "t1", takes: [{
+          id: "t1", number: 1, missing: false, subtitles: "/vtt", subtitle_source: "aligned",
+          subtitle_translations: {Chinese: "/vtt-zh"}, review: {status: "done", score: 88},
+        }],
+      },
+      {
+        id: "s2", number: 2, title: "Leap", seconds: 8, added_seconds: 6.4, start_seconds: 8, end_seconds: 14.4,
+        flow: true, link: "flow", kind: "generated", mode: "Reference media", state: "outdated", state_label: "Out of date",
+        summary: "", prompt: "Vault", issues: [], overlap: 39, takes_per_run: 1, seed: -1,
+        cast: [], pictures: [], tags: [], ref_images: [], ref_videos: [], ref_audios: [],
+        in_use: null, takes: [],
+      },
+    ],
+  };
+  page.state.sceneId = "s1";
+
+  // 1. Filmstrip ruler + non-overlapping frame timecode & subtitle pills
+  page.renderStrip();
+  assert.equal(nodes["filmstrip-ruler"].hidden, false);
+  assert.equal(findAll(nodes["filmstrip-ruler"], (n) => n.className?.includes("filmstrip-ruler-seg")).length, 2);
+  const firstFrame = findAll(nodes.strip, (n) => n.className === "frame")[0];
+  const thumbWrap = findAll(firstFrame, (n) => n.className === "thumb-wrap")[0];
+  assert.equal(findAll(thumbWrap, (n) => n.className?.includes("thumb-sub")).length, 0);
+  assert.equal(findAll(firstFrame, (n) => n.className?.includes("frame-tc")).length, 1);
+  assert.equal(findAll(firstFrame, (n) => n.className?.includes("thumb-sub")).length, 1);
+
+  // 2. Prompt syntax quick-insert chips, Media quick mode switcher, Timing overlap meter
+  page.state.inspectorTab = "prompt";
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.tag === "button" && n.className?.includes("syntax-chip")).length, 3);
+  page.state.inspectorTab = "media";
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.className === "media-empty-card").length, 1);
+  page.state.sceneId = "s2";
+  page.state.inspectorTab = "timing";
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.className === "timing-meter-bar").length, 1);
+
+  // 3. Subtitle Studio live 16:9 caption preview monitor
+  page.state.sceneId = "s1";
+  page.state.panel = "subtitles";
+  page.state.subtitleCuesKey = "b1:t1:/vtt:Chinese";
+  page.state.subtitleCues = [{start: 0.4, end: 2.0, text: "Clear the ledge", translation: "跃过边缘", words: [{text: "Clear", start: 0.4}, {text: "ledge", start: 1.2}]}];
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.className === "sub-live-preview").length, 1);
+
+  // 4. Settings visual disk storage meter
+  page.state.panel = "settings";
+  page.state.storage = {boardId: "b1", data: {total_bytes: 400000, total_takes: 4, unused_takes: 2, unused_take_bytes: 250000}};
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.className === "storage-meter").length, 1);
+});

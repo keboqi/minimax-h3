@@ -247,6 +247,7 @@
       h("strong", {}, "Storyboard"));
     $("topbar").replaceChildren(...[
       brand,
+      h("span", {className: "topbar-sep", "aria-hidden": "true"}),
       h("div", {className: "board-picker"}, select),
       button("New storyboard", showStart, "btn sm"),
       h("div", {className: "stat-pill mono small"},
@@ -261,7 +262,7 @@
         panelButton("subtitles", "Subtitles"),
         panelButton("auto", "Auto render"),
         panelButton("cast", "Cast"), panelButton("versions", "Versions"), panelButton("settings", "Settings")),
-      button("Play full video", playFullVideo, "btn primary sm"),
+      button("Play full video", playFullVideo, "btn quiet sm"),
     ].filter(Boolean));
   };
 
@@ -274,6 +275,13 @@
     const item = scene();
     const index = scenes().indexOf(item);
     const actionsOpen = $("scene-actions")?.open;
+    const continuityLabel = item.kind === "media"
+      ? "Media clip · Fresh start"
+      : item.number === 1
+        ? "Opening shot"
+        : item.flow
+          ? `Continues Scene ${item.number - 1}${item.overlap ? ` · ${item.overlap}f overlap` : ""}`
+          : "Fresh cut";
     $("stage-head").replaceChildren(
       h("div", {className: "nav-group"},
         button(icon("M15 6l-6 6 6 6"), () => step(-1), "btn icon", {"aria-label": "Previous scene", disabled: index === 0}),
@@ -281,6 +289,7 @@
           {"aria-label": "Next scene", disabled: index === scenes().length - 1})),
       h("h1", {id: "scene-heading"}, `Scene ${item.number} · ${item.title || "Untitled scene"}`),
       stateBadge(item, false, "scene-state"),
+      h("span", {className: "stage-continuity-pill mono"}, continuityLabel),
       h("span", {className: "small muted"}, `Runs as ${item.runs_as}`),
       h("details", {className: "stage-actions", id: "scene-actions", open: Boolean(actionsOpen)},
         h("summary", {className: "btn sm"}, "Scene actions"),
@@ -581,13 +590,21 @@
         vidB.currentTime = Math.min(target, vidB.duration || target);
         syncUi();
       };
+      const badgeA = takeBadgeInfo(take);
+      const badgeB = takeBadgeInfo(compareTake);
       node.replaceChildren(h("div", {className: "ab-compare"},
         h("div", {className: "ab-compare-grid"},
           h("div", {className: "ab-compare-pane"},
             h("span", {className: "ab-compare-label mono"}, `A · Take ${take.number}${take.id === item.in_use ? " (In use)" : ""}`),
+            badgeA.score !== null ? h("span", {
+              className: badgeA.level ? `ab-compare-score mono score-level-${badgeA.level}` : "ab-compare-score mono",
+            }, `${badgeA.score}${badgeA.label ? ` · ${badgeA.label}` : ""}`) : null,
             vidA),
           h("div", {className: "ab-compare-pane"},
             h("span", {className: "ab-compare-label mono"}, `B · Take ${compareTake.number}${compareTake.id === item.in_use ? " (In use)" : ""}`),
+            badgeB.score !== null ? h("span", {
+              className: badgeB.level ? `ab-compare-score mono score-level-${badgeB.level}` : "ab-compare-score mono",
+            }, `${badgeB.score}${badgeB.label ? ` · ${badgeB.label}` : ""}`) : null,
             vidB)),
         h("div", {className: "ab-compare-controls"},
           playBtn,
@@ -652,10 +669,10 @@
   const generateSceneButton = (item, id) => state.boot.gpu && button(generateSceneLabel(item),
     () => startGeneration({action: "scene", scene_id: item.id}), "btn primary",
     {disabled: generateSceneDisabled(item), id});
-  const generateWithH3Button = (item) => state.boot.gpu && button("Generate one take with current H3 settings",
+  const generateWithH3Button = (item) => state.boot.gpu && button("H3 settings",
     () => startGeneration({action: "scene_h3_settings", scene_id: item.id}), "btn",
     {disabled: generateSceneDisabled(item), id: "inspector-generate-h3",
-      title: "Use the settings last saved in MiniMax H3 for this take only"});
+      title: "Generate one take using the settings last saved in MiniMax H3"});
 
   const syncInspectorGenerate = () => {
     const item = scene();
@@ -816,27 +833,28 @@
           disabled: Boolean(state.batchScoreBusy) || scoreCounts.unscored === 0,
           title: "Score every unscored take in this scene in the background with Gemini Decision",
         }) : null,
-        h("select", {
-          id: "manual-take-fit",
-          className: "take-fit-select",
-          "aria-label": "Imported take fit",
-          title: "How uploaded or Media clips fit the storyboard canvas",
-          disabled: busy,
-          onchange: (event) => { state.manualTakeFit = event.target.value; },
-        }, [
-          h("option", {value: "resize", selected: state.manualTakeFit === "resize"}, "Fit: Resize"),
-          h("option", {value: "crop", selected: state.manualTakeFit === "crop"}, "Fit: Crop"),
-        ]),
-        button(state.addingTake ? "Adding take…" : "Upload take", async () => {
-          const [file] = await pickFiles("video/*", false);
-          if (file) uploadTake(file);
-        }, "btn sm", {id: "upload-take", disabled: busy, title: "Upload an edited or external video clip as a new take"}),
-        state.boot?.h3_edit && button("H3 edits", openH3Edits, "btn sm", {
-          id: "h3-edits-take", disabled: busy, title: "Preview and add results from MiniMax H3 for this scene",
-        }),
-        (state.boot?.library || projectMediaForKind("video").length > 0) && button("From Media",
-          () => openLibrary(libraryTake, "video", "Add as new take", {defaultSource: state.boot?.library ? "global" : "project"}),
-          "btn sm", {id: "library-take", disabled: busy, title: "Choose a video from Media as a new take"})));
+        h("div", {className: "take-import-group"},
+          h("select", {
+            id: "manual-take-fit",
+            className: "take-fit-select",
+            "aria-label": "Imported take fit",
+            title: "How uploaded or Media clips fit the storyboard canvas",
+            disabled: busy,
+            onchange: (event) => { state.manualTakeFit = event.target.value; },
+          }, [
+            h("option", {value: "resize", selected: state.manualTakeFit === "resize"}, "Fit: Resize"),
+            h("option", {value: "crop", selected: state.manualTakeFit === "crop"}, "Fit: Crop"),
+          ]),
+          button(state.addingTake ? "Adding take…" : "Upload take", async () => {
+            const [file] = await pickFiles("video/*", false);
+            if (file) uploadTake(file);
+          }, "btn sm", {id: "upload-take", disabled: busy, title: "Upload an edited or external video clip as a new take"}),
+          state.boot?.h3_edit && button("H3 edits", openH3Edits, "btn sm", {
+            id: "h3-edits-take", disabled: busy, title: "Preview and add results from MiniMax H3 for this scene",
+          }),
+          (state.boot?.library || projectMediaForKind("video").length > 0) && button("From Media",
+            () => openLibrary(libraryTake, "video", "Add as new take", {defaultSource: state.boot?.library ? "global" : "project"}),
+            "btn sm", {id: "library-take", disabled: busy, title: "Choose a video from Media as a new take"}))));
   };
 
   const renderTakeOriginMeta = (item, shown, busy) => {
@@ -1452,9 +1470,32 @@
   };
 
   const VIDEO_ICON = "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 9l5 3-5 3z";
+  const LINK_FLOW_ICON = "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71 M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71";
+  const LINK_CUT_ICON = "M6 6m-2.5 0a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M6 18m-2.5 0a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0 M20 4L8.12 15.88 M14.47 14.48L20 20";
+  const LINK_CLIP_ICON = "M4 6h16v12H4z M8 6v12 M16 6v12";
 
   const renderStrip = () => {
     $("strip-heading").textContent = `Timeline · ${scenes().length} scenes`;
+    const ruler = $("filmstrip-ruler");
+    if (ruler) {
+      const list = scenes();
+      ruler.hidden = list.length < 2;
+      ruler.replaceChildren(...list.map((sc) => {
+        const weight = Math.max(1, Number(sc.added_seconds || sc.seconds || 5));
+        const stateCls = sc.id === state.sceneId
+          ? "is-current"
+          : sc.state === "done"
+            ? "is-done"
+            : sc.state === "outdated"
+              ? "is-outdated"
+              : sc.state_label === "Needs input" ? "is-needs" : "";
+        return h("span", {
+          className: `filmstrip-ruler-seg ${stateCls}`.trim(),
+          style: `flex: ${weight} 1 0`,
+          title: `Scene ${sc.number} · ${sc.title || "Untitled scene"} (${sc.seconds}s)`,
+        });
+      }));
+    }
     const scorePill = $("board-score-pill");
     if (scorePill) {
       const summary = boardInUseScoreSummary();
@@ -1481,6 +1522,7 @@
       if (index > 0 && item.kind === "media") {
         items.push(h("span", {className: "link-toggle cut", title: `Scene ${item.number} plays a video, so it always starts fresh.`,
           "aria-label": `Transition to scene ${item.number}: fresh start, a video from Media.`},
+          icon(LINK_CLIP_ICON),
           h("span", {className: "link-pill-text"}, "CLIP")));
       } else if (index > 0) {
         items.push(h("button", {
@@ -1493,7 +1535,7 @@
             ? `Transition to scene ${item.number}: continues scene ${item.number - 1}. Click to switch to fresh start.`
             : `Transition to scene ${item.number}: fresh start. Click to switch to continue scene ${item.number - 1}.`,
           onclick: () => toggleSceneLink(item),
-        }, h("span", {className: "link-pill-text"}, item.flow ? "CONT" : "CUT")));
+        }, icon(item.flow ? LINK_FLOW_ICON : LINK_CUT_ICON), h("span", {className: "link-pill-text"}, item.flow ? "CONT" : "CUT")));
       }
       const thumb = (item.thumb ? posterImg(item.thumb, sceneThumbVideo(item), {
         className: "thumb", alt: "", decoding: "async",
@@ -1526,13 +1568,11 @@
       const thumbWrap = h("span", {className: "thumb-wrap"},
         thumb,
         h("span", {className: "thumb-num mono"}, String(item.number).padStart(2, "0")),
-        tcText ? h("span", {className: "thumb-tc mono", title: `Timeline range ${tcText}`}, tcText) : null,
         badge.score !== null
           ? h("span", {className: scoreBadgeClass, title: scoreBadgeTitle}, String(badge.score))
           : badge.pending
             ? h("span", {className: "thumb-score mono", title: "Scoring in-use take in the background…"}, "…")
             : null,
-        subBadgeText ? h("span", {className: `thumb-sub mono ${subSrc}`, title: subBadgeTitle}, subBadgeText) : null,
         h("span", {className: "thumb-dur mono"}, durationText));
       const clearDropHighlight = () => {
         card.classList.remove("drag-over", "drag-over-before", "drag-over-after");
@@ -1571,10 +1611,14 @@
         },
       }, thumbWrap,
       isRunning ? h("span", {className: "bar"}, h("i")) : null,
-      h("span", {className: "title"}, item.title || "Untitled scene"),
+      h("span", {className: "frame-title-row"},
+        h("span", {className: "title"}, item.title || "Untitled scene"),
+        tcText ? h("span", {className: "frame-tc mono", title: `Timeline range ${tcText}`}, tcText) : null),
       h("span", {className: "meta"},
         stateBadge(item, isRunning),
-        h("span", {className: "frame-mode-pill small muted"}, sceneModeShort(item))));
+        h("span", {className: "frame-meta-right"},
+          subBadgeText ? h("span", {className: `thumb-sub mono ${subSrc}`, title: subBadgeTitle}, subBadgeText) : null,
+          h("span", {className: "frame-mode-pill small muted"}, sceneModeShort(item)))));
       items.push(card);
     });
     items.push(h("div", {className: "filmstrip-add"},
@@ -2045,8 +2089,15 @@
     const videos = item.mode === "Reference media" ? (item.ref_videos || []) : [];
     const audios = item.ref_audios || [];
     const picTags = item.mode === "Reference media" ? (item.tags || []) : [];
+    const syntaxQuickBar = h("div", {className: "syntax-chips"},
+      button("+ <d>", () => insertIntoPrompt("<d></d>"), "syntax-chip dialogue mono", {title: "Insert dialogue tag for synced speech and subtitles"}),
+      button("+ [cue]", () => insertIntoPrompt("[]"), "syntax-chip cue mono", {title: "Insert vocal or emotion cue"}),
+      button("+ {sfx}", () => insertIntoPrompt("{}"), "syntax-chip effect mono", {title: "Insert soundscape or SFX cue"}));
     if (!picTags.length && !videos.length && !audios.length) {
-      return h("p", {className: "small muted", id: "tag-hint"}, "Tick cast or add an image, video or audio.");
+      return h("div", {className: "tag-bar", id: "tag-hint"},
+        h("div", {className: "tag-bar-head"},
+          h("span", {className: "small muted"}, "Tick cast or add media under Media, or insert prompt tags:"),
+          syntaxQuickBar));
     }
     const thumbByTag = new Map((item.pictures || []).map((pic) => [pic.tag, pic.thumb]));
     const summaryLabels = [...picTags];
@@ -2081,7 +2132,9 @@
         {title: `Insert ${tag}${audio.name ? ` (${audio.name})` : ""} into prompt`}));
     });
     return h("div", {className: "tag-bar", id: "tag-hint"},
-      h("span", {className: "small muted"}, `In the prompt (click to insert): ${summaryLabels.join(", ")}`),
+      h("div", {className: "tag-bar-head"},
+        h("span", {className: "tag-bar-title", title: summaryLabels.join(", ")}, "Click to insert"),
+        syntaxQuickBar),
       h("div", {className: "chips"}, chips));
   };
 
@@ -2189,18 +2242,21 @@
     const promptTab = [
       h("div", {className: "column"}, [
         titleField,
-        h("div", {className: item.number > 1 ? "split" : ""}, [
+        h("div", {className: "inspector-config-card"}, [
           item.number > 1 && h("fieldset", {}, h("legend", {}, "How does this scene start?"),
             h("div", {className: "segmented two"},
               chip(`Continue scene ${item.number - 1}`, item.link === "flow", () => choose({link: "flow"})),
               chip("Start fresh", item.link === "cut", () => choose({link: "cut"})))),
-          h("fieldset", {}, h("legend", {}, "Conditioning"),
+          h("fieldset", {},
+            h("div", {className: "inspector-config-head"},
+              h("legend", {}, "Conditioning"),
+              item.flow ? h("span", {className: "inspector-config-rec"}, "References recommended") : null),
             h("div", {className: "segmented three"},
               chip("Text", item.mode === "Text to video", () => choose({mode: "Text to video"})),
               chip(item.flow ? "Last frame" : "Frames", item.mode === "First / last frame", () => choose({mode: "First / last frame"})),
-              chip(item.flow ? "References (recommended)" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"})))),
+              chip(item.flow ? "References ★" : "References", item.mode === "Reference media", () => choose({mode: "Reference media"})))),
         ].filter(Boolean)),
-        (item.mode === "Reference media" || (item.mode === "First / last frame" && item.ref_audios?.length)) ? tagHintNode(item) : null,
+        tagHintNode(item),
         promptField(item),
         h("div", {className: "row"},
           h("span", {className: "small muted", id: "prompt-hint"}, item.hint || item.context),
@@ -2210,14 +2266,19 @@
               edit("prompt", previousPrompt);
               renderInspector();
             }, "btn sm"),
-            state.boot.enhance && button("Improve with the prompt writer", enhance, "btn sm"))),
+            state.boot.enhance && button("Improve with the prompt writer", enhance, "btn sm quiet"))),
       ]),
     ];
 
     const mediaTab = [
       h("div", {className: "column"}, [
         item.mode === "Text to video"
-          ? h("p", {className: "small muted"}, "Switch Conditioning to Frames or References under Prompt & Flow to attach images, cast, or audio.")
+          ? h("div", {className: "media-empty-card"},
+            h("strong", {}, "Text-to-video uses the prompt only"),
+            h("p", {className: "small muted"}, "Switch Conditioning to attach Cast portraits, reference clips, or frames."),
+            h("div", {className: "chips"},
+              button("Switch to References", () => choose({mode: "Reference media"}), "btn primary sm"),
+              button(item.flow ? "Switch to Last frame" : "Switch to Frames", () => choose({mode: "First / last frame"}), "btn sm")))
           : null,
         item.mode === "First / last frame" && h("div", {className: "split"},
           item.flow ? h("p", {className: "small muted"},
@@ -2228,7 +2289,15 @@
           state.board.cast.length ? h("fieldset", {}, h("legend", {}, "Cast in this scene"),
             h("div", {className: "chips"}, state.board.cast.map((member) => {
               const on = item.cast.includes(member.name);
-              return chip(member.name, on, () => choose({cast: on ? item.cast.filter((name) => name !== member.name) : [...item.cast, member.name]}));
+              const content = member.thumb
+                ? [h("img", {className: "cast-chip-avatar", src: member.thumb, alt: "", loading: "lazy"}), member.name]
+                : member.name;
+              return h("button", {
+                type: "button",
+                className: member.thumb ? "chip cast-chip" : "chip",
+                "aria-pressed": String(on),
+                onclick: () => choose({cast: on ? item.cast.filter((name) => name !== member.name) : [...item.cast, member.name]}),
+              }, content);
             }))) : h("p", {className: "small muted"}, "No cast yet: add people under Cast."),
           castPictures(item),
           h("div", {className: "split"},
@@ -2241,14 +2310,29 @@
       ]),
     ];
 
+    const overlapSec = item.flow ? Number(((item.overlap || 39) / 24).toFixed(1)) : 0;
+    const netSec = Math.max(0.5, Number((item.seconds - overlapSec).toFixed(1)));
+    const overlapWidthPct = item.flow ? Math.min(60, Math.round((overlapSec / Math.max(1, item.seconds)) * 100)) : 0;
     const timingTab = [
       h("div", {className: "column"}, [
-        h("label", {className: "field"}, h("span", {id: "seconds-label"}, `Length: ${item.seconds} s`),
-          h("input", {type: "range", min: low, max: high, step: 1, value: item.seconds, oninput: (event) => {
-            edit("seconds", Number(event.target.value));
-            $("seconds-label").textContent = `Length: ${event.target.value} s`;
+        h("div", {className: "timing-meter-card"},
+          h("div", {className: "timing-meter-head"},
+            h("span", {id: "seconds-label", style: "font-weight:700;font-size:13px"}, `Length: ${item.seconds} s`),
+            h("span", {className: "mono small", style: "color:var(--accent)", id: "added-seconds"},
+              item.added || `+${netSec}s new footage`)),
+          h("input", {type: "range", min: low, max: high, step: 1, value: item.seconds, "aria-label": "Scene length in seconds", oninput: (event) => {
+            const val = Number(event.target.value);
+            edit("seconds", val);
+            $("seconds-label").textContent = `Length: ${val} s`;
+            const bar = $("timing-overlap-bar");
+            if (bar && item.flow) bar.style.width = `${Math.min(60, Math.round((overlapSec / Math.max(1, val)) * 100))}%`;
           }}),
-          h("span", {className: "small muted", id: "added-seconds", style: "font-weight:400"}, item.added)),
+          h("div", {className: "timing-meter-bar", "aria-hidden": "true"},
+            item.flow ? h("div", {className: "timing-meter-overlap", id: "timing-overlap-bar", style: `width:${overlapWidthPct}%`}) : null,
+            h("div", {className: "timing-meter-net"})),
+          h("div", {className: "timing-meter-legend mono"},
+            h("span", {}, item.flow ? `Overlap: ${overlapSec}s (${item.overlap || 39}f)` : "Fresh shot · No overlap"),
+            h("span", {}, `Net added: +${netSec}s`))),
         h("div", {className: "split"},
           h("label", {className: "field"}, "Frames shared with the previous scene",
             h("select", {disabled: !item.flow, onchange: (event) => edit("overlap", Number(event.target.value))},
@@ -2257,11 +2341,17 @@
             h("select", {onchange: (event) => edit("takes_per_run", Number(event.target.value))},
               Array.from({length: state.boot.max_takes}, (_, i) => h("option", {value: i + 1, selected: i + 1 === item.takes_per_run}, String(i + 1)))))),
         h("label", {className: "field"}, "Seed (-1 is random)",
-          h("input", {type: "number", step: 1, id: "scene-seed", value: item.seed,
-            onchange: (event) => {
-              const seed = Number.parseInt(event.target.value, 10);
-              edit("seed", Number.isNaN(seed) ? -1 : seed);
-            }})),
+          h("div", {className: "seed-input-row"},
+            h("input", {type: "number", step: 1, id: "scene-seed", value: item.seed,
+              onchange: (event) => {
+                const seed = Number.parseInt(event.target.value, 10);
+                edit("seed", Number.isNaN(seed) ? -1 : seed);
+              }}),
+            button("Randomize", () => {
+              edit("seed", -1);
+              const input = $("scene-seed");
+              if (input) input.value = "-1";
+            }, "btn sm"))),
       ]),
     ];
 
@@ -2271,12 +2361,14 @@
     ];
 
     const footer = h("div", {className: "inspector-footer"},
-      h("div", {className: "small muted"},
-        h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
-        ` · ${item.added || item.runs_as}`),
-      generateSceneButton(item, "inspector-generate-scene"),
-      generateWithH3Button(item),
-      checklist(item));
+      h("div", {className: "inspector-footer-top"},
+        checklist(item),
+        h("div", {className: "small muted mono"},
+          h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
+          ` · ${item.added || item.runs_as}`)),
+      state.boot.gpu ? h("div", {className: "inspector-footer-actions"},
+        generateSceneButton(item, "inspector-generate-scene"),
+        generateWithH3Button(item)) : null);
 
     const body = tab === "media" ? mediaTab : (tab === "timing" ? timingTab : (tab === "review" ? reviewTab : promptTab));
     const panel = h("div", {id: "inspector-tab-panel", role: "tabpanel", "aria-labelledby": `inspector-tab-${tab}`}, body);
@@ -2404,15 +2496,17 @@
     ] : [h("p", {className: "small muted"}, "Choose a video to set its range and how it fits the storyboard.")];
     const busy = Boolean(state.run?.active);
     const footer = h("div", {className: "inspector-footer"},
-      h("div", {className: "small muted"},
-        h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
-        ` · ${item.added || item.runs_as}`),
-      button(item.takes.length ? "Prepare again" : "Prepare clip", startPrepare, "btn primary",
-        {disabled: item.issues.length > 0 || busy || item.state === "done", id: "prepare-scene",
-          title: busy ? "Wait for the current run to finish." : "Fit the clip to the storyboard and cut its ending for the next scene"}),
-      checklist(item));
+      h("div", {className: "inspector-footer-top"},
+        checklist(item),
+        h("div", {className: "small muted mono"},
+          h("strong", {style: "color:var(--text)"}, `${item.seconds}s`),
+          ` · ${item.added || item.runs_as}`)),
+      h("div", {className: "inspector-footer-actions"},
+        button(item.takes.length ? "Prepare again" : "Prepare clip", startPrepare, "btn primary",
+          {disabled: item.issues.length > 0 || busy || item.state === "done", id: "prepare-scene",
+            title: busy ? "Wait for the current run to finish." : "Fit the clip to the storyboard and cut its ending for the next scene"})));
     return [
-      h("div", {className: "scene-columns"},
+      h("div", {className: "media-clip-stack"},
         h("div", {className: "column"}, inputs),
         h("div", {className: "column"}, fitting)),
       footer,

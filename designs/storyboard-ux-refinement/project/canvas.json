@@ -2,7 +2,7 @@
   "v": 3,
   "createdOnFiles": {
     "v": 1,
-    "at": "2026-11-29T07:34:00Z"
+    "at": "2026-12-04T19:27:00Z"
   },
   "title": "Storyboard UI/UX Refinement",
   "launch": {
@@ -14,52 +14,78 @@
       "x": 0,
       "y": 0,
       "w": 1440,
-      "h": 940,
-      "title": "01 · Refined Director Workspace",
+      "h": 1080,
+      "title": "Director Workbench",
       "expand": "fill",
       "is_interactive": true
     },
-    "ReviewAndScoring.dc.html": {
+    "ReviewAndCompare.dc.html": {
       "x": 1520,
       "y": 0,
       "w": 1440,
-      "h": 940,
-      "title": "02 · Take Review, Radar & Batch Scoring",
-      "expand": "fill",
-      "is_interactive": true
-    },
-    "MediaLibraryPicker.dc.html": {
-      "x": 3040,
-      "y": 0,
-      "w": 1440,
-      "h": 860,
-      "title": "03 · Project & Global Media Library Picker",
+      "h": 1020,
+      "title": "A/B Compare, Take Review & Media Clip",
       "expand": "fill",
       "is_interactive": true
     },
     "SubtitlesStudio.dc.html": {
-      "x": 0,
-      "y": 1060,
+      "x": 3040,
+      "y": 0,
       "w": 1440,
-      "h": 940,
-      "title": "04 · Subtitle Studio, Cue Editor & Burn-in Export",
+      "h": 980,
+      "title": "Subtitle Studio",
       "expand": "fill",
+      "is_interactive": true
+    },
+    "CastAndMediaModal.dc.html": {
+      "x": 0,
+      "y": 1420,
+      "w": 1440,
+      "h": 960,
+      "title": "Cast Roster & Media Library Picker",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "StartAndOperations.dc.html": {
+      "x": 1520,
+      "y": 1420,
+      "w": 1440,
+      "h": 980,
+      "title": "New Storyboard & Operations Hub",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "Mobile.dc.html": {
+      "x": 3040,
+      "y": 1420,
+      "w": 390,
+      "h": 844,
+      "title": "Mobile Director",
       "is_interactive": true
     }
   },
   "order": [
     "Main.dc.html",
-    "ReviewAndScoring.dc.html",
-    "MediaLibraryPicker.dc.html",
-    "SubtitlesStudio.dc.html"
+    "ReviewAndCompare.dc.html",
+    "SubtitlesStudio.dc.html",
+    "CastAndMediaModal.dc.html",
+    "StartAndOperations.dc.html",
+    "Mobile.dc.html"
   ],
   "notes": {
-    "hdr_storyboard": {
+    "row-core": {
       "x": 0,
-      "y": -260,
-      "text": "Storyboard UI/UX Refinement",
+      "y": -240,
+      "text": "Core Director Workbench & Studio Flows",
       "kind": "title1",
       "maxW": 4480
+    },
+    "row-secondary": {
+      "x": 0,
+      "y": 1180,
+      "text": "Library, Creation, Operations & Mobile",
+      "kind": "title1",
+      "maxW": 3430
     }
   },
   "designSystems": []
