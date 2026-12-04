@@ -552,6 +552,11 @@
           translation: language,
           layout: state.subtitleLayout || "bilingual",
         });
+        if (ext === "ass") {
+          qs.set("size", String(Number(state.subtitleSize || 100)));
+          qs.set("karaoke", String(state.subtitleKaraoke !== false));
+          qs.set("backdrop", String(state.subtitleBackdrop !== false));
+        }
         return `${boardUrl(`/subtitles.${ext}`)}?${qs.toString()}`;
       };
 
@@ -563,14 +568,28 @@
         return {label: "No captions", cls: ""};
       };
 
+      const generatedWithTake = inUseTakes.filter((x) => x.scene.kind !== "media" && x.take);
+      const pendingAlign = generatedWithTake.filter(({take}) => {
+        if (take.subtitle_error) return true;
+        if (typeof take.subtitle_analyzed === "boolean") return !take.subtitle_analyzed;
+        return take.subtitle_source !== "aligned" && take.subtitle_source !== "manual";
+      }).length;
+      const forceAlign = generatedWithTake.length > 0 && pendingAlign === 0;
+      const alignBtnLabel = generatedWithTake.length === 0
+        ? "Align audio on GPU"
+        : forceAlign
+          ? "Regenerate word-aligned subtitles"
+          : `Align audio on GPU (${pendingAlign} unaligned)`;
+
       const leftCol = h("div", {className: "sub-studio-col"},
         h("h3", {}, "Board Coverage"),
         h("div", {className: "sub-card-box"},
           state.boot.gpu
             ? (busy && state.run?.kind === "subtitles"
               ? button("Interrupt audio alignment", interrupt, "btn danger sm")
-              : button(`Align audio on GPU (${Math.max(0, withTake.length - alignedCount)} unaligned)`, startSubtitles, "btn sm quiet", {
-                disabled: busy || !withTake.length,
+              : button(alignBtnLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm quiet", {
+                id: "studio-align-subtitles",
+                disabled: busy || !generatedWithTake.length,
               }))
             : h("p", {className: "small muted"}, "Audio word-alignment runs on the GPU endpoint."),
           button(
@@ -819,12 +838,35 @@
             "Include out-of-date scenes")),
         h("div", {className: "sub-card-box"},
           h("div", {className: "row"},
-            h("span", {className: "small muted"}, "Export spec"),
+            h("strong", {className: "small"}, "Export full-story subtitles"),
+            h("span", {className: "mono small muted"}, `${captioned.length}/${withTake.length} scenes`)),
+          h("span", {className: "small muted"},
+            "Timeline-shifted across all scenes with continuation overlaps trimmed."),
+          h("div", {className: "chips"},
+            h("a", {
+              className: "btn sm",
+              href: downloadUrl("srt"),
+              download: `${state.board.name || "storyboard"}.srt`,
+              title: "Download full story subtitles as SRT",
+            }, "Full .srt"),
+            h("a", {
+              className: "btn sm",
+              href: downloadUrl("vtt"),
+              download: `${state.board.name || "storyboard"}.vtt`,
+              title: "Download full story subtitles as WebVTT (with word timestamps)",
+            }, "Full .vtt"),
+            h("a", {
+              className: "btn sm",
+              href: downloadUrl("ass"),
+              download: `${state.board.name || "storyboard"}.ass`,
+              title: "Download full story styled ASS subtitles (matching size, karaoke, and backdrop)",
+            }, "Full .ass"))),
+        h("div", {className: "sub-card-box"},
+          h("div", {className: "row"},
+            h("span", {className: "small muted"}, "Video export spec"),
             h("strong", {className: "mono small"}, exportSummary)),
           h("div", {className: "chips"},
-            button("Export MP4", exportToMedia, "btn primary sm", {disabled: busy}),
-            h("a", {className: "btn sm", href: downloadUrl("srt"), download: `${state.board.name || "storyboard"}.srt`}, ".srt"),
-            h("a", {className: "btn sm", href: downloadUrl("vtt"), download: `${state.board.name || "storyboard"}.vtt`}, ".vtt"))),
+            button("Export MP4", exportToMedia, "btn primary sm", {disabled: busy}))),
       );
 
       const targetSelect = h("select", {

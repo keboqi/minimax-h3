@@ -1594,6 +1594,21 @@
     else if (card.right > viewport.right) strip.scrollLeft += card.right - viewport.right;
   };
 
+  const subtitleAlignmentSummary = () => {
+    const generated = scenes()
+      .filter((item) => item.kind !== "media")
+      .map((item) => (item.takes || []).find((take) => take.id === item.in_use && !take.missing))
+      .filter(Boolean);
+    const needsAlign = (take) => {
+      if (take.subtitle_error) return true;
+      if (typeof take.subtitle_analyzed === "boolean") return !take.subtitle_analyzed;
+      return take.subtitle_source !== "aligned" && take.subtitle_source !== "manual";
+    };
+    const pending = generated.filter(needsAlign).length;
+    const failed = generated.filter((take) => Boolean(take.subtitle_error)).length;
+    return {total: generated.length, pending, aligned: generated.length - pending, failed};
+  };
+
   const renderStripActions = () => {
     const run = state.run;
     const busy = run?.active;
@@ -1640,12 +1655,26 @@
       }),
     );
     if (state.boot.gpu) {
+      const align = subtitleAlignmentSummary();
+      const forceAlign = align.total > 0 && align.pending === 0;
+      const alignLabel = align.total === 0
+        ? "Generate word-aligned subtitles"
+        : forceAlign
+          ? "Regenerate word-aligned subtitles"
+          : align.aligned > 0
+            ? `Generate missing subtitles (${align.pending})`
+            : `Generate word-aligned subtitles (${align.pending})`;
+      const alignTitle = align.total === 0
+        ? "Generate at least one scene to transcribe and time audio subtitles"
+        : forceAlign
+          ? `All ${align.total} in-use generated take(s) have word-aligned subtitles. Click to regenerate.`
+          : `${align.aligned} of ${align.total} in-use generated take(s) aligned${align.failed ? ` (${align.failed} failed)` : ""}. Click to align remaining.`;
       actions.push(busy && run.kind === "subtitles"
         ? button("Interrupt subtitles", interrupt, "btn danger sm")
-        : button("Generate word-aligned subtitles", startSubtitles, "btn sm", {
-          disabled: busy || !scenes().some((scene) => scene.kind !== "media"
-            && scene.takes.some((take) => take.id === scene.in_use && !take.missing)),
-          title: "Transcribe and time the audio in all generated takes currently in use",
+        : button(alignLabel, () => startSubtitles(forceAlign), forceAlign ? "btn sm" : "btn sm", {
+          id: "generate-subtitles",
+          disabled: busy || align.total === 0,
+          title: alignTitle,
         }));
     }
     actions.push(
@@ -2859,8 +2888,8 @@
     if (data) followRun(data.run, {started: true});
     renderStripActions();
   };
-  const startSubtitles = async () => {
-    const data = await act(() => request("POST", boardUrl("/subtitles")));
+  const startSubtitles = async (force = false) => {
+    const data = await act(() => request("POST", boardUrl("/subtitles"), {force: Boolean(force)}));
     if (data) {
       followRun(data.run, {started: true});
       if (!data.run.active) await refreshBoard();

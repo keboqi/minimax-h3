@@ -1398,3 +1398,85 @@ test("Subtitle Studio supports Hy-MT2 1.8B local translator, cue editing, and bu
   const wordChips = findAll(inspector, (n) => n.className === "sub-word-chip");
   assert.equal(wordChips.length, 1);
 });
+
+test("Generate word-aligned subtitles button adapts to alignment status and passes force on regenerate", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const stripActions = h("div", {id: "strip-actions"});
+  const nodes = {"strip-actions": stripActions};
+  const posted = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, opts) => {
+      posted.push({url, body: opts?.body ? JSON.parse(opts.body) : null});
+      return {ok: true, json: async () => ({run: {active: false}})};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderStripActions};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {gpu: true, library: true, boards: [], subtitle_languages: ["Japanese"], subtitle_models: [], writer: {gemini_models: []}};
+  const take1 = {id: "t1", number: 1, missing: false, subtitle_analyzed: false, subtitle_source: "prompt"};
+  const take2 = {id: "t2", number: 1, missing: false, subtitle_analyzed: false, subtitle_source: "prompt"};
+  page.state.board = {
+    id: "b1", pending: 0, queue: [], subtitle_language: "Japanese",
+    scenes: [
+      {id: "s1", number: 1, title: "S1", kind: "generated", state: "done", issues: [], in_use: "t1", takes: [take1]},
+      {id: "s2", number: 2, title: "S2", kind: "generated", state: "done", issues: [], in_use: "t2", takes: [take2]},
+    ],
+  };
+  page.state.sceneId = "s1";
+
+  // 1. Neither aligned yet -> Generate word-aligned subtitles (2), force: false
+  page.renderStripActions();
+  let btn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
+  assert.equal(btn.textContent, "Generate word-aligned subtitles (2)");
+  await btn.onclick();
+  assert.deepEqual(posted.filter((p) => p.url.endsWith("/subtitles")).at(-1).body, {force: false});
+
+  // 2. Partially aligned -> Generate missing subtitles (1), force: false
+  take1.subtitle_analyzed = true;
+  take1.subtitle_source = "aligned";
+  page.renderStripActions();
+  btn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
+  assert.equal(btn.textContent, "Generate missing subtitles (1)");
+
+  // 3. All aligned -> Regenerate word-aligned subtitles, force: true
+  take2.subtitle_analyzed = true;
+  take2.subtitle_source = "aligned";
+  page.renderStripActions();
+  btn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
+  assert.equal(btn.textContent, "Regenerate word-aligned subtitles");
+  await btn.onclick();
+  assert.deepEqual(posted.filter((p) => p.url.endsWith("/subtitles")).at(-1).body, {force: true});
+
+  // 4. Aligned take with error -> Generate missing subtitles (1), force: false
+  take2.subtitle_error = "Audio subtitle generation failed.";
+  page.renderStripActions();
+  btn = findAll(stripActions, (n) => n.id === "generate-subtitles")[0];
+  assert.equal(btn.textContent, "Generate missing subtitles (1)");
+});

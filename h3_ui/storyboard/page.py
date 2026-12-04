@@ -1074,8 +1074,9 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
     @app.get(f"{api}/boards/{{storyboard_id}}/subtitles.{{ext}}", include_in_schema=False)
     def board_subtitles_download(storyboard_id: str, ext: str, request: Request,
-                                 translation: str = "", layout: str = "bilingual"):
-        if ext not in ("vtt", "srt"):
+                                 translation: str = "", layout: str = "bilingual",
+                                 size: int = 100, karaoke: bool = True, backdrop: bool = True):
+        if ext not in ("vtt", "srt", "ass"):
             raise HTTPException(status_code=404, detail="Unsupported subtitle format")
         if layout not in subtitles.SUBTITLE_LAYOUTS:
             layout = "bilingual"
@@ -1084,9 +1085,29 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         except (H3Error, ValueError, KeyError) as exc:
             raise HTTPException(status_code=404, detail="Storyboard not found") from exc
         captions = handlers.service.board_captions(board, translation_language=translation)
-        text = subtitles.subtitle_text(captions, web=(ext == "vtt"), layout=layout)
+        if ext == "ass":
+            from h3_app.burned_subtitles import Line, ass_subtitles, word_pieces
+            width, height = sb.canvas(board["profile"])
+            has_trans = any(line.get("translation") for line in captions)
+            if layout == "translated" and has_trans:
+                lines = [Line(None, line.get("translation") or line["text"], line["start"], line["end"])
+                         for line in captions]
+                below = None
+            else:
+                lines = [Line(None, line["text"], line["start"], line["end"],
+                              word_pieces(line["text"], line.get("words"))) for line in captions]
+                below = ([Line(None, line["translation"], line["start"], line["end"])
+                          for line in captions if line.get("translation")]
+                         if layout == "bilingual" else None)
+            text = ass_subtitles(
+                lines, width=width, height=height, size=max(50, min(180, int(size))),
+                below=below, linger=0, karaoke=bool(karaoke), backdrop=bool(backdrop),
+            )
+            media_type = "text/plain; charset=utf-8"
+        else:
+            text = subtitles.subtitle_text(captions, web=(ext == "vtt"), layout=layout)
+            media_type = "text/vtt" if ext == "vtt" else "application/x-subrip"
         stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in board["name"])[:60] or "storyboard"
-        media_type = "text/vtt" if ext == "vtt" else "application/x-subrip"
         return Response(
             text,
             media_type=media_type,
@@ -1157,14 +1178,15 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
     @app.post(f"{api}/boards/{{storyboard_id}}/subtitles", include_in_schema=False)
     @guarded
-    def generate_subtitles(storyboard_id: str, request: Request):
+    def generate_subtitles(storyboard_id: str, request: Request, body: dict = Body(default={})):
         if is_cpu_only():
             raise H3Error(CPU_ONLY_MESSAGE)
         if not gpu:
             raise H3Error("Audio subtitles are generated on the GPU endpoint.")
         owner = owner_of(request)
         handlers.service.load(owner, storyboard_id)
-        start_generation(owner, storyboard_id, GENERATE_SUBTITLES, session_of(request))
+        force = bool(body.get("force", False)) if isinstance(body, dict) else False
+        start_generation(owner, storyboard_id, GENERATE_SUBTITLES, session_of(request), None, force)
         return {"run": run_payload(owner, storyboard_id)}
 
     @app.post(f"{api}/boards/{{storyboard_id}}/interrupt", include_in_schema=False)

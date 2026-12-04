@@ -1321,11 +1321,12 @@ class StoryboardPageTests(unittest.TestCase):
         ).json()
         take_id = uploaded["take_id"]
 
-        # Prompt-estimated captions show subtitle_source == "prompt".
+        # Prompt-estimated captions show subtitle_source == "prompt" and subtitle_analyzed == False.
         board = self.client.get(f"{API}/boards/{board_id}").json()
         take_payload = board["scenes"][0]["takes"][0]
         self.assertEqual(take_payload["subtitle_source"], "prompt")
         self.assertEqual(take_payload["subtitle_count"], 2)
+        self.assertFalse(take_payload["subtitle_analyzed"])
 
         # 3. Hy-MT2 translation routes through dubbing.tools.run("translate", ...) with context support.
         calls = []
@@ -1413,6 +1414,15 @@ class StoryboardPageTests(unittest.TestCase):
         self.assertIn("WEBVTT", vtt_tr.text)
         self.assertIn("こんにちは、港！", vtt_tr.text)
         self.assertNotIn("Hello, harbor!", vtt_tr.text)
+
+        ass_full = self.client.get(
+            f"{API}/boards/{board_id}/subtitles.ass",
+            params={"translation": "Japanese", "layout": "bilingual", "size": 120, "karaoke": "true", "backdrop": "true"},
+        )
+        self.assertEqual(ass_full.status_code, 200)
+        self.assertIn("[Script Info]", ass_full.text)
+        self.assertIn("Hello, ", ass_full.text)
+        self.assertIn("こんにちは、港！", ass_full.text)
 
         # Reset reverts take back to prompt-estimated captions.
         del_res = self.client.delete(f"{API}/boards/{board_id}/takes/{take_id}/subtitles")

@@ -597,14 +597,16 @@ class StoryboardHandlers(StoryboardApiHandlers):
         self.service.save_subtitles(owner, storyboard_id, take_id, lines, error=error)
         return error is None
 
-    def generate_subtitles(self, owner, storyboard_id):
+    def generate_subtitles(self, owner, storyboard_id, *, force: bool = False):
         board = self.service.load(owner, storyboard_id)
         takes = [(index, take) for index, scene in enumerate(board["scenes"], 1)
                  if not sb.is_media(scene) and (take := board["takes"].get(scene["in_use"]))
                  and take.get("video") and Path(take["video"]).is_file()]
         if not takes:
             raise H3Error("Generate at least one scene to create audio subtitles.")
-        pending = [(index, take) for index, take in takes if "subtitles" not in take or take.get("subtitle_error")]
+        pending = takes if force else [
+            (index, take) for index, take in takes if "subtitles" not in take or take.get("subtitle_error")
+        ]
         failed = []
         for index, take in pending:
             yield f"Scene {index} · Transcribing and timing subtitles", None
@@ -754,6 +756,6 @@ class StoryboardHandlers(StoryboardApiHandlers):
         elif action == GENERATE_SUBTITLES:
             if self.services.free_gpu is None:
                 raise H3Error("Audio subtitles are generated on the GPU endpoint.")
-            yield from self.generate_subtitles(require_owner(request), storyboard_id)
+            yield from self.generate_subtitles(require_owner(request), storyboard_id, force=bool(selection))
         else:
             raise H3Error(f"Unknown storyboard action {action!r}.")
