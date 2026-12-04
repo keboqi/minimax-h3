@@ -191,6 +191,7 @@ class _TransferProgressTracker:
         self._lock = threading.Lock()
         self._items: list[dict[str, Any]] = build_transfer_progress_items(items)
         self._max_bytes: list[int] = [0] * len(self._items)
+        self._byte_started_at: list[float] = [0.0] * len(self._items)
         self._max_progress = 0.0
         self._stage_status: str | None = None
         self._last_emit_at = 0.0
@@ -286,6 +287,9 @@ class _TransferProgressTracker:
             it = self._items[idx]
             if it["state"] in _TERMINAL_STATES:
                 return
+            now = time.monotonic()
+            if self._byte_started_at[idx] <= 0.0:
+                self._byte_started_at[idx] = now
             clamped_done = min(done_bytes, total_bytes) if total_bytes > 0 else done_bytes
             monotonic_done = max(self._max_bytes[idx], max(0, clamped_done))
             self._max_bytes[idx] = monotonic_done
@@ -296,6 +300,10 @@ class _TransferProgressTracker:
                 if total_bytes > 0
                 else _format_bytes(monotonic_done)
             )
+            elapsed = now - self._byte_started_at[idx]
+            if elapsed >= 0.35 and monotonic_done >= (64 << 10):
+                rate = monotonic_done / elapsed
+                detail = f"{detail} · {_format_bytes(int(rate))}/s"
             it["state"] = "active"
             it["phase"] = phase
             it["detail"] = detail
@@ -325,20 +333,19 @@ class _PreparedPush:
     upload_params: dict[str, str] | None = None
 
 
-def _upload_archive_multipart(
+def _upload_archive_parts(
     client: httpx.Client,
     upload_url: str,
     base_url: str,
     archive: Path,
     size: int,
-    upload_params: Mapping[str, str],
     display: str,
     progress: Callable[[str], None],
     *,
+    parallel_parts: bool = True,
     on_bytes: Callable[[int, int], None] | None = None,
-    on_saving: Callable[[], None] | None = None,
-) -> dict[str, Any] | None:
-    """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
+) -> str | None:
+    """Upload ``archive`` to a Workshop multipart session and return ``upload_id``, or ``None`` if unsupported."""
     init_resp: httpx.Response | None = None
     for attempt in range(_HTTP_MAX_ATTEMPTS):
         try:
@@ -362,7 +369,10 @@ def _upload_archive_multipart(
     if not upload_id:
         raise H3Error("Workshop did not return a valid upload session.")
 
-    part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + IO_CHUNK_BYTES - 1) // IO_CHUNK_BYTES))
+    if parallel_parts:
+        part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + IO_CHUNK_BYTES - 1) // IO_CHUNK_BYTES))
+    else:
+        part_workers = 1
     span = (size + part_workers - 1) // part_workers
     sent_lock = threading.Lock()
     sent_total = 0
@@ -396,7 +406,7 @@ def _upload_archive_multipart(
                 with archive.open("rb") as handle:
                     handle.seek(first)
                     while remaining > 0:
-                        chunk = handle.read(min(IO_CHUNK_BYTES, remaining))
+                        chunk = handle.read(min(_STREAM_CHUNK_BYTES, remaining))
                         if not chunk:
                             break
                         remaining -= len(chunk)
@@ -425,19 +435,38 @@ def _upload_archive_multipart(
                     sent_total = max(0, sent_total - part_sent)
             time.sleep(_pkg._retry_sleep_seconds(attempt, resp))
 
+    uploaded = False
+    try:
+        if part_workers == 1:
+            send_part(0, size)
+        else:
+            with ThreadPoolExecutor(max_workers=part_workers, thread_name_prefix="h3-push-part") as pool:
+                futures = [
+                    pool.submit(send_part, first, min(first + span, size))
+                    for first in range(0, size, span)
+                ]
+                for fut in futures:
+                    fut.result()
+        uploaded = True
+        return upload_id
+    finally:
+        if not uploaded:
+            try:
+                client.delete(f"{upload_url}/{upload_id}")
+            except httpx.RequestError:
+                pass
+
+
+def _complete_multipart_upload(
+    client: httpx.Client,
+    upload_url: str,
+    base_url: str,
+    upload_id: str,
+    upload_params: Mapping[str, str],
+) -> dict[str, Any]:
+    """Finalize an uploaded Workshop multipart session, aborting it on error."""
     completed = False
     try:
-        with ThreadPoolExecutor(max_workers=part_workers, thread_name_prefix="h3-push-part") as pool:
-            futures = [
-                pool.submit(send_part, first, min(first + span, size))
-                for first in range(0, size, span)
-            ]
-            for fut in futures:
-                fut.result()
-        if on_saving is not None:
-            on_saving()
-        else:
-            progress(f"Saving {display} on Workshop…")
         comp_resp = client.post(
             f"{upload_url}/complete",
             params={**upload_params, "upload_id": upload_id},
@@ -457,12 +486,40 @@ def _upload_archive_multipart(
                 pass
 
 
+def _upload_archive_multipart(
+    client: httpx.Client,
+    upload_url: str,
+    base_url: str,
+    archive: Path,
+    size: int,
+    upload_params: Mapping[str, str],
+    display: str,
+    progress: Callable[[str], None],
+    *,
+    on_bytes: Callable[[int, int], None] | None = None,
+    on_saving: Callable[[], None] | None = None,
+) -> dict[str, Any] | None:
+    """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
+    upload_id = _upload_archive_parts(
+        client, upload_url, base_url, archive, size, display, progress,
+        parallel_parts=True,
+        on_bytes=on_bytes,
+    )
+    if upload_id is None:
+        return None
+    if on_saving is not None:
+        on_saving()
+    else:
+        progress(f"Saving {display} on Workshop…")
+    return _complete_multipart_upload(client, upload_url, base_url, upload_id, upload_params)
+
+
 def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
     storyboard_takes: str, proxy: str, progress: Callable[[str], None],
     on_progress_update: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Push selected projects, reusing content on overwrite, skipping existing fast, and pipelining prep."""
+    """Push selected projects, reusing content on overwrite, skipping existing fast, and pipelining prep/upload/save."""
     if conflict not in CONFLICT_MODES:
         raise H3Error(f"Unsupported conflict mode: {conflict!r}")
     takes_mode = normalize_storyboard_takes(storyboard_takes)
@@ -478,9 +535,9 @@ def push_remote_projects(
         on_summary=(lambda _frac, desc: progress(desc)) if progress is not None else None,
         on_snapshot=on_progress_update,
     )
-    results: list[dict[str, Any]] = []
+    ordered_results: list[dict[str, Any] | None] = [None] * total_items
     timeout = httpx.Timeout(60, connect=10, read=600)
-    limits = httpx.Limits(max_connections=16, max_keepalive_connections=12, keepalive_expiry=30.0)
+    limits = httpx.Limits(max_connections=24, max_keepalive_connections=16, keepalive_expiry=30.0)
     normalized_base = base_url.rstrip("/")
     upload_url = f"{normalized_base}/api/projects/transfer/upload"
     multipart_supported = True
@@ -492,14 +549,34 @@ def push_remote_projects(
     ):
         tmp_root = Path(directory)
 
+        def fetch_overwrite_target(kind: str, project_id: str, name: str | None) -> dict[str, Any]:
+            query_params: dict[str, str] = {
+                "kind": kind,
+                "id": project_id,
+                "name": name or "",
+                "storyboard_takes": takes_mode,
+            }
+            if conflict == "skip":
+                query_params["conflict"] = "skip"
+            response = client.get(f"{upload_url}/overwrite", params=query_params)
+            if response.status_code in (404, 405):
+                return {}
+            if not response.is_success:
+                raise _translate_http_error(response, normalized_base)
+            parsed = response.json()
+            if not isinstance(parsed, dict):
+                raise H3Error("Workshop returned an invalid overwrite target.")
+            return parsed
+
         def prepare_item(idx: int) -> _PreparedPush:
             kind, project_id, name = items[idx]
             display = name or project_id
             archive = tmp_root / f"project_{idx}.zip"
             upload_params: dict[str, str] = {"conflict": conflict}
             target: dict[str, Any] = {}
+            plan = None
 
-            if conflict in {"overwrite", "skip"}:
+            if conflict == "overwrite":
                 tracker.update_item(
                     idx,
                     phase="Checking",
@@ -508,22 +585,24 @@ def push_remote_projects(
                     single_desc=f"Checking {display} on Workshop…",
                     force=True,
                 )
-                query_params: dict[str, str] = {
-                    "kind": kind,
-                    "id": project_id,
-                    "name": name or "",
-                    "storyboard_takes": takes_mode,
-                }
-                if conflict == "skip":
-                    query_params["conflict"] = "skip"
-                response = client.get(f"{upload_url}/overwrite", params=query_params)
-                if response.status_code not in (404, 405):
-                    if not response.is_success:
-                        raise _translate_http_error(response, normalized_base)
-                    parsed = response.json()
-                    if not isinstance(parsed, dict):
-                        raise H3Error("Workshop returned an invalid overwrite target.")
-                    target = parsed
+                # Hash local project while Workshop hashes destination project in parallel.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-push-ovw") as ovw_pool:
+                    target_fut = ovw_pool.submit(fetch_overwrite_target, kind, project_id, name)
+                    plan = build_project_export_plan(
+                        kind, project_id, store=store, runtime=runtime,
+                        storyboard_takes=takes_mode, compute_digests=True,
+                    )
+                    target = target_fut.result()
+            elif conflict == "skip":
+                tracker.update_item(
+                    idx,
+                    phase="Checking",
+                    progress=0.05,
+                    detail="Checking on Workshop…",
+                    single_desc=f"Checking {display} on Workshop…",
+                    force=True,
+                )
+                target = fetch_overwrite_target(kind, project_id, name)
 
             if conflict == "skip" and target.get("id"):
                 local_id = str(target["id"])
@@ -548,12 +627,12 @@ def push_remote_projects(
                 single_desc=f"Preparing {display}…",
                 force=True,
             )
-            plan = None
             if conflict == "overwrite" and (tree_digest := target.get("tree_digest")):
-                plan = build_project_export_plan(
-                    kind, project_id, store=store, runtime=runtime,
-                    storyboard_takes=takes_mode, compute_digests=True,
-                )
+                if plan is None:
+                    plan = build_project_export_plan(
+                        kind, project_id, store=store, runtime=runtime,
+                        storyboard_takes=takes_mode, compute_digests=True,
+                    )
                 if plan.portable_digest == tree_digest:
                     immediate = _transfer_result(
                         kind, project_id, plan.display_name,
@@ -596,28 +675,41 @@ def push_remote_projects(
                 upload_params=upload_params,
             )
 
-        def send_prepared(idx: int, prepared: _PreparedPush) -> dict[str, Any]:
-            nonlocal multipart_supported, has_uncommitted_changes
-            if prepared.immediate_result is not None:
-                return prepared.immediate_result
-            assert prepared.archive_path is not None and prepared.upload_params is not None
-            archive = prepared.archive_path
-            display = prepared.display
-            upload_params = dict(prepared.upload_params)
-            commit_now = idx == total_items - 1
-            if total_items > 1 and not commit_now:
-                upload_params["commit"] = "false"
+        def send_single_stream(
+            idx: int,
+            archive: Path,
+            size: int,
+            upload_params: Mapping[str, str],
+            display: str,
+            on_upload_bytes: Callable[[int, int], None],
+            on_saving: Callable[[], None],
+        ) -> dict[str, Any]:
+            def chunks():
+                sent = 0
+                last_report = time.monotonic()
+                with archive.open("rb") as handle:
+                    while chunk := handle.read(_STREAM_CHUNK_BYTES):
+                        yield chunk
+                        sent += len(chunk)
+                        now = time.monotonic()
+                        if now - last_report >= 0.25 or sent >= size:
+                            on_upload_bytes(sent, size)
+                            last_report = now
+                on_saving()
 
-            size = archive.stat().st_size
-            tracker.update_item(
-                idx,
-                phase="Uploading",
-                progress=0.25,
-                detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
-                single_desc=f"Uploading {display} to Workshop…",
-                force=True,
+            response = client.put(
+                upload_url, params=upload_params,
+                headers={"Content-Type": "application/zip", "Content-Length": str(size)},
+                content=chunks(),
             )
+            if not response.is_success:
+                raise _translate_http_error(response, normalized_base)
+            parsed = response.json()
+            if not isinstance(parsed, dict) or not parsed.get("message"):
+                raise H3Error("Workshop did not confirm the save.")
+            return parsed
 
+        def make_upload_callbacks(idx: int, display: str) -> tuple[Callable[[int, int], None], Callable[[], None]]:
             def on_upload_bytes(sent_bytes: int, total_bytes: int) -> None:
                 tracker.update_item_bytes(
                     idx,
@@ -639,46 +731,22 @@ def push_remote_projects(
                     force=True,
                 )
 
-            result: dict[str, Any] | None = None
-            if multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES:
-                result = _upload_archive_multipart(
-                    client, upload_url, normalized_base, archive, size, upload_params, display, progress,
-                    on_bytes=on_upload_bytes,
-                    on_saving=on_saving,
-                )
-                if result is None:
-                    multipart_supported = False
+            return on_upload_bytes, on_saving
 
-            if result is None:
-                def chunks():
-                    sent = 0
-                    last_report = time.monotonic()
-                    with archive.open("rb") as handle:
-                        while chunk := handle.read(IO_CHUNK_BYTES):
-                            yield chunk
-                            sent += len(chunk)
-                            now = time.monotonic()
-                            if now - last_report >= 0.25 or sent >= size:
-                                on_upload_bytes(sent, size)
-                                last_report = now
-                    on_saving()
-
-                response = client.put(
-                    upload_url, params=upload_params,
-                    headers={"Content-Type": "application/zip", "Content-Length": str(size)},
-                    content=chunks(),
-                )
-                if not response.is_success:
-                    raise _translate_http_error(response, normalized_base)
-                parsed = response.json()
-                if not isinstance(parsed, dict) or not parsed.get("message"):
-                    raise H3Error("Workshop did not confirm the save.")
-                result = parsed
-
+        def record_completed(idx: int, result: dict[str, Any], commit_now: bool) -> None:
+            nonlocal has_uncommitted_changes
             if result.get("status") in {"imported", "renamed", "overwritten"}:
                 has_uncommitted_changes = not commit_now
             tracker.finish_item(idx, result)
-            return result
+            ordered_results[idx] = result
+
+        def record_failed(idx: int, kind: str, project_id: str, display: str, exc: Exception) -> None:
+            failed = {
+                "kind": kind, "source_id": project_id, "source_name": display,
+                "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
+            }
+            tracker.finish_item(idx, failed)
+            ordered_results[idx] = failed
 
         try:
             if total_items == 1:
@@ -687,47 +755,127 @@ def push_remote_projects(
                 archive = tmp_root / "project_0.zip"
                 try:
                     prepared = prepare_item(0)
-                    results.append(send_prepared(0, prepared))
+                    if prepared.immediate_result is not None:
+                        ordered_results[0] = prepared.immediate_result
+                    else:
+                        assert prepared.archive_path is not None and prepared.upload_params is not None
+                        size = prepared.archive_path.stat().st_size
+                        tracker.update_item(
+                            0,
+                            phase="Uploading",
+                            progress=0.25,
+                            detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
+                            single_desc=f"Uploading {display} to Workshop…",
+                            force=True,
+                        )
+                        on_upload_bytes, on_saving = make_upload_callbacks(0, display)
+                        result: dict[str, Any] | None = None
+                        if multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES:
+                            result = _upload_archive_multipart(
+                                client, upload_url, normalized_base, prepared.archive_path, size,
+                                prepared.upload_params, display, progress,
+                                on_bytes=on_upload_bytes,
+                                on_saving=on_saving,
+                            )
+                            if result is None:
+                                multipart_supported = False
+                        if result is None:
+                            result = send_single_stream(
+                                0, prepared.archive_path, size, prepared.upload_params,
+                                display, on_upload_bytes, on_saving,
+                            )
+                        record_completed(0, result, commit_now=True)
                 except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
-                    failed = {
-                        "kind": kind, "source_id": project_id, "source_name": display,
-                        "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
-                    }
-                    tracker.finish_item(0, failed)
-                    results.append(failed)
+                    record_failed(0, kind, project_id, display, exc)
                 finally:
                     archive.unlink(missing_ok=True)
             else:
                 prep_workers = min(_MAX_PARALLEL_DOWNLOADS, total_items)
-                with ThreadPoolExecutor(max_workers=prep_workers, thread_name_prefix="h3-push-prep") as pool:
+                pending_completes: list[tuple[int, str, str, str, bool, Future[dict[str, Any]]]] = []
+
+                def drain_completes(*, keep_at_most: int) -> None:
+                    while len(pending_completes) > keep_at_most:
+                        c_idx, c_kind, c_pid, c_disp, c_commit, c_fut = pending_completes.pop(0)
+                        try:
+                            record_completed(c_idx, c_fut.result(), commit_now=c_commit)
+                        except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
+                            record_failed(c_idx, c_kind, c_pid, c_disp, exc)
+
+                with (
+                    ThreadPoolExecutor(max_workers=prep_workers, thread_name_prefix="h3-push-prep") as prep_pool,
+                    ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-push-complete") as complete_pool,
+                ):
                     in_flight: dict[int, Future[_PreparedPush]] = {}
                     next_submit = 0
 
                     def refill() -> None:
                         nonlocal next_submit
                         while len(in_flight) < prep_workers and next_submit < total_items:
-                            in_flight[next_submit] = pool.submit(prepare_item, next_submit)
+                            in_flight[next_submit] = prep_pool.submit(prepare_item, next_submit)
                             next_submit += 1
 
                     refill()
-                    for idx in range(total_items):
-                        kind, project_id, name = items[idx]
-                        display = name or project_id
-                        archive = tmp_root / f"project_{idx}.zip"
-                        fut = in_flight.pop(idx)
-                        try:
-                            prepared = fut.result()
-                            results.append(send_prepared(idx, prepared))
-                        except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
-                            failed = {
-                                "kind": kind, "source_id": project_id, "source_name": display,
-                                "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
-                            }
-                            tracker.finish_item(idx, failed)
-                            results.append(failed)
-                        finally:
-                            archive.unlink(missing_ok=True)
-                            refill()
+                    try:
+                        for idx in range(total_items):
+                            kind, project_id, name = items[idx]
+                            display = name or project_id
+                            archive = tmp_root / f"project_{idx}.zip"
+                            fut = in_flight.pop(idx)
+                            try:
+                                prepared = fut.result()
+                                if prepared.immediate_result is not None:
+                                    ordered_results[idx] = prepared.immediate_result
+                                    continue
+                                assert prepared.archive_path is not None and prepared.upload_params is not None
+                                upload_params = dict(prepared.upload_params)
+                                commit_now = idx == total_items - 1
+                                if not commit_now:
+                                    upload_params["commit"] = "false"
+                                size = prepared.archive_path.stat().st_size
+                                tracker.update_item(
+                                    idx,
+                                    phase="Uploading",
+                                    progress=0.25,
+                                    detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
+                                    single_desc=f"Uploading {display} to Workshop…",
+                                    force=True,
+                                )
+                                on_upload_bytes, on_saving = make_upload_callbacks(idx, display)
+                                upload_id: str | None = None
+                                if multipart_supported:
+                                    # Keep at most 2 in-flight saves so Workshop's session cap (4) is never hit.
+                                    drain_completes(keep_at_most=2)
+                                    upload_id = _upload_archive_parts(
+                                        client, upload_url, normalized_base, prepared.archive_path, size,
+                                        display, progress,
+                                        parallel_parts=size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES,
+                                        on_bytes=on_upload_bytes,
+                                    )
+                                    if upload_id is None:
+                                        multipart_supported = False
+
+                                if upload_id is not None:
+                                    archive.unlink(missing_ok=True)
+                                    on_saving()
+                                    comp_fut = complete_pool.submit(
+                                        _complete_multipart_upload,
+                                        client, upload_url, normalized_base, upload_id, upload_params,
+                                    )
+                                    pending_completes.append((idx, kind, project_id, display, commit_now, comp_fut))
+                                else:
+                                    drain_completes(keep_at_most=0)
+                                    result = send_single_stream(
+                                        idx, prepared.archive_path, size, upload_params,
+                                        display, on_upload_bytes, on_saving,
+                                    )
+                                    record_completed(idx, result, commit_now=commit_now)
+                            except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
+                                record_failed(idx, kind, project_id, display, exc)
+                            finally:
+                                archive.unlink(missing_ok=True)
+                                refill()
+                    finally:
+                        drain_completes(keep_at_most=0)
         finally:
             if has_uncommitted_changes:
                 tracker.set_stage(0.97, "Saving pushed projects on Workshop…")
@@ -738,7 +886,7 @@ def push_remote_projects(
                 except (H3Error, httpx.RequestError):
                     pass
     tracker.set_stage(1.0, "Push complete.")
-    return results
+    return [res for res in ordered_results if res is not None]
 
 
 def _normalize_selection_item(raw: Any) -> tuple[str, str, str | None]:

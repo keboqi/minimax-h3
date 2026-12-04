@@ -36,6 +36,7 @@ APP = os.getenv("H3_MODAL_WORKSHOP_APP_NAME", "minimax-h3-workshop")
 VOL = os.getenv("H3_MODAL_VOLUME", "minimax-h3-data")
 LABEL = os.getenv("H3_MODAL_WORKSHOP_LABEL", "workshop-cpu")
 SCALEDOWN_WINDOW = int(os.getenv("H3_MODAL_SCALEDOWN_WINDOW", "300"))
+WORKSHOP_CPU = float(os.getenv("H3_MODAL_WORKSHOP_CPU", "2"))
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret").strip()
 TAILSCALE_SECRET_NAME = (
@@ -172,6 +173,7 @@ def cpu_studio_env() -> dict[str, str]:
 
 @app.function(
     image=image,
+    cpu=WORKSHOP_CPU,
     timeout=21600,
     volumes={DATA.as_posix(): volume},
     secrets=secrets,

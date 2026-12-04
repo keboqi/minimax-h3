@@ -538,6 +538,7 @@ def build(revision: str) -> None:
         "websocket-client>=1.8",
         "aiohttp>=3.11,<4",
         "httpx>=0.27",
+        "socksio>=1.0",
         "uvicorn>=0.30",
         f"wsproto=={WSPROTO_VERSION}",
         f"pedalboard=={PEDALBOARD_VERSION}",

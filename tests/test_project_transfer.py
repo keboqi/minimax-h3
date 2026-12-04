@@ -3674,3 +3674,36 @@ def test_tailscale_push_multipart_skip_precheck_and_batched_commit(tmp_path: Pat
         assert commits.call_count == 2
         assert ws_store.soundstage_project("Push 0")[0]["text"] == "[Host] Episode 0 revised"
 
+
+def test_tailscale_raw_tcp_serve_and_peer_link_metadata(monkeypatch):
+    from h3_app.project_transfer.tailscale import DEFAULT_TAG, PORT, Tailscale
+
+    monkeypatch.delenv("H3_TAILSCALE_WORKSHOP_TAG", raising=False)
+    ts = Tailscale.__new__(Tailscale)
+    ts._peers_lock = threading.Lock()
+    ts._peers_cache = None
+
+    commands: list[tuple[str, ...]] = []
+    monkeypatch.setattr(ts, "run", lambda *args, **_kw: (commands.append(args), "")[1])
+    ts.serve(8123)
+    assert commands == [
+        ("serve", "reset"),
+        ("serve", "--bg", f"--tcp={PORT}", "tcp://127.0.0.1:8123"),
+    ]
+
+    monkeypatch.setattr(ts, "status", lambda: {"Peer": {
+        "p2p": {
+            "Online": True, "Tags": [DEFAULT_TAG], "ID": "p2p", "HostName": "ws-direct",
+            "DNSName": "ws-direct.tail1.ts.net.", "TailscaleIPs": ["100.64.0.20"],
+            "CurAddr": "203.0.113.10:41641", "Relay": "nyc",
+        },
+        "relayed": {
+            "Online": True, "Tags": [DEFAULT_TAG], "ID": "relayed", "HostName": "ws-relay",
+            "DNSName": "ws-relay.tail1.ts.net.", "TailscaleIPs": ["100.64.0.21"],
+            "CurAddr": "", "Relay": "sfo",
+        },
+    }})
+    peers = {p.id: p for p in ts.peers(refresh=True)}
+    assert peers["p2p"].direct is True and peers["p2p"].relay == "nyc"
+    assert peers["relayed"].direct is False and peers["relayed"].relay == "sfo"
+

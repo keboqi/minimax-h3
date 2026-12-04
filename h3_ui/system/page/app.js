@@ -1045,11 +1045,22 @@
     status.textContent = "Looking for Workshop on Tailscale…";
     try {
       const {peers} = await request("GET", "/projects/tailscale");
+      app.tailscalePeers = peers;
       select.replaceChildren(h("option", {value: "", text: "Select a Workshop"}),
-        ...peers.map((peer) => h("option", {value: peer.id, text: peer.name})));
+        ...peers.map((peer) => {
+          const linkNote = peer.direct
+            ? " · Direct P2P"
+            : (peer.relay ? ` · Relayed (${peer.relay.toUpperCase()})` : "");
+          return h("option", {value: peer.id, text: `${peer.name}${linkNote}`});
+        }));
       select.disabled = !peers.length;
       select.value = app.tailscalePeer || "";
-      status.textContent = peers.length ? "" : "No tagged Workshop is online.";
+      const activePeer = peers.find((peer) => peer.id === select.value) || (peers.length === 1 ? peers[0] : null);
+      status.textContent = !peers.length
+        ? "No tagged Workshop is online."
+        : (activePeer && !activePeer.direct && activePeer.relay
+          ? `Connected via Tailscale DERP relay (${activePeer.relay.toUpperCase()}) — direct P2P UDP not established yet.`
+          : "");
       if (peers.length === 1 && !app.remoteLoadedUrl) {
         select.value = peers[0].id;
         await loadTransferProjects({peer_id: select.value}, select.value);

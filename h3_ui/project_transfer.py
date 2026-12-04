@@ -625,7 +625,7 @@ def install_project_transfer_routes(
             now = time.monotonic()
             with uploads_lock:
                 reap = _cleanup_expired_uploads_locked(now)
-                if len(active_uploads) >= 2:
+                if len(active_uploads) >= 4:
                     for d in reap:
                         d.cleanup()
                     raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
@@ -720,7 +720,7 @@ def install_project_transfer_routes(
                 active_uploads.pop(upload_id, None)
 
             try:
-                if not await _acquire_upload_lock(60.0):
+                if not await _acquire_upload_lock(300.0):
                     raise HTTPException(status_code=409, detail="Workshop is already receiving a project.")
                 try:
                     result = await run_in_threadpool(

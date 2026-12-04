@@ -2,6 +2,7 @@
 
 import atexit
 from dataclasses import dataclass
+import importlib.util
 import ipaddress
 import json
 import logging
@@ -61,6 +62,12 @@ class Peer:
     id: str
     name: str
     url: str
+    direct: bool = False
+    relay: str = ""
+
+
+def _socks5_available() -> bool:
+    return importlib.util.find_spec("socksio") is not None
 
 
 class Tailscale:
@@ -76,10 +83,16 @@ class Tailscale:
         self._tailscale_bin = _find_binary("tailscale") or "tailscale"
         tailscaled_bin = _find_binary("tailscaled")
         has_state = _has_state_file(state)
+        use_socks5 = _socks5_available()
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-        self.proxy = f"http://127.0.0.1:{port}"
+        self.proxy = f"socks5://127.0.0.1:{port}" if use_socks5 else f"http://127.0.0.1:{port}"
+        proxy_flag = (
+            f"--socks5-server=127.0.0.1:{port}"
+            if use_socks5
+            else f"--outbound-http-proxy-listen=127.0.0.1:{port}"
+        )
         try:
             if not tailscaled_bin or not _find_binary("tailscale"):
                 missing = [
@@ -92,7 +105,7 @@ class Tailscale:
             with open(daemon_log, "wb") as stderr_handle:
                 self.process = subprocess.Popen(
                     [tailscaled_bin, "--tun=userspace-networking", f"--socket={self.socket}",
-                     f"--state={state or 'mem:'}", f"--outbound-http-proxy-listen=127.0.0.1:{port}"],
+                     f"--state={state or 'mem:'}", proxy_flag],
                     stdout=subprocess.DEVNULL, stderr=stderr_handle,
                 )
             socket_deadline = time.monotonic() + 10
@@ -213,7 +226,12 @@ class Tailscale:
         self.directory.cleanup()
 
     def serve(self, port: int) -> None:
-        self.run("serve", "--bg", f"--http={PORT}", f"http://127.0.0.1:{port}", timeout=15)
+        # Clear any legacy --http=PORT serve config persisted in state before switching to raw TCP forwarding.
+        try:
+            self.run("serve", "reset", timeout=10)
+        except (OSError, subprocess.SubprocessError, H3Error):
+            pass
+        self.run("serve", "--bg", f"--tcp={PORT}", f"tcp://127.0.0.1:{port}", timeout=15)
 
     def peers(self, *, refresh: bool = False) -> list[Peer]:
         peers_lock = getattr(self, "_peers_lock", None)
@@ -242,7 +260,13 @@ class Tailscale:
                     host = f"[{ip}]" if ip.version == 6 else str(ip)
                     if MAGIC_DNS_NAME.fullmatch(dns_name):
                         host = dns_name
-                    peers.append(Peer(peer["ID"], peer.get("HostName") or str(ip), f"http://{host}:{PORT}"))
+                    peers.append(Peer(
+                        peer["ID"],
+                        peer.get("HostName") or str(ip),
+                        f"http://{host}:{PORT}",
+                        direct=bool(peer.get("CurAddr")),
+                        relay=str(peer.get("Relay") or ""),
+                    ))
                     break
         ordered = sorted(peers, key=lambda peer: (peer.name, peer.id))
         if peers_lock is not None:
