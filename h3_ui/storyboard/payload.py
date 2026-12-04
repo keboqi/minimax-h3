@@ -181,6 +181,7 @@ def _scene(storyboard_id, board, index, states, continuations, *, start_seconds:
         "seed": int(scene["seed"]), "takes_per_run": int(scene["takes_per_run"]), "cast": list(scene["cast"]),
         "mode": media["mode"], "runs_as": sb.runs_as(board, index), "state": state,
         "state_label": "Needs input" if state == sb.DRAFT and own else sb.STATE_NAMES[state],
+        "previous_done": (not flow) or states[index - 1] == sb.DONE,
         "summary": scene_summary(board, index), "context": _context(board, index, flow),
         "issues": issues, "hint": _prompt_hint(index, scene, media, flow), "added": _added(board, index, scene, flow),
         "added_seconds": max(added_raw, 0.5),

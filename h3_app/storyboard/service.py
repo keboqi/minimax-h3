@@ -767,6 +767,30 @@ class StoryboardService:
             scene["in_use"] = take_id
         return self.change(owner, storyboard_id, edit)[0]
 
+    def mark_take_current(self, owner, storyboard_id, scene_id, take_id):
+        """Mark the selected take as matching the scene's current inputs and profile."""
+        def edit(board):
+            index = self.scene_index(board, scene_id)
+            scene = board["scenes"][index]
+            if model.is_media(scene):
+                raise H3Error("Media scenes are prepared from their clip, not takes.")
+            if take_id not in scene["takes"]:
+                raise H3Error("That take belongs to another scene.")
+            if scene.get("in_use") != take_id:
+                raise H3Error("Select this take for the scene before marking it up to date.")
+            take = board["takes"].get(take_id)
+            if take is None:
+                raise H3Error("That take is no longer available.")
+            if take.get("omitted"):
+                raise H3Error("This take's video isn't available on disk.")
+            states = model.scene_states(board)
+            if model.flows_from_previous(board, index) and states[index - 1] != model.DONE:
+                raise H3Error(f"Scene {index} isn't done yet. Mark or generate scene {index} first.")
+            take["inputs"] = model.scene_inputs(board, index)
+            if scene_id in board.get("queue", []):
+                board["queue"] = [sid for sid in board["queue"] if sid != scene_id]
+        return self.change(owner, storyboard_id, edit)[0]
+
     def save_subtitles(self, owner, storyboard_id, take_id, lines, *, error=None):
         def edit(board):
             take = board["takes"].get(take_id)

@@ -788,6 +788,23 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         handlers.service.set_take_overlap(owner, storyboard_id, scene_id, take_id, trim_overlap)
         return payload(owner, storyboard_id)
 
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/mark-current",
+              include_in_schema=False)
+    @guarded
+    def mark_take_current(storyboard_id: str, scene_id: str, take_id: str, request: Request):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "marking a take up to date")
+        board = handlers.service.load(owner, storyboard_id)
+        index = handlers.service.scene_index(board, scene_id)
+        scene = board["scenes"][index]
+        take = (board.get("takes") or {}).get(take_id)
+        video = take.get("video") if take else None
+        if not sb.is_media(scene) and take_id in scene.get("takes", ()) and take is not None:
+            if not video or not Path(video).is_file():
+                raise H3Error("This take's video isn't available on disk.")
+        handlers.service.mark_take_current(owner, storyboard_id, scene_id, take_id)
+        return payload(owner, storyboard_id)
+
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/use-take", include_in_schema=False)
     @guarded
     def use_take(storyboard_id: str, scene_id: str, request: Request, body: dict = Body(...)):

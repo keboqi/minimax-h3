@@ -312,7 +312,7 @@
     if (item.state === "outdated") {
       notes.push(h("div", {className: "warning", role: "status"}, item.kind === "media"
         ? "This clip is out of date: its video, In, Out, Fit or the storyboard's size changed since it was prepared. Prepare it again to update it."
-        : "This take is out of date: the scene, or the scene it continues from, changed since it was made. Generate it again to update it."));
+        : "This take is out of date: the scene, its settings, or the scene it continues from changed since it was made. Generate it again, or mark the selected take up to date."));
     }
     if (item.takes.length) notes.push(h("div", {className: "small muted"}, state.board.take_note));
     if (state.board.queue.length && !activeGenerate()) {
@@ -958,6 +958,16 @@
       choices.push(button("Inspect review →", openReviewTab, "btn sm quiet",
         {id: "inspect-take-review", title: "Open the Review & Score tab in the right inspector"}));
     }
+    if (shown && shown.id === item.in_use && item.state === "outdated" && !shown.missing) {
+      const blockedByPrev = item.flow && item.previous_done === false;
+      choices.push(button("Mark up to date", () => markTakeCurrent(shown), "btn sm", {
+        id: "mark-take-current",
+        disabled: busy || blockedByPrev,
+        title: blockedByPrev
+          ? `Scene ${item.number - 1} isn't done yet. Mark or generate it first.`
+          : "Keep this take as rendered for the scene's current settings and inputs",
+      }));
+    }
     if (shown && shown.id !== item.in_use) {
       choices.push(button("Use this take", useTake, "btn quiet"));
       choices.push(button("Delete take", () => { state.deletingTake = shown.id; renderTakes(); }, "btn sm danger",
@@ -1302,6 +1312,16 @@
     const sceneId = state.sceneId;
     const data = await act(() => request("PATCH", `${API}/boards/${boardId}/scenes/${sceneId}/takes/${take.id}`,
       {trim_overlap: trimOverlap}));
+    if (data && state.board?.id === boardId) applyBoard(data, {keepInspector: true});
+  };
+
+  const markTakeCurrent = async (take) => {
+    const boardId = state.board.id;
+    const sceneId = state.sceneId;
+    const data = await act(
+      () => request("POST", `${API}/boards/${boardId}/scenes/${sceneId}/takes/${take.id}/mark-current`),
+      `Marked take ${take.number} up to date.`,
+    );
     if (data && state.board?.id === boardId) applyBoard(data, {keepInspector: true});
   };
 

@@ -1232,3 +1232,68 @@ class StoryboardPageTests(unittest.TestCase):
         s1 = switched.json()["scenes"][1]
         self.assertEqual((s1["link"], s1["mode"]), ("cut", sb.FRAMES))
         self.assertTrue(s1["first_image"])
+
+    def test_mark_take_current_accepts_outdated_selected_take_and_enforces_predecessor(self):
+        from tests.test_storyboard_media import make_video
+
+        board = self.create("One.\n\n---\n\nTwo.")
+        board_id = board["id"]
+        s0_id, s1_id = board["scenes"][0]["id"], board["scenes"][1]["id"]
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        clip0 = make_video(self.root / "s0_curr.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        clip0_alt = make_video(self.root / "s0_alt.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        clip1 = make_video(self.root / "s1_curr.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        t0 = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{s0_id}/takes",
+            files={"file": ("s0.mp4", clip0.read_bytes(), "video/mp4")},
+        ).json()["take_id"]
+        t0_alt = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{s0_id}/takes",
+            files={"file": ("s0_alt.mp4", clip0_alt.read_bytes(), "video/mp4")},
+        ).json()["take_id"]
+        t1 = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{s1_id}/takes",
+            files={"file": ("s1.mp4", clip1.read_bytes(), "video/mp4")},
+        ).json()["take_id"]
+
+        # Simulate a slight storyboard render-settings change making both scenes outdated.
+        def tweak_profile(doc):
+            doc["profile"]["steps"] = int(doc["profile"].get("steps", 8)) + 2
+            doc["queue"] = [s0_id, s1_id]
+
+        self.service.change(owner, board_id, tweak_profile)
+        stale = self.client.get(f"{API}/boards/{board_id}").json()
+        self.assertEqual(stale["scenes"][0]["state"], sb.OUTDATED)
+        self.assertEqual(stale["scenes"][1]["state"], sb.OUTDATED)
+        self.assertFalse(stale["scenes"][1]["previous_done"])
+
+        # Cannot mark an unselected take or a flow scene whose predecessor isn't done.
+        not_selected = self.client.post(f"{API}/boards/{board_id}/scenes/{s0_id}/takes/{t0_alt}/mark-current")
+        self.assertEqual(not_selected.status_code, 400)
+        blocked_flow = self.client.post(f"{API}/boards/{board_id}/scenes/{s1_id}/takes/{t1}/mark-current")
+        self.assertEqual(blocked_flow.status_code, 400)
+        self.assertIn("Scene 1", blocked_flow.json()["error"])
+
+        # Marking scene 1's selected take up to date clears it from the queue and unblocks scene 2.
+        marked0 = self.client.post(f"{API}/boards/{board_id}/scenes/{s0_id}/takes/{t0}/mark-current")
+        self.assertEqual(marked0.status_code, 200, marked0.text)
+        data0 = marked0.json()
+        self.assertEqual(data0["scenes"][0]["state"], sb.DONE)
+        self.assertEqual(data0["scenes"][1]["state"], sb.OUTDATED)
+        self.assertTrue(data0["scenes"][1]["previous_done"])
+        self.assertEqual(data0["queue"], [s1_id])
+
+        # Now scene 2's selected take can also be marked up to date.
+        marked1 = self.client.post(f"{API}/boards/{board_id}/scenes/{s1_id}/takes/{t1}/mark-current")
+        self.assertEqual(marked1.status_code, 200, marked1.text)
+        data1 = marked1.json()
+        self.assertEqual(data1["scenes"][1]["state"], sb.DONE)
+        self.assertEqual(data1["queue"], [])
+
+        # A subsequent edit to scene 1 marks it outdated again.
+        edited = self.client.patch(
+            f"{API}/boards/{board_id}/scenes/{s0_id}",
+            json={"prompt": "One revised."},
+        )
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(edited.json()["scenes"][0]["state"], sb.OUTDATED)

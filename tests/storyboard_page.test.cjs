@@ -65,7 +65,9 @@ function inspectorFixture(fetch) {
   const find = (root, matches) => matches(root) ? root
     : root?.children?.map((child) => find(child, matches)).find(Boolean);
   const h = (tag, props, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((child) => typeof child === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes; },
@@ -200,7 +202,9 @@ test("missing video posters fall back to a deduplicated client-side frame and hi
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
     getAttribute(key) { return this[key] ?? this.props?.[key] ?? null; },
@@ -331,7 +335,9 @@ test("renderTakes offers upload and Media library take actions and renders manua
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((c) => typeof c === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
@@ -392,7 +398,9 @@ test("settingsPanel renders the auto_score checkbox and saves changes to /score-
   const find = (root, matches) => matches(root) ? root
     : root?.children?.map((child) => find(child, matches)).find(Boolean);
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((c) => typeof c === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
@@ -478,7 +486,9 @@ test("renderTakes shows pending pill, polls when another take is pending, and re
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((c) => typeof c === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
@@ -1103,7 +1113,9 @@ test("autoPanel renders Resume button, ETA, recovered/blocked badges, and export
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((c) => typeof c === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
@@ -1164,7 +1176,9 @@ test("renderTakes exposes Fit selector and A/B compare, and renderStripActions o
     return out;
   };
   const h = (tag, props = {}, ...children) => ({
-    tag, props, ...props, style: {}, classList: {toggle() {}},
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
     textContent: children.filter((c) => typeof c === "string").join(""),
     children: children.flat(Infinity).filter(Boolean),
     replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
@@ -1186,7 +1200,7 @@ test("renderTakes exposes Fit selector and A/B compare, and renderStripActions o
       visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
       scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
     },
-    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => []},
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
     setTimeout() {}, clearTimeout() {},
   });
   vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
@@ -1218,4 +1232,82 @@ test("renderTakes exposes Fit selector and A/B compare, and renderStripActions o
 
   page.renderStripActions();
   assert.equal(findAll(stripActions, (n) => n.id === "stop-after-scene").length, 1);
+});
+
+test("outdated selected take offers Mark up to date and respects predecessor state", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root) return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const takeRow = h("div", {id: "take-row"});
+  const nodes = {
+    "take-row": takeRow,
+    "take-confirm": h("div", {id: "take-confirm"}),
+    "take-review": h("div", {id: "take-review"}),
+    "takes-panel": h("section", {id: "takes-panel"}),
+  };
+  let called = null;
+  const context = pageContext({
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, opts) => {
+      called = {url, method: opts.method};
+      return {ok: true, json: async () => ({
+        id: "b1", pending: 0, queue: [], scenes: [{
+          ...sceneItem, state: "done",
+        }],
+      })};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderTakes};\n})();"), context);
+  const page = context.page;
+  const sceneItem = {
+    id: "s2", number: 2, title: "S2", kind: "generated", flow: true, previous_done: false,
+    state: "outdated", issues: [], overlap: 39, seconds: 5, added_seconds: 5, start_seconds: 0, end_seconds: 5, in_use: "t1",
+    takes: [{id: "t1", number: 1, seed: 1, video: "/v1.mp4", missing: false}],
+  };
+  page.state.boot = {gpu: true, library: true, boards: [], subtitle_languages: [], writer: {gemini_models: []}};
+  page.state.board = {id: "b1", pending: 1, queue: [], scenes: [sceneItem]};
+  page.state.sceneId = "s2";
+
+  // Disabled while previous continuing scene is not done.
+  page.renderTakes();
+  let markBtn = findAll(takeRow, (n) => n.id === "mark-take-current")[0];
+  assert.ok(markBtn);
+  assert.equal(markBtn.disabled, true);
+
+  // Enabled once previous scene is done; clicking posts to mark-current.
+  sceneItem.previous_done = true;
+  page.renderTakes();
+  markBtn = findAll(takeRow, (n) => n.id === "mark-take-current")[0];
+  assert.ok(markBtn);
+  assert.equal(markBtn.disabled, false);
+  await markBtn.onclick();
+  assert.deepEqual(called, {url: "/storyboard/api/boards/b1/scenes/s2/takes/t1/mark-current", method: "POST"});
+
+  // Hidden once the scene is done.
+  sceneItem.state = "done";
+  page.renderTakes();
+  assert.equal(findAll(takeRow, (n) => n.id === "mark-take-current").length, 0);
 });
