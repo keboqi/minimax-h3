@@ -148,7 +148,10 @@ class _ExportArchiveCache:
             return
         by_oldest = sorted(self._entries.items(), key=lambda kv: kv[1].last_access)
         for key, entry in by_oldest:
-            # Keep the newest archive resumable even when it alone exceeds the byte budget.
+            # Never evict an archive currently being streamed or accessed within the last 60s
+            # (bridges the gap between the initial 2 MiB probe range and follow-up tail ranges).
+            if entry.path in self._readers or (now - entry.last_access) < 60.0:
+                continue
             if len(self._entries) == 1 or (
                 len(self._entries) <= _EXPORT_CACHE_MAX_ENTRIES and total_bytes <= _EXPORT_CACHE_MAX_BYTES
             ):

@@ -602,8 +602,12 @@ a:hover { text-decoration: underline; }
 .transfer-item.is-up-to-date .transfer-dot {
   background: var(--accent);
 }
-.transfer-item.is-skipped .transfer-dot {
+.transfer-item.is-skipped .transfer-dot,
+.transfer-item.is-cancelled .transfer-dot {
   background: var(--muted);
+}
+.transfer-item.is-cancelled {
+  opacity: 0.78;
 }
 .transfer-item.is-failed .transfer-dot {
   background: var(--fail-ink);
@@ -640,10 +644,17 @@ a:hover { text-decoration: underline; }
 .transfer-item.is-failed .transfer-item-detail {
   color: var(--fail-ink);
 }
-.transfer-dismiss {
+.transfer-dismiss,
+.transfer-abort-all,
+.transfer-abort-item {
   min-height: 28px;
   padding: 0 10px;
   font-size: 12px;
+}
+.transfer-abort-item {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .empty-box {

@@ -728,7 +728,13 @@
     }
   };
 
-  const TRANSFER_TERMINAL_STATES = new Set(["done", "up_to_date", "skipped", "failed"]);
+  const TRANSFER_TERMINAL_STATES = new Set(["done", "up_to_date", "skipped", "cancelled", "failed"]);
+
+  const abortTransfer = guard(async (payload) => {
+    const before = {...app.runs};
+    const data = await post("/projects/import/cancel", payload);
+    if (data?.runs) takeRuns(data.runs, before);
+  });
 
   const transferPhaseClass = (state) => {
     if (state === "failed") return "pill fail transfer-phase";
@@ -747,6 +753,14 @@
     }
     prog.dataset.runId = runId;
     prog.dataset.itemCount = String(items.length);
+    const abortAllBtn = h("button", {
+      type: "button",
+      class: "btn compact danger transfer-abort-all",
+      "data-role": "abort-all",
+      text: "Abort all",
+      hidden: true,
+      onclick: () => abortTransfer({all: true}),
+    });
     const dismissBtn = h("button", {
       type: "button",
       class: "btn compact transfer-dismiss",
@@ -766,7 +780,16 @@
             h("span", {class: "transfer-dot", "aria-hidden": "true"}),
             h("span", {class: "pill transfer-kind", "data-role": "kind", text: item.kind_label || KIND_LABELS[item.kind] || item.kind || "Project"}),
             h("strong", {class: "transfer-item-name", "data-role": "name", text: item.name || item.id || ""})),
-          h("span", {class: transferPhaseClass(item.state), "data-role": "phase", text: item.phase || "Queued"})),
+          h("div", {class: "row tight"},
+            h("span", {class: transferPhaseClass(item.state), "data-role": "phase", text: item.phase || "Queued"}),
+            h("button", {
+              type: "button",
+              class: "btn compact danger transfer-abort-item",
+              "data-role": "abort-item",
+              text: "Abort",
+              hidden: true,
+              onclick: () => abortTransfer({index: idx}),
+            }))),
         h("div", {class: "transfer-item-bar", "data-role": "bar-wrap", hidden: true},
           h("div", {class: "bar-track sm"}, h("div", {class: "bar-fill", "data-role": "item-fill"})),
           h("div", {class: "transfer-item-meta"},
@@ -779,6 +802,7 @@
         h("strong", {class: "transfer-title", "data-role": "title"}),
         h("div", {class: "row tight"},
           h("span", {class: "mono small ink", "data-role": "pct"}),
+          abortAllBtn,
           dismissBtn)),
       h("div", {class: "transfer-overall", "data-role": "overall"},
         h("div", {class: "bar-track lg"}, h("div", {class: "bar-fill", "data-role": "overall-fill"})),
@@ -857,6 +881,13 @@
       if (pctEl.textContent !== pctText) pctEl.textContent = pctText;
     }
 
+    const abortAllBtn = prog.querySelector('[data-role="abort-all"]');
+    abortAllBtn.hidden = !active;
+    if (active) {
+      const abortingAll = String(importRun.status || "").startsWith("Aborting");
+      abortAllBtn.disabled = abortingAll;
+      abortAllBtn.textContent = abortingAll ? "Aborting…" : (total > 1 ? "Abort all" : "Abort");
+    }
     prog.querySelector('[data-role="dismiss"]').hidden = active;
 
     const overallWrap = prog.querySelector('[data-role="overall"]');
@@ -897,6 +928,15 @@
       if (phaseEl.className !== nextPhaseClass) phaseEl.className = nextPhaseClass;
       const nextPhase = item.phase || "Queued";
       if (phaseEl.textContent !== nextPhase) phaseEl.textContent = nextPhase;
+
+      const abortItemBtn = row.querySelector('[data-role="abort-item"]');
+      const canAbortItem = active && total > 1 && !TRANSFER_TERMINAL_STATES.has(state);
+      abortItemBtn.hidden = !canAbortItem;
+      if (canAbortItem) {
+        const abortingItem = nextPhase.startsWith("Aborting");
+        abortItemBtn.disabled = abortingItem;
+        abortItemBtn.textContent = abortingItem ? "Aborting…" : "Abort";
+      }
 
       const barWrap = row.querySelector('[data-role="bar-wrap"]');
       const detailEl = row.querySelector('[data-role="detail"]');

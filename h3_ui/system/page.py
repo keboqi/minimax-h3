@@ -8,7 +8,7 @@ The Gradio view stays built but unseen for published API and contract tests.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 from threading import RLock
@@ -49,6 +49,7 @@ from h3_app.project_transfer import (
 from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
 from h3_app.project_transfer import tailscale
 from h3_app.project_transfer.remote import (
+    TransferCancelToken,
     apply_transfer_result_to_item,
     build_transfer_progress_items,
     push_remote_projects,
@@ -347,6 +348,7 @@ class SystemRun(Run):
     peer_id: str | None = None
     progress: float | None = None
     items: list[dict[str, Any]] | None = None
+    cancel: TransferCancelToken | None = field(default=None, repr=False, compare=False)
 
     def public(self, scene_id=None) -> dict[str, Any]:
         items_snapshot = [dict(item) for item in self.items] if self.items is not None else None
@@ -888,6 +890,8 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             str(body.get("modal_secret") or ""),
         ) if not peer_id else {}
 
+        cancel_token = TransferCancelToken()
+
         def work(run: SystemRun):
             def on_progress(fraction: float | None, desc: str) -> None:
                 if fraction is not None:
@@ -918,14 +922,15 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
                     conflict=conflict, storyboard_takes=storyboard_takes,
                     proxy=transport["proxy"], progress=lambda status: on_progress(None, status),
-                    on_progress_update=on_progress_update,
+                    on_progress_update=on_progress_update, cancel=cancel_token,
                 )
             else:
                 results = import_remote_projects(
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
                     conflict=conflict, headers=headers, progress=on_progress,
                     on_progress_update=on_progress_update, owner=owner,
-                    on_imported=pages.services.on_changed, storyboard_takes=storyboard_takes, **transport,
+                    on_imported=pages.services.on_changed, storyboard_takes=storyboard_takes,
+                    cancel=cancel_token, **transport,
                 )
             final_items = list(run.items or initial_items)
             for idx, res in enumerate(results):
@@ -953,8 +958,44 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         return start(SystemRun(
             owner, IMPORT, IMPORT, status=initial_status,
             direction=direction, peer_id=peer_id or None,
-            progress=0.0, items=initial_items,
+            progress=0.0, items=initial_items, cancel=cancel_token,
         ), work)
+
+    @app.post(f"{API}/projects/import/cancel", include_in_schema=False)
+    @guarded
+    def project_import_cancel(request: Request, body: dict = Body(default_factory=dict)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid abort request.")
+        owner = _owner(request)
+        active_run = runs[IMPORT].active(owner, IMPORT, IMPORT)
+        if active_run is None or not isinstance(active_run, SystemRun) or active_run.cancel is None:
+            return {"runs": run_payloads(owner)}
+        terminal = {"done", "up_to_date", "skipped", "cancelled", "failed"}
+        raw_index = body.get("index")
+        if raw_index is not None and not body.get("all"):
+            try:
+                idx = int(raw_index)
+            except (TypeError, ValueError) as exc:
+                raise H3Error("Invalid project index to abort.") from exc
+            active_run.cancel.cancel_item(idx)
+            if active_run.items and 0 <= idx < len(active_run.items):
+                updated = [dict(item) for item in active_run.items]
+                if updated[idx].get("state") not in terminal:
+                    updated[idx]["phase"] = "Aborting…"
+                    updated[idx]["detail"] = "Stopping transfer…"
+                active_run.items = updated
+        else:
+            active_run.cancel.cancel_all()
+            if active_run.items:
+                updated = [dict(item) for item in active_run.items]
+                for item in updated:
+                    if item.get("state") not in terminal:
+                        item["phase"] = "Aborting…"
+                        item["detail"] = "Stopping transfer…"
+                active_run.items = updated
+            active_run.status = "Aborting transfer…"
+        active_run.revision += 1
+        return {"runs": run_payloads(owner)}
 
     @app.get(f"{API}/models", include_in_schema=False)
     @guarded

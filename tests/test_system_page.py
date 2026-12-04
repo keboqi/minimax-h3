@@ -531,13 +531,80 @@ class SystemPageTests(unittest.TestCase):
             self.assertEqual([it["phase"] for it in push_run["items"]], ["Pushed", "Up to date"])
             self.assertEqual([it["state"] for it in push_run["items"]], ["done", "up_to_date"])
 
-        # 3. UI assets serve the unified transfer progress card
+        # 3. UI assets serve the unified transfer progress card and abort controls
         html = self.client.get("/system/").text
         css = self.client.get("/system/app.css").text
         js = self.client.get("/system/app.js").text
         self.assertIn('class="transfer-card"', html)
         self.assertIn(".transfer-items", css)
         self.assertIn("ensureTransferCardDom", js)
+        self.assertIn("/projects/import/cancel", js)
+
+    def test_project_transfer_abort_single_item_and_abort_all(self):
+        from h3_app.project_transfer.remote import TransferCancelToken
+
+        # 1. Cancel a single item via /projects/import/cancel while letting the other finish.
+        started = threading.Event()
+        release = threading.Event()
+        seen_tokens: list[TransferCancelToken] = []
+
+        def controlled_import(_target, selections, *, cancel, **_kwargs):
+            seen_tokens.append(cancel)
+            started.set()
+            release.wait(timeout=5.0)
+            results = []
+            for idx, (kind, pid, *rest) in enumerate(selections):
+                name = rest[0] if rest else pid
+                if cancel.is_cancelled(idx):
+                    results.append({
+                        "kind": kind, "source_id": pid, "source_name": name,
+                        "status": "cancelled", "message": f'Aborted "{name}".',
+                    })
+                else:
+                    results.append({
+                        "kind": kind, "source_id": pid, "source_name": name,
+                        "status": "imported", "message": f'Imported "{name}".',
+                    })
+            return results
+
+        with patch("h3_ui.system.page.import_remote_projects", side_effect=controlled_import):
+            self.ok(self.client.post(f"{API}/projects/import", json={
+                "url": "https://workshop.example.com",
+                "items": [
+                    {"kind": "storyboard", "id": "sb-1", "name": "Film 1"},
+                    {"kind": "storyboard", "id": "sb-2", "name": "Film 2"},
+                ],
+                "conflict": "rename",
+            }))
+            self.assertTrue(started.wait(timeout=3.0))
+            cancelled_resp = self.ok(self.client.post(f"{API}/projects/import/cancel", json={"index": 1}))
+            self.assertEqual(cancelled_resp["runs"]["import"]["items"][1]["phase"], "Aborting…")
+            release.set()
+            run = self.wait_run("import")
+            self.assertEqual([it["state"] for it in run["items"]], ["done", "cancelled"])
+            self.assertEqual([it["phase"] for it in run["items"]], ["Imported", "Cancelled"])
+            self.assertTrue(seen_tokens[-1].is_cancelled(1))
+            self.assertFalse(seen_tokens[-1].is_cancelled(0))
+
+        # 2. Abort all via /projects/import/cancel.
+        started.clear()
+        release.clear()
+        with patch("h3_ui.system.page.import_remote_projects", side_effect=controlled_import):
+            self.ok(self.client.post(f"{API}/projects/import", json={
+                "url": "https://workshop.example.com",
+                "items": [
+                    {"kind": "storyboard", "id": "sb-1", "name": "Film 1"},
+                    {"kind": "storyboard", "id": "sb-2", "name": "Film 2"},
+                ],
+                "conflict": "rename",
+            }))
+            self.assertTrue(started.wait(timeout=3.0))
+            abort_all_resp = self.ok(self.client.post(f"{API}/projects/import/cancel", json={"all": True}))
+            self.assertEqual(abort_all_resp["runs"]["import"]["status"], "Aborting transfer…")
+            release.set()
+            run = self.wait_run("import")
+            self.assertEqual([it["state"] for it in run["items"]], ["cancelled", "cancelled"])
+            self.assertTrue(seen_tokens[-1].is_cancelled())
 
     def test_remote_projects_orders_by_kind_preserving_relative_order_and_counts(self):
         mixed = [

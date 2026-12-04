@@ -110,7 +110,38 @@ def fetch_remote_projects(
     return data
 
 
-_TERMINAL_STATES = frozenset({"done", "up_to_date", "skipped", "failed"})
+_TERMINAL_STATES = frozenset({"done", "up_to_date", "skipped", "cancelled", "failed"})
+
+
+class _TransferCancelled(H3Error):
+    """Raised internally when an individual project transfer or the whole batch is aborted."""
+
+
+class TransferCancelToken:
+    """Thread-safe cancellation control for an entire transfer batch or specific item indices."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._all = False
+        self._items: set[int] = set()
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            self._all = True
+
+    def cancel_item(self, index: int) -> None:
+        with self._lock:
+            self._items.add(int(index))
+
+    def is_cancelled(self, index: int | None = None) -> bool:
+        with self._lock:
+            if self._all:
+                return True
+            return index is not None and index in self._items
+
+    def check(self, index: int | None = None) -> None:
+        if self.is_cancelled(index):
+            raise _TransferCancelled("Transfer aborted.")
 
 
 def _result_state_and_phase(status: str, *, direction: str) -> tuple[str, str]:
@@ -125,6 +156,8 @@ def _result_state_and_phase(status: str, *, direction: str) -> tuple[str, str]:
         return "up_to_date", "Up to date"
     if cleaned == "skipped":
         return "skipped", "Skipped"
+    if cleaned == "cancelled":
+        return "cancelled", "Cancelled"
     if cleaned == "failed":
         return "failed", "Failed"
     return "done", cleaned.replace("_", " ").capitalize() or "Done"
@@ -344,20 +377,29 @@ def _upload_archive_parts(
     *,
     parallel_parts: bool = True,
     on_bytes: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> str | None:
     """Upload ``archive`` to a Workshop multipart session and return ``upload_id``, or ``None`` if unsupported."""
+    if cancel_check is not None:
+        cancel_check()
     init_resp: httpx.Response | None = None
     for attempt in range(_HTTP_MAX_ATTEMPTS):
+        if cancel_check is not None:
+            cancel_check()
         try:
             init_resp = client.post(f"{upload_url}/init", params={"size": str(size)})
         except httpx.RequestError:
             if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                if cancel_check is not None:
+                    cancel_check()
                 time.sleep(_pkg._retry_sleep_seconds(attempt))
                 continue
             raise
         if init_resp.status_code in (404, 405):
             return None
         if init_resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
+            if cancel_check is not None:
+                cancel_check()
             time.sleep(_pkg._retry_sleep_seconds(attempt, init_resp))
             continue
         break
@@ -398,6 +440,8 @@ def _upload_archive_parts(
     def send_part(first: int, end_excl: int) -> None:
         part_len = end_excl - first
         for attempt in range(_HTTP_MAX_ATTEMPTS):
+            if cancel_check is not None:
+                cancel_check()
             part_sent = 0
 
             def part_chunks():
@@ -406,6 +450,8 @@ def _upload_archive_parts(
                 with archive.open("rb") as handle:
                     handle.seek(first)
                     while remaining > 0:
+                        if cancel_check is not None:
+                            cancel_check()
                         chunk = handle.read(min(_STREAM_CHUNK_BYTES, remaining))
                         if not chunk:
                             break
@@ -426,13 +472,19 @@ def _upload_archive_parts(
                     return
                 if resp.status_code not in _TRANSIENT_HTTP_STATUSES or attempt + 1 >= _HTTP_MAX_ATTEMPTS:
                     raise _translate_http_error(resp, base_url)
+            except _TransferCancelled:
+                raise
             except httpx.RequestError:
+                if cancel_check is not None:
+                    cancel_check()
                 if attempt + 1 >= _HTTP_MAX_ATTEMPTS:
                     raise
             if part_sent:
                 with sent_lock:
                     nonlocal sent_total
                     sent_total = max(0, sent_total - part_sent)
+            if cancel_check is not None:
+                cancel_check()
             time.sleep(_pkg._retry_sleep_seconds(attempt, resp))
 
     uploaded = False
@@ -447,6 +499,8 @@ def _upload_archive_parts(
                 ]
                 for fut in futures:
                     fut.result()
+        if cancel_check is not None:
+            cancel_check()
         uploaded = True
         return upload_id
     finally:
@@ -463,10 +517,14 @@ def _complete_multipart_upload(
     base_url: str,
     upload_id: str,
     upload_params: Mapping[str, str],
+    *,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """Finalize an uploaded Workshop multipart session, aborting it on error."""
+    """Finalize an uploaded Workshop multipart session, aborting it on error or cancellation."""
     completed = False
     try:
+        if cancel_check is not None:
+            cancel_check()
         comp_resp = client.post(
             f"{upload_url}/complete",
             params={**upload_params, "upload_id": upload_id},
@@ -498,12 +556,14 @@ def _upload_archive_multipart(
     *,
     on_bytes: Callable[[int, int], None] | None = None,
     on_saving: Callable[[], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
     upload_id = _upload_archive_parts(
         client, upload_url, base_url, archive, size, display, progress,
         parallel_parts=True,
         on_bytes=on_bytes,
+        cancel_check=cancel_check,
     )
     if upload_id is None:
         return None
@@ -511,13 +571,16 @@ def _upload_archive_multipart(
         on_saving()
     else:
         progress(f"Saving {display} on Workshop…")
-    return _complete_multipart_upload(client, upload_url, base_url, upload_id, upload_params)
+    return _complete_multipart_upload(
+        client, upload_url, base_url, upload_id, upload_params, cancel_check=cancel_check
+    )
 
 
 def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
     storyboard_takes: str, proxy: str, progress: Callable[[str], None],
     on_progress_update: Callable[[dict[str, Any]], None] | None = None,
+    cancel: TransferCancelToken | None = None,
 ) -> list[dict[str, Any]]:
     """Push selected projects, reusing content on overwrite, skipping existing fast, and pipelining prep/upload/save."""
     if conflict not in CONFLICT_MODES:
@@ -542,6 +605,10 @@ def push_remote_projects(
     upload_url = f"{normalized_base}/api/projects/transfer/upload"
     multipart_supported = True
     has_uncommitted_changes = False
+
+    def check_item_cancel(idx: int) -> None:
+        if cancel is not None:
+            cancel.check(idx)
 
     with (
         TemporaryDirectory(prefix="h3-project-push-") as directory,
@@ -569,6 +636,7 @@ def push_remote_projects(
             return parsed
 
         def prepare_item(idx: int) -> _PreparedPush:
+            check_item_cancel(idx)
             kind, project_id, name = items[idx]
             display = name or project_id
             archive = tmp_root / f"project_{idx}.zip"
@@ -580,7 +648,7 @@ def push_remote_projects(
                 tracker.update_item(
                     idx,
                     phase="Checking",
-                    progress=0.05,
+                    progress=0.02,
                     detail="Checking on Workshop…",
                     single_desc=f"Checking {display} on Workshop…",
                     force=True,
@@ -597,13 +665,14 @@ def push_remote_projects(
                 tracker.update_item(
                     idx,
                     phase="Checking",
-                    progress=0.05,
+                    progress=0.02,
                     detail="Checking on Workshop…",
                     single_desc=f"Checking {display} on Workshop…",
                     force=True,
                 )
                 target = fetch_overwrite_target(kind, project_id, name)
 
+            check_item_cancel(idx)
             if conflict == "skip" and target.get("id"):
                 local_id = str(target["id"])
                 local_name = str(target.get("name") or local_id)
@@ -622,7 +691,7 @@ def push_remote_projects(
             tracker.update_item(
                 idx,
                 phase="Preparing",
-                progress=0.12,
+                progress=0.04,
                 detail="Packaging project…",
                 single_desc=f"Preparing {display}…",
                 force=True,
@@ -647,23 +716,26 @@ def push_remote_projects(
                     )
                 known = target.get("known_digests") or ()
                 if plan.reusable_digests.intersection(known):
+                    check_item_cancel(idx)
                     export_project_delta_archive(
                         kind, project_id, archive, store=store, runtime=runtime,
                         storyboard_takes=takes_mode, known_digests=known, plan=plan,
                     )
                     upload_params["expected_local_digest"] = str(tree_digest)
             if not archive.exists():
+                check_item_cancel(idx)
                 extra = {"plan": plan} if plan is not None else {}
                 export_project_archive(
                     kind, project_id, archive, store=store, runtime=runtime,
                     storyboard_takes=takes_mode, **extra,
                 )
+            check_item_cancel(idx)
             if total_items > 1:
                 archive_size = archive.stat().st_size if archive.exists() else 0
                 tracker.update_item(
                     idx,
                     phase="Ready to upload",
-                    progress=0.25,
+                    progress=0.05,
                     detail=_format_bytes(archive_size) if archive_size > 0 else "",
                     force=True,
                 )
@@ -689,12 +761,14 @@ def push_remote_projects(
                 last_report = time.monotonic()
                 with archive.open("rb") as handle:
                     while chunk := handle.read(_STREAM_CHUNK_BYTES):
+                        check_item_cancel(idx)
                         yield chunk
                         sent += len(chunk)
                         now = time.monotonic()
                         if now - last_report >= 0.25 or sent >= size:
                             on_upload_bytes(sent, size)
                             last_report = now
+                check_item_cancel(idx)
                 on_saving()
 
             response = client.put(
@@ -716,8 +790,8 @@ def push_remote_projects(
                     phase="Uploading",
                     done_bytes=sent_bytes,
                     total_bytes=total_bytes,
-                    base_progress=0.25,
-                    span_progress=0.60,
+                    base_progress=0.0,
+                    span_progress=1.0,
                     single_desc=f"Uploading {display} · {_format_bytes(sent_bytes)} of {_format_bytes(total_bytes)}",
                 )
 
@@ -725,7 +799,7 @@ def push_remote_projects(
                 tracker.update_item(
                     idx,
                     phase="Saving",
-                    progress=0.90,
+                    progress=0.99,
                     detail="Saving on Workshop…",
                     single_desc=f"Saving {display} on Workshop…",
                     force=True,
@@ -739,6 +813,14 @@ def push_remote_projects(
                 has_uncommitted_changes = not commit_now
             tracker.finish_item(idx, result)
             ordered_results[idx] = result
+
+        def record_cancelled(idx: int, kind: str, project_id: str, display: str) -> None:
+            cancelled = {
+                "kind": kind, "source_id": project_id, "source_name": display,
+                "status": "cancelled", "message": f'Aborted push of "{display}".',
+            }
+            tracker.finish_item(idx, cancelled)
+            ordered_results[idx] = cancelled
 
         def record_failed(idx: int, kind: str, project_id: str, display: str, exc: Exception) -> None:
             failed = {
@@ -758,12 +840,13 @@ def push_remote_projects(
                     if prepared.immediate_result is not None:
                         ordered_results[0] = prepared.immediate_result
                     else:
+                        check_item_cancel(0)
                         assert prepared.archive_path is not None and prepared.upload_params is not None
                         size = prepared.archive_path.stat().st_size
                         tracker.update_item(
                             0,
                             phase="Uploading",
-                            progress=0.25,
+                            progress=0.05,
                             detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
                             single_desc=f"Uploading {display} to Workshop…",
                             force=True,
@@ -776,6 +859,7 @@ def push_remote_projects(
                                 prepared.upload_params, display, progress,
                                 on_bytes=on_upload_bytes,
                                 on_saving=on_saving,
+                                cancel_check=lambda: check_item_cancel(0),
                             )
                             if result is None:
                                 multipart_supported = False
@@ -785,6 +869,8 @@ def push_remote_projects(
                                 display, on_upload_bytes, on_saving,
                             )
                         record_completed(0, result, commit_now=True)
+                except _TransferCancelled:
+                    record_cancelled(0, kind, project_id, display)
                 except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
                     record_failed(0, kind, project_id, display, exc)
                 finally:
@@ -798,6 +884,8 @@ def push_remote_projects(
                         c_idx, c_kind, c_pid, c_disp, c_commit, c_fut = pending_completes.pop(0)
                         try:
                             record_completed(c_idx, c_fut.result(), commit_now=c_commit)
+                        except _TransferCancelled:
+                            record_cancelled(c_idx, c_kind, c_pid, c_disp)
                         except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
                             record_failed(c_idx, c_kind, c_pid, c_disp, exc)
 
@@ -811,6 +899,9 @@ def push_remote_projects(
                     def refill() -> None:
                         nonlocal next_submit
                         while len(in_flight) < prep_workers and next_submit < total_items:
+                            if cancel is not None and cancel.is_cancelled(next_submit):
+                                next_submit += 1
+                                continue
                             in_flight[next_submit] = prep_pool.submit(prepare_item, next_submit)
                             next_submit += 1
 
@@ -820,12 +911,16 @@ def push_remote_projects(
                             kind, project_id, name = items[idx]
                             display = name or project_id
                             archive = tmp_root / f"project_{idx}.zip"
-                            fut = in_flight.pop(idx)
+                            fut = in_flight.pop(idx, None)
                             try:
+                                check_item_cancel(idx)
+                                if fut is None:
+                                    raise _TransferCancelled("Transfer aborted.")
                                 prepared = fut.result()
                                 if prepared.immediate_result is not None:
                                     ordered_results[idx] = prepared.immediate_result
                                     continue
+                                check_item_cancel(idx)
                                 assert prepared.archive_path is not None and prepared.upload_params is not None
                                 upload_params = dict(prepared.upload_params)
                                 commit_now = idx == total_items - 1
@@ -835,12 +930,13 @@ def push_remote_projects(
                                 tracker.update_item(
                                     idx,
                                     phase="Uploading",
-                                    progress=0.25,
+                                    progress=0.05,
                                     detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
                                     single_desc=f"Uploading {display} to Workshop…",
                                     force=True,
                                 )
                                 on_upload_bytes, on_saving = make_upload_callbacks(idx, display)
+                                item_cancel = lambda i=idx: check_item_cancel(i)
                                 upload_id: str | None = None
                                 if multipart_supported:
                                     # Keep at most 2 in-flight saves so Workshop's session cap (4) is never hit.
@@ -850,6 +946,7 @@ def push_remote_projects(
                                         display, progress,
                                         parallel_parts=size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES,
                                         on_bytes=on_upload_bytes,
+                                        cancel_check=item_cancel,
                                     )
                                     if upload_id is None:
                                         multipart_supported = False
@@ -860,6 +957,7 @@ def push_remote_projects(
                                     comp_fut = complete_pool.submit(
                                         _complete_multipart_upload,
                                         client, upload_url, normalized_base, upload_id, upload_params,
+                                        cancel_check=item_cancel,
                                     )
                                     pending_completes.append((idx, kind, project_id, display, commit_now, comp_fut))
                                 else:
@@ -869,6 +967,8 @@ def push_remote_projects(
                                         display, on_upload_bytes, on_saving,
                                     )
                                     record_completed(idx, result, commit_now=commit_now)
+                            except _TransferCancelled:
+                                record_cancelled(idx, kind, project_id, display)
                             except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
                                 record_failed(idx, kind, project_id, display, exc)
                             finally:
@@ -885,7 +985,7 @@ def push_remote_projects(
                         raise _translate_http_error(commit_resp, normalized_base)
                 except (H3Error, httpx.RequestError):
                     pass
-    tracker.set_stage(1.0, "Push complete.")
+    tracker.set_stage(1.0, "Push aborted." if (cancel is not None and cancel.is_cancelled()) else "Push complete.")
     return [res for res in ordered_results if res is not None]
 
 
@@ -923,6 +1023,8 @@ def _download_archive_tail(
     method: str,
     params: Mapping[str, str] | None,
     json_body: Mapping[str, Any] | None,
+    max_workers_cap: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> None:
     """Write disjoint ranges of one immutable archive, keeping its contiguous prefix for retry."""
     remaining = total - start
@@ -932,6 +1034,8 @@ def _download_archive_tail(
             _MAX_PARALLEL_DOWNLOADS,
             min(_MAX_ARCHIVE_RANGE_WORKERS, remaining // (8 << 20)),
         )
+    if max_workers_cap is not None:
+        max_range_workers = min(max_range_workers, max(1, max_workers_cap))
     workers = min(
         max_range_workers,
         (remaining + _pkg._ARCHIVE_FIRST_RANGE_BYTES - 1) // _pkg._ARCHIVE_FIRST_RANGE_BYTES,
@@ -945,6 +1049,8 @@ def _download_archive_tail(
         with archive_path.open("r+b") as handle:
             handle.seek(first)
             for attempt in range(_HTTP_MAX_ATTEMPTS):
+                if cancel_check is not None:
+                    cancel_check()
                 offset = handle.tell()
                 range_headers = {**headers, "Range": f"bytes={offset}-{last}", "If-Range": etag}
                 response = None
@@ -956,6 +1062,8 @@ def _download_archive_tail(
                                     or response.headers.get("content-encoding", "identity") != "identity"):
                                 raise ValueError("Remote archive range changed or is unavailable")
                             for chunk in response.iter_bytes(chunk_size=_STREAM_CHUNK_BYTES):
+                                if cancel_check is not None:
+                                    cancel_check()
                                 if handle.tell() + len(chunk) > last + 1:
                                     raise ValueError("Oversized archive range")
                                 handle.write(chunk)
@@ -964,12 +1072,18 @@ def _download_archive_tail(
                                         done += len(chunk)
                                         current_done = done
                                     on_bytes(current_done, total)
+                except _TransferCancelled:
+                    raise
                 except httpx.RequestError:
+                    if cancel_check is not None:
+                        cancel_check()
                     if attempt + 1 == _HTTP_MAX_ATTEMPTS:
                         raise
                 if handle.tell() == last + 1:
                     return
                 if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                    if cancel_check is not None:
+                        cancel_check()
                     time.sleep(_pkg._retry_sleep_seconds(attempt, response))
             raise ValueError("Incomplete archive range")
 
@@ -994,6 +1108,8 @@ def _stream_archive_with_resume(
     headers: Mapping[str, str] | None = None,
     on_bytes: Callable[[int, int], None] | None = None,
     allow_delta_responses: bool = False,
+    max_range_workers: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[str, Path | dict[str, Any] | None]:
     """Stream an exported or delta archive with transient retry and HTTP Range resume."""
     base_headers = {**(headers or {}), "Accept-Encoding": "identity"}
@@ -1004,6 +1120,8 @@ def _stream_archive_with_resume(
     archive_noun = "delta archive" if allow_delta_responses else "archive"
 
     for attempt in range(_HTTP_MAX_ATTEMPTS):
+        if cancel_check is not None:
+            cancel_check()
         req_headers = dict(base_headers)
         first_range = attempt == 0
         split_tail = False
@@ -1034,6 +1152,8 @@ def _stream_archive_with_resume(
                     continue
                 if status in _TRANSIENT_HTTP_STATUSES and attempt + 1 < _HTTP_MAX_ATTEMPTS:
                     response.read()
+                    if cancel_check is not None:
+                        cancel_check()
                     time.sleep(_pkg._retry_sleep_seconds(attempt, response))
                     continue
                 if status >= 400:
@@ -1088,6 +1208,8 @@ def _stream_archive_with_resume(
                 last_reported_bytes = downloaded
                 with archive_path.open(mode, buffering=IO_CHUNK_BYTES) as handle:
                     for chunk in response.iter_bytes():
+                        if cancel_check is not None:
+                            cancel_check()
                         if not chunk:
                             continue
                         handle.write(chunk)
@@ -1107,7 +1229,11 @@ def _stream_archive_with_resume(
                         client, f"{normalized_url}{endpoint}", base_headers,
                         archive_path, etag, downloaded, total_bytes, on_bytes,
                         method=method, params=params, json_body=json_body,
+                        max_workers_cap=max_range_workers,
+                        cancel_check=cancel_check,
                     )
+                except _TransferCancelled:
+                    raise
                 except (ValueError, httpx.RequestError):
                     with archive_path.open("r+b") as handle:
                         handle.truncate(downloaded)
@@ -1116,6 +1242,8 @@ def _stream_archive_with_resume(
 
             if total_bytes > 0 and downloaded < total_bytes:
                 if attempt + 1 < _HTTP_MAX_ATTEMPTS:
+                    if cancel_check is not None:
+                        cancel_check()
                     time.sleep(_pkg._retry_sleep_seconds(attempt))
                     continue
                 raise H3Error(
@@ -1133,7 +1261,11 @@ def _stream_archive_with_resume(
                 raise H3Error(f"Downloaded project {archive_noun} is corrupted or incomplete.")
 
             return "archive", archive_path
+        except _TransferCancelled:
+            raise
         except httpx.RequestError as exc:
+            if cancel_check is not None:
+                cancel_check()
             if attempt + 1 < _HTTP_MAX_ATTEMPTS:
                 time.sleep(_pkg._retry_sleep_seconds(attempt))
                 continue
@@ -1153,6 +1285,8 @@ def _download_project_archive(
     headers: dict[str, str] | None = None,
     on_bytes: Callable[[int, int], None] | None = None,
     storyboard_takes: str = "all",
+    max_range_workers: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> Path:
     """Stream one exported project archive with transient retry and HTTP Range resume."""
     params = {"kind": kind, "id": project_id}
@@ -1169,6 +1303,8 @@ def _download_project_archive(
         params=params,
         headers=headers,
         on_bytes=on_bytes,
+        max_range_workers=max_range_workers,
+        cancel_check=cancel_check,
     )
     assert isinstance(payload, Path)
     return payload
@@ -1185,6 +1321,8 @@ def _download_project_delta(
     headers: dict[str, str] | None = None,
     on_bytes: Callable[[int, int], None] | None = None,
     storyboard_takes: str = "all",
+    max_range_workers: int | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> tuple[str, Path | dict[str, Any] | None]:
     """Request an incremental delta archive; returns ``('up_to_date', meta)``, ``('archive', path)``, or ``('unsupported', None)``."""
     req_body: dict[str, Any] = {
@@ -1207,6 +1345,8 @@ def _download_project_delta(
         headers=headers,
         on_bytes=on_bytes,
         allow_delta_responses=True,
+        max_range_workers=max_range_workers,
+        cancel_check=cancel_check,
     )
 
 
@@ -1233,6 +1373,7 @@ def import_remote_projects(
     timeout: float = 300.0,
     storyboard_takes: str = "all",
     proxy: str | None = None,
+    cancel: TransferCancelToken | None = None,
 ) -> list[dict[str, Any]]:
     """Download and import selected projects from a remote Prism Studio or Workshop URL."""
     if conflict not in CONFLICT_MODES:
@@ -1253,6 +1394,10 @@ def import_remote_projects(
         on_summary=progress,
         on_snapshot=on_progress_update,
     )
+
+    def check_item_cancel(idx: int) -> None:
+        if cancel is not None:
+            cancel.check(idx)
 
     if conflict == "skip":
         check_kinds = {kind for kind, _pid, _name in items if kind in PROJECT_KINDS}
@@ -1283,6 +1428,8 @@ def import_remote_projects(
     http_timeout = httpx.Timeout(connect=30.0, read=max(float(timeout), 600.0), write=60.0, pool=30.0)
     http_limits = httpx.Limits(max_connections=24, max_keepalive_connections=16, keepalive_expiry=30.0)
     workers = min(_MAX_PARALLEL_DOWNLOADS, len(pending_indices))
+    # Keep total concurrent TCP streams bounded across multi-project transfers (especially over Tailscale userspace netstack).
+    per_item_range_cap = max(2, _MAX_ARCHIVE_RANGE_WORKERS // workers) if workers > 1 else None
 
     try:
         with (
@@ -1294,10 +1441,12 @@ def import_remote_projects(
 
             def download_task(item_idx: int) -> _DownloadedItem:
                 nonlocal delta_supported
+                check_item_cancel(item_idx)
                 kind, project_id, remote_name = items[item_idx]
                 label = KIND_LABELS.get(kind, kind)
                 display = remote_name or project_id
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
+                item_cancel = lambda: check_item_cancel(item_idx)
 
                 def on_bytes(done_bytes: int, expected_bytes: int, *, verb: str = "Downloading") -> None:
                     mb_done = done_bytes / (1 << 20)
@@ -1311,8 +1460,8 @@ def import_remote_projects(
                         phase=verb,
                         done_bytes=done_bytes,
                         total_bytes=expected_bytes,
-                        base_progress=0.05,
-                        span_progress=0.65,
+                        base_progress=0.0,
+                        span_progress=1.0,
                         single_desc=f"{verb} {label} project {display}… ({size_note})",
                     )
 
@@ -1321,7 +1470,7 @@ def import_remote_projects(
                     tracker.update_item(
                         item_idx,
                         phase="Checking",
-                        progress=0.05,
+                        progress=0.01,
                         detail="Checking local files…",
                         single_desc=f"Checking local {label} project {display} for incremental sync…",
                         force=True,
@@ -1335,11 +1484,12 @@ def import_remote_projects(
                         storyboard_takes=takes_mode,
                     )
 
+                check_item_cancel(item_idx)
                 if local_state is not None and delta_supported:
                     tracker.update_item(
                         item_idx,
                         phase="Syncing",
-                        progress=0.08,
+                        progress=0.02,
                         detail="Requesting changed files…",
                         single_desc=f"Syncing {label} project {display}…",
                         force=True,
@@ -1354,6 +1504,8 @@ def import_remote_projects(
                         headers=headers,
                         on_bytes=lambda done, exp: on_bytes(done, exp, verb="Syncing"),
                         storyboard_takes=takes_mode,
+                        max_range_workers=per_item_range_cap,
+                        cancel_check=item_cancel,
                     )
                     if outcome == "up_to_date":
                         return _DownloadedItem(
@@ -1362,11 +1514,12 @@ def import_remote_projects(
                             up_to_date_meta=payload if isinstance(payload, dict) else {},
                         )
                     if outcome == "archive" and isinstance(payload, Path):
+                        check_item_cancel(item_idx)
                         if total_items > 1:
                             tracker.update_item(
                                 item_idx,
                                 phase="Waiting to import",
-                                progress=0.72,
+                                progress=0.96,
                                 detail="Downloaded · queued to unpack",
                                 force=True,
                             )
@@ -1377,10 +1530,11 @@ def import_remote_projects(
                         )
                     delta_supported = False
 
+                check_item_cancel(item_idx)
                 tracker.update_item(
                     item_idx,
                     phase="Downloading",
-                    progress=0.05,
+                    progress=0.01,
                     detail="Connecting…",
                     single_desc=f"Downloading {label} project {display}…",
                     force=True,
@@ -1394,12 +1548,15 @@ def import_remote_projects(
                     headers=headers,
                     on_bytes=on_bytes,
                     storyboard_takes=takes_mode,
+                    max_range_workers=per_item_range_cap,
+                    cancel_check=item_cancel,
                 )
+                check_item_cancel(item_idx)
                 if total_items > 1:
                     tracker.update_item(
                         item_idx,
                         phase="Waiting to import",
-                        progress=0.72,
+                        progress=0.96,
                         detail="Downloaded · queued to unpack",
                         force=True,
                     )
@@ -1413,18 +1570,22 @@ def import_remote_projects(
 
             def refill_window() -> None:
                 nonlocal next_submit_pos
-                while (
-                    len(in_flight) < workers
-                    and (len(in_flight) + len(ready)) < max_buffered
-                    and next_submit_pos < len(pending_indices)
-                ):
+                while next_submit_pos < len(pending_indices):
                     idx = pending_indices[next_submit_pos]
+                    if cancel is not None and cancel.is_cancelled(idx):
+                        next_submit_pos += 1
+                        ready[idx] = _TransferCancelled("Transfer aborted.")
+                        continue
+                    if len(in_flight) >= workers or (len(in_flight) + len(ready)) >= max_buffered:
+                        break
                     next_submit_pos += 1
                     in_flight[pool.submit(download_task, idx)] = idx
 
             def can_finalize(item_idx: int) -> bool:
                 entry = ready[item_idx]
                 if isinstance(entry, Exception) or entry.outcome == "up_to_date":
+                    return True
+                if cancel is not None and cancel.is_cancelled(item_idx):
                     return True
                 head_idx = min(unfinished)
                 if item_idx == head_idx:
@@ -1445,6 +1606,7 @@ def import_remote_projects(
                 try:
                     if isinstance(outcome_or_exc, Exception):
                         raise outcome_or_exc
+                    check_item_cancel(item_idx)
                     downloaded = outcome_or_exc
                     if downloaded.outcome == "up_to_date" and downloaded.local_state is not None:
                         meta = downloaded.up_to_date_meta or {}
@@ -1484,7 +1646,7 @@ def import_remote_projects(
                     tracker.update_item(
                         item_idx,
                         phase="Importing",
-                        progress=0.78,
+                        progress=0.98,
                         detail="Unpacking & saving…",
                         single_desc=f"Importing {label} project {display}…",
                         force=True,
@@ -1501,6 +1663,7 @@ def import_remote_projects(
                             local_files=local_map,
                         )
                     except _MissingReusedFileError:
+                        check_item_cancel(item_idx)
                         downloaded.archive_path.unlink(missing_ok=True)
                         tracker.update_item(
                             item_idx,
@@ -1518,7 +1681,9 @@ def import_remote_projects(
                             archive_path,
                             headers=headers,
                             storyboard_takes=takes_mode,
+                            cancel_check=lambda: check_item_cancel(item_idx),
                         )
+                        check_item_cancel(item_idx)
                         tracker.update_item(
                             item_idx,
                             phase="Importing",
@@ -1539,6 +1704,18 @@ def import_remote_projects(
                         changed = True
                     ordered_results[item_idx] = result
                     tracker.finish_item(item_idx, result)
+                except _TransferCancelled:
+                    cancelled_result = {
+                        "kind": kind,
+                        "source_id": project_id,
+                        "source_name": display,
+                        "target_id": None,
+                        "target_name": None,
+                        "status": "cancelled",
+                        "message": f'Aborted {label} "{display}".',
+                    }
+                    ordered_results[item_idx] = cancelled_result
+                    tracker.finish_item(item_idx, cancelled_result)
                 except (H3Error, httpx.RequestError, zipfile.BadZipFile, KeyError, OSError, ValueError) as exc:
                     failed_result = {
                         "kind": kind,
@@ -1566,6 +1743,11 @@ def import_remote_projects(
                         finalize_item(idx)
                 if not unfinished:
                     break
+                if not in_flight:
+                    refill_window()
+                    if not in_flight and not ready:
+                        break
+                    continue
                 done_futs, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
                 for fut in done_futs:
                     idx = in_flight.pop(fut)
@@ -1582,5 +1764,5 @@ def import_remote_projects(
             tracker.set_stage(0.97, "Saving imported projects to workspace…")
             on_imported()
 
-    tracker.set_stage(1.0, "Import complete.")
+    tracker.set_stage(1.0, "Import aborted." if (cancel is not None and cancel.is_cancelled()) else "Import complete.")
     return [res for res in ordered_results if res is not None]
