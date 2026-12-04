@@ -37,6 +37,10 @@ def is_a100() -> bool:
     return gpu_profile() == "a100"
 
 
+def is_b300() -> bool:
+    return gpu_profile() == "b300"
+
+
 def supports_nvfp4() -> bool:
     return gpu_profile() in {"default", "b200", "b300"}
 

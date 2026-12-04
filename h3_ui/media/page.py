@@ -120,7 +120,7 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
             "enhance": {
                 "on": bool(services.enhance),
                 "methods": {"Video": video_methods, "Image": list(IMAGE_METHODS)},
-                "default_methods": {"Video": catalog.RECAVSR_4X, "Image": catalog.KANDINSKY_IMAGESR_4X},
+                "default_methods": {"Video": catalog.DEFAULT_RECAVSR_OPTION, "Image": catalog.KANDINSKY_IMAGESR_4X},
                 "fields": {method: method_fields(method) for method in {*video_methods, *IMAGE_METHODS}},
                 "method_help": METHOD_HELP, "seedvr2_help": SEEDVR2_HELP,
                 "layer_count": {"min": MIN_LAYERS, "max": MAX_LAYERS, "default": DEFAULT_LAYERS},

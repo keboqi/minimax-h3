@@ -214,7 +214,7 @@ On Modal, set `H3_MODAL_GPU` at deploy time to `H100`, `H200`, `B200`, `B300`, o
 | B200 | NVFP4 | Off | PyTorch, SLA, Auto | FP8 |
 | B300 | NVFP4 | Off | PyTorch, SLA, Auto | FP8 |
 
-The Studio starts with the INT8 ConvRot text encoder on all six profiles.
+The Studio starts with the INT8 ConvRot text encoder on RTX PRO 6000, A100, H100, H200, and B200; on B300 it automatically defaults to non-INT8 (BF16 / FP16 / NVFP4) models across H3, ReCaVSR, SeedVR2, LTX-2.5, Music 3, YuE 2, MOSS-Image, Qwen Image 2.1, and Breeze-TTS-2.
 The pinned SageAttention wheel targets the RTX PRO 6000's SM120 architecture.
 B200 and B300 support NVFP4 and use PyTorch for dense attention. Nemotron NVFP4 is
 available on Linux with any Blackwell profile. Video encoding falls back to

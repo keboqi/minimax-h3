@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from h3_gpu import (
     default_stage_model_offload,
     default_text_encoder,
+    is_b300,
     requires_bf16_stage_offload,
     uses_pytorch_attention,
     validate_attention_mode,
@@ -41,7 +42,7 @@ BAKED_TURBO_NO_EXTERNAL_REFINE_MESSAGE = (
 )
 H3_REGENERATE_16 = "H3 Regenerate 2K · rank 16 (experimental)"
 H3_REGENERATE_384 = "H3 Regenerate 2K · rank 384 (experimental)"
-DEFAULT_PRESET = "Balanced"
+DEFAULT_PRESET = "Quality" if is_b300() else "Balanced"
 PRESET_MODEL_PROFILES = {
     "Balanced": "Quality",
     "Quality": "Original",

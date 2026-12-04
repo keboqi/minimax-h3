@@ -117,20 +117,34 @@ class GpuProfileTests(unittest.TestCase):
 import json
 from types import SimpleNamespace
 from pathlib import Path
-from h3_app.catalog import UI_DEFAULTS
-from h3_app.settings import preset_settings
+from h3_app.catalog import DEFAULT_MOSS_IMAGE_PRESET, QWEN_IMAGE21_DEFAULTS, UI_DEFAULTS
+from h3_app.settings import DEFAULT_PRESET, preset_settings
 from h3_app.generation.requests import Flux3Request
 from h3_app.drama3.serving.server import ServerSettings
 from h3_prepare import h3_model_keys
-from h3_models import PRELOAD_MODEL_KEYS
+from h3_models import (
+    DEFAULT_BREEZE_TTS2_COMFY_MODEL, DEFAULT_LTX25_MODEL, DEFAULT_MOSS_IMAGE_MODEL,
+    DEFAULT_MOSS_IMAGE_TEXT_ENCODER, DEFAULT_MUSIC3_MODEL, DEFAULT_SEEDVR2_MODEL,
+    DEFAULT_YUE2_MODEL, PRELOAD_MODEL_KEYS,
+)
 from h3_gpu import attention_choices
 runtime = SimpleNamespace(script_dir=Path.cwd(), comfy_dir=Path.cwd()/'h3'/'ComfyUI')
-print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['stage_model_offload'],
+print(json.dumps(dict(
+    default_preset=DEFAULT_PRESET,
+    model_profile=UI_DEFAULTS['model_profile'],
+    postprocess=UI_DEFAULTS['postprocess'],
+    encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['stage_model_offload'],
     preset=preset_settings('Singularity','Turbo').text_encoder,
     preset_offload=preset_settings('Fast','Turbo').stage_model_offload,
     flux=Flux3Request('test').model_choice, drama=ServerSettings.from_environment(runtime).checkpoint,
     drama_prefill=ServerSettings.from_environment(runtime).prefill_cuda_graph,
-    preload=PRELOAD_MODEL_KEYS, prepare=h3_model_keys(), attention=attention_choices())))
+    seedvr2=DEFAULT_SEEDVR2_MODEL, ltx25=DEFAULT_LTX25_MODEL,
+    music3=DEFAULT_MUSIC3_MODEL, yue2=DEFAULT_YUE2_MODEL,
+    moss_preset=DEFAULT_MOSS_IMAGE_PRESET, moss_model=DEFAULT_MOSS_IMAGE_MODEL,
+    moss_text=DEFAULT_MOSS_IMAGE_TEXT_ENCODER, breeze=DEFAULT_BREEZE_TTS2_COMFY_MODEL,
+    qwen_preset=QWEN_IMAGE21_DEFAULTS['preset'], qwen_model=QWEN_IMAGE21_DEFAULTS['model'],
+    preload=PRELOAD_MODEL_KEYS, prepare=h3_model_keys(), attention=attention_choices(),
+)))
 """
         for profile in ("default", "a100", "h100", "h200", "b200", "b300"):
             env = dict(os.environ, H3_GPU_PROFILE=profile)
@@ -140,18 +154,33 @@ print(json.dumps(dict(encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['
                                     capture_output=True, text=True)
             data = json.loads(result.stdout)
             a100 = profile == "a100"
+            b300 = profile == "b300"
             use_int8 = profile in {"a100", "h100", "h200"}
             offload = profile in {"a100", "h100"}
             encoder = "INT8 ConvRot" if use_int8 else "NVFP4 / AWQ"
-            self.assertEqual(data['encoder'], "INT8 ConvRot")
+            self.assertEqual(data['default_preset'], "Quality" if b300 else "Balanced")
+            self.assertEqual(data['model_profile'], "Original" if b300 else "Quality")
+            self.assertEqual(data['postprocess'], "ReCaVSR 4x (BF16)" if b300 else "ReCaVSR 4x")
+            self.assertEqual(data['encoder'], "BF16" if b300 else "INT8 ConvRot")
             self.assertEqual(data['preset'], encoder)
             self.assertEqual(data['offload'], offload)
             self.assertEqual(data['preset_offload'], offload)
             self.assertEqual(data['flux'], "INT8 ConvRot (lower VRAM)" if use_int8 else "NVFP4 (Blackwell)")
             self.assertEqual(data['drama'], "int4" if a100 else "fp8")
             self.assertEqual(data['drama_prefill'], "disabled" if a100 else "breakable")
+            self.assertEqual(data['seedvr2'], "7B NVFP4" if b300 else "7B INT8")
+            self.assertEqual(data['ltx25'], "BF16" if b300 else "INT8 ConvRot")
+            self.assertEqual(data['music3'], "FP16" if b300 else "INT8 ConvRot (lower VRAM)")
+            self.assertEqual(data['yue2'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
+            self.assertEqual(data['moss_preset'], "Balanced" if b300 else "Fast")
+            self.assertEqual(data['moss_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
+            self.assertEqual(data['moss_text'], "BF16" if b300 else "INT8 ConvRot (recommended)")
+            self.assertEqual(data['breeze'], "breeze_tts2_bf16" if b300 else "breeze_tts2_int8_hybrid")
+            self.assertEqual(data['qwen_preset'], "Normal" if b300 else "Fast")
+            self.assertEqual(data['qwen_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
+            expected_te_key = "text_encoder_bf16" if b300 else "text_encoder_int8"
             for keys in (data['preload'], data['prepare']):
-                self.assertIn("text_encoder_int8", keys)
+                self.assertIn(expected_te_key, keys)
                 self.assertNotIn("text_encoder", keys)
             if profile != 'default':
                 self.assertEqual(data['attention'], ["PyTorch", "SLA", "Auto"])

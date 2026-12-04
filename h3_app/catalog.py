@@ -16,6 +16,7 @@ from h3_app.settings import (
     preset_settings,
     preset_vae_settings,
 )
+from h3_gpu import is_b300
 from h3_models import (
     DEFAULT_H3_LATENT_UPSCALER_MODEL,
     DEFAULT_LTX25_MODEL,
@@ -294,28 +295,29 @@ MOSS_IMAGE_PRESETS = {
     "Balanced": ("Off", 25, 3.0, MOSS_IMAGE_SFT_BF16, MOSS_IMAGE_VAE_FULL),
     "Quality": ("Off", 50, 3.0, MOSS_IMAGE_SFT_BF16, MOSS_IMAGE_VAE_FULL),
 }
-DEFAULT_MOSS_IMAGE_PRESET = "Fast"
+DEFAULT_MOSS_IMAGE_PRESET = "Balanced" if is_b300() else "Fast"
+_DEFAULT_QWEN_IMAGE21_PRESET = "Normal" if is_b300() else "Fast"
 
 
 QWEN_IMAGE21_DEFAULTS = {
-    "preset": "Fast",
-    "turbo_variant": QWEN_IMAGE21_PRESETS["Fast"][1],
+    "preset": _DEFAULT_QWEN_IMAGE21_PRESET,
+    "turbo_variant": QWEN_IMAGE21_PRESETS[_DEFAULT_QWEN_IMAGE21_PRESET][1],
     "mode": "Text to image",
-    "model": QWEN_IMAGE21_PRESETS["Fast"][0],
+    "model": QWEN_IMAGE21_PRESETS[_DEFAULT_QWEN_IMAGE21_PRESET][0],
     "text_encoder": DEFAULT_QWEN_IMAGE21_TEXT_ENCODER,
     "width": 1024,
     "height": 1024,
     "reference_resolution": 0,
     "edit_size": QWEN_EDIT_SIZE_MATCH,
     "seed": -1,
-    "steps": QWEN_IMAGE21_PRESETS["Fast"][2],
+    "steps": QWEN_IMAGE21_PRESETS[_DEFAULT_QWEN_IMAGE21_PRESET][2],
     "cfg": 1.0,
     "sampler": "euler",
     "scheduler": QWEN_IMAGE21_DYNAMIC_SCHEDULER,
     "cache_device": "auto",
     "cache_dtype": "default",
     "attention_backend": "pytorch attention",
-    "accelerator": QWEN_IMAGE21_PRESETS["Fast"][3],
+    "accelerator": QWEN_IMAGE21_PRESETS[_DEFAULT_QWEN_IMAGE21_PRESET][3],
 }
 
 
@@ -566,6 +568,7 @@ RECAVSR_OPTIONS = {
     RECAVSR_4X_BF16: 4,
 }
 RECAVSR_BF16_OPTIONS = frozenset({RECAVSR_2X_BF16, RECAVSR_4X_BF16})
+DEFAULT_RECAVSR_OPTION = RECAVSR_4X_BF16 if is_b300() else RECAVSR_4X
 RECAVSR_MAX_OUTPUT_SIDE = 8192
 
 KANDINSKY_VSR_2X = "Kandinsky VSR 2x"
@@ -817,7 +820,7 @@ UI_DEFAULTS = {
     "latent_upscale_refine_steps": 2,
     "latent_upscale_refine_lora": SAME_REFINEMENT_LORA,
     "latent_upscale_method": H3_LATENT_UPSCALE_STANDARD,
-    "postprocess": RECAVSR_4X,
+    "postprocess": DEFAULT_RECAVSR_OPTION,
     "seedvr2_model": DEFAULT_SEEDVR2_MODEL,
     "upscale_force_offload": False,
     "face_refine": False,

@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from h3_gpu import is_b300
+
 
 MODEL_REPO = "lilcheaty/MiniMax-H3-NVFP4"
 ORIGINAL_MODEL_REPO = "Comfy-Org/MiniMax-H3"
@@ -1173,8 +1175,8 @@ def is_baked_turbo_profile(profile: str | None) -> bool:
     )
 
 
-PRELOAD_PROFILES = ("quality",)
-PRELOAD_PROFILE_MODEL_KEYS = ("quality_fl2va",)
+PRELOAD_PROFILES = ("original",) if is_b300() else ("quality",)
+PRELOAD_PROFILE_MODEL_KEYS = ("original_fl2va",) if is_b300() else ("quality_fl2va",)
 PROFILE_MODEL_KEY_SET = frozenset(
     key for keys in PROFILE_MODEL_KEYS.values() for key in keys
 )
@@ -1189,7 +1191,7 @@ SEEDVR2_MODEL_CHOICES = {
     "7B NVFP4": "seedvr2_7b_nvfp4",
     "7B Sharp NVFP4": "seedvr2_7b_sharp_nvfp4",
 }
-DEFAULT_SEEDVR2_MODEL = "7B INT8"
+DEFAULT_SEEDVR2_MODEL = "7B NVFP4" if is_b300() else "7B INT8"
 CQ_IMAGE_MODEL_KEYS = (
     "ltx25_dev_int8",
     "ltx25_distillation_lora",
@@ -1261,13 +1263,13 @@ H3_TEXT_ENCODER_CHOICES = {
     "BF16": "text_encoder_bf16",
     **QWEN35_H3_ENCODERS,
 }
-DEFAULT_H3_TEXT_ENCODER_KEY = "text_encoder_int8"
+DEFAULT_H3_TEXT_ENCODER_KEY = "text_encoder_bf16" if is_b300() else "text_encoder_int8"
 H3_OPTIONAL_TEXT_ENCODER_KEYS = tuple(H3_TEXT_ENCODER_CHOICES.values())
 LTX25_MODEL_CHOICES = {
     "INT8 ConvRot": "ltx25_distilled_int8",
     "BF16": "ltx25_distilled",
 }
-DEFAULT_LTX25_MODEL = "INT8 ConvRot"
+DEFAULT_LTX25_MODEL = "BF16" if is_b300() else "INT8 ConvRot"
 LTX25_SHARED_MODEL_KEYS = (
     "ltx25_text_encoder",
     "ltx25_video_vae",
@@ -1296,14 +1298,14 @@ MUSIC3_MODEL_CHOICES = {
     "INT8 ConvRot (lower VRAM)": "music3_dit_int8",
     "FP16": "music3_dit_fp16",
 }
-DEFAULT_MUSIC3_MODEL = "INT8 ConvRot (lower VRAM)"
+DEFAULT_MUSIC3_MODEL = "FP16" if is_b300() else "INT8 ConvRot (lower VRAM)"
 MUSIC3_SHARED_MODEL_KEYS = ("music3_text_encoder", "music3_vae")
 MUSIC3_MODEL_KEYS = (*MUSIC3_MODEL_CHOICES.values(), *MUSIC3_SHARED_MODEL_KEYS)
 YUE2_MODEL_CHOICES = {
     "INT8 ConvRot (lower VRAM)": "yue2_int8",
     "BF16": "yue2_bf16",
 }
-DEFAULT_YUE2_MODEL = "INT8 ConvRot (lower VRAM)"
+DEFAULT_YUE2_MODEL = "BF16" if is_b300() else "INT8 ConvRot (lower VRAM)"
 YUE2_MODEL_KEYS = tuple(YUE2_MODEL_CHOICES.values())
 QWEN_IMAGE21_MODEL_CHOICES = {
     "INT8 ConvRot (lower VRAM)": "qwen_image21_dit_int8",
@@ -1373,17 +1375,17 @@ MOSS_IMAGE_MODEL_CHOICES = {
     MOSS_IMAGE_SFT_BF16: "moss_image_sft_bf16", MOSS_IMAGE_SFT_INT8: "moss_image_sft_int8",
     "Base BF16": "moss_image_base_bf16", "Base INT8 ConvRot (lower VRAM)": "moss_image_base_int8",
 }
-DEFAULT_MOSS_IMAGE_MODEL = MOSS_IMAGE_SFT_INT8
+DEFAULT_MOSS_IMAGE_MODEL = MOSS_IMAGE_SFT_BF16 if is_b300() else MOSS_IMAGE_SFT_INT8
 MOSS_IMAGE_VAE_FULL = "Full FLUX.2 VAE"
 MOSS_IMAGE_VAE_SMALL = "Small FLUX.2 VAE (faster decode)"
 MOSS_IMAGE_VAE_CHOICES = {MOSS_IMAGE_VAE_FULL: "flux3_vae", MOSS_IMAGE_VAE_SMALL: "moss_image_vae"}
-DEFAULT_MOSS_IMAGE_VAE = MOSS_IMAGE_VAE_SMALL
+DEFAULT_MOSS_IMAGE_VAE = MOSS_IMAGE_VAE_FULL if is_b300() else MOSS_IMAGE_VAE_SMALL
 MOSS_IMAGE_TEXT_ENCODER_CHOICES = {
     "INT8 ConvRot (recommended)": "moss_image_text_int8",
     "W4A8 (lowest VRAM)": "moss_image_text_w4a8",
     "BF16": "moss_image_text_bf16",
 }
-DEFAULT_MOSS_IMAGE_TEXT_ENCODER = "INT8 ConvRot (recommended)"
+DEFAULT_MOSS_IMAGE_TEXT_ENCODER = "BF16" if is_b300() else "INT8 ConvRot (recommended)"
 MOSS_IMAGE_DMD_8STEP = "Lodestones DMD (8-step)"
 MOSS_IMAGE_4STEP_V2 = "akhaliq DMD v2.0 (4-step)"
 # Turbo label -> (LoRA model key, ((max output pixels or None, required steps), ...)).
@@ -1477,7 +1479,7 @@ BREEZE_TTS2_COMFY_LOADER_LABELS = {
     "breeze_tts2_bf16": "bf16 (best quality)",
     "breeze_tts2_int8_convrot": "int8 (smallest, slower)",
 }
-DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_int8_hybrid"
+DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_bf16" if is_b300() else "breeze_tts2_int8_hybrid"
 BREEZE_TTS2_COMFY_MODEL_KEYS = (
     BREEZE_TTS2_COMFY_CODEC_KEY,
     *BREEZE_TTS2_COMFY_MODELS,
@@ -1560,8 +1562,8 @@ SHARED_MODEL_KEYS = tuple(
 )
 PRELOAD_MODEL_KEYS = (
     *PRELOAD_PROFILE_MODEL_KEYS,
-    # Keep provisioning aligned with the UI's initial Balanced preset.
-    "text_encoder_int8",
+    # Keep provisioning aligned with the UI's initial preset.
+    DEFAULT_H3_TEXT_ENCODER_KEY,
     "larry_turbo_lora",
     "h3_latent_upscaler_3d_fp32",
     *SHARED_MODEL_KEYS,
