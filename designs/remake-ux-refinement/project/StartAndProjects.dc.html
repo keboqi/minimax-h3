@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Remake — Start Screen &amp; Projects Gallery</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #4fd1b0; text-decoration: none; }
+    a:hover { color: #7ce6ca; text-decoration: underline; }
+    button, input, textarea, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #4fd1b0; outline-offset: 2px; }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Source Sans 3", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45">
+
+  <!-- Clean Page Container -->
+  <div style="max-width: 1260px; width: 100%; margin: 0 auto; padding: 28px 24px 36px; display: flex; flex-direction: column; gap: 24px">
+
+    <!-- Top Brand & Mode Bar -->
+    <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px">
+      <div style="display: flex; align-items: center; gap: 11px">
+        <div style="width: 36px; height: 36px; border-radius: 10px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
+            <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"></path>
+          </svg>
+        </div>
+        <div>
+          <h1 class="display" style="margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em">Remake</h1>
+          <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}">Edit existing video with Viggle Remake — performance, camera and clean soundtrack carry over.</p>
+        </div>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+        <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 12px; color: {{t.muted}}">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.accent}}"></span>
+          Studio GPU ready · FL2VA
+        </span>
+        <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Resume last project →</a>
+      </div>
+    </header>
+
+    <!-- Hero Import Split: Video Dropzone + Mode Selector -->
+    <section aria-label="Start a new remake" style="display: flex; flex-wrap: wrap; gap: 18px; align-items: stretch">
+
+      <!-- Drop Area -->
+      <div style="flex: 3 1 520px; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 34px 28px; border-radius: 16px; border: 1.5px dashed {{t.dash}}; background: {{t.surface}}; text-align: center">
+        <div style="width: 52px; height: 52px; border-radius: 14px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="5" width="20" height="14" rx="2.5"></rect>
+            <path d="M12 15V9"></path>
+            <path d="M9.5 11.5L12 9l2.5 2.5"></path>
+          </svg>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px; max-width: 480px">
+          <h2 class="display" style="margin: 0; font-size: 25px; font-weight: 700; letter-spacing: -0.02em; text-wrap: balance">Drop the video you want to change</h2>
+          <p style="margin: 0; font-size: 14px; color: {{t.muted}}; text-wrap: pretty">Keep the original motion, camera, and audio. Repaint 1 to 4 frames to direct the new look.</p>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 10px">
+          <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 22px; border-radius: 10px; border: 1px solid {{t.accentSolid}}; background: {{t.accentSolid}}; color: {{t.accentInk}}; font-size: 14px; font-weight: 700">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+            Choose video
+          </a>
+          <a href="ModalsAndWorkshop.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 0 18px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 14px; font-weight: 600">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+            Choose from Media
+          </a>
+        </div>
+
+        <!-- Compact 3-Step Visual Workflow Micro-Bar -->
+        <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 14px; padding-top: 8px; border-top: 1px solid {{t.line}}; width: 100%; font-size: 12px; color: {{t.muted}}">
+          <span style="display: inline-flex; align-items: center; gap: 5px"><span class="mono" style="font-weight: 700; color: {{t.ink}}">1</span> Pick range &amp; extract frame</span>
+          <span aria-hidden="true">·</span>
+          <span style="display: inline-flex; align-items: center; gap: 5px"><span class="mono" style="font-weight: 700; color: {{t.ink}}">2</span> Quick edit or align frame</span>
+          <span aria-hidden="true">·</span>
+          <span style="display: inline-flex; align-items: center; gap: 5px"><span class="mono" style="font-weight: 700; color: {{t.ink}}">3</span> 6-section prompt &amp; render</span>
+        </div>
+
+        <p style="margin: 0; font-size: 12px; color: {{t.muted}}">One render holds <span class="mono" style="color: {{t.text}}">3.75–14.4 s</span>. Longer selections split cleanly into windows on the source's cuts.</p>
+      </div>
+
+      <!-- Mode Selector Column -->
+      <div style="flex: 2 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+        <div style="display: flex; align-items: baseline; justify-content: space-between">
+          <h2 style="margin: 0; font-size: 15.5px; font-weight: 700">What will change?</h2>
+          <span style="font-size: 12px; color: {{t.muted}}">Switchable anytime</span>
+        </div>
+
+        <button type="button" aria-pressed="{{ isSwap }}" onClick="{{ pickSwap }}" style="display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 13px; border: {{ swapBorder }}; background: {{ swapBg }}; text-align: left">
+          <div style="display: flex; align-items: center; justify-content: space-between; width: 100%">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 28px; height: 28px; border-radius: 7px; background: {{t.surface}}; border: 1px solid {{t.line}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+              </span>
+              <strong style="font-size: 15.5px; color: {{t.text}}">Swap</strong>
+            </div>
+            <span class="mono" style="padding: 2px 7px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 10.5px; color: {{t.muted}}">Swap LoRA · 6 steps</span>
+          </div>
+          <span style="font-size: 13px; color: {{t.muted}}">Replace a character or subject. Their exact choreography, facial timing, and lip sync stay locked to the source.</span>
+        </button>
+
+        <button type="button" aria-pressed="{{ isEdit }}" onClick="{{ pickEdit }}" style="display: flex; flex-direction: column; gap: 6px; padding: 16px; border-radius: 13px; border: {{ editBorder }}; background: {{ editBg }}; text-align: left">
+          <div style="display: flex; align-items: center; justify-content: space-between; width: 100%">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <span style="width: 28px; height: 28px; border-radius: 7px; background: {{t.surface}}; border: 1px solid {{t.line}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>
+              </span>
+              <strong style="font-size: 15.5px; color: {{t.text}}">Edit</strong>
+            </div>
+            <span class="mono" style="padding: 2px 7px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 10.5px; color: {{t.muted}}">Edit LoRA · 6 steps</span>
+          </div>
+          <span style="font-size: 13px; color: {{t.muted}}">Change objects, background, weather, lighting, or wardrobe around the existing performance and camera move.</span>
+        </button>
+
+        <div style="margin-top: auto; padding: 10px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.line}}; font-size: 12px; color: {{t.muted}}">
+          Preparing on a CPU-only Workshop node? <a href="ModalsAndWorkshop.dc.html" style="font-weight: 600; color: {{t.ink}}">Save your project</a> after painting frames and reopen it in Studio to render.
+        </div>
+      </div>
+    </section>
+
+    <!-- Projects Gallery Section -->
+    <section aria-label="Saved remake projects" style="display: flex; flex-direction: column; gap: 14px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px">
+        <div>
+          <h2 style="margin: 0; font-size: 16.5px; font-weight: 700">Projects</h2>
+          <p style="margin: 2px 0 0; font-size: 12.5px; color: {{t.muted}}">Each project keeps its own copy of the source clip, keyframes, 6-section prompts, and window takes.</p>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+          <div role="group" aria-label="Filter projects" style="display: inline-flex; gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}}">
+            <button type="button" aria-pressed="{{ fAll }}" onClick="{{ pickAll }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{ fAllBg }}; color: {{ fAllInk }}; font-size: 12px; font-weight: 600">All (4)</button>
+            <button type="button" aria-pressed="{{ fProgress }}" onClick="{{ pickProgress }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{ fProgressBg }}; color: {{ fProgressInk }}; font-size: 12px; font-weight: 600">In progress (2)</button>
+            <button type="button" aria-pressed="{{ fDone }}" onClick="{{ pickDone }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 6px; background: {{ fDoneBg }}; color: {{ fDoneInk }}; font-size: 12px; font-weight: 600">Completed (2)</button>
+          </div>
+          <label style="display: inline-flex; align-items: center">
+            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden">Search projects</span>
+            <input type="text" placeholder="Filter by name…" aria-label="Filter projects" style="width: 180px; min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Cards Grid -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 14px">
+        <sc-for list="{{ visibleProjects }}" as="p" hint-placeholder-count="4">
+          <article style="display: flex; flex-direction: column; border-radius: 13px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden">
+            <a href="Main.dc.html" style="position: relative; display: block; aspect-ratio: 16 / 9; background: {{ p.thumbBg }}; overflow: hidden">
+              <span style="position: absolute; top: 9px; left: 9px; padding: 2px 8px; border-radius: 6px; background: rgba(10, 17, 15, 0.84); color: #ecf3ef; font-size: 11px; font-weight: 700">{{ p.mode }}</span>
+              <span class="mono" style="position: absolute; top: 9px; right: 9px; padding: 2px 7px; border-radius: 6px; background: rgba(10, 17, 15, 0.84); color: #ecf3ef; font-size: 11px">{{ p.duration }}</span>
+              <span style="position: absolute; left: 9px; bottom: 9px; padding: 2px 8px; border-radius: 6px; background: rgba(10, 17, 15, 0.84); color: {{ p.statusOverlayInk }}; font-size: 11px; font-weight: 600">{{ p.statusSummary }}</span>
+            </a>
+
+            <div style="padding: 12px 13px 13px; display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto">
+              <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 6px">
+                <a href="Main.dc.html" style="font-size: 14.5px; font-weight: 700; color: {{t.text}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ p.name }}</a>
+                <span class="mono" style="font-size: 11px; color: {{t.muted}}; flex: none">{{ p.resolution }}</span>
+              </div>
+
+              <!-- Segmented Window-State Bar -->
+              <div aria-hidden="true" style="display: flex; gap: 3px; height: 6px">
+                <sc-for list="{{ p.segs }}" as="seg" hint-placeholder-count="4">
+                  <span style="flex: 1 1 0; border-radius: 3px; background: {{ seg.fill }}; border: {{ seg.border }}"></span>
+                </sc-for>
+              </div>
+
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: {{t.muted}}">
+                <span>{{ p.meta }}</span>
+                <a href="ModalsAndWorkshop.dc.html" style="font-weight: 600; color: {{t.ink}}">Manage</a>
+              </div>
+            </div>
+          </article>
+        </sc-for>
+      </div>
+    </section>
+
+    <!-- Footer License Attribution -->
+    <footer style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid {{t.line}}; font-size: 12px; color: {{t.muted}}">
+      <span>Powered by Viggle Remake, a model derivative of MiniMax H3 under the MiniMax H3 Community License.</span>
+      <span class="mono">Remake · Auto 1080p · Clean 48 kHz Audio</span>
+    </footer>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark","section":"Appearance"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      mode: 'Swap',
+      filter: 'all',
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const t = isLight ? {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#eaf2ee', line: '#d4dfda', dash: '#9cb5aa',
+      text: '#1a2825', muted: '#4a5d57', accent: '#077664', accentSolid: '#077664', accentInk: '#ffffff',
+      soft: '#dff0ea', ink: '#05584b', warn: '#fbf0d8', warnInk: '#6e4500', warnLine: '#b88424',
+      fail: '#fde9e9', failInk: '#941818', failLine: '#cf5454',
+    } : {
+      bg: '#0e1714', surface: '#15211d', raised: '#1c2d27', line: '#2d4139', dash: '#47665a',
+      text: '#ecf3ef', muted: '#9cb5aa', accent: '#4fd1b0', accentSolid: '#22b595', accentInk: '#061c17',
+      soft: '#183830', ink: '#7ce6ca', warn: '#3d2f10', warnInk: '#fce3a1', warnLine: '#c99635',
+      fail: '#42191c', failInk: '#fecaca', failLine: '#d96b6b',
+    };
+
+    const { mode, filter } = this.state;
+
+    const segStyle = (st) => {
+      if (st === 'done') return { fill: t.accentSolid, border: '0' };
+      if (st === 'outdated') return { fill: t.warnLine, border: '0' };
+      if (st === 'failed') return { fill: t.failLine, border: '0' };
+      return { fill: t.raised, border: `1px solid ${t.line}` };
+    };
+
+    const allProjects = [
+      {
+        name: 'neon_alley_dancer.mp4', mode: 'Swap', duration: '26.4 s', resolution: '1920×1088',
+        bucket: 'progress', statusSummary: '2/4 done · 1 outdated', statusOverlayInk: '#fce3a1',
+        meta: '4 windows · edited 12m ago', thumbBg: 'linear-gradient(135deg, #13252d, #243844 55%, #162a29)',
+        segs: ['done', 'outdated', 'pending', 'pending'].map(segStyle),
+      },
+      {
+        name: 'cafe_rain_window.mp4', mode: 'Edit', duration: '18.2 s', resolution: '1280×736',
+        bucket: 'done', statusSummary: 'Combined · saved to Media', statusOverlayInk: '#7ce6ca',
+        meta: '2 windows · spliced full clip', thumbBg: 'linear-gradient(135deg, #1a2926, #2d3832 55%, #1c242b)',
+        segs: ['done', 'done'].map(segStyle),
+      },
+      {
+        name: 'rooftop_parkour_take3.mp4', mode: 'Swap', duration: '31.8 s', resolution: '1920×1088',
+        bucket: 'progress', statusSummary: '3/4 done · 1 queued', statusOverlayInk: '#ecf3ef',
+        meta: '4 windows · edited 2h ago', thumbBg: 'linear-gradient(135deg, #1c2432, #2b293b 55%, #18272b)',
+        segs: ['done', 'done', 'done', 'pending'].map(segStyle),
+      },
+      {
+        name: 'studio_interview_lighting.mp4', mode: 'Edit', duration: '9.4 s', resolution: '1920×1088',
+        bucket: 'done', statusSummary: 'Completed · 1 render', statusOverlayInk: '#7ce6ca',
+        meta: '1 window · saved yesterday', thumbBg: 'linear-gradient(135deg, #272226, #2d2c36 55%, #1b2827)',
+        segs: ['done'].map(segStyle),
+      },
+    ];
+
+    const visibleProjects = filter === 'all' ? allProjects : allProjects.filter((p) => p.bucket === filter);
+
+    return {
+      t,
+      isSwap: mode === 'Swap',
+      isEdit: mode === 'Edit',
+      swapBg: mode === 'Swap' ? t.soft : t.surface,
+      swapBorder: mode === 'Swap' ? `1.5px solid ${t.accent}` : `1px solid ${t.line}`,
+      editBg: mode === 'Edit' ? t.soft : t.surface,
+      editBorder: mode === 'Edit' ? `1.5px solid ${t.accent}` : `1px solid ${t.line}`,
+      pickSwap: () => this.setState({ mode: 'Swap' }),
+      pickEdit: () => this.setState({ mode: 'Edit' }),
+
+      fAll: filter === 'all',
+      fProgress: filter === 'progress',
+      fDone: filter === 'done',
+      fAllBg: filter === 'all' ? t.soft : 'transparent',
+      fAllInk: filter === 'all' ? t.ink : t.muted,
+      fProgressBg: filter === 'progress' ? t.soft : 'transparent',
+      fProgressInk: filter === 'progress' ? t.ink : t.muted,
+      fDoneBg: filter === 'done' ? t.soft : 'transparent',
+      fDoneInk: filter === 'done' ? t.ink : t.muted,
+      pickAll: () => this.setState({ filter: 'all' }),
+      pickProgress: () => this.setState({ filter: 'progress' }),
+      pickDone: () => this.setState({ filter: 'done' }),
+
+      visibleProjects,
+    };
+  }
+}
+</script>
+</body>
+</html>

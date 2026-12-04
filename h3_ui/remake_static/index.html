@@ -8,61 +8,126 @@
 </head>
 <body>
 <div id="start" class="start" hidden>
-  <section class="drop" id="drop" aria-label="New remake">
-    <h1>Drop the video you want to change</h1>
-    <p class="muted">Its performance, camera and soundtrack carry over. A frame you repaint decides the new look.</p>
-    <div class="row start-actions">
-      <button type="button" class="btn primary big" id="choose-video">Choose video</button>
-      <button type="button" class="btn big" id="choose-video-library" hidden>Choose from Media</button>
+  <header class="start-header">
+    <div class="brand-lockup">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
+          <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"></path>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">Remake</div>
+        <p class="small muted">Edit existing video with Viggle Remake — performance, camera and soundtrack carry over.</p>
+      </div>
     </div>
-    <p class="small muted" id="upload-status" role="status"></p>
-    <p class="small muted">One render holds 3.75 to 14.4 s. Longer selections split into windows on the source's cuts.</p>
-  </section>
-  <section class="start-mode" aria-label="What will change">
-    <h2>What will change?</h2>
-    <div class="mode-cards" id="start-mode"></div>
-    <p class="small muted">You can switch later. Each has its own LoRA and six-step schedule.</p>
-  </section>
+  </header>
+
+  <div class="start-hero">
+    <section class="drop" id="drop" aria-label="New remake">
+      <div class="drop-icon" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="5" width="20" height="14" rx="2.5"></rect>
+          <path d="M12 15V9"></path>
+          <path d="M9.5 11.5L12 9l2.5 2.5"></path>
+        </svg>
+      </div>
+      <h1>Drop the video you want to change</h1>
+      <p class="muted">Its performance, camera and soundtrack carry over. A frame you repaint decides the new look.</p>
+      <div class="row start-actions">
+        <button type="button" class="btn primary big" id="choose-video">Choose video</button>
+        <button type="button" class="btn big" id="choose-video-library" hidden>Choose from Media</button>
+      </div>
+      <p class="small muted" id="upload-status" role="status"></p>
+      <div class="start-steps" aria-hidden="true">
+        <span><b class="mono">1</b> Pick range &amp; extract frame</span>
+        <span>·</span>
+        <span><b class="mono">2</b> Repaint &amp; align frame</span>
+        <span>·</span>
+        <span><b class="mono">3</b> 6-section prompt &amp; render</span>
+      </div>
+      <p class="small muted">One render holds <span class="mono">3.75–14.4 s</span>. Longer selections split into windows on the source's cuts.</p>
+    </section>
+
+    <section class="start-mode" aria-label="What will change">
+      <div class="row between">
+        <h2>What will change?</h2>
+        <span class="small muted">Switchable anytime</span>
+      </div>
+      <div class="mode-cards" id="start-mode"></div>
+      <p class="small muted start-mode-note">Each mode has its own LoRA and six-step Euler schedule. You can switch anytime in the editor.</p>
+    </section>
+  </div>
+
   <section class="projects" aria-label="Projects">
-    <div class="row between"><h2>Projects</h2><span class="small muted">Each keeps its own copy of the source, frames, prompts and takes</span></div>
+    <div class="projects-head">
+      <div>
+        <h2>Projects</h2>
+        <span class="small muted">Each keeps its own copy of the source, frames, prompts and takes</span>
+      </div>
+      <div class="projects-controls" id="projects-controls" hidden>
+        <div class="seg" role="group" aria-label="Filter projects" id="project-filter"></div>
+        <input id="project-search" class="field tight project-search" type="search" placeholder="Filter projects…" aria-label="Filter projects">
+      </div>
+    </div>
     <p class="small muted" id="no-projects">A selection long enough for windows saves itself here, with its own copy of the source.</p>
     <div id="start-projects"></div>
   </section>
 </div>
 
 <div id="editor" class="editor" hidden>
-  <p id="workshop-note" class="notice" hidden>Edit frames here with GPT Image and save the project. Reopen it in Studio to render the video.</p>
+  <p id="workshop-note" class="notice workshop-banner" hidden><span class="workshop-pill mono">WORKSHOP · CPU</span><span>Edit frames here with GPT Image and save the project. Reopen it in Studio to render the video.</span></p>
+
   <section class="bar" aria-label="Remake project">
-    <div class="project-menu">
-      <button type="button" class="btn project-button" id="project-button" aria-expanded="false"></button>
-      <div class="menu" id="menu" hidden></div>
+    <div class="bar-zone bar-left">
+      <div class="brand-mark brand-mark-sm" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
+          <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"></path>
+        </svg>
+      </div>
+      <div class="project-menu">
+        <button type="button" class="btn project-button" id="project-button" aria-expanded="false"></button>
+        <div class="menu" id="menu" hidden></div>
+      </div>
     </div>
-    <div class="seg" role="group" aria-label="Remake type" id="mode"></div>
-    <label class="inline" title="Auto matches the source's shape and size, up to 1080p, whatever the MiniMax H3 settings. Pick a short edge to save memory."><span class="small muted">Size</span><select id="short-edge" class="field tight" aria-label="Short edge"></select></label>
+
+    <div class="bar-zone bar-center">
+      <div class="seg" role="group" aria-label="Remake type" id="mode"></div>
+      <label class="inline bar-size" title="Auto matches the source's shape and size, up to 1080p, whatever the MiniMax H3 settings. Pick a short edge to save memory."><span class="small muted">Size</span><select id="short-edge" class="field tight" aria-label="Short edge"></select></label>
+    </div>
+
     <div class="action">
       <div class="readiness">
         <div class="steps" id="steps"></div>
         <p class="small muted" role="status" id="readiness"></p>
       </div>
-      <span class="small muted" id="save-state" role="status" hidden></span>
-      <button type="button" class="btn" id="save-project">Save project</button>
-      <button type="button" class="btn" id="stop" hidden>Interrupt</button>
-      <div class="primary-wrap">
-        <button type="button" class="btn primary big" id="primary"></button>
-        <span class="small muted" id="primary-detail"></span>
+      <div class="action-buttons">
+        <span class="save-indicator small muted" id="save-state" role="status" hidden></span>
+        <button type="button" class="btn" id="save-project">Save project</button>
+        <button type="button" class="btn danger" id="stop" hidden>Interrupt</button>
+        <div class="primary-wrap">
+          <button type="button" class="btn primary big" id="primary"></button>
+          <span class="small muted mono" id="primary-detail"></span>
+        </div>
       </div>
     </div>
   </section>
-  <p class="status" id="run-status" role="status" aria-label="Generation progress" hidden></p>
-  <div class="run-bar" id="run-bar" aria-hidden="true" hidden></div>
+
+  <div class="run-panel" id="run-panel">
+    <p class="status" id="run-status" role="status" aria-label="Generation progress" hidden></p>
+    <div class="run-bar" id="run-bar" aria-hidden="true" hidden></div>
+  </div>
 
   <div class="workarea">
     <div class="main">
-      <section class="panel" id="viewer" aria-label="Viewer">
+      <section class="panel viewer-panel" id="viewer" aria-label="Viewer">
         <div class="head">
           <div class="seg" role="group" aria-label="Viewer" id="tabs"></div>
-          <span class="small muted mono" id="viewer-line"></span>
-          <button type="button" class="btn" id="viewer-fullscreen" hidden>Fullscreen</button>
+          <div class="viewer-meta">
+            <span class="small muted mono" id="viewer-line"></span>
+            <button type="button" class="btn compact" id="viewer-fullscreen" hidden>Fullscreen</button>
+          </div>
         </div>
         <div class="stage" id="stage">
           <video id="source-video" playsinline preload="metadata"></video>
@@ -71,7 +136,7 @@
           <img id="align-image" alt="Comparison with the source frame" hidden>
           <img id="align-live-source" alt="Source frame for blend comparison" hidden>
           <img id="align-live-edited" alt="Edited frame for blend comparison" hidden>
-          <div class="crop-guide" id="crop-guide" aria-hidden="true" hidden><span class="crop-label" id="crop-label"></span></div>
+          <div class="crop-guide" id="crop-guide" aria-hidden="true" hidden><span class="crop-label mono" id="crop-label"></span></div>
           <div class="stage-empty" id="stage-empty" hidden><strong>Nothing rendered here yet</strong><span id="empty-line"></span></div>
           <div id="wipe-parts" hidden>
             <div class="wipe-line" id="wipe-line"><span class="wipe-handle" aria-hidden="true">‹ ›</span></div>
@@ -79,57 +144,77 @@
             <input class="overlay" id="wipe" type="range" min="0" max="100" value="50" aria-label="Compare divider">
           </div>
         </div>
-        <div class="row line" id="align-bar" hidden>
-          <div class="seg" role="group" aria-label="Comparison view" id="align-views"></div>
-          <label class="inline" id="align-opacity-wrap" hidden><span class="small muted">Blend</span><input id="align-opacity" type="range" min="0" max="100" value="50" aria-label="Edited frame opacity"></label>
-          <button type="button" class="btn compact" id="align-blink" hidden>A / B</button>
-          <p class="grow small" id="align-note"></p>
-          <button type="button" class="btn primary" id="align-apply" hidden>Align to source</button>
+        <div class="align-bar" id="align-bar" hidden>
+          <div class="row between align-controls">
+            <div class="row tightrow">
+              <div class="seg" role="group" aria-label="Comparison view" id="align-views"></div>
+              <label class="inline align-blend" id="align-opacity-wrap" hidden><span class="small muted">Blend</span><input id="align-opacity" type="range" min="0" max="100" value="50" aria-label="Edited frame opacity"><span class="mono small muted" id="align-opacity-val">50%</span></label>
+              <button type="button" class="btn compact" id="align-blink" hidden>A / B</button>
+            </div>
+            <div class="row tightrow">
+              <button type="button" class="btn primary" id="align-apply" hidden>Align to source</button>
+              <button type="button" class="btn compact quiet" id="align-close">Close alignment</button>
+            </div>
+          </div>
+          <p class="small align-note" id="align-note"></p>
         </div>
-        <div class="row line" id="transport">
-          <button type="button" class="btn icon" id="play" aria-label="Play" title="Play / Pause (Space)">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><path d="M3 1.5v11l9-5.5z"/></svg>
-          </button>
-          <button type="button" class="btn icon" id="back" aria-label="Back one frame" title="Back one frame (←)">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 2.5L4.5 7 9 11.5"/></svg>
-          </button>
-          <button type="button" class="btn icon" id="next" aria-label="Forward one frame" title="Forward one frame (→)">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 2.5L9.5 7 5 11.5"/></svg>
-          </button>
-          <button type="button" class="btn icon" id="mute" aria-label="Mute" title="Mute / Unmute (M)"></button>
-          <span class="mono small" id="timecode"></span>
-          <span class="small muted" id="audio-note"></span>
-          <button type="button" class="btn compact" id="extract-audio" title="Extract the selected audio track as WAV for Audio Studio / Dubbing" hidden>Extract audio</button>
-          <span class="grow"></span>
-          <span class="small muted" id="extract-hint"></span>
-          <button type="button" class="btn primary" id="extract" title="Extract frame at playhead (E)">Extract frame</button>
+        <div class="row line transport" id="transport">
+          <div class="row tightrow transport-group">
+            <button type="button" class="btn icon" id="play" aria-label="Play" title="Play / Pause (Space)">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><path d="M3 1.5v11l9-5.5z"/></svg>
+            </button>
+            <button type="button" class="btn icon" id="back" aria-label="Back one frame" title="Back one frame (←)">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 2.5L4.5 7 9 11.5"/></svg>
+            </button>
+            <button type="button" class="btn icon" id="next" aria-label="Forward one frame" title="Forward one frame (→)">
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 2.5L9.5 7 5 11.5"/></svg>
+            </button>
+            <button type="button" class="btn icon" id="mute" aria-label="Mute" title="Mute / Unmute (M)"></button>
+            <span class="mono small timecode-pill" id="timecode"></span>
+          </div>
+          <div class="row tightrow transport-audio">
+            <span class="small muted audio-pill" id="audio-note"></span>
+            <button type="button" class="btn compact" id="extract-audio" title="Extract the selected audio track as WAV for Audio Studio / Dubbing" hidden>Extract audio</button>
+          </div>
+          <div class="row tightrow transport-extract">
+            <span class="small muted mono" id="extract-hint"></span>
+            <button type="button" class="btn extract-btn" id="extract" title="Extract frame at playhead (E)">Extract frame</button>
+          </div>
         </div>
       </section>
 
       <section class="panel timeline" aria-label="Timeline">
-        <div class="row">
+        <div class="row timeline-range-row">
           <div class="row grow selection">
             <span class="inline tightrow">
               <label class="inline"><span class="small muted">Start</span><input id="start-time" class="field tight mono num" type="number" min="0" step="0.5" aria-label="Start (s)"></label>
               <button type="button" class="btn mini mono" id="set-start" title="Set start to playhead ([)" aria-label="Set start to playhead">[</button>
             </span>
+            <div class="overview" id="overview" title="Drag to move or resize selection"><div id="band"><span class="handle left" data-edge="start"></span><span class="handle right" data-edge="end"></span></div></div>
             <span class="inline tightrow">
               <label class="inline"><span class="small muted">End</span><input id="end-time" class="field tight mono num" type="number" min="0" step="0.5" aria-label="End (s)"></label>
               <button type="button" class="btn mini mono" id="set-end" title="Set end to playhead (])" aria-label="Set end to playhead">]</button>
             </span>
-            <div class="overview" id="overview" title="Drag to move or resize selection"><div id="band"><span class="handle left" data-edge="start"></span><span class="handle right" data-edge="end"></span></div></div>
             <span class="small muted mono" id="source-length"></span>
             <button type="button" class="btn compact" id="select-full" title="Select the entire source video">Full</button>
           </div>
-          <label class="inline check" id="keep-rest-wrap" title="Remake only the selected timespan and splice it back into the untouched parts of the source video."><input type="checkbox" id="keep-rest">Reuse rest of video</label>
-          <div class="row" id="window-options" hidden>
-            <label class="inline check" title="Gives each window a frame from the render before it and writes its prompt from your edit request."><input type="checkbox" id="smart">Smart continue</label>
-            <label class="inline check" title="Turn off to reuse window 1's prompt, which often works for a single scene. A prompt you typed for a window stays."><input type="checkbox" id="auto-prompts">Prompt per window</label>
-          </div>
-          <label class="inline" title="The longest clip your GPU renders in one go. Lower it if long clips run out of memory."><span class="small muted">Longest window</span><select id="max-window" class="field tight" aria-label="Longest window"></select></label>
+          <label class="inline check toggle-pill" id="keep-rest-wrap" title="Remake only the selected timespan and splice it back into the untouched parts of the source video."><input type="checkbox" id="keep-rest">Reuse rest of video</label>
         </div>
-        <p class="small muted" id="summary"></p>
-        <p class="small muted" id="reuse-summary" hidden></p>
+
+        <div class="timeline-policy-bar">
+          <div class="row tightrow policy-controls">
+            <label class="inline" title="The longest clip your GPU renders in one go. Lower it if long clips run out of memory."><span class="small muted">Longest window</span><select id="max-window" class="field tight" aria-label="Longest window"></select></label>
+            <div class="row tightrow" id="window-options" hidden>
+              <label class="inline check" title="Gives each window a frame from the render before it and writes its prompt from your edit request."><input type="checkbox" id="smart">Smart continue</label>
+              <label class="inline check" title="Turn off to reuse window 1's prompt, which often works for a single scene. A prompt you typed for a window stays."><input type="checkbox" id="auto-prompts">Prompt per window</label>
+            </div>
+          </div>
+          <div class="policy-summary">
+            <p class="small muted" id="summary"></p>
+            <p class="small muted mono" id="reuse-summary" hidden></p>
+          </div>
+        </div>
+
         <div class="tracks-scroll">
           <div class="tracks" id="tracks">
             <div class="ruler" id="ruler" aria-hidden="true"></div>
@@ -143,6 +228,7 @@
             <div class="playhead" id="playhead"></div>
           </div>
         </div>
+
         <div class="legend small muted" id="legend" hidden>
           <span><i class="key done"></i>Done</span>
           <span><i class="key changed"></i>Changed</span>
@@ -151,27 +237,30 @@
           <span><i class="key failed"></i>Failed</span>
           <span><i class="key held"></i>Held from the render before</span>
         </div>
-        <div class="row line" id="final" hidden>
+
+        <div class="row line final-bar" id="final" hidden>
           <strong class="small">Final video</strong>
           <span class="grow small muted" id="final-line"></span>
           <button type="button" class="btn" id="split" hidden>Split into windows</button>
-          <button type="button" class="btn" id="combine">Combine final video</button>
+          <button type="button" class="btn primary" id="combine">Combine final video</button>
         </div>
       </section>
     </div>
 
-    <aside class="panel inspector" id="inspector">
-      <div class="block">
+    <aside class="panel inspector" id="inspector" data-mobile-tab="frames">
+      <div class="block scope-block">
         <div class="row scope">
-          <button type="button" class="btn icon" id="prev-window" aria-label="Previous window" title="Previous window" hidden>
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 2.5L4.5 7 9 11.5"/></svg>
-          </button>
-          <h2 id="scope-title"></h2>
-          <button type="button" class="btn icon" id="next-window" aria-label="Next window" title="Next window" hidden>
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 2.5L9.5 7 5 11.5"/></svg>
-          </button>
+          <div class="scope-nav">
+            <button type="button" class="btn icon" id="prev-window" aria-label="Previous window" title="Previous window" hidden>
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 2.5L4.5 7 9 11.5"/></svg>
+            </button>
+            <h2 id="scope-title"></h2>
+            <button type="button" class="btn icon" id="next-window" aria-label="Next window" title="Next window" hidden>
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M5 2.5L9.5 7 5 11.5"/></svg>
+            </button>
+          </div>
+          <button type="button" class="btn compact" id="regenerate" hidden>Regenerate this window</button>
           <span class="small muted mono grow" id="scope-time"></span>
-          <button type="button" class="btn" id="regenerate" hidden>Regenerate this window</button>
         </div>
         <div class="row tightrow window-takes" id="window-takes" hidden></div>
         <div class="notice" id="notice-wrap" hidden>
@@ -179,26 +268,39 @@
           <button type="button" class="btn compact" id="regenerate-chain" hidden>Regenerate continuing chain</button>
         </div>
       </div>
-      <section class="block" aria-label="Reference frames">
+
+      <div class="mobile-inspector-tabs" role="tablist" aria-label="Inspector sections">
+        <button type="button" role="tab" class="mobile-tab" data-tab="frames" aria-selected="true">Frames</button>
+        <button type="button" role="tab" class="mobile-tab" data-tab="prompt" aria-selected="false">Prompt</button>
+      </div>
+
+      <section class="block frames-block" aria-label="Reference frames">
         <div class="row between">
-          <h3>Reference frames <span class="small muted" id="pic-count"></span></h3>
+          <h3>Reference frames <span class="small muted mono" id="pic-count"></span></h3>
           <label class="inline check" title="Holds each picture at its frame for the first four steps. Remake needs all pictures pinned or none."><input type="checkbox" id="pinned">Pin to frames</label>
         </div>
-        <div class="row tightrow">
+        <div class="row tightrow edit-model-row">
           <label class="inline" title="Choose a frame editor. GPT Image uses the API without a GPU."><span class="small muted">Edit with</span><select id="edit-model" class="field tight" aria-label="Edit with"></select></label>
           <span class="small muted" id="quick-edit-note" hidden></span>
         </div>
         <div class="pictures" id="pictures"></div>
       </section>
-      <section class="block last" aria-label="Prompt">
-        <h3>Prompt</h3>
+
+      <section class="block last prompt-block" aria-label="Prompt">
+        <div class="row between">
+          <h3>Prompt</h3>
+          <div class="row tightrow">
+            <span class="chip" id="origin"></span>
+            <span class="chip" id="sections"></span>
+          </div>
+        </div>
         <label class="stack"><span class="small muted" id="request-label">Edit request</span>
           <textarea id="request" class="field" rows="2" aria-label="Edit request" placeholder="Turn the dancer into a chrome robot. Keep the choreography."></textarea></label>
         <div class="row">
           <button type="button" class="btn" id="rewrite">Rewrite / enhance</button>
           <span class="small muted grow" id="writer-line"></span>
         </div>
-        <details>
+        <details class="writer-details">
           <summary>Writer service &amp; keys</summary>
           <div class="stack gap">
             <label class="stack"><span class="small muted">Service</span><select id="writer-backend" class="field"><option>Gemini</option><option value="OpenAI compatible">OpenAI-compatible</option></select></label>
@@ -209,44 +311,46 @@
           </div>
         </details>
         <div class="suggestion" id="suggestion-box" hidden>
-          <strong class="small">Suggested prompt</strong>
+          <div class="row between">
+            <strong class="small">Suggested prompt</strong>
+            <button type="button" class="btn quiet compact" id="keep">Keep original</button>
+          </div>
           <pre class="mono" id="suggestion"></pre>
           <div class="row tightrow suggestion-sections" id="suggestion-sections" hidden></div>
           <div class="row">
             <button type="button" class="btn primary" id="accept">Accept suggested prompt</button>
-            <button type="button" class="btn" id="keep">Keep original</button>
           </div>
         </div>
         <ol class="outline" id="outline" aria-label="Prompt sections"></ol>
         <label class="stack">
-          <span class="row tightrow"><span class="small muted grow" id="prompt-label">Remake prompt</span><span class="chip" id="origin"></span><span class="chip" id="sections"></span></span>
+          <span class="small muted" id="prompt-label">Remake prompt</span>
           <textarea id="prompt" class="field mono prompt" rows="9" aria-label="Remake prompt" placeholder="subject_definitions:&#10;…&#10;&#10;summary:&#10;…"></textarea>
         </label>
         <div class="row tightrow">
-          <button type="button" class="btn quiet" id="insert-template">Insert 6-section template</button>
-          <button type="button" class="btn quiet" id="undo" hidden>Undo accepted prompt</button>
+          <button type="button" class="btn quiet compact" id="insert-template">Insert 6-section template</button>
+          <button type="button" class="btn quiet compact" id="undo" hidden>Undo accepted prompt</button>
         </div>
       </section>
     </aside>
   </div>
 
   <section class="panel next-run" aria-label="Next run">
-    <div class="row">
+    <div class="row next-run-head">
       <strong class="small">Next run</strong>
       <span class="chips" id="next-output"></span>
       <span class="small muted" id="next-context"></span>
     </div>
     <div id="next-notes"></div>
-    <details>
+    <details class="h3-inheritance">
       <summary>What follows MiniMax H3</summary>
       <div class="map">
-        <div><div class="small muted strong">Follows MiniMax H3</div>Base model, text encoder, video encoder and decoder, seed, attention, memory, acceleration; latent upscale and finishing with a chosen short edge</div>
-        <div><div class="small muted strong">Set by Remake</div>Swap or Edit LoRA, six-step Euler schedule, size, window length, reference conditioning, pins, clean source audio</div>
-        <div><div class="small muted strong">Not used here</div>Turbo LoRAs, steps and scheduler, Semantic Bridge, refinement LoRA choice, Variations</div>
+        <div class="map-card"><div class="small strong map-title map-title-accent">Follows MiniMax H3</div><div class="muted">Base model, text encoder, video encoder and decoder, seed, attention, memory, acceleration; latent upscale and finishing with a chosen short edge</div></div>
+        <div class="map-card"><div class="small strong map-title">Set by Remake</div><div class="muted">Swap or Edit LoRA, six-step Euler schedule, size, window length, reference conditioning, pins, clean source audio</div></div>
+        <div class="map-card"><div class="small strong map-title">Not used here</div><div class="muted">Turbo LoRAs, steps and scheduler, Semantic Bridge, refinement LoRA choice, Variations</div></div>
       </div>
-      <div class="row between">
+      <div class="row between h3-footer">
         <span class="small muted">Powered by <a href="https://huggingface.co/Viggle/Viggle-Remake" target="_blank" rel="noopener">Viggle Remake</a>, a model derivative of MiniMax H3 under the MiniMax H3 Community License.</span>
-        <button type="button" class="btn" id="open-settings">Open MiniMax H3 settings</button>
+        <button type="button" class="btn compact" id="open-settings">Open MiniMax H3 settings</button>
       </div>
     </details>
   </section>

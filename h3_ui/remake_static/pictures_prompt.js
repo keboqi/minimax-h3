@@ -123,6 +123,9 @@ export function createPicturesAndPromptUI(ctx) {
           {disabled: Boolean(state.quick), title: quickTitle}));
 
     const img = h("img", {src: fileUrl(slot.path), alt: `Picture ${index + 1}`});
+    const pinBadge = state.pinned && slot.pin !== null && slot.pin !== undefined
+      ? h("span", {className: "pin-badge mono", "aria-hidden": "true"}, `F${slot.pin}`)
+      : null;
     const badge = slot.before ? h("span", {className: "peek-badge"}, "Hold: before") : null;
     const thumbWrap = h("div", {
       className: "thumb-wrap",
@@ -150,9 +153,10 @@ export function createPicturesAndPromptUI(ctx) {
           if (badge) badge.textContent = "Hold: before";
         }
       },
-    }, img, badge);
+    }, img, pinBadge, badge);
 
-    const card = h("div", {className: `pic${state.view === "align" && state.alignSlot === index ? " on" : ""}`},
+    const cardClass = `pic${state.view === "align" && state.alignSlot === index ? " on" : ""}${slot.untouched ? " unedited-card" : ""}`;
+    const card = h("div", {className: cardClass},
       thumbWrap,
       h("div", {className: "body"},
         h("div", {className: "row tightrow"},
@@ -168,7 +172,9 @@ export function createPicturesAndPromptUI(ctx) {
             : null,
           button(svg(CROSS), () => removeSlotCompacted(index), "btn quiet mini", {"aria-label": `Remove picture ${index + 1}`})),
         quickRow,
-        editing ? h("p", {className: "small muted", id: "quick-status", role: "status"}, state.quick.status) : null,
+        editing ? h("div", {className: "stack"},
+          h("p", {className: "small muted", id: "quick-status", role: "status"}, state.quick.status),
+          h("span", {className: "quick-progress", "aria-hidden": "true"}, h("i"))) : null,
         h("div", {className: "row tightrow"}, pinField,
           slot.before ? button("Undo edit", () => replacePicture(index, slot.before.path, {before: false, untouched: slot.before.untouched}), "btn compact")
             : null,
@@ -196,7 +202,7 @@ export function createPicturesAndPromptUI(ctx) {
     const open = openWindow();
     const previous = windows()[state.index - 1];
     const ready = Boolean(open.carried);
-    return h("div", {className: "pic"},
+    return h("div", {className: "pic carried-card"},
       ready ? h("img", {src: fileUrl(open.carried), alt: "Last frame of the render before this window"}) : h("div", {className: "wait"}),
       h("div", {className: "body"},
         h("strong", {className: "small"}, `Carried from window ${state.index}`),

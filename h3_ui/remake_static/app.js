@@ -21,7 +21,7 @@ import {
     keepRest: false, outputSpliced: false, renderFrames: null,
     slots: [null, null, null, null], useCarried: true, suggestion: "", previous: null, view: "source", wipe: 50,
     alignSlot: null, alignView: "Overlay", alignOpacity: 50, alignBlink: false, check: null, run: null, runSeen: -1, output: null, playing: false,
-    muted: false, saveLabel: "All changes saved",
+    muted: false, saveLabel: "All changes saved", projectFilter: "all", projectQuery: "", mobileTab: "frames",
     menu: false, renaming: null, confirming: null, confirmingClear: null, target: null, settings: null, quick: null,
   };
   const prefs = loadPrefs();
@@ -115,6 +115,7 @@ import {
     if (node) {
       node.textContent = label;
       node.hidden = !state.project;
+      node.dataset.state = label.startsWith("Saving") ? "saving" : label.startsWith("Couldn") ? "error" : "saved";
     }
   };
 
@@ -533,7 +534,9 @@ import {
             $("upload-status").textContent = "";
           }
         }),
-      }, h("img", {src: item.thumb, alt: ""}), h("span", {className: "lib-caption"}, item.caption || ""))));
+      }, h("img", {src: item.thumb, alt: ""}),
+         idx === 0 && !query ? h("span", {className: "lib-newest"}, "Newest") : null,
+         h("span", {className: "lib-caption"}, item.caption || ""))));
     };
     dialog.replaceChildren(
       h("div", {className: "row between"}, h("h2", {}, "Choose video from Media"), button("Close", () => dialog.close(), "btn quiet")),
@@ -572,7 +575,9 @@ import {
           if (slot !== null && state.slots[slot]) replacePicture(slot, path);
           else addPicture(path);
         }),
-      }, h("img", {src: item.thumb, alt: ""}))));
+      }, h("img", {src: item.thumb, alt: ""}),
+         idx === 0 && !query ? h("span", {className: "lib-newest"}, "Newest") : null,
+         item.caption ? h("span", {className: "lib-caption"}, item.caption) : null)));
     };
     dialog.replaceChildren(
       h("div", {className: "row between"}, h("h2", {}, "Choose from Media"), button("Close", () => dialog.close(), "btn quiet")),
@@ -743,23 +748,66 @@ import {
 
   const bold = (text) => String(text).split("**").map((part, index) => (index % 2 ? h("strong", {}, part) : part));
 
-  const projectRow = (row, onclick) => h("button", {type: "button", className: "project-row", onclick},
-    h("span", {className: "thumb"}, row.thumb ? h("img", {src: fileUrl(row.thumb), alt: ""}) : null),
-    h("span", {className: "about"},
-      h("strong", {}, row.name),
-      row.states?.length ? h("span", {className: "states", "aria-hidden": "true"},
-        row.states.map((value) => h("i", {className: value}))) : null,
-      h("span", {className: "small muted"}, row.meta)));
+  const projectDone = (row) => Boolean(row.states?.length) && row.states.every((value) => value === "done");
+  const projectBadge = (row) => {
+    if (!row.states?.length) return "";
+    const done = row.states.filter((value) => value === "done").length;
+    if (done === row.states.length) return "Completed";
+    const outdated = row.states.filter((value) => value === "outdated").length;
+    return outdated ? `${done}/${row.states.length} done · ${outdated} outdated` : `${done}/${row.states.length} done`;
+  };
+  const projectRow = (row, onclick) => {
+    const badge = projectBadge(row);
+    return h("button", {type: "button", className: "project-row", onclick},
+      h("span", {className: "thumb"},
+        row.thumb ? h("img", {src: fileUrl(row.thumb), alt: ""}) : null,
+        badge ? h("span", {className: "thumb-badge", "aria-hidden": "true"}, badge) : null),
+      h("span", {className: "about"},
+        h("strong", {}, row.name),
+        row.states?.length ? h("span", {className: "states", "aria-hidden": "true"},
+          row.states.map((value) => h("i", {className: value}))) : null,
+        h("span", {className: "small muted"}, row.meta)));
+  };
 
-  const MODES = [["Swap", "Replace a character or subject. Their moves and lip sync stay."],
-                 ["Edit", "Change objects, background, weather or light around the action."]];
+  const SWAP_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+  const EDIT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const MODES = [["Swap", "Replace a character or subject. Their moves and lip sync stay.", "Swap LoRA · 6 steps", SWAP_SVG],
+                 ["Edit", "Change objects, background, weather or light around the action.", "Edit LoRA · 6 steps", EDIT_SVG]];
   const renderStart = () => {
-    $("no-projects").hidden = state.boot.projects.length > 0;
-    $("start-projects").replaceChildren(...state.boot.projects.map((row) => projectRow(row, () => openProject(row.key))));
-    $("start-mode").replaceChildren(...MODES.map(([mode, line]) => h("button", {
+    const allProjects = state.boot.projects || [];
+    $("no-projects").hidden = allProjects.length > 0;
+    const controls = $("projects-controls");
+    if (controls) controls.hidden = allProjects.length === 0;
+    const doneCount = allProjects.filter(projectDone).length;
+    const progressCount = allProjects.length - doneCount;
+    const filterEl = $("project-filter");
+    if (filterEl) {
+      filterEl.replaceChildren(...pressed([
+        ["all", `All (${allProjects.length})`],
+        ["progress", `In progress (${progressCount})`],
+        ["done", `Completed (${doneCount})`],
+      ], state.projectFilter, (value) => { state.projectFilter = value; renderStart(); }));
+    }
+    const q = state.projectQuery.trim().toLowerCase();
+    const filtered = allProjects.filter((row) => {
+      if (state.projectFilter === "done" && !projectDone(row)) return false;
+      if (state.projectFilter === "progress" && projectDone(row)) return false;
+      if (q && !String(row.name || "").toLowerCase().includes(q) && !String(row.meta || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+    $("start-projects").replaceChildren(...(filtered.length
+      ? filtered.map((row) => projectRow(row, () => openProject(row.key)))
+      : allProjects.length
+        ? [h("p", {className: "small muted"}, "No projects match that filter.")]
+        : []));
+    $("start-mode").replaceChildren(...MODES.map(([mode, line, badge, icon]) => h("button", {
       type: "button", className: "mode-card", "aria-pressed": String(state.mode === mode),
       onclick: () => { state.mode = mode; savePrefs(); renderStart(); },
-    }, h("strong", {}, mode), h("span", {className: "small muted"}, line))));
+    },
+    h("span", {className: "mode-card-head"},
+      h("span", {className: "mode-card-title"}, h("span", {className: "mode-card-icon"}, svg(icon)), h("strong", {}, mode)),
+      h("span", {className: "mode-card-pill mono"}, badge)),
+    h("span", {className: "small muted"}, line))));
   };
 
   const renderMenu = () => {
@@ -786,7 +834,7 @@ import {
       return h("div", {className: open ? "menu-row on" : "menu-row"},
         h("div", {className: "grow"}, name, h("div", {className: "small muted"}, row.meta)),
         confirming
-          ? h("div", {className: "row"},
+          ? h("div", {className: "row menu-confirm danger-confirm"},
             h("span", {className: "small muted grow"}, "Deletes its renders and copy of the source. Combined videos stay in Media."),
             button("Delete project", safely(async () => {
               await saving.catch(() => {});
@@ -795,10 +843,10 @@ import {
               state.confirming = null;
               if (open) await closeProject({save: false});
               renderMenu();
-            })),
-            button("Keep it", () => { state.confirming = null; renderMenu(); }, "btn quiet"))
+            }), "btn compact danger"),
+            button("Keep it", () => { state.confirming = null; renderMenu(); }, "btn quiet compact"))
           : confirmingClear
-            ? h("div", {className: "row"},
+            ? h("div", {className: "row menu-confirm"},
               h("span", {className: "small muted grow"}, "Removes unused history takes. Active window takes and Media outputs stay."),
               button("Clear history takes", safely(async () => {
                 await saving.catch(() => {});
@@ -807,18 +855,18 @@ import {
                 state.confirmingClear = null;
                 renderMenu();
                 toast(data.message || "Cleared history takes.");
-              })),
-              button("Keep them", () => { state.confirmingClear = null; renderMenu(); }, "btn quiet"))
-            : h("div", {className: "row"},
-              button(renaming ? "Done" : "Rename", () => { state.renaming = renaming ? null : row.key; state.confirmingClear = null; renderMenu(); }, "btn quiet"),
-              button("Clear takes", () => { state.confirmingClear = row.key; state.confirming = null; state.renaming = null; renderMenu(); }, "btn quiet"),
-              button("Delete", () => { state.confirming = row.key; state.confirmingClear = null; state.renaming = null; renderMenu(); }, "btn quiet")));
+              }), "btn compact"),
+              button("Keep them", () => { state.confirmingClear = null; renderMenu(); }, "btn quiet compact"))
+            : h("div", {className: "row tightrow"},
+              button(renaming ? "Done" : "Rename", () => { state.renaming = renaming ? null : row.key; state.confirmingClear = null; renderMenu(); }, "btn quiet compact"),
+              button("Clear takes", () => { state.confirmingClear = row.key; state.confirming = null; state.renaming = null; renderMenu(); }, "btn quiet compact"),
+              button("Delete", () => { state.confirming = row.key; state.confirmingClear = null; state.renaming = null; renderMenu(); }, "btn quiet compact")));
     });
     menu.replaceChildren(
-      h("div", {className: "row between"}, h("span", {className: "small muted strong"}, "Projects"),
+      h("div", {className: "row between menu-head"}, h("span", {className: "small muted strong"}, "Projects"),
         h("div", {className: "row tightrow"},
-          state.boot.has_library ? button("From Media", () => { state.menu = false; renderMenu(); openVideoLibrary(); }, "btn quiet") : null,
-          button("New from a video", closeProject))),
+          state.boot.has_library ? button("From Media", () => { state.menu = false; renderMenu(); openVideoLibrary(); }, "btn quiet compact") : null,
+          button("New from a video", closeProject, "btn compact"))),
       ...rows);
   };
 
@@ -894,6 +942,14 @@ import {
   };
 
   // The readiness steps take you to what's missing.
+  const setMobileTab = (tab) => {
+    state.mobileTab = tab;
+    const inspector = $("inspector");
+    if (inspector) inspector.dataset.mobileTab = tab;
+    for (const btn of document.querySelectorAll(".mobile-tab")) {
+      btn.setAttribute("aria-selected", String(btn.dataset.tab === tab));
+    }
+  };
   const jumpTo = (key) => {
     const go = (node, focus = node) => {
       if (!node) return;
@@ -902,12 +958,16 @@ import {
     };
     if (key === "source") go($("stage"), null);
     else if (key === "frames") {
+      setMobileTab("frames");
       const unedited = state.slots.findIndex((slot) => slot?.untouched);
       if (!state.slots.some(Boolean)) go($("extract"));
       else if (unedited >= 0) go(document.querySelector(`[aria-label="Quick edit for picture ${unedited + 1}"]`) ?? $("pictures"));
       else go($("pictures"), null);
-    } else if (!$("request").value.trim() && !$("prompt").value.trim()) go($("request"));
-    else go($("prompt"));
+    } else {
+      setMobileTab("prompt");
+      if (!$("request").value.trim() && !$("prompt").value.trim()) go($("request"));
+      else go($("prompt"));
+    }
   };
 
   const renderNextRun = () => {
@@ -1007,6 +1067,8 @@ import {
     $("align-blink").hidden = !isBlend;
     if (isBlend) {
       $("align-opacity").value = String(state.alignOpacity);
+      const valNode = $("align-opacity-val");
+      if (valNode) valNode.textContent = `${state.alignOpacity}%`;
       $("align-blink").setAttribute("aria-pressed", String(state.alignBlink));
       $("align-blink").textContent = state.alignBlink ? "Showing: Source" : "A / B";
     }
@@ -1019,7 +1081,9 @@ import {
         renderViewer();
         if (value !== "Blend") measure(state.alignSlot, value);
       }));
-      $("align-note").textContent = check?.note ?? "Measuring…";
+      const alignNote = $("align-note");
+      alignNote.textContent = check?.note ?? "Measuring…";
+      alignNote.className = `small align-note${check?.state === "shifted" ? " shifted" : check?.state === "lined_up" ? " lined-up" : ""}`;
       $("align-apply").hidden = check?.state !== "shifted";
     }
     renderCropGuide();
@@ -1135,13 +1199,16 @@ import {
       const holdTitle = window.hold
         ? `First ${window.hold} frames held from window ${index} (${clock(window.render[0])}–${clock(window.own[0])}) for a seamless join.`
         : "";
+      const takesCount = state.project ? (window.takes?.length || 0) : 0;
       const node = h("button", {type: "button", className: `win ${window.state}${isRendering ? " rendering" : ""}`,
                                 "aria-pressed": String(index === state.index),
                                 title: holdTitle || `${state.project ? `Window ${index + 1} (${clock(window.own[0])}–${clock(window.own[1])})` : "Selection"}`,
                                 "aria-label": `${state.project ? `Window ${index + 1}, ${window.kind}, ` : ""}${window.state_name}`,
                                 onclick: () => setFrame(window.own[0])},
         window.hold ? h("span", {className: "hold", style: `width:${window.hold / span * 100}%`}) : null,
-        h("span", {className: "top"}, h("strong", {}, label), state.project ? h("span", {className: "kind"}, window.kind) : null),
+        h("span", {className: "top"},
+          h("span", {className: "top-left"}, h("strong", {}, label), state.project ? h("span", {className: "kind"}, window.kind) : null),
+          takesCount > 1 ? h("span", {className: "takes-tag"}, `${takesCount} takes`) : null),
         h("span", {className: "state"}, isRendering ? "Rendering…" : window.state_name),
         isRendering ? h("span", {className: "bar"}, h("i")) : null);
       node.style.left = `calc(${window.own[0] / frames * 100}% + 2px)`;
@@ -1618,6 +1685,18 @@ import {
       state.alignBlink = !state.alignBlink;
       renderViewer();
     });
+    $("align-close")?.addEventListener("click", () => {
+      state.view = "source";
+      renderViewer();
+      renderPictures();
+    });
+    $("project-search")?.addEventListener("input", (event) => {
+      state.projectQuery = event.target.value;
+      renderStart();
+    });
+    for (const tabBtn of document.querySelectorAll(".mobile-tab")) {
+      tabBtn.addEventListener("click", () => setMobileTab(tabBtn.dataset.tab));
+    }
     $("extract-audio").addEventListener("click", extractAudio);
     bindFullscreen($("viewer"), $("viewer-fullscreen"), (message) => toast(message, true));
     $("mute").addEventListener("click", () => {
