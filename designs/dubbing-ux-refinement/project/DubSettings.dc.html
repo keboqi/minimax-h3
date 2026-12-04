@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dubbing — 3 · Cast, Timing &amp; Mix Console</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #087f6c; text-decoration: none; }
+    a:hover { color: #066555; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Source Sans 3", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45">
+
+  <!-- Tier 1: Unified Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 20px; background: {{t.chrome}}; color: {{t.chromeText}}; border-bottom: 1px solid {{t.chromeLine}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.chromeRaised}}; border: 1px solid {{t.chromeLine}}; color: {{t.chromeAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 6h10M8 3v3M5 6c0 4 3 7 7 8M11 6c-1 4-4 7-8 8"></path>
+          <path d="M13 21l4-9 4 9M14.5 18h5"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em">Dubbing</span>
+      <span style="width: 1px; height: 18px; background: {{t.chromeLine}}"></span>
+      <select aria-label="Active dubbing project" style="min-height: 34px; max-width: 240px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 13px; font-weight: 600">
+        <option selected="selected">tokyo_station_ep04 · JA → EN</option>
+        <option>product_keynote_q4 · EN → ZH</option>
+      </select>
+      <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.chromeMuted}}">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.chromeAccent}}"></span>
+        Saved
+      </span>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 11px; border-radius: 999px; background: {{ modeBg }}; border: 1px solid {{ modeBorder }}; color: {{ modeFg }}; font-size: 12.5px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ modeDot }}"></span>
+        {{ modeLabel }}
+      </span>
+      <a href="BatchAndModals.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">Batch</a>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="color: {{t.chromeAccent}}" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+        Auto-dub
+      </button>
+      <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">Save project</button>
+    </div>
+  </header>
+
+  <!-- Tier 2: Connected 5-Step Pipeline Stepper Rail -->
+  <nav aria-label="Dubbing stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Source
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <a href="ReviewLines.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Review lines
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <span aria-current="step" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 12px 4px 6px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 13.5px; font-weight: 700">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+        Dub
+      </span>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="LipSyncWorkbench.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.muted}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px dashed {{t.muted}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+        Lip sync
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="ResultAndShare.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">5</span>
+        Result
+      </a>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; align-items: center; gap: 8px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; min-height: 30px; padding: 0 11px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Japanese → English</a>
+      <a href="ResultAndShare.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 13px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Watch result →</a>
+    </div>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="width: 100%; max-width: 1400px; margin: 0 auto; padding: 20px 24px 36px; display: flex; flex-direction: column; gap: 18px">
+    <!-- Stage Heading -->
+    <div style="display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px">
+      <div style="display: flex; flex-direction: column; gap: 3px">
+        <h1 class="display" style="margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.03em; color: {{t.text}}">Set up your dub</h1>
+        <p style="margin: 0; font-size: 14px; color: {{t.muted}}">Assign speaker voices, choose how takes fit the original dialogue slots, and balance the mix.</p>
+      </div>
+      <span style="font-size: 12.5px; color: {{t.muted}}">Unchanged lines automatically reuse their saved takes.</span>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start">
+      <!-- Left Main Column -->
+      <div style="flex: 999 1 700px; min-width: 0; display: flex; flex-direction: column; gap: 16px">
+
+        <!-- Card 1: Cast & Speaker Voices -->
+        <section aria-label="Speakers and voices" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px">
+          <div style="display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px">
+            <div>
+              <h2 style="margin: 0; font-size: 16.5px; font-weight: 700; color: {{t.text}}">Speakers</h2>
+              <p style="margin: 2px 0 0; font-size: 12.5px; color: {{t.muted}}">Cloned from clean dialogue clips with <strong>{{ engineLabel }}</strong>, or override any speaker with a saved Voice Library preset.</p>
+            </div>
+            <span class="mono" style="font-size: 12px; color: {{t.muted}}">Changes save immediately</span>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(265px, 1fr)); gap: 12px">
+            <sc-for list="{{ speakers }}" as="sp" hint-placeholder-count="3">
+              <div style="padding: 13px 14px; border-radius: 10px; border: 1px solid {{ sp.cardBorder }}; background: {{ sp.cardBg }}; display: flex; flex-direction: column; gap: 10px">
+                <div style="display: flex; align-items: center; gap: 10px">
+                  <span style="width: 34px; height: 34px; border-radius: 999px; background: {{ sp.color }}; color: #ffffff; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; flex: none">{{ sp.initials }}</span>
+                  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px">
+                    <strong style="font-size: 14px; color: {{t.text}}">{{ sp.name }}</strong>
+                    <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">{{ sp.meta }}</span>
+                  </div>
+                  <button type="button" onClick="{{ sp.toggleSample }}" aria-pressed="{{ sp.sampleOpenStr }}" style="display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 9px; border-radius: 7px; border: 1px solid {{ sp.sampleBtnBorder }}; background: {{ sp.sampleBtnBg }}; color: {{ sp.sampleBtnFg }}; font-size: 12px; font-weight: 600">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"></path><path d="M15.5 8.5a5 5 0 010 7"></path></svg>
+                    {{ sp.sampleBtnLabel }}
+                  </button>
+                </div>
+
+                <!-- Inline Audition Waveform Strip -->
+                <sc-if value="{{ sp.sampleOpen }}" hint-placeholder-val="{{ false }}">
+                  <div style="display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}">
+                    <span class="mono" style="font-size: 11px; color: {{t.accentText}}; font-weight: 700">0:04 / 0:09</span>
+                    <span style="flex: 1; height: 5px; border-radius: 999px; background: {{t.lane}}; overflow: hidden">
+                      <span style="display: block; width: 44%; height: 100%; background: {{t.accent}}"></span>
+                    </span>
+                    <span style="font-size: 11px; color: {{t.muted}}">Ref clip</span>
+                  </div>
+                </sc-if>
+
+                <div style="display: flex; flex-direction: column; gap: 5px">
+                  <div style="display: flex; align-items: center; justify-content: space-between">
+                    <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Voice</span>
+                    <button type="button" style="padding: 0; border: 0; background: none; color: {{t.accent}}; font-size: 12px; font-weight: 600; text-decoration: underline">Voice Library…</button>
+                  </div>
+                  <select aria-label="{{ sp.voiceAria }}" style="min-height: 36px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px">
+                    <option selected="selected">{{ sp.voice }}</option>
+                    <option>Cloned from original audio</option>
+                    <option>Saved · Studio Narrator (Warm)</option>
+                    <option>Saved · Claire (Crisp EN)</option>
+                  </select>
+                </div>
+
+                <label style="display: grid; grid-template-columns: 48px minmax(0, 1fr) 44px; gap: 8px; align-items: center; font-size: 12px; color: {{t.muted}}">
+                  <span>Gain</span>
+                  <input type="range" min="0" max="200" step="5" value="{{ sp.vol }}" style="width: 100%; accent-color: {{t.accent}}">
+                  <span class="mono" style="text-align: right; color: {{t.text}}; font-weight: 600">{{ sp.vol }}%</span>
+                </label>
+              </div>
+            </sc-for>
+          </div>
+        </section>
+
+        <!-- Card 2: Voices, Cloning & Timing -->
+        <section aria-label="Voices and timing" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden">
+          <div style="padding: 15px 18px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 14px">
+            <h2 style="margin: 0; font-size: 16.5px; font-weight: 700; color: {{t.text}}">Voices &amp; synthesis</h2>
+
+            <div style="display: flex; flex-wrap: wrap; gap: 14px 24px">
+              <!-- Speech Engine -->
+              <div style="display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 13px; font-weight: 600">Speech engine</span>
+                <div role="group" aria-label="Speech engine" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+                  <button type="button" onClick="{{ setDrama3 }}" aria-pressed="{{ isDrama3Str }}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ drama3Bg }}; color: {{ drama3Fg }}; font-size: 13px; font-weight: 600; box-shadow: {{ drama3Shadow }}">Drama 3</button>
+                  <button type="button" onClick="{{ setBreeze }}" aria-pressed="{{ isBreezeStr }}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ breezeBg }}; color: {{ breezeFg }}; font-size: 13px; font-weight: 600; box-shadow: {{ breezeShadow }}">Breeze-TTS-2</button>
+                </div>
+                <span style="font-size: 12px; color: {{t.muted}}">{{ engineHint }}</span>
+              </div>
+
+              <!-- Delivery Sampling -->
+              <div style="display: flex; flex-direction: column; gap: 6px">
+                <span style="font-size: 13px; font-weight: 600">Delivery</span>
+                <div role="group" aria-label="Delivery sampling" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+                  <sc-for list="{{ presets }}" as="pr" hint-placeholder-count="3">
+                    <button type="button" onClick="{{ pr.pick }}" aria-pressed="{{ pr.pressed }}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ pr.bg }}; color: {{ pr.fg }}; font-size: 13px; font-weight: 600; box-shadow: {{ pr.shadow }}">{{ pr.label }}</button>
+                  </sc-for>
+                </div>
+              </div>
+            </div>
+
+            <!-- Clone From Strategy -->
+            <div style="display: flex; flex-direction: column; gap: 6px">
+              <span style="font-size: 13px; font-weight: 600">Clone from</span>
+              <div role="group" aria-label="Voice cloning strategy" style="display: inline-flex; flex-wrap: wrap; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}; align-self: flex-start">
+                <sc-for list="{{ cloneModes }}" as="cm" hint-placeholder-count="4">
+                  <button type="button" onClick="{{ cm.pick }}" aria-pressed="{{ cm.pressed }}" style="min-height: 32px; padding: 0 11px; border: 0; border-radius: 7px; background: {{ cm.bg }}; color: {{ cm.fg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ cm.shadow }}">{{ cm.label }}</button>
+                </sc-for>
+              </div>
+              <span style="font-size: 12.5px; color: {{t.muted}}">{{ cloneHint }}</span>
+            </div>
+          </div>
+
+          <!-- Timing & Pace Diagram Cards -->
+          <div style="padding: 15px 18px; display: flex; flex-direction: column; gap: 14px">
+            <h2 style="margin: 0; font-size: 16.5px; font-weight: 700; color: {{t.text}}">Timing &amp; pace</h2>
+
+            <div role="radiogroup" aria-label="Timing strategy" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px">
+              <sc-for list="{{ timingCards }}" as="tc" hint-placeholder-count="3">
+                <button type="button" role="radio" aria-checked="{{ tc.checked }}" onClick="{{ tc.pick }}" style="display: flex; flex-direction: column; gap: 9px; padding: 13px 14px; border-radius: 10px; border: 1.5px solid {{ tc.border }}; background: {{ tc.bg }}; text-align: left">
+                  <div style="display: flex; align-items: center; gap: 9px">
+                    <span style="width: 16px; height: 16px; border-radius: 999px; border: {{ tc.ring }}; background: {{t.surface}}; flex: none"></span>
+                    <strong style="font-size: 14px; color: {{t.text}}">{{ tc.label }}</strong>
+                  </div>
+                  <!-- Visual Slot vs Take Diagram -->
+                  <div style="display: flex; flex-direction: column; gap: 4px; padding: 8px 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}" aria-hidden="true">
+                    <div style="display: flex; gap: 6px; height: 8px">
+                      <span style="width: 48%; border-radius: 3px; background: {{t.off}}"></span>
+                      <span style="width: 14%"></span>
+                      <span style="width: 34%; border-radius: 3px; background: {{t.off}}"></span>
+                    </div>
+                    <div style="display: flex; gap: 4px; height: 10px">
+                      <span style="width: {{ tc.takeW }}; border-radius: 3px; background: {{ tc.takeBg }}"></span>
+                      <span style="width: {{ tc.gapW }}"></span>
+                      <span style="width: 30%; border-radius: 3px; background: {{t.off}}; opacity: 0.7"></span>
+                    </div>
+                  </div>
+                  <span style="font-size: 12px; color: {{t.muted}}; line-height: 1.38">{{ tc.desc }}</span>
+                </button>
+              </sc-for>
+            </div>
+
+            <!-- Conditional Max Speed-Up Slider (hidden when Match the original is selected) -->
+            <sc-if value="{{ showMaxSpeed }}" hint-placeholder-val="{{ true }}">
+              <div style="padding: 11px 14px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 5px">
+                <label style="display: grid; grid-template-columns: 160px minmax(0, 1fr) 56px; gap: 12px; align-items: center; font-size: 13.5px; font-weight: 600">
+                  <span>Maximum speed-up</span>
+                  <input type="range" min="1.0" max="2.0" step="0.05" value="1.35" style="width: 100%; accent-color: {{t.accent}}">
+                  <span class="mono" style="text-align: right; color: {{t.accentText}}; font-weight: 700">1.35×</span>
+                </label>
+                <span style="font-size: 12px; color: {{t.muted}}">Smart timing tries silence padding, pause trimming, and gentle shifts before speeding up to this cap.</span>
+              </div>
+            </sc-if>
+          </div>
+        </section>
+
+        <!-- Card 3: Mix, Output Tracks & Advanced -->
+        <section aria-label="Mix and output" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden">
+          <div style="padding: 15px 18px; display: flex; flex-direction: column; gap: 13px">
+            <h2 style="margin: 0; font-size: 16.5px; font-weight: 700; color: {{t.text}}">Mix &amp; output</h2>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px">
+              <div style="padding: 11px 13px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 6px">
+                <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 600">
+                  <span>Dub volume</span>
+                  <span class="mono" style="color: {{t.accentText}}">100%</span>
+                </div>
+                <input type="range" min="0" max="200" step="5" value="100" aria-label="Dub volume" style="width: 100%; accent-color: {{t.accent}}">
+              </div>
+              <div style="padding: 11px 13px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 6px">
+                <div style="display: flex; justify-content: space-between; font-size: 13px; font-weight: 600">
+                  <span>Music &amp; effects</span>
+                  <span class="mono" style="color: {{t.text}}">95%</span>
+                </div>
+                <input type="range" min="0" max="200" step="5" value="95" aria-label="Music and effects volume" style="width: 100%; accent-color: {{t.accent}}">
+              </div>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; gap: 10px 24px">
+              <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer">
+                <input type="checkbox" checked="checked" style="width: 17px; height: 17px; accent-color: {{t.accent}}">
+                Keep original audio as a second track
+              </label>
+              <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer">
+                <input type="checkbox" checked="checked" style="width: 17px; height: 17px; accent-color: {{t.accent}}">
+                Word-by-word subtitles
+              </label>
+              <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 13.5px; cursor: pointer">
+                <input type="checkbox" style="width: 17px; height: 17px; accent-color: {{t.accent}}">
+                Keep original voice if a take fails
+              </label>
+            </div>
+          </div>
+
+          <!-- Collapsible Advanced Section -->
+          <div style="border-top: 1px solid {{t.lineSoft}}">
+            <button type="button" onClick="{{ toggleAdv }}" aria-expanded="{{ advOpenStr }}" style="width: 100%; min-height: 46px; padding: 0 18px; border: 0; background: {{t.raised}}; display: flex; align-items: center; gap: 8px; text-align: left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+              <strong style="font-size: 13.5px">Advanced</strong>
+              <span class="mono" style="font-size: 12px; color: {{t.muted}}">16 parallel requests · fresh takes: line 4</span>
+            </button>
+            <sc-if value="{{ advOpen }}" hint-placeholder-val="{{ false }}">
+              <div style="padding: 14px 18px; display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; border-top: 1px solid {{t.lineSoft}}">
+                <label style="flex: 1 1 240px; display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600">
+                  Fresh takes for lines
+                  <input value="4" placeholder="e.g. 4, 9-12" style="min-height: 38px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}">
+                  <span style="font-weight: 400; font-size: 12px; color: {{t.muted}}">Re-voices these lines even when unchanged.</span>
+                </label>
+                <label style="flex: 1 1 240px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600">
+                  <span>Parallel requests <span class="mono" style="color: {{t.accentText}}">16</span></span>
+                  <input type="range" min="1" max="32" step="1" value="16" style="width: 100%; accent-color: {{t.accent}}">
+                </label>
+              </div>
+            </sc-if>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Sticky Rail: Pre-Flight Readiness & Launch -->
+      <aside style="flex: 1 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+        <section aria-label="Dub readiness" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; padding: 18px 20px; display: flex; flex-direction: column; gap: 14px">
+          <div>
+            <h2 class="display" style="margin: 0; font-size: 20px; font-weight: 700; color: {{t.text}}">Dub it</h2>
+            <p style="margin: 3px 0 0; font-size: 13px; color: {{t.muted}}">Dubbing into <strong style="color: {{t.text}}">English</strong> from Japanese.</p>
+          </div>
+
+          <!-- 3 KPI Tiles -->
+          <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; text-align: center">
+            <div style="padding: 10px 6px; border-radius: 10px; background: {{t.selected}}; border: 1px solid {{t.accentSoft}}; display: flex; flex-direction: column">
+              <strong class="display" style="font-size: 24px; color: {{t.accent}}">46</strong>
+              <span style="font-size: 12px; color: {{t.muted}}">voiced</span>
+            </div>
+            <div style="padding: 10px 6px; border-radius: 10px; background: {{t.raised}}; display: flex; flex-direction: column">
+              <strong class="display" style="font-size: 24px; color: {{t.text}}">3</strong>
+              <span style="font-size: 12px; color: {{t.muted}}">original voice</span>
+            </div>
+            <div style="padding: 10px 6px; border-radius: 10px; background: {{t.raised}}; display: flex; flex-direction: column">
+              <strong class="display" style="font-size: 24px; color: {{t.text}}">3</strong>
+              <span style="font-size: 12px; color: {{t.muted}}">speakers</span>
+            </div>
+          </div>
+
+          <!-- Actionable Pre-Flight Warnings -->
+          <div style="display: flex; flex-direction: column; gap: 7px">
+            <span style="font-size: 11.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: {{t.muted}}">Before you dub</span>
+            <div style="display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border-radius: 8px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12.5px">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; margin-top: 1px" aria-hidden="true"><path d="M12 3l9 16H3zM12 10v4M12 17v.5"></path></svg>
+              <span style="flex: 1">Lines <strong>3, 27</strong> may sound rushed past 2.0×.</span>
+              <a href="ReviewLines.dc.html" style="font-weight: 700; color: {{t.warn}}; text-decoration: underline">Fix</a>
+            </div>
+            <div style="display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border-radius: 8px; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 12.5px">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex: none; margin-top: 1px" aria-hidden="true"><path d="M12 3l9 16H3zM12 10v4M12 17v.5"></path></svg>
+              <span style="flex: 1">Line <strong>4</strong> failed last run — queued for a fresh take.</span>
+            </div>
+          </div>
+
+          <!-- Settings Recap Receipt -->
+          <div style="padding: 10px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: {{t.muted}}">
+            <span><strong style="color: {{t.text}}">{{ engineLabel }}</strong> · {{ preset }} delivery · {{ cloneLabel }}</span>
+            <span>{{ timingLabel }} · mix 100% / 95%</span>
+            <span>Original audio track kept · word-by-word subtitles on</span>
+          </div>
+
+          <!-- Live Run Progress (Toggleable) -->
+          <sc-if value="{{ isDubbing }}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 10px 12px; border-radius: 9px; background: {{t.selected}}; border: 1px solid {{t.accent}}; display: flex; flex-direction: column; gap: 6px">
+              <div style="display: flex; justify-content: space-between; font-size: 12.5px; color: {{t.accentText}}">
+                <strong>Voicing batch 2 of 3 (Drama 3)…</strong>
+                <span class="mono" style="font-weight: 700">31 / 46</span>
+              </div>
+              <div style="height: 6px; border-radius: 999px; background: {{t.lane}}; overflow: hidden">
+                <span style="display: block; width: 67%; height: 100%; border-radius: 999px; background: {{t.accent}}"></span>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Primary CTA (Studio vs Workshop) -->
+          <sc-if value="{{ isStudio }}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; gap: 8px">
+              <button type="button" onClick="{{ toggleDubbing }}" style="flex: 1; min-height: 46px; padding: 0 16px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 15px; font-weight: 700">{{ dubCtaLabel }}</button>
+              <sc-if value="{{ isDubbing }}" hint-placeholder-val="{{ false }}">
+                <button type="button" onClick="{{ toggleDubbing }}" style="min-height: 46px; padding: 0 14px; border-radius: 9px; border: 1px solid {{t.flag}}; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 13.5px; font-weight: 700">Interrupt</button>
+              </sc-if>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{ isWorkshop }}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 11px 12px; border-radius: 9px; background: {{t.infoBg}}; color: {{t.info}}; display: flex; flex-direction: column; gap: 8px; font-size: 13px">
+              <span>Voices are generated on a GPU server in Studio. Save this project, then load it in Studio to dub.</span>
+              <button type="button" style="align-self: flex-start; min-height: 34px; padding: 0 12px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Save project now</button>
+            </div>
+          </sc-if>
+        </section>
+
+        <!-- Latest Finished Dub Quick-Jump -->
+        <a href="ResultAndShare.dc.html" style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}">
+          <span style="width: 58px; height: 38px; border-radius: 7px; background: #141c1a; color: #66d8bb; display: inline-flex; align-items: center; justify-content: center; flex: none">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+          </span>
+          <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px">
+            <strong style="font-size: 13.5px">Latest dub · 12m ago</strong>
+            <span style="font-size: 12px; color: {{t.muted}}">English · Smart timing · 1 line kept original</span>
+          </span>
+          <span style="font-size: 13px; font-weight: 700; color: {{t.accent}}; white-space: nowrap">Watch →</span>
+        </a>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["Light","Dark"],"default":"Light"},"mode":{"editor":"enum","options":["Studio (GPU)","Workshop (CPU)"],"default":"Studio (GPU)"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      engine: 'drama3',
+      preset: 'Balance',
+      clone: 'own',
+      timing: 'smart',
+      advOpen: false,
+      isDubbing: false,
+      auditionSpk: null
+    };
+  }
+  renderVals() {
+    const dark = (this.props.theme ?? 'Light') === 'Dark';
+    const isWorkshop = (this.props.mode ?? 'Studio (GPU)') === 'Workshop (CPU)';
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#1e2c28', line: '#34463e', lineSoft: '#2a3a34',
+      text: '#e9f1ed', muted: '#a9bdb3', accent: '#66d8bb', accentInk: '#0b2a23', accentSoft: '#1f3d35',
+      accentText: '#8ee6cf', selected: '#1c332d', lane: '#22312c', off: '#3d514a',
+      flag: '#ffb3cc', flagBg: '#4a1f2e', warn: '#fdba74', warnBg: '#432010', info: '#a5c8ff', infoBg: '#1c2d47',
+      chrome: '#0a100e', chromeRaised: '#17221f', chromeLine: '#34463e', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb', chromePrepare: '#fdba74', chromeWarnBg: '#362210', chromeWarnLine: '#6b4620',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.35)'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#f7f9f8', line: '#dbe3df', lineSoft: '#e8eeeb',
+      text: '#202e2b', muted: '#4f605a', accent: '#087f6c', accentInk: '#ffffff', accentSoft: '#e3f1ec',
+      accentText: '#075b4e', selected: '#f2faf7', lane: '#eef2f0', off: '#c9d4cf',
+      flag: '#94264f', flagBg: '#fbe3ea', warn: '#8a420e', warnBg: '#fdecdc', info: '#1d4f9a', infoBg: '#e3eefc',
+      chrome: '#141c1a', chromeRaised: '#1e2c28', chromeLine: '#3a4a45', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb', chromePrepare: '#fdba74', chromeWarnBg: '#362210', chromeWarnLine: '#6b4620',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.12)'
+    };
+
+    const speakers = [
+      { id: 'haruka', initials: 'HA', name: 'Haruka', color: '#1864ab', meta: '26 lines · 1:52 total', voice: 'Cloned from original audio', vol: 100 },
+      { id: 'kenji', initials: 'KE', name: 'Kenji', color: '#2b8a3e', meta: '20 lines · 1:28 total', voice: 'Cloned from original audio', vol: 105 },
+      { id: 'cond', initials: 'CO', name: 'Conductor', color: '#c92a2a', meta: '3 lines · kept original', voice: 'Original audio (3 lines off)', vol: 100 }
+    ].map((sp) => {
+      const open = this.state.auditionSpk === sp.id;
+      return {
+        ...sp,
+        voiceAria: 'Voice for ' + sp.name,
+        sampleOpen: open,
+        sampleOpenStr: String(open),
+        cardBorder: open ? t.accent : t.line,
+        cardBg: open ? t.selected : t.surface,
+        sampleBtnBg: open ? t.accentSoft : t.surface,
+        sampleBtnBorder: open ? t.accent : t.line,
+        sampleBtnFg: open ? t.accentText : t.text,
+        sampleBtnLabel: open ? 'Playing' : 'Sample',
+        toggleSample: () => this.setState({ auditionSpk: open ? null : sp.id })
+      };
+    });
+
+    const isDrama3 = this.state.engine === 'drama3';
+    const presets = ['Strict', 'Balance', 'Expressive'].map((label) => {
+      const on = this.state.preset === label;
+      return {
+        label,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ preset: label })
+      };
+    });
+
+    const cloneDefs = [
+      { id: 'own', label: "Each line's own voice", hint: "Clones every line from its original audio to preserve line-by-line delivery. Lines under 2 s fall back to the speaker's best clip." },
+      { id: 'nearest', label: 'Nearest clean voice', hint: "Clones overlapping or short lines from the same speaker's closest solo passage. Best for multi-speaker crosstalk." },
+      { id: 'sep', label: 'Separate overlapping', hint: 'Runs SR-CorrNet on 2–5 speaker overlaps and verifies each isolated stem with local ASR before cloning.' },
+      { id: 'one', label: 'One per speaker', hint: "Uses each speaker's single best 3–15 s clip across the recording for maximum timbre stability." }
+    ];
+    const cloneModes = cloneDefs.map((cm) => {
+      const on = this.state.clone === cm.id;
+      return {
+        ...cm,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ clone: cm.id })
+      };
+    });
+    const activeClone = cloneDefs.find((c) => c.id === this.state.clone) || cloneDefs[0];
+
+    const timingDefs = [
+      { id: 'smart', label: 'Smart timing', takeW: '55%', gapW: '7%', desc: 'Borrows neighbouring silence, trims internal pauses, and gently shifts before speeding up to your cap.' },
+      { id: 'match', label: 'Match the original', takeW: '48%', gapW: '14%', desc: 'Stretches every take with pitch-preserved atempo so it starts and ends exactly on the original timestamps.' },
+      { id: 'natural', label: 'Natural pace', takeW: '66%', gapW: '0%', desc: 'Keeps natural cadence; speeds up only past the slot until your cap, letting overruns overlap or extend.' }
+    ];
+    const timingCards = timingDefs.map((tc) => {
+      const on = this.state.timing === tc.id;
+      return {
+        ...tc,
+        checked: String(on),
+        border: on ? t.accent : t.line,
+        bg: on ? t.selected : t.surface,
+        ring: on ? ('5px solid ' + t.accent) : ('2px solid ' + t.off),
+        takeBg: on ? t.accent : t.muted,
+        pick: () => this.setState({ timing: tc.id })
+      };
+    });
+    const activeTiming = timingDefs.find((x) => x.id === this.state.timing) || timingDefs[0];
+
+    return {
+      t,
+      isWorkshop,
+      isStudio: !isWorkshop,
+      modeLabel: isWorkshop ? 'Workshop · Prepare only' : 'GPU ready',
+      modeBg: isWorkshop ? t.chromeWarnBg : t.chromeRaised,
+      modeBorder: isWorkshop ? t.chromeWarnLine : t.chromeLine,
+      modeFg: isWorkshop ? t.chromePrepare : t.chromeText,
+      modeDot: isWorkshop ? t.chromePrepare : t.chromeAccent,
+      speakers,
+      engineLabel: isDrama3 ? 'Drama 3' : 'Breeze-TTS-2',
+      engineHint: isDrama3 ? '18 of 46 voiced lines carry Drama 3 [delivery cues] & audio tags.' : '18 lines have Drama 3 tags (auto-adapted on dub, or translate in Review lines).',
+      isDrama3Str: String(isDrama3),
+      isBreezeStr: String(!isDrama3),
+      drama3Bg: isDrama3 ? t.surface : 'transparent',
+      drama3Fg: isDrama3 ? t.text : t.muted,
+      drama3Shadow: isDrama3 ? t.shadowSm : 'none',
+      breezeBg: !isDrama3 ? t.surface : 'transparent',
+      breezeFg: !isDrama3 ? t.text : t.muted,
+      breezeShadow: !isDrama3 ? t.shadowSm : 'none',
+      setDrama3: () => this.setState({ engine: 'drama3' }),
+      setBreeze: () => this.setState({ engine: 'breeze' }),
+      presets,
+      preset: this.state.preset,
+      cloneModes,
+      cloneLabel: activeClone.label,
+      cloneHint: activeClone.hint,
+      timingCards,
+      timingLabel: activeTiming.label,
+      showMaxSpeed: this.state.timing !== 'match',
+      advOpen: this.state.advOpen,
+      advOpenStr: String(this.state.advOpen),
+      toggleAdv: () => this.setState({ advOpen: !this.state.advOpen }),
+      isDubbing: this.state.isDubbing,
+      dubCtaLabel: this.state.isDubbing ? 'Generating dub…' : 'Generate dub',
+      toggleDubbing: () => this.setState({ isDubbing: !this.state.isDubbing })
+    };
+  }
+}
+</script>
+</body>
+</html>

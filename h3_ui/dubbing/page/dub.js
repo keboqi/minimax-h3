@@ -39,7 +39,7 @@ function speakers(app) {
               <span class="grow">Voice</span>
               ${hasVoiceModal ? `<button type="button" class="linkish small" data-action="browse-voices" data-speaker="${index}">Voice Library…</button>` : ""}
             </div>
-            <select data-speaker="${index}" data-speaker-field="voice">${panel.voices.map(([label, key]) => `
+            <select aria-label="Voice for ${esc(card.label)}" data-speaker="${index}" data-speaker-field="voice">${panel.voices.map(([label, key]) => `
               <option value="${esc(key)}" ${key === card.voice ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
           </div>
           <label class="slider-row compact"><span>Volume</span>
@@ -72,7 +72,10 @@ export function selectedTiming(app) {
 const TIMING_PICTURES = ["take-smart", "take-match", "take-natural"];
 
 function timingPicture(index) {
-  return `<span class="timing-pic ${TIMING_PICTURES[index] || ""}" aria-hidden="true"><span class="slot"></span><span class="take"></span><span class="slot next"></span></span>`;
+  return `<span class="timing-diagram ${TIMING_PICTURES[index] || ""}" aria-hidden="true">
+    <span class="timing-row"><span class="t-slot"></span><span class="t-gap"></span><span class="t-next"></span></span>
+    <span class="timing-row"><span class="t-take"></span><span class="t-tgap"></span><span class="t-next"></span></span>
+  </span>`;
 }
 
 function settings(app) {
@@ -124,8 +127,16 @@ function settings(app) {
     <section class="card" aria-labelledby="mix-h">
       <div class="sec first">
         <h2 id="mix-h">Mix and output</h2>
-        ${slider("speech_volume", "Dub volume", 0, 200, 5, s.speech_volume, "%")}
-        ${slider("background_volume", "Music and effects", 0, 200, 5, s.background_volume, "%")}
+        <div class="mix-faders">
+          <label class="mix-fader-card">
+            <span class="mix-fader-head"><span>Dub volume</span><output class="mono" data-output="speech_volume">${s.speech_volume}%</output></span>
+            <input type="range" min="0" max="200" step="5" value="${s.speech_volume}" data-setting="speech_volume" data-format="%">
+          </label>
+          <label class="mix-fader-card">
+            <span class="mix-fader-head"><span>Music and effects</span><output class="mono" data-output="background_volume">${s.background_volume}%</output></span>
+            <input type="range" min="0" max="200" step="5" value="${s.background_volume}" data-setting="background_volume" data-format="%">
+          </label>
+        </div>
         <div class="row row-wrap gap-28">
           <label class="check"><input type="checkbox" data-setting="keep_original" ${s.keep_original ? "checked" : ""}>
             <span>Keep the original audio as a second track</span></label>
@@ -199,6 +210,7 @@ export function renderDub(app) {
   if (!app.session) return "";
   return `
     <div class="stack-24 wide">
+      <header class="stage-heading"><h1>Set up your dub</h1><p class="muted">Choose voices, fit takes to the dialogue, and balance the mix.</p></header>
       <div class="layout">
         <div class="main-col stack-16">${settings(app)}</div>
         ${readiness(app)}
@@ -241,6 +253,8 @@ export function bindDub(app) {
       const idx = Number(target.dataset.speaker);
       const audioEl = screen.querySelector(`[data-speaker-audio="${idx}"]`);
       const voiceSel = screen.querySelector(`[data-speaker="${idx}"][data-speaker-field="voice"]`);
+      screen.querySelectorAll(".speaker-card").forEach((c) => c.classList.remove("is-auditioning"));
+      target.closest(".speaker-card")?.classList.add("is-auditioning");
       if (audioEl) {
         audioEl.hidden = false;
         audioEl.src = api.url("speaker-sample", {session: app.session.id, speaker: idx, voice: voiceSel?.value || "", t: Date.now()});

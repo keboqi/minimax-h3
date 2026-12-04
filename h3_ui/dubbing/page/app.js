@@ -283,6 +283,8 @@ export async function go(screen) {
   }
   app.screen = screen;
   render();
+  const workspace = document.getElementById("screen");
+  if (!document.querySelector("dialog[open]")) workspace.focus({preventScroll: true});
   window.scrollTo({top: 0});
 }
 

@@ -39,9 +39,13 @@ export function bindBatch(app) {
           ? (meta.segments ? plural(meta.segments, "line") : "Not analyzed yet")
           : "";
         const detail = [langs, lines].filter(Boolean).join(" · ");
+        const stage = meta && typeof meta.segments === "number"
+          ? (meta.segments ? '<span class="chip">Reviewed</span>' : '<span class="chip chip-quiet">Source only</span>')
+          : "";
         return `<label class="check batch-item">
           <input type="checkbox" data-project="${esc(name)}" aria-label="${esc(name)}" ${selected.has(name) ? "checked" : ""} ${batch?.active ? "disabled" : ""}>
           <span class="grow"><strong>${esc(name)}</strong>${detail ? `<span class="muted small"> · ${esc(detail)}</span>` : ""}</span>
+          ${stage}
         </label>`;
       }).join("") || '<p class="muted">No saved projects. Save a project first.</p>';
     } else {
@@ -50,10 +54,13 @@ export function bindBatch(app) {
       }
     }
     renderButtons();
-    $("batch-progress").innerHTML = batch ? batch.items.map((item) => `<div class="batch-row">
-      <div class="row align-center"><strong class="grow">${esc(item.name)}</strong><span class="chip chip-quiet">${esc(item.state)}</span>
+    $("batch-progress").innerHTML = batch ? batch.items.map((item) => {
+      const stateCls = item.state === "failed" ? "chip chip-fail" : (item.state === "done" || item.state === "running") ? "chip" : "chip chip-quiet";
+      return `<div class="batch-row">
+      <div class="row align-center"><strong class="grow">${esc(item.name)}</strong><span class="${stateCls}">${esc(item.state)}</span>
         <button type="button" class="btn btn-small" data-open-project="${esc(item.name)}">Open</button></div>
-      <p class="muted small">${esc(item.id === batch.current && batch.active ? batch.status : item.detail)}</p></div>`).join("")
+      <p class="muted small">${esc(item.id === batch.current && batch.active ? batch.status : item.detail)}</p></div>`;
+    }).join("")
       + (batch.error ? `<p class="fail-text small">${esc(batch.error)}</p>` : "") : "";
   }
 

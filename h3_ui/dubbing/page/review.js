@@ -77,7 +77,9 @@ function legend(app, ready) {
   const r = app.session.readiness;
   const lines = app.session.board.lines;
   const speakers = app.session.board.speakers.length;
-  const item = (tone, count, label) => `<span class="legend-item"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</span>`;
+  const item = (tone, count, label, filterKey = "") => filterKey
+    ? `<button type="button" class="legend-btn tone-${tone}" data-action="triage-filter" data-triage="${filterKey}"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</button>`
+    : `<span class="legend-item"><span class="legend-swatch ${tone}"></span><b>${count}</b> ${label}</span>`;
   const enhancedParts = [
     r.drama3_enhanced ? `${r.drama3_enhanced} Drama 3 enhanced` : "",
     r.breeze_enhanced ? `${r.breeze_enhanced} Breeze-TTS-2 enhanced` : "",
@@ -85,20 +87,20 @@ function legend(app, ready) {
   const enhancedNote = enhancedParts.length ? `<span class="legend-item">${enhancedParts.join(" · ")}</span>` : "";
   if (app.session.same) {
     return [
-      item("ready", r.voiced, "edited · will be voiced"),
+      item("ready", r.voiced, "edited · will be voiced", "edited"),
       item("off", r.kept, "unchanged · original audio"),
-      r.failed.length ? item("fail", r.failed.length, "take failed") : "",
-      r.long.length ? item("warn", r.long.length, "may be too long") : "",
-      r.issues.length ? item("warn", r.issues.length, "to check") : "",
+      r.failed.length ? item("fail", r.failed.length, "take failed", "failed") : "",
+      r.long.length ? item("warn", r.long.length, "may be too long", "attention") : "",
+      r.issues.length ? item("warn", r.issues.length, "to check", "attention") : "",
       enhancedNote,
     ].join("");
   }
   return [
-    item("ready", ready, "ready"),
-    r.untranslated ? item("warn", r.untranslated, "untranslated") : "",
-    r.long.length ? item("warn", r.long.length, "may be too long") : "",
-    r.issues.length ? item("warn", r.issues.length, "to check") : "",
-    r.failed.length ? item("fail", r.failed.length, "take failed") : "",
+    item("ready", ready, "ready", "all"),
+    r.untranslated ? item("warn", r.untranslated, "untranslated", "untranslated") : "",
+    r.long.length ? item("warn", r.long.length, "may be too long", "attention") : "",
+    r.issues.length ? item("warn", r.issues.length, "to check", "attention") : "",
+    r.failed.length ? item("fail", r.failed.length, "take failed", "failed") : "",
     `<span class="legend-item">${plural(speakers, "speaker")} · ${plural(lines.length, "line")}</span>`,
     enhancedNote,
   ].join("");
@@ -154,7 +156,10 @@ function readiness(app) {
           <label class="check small" title="Confirm each pair with Gemini Decision from the lines around it, so missing or wrong speaker labels don't decide. Off, or without a Gemini key, fixed rules decide and trust the speaker labels.">
             <input type="checkbox" data-action="combine-context" ${app.settings.combine_context ? "checked" : ""}> By context</label>
         </span>
-        <button type="button" class="btn btn-small" data-action="table-open">Edit as a table</button>
+        <div class="seg" role="group" aria-label="View mode">
+          <button type="button" data-action="table-close" aria-pressed="${!app.table}">Board</button>
+          <button type="button" data-action="table-open" aria-pressed="${!!app.table}">Table</button>
+        </div>
         <button type="button" class="btn btn-small btn-primary" data-action="to-dub">Next: dub ${icon("arrow", 15)}</button>
       </div>
     </section>`;
@@ -175,17 +180,21 @@ function timeline(app) {
   const winDur = Math.max(0.5, winEnd - winStart);
   const ticks = 5;
   const hasOverlap = (line, idx) => board.lines.some((other, j) => j !== idx && other.s < line.e - 0.02 && other.e > line.s + 0.02);
+  const collapsed = !!app.timelineCollapsed;
   return `
     <section class="card timeline" aria-label="Speaker timeline">
-      <div class="timeline-head"><h2>Speakers</h2>
-        <span class="muted small">Click a block to open its line. Striped blocks need attention; faded ones keep the original ${app.session.same ? "audio" : "voice"}.</span>
+      <div class="timeline-head">
+        <button type="button" class="timeline-toggle" data-action="toggle-timeline" aria-expanded="${!collapsed}">
+          ${icon("chevron", 14)}<span>Speaker timeline</span>
+        </button>
+        <span class="muted small">Click a block to jump. Striped = needs attention · amber = overlap · faded = original ${app.session.same ? "audio" : "voice"}.</span>
         <span class="spacer"></span>
-        ${fullDuration > 20 ? `<div class="seg seg-tiny" role="group" aria-label="Timeline zoom">
+        ${!collapsed && fullDuration > 20 ? `<div class="seg seg-tiny" role="group" aria-label="Timeline zoom">
           ${[[0, "All"], [120, "±60s"], [30, "±15s"]].map(([val, lbl]) => `
             <button type="button" data-action="timeline-zoom" data-span="${val}" aria-pressed="${span === val}">${lbl}</button>`).join("")}
         </div>` : ""}
         ${focused ? `<span class="mono muted">Line ${app.focus + 1} · ${clock(focused.s)} – ${clock(focused.e)}</span>` : ""}</div>
-      <div class="lane-grid">
+      ${collapsed ? "" : `<div class="lane-grid">
         <span></span>
         <div class="ticks mono">${Array.from({length: ticks}, (_, i) => `<span>${clock(winStart + winDur * i / (ticks - 1), false)}</span>`).join("")}</div>
         ${board.speakers.map((speaker) => `
@@ -200,12 +209,12 @@ function timeline(app) {
             const label = `Line ${index + 1} (${speaker.label}, ${clock(line.s)}–${clock(line.e)})${overlapped ? " · overlaps another line" : ""}`;
             return `<button type="button" class="block ${needsAttention(line) ? "stripe" : ""} ${line.dub ? "" : "faded"} ${overlapped ? "overlap" : ""} ${index === app.focus ? "focused" : ""}"
               style="left:${leftPct}%;width:${widthPct}%;background-color:${TONES[speaker.tone]}"
-              title="${esc(label)}"
+              title="${esc(label)}" aria-pressed="${index === app.focus}"
               data-action="focus" data-line="${index}" aria-label="${esc(label)}"></button>`;
           }).join("")}
           </div>`).join("")}
         ${focused && focused.s >= winStart && focused.s <= winEnd ? `<span></span><div class="playhead-track" aria-hidden="true"><span class="playhead" style="left:${(focused.s - winStart) / winDur * 100}%"></span></div>` : ""}
-      </div>
+      </div>`}
     </section>`;
 }
 
@@ -393,6 +402,8 @@ function inspector(app) {
   const activeEngine = app.settings.tts_engine || "drama3";
   const showDrama3 = activeEngine !== "breeze_tts2" || !!app.showAllEnhance || !!line.drama3_text;
   const showBreeze = activeEngine === "breeze_tts2" || !!app.showAllEnhance || !!(line.breeze_text || line.breeze_instructions);
+  const hasEnhance = Boolean(line.drama3_text || line.breeze_text || line.breeze_instructions);
+  const tab = app.inspectorTab === "enhance" ? "enhance" : "edit";
   return `
     <aside class="card inspector" aria-label="Line inspector">
       <div class="card-head">
@@ -405,31 +416,52 @@ function inspector(app) {
         <button type="button" class="btn btn-icon" data-action="step" data-step="-1" title="Previous line (Alt+Up)" aria-label="Previous line">${icon("prev")}</button>
         <button type="button" class="btn btn-icon" data-action="step" data-step="1" title="Next line (Alt+Down)" aria-label="Next line">${icon("next")}</button>
       </div>
+      ${isVideo && app.videoOpen ? `
+        <div class="review-video-box" style="border:0;border-radius:0;border-bottom:1px solid var(--line-soft)">
+          <video data-review-video preload="metadata" playsinline muted src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></video>
+          <div class="review-video-bar">
+            <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
+            <span class="spacer"></span>
+            <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
+          </div>
+        </div>` : ""}
+      <div class="inspector-audition">
+        <button type="button" class="btn" data-action="listen">${icon("speaker")} Original</button>
+        ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines">${icon("play", 14)} Preview dub</button>`
+          : '<span class="small info-text" style="align-self:center">Preview runs in Studio</span>'}
+      </div>
+      <div class="inspector-tabs" role="tablist" aria-label="Inspector sections">
+        <button type="button" role="tab" class="inspector-tab" data-action="inspector-tab" data-tab="edit" aria-selected="${tab === "edit"}">Edit &amp; Fit</button>
+        <button type="button" role="tab" class="inspector-tab" data-action="inspector-tab" data-tab="enhance" aria-selected="${tab === "enhance"}">Speech Tags${hasEnhance ? '<span class="tab-dot" aria-hidden="true"></span>' : ""}</button>
+      </div>
       <div class="card-body stack-14" data-inspector="${app.focus}">
-        ${isVideo && app.videoOpen ? `
-          <div class="review-video-box">
-            <video data-review-video preload="metadata" playsinline muted src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></video>
-            <div class="review-video-bar">
-              <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
-              <span class="spacer"></span>
-              <button type="button" class="btn btn-small" data-action="play-video-span">${icon("play", 12)} Play clip</button>
-            </div>
-          </div>` : ""}
         ${line.problem ? `<div class="alert alert-fail" role="alert"><strong>Take failed, so the original voice was kept.</strong>
           ${esc(line.problem)} Use New take, then dub again.</div>` : ""}
         ${line.check ? `<div class="alert alert-warn" role="status">${esc(line.check)} Edit the line or translate it again; editing clears this.</div>` : ""}
-        <div class="grid-3">
-          <label class="field">Start<input class="mono" data-line-field="start" value="${esc(editTime(line.s))}"></label>
-          <label class="field">End<input class="mono" data-line-field="end" value="${esc(editTime(line.e))}"></label>
-          <label class="field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
-            <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>
+        ${tab === "edit" ? `
+        <div class="inspector-tab-body">
+          <div class="grid-3">
+            <label class="field">Start<input class="mono" data-line-field="start" value="${esc(editTime(line.s))}"></label>
+            <label class="field">End<input class="mono" data-line-field="end" value="${esc(editTime(line.e))}"></label>
+            <label class="field">Speaker<input data-line-field="speaker" list="speaker-list" value="${esc(line.speakerId)}">
+              <datalist id="speaker-list">${speakers.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>
+            </label>
+          </div>
+          <span class="muted small">Saves on Tab/blur · Ctrl+Enter saves &amp; steps next · Shift+click picks a range.</span>
+          <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
+          <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
+            placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
+          ${same && line.edited && line.translation ? '<button type="button" class="linkish small" data-action="revert">Revert to what was said</button>' : ""}
+          ${fit(line)}
+          <div class="grid-2">
+            ${app.boot.gpu ? `<button type="button" class="btn btn-small" data-action="take" data-busy="lines">New take</button>` : ""}
+            <button type="button" class="btn btn-small" data-action="translate" data-busy="lines">${againLabel(app)}</button>
+          </div>
+          <label class="check">
+            <button type="button" class="switch" role="switch" aria-checked="${line.dub}" data-action="dub" data-line="${app.focus}" aria-label="Dub this line"></button>
+            <span>Dub this line <span class="muted">· off keeps the original ${same ? "audio" : "voice"}</span></span>
           </label>
-        </div>
-        <span class="muted small">Fields save on Tab/blur (Ctrl+Enter saves &amp; steps next; Shift+click picks a range).</span>
-        <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
-        <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
-          placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
-        ${same && line.edited && line.translation ? '<button type="button" class="linkish small" data-action="revert">Revert to what was said</button>' : ""}
+        </div>` : `
         <div class="sub stack-10 enhance-panel">
           <div class="row row-wrap align-center">
             <div class="grow">
@@ -471,27 +503,15 @@ function inspector(app) {
             <div data-tagbar="breeze"></div>
           </div>` : ""}
           ${(!showDrama3 || !showBreeze) ? `<button type="button" class="linkish small" data-action="toggle-all-enhance">Show ${!showDrama3 ? "Drama 3" : "Breeze-TTS-2"} fields too</button>` : ""}
-        </div>
-        ${fit(line)}
-        <div class="grid-2">
-          <button type="button" class="btn" data-action="listen">${icon("speaker")} Original</button>
-          ${app.boot.gpu ? `<button type="button" class="btn btn-primary" data-action="preview" data-busy="lines">${icon("play", 14)} Preview dub</button>
-          <button type="button" class="btn" data-action="take" data-busy="lines">New take</button>` : ""}
-          <button type="button" class="btn" data-action="translate" data-busy="lines">${againLabel(app)}</button>
-        </div>
+        </div>`}
         <div class="row align-center">
           <div class="run-status grow" data-run="lines" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
           <button type="button" class="btn btn-small" data-stop="lines" data-action="interrupt" data-kind="lines" disabled>Interrupt</button>
         </div>
-        ${app.boot.gpu ? "" : '<p class="small info-text">Preview and New take run in Studio.</p>'}
         <div class="players">
           <label class="player-row"><span>Original segment</span><audio controls preload="none" src="${originalSrc}" data-player="original"></audio></label>
           ${app.boot.gpu ? `<label class="player-row"><span>Dub preview</span><audio controls preload="none" src="${previewSrc}" data-player="preview"></audio></label>` : ""}
         </div>
-        <label class="check">
-          <button type="button" class="switch" role="switch" aria-checked="${line.dub}" data-action="dub" data-line="${app.focus}" aria-label="Dub this line"></button>
-          <span>Dub this line <span class="muted">· off keeps the original ${same ? "audio" : "voice"}</span></span>
-        </label>
         <details class="sub">
           <summary><strong>${same ? "Rewrite" : "Translate"} by hand in a chat model</strong></summary>
           <div class="stack-12 top-gap">
@@ -845,6 +865,13 @@ export function bindReview(app) {
     } else if (action === "timeline-zoom") {
       app.timelineSpan = Number(target.dataset.span) || 0;
       app.render();
+    } else if (action === "toggle-timeline") {
+      app.timelineCollapsed = !app.timelineCollapsed;
+      app.render();
+    } else if (action === "inspector-tab") {
+      await flushPendingReviewEdits(app);
+      app.inspectorTab = target.dataset.tab === "enhance" ? "enhance" : "edit";
+      app.render();
     } else if (action === "toggle-video") {
       app.videoOpen = !app.videoOpen;
       app.render();
@@ -934,6 +961,9 @@ export function bindReview(app) {
       }
     } else if (action === "filter") {
       app.filter = target.dataset.filter;
+      app.render();
+    } else if (action === "triage-filter") {
+      app.filter = target.dataset.triage || "all";
       app.render();
     } else if (action === "dub") {
       edit(app, "line/dub", {line: index, dub: target.getAttribute("aria-checked") !== "true"});

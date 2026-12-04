@@ -193,9 +193,9 @@ export function renderResult(app) {
   if (!result) {
     return `
       <div class="card card-pad empty-state">
-        <h2>No dub yet</h2>
-        <p class="muted">${app.boot.gpu ? "Generate the dub on the Dub step; it opens here when it is done."
-          : "Generate the dub in Studio; it opens here once this project is loaded again."}</p>
+        <h1>No dub yet</h1>
+        <p class="muted">${app.boot.gpu ? "Choose voices and timing in Dub, then generate your first take."
+          : "Generate the dub in Studio, then reload this project to watch it here."}</p>
         <button type="button" class="btn btn-primary" data-action="to-dub">Go to Dub</button>
       </div>`;
   }
@@ -222,8 +222,11 @@ export function renderResult(app) {
         ${standaloneLipSyncUrl(result) ? "" : controls(app, result)}
         <div class="player-slot" id="player-slot"></div>
       </section>
-      <div class="output-grid">
-        ${downloads(result)}${lipSyncCard(app, result)}${exportCard(app, result)}${wordsCard(app, result)}${shareCard(app)}
+      <div class="output-primary-grid">
+        ${downloads(result)}${exportCard(app, result)}
+      </div>
+      <div class="output-secondary-grid">
+        ${lipSyncCard(app, result)}${wordsCard(app, result)}${shareCard(app)}
       </div>
     </div>`;
 }

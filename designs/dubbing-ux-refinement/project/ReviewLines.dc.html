@@ -1,0 +1,805 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dubbing — 2 · Review Lines Workbench</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #087f6c; text-decoration: none; }
+    a:hover { color: #066555; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Source Sans 3", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Unified Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 20px; background: {{t.chrome}}; color: {{t.chromeText}}; border-bottom: 1px solid {{t.chromeLine}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.chromeRaised}}; border: 1px solid {{t.chromeLine}}; color: {{t.chromeAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 6h10M8 3v3M5 6c0 4 3 7 7 8M11 6c-1 4-4 7-8 8"></path>
+          <path d="M13 21l4-9 4 9M14.5 18h5"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em">Dubbing</span>
+      <span style="width: 1px; height: 18px; background: {{t.chromeLine}}"></span>
+      <select aria-label="Active dubbing project" style="min-height: 34px; max-width: 240px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 13px; font-weight: 600">
+        <option selected="selected">tokyo_station_ep04 · JA → EN</option>
+        <option>product_keynote_q4 · EN → ZH</option>
+      </select>
+      <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.chromeMuted}}">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.chromeAccent}}"></span>
+        Line edits auto-saved
+      </span>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 11px; border-radius: 999px; background: {{t.chromeRaised}}; border: 1px solid {{t.chromeLine}}; font-size: 12.5px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.chromeAccent}}"></span>
+        GPU ready
+      </span>
+      <a href="BatchAndModals.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">Batch</a>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="color: {{t.chromeAccent}}" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path></svg>
+        Auto-dub
+      </button>
+      <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">Save project</button>
+    </div>
+  </header>
+
+  <!-- Tier 2: Connected 5-Step Pipeline Stepper Rail -->
+  <nav aria-label="Dubbing stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Source
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <span aria-current="step" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 12px 4px 6px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 13.5px; font-weight: 700">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">2</span>
+        Review lines
+        <span style="padding: 2px 7px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700">4 attention</span>
+      </span>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="DubSettings.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+        Dub
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="LipSyncWorkbench.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.muted}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px dashed {{t.muted}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+        Lip sync
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="ResultAndShare.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">5</span>
+        Result
+      </a>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; align-items: center; gap: 8px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; min-height: 30px; padding: 0 11px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Japanese → English</a>
+      <a href="DubSettings.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 13px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Next: Dub →</a>
+    </div>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="width: 100%; max-width: 1440px; margin: 0 auto; padding: 14px 20px 28px; display: flex; flex-direction: column; gap: 12px">
+
+    <!-- Compact Unified Readiness & Batch Tools Bar -->
+    <section aria-label="Line readiness and bulk tools" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px">
+      <!-- Left: Progress Bar + Clickable Triage Counters -->
+      <div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 7px">
+        <div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px">
+          <h1 class="display" style="margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">42 of 49 lines ready to dub</h1>
+          <span class="mono" style="font-size: 12px; color: {{t.muted}}">3 speakers · 04:18 · 18 Drama 3 enhanced</span>
+        </div>
+        <div role="img" aria-label="42 ready, 3 warnings, 1 take failed, 3 original voice" style="display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: {{t.lane}}">
+          <span style="width: 85.7%; background: {{t.accent}}"></span>
+          <span style="width: 6.1%; background: {{t.amber}}"></span>
+          <span style="width: 2.1%; background: {{t.flag}}"></span>
+          <span style="width: 6.1%; background: {{t.off}}"></span>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12px; color: {{t.muted}}">
+          <span style="display: inline-flex; align-items: center; gap: 5px"><span style="width: 8px; height: 8px; border-radius: 2px; background: {{t.accent}}"></span><strong style="color: {{t.text}}">42</strong> ready</span>
+          <button type="button" onClick="{{ filterAttention }}" style="display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: {{t.warn}}; font-weight: 700; font-size: 12px"><span style="width: 8px; height: 8px; border-radius: 2px; background: {{t.amber}}"></span>2 too long · 1 untranslated</button>
+          <button type="button" onClick="{{ filterFailed }}" style="display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: {{t.flag}}; font-weight: 700; font-size: 12px"><span style="width: 8px; height: 8px; border-radius: 2px; background: {{t.flag}}"></span>1 take failed</button>
+          <span style="display: inline-flex; align-items: center; gap: 5px"><span style="width: 8px; height: 8px; border-radius: 2px; background: {{t.off}}"></span><strong style="color: {{t.text}}">3</strong> original voice</span>
+        </div>
+      </div>
+
+      <!-- Right: Grouped Quality & View Tools -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 7px">
+        <button type="button" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Fill untranslated (1)</button>
+        <div style="display: inline-flex; align-items: stretch; border: 1px solid {{t.line}}; border-radius: 8px; overflow: hidden; background: {{t.surface}}">
+          <button type="button" style="display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; border: 0; background: transparent; color: {{t.text}}; font-size: 12.5px; font-weight: 600">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: {{t.accent}}" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"></path></svg>
+            Enhance
+          </button>
+          <select aria-label="Enhance target engine" style="min-height: 32px; padding: 0 8px; border: 0; border-left: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 12px; font-weight: 600">
+            <option selected="selected">Drama 3</option>
+            <option>Breeze-TTS-2</option>
+            <option>Both</option>
+          </select>
+        </div>
+        <button type="button" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Check translations</button>
+        <button type="button" onClick="{{ toggleCombine }}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{ combineBtnBorder }}; background: {{ combineBtnBg }}; color: {{ combineBtnFg }}; font-size: 12.5px; font-weight: 600">Auto-combine · Context</button>
+        <div role="group" aria-label="View layout" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+          <button type="button" onClick="{{ setBoardView }}" aria-pressed="{{ isBoardStr }}" style="min-height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ boardViewBg }}; color: {{ boardViewFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ boardViewShadow }}">Board</button>
+          <button type="button" onClick="{{ setTableView }}" aria-pressed="{{ isTableStr }}" style="min-height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ tableViewBg }}; color: {{ tableViewFg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ tableViewShadow }}">Table</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Multi-Speaker Timeline -->
+    <section aria-label="Speaker timeline" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; padding: 10px 16px; display: flex; flex-direction: column; gap: 8px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px">
+        <button type="button" onClick="{{ toggleTimeline }}" aria-expanded="{{ timelineOpenStr }}" style="display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; font-size: 13.5px; font-weight: 700; color: {{t.text}}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+          Speaker timeline
+        </button>
+        <span style="font-size: 12px; color: {{t.muted}}">Striped = needs attention · amber underline = overlap · faded = original voice</span>
+        <span style="flex: 1"></span>
+        <div role="group" aria-label="Timeline zoom" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; background: {{t.lane}}">
+          <sc-for list="{{ zoomOpts }}" as="z" hint-placeholder-count="3">
+            <button type="button" onClick="{{ z.pick }}" aria-pressed="{{ z.pressed }}" style="min-height: 26px; padding: 0 9px; border: 0; border-radius: 5px; background: {{ z.bg }}; color: {{ z.fg }}; font-size: 11.5px; font-weight: 600">{{ z.label }}</button>
+          </sc-for>
+        </div>
+        <span class="mono" style="font-size: 12px; font-weight: 600; color: {{t.accentText}}">Line #{{ activeLine.num }} · {{ activeLine.start }} – {{ activeLine.end }}</span>
+      </div>
+
+      <sc-if value="{{ timelineOpen }}" hint-placeholder-val="{{ true }}">
+        <div style="display: grid; grid-template-columns: 108px minmax(0, 1fr); gap: 5px 12px; align-items: center">
+          <span></span>
+          <div class="mono" style="display: flex; justify-content: space-between; font-size: 11px; color: {{t.muted}}">
+            <span>0:00</span><span>1:04</span><span>2:09</span><span>3:13</span><span>4:18</span>
+          </div>
+
+          <!-- Lane 1: Haruka -->
+          <span style="display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: {{t.text}}">
+            <span style="width: 9px; height: 9px; border-radius: 3px; background: #1864ab; flex: none"></span>Haruka
+          </span>
+          <div style="position: relative; height: 26px; border-radius: 6px; background: {{t.lane}}">
+            <button type="button" aria-label="Jump to line 1" onClick="{{ jump1 }}" style="position: absolute; left: 2%; width: 7%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #1864ab"></button>
+            <button type="button" aria-label="Jump to line 3" onClick="{{ jump3 }}" style="position: absolute; left: 16%; width: 11%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #1864ab; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,0.5) 0 4px, transparent 4px 8px); outline: {{ focusRing3 }}; outline-offset: 2px"></button>
+            <button type="button" aria-label="Jump to line 5" onClick="{{ jump5 }}" style="position: absolute; left: 39%; width: 9%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #1864ab; box-shadow: inset 0 -3px 0 #d97a2b"></button>
+            <span style="position: absolute; left: 61%; width: 12%; top: 4px; height: 18px; border-radius: 4px; background: #1864ab"></span>
+            <span style="position: absolute; left: 82%; width: 8%; top: 4px; height: 18px; border-radius: 4px; background: #1864ab; opacity: 0.3"></span>
+          </div>
+
+          <!-- Lane 2: Kenji -->
+          <span style="display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: {{t.text}}">
+            <span style="width: 9px; height: 9px; border-radius: 3px; background: #2b8a3e; flex: none"></span>Kenji
+          </span>
+          <div style="position: relative; height: 26px; border-radius: 6px; background: {{t.lane}}">
+            <button type="button" aria-label="Jump to line 2" onClick="{{ jump2 }}" style="position: absolute; left: 10%; width: 5.5%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #2b8a3e"></button>
+            <button type="button" aria-label="Jump to line 4" onClick="{{ jump4 }}" style="position: absolute; left: 29%; width: 8%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #2b8a3e; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,0.55) 0 4px, transparent 4px 8px)"></button>
+            <span style="position: absolute; left: 45%; width: 10%; top: 4px; height: 18px; border-radius: 4px; background: #2b8a3e; box-shadow: inset 0 -3px 0 #d97a2b"></span>
+            <span style="position: absolute; left: 75%; width: 6%; top: 4px; height: 18px; border-radius: 4px; background: #2b8a3e"></span>
+          </div>
+
+          <!-- Lane 3: Conductor -->
+          <span style="display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: {{t.text}}">
+            <span style="width: 9px; height: 9px; border-radius: 3px; background: #c92a2a; flex: none"></span>Conductor
+          </span>
+          <div style="position: relative; height: 26px; border-radius: 6px; background: {{t.lane}}">
+            <button type="button" aria-label="Jump to line 6" onClick="{{ jump6 }}" style="position: absolute; left: 53%; width: 6%; top: 4px; height: 18px; border: 0; border-radius: 4px; background: #c92a2a; opacity: 0.35"></button>
+            <span style="position: absolute; left: 91%; width: 7%; top: 4px; height: 18px; border-radius: 4px; background: #c92a2a; opacity: 0.35"></span>
+          </div>
+
+          <!-- Playhead -->
+          <span></span>
+          <div style="position: relative; height: 4px; border-radius: 2px; background: {{t.lineSoft}}" aria-hidden="true">
+            <span style="position: absolute; left: 16%; top: -4px; width: 12px; height: 12px; margin-left: -6px; border-radius: 999px; background: {{t.accent}}"></span>
+          </div>
+        </div>
+      </sc-if>
+    </section>
+
+    <!-- Master-Detail Workbench Split -->
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <!-- Left: Dialogue Board or Bulk Table -->
+      <section aria-label="Dialogue lines" style="flex: 999 1 720px; min-width: 0; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden">
+
+        <!-- Filter Bar + Undo/Redo -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid {{t.lineSoft}}">
+          <div role="group" aria-label="Filter dialogue lines" style="display: flex; flex-wrap: wrap; gap: 3px; padding: 3px; border-radius: 9px; background: {{t.lane}}">
+            <sc-for list="{{ filterPills }}" as="fp" hint-placeholder-count="6">
+              <button type="button" onClick="{{ fp.pick }}" aria-pressed="{{ fp.pressed }}" style="min-height: 30px; padding: 0 10px; border: 0; border-radius: 7px; background: {{ fp.bg }}; color: {{ fp.fg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ fp.shadow }}">{{ fp.label }}</button>
+            </sc-for>
+          </div>
+          <span style="flex: 1"></span>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <button type="button" title="Undo line edit (Ctrl+Z)" style="display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 010 11H11"></path></svg>
+              Undo
+            </button>
+            <button type="button" title="Redo line edit (Ctrl+Shift+Z)" style="display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.muted}}; font-size: 12.5px; font-weight: 600">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 14l5-5-5-5"></path><path d="M20 9H9.5a5.5 5.5 0 000 11H13"></path></svg>
+              Redo
+            </button>
+          </div>
+        </div>
+
+        <!-- Contextual Multi-Select Picks Action Bar -->
+        <sc-if value="{{ hasPicks }}" hint-placeholder-val="{{ true }}">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 14px; background: {{t.accentSoft}}; border-bottom: 1px solid {{t.line}}">
+            <strong style="font-size: 13px; color: {{t.accentText}}">{{ picksCountLabel }}</strong>
+            <span style="font-size: 12px; color: {{t.accentText}}; opacity: 0.85">Batch actions target picked rows</span>
+            <span style="flex: 1"></span>
+            <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Combine group</button>
+            <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Translate again</button>
+            <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Enhance</button>
+            <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">New takes</button>
+            <button type="button" onClick="{{ clearPicks }}" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: transparent; color: {{t.accentText}}; font-size: 12.5px; font-weight: 600">Clear</button>
+          </div>
+        </sc-if>
+
+        <!-- BOARD VIEW -->
+        <sc-if value="{{ isBoardView }}" hint-placeholder-val="{{ true }}">
+          <!-- Table Header Strip -->
+          <div style="display: grid; grid-template-columns: 28px 30px 76px minmax(0, 1fr) 82px 124px 44px; gap: 10px; align-items: center; padding: 8px 14px; background: {{t.raised}}; border-bottom: 1px solid {{t.lineSoft}}; font-size: 11.5px; font-weight: 700; color: {{t.muted}}; text-transform: uppercase; letter-spacing: 0.04em">
+            <span><input type="checkbox" aria-label="Select all visible lines" style="width: 16px; height: 16px; accent-color: {{t.accent}}"></span>
+            <span>#</span>
+            <span>Time</span>
+            <span>Original → English</span>
+            <span>Fit</span>
+            <span>Status</span>
+            <span>Dub</span>
+          </div>
+
+          <!-- Dialogue Rows -->
+          <div style="display: flex; flex-direction: column">
+            <sc-for list="{{ visibleLines }}" as="ln" hint-placeholder-count="6">
+              <div style="display: grid; grid-template-columns: 28px 30px 76px minmax(0, 1fr) 82px 124px 44px; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid {{t.lineSoft}}; background: {{ ln.rowBg }}; box-shadow: {{ ln.rowRail }}">
+                <span>
+                  <input type="checkbox" checked="{{ ln.picked }}" onChange="{{ ln.togglePick }}" aria-label="{{ ln.pickAria }}" style="width: 16px; height: 16px; accent-color: {{t.accent}}; cursor: pointer">
+                </span>
+                <span class="mono" style="font-size: 12.5px; color: {{t.muted}}; font-weight: 600">{{ ln.num }}</span>
+                <span class="mono" style="display: flex; flex-direction: column; font-size: 11.5px; color: {{t.muted}}">
+                  <strong style="color: {{t.text}}; font-weight: 600">{{ ln.start }}</strong>
+                  <span>{{ ln.dur }}</span>
+                </span>
+                <button type="button" onClick="{{ ln.select }}" style="display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 0; border: 0; background: none; text-align: left">
+                  <span style="display: flex; align-items: baseline; gap: 8px; min-width: 0">
+                    <span style="font-size: 12px; font-weight: 700; color: {{ ln.spkColor }}; flex: none">{{ ln.speaker }}</span>
+                    <span style="font-size: 12.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ ln.source }}</span>
+                  </span>
+                  <span style="font-size: 15px; font-weight: 600; color: {{ ln.transColor }}; font-style: {{ ln.transStyle }}">{{ ln.translation }}</span>
+                  <sc-if value="{{ ln.hasEnhance }}" hint-placeholder-val="{{ false }}">
+                    <span style="display: inline-flex; align-items: center; gap: 6px; margin-top: 1px; min-width: 0">
+                      <span style="padding: 1px 6px; border-radius: 999px; background: {{t.lane}}; color: {{t.muted}}; font-size: 10.5px; font-weight: 700; flex: none">{{ ln.enhanceEngine }}</span>
+                      <span class="mono" style="font-size: 11.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ ln.enhancePreview }}</span>
+                    </span>
+                  </sc-if>
+                  <sc-if value="{{ ln.hasNote }}" hint-placeholder-val="{{ false }}">
+                    <span style="font-size: 12px; font-weight: 600; color: {{ ln.noteColor }}">{{ ln.note }}</span>
+                  </sc-if>
+                </button>
+                <!-- Mini Fit Gauge -->
+                <span style="display: flex; flex-direction: column; gap: 4px">
+                  <span style="position: relative; height: 6px; border-radius: 3px; background: {{t.lane}}; display: block">
+                    <span style="position: absolute; left: 0; top: 0; bottom: 0; width: {{ ln.fitPct }}; border-radius: 3px; background: {{ ln.fitBarColor }}"></span>
+                    <span style="position: absolute; left: 62.5%; top: -2px; bottom: -2px; width: 2px; background: {{t.muted}}"></span>
+                  </span>
+                  <span class="mono" style="font-size: 11.5px; font-weight: 600; color: {{ ln.fitTextColor }}">{{ ln.fitSpeed }}</span>
+                </span>
+                <!-- Status Flag -->
+                <span style="display: flex; flex-direction: column; align-items: flex-start; gap: 4px">
+                  <sc-if value="{{ ln.hasFlag }}" hint-placeholder-val="{{ true }}">
+                    <span style="padding: 2px 8px; border-radius: 999px; background: {{ ln.flagBg }}; color: {{ ln.flagFg }}; font-size: 11.5px; font-weight: 700; white-space: nowrap">{{ ln.flagLabel }}</span>
+                  </sc-if>
+                </span>
+                <!-- Dub Switch -->
+                <button type="button" role="switch" aria-checked="{{ ln.dubStr }}" aria-label="{{ ln.dubAria }}" onClick="{{ ln.toggleDub }}" style="position: relative; width: 38px; height: 22px; border: 0; border-radius: 999px; background: {{ ln.switchBg }}; padding: 0">
+                  <span style="position: absolute; top: 3px; left: {{ ln.switchKnob }}; width: 16px; height: 16px; border-radius: 999px; background: #ffffff"></span>
+                </button>
+              </div>
+            </sc-for>
+          </div>
+        </sc-if>
+
+        <!-- BULK TABLE VIEW -->
+        <sc-if value="{{ isTableView }}" hint-placeholder-val="{{ false }}">
+          <div style="overflow-x: auto">
+            <table style="width: 100%; border-collapse: collapse; font-size: 13px">
+              <thead>
+                <tr style="background: {{t.raised}}; border-bottom: 1px solid {{t.line}}; text-align: left; color: {{t.muted}}; font-size: 11.5px; text-transform: uppercase">
+                  <th style="padding: 8px 10px">#</th>
+                  <th style="padding: 8px 8px">Start</th>
+                  <th style="padding: 8px 8px">End</th>
+                  <th style="padding: 8px 8px">Speaker</th>
+                  <th style="padding: 8px 8px">Original</th>
+                  <th style="padding: 8px 8px">English translation</th>
+                  <th style="padding: 8px 10px">Dub</th>
+                </tr>
+              </thead>
+              <tbody>
+                <sc-for list="{{ visibleLines }}" as="ln" hint-placeholder-count="6">
+                  <tr style="border-bottom: 1px solid {{t.lineSoft}}">
+                    <td class="mono" style="padding: 6px 10px; color: {{t.muted}}">{{ ln.num }}</td>
+                    <td style="padding: 6px 6px"><input class="mono" value="{{ ln.startFull }}" aria-label="Start time" style="width: 78px; min-height: 32px; padding: 0 7px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px"></td>
+                    <td style="padding: 6px 6px"><input class="mono" value="{{ ln.endFull }}" aria-label="End time" style="width: 78px; min-height: 32px; padding: 0 7px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px"></td>
+                    <td style="padding: 6px 6px"><input value="{{ ln.speaker }}" aria-label="Speaker" style="width: 88px; min-height: 32px; padding: 0 7px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px"></td>
+                    <td style="padding: 6px 6px"><textarea rows="2" aria-label="Original text" style="width: 100%; min-width: 170px; padding: 5px 7px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">{{ ln.source }}</textarea></td>
+                    <td style="padding: 6px 6px"><textarea rows="2" aria-label="Translation text" style="width: 100%; min-width: 210px; padding: 5px 7px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">{{ ln.translation }}</textarea></td>
+                    <td style="padding: 6px 10px; text-align: center"><input type="checkbox" checked="{{ ln.dub }}" aria-label="Dub line" style="width: 16px; height: 16px; accent-color: {{t.accent}}"></td>
+                  </tr>
+                </sc-for>
+              </tbody>
+            </table>
+          </div>
+        </sc-if>
+      </section>
+
+      <!-- Right: Zero-Scroll Tabbed Line Inspector -->
+      <aside aria-label="Line inspector" style="flex: 1 1 390px; min-width: 0; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+        <!-- Inspector Fixed Header -->
+        <div style="display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid {{t.lineSoft}}">
+          <strong class="display" style="font-size: 15.5px; color: {{t.text}}">Line {{ activeLine.num }}</strong>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; font-size: 12px; font-weight: 700; color: {{ activeLine.spkColor }}">{{ activeLine.speaker }}</span>
+          <sc-if value="{{ activeLine.hasFlag }}" hint-placeholder-val="{{ true }}">
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{ activeLine.flagBg }}; color: {{ activeLine.flagFg }}; font-size: 11.5px; font-weight: 700">{{ activeLine.flagLabel }}</span>
+          </sc-if>
+          <span style="flex: 1"></span>
+          <button type="button" onClick="{{ toggleVideo }}" aria-pressed="{{ videoOpenStr }}" aria-label="Toggle video preview" title="Toggle video monitor" style="width: 32px; height: 32px; border-radius: 7px; border: 1px solid {{ videoBtnBorder }}; background: {{ videoBtnBg }}; color: {{ videoBtnFg }}; display: inline-flex; align-items: center; justify-content: center">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="2"></rect><path d="M16 10l6-4v12l-6-4z"></path></svg>
+          </button>
+          <button type="button" onClick="{{ prevLine }}" aria-label="Previous line" style="width: 32px; height: 32px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; display: inline-flex; align-items: center; justify-content: center">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+          </button>
+          <button type="button" onClick="{{ nextLine }}" aria-label="Next line" style="width: 32px; height: 32px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; display: inline-flex; align-items: center; justify-content: center">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+          </button>
+        </div>
+
+        <!-- Compact Synced Video Clip + Inline A/B Audition Strip (Always Accessible at Top) -->
+        <sc-if value="{{ videoOpen }}" hint-placeholder-val="{{ true }}">
+          <div style="background: #101816; border-bottom: 1px solid {{t.lineSoft}}">
+            <div style="position: relative; height: 132px; display: flex; align-items: center; justify-content: center; overflow: hidden">
+              <svg width="390" height="132" viewBox="0 0 390 132" aria-hidden="true" style="width: 100%; height: 100%">
+                <rect width="390" height="132" fill="#141e1b"></rect>
+                <circle cx="195" cy="54" r="22" fill="#2d4940"></circle>
+                <path d="M156 122c6-28 20-40 39-40s33 12 39 40" fill="#233a33"></path>
+                <rect x="34" y="102" width="322" height="22" rx="5" fill="rgba(10,16,14,0.8)"></rect>
+              </svg>
+              <span style="position: absolute; bottom: 10px; left: 20px; right: 20px; text-align: center; color: #e9f1ed; font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ activeLine.translation }}</span>
+              <span class="mono" style="position: absolute; top: 8px; left: 10px; padding: 2px 7px; border-radius: 5px; background: rgba(10,16,14,0.82); color: #a9bdb3; font-size: 11px">{{ activeLine.start }} – {{ activeLine.end }} ({{ activeLine.dur }})</span>
+              <button type="button" style="position: absolute; top: 8px; right: 10px; display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid rgba(102,216,187,0.45); background: rgba(10,16,14,0.85); color: #66d8bb; font-size: 11.5px; font-weight: 600">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+                Play clip
+              </button>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- Dual Quick Audition Bar (Original vs Dub Preview) -->
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 9px 14px; background: {{t.raised}}; border-bottom: 1px solid {{t.lineSoft}}">
+          <button type="button" style="display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: {{t.muted}}" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"></path><path d="M15.5 8.5a5 5 0 010 7"></path></svg>
+            <span>Original</span>
+            <span class="mono" style="margin-left: auto; font-size: 11px; color: {{t.muted}}">{{ activeLine.dur }}</span>
+          </button>
+          <button type="button" style="display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 10px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+            <span>Preview dub</span>
+            <span class="mono" style="margin-left: auto; font-size: 11px; opacity: 0.9">Drama 3</span>
+          </button>
+        </div>
+
+        <!-- Inspector 3-Tab Switcher (Eliminates Endless Sidebar Scrolling) -->
+        <div role="tablist" aria-label="Inspector sections" style="display: flex; gap: 2px; padding: 6px 14px 0; border-bottom: 1px solid {{t.lineSoft}}; background: {{t.surface}}">
+          <sc-for list="{{ inspectorTabs }}" as="it" hint-placeholder-count="3">
+            <button type="button" role="tab" aria-selected="{{ it.selected }}" onClick="{{ it.pick }}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 11px; border: 0; border-bottom: 2px solid {{ it.border }}; background: transparent; color: {{ it.fg }}; font-size: 13px; font-weight: 700">
+              {{ it.label }}
+              <sc-if value="{{ it.hasDot }}" hint-placeholder-val="{{ false }}">
+                <span style="width: 6px; height: 6px; border-radius: 999px; background: {{t.accent}}"></span>
+              </sc-if>
+            </button>
+          </sc-for>
+        </div>
+
+        <!-- TAB 1: Edit & Fit -->
+        <sc-if value="{{ isTabEdit }}" hint-placeholder-val="{{ true }}">
+          <div style="padding: 14px; display: flex; flex-direction: column; gap: 12px">
+            <sc-if value="{{ activeLine.hasNote }}" hint-placeholder-val="{{ false }}">
+              <div style="padding: 9px 11px; border-radius: 8px; background: {{ activeLine.flagBg }}; color: {{ activeLine.flagFg }}; font-size: 12.5px; font-weight: 600">
+                {{ activeLine.note }}
+              </div>
+            </sc-if>
+
+            <!-- Start / End / Speaker -->
+            <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px">
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+                Start
+                <input class="mono" value="{{ activeLine.startFull }}" style="min-height: 36px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px">
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+                End
+                <input class="mono" value="{{ activeLine.endFull }}" style="min-height: 36px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px">
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+                Speaker
+                <input value="{{ activeLine.speaker }}" style="min-height: 36px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px">
+              </label>
+            </div>
+
+            <!-- Original & Translation Text -->
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600">
+              Original
+              <textarea rows="2" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; resize: vertical">{{ activeLine.source }}</textarea>
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600">
+              <span>Translation <span style="font-weight: 400; color: {{t.muted}}">· plain text for subtitles &amp; word timing</span></span>
+              <textarea rows="3" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1.5px solid {{t.accent}}; background: {{t.surface}}; color: {{t.text}}; font-size: 14px; resize: vertical">{{ activeLine.translation }}</textarea>
+            </label>
+
+            <!-- Slot Fit Comparison Card -->
+            <div style="padding: 11px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 8px">
+              <div style="display: flex; align-items: center; justify-content: space-between">
+                <strong style="font-size: 12.5px; color: {{t.text}}">Fit in the slot</strong>
+                <span class="mono" style="font-size: 12px; font-weight: 700; color: {{ activeLine.fitTextColor }}">about {{ activeLine.fitSpeed }}</span>
+              </div>
+              <div style="display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 6px 10px; align-items: center" aria-hidden="true">
+                <span style="font-size: 11.5px; color: {{t.muted}}">Original</span>
+                <div style="position: relative; height: 14px; border-radius: 4px; background: {{t.lane}}">
+                  <span style="position: absolute; left: 0; top: 0; bottom: 0; width: 46%; border-radius: 4px; background: {{t.off}}"></span>
+                </div>
+                <span style="font-size: 11.5px; color: {{t.muted}}">Dub take</span>
+                <div style="position: relative; height: 14px; border-radius: 4px; background: {{t.lane}}">
+                  <span style="position: absolute; left: 0; top: 0; bottom: 0; width: {{ activeLine.fitPct }}; border-radius: 4px; background: {{ activeLine.fitBarColor }}"></span>
+                  <span style="position: absolute; left: 46%; top: -3px; bottom: -3px; width: 2px; background: {{t.text}}"></span>
+                </div>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">{{ activeLine.fitHint }}</span>
+            </div>
+
+            <!-- Secondary Line Actions -->
+            <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+              <button type="button" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">New take</button>
+              <button type="button" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Translate again</button>
+            </div>
+
+            <!-- Structural Row Footer -->
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 10px; border-top: 1px solid {{t.lineSoft}}">
+              <button type="button" style="min-height: 32px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Add after</button>
+              <button type="button" style="min-height: 32px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Split line</button>
+              <span style="flex: 1"></span>
+              <button type="button" style="min-height: 32px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.flag}}; font-size: 12px; font-weight: 600">Delete</button>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- TAB 2: Speech Enhancement Tags -->
+        <sc-if value="{{ isTabEnhance }}" hint-placeholder-val="{{ false }}">
+          <div style="padding: 14px; display: flex; flex-direction: column; gap: 12px">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+              <span style="font-size: 12.5px; color: {{t.muted}}">Active engine: <strong style="color: {{t.text}}">Drama 3</strong></span>
+              <div style="display: flex; gap: 6px">
+                <button type="button" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 12px; font-weight: 700">Auto Drama 3</button>
+                <button type="button" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Drama 3 → Breeze</button>
+              </div>
+            </div>
+
+            <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600">
+              <span>Drama 3 enhanced <span style="font-weight: 400; color: {{t.muted}}">· [delivery cues] &amp; &lt;scoped&gt; tags</span></span>
+              <textarea rows="3" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 13px">[urgent, slightly breathless] [sighs] If we miss the 8:14 express, &lt;emphasis&gt;there isn't another train&lt;/emphasis&gt; until morning.</textarea>
+            </label>
+
+            <div style="display: flex; flex-wrap: wrap; gap: 5px">
+              <button type="button" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 11.5px; font-weight: 600">[sighs]</button>
+              <button type="button" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 11.5px; font-weight: 600">[laughs]</button>
+              <button type="button" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 11.5px; font-weight: 600">[clears throat]</button>
+              <button type="button" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 11.5px; font-weight: 600">&lt;whisper&gt;</button>
+              <button type="button" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 11.5px; font-weight: 600">&lt;emphasis&gt;</button>
+            </div>
+
+            <div style="padding-top: 10px; border-top: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 8px">
+              <strong style="font-size: 12.5px; color: {{t.text}}">Breeze-TTS-2 enhanced</strong>
+              <input value="Urgent, breathless tone, slightly hushed" aria-label="Breeze voice direction" style="min-height: 36px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">
+              <textarea rows="2" aria-label="Breeze spoken text" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px">(sighs) If we miss the 8:14 express, there isn't another train until morning.</textarea>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- TAB 3: Translate by Hand -->
+        <sc-if value="{{ isTabHand }}" hint-placeholder-val="{{ false }}">
+          <div style="padding: 14px; display: flex; flex-direction: column; gap: 11px">
+            <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}">Copies picked lines (or every line) with timestamps, style, and notes. No API key required; replies match copied lines even after other edits.</p>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer">
+              <input type="checkbox" checked="checked" style="width: 15px; height: 15px; accent-color: {{t.accent}}">
+              Shorten long lines
+            </label>
+            <label style="display: flex; align-items: center; gap: 7px; font-size: 12.5px; cursor: pointer">
+              <input type="checkbox" style="width: 15px; height: 15px; accent-color: {{t.accent}}">
+              Mark Chinese readings (pinyin)
+            </label>
+            <button type="button" style="align-self: flex-start; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px; font-weight: 600">Copy translation prompt (2 picked)</button>
+            <label style="display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; font-weight: 600">
+              Pasted JSON reply
+              <textarea class="mono" rows="4" placeholder='["First line", "Second line"]' style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px"></textarea>
+            </label>
+            <button type="button" style="min-height: 36px; padding: 0 12px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Apply pasted translations</button>
+          </div>
+        </sc-if>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["Light","Dark"],"default":"Light"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      filter: 'all',
+      viewMode: 'board',
+      timelineOpen: true,
+      zoom: 'all',
+      videoOpen: true,
+      inspectorTab: 'edit',
+      activeIdx: 2,
+      combineMode: false,
+      picks: { 0: true, 1: true },
+      dubOverrides: {}
+    };
+  }
+  renderVals() {
+    const dark = (this.props.theme ?? 'Light') === 'Dark';
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#1e2c28', line: '#34463e', lineSoft: '#2a3a34',
+      text: '#e9f1ed', muted: '#a9bdb3', accent: '#66d8bb', accentInk: '#0b2a23', accentSoft: '#1f3d35',
+      accentText: '#8ee6cf', selected: '#1c332d', lane: '#22312c', off: '#3d514a', amber: '#e08a43',
+      flag: '#ffb3cc', flagBg: '#4a1f2e', warn: '#fdba74', warnBg: '#432010', info: '#a5c8ff', infoBg: '#1c2d47',
+      quiet: '#b8c7c0', quietBg: '#26342f',
+      chrome: '#0a100e', chromeRaised: '#17221f', chromeLine: '#34463e', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.35)'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#f7f9f8', line: '#dbe3df', lineSoft: '#e8eeeb',
+      text: '#202e2b', muted: '#4f605a', accent: '#087f6c', accentInk: '#ffffff', accentSoft: '#e3f1ec',
+      accentText: '#075b4e', selected: '#f2faf7', lane: '#eef2f0', off: '#c9d4cf', amber: '#d97a2b',
+      flag: '#94264f', flagBg: '#fbe3ea', warn: '#8a420e', warnBg: '#fdecdc', info: '#1d4f9a', infoBg: '#e3eefc',
+      quiet: '#4b5a55', quietBg: '#eef2f0',
+      chrome: '#141c1a', chromeRaised: '#1e2c28', chromeLine: '#3a4a45', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.12)'
+    };
+
+    const rawLines = [
+      {
+        num: 1, start: '0:04.2', end: '0:06.8', startFull: '0:04.200', endFull: '0:06.800', dur: '2.6 s',
+        speaker: 'Haruka', spkColor: '#1864ab',
+        source: 'もうすぐ最終の新幹線が出るよ。',
+        translation: 'The last bullet train is leaving any minute.',
+        enhanceEngine: 'Drama 3', enhancePreview: '[hurried] The last bullet train is leaving any minute.',
+        fitNum: 1.1, fitHint: 'Fits comfortably at 1.1× inside the 2.6 s slot.',
+        flag: 'combine', flagLabel: 'To combine', note: '', dubDefault: true
+      },
+      {
+        num: 2, start: '0:07.1', end: '0:08.5', startFull: '0:07.100', endFull: '0:08.500', dur: '1.4 s',
+        speaker: 'Haruka', spkColor: '#1864ab',
+        source: '急がないと間に合わない！',
+        translation: "If we don't hurry we'll miss it!",
+        enhanceEngine: '', enhancePreview: '',
+        fitNum: 1.2, fitHint: 'Natural pace at 1.2× inside the 1.4 s slot.',
+        flag: 'combine', flagLabel: 'To combine', note: '', dubDefault: true
+      },
+      {
+        num: 3, start: '0:12.4', end: '0:15.1', startFull: '0:12.400', endFull: '0:15.100', dur: '2.7 s',
+        speaker: 'Haruka', spkColor: '#1864ab',
+        source: '八時十四分の急行を逃したら、明日の朝まで一本もないんだよ。',
+        translation: "If we miss the 8:14 express, there isn't another train until tomorrow morning.",
+        enhanceEngine: 'Drama 3', enhancePreview: "[urgent] [sighs] If we miss the 8:14 express, <emphasis>there isn't another train</emphasis>…",
+        fitNum: 2.3, fitHint: 'Past 2.0× a take starts to sound rushed. Consider shortening to "Miss the 8:14 and we wait till morning."',
+        flag: 'warn', flagLabel: 'May be too long', note: 'Estimated speed 2.3× exceeds 2.0× comfort mark.', dubDefault: true
+      },
+      {
+        num: 4, start: '0:18.6', end: '0:21.2', startFull: '0:18.600', endFull: '0:21.200', dur: '2.6 s',
+        speaker: 'Kenji', spkColor: '#2b8a3e',
+        source: '切符は改札の向こうで買えるはずだ。',
+        translation: 'We can grab the tickets right past the gate.',
+        enhanceEngine: '', enhancePreview: '',
+        fitNum: 1.0, fitHint: 'Fits naturally at 1.0×.',
+        flag: 'fail', flagLabel: 'Take failed', note: 'Last take was silent after 2 attempts; original voice kept until re-dubbed.', dubDefault: true
+      },
+      {
+        num: 5, start: '0:24.8', end: '0:27.9', startFull: '0:24.800', endFull: '0:27.900', dur: '3.1 s',
+        speaker: 'Haruka', spkColor: '#1864ab',
+        source: '十四番ホーム、エスカレーターの右だよ。',
+        translation: 'Not translated yet',
+        enhanceEngine: '', enhancePreview: '',
+        fitNum: 0, fitHint: 'Add a translation or click Translate again.',
+        flag: 'empty', flagLabel: 'Not translated', note: 'Missing English text; will keep original Japanese voice unless filled.', dubDefault: true
+      },
+      {
+        num: 6, start: '0:31.0', end: '0:34.2', startFull: '0:31.000', endFull: '0:34.200', dur: '3.2 s',
+        speaker: 'Conductor', spkColor: '#c92a2a',
+        source: 'まもなく十四番線から発車いたします。',
+        translation: 'Now departing from Platform 14.',
+        enhanceEngine: '', enhancePreview: '',
+        fitNum: 0.9, fitHint: 'Switched off — preserves authentic station PA announcement.',
+        flag: 'off', flagLabel: 'Original voice', note: '', dubDefault: false
+      }
+    ];
+
+    const mapped = rawLines.map((ln, idx) => {
+      const dub = this.state.dubOverrides[idx] !== undefined ? this.state.dubOverrides[idx] : ln.dubDefault;
+      const picked = !!this.state.picks[idx];
+      const selected = idx === this.state.activeIdx;
+      const isFail = ln.flag === 'fail';
+      const isWarn = ln.flag === 'warn' || ln.flag === 'empty';
+      const isCombine = ln.flag === 'combine';
+      const isOff = !dub;
+      const effectiveFlagLabel = isOff ? 'Original voice' : ln.flagLabel;
+      const flagBg = isFail ? t.flagBg : (isWarn ? t.warnBg : (isOff ? t.quietBg : (isCombine ? t.infoBg : t.accentSoft)));
+      const flagFg = isFail ? t.flag : (isWarn ? t.warn : (isOff ? t.quiet : (isCombine ? t.info : t.accentText)));
+      const fitOver = ln.fitNum > 2.0;
+      return {
+        ...ln,
+        idx,
+        dub,
+        dubStr: String(dub),
+        picked,
+        pickAria: 'Pick line ' + ln.num,
+        dubAria: 'Dub line ' + ln.num,
+        rowBg: selected ? t.selected : (picked ? t.raised : t.surface),
+        rowRail: selected ? ('inset 3px 0 0 ' + t.accent) : (isCombine && this.state.combineMode ? ('inset 3px 0 0 ' + t.info) : 'none'),
+        transColor: ln.flag === 'empty' ? t.warn : (dub ? t.text : t.muted),
+        transStyle: ln.flag === 'empty' ? 'italic' : 'normal',
+        hasEnhance: !!ln.enhanceEngine,
+        hasNote: !!ln.note,
+        noteColor: isFail ? t.flag : t.warn,
+        fitPct: ln.fitNum ? (Math.min(ln.fitNum / 3.2, 1) * 100).toFixed(0) + '%' : '0%',
+        fitSpeed: ln.fitNum ? ln.fitNum.toFixed(1) + '×' : '—',
+        fitBarColor: fitOver ? t.amber : t.accent,
+        fitTextColor: fitOver ? t.warn : t.muted,
+        hasFlag: !!effectiveFlagLabel,
+        flagLabel: effectiveFlagLabel,
+        flagBg,
+        flagFg,
+        switchBg: dub ? t.accent : t.off,
+        switchKnob: dub ? '19px' : '3px',
+        select: () => this.setState({ activeIdx: idx }),
+        togglePick: () => {
+          const next = { ...this.state.picks };
+          if (next[idx]) delete next[idx]; else next[idx] = true;
+          this.setState({ picks: next });
+        },
+        toggleDub: () => {
+          this.setState({ dubOverrides: { ...this.state.dubOverrides, [idx]: !dub } });
+        }
+      };
+    });
+
+    const visibleLines = mapped.filter((ln) => {
+      if (this.state.filter === 'attention') return ln.flag === 'warn' || ln.flag === 'fail' || ln.flag === 'empty';
+      if (this.state.filter === 'failed') return ln.flag === 'fail';
+      if (this.state.filter === 'untranslated') return ln.flag === 'empty';
+      if (this.state.filter === 'combine') return ln.flag === 'combine';
+      if (this.state.filter === 'haruka') return ln.speaker === 'Haruka';
+      return true;
+    });
+
+    const filterPills = [
+      { id: 'all', label: 'All (49)' },
+      { id: 'attention', label: 'Needs attention (4)' },
+      { id: 'untranslated', label: 'Untranslated (1)' },
+      { id: 'failed', label: 'Failed takes (1)' },
+      { id: 'combine', label: 'To combine (2)' },
+      { id: 'haruka', label: 'Haruka' }
+    ].map((fp) => {
+      const on = this.state.filter === fp.id;
+      return {
+        ...fp,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ filter: fp.id })
+      };
+    });
+
+    const zoomOpts = [
+      { id: 'all', label: 'All' },
+      { id: '60', label: '±60s' },
+      { id: '15', label: '±15s' }
+    ].map((z) => {
+      const on = this.state.zoom === z.id;
+      return {
+        ...z,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        pick: () => this.setState({ zoom: z.id })
+      };
+    });
+
+    const inspectorTabs = [
+      { id: 'edit', label: 'Edit & Fit', hasDot: false },
+      { id: 'enhance', label: 'Speech Tags', hasDot: true },
+      { id: 'hand', label: 'By Hand', hasDot: false }
+    ].map((it) => {
+      const on = this.state.inspectorTab === it.id;
+      return {
+        ...it,
+        selected: String(on),
+        border: on ? t.accent : 'transparent',
+        fg: on ? t.accentText : t.muted,
+        pick: () => this.setState({ inspectorTab: it.id })
+      };
+    });
+
+    const picksCount = Object.keys(this.state.picks).length;
+    const activeLine = mapped[this.state.activeIdx] || mapped[0];
+    const isBoard = this.state.viewMode === 'board';
+
+    return {
+      t,
+      visibleLines,
+      activeLine,
+      filterPills,
+      zoomOpts,
+      inspectorTabs,
+      hasPicks: picksCount > 0,
+      picksCountLabel: picksCount + ' picked',
+      clearPicks: () => this.setState({ picks: {} }),
+      filterAttention: () => this.setState({ filter: 'attention' }),
+      filterFailed: () => this.setState({ filter: 'failed' }),
+      combineBtnBg: this.state.combineMode ? t.infoBg : t.surface,
+      combineBtnBorder: this.state.combineMode ? t.info : t.line,
+      combineBtnFg: this.state.combineMode ? t.info : t.text,
+      toggleCombine: () => this.setState({ combineMode: !this.state.combineMode, filter: !this.state.combineMode ? 'combine' : 'all' }),
+      isBoardView: isBoard,
+      isTableView: !isBoard,
+      isBoardStr: String(isBoard),
+      isTableStr: String(!isBoard),
+      boardViewBg: isBoard ? t.surface : 'transparent',
+      boardViewFg: isBoard ? t.text : t.muted,
+      boardViewShadow: isBoard ? t.shadowSm : 'none',
+      tableViewBg: !isBoard ? t.surface : 'transparent',
+      tableViewFg: !isBoard ? t.text : t.muted,
+      tableViewShadow: !isBoard ? t.shadowSm : 'none',
+      setBoardView: () => this.setState({ viewMode: 'board' }),
+      setTableView: () => this.setState({ viewMode: 'table' }),
+      timelineOpen: this.state.timelineOpen,
+      timelineOpenStr: String(this.state.timelineOpen),
+      toggleTimeline: () => this.setState({ timelineOpen: !this.state.timelineOpen }),
+      focusRing3: this.state.activeIdx === 2 ? ('2px solid ' + t.text) : 'none',
+      jump1: () => this.setState({ activeIdx: 0 }),
+      jump2: () => this.setState({ activeIdx: 1 }),
+      jump3: () => this.setState({ activeIdx: 2 }),
+      jump4: () => this.setState({ activeIdx: 3 }),
+      jump5: () => this.setState({ activeIdx: 4 }),
+      jump6: () => this.setState({ activeIdx: 5 }),
+      videoOpen: this.state.videoOpen,
+      videoOpenStr: String(this.state.videoOpen),
+      videoBtnBg: this.state.videoOpen ? t.accentSoft : t.surface,
+      videoBtnBorder: this.state.videoOpen ? t.accent : t.line,
+      videoBtnFg: this.state.videoOpen ? t.accentText : t.muted,
+      toggleVideo: () => this.setState({ videoOpen: !this.state.videoOpen }),
+      prevLine: () => this.setState({ activeIdx: Math.max(0, this.state.activeIdx - 1) }),
+      nextLine: () => this.setState({ activeIdx: Math.min(mapped.length - 1, this.state.activeIdx + 1) }),
+      isTabEdit: this.state.inspectorTab === 'edit',
+      isTabEnhance: this.state.inspectorTab === 'enhance',
+      isTabHand: this.state.inspectorTab === 'hand'
+    };
+  }
+}
+</script>
+</body>
+</html>

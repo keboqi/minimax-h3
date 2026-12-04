@@ -10,13 +10,16 @@
   <script src="/page-common/audio_kit.js"></script>
 </head>
 <body>
+  <a class="skip-link" href="#screen">Skip to current stage</a>
   <header class="dub-chrome" id="dub-chrome">
     <div class="topbar">
       <div class="brand">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 6h10M8 3v3M5 6c0 4 3 7 7 8M11 6c-1 4-4 7-8 8"></path><path d="M13 21l4-9 4 9M14.5 18h5"></path>
-        </svg>
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 6h10M8 3v3M5 6c0 4 3 7 7 8M11 6c-1 4-4 7-8 8"></path><path d="M13 21l4-9 4 9M14.5 18h5"></path>
+          </svg>
+        </span>
         <span>Dubbing</span>
       </div>
       <span class="chrome-divider" aria-hidden="true"></span>
@@ -88,11 +91,11 @@
       Source and settings changes need <strong>Save project</strong>. Line and speaker edits save automatically.</span>
     <button type="button" class="btn btn-small" id="reload-studio" hidden>Retry Studio sync</button>
   </div>
-  <main id="screen" class="screen"></main>
+  <main id="screen" class="screen" tabindex="-1" aria-label="Dubbing workspace"></main>
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <dialog id="name-dialog">
+  <dialog id="name-dialog" aria-labelledby="name-heading">
     <form method="dialog" class="dialog-form">
-      <h2>Save project as</h2>
+      <h2 id="name-heading">Save project as</h2>
       <label class="field">Project name<input id="name-input" required maxlength="120"></label>
       <div class="row-end">
         <button type="button" class="btn" value="cancel" id="name-cancel">Cancel</button>
@@ -101,9 +104,9 @@
     </form>
   </dialog>
   <script type="module" src="app.js"></script>
-  <dialog id="batch-dialog">
+  <dialog id="batch-dialog" aria-labelledby="batch-heading">
     <div class="dialog-form stack-16">
-      <div class="row"><h2>Batch generate</h2><button type="button" class="btn" id="batch-close">Close</button></div>
+      <div class="row"><h2 id="batch-heading">Batch generate</h2><button type="button" class="btn" id="batch-close">Close</button></div>
       <p class="muted">Choose saved projects. Each runs Auto in turn using its saved settings. Prepared lines and speaker edits are kept. The queue continues when you close this page; a server restart ends it.</p>
       <div class="row align-center" id="batch-toolbar">
         <button type="button" class="btn btn-small" id="batch-select-all">Select all</button>

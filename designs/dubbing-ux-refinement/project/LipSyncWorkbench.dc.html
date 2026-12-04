@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dubbing — 4 · Lip Sync Shot Studio</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #087f6c; text-decoration: none; }
+    a:hover { color: #066555; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+    .mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Source Sans 3", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Unified Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 20px; background: {{t.chrome}}; color: {{t.chromeText}}; border-bottom: 1px solid {{t.chromeLine}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.chromeRaised}}; border: 1px solid {{t.chromeLine}}; color: {{t.chromeAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 6h10M8 3v3M5 6c0 4 3 7 7 8M11 6c-1 4-4 7-8 8"></path>
+          <path d="M13 21l4-9 4 9M14.5 18h5"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em">Dubbing</span>
+      <span style="width: 1px; height: 18px; background: {{t.chromeLine}}"></span>
+      <select aria-label="Active dubbing project" style="min-height: 34px; max-width: 240px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 13px; font-weight: 600">
+        <option selected="selected">tokyo_station_ep04 · JA → EN</option>
+      </select>
+      <span style="font-size: 12px; color: {{t.chromeMuted}}">Saved · Takes cached per engine</span>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; align-items: center; gap: 8px">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 11px; border-radius: 999px; background: {{t.chromeRaised}}; border: 1px solid {{t.chromeLine}}; font-size: 12.5px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.chromeAccent}}"></span>
+        GPU ready
+      </span>
+      <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.chromeLine}}; background: {{t.chromeRaised}}; color: {{t.chromeText}}; font-size: 12.5px; font-weight: 600">Save project</button>
+    </div>
+  </header>
+
+  <!-- Tier 2: Connected 5-Step Pipeline Stepper Rail -->
+  <nav aria-label="Dubbing stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 6px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 4px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Source
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <a href="ReviewLines.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Review lines
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <a href="DubSettings.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; display: inline-flex; align-items: center; justify-content: center">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"></path></svg>
+        </span>
+        Dub
+      </a>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.accent}}"></span>
+      <span aria-current="step" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 12px 4px 6px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 13.5px; font-weight: 700">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+        Lip sync
+        <span class="mono" style="padding: 1px 6px; border-radius: 999px; background: {{t.surface}}; color: {{t.accentText}}; font-size: 11px; font-weight: 700">10/16</span>
+      </span>
+      <span style="width: 16px; height: 2px; border-radius: 2px; background: {{t.line}}"></span>
+      <a href="ResultAndShare.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 34px; padding: 4px 10px 4px 6px; border-radius: 8px; color: {{t.text}}; font-size: 13.5px; font-weight: 600">
+        <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">5</span>
+        Result
+      </a>
+    </div>
+    <span style="flex: 1"></span>
+    <div style="display: flex; align-items: center; gap: 8px">
+      <a href="ResultAndShare.dc.html" style="display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Watch Result →</a>
+    </div>
+  </nav>
+
+  <!-- Main Lip Sync Workbench -->
+  <main style="width: 100%; max-width: 1440px; margin: 0 auto; padding: 14px 20px 28px; display: flex; flex-direction: column; gap: 12px">
+
+    <!-- Unified Lip-Sync Command Strip -->
+    <section aria-label="Lip sync status and assembly" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 10px 14px">
+        <!-- Readiness Cluster -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px">
+          <div role="img" aria-label="8 synced, 2 updated, 1 failed, 1 check, 4 unrendered" style="display: flex; gap: 2px; width: 92px; height: 8px; border-radius: 999px; overflow: hidden; background: {{t.lane}}">
+            <span style="flex: 8; background: {{t.accent}}"></span>
+            <span style="flex: 2; background: {{t.amber}}"></span>
+            <span style="flex: 1; background: {{t.flag}}"></span>
+            <span style="flex: 5; background: {{t.off}}"></span>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 5px">
+            <button type="button" onClick="{{ filterReady }}" style="padding: 3px 8px; border: 0; border-radius: 6px; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 12px; font-weight: 700">8 synced</button>
+            <button type="button" onClick="{{ filterPending }}" style="padding: 3px 8px; border: 0; border-radius: 6px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12px; font-weight: 700">2 updated</button>
+            <button type="button" onClick="{{ filterAttention }}" style="padding: 3px 8px; border: 0; border-radius: 6px; background: {{t.flagBg}}; color: {{t.flag}}; font-size: 12px; font-weight: 700">1 failed</button>
+            <button type="button" onClick="{{ filterAttention }}" style="padding: 3px 8px; border: 0; border-radius: 6px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12px; font-weight: 700">1 check</button>
+            <span class="mono" style="padding: 2px 7px; border-radius: 6px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; color: {{t.muted}}; font-size: 11px; font-weight: 600">YOLO + MAR + Gemini</span>
+          </div>
+        </div>
+
+        <span style="width: 1px; height: 22px; background: {{t.line}}"></span>
+
+        <!-- Face Size Filter Trigger -->
+        <button type="button" onClick="{{ toggleSizeDrawer }}" aria-expanded="{{ sizeDrawerOpenStr }}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{ sizeTriggerBorder }}; background: {{ sizeTriggerBg }}; color: {{ sizeTriggerFg }}; font-size: 12.5px; font-weight: 600">
+          <span>Face size: <strong class="mono">10%–100%</strong></span>
+          <span aria-hidden="true">▾</span>
+        </button>
+
+        <span style="flex: 1"></span>
+
+        <!-- Right Assembly Controls -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+          <button type="button" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">Re-detect</button>
+          <button type="button" onClick="{{ toggleAssemblyDrawer }}" aria-expanded="{{ assemblyOpenStr }}" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{ asmBtnBorder }}; background: {{ asmBtnBg }}; color: {{ asmBtnFg }}; font-size: 12.5px; font-weight: 600">Assembly map</button>
+          <button type="button" style="min-height: 34px; padding: 0 13px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">Update video (2 shots)</button>
+        </div>
+      </div>
+
+      <!-- Expandable Face Size Range Filter Drawer (Directly above stage) -->
+      <sc-if value="{{ sizeDrawerOpen }}" hint-placeholder-val="{{ false }}">
+        <div style="padding: 10px 14px 12px; border-top: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 8px">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px">
+            <span style="font-size: 13px; font-weight: 700">Face size range <span class="mono" style="color: {{t.accentText}}">10%–100% of frame height (14 of 16 windows)</span></span>
+            <div style="display: flex; gap: 5px">
+              <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">All</button>
+              <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700">Medium+ (10%+)</button>
+              <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Close-up (20%+)</button>
+            </div>
+            <span style="flex: 1"></span>
+            <span style="font-size: 12px; color: {{t.muted}}">Updates video overlays &amp; batch selection live; manual picks stay kept.</span>
+          </div>
+          <div style="position: relative; height: 22px; display: flex; align-items: center" aria-hidden="true">
+            <div style="position: relative; width: 100%; height: 6px; border-radius: 999px; background: {{t.lane}}; border: 1px solid {{t.line}}">
+              <span style="position: absolute; left: 10%; width: 90%; top: -1px; bottom: -1px; border-radius: 999px; background: {{t.accent}}"></span>
+              <span style="position: absolute; left: 10%; top: -6px; width: 16px; height: 16px; margin-left: -8px; border-radius: 999px; background: {{t.accent}}; border: 2px solid {{t.surface}}"></span>
+              <span style="position: absolute; left: 100%; top: -6px; width: 16px; height: 16px; margin-left: -8px; border-radius: 999px; background: {{t.accent}}; border: 2px solid {{t.surface}}"></span>
+            </div>
+          </div>
+        </div>
+      </sc-if>
+
+      <!-- Expandable Fast-Splice Assembly Map Drawer -->
+      <sc-if value="{{ assemblyOpen }}" hint-placeholder-val="{{ false }}">
+        <div style="padding: 13px 16px; border-top: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 11px">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px">
+            <strong style="font-size: 14px">Fast-splice assembly map</strong>
+            <span style="font-size: 12.5px; color: {{t.muted}}">Patches each shot's active take onto the dubbed MP4 on CPU in seconds — zero GPU re-rendering.</span>
+            <span style="flex: 1"></span>
+            <a href="ResultAndShare.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600">Watch assembled video →</a>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(68px, 1fr)); gap: 6px">
+            <sc-for list="{{ mapTiles }}" as="mt" hint-placeholder-count="8">
+              <button type="button" onClick="{{ mt.pick }}" style="padding: 6px; border-radius: 8px; border: 1.5px solid {{ mt.border }}; background: {{ mt.bg }}; color: {{ mt.fg }}; display: flex; flex-direction: column; align-items: center; gap: 1px">
+                <strong class="mono" style="font-size: 12px">{{ mt.shot }}</strong>
+                <span class="mono" style="font-size: 10.5px; font-weight: 600">{{ mt.tag }}</span>
+              </button>
+            </sc-for>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}">
+            <span style="font-size: 12.5px"><strong>Changed since last export (2):</strong> Shot 4 (Take 1 → <strong>Take 2 · LatentSync 1.6</strong>), Shot 7 (Original → <strong>Take 1 · MuseTalk 1.5</strong>)</span>
+            <button type="button" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700">Splice 2 shots now</button>
+          </div>
+        </div>
+      </sc-if>
+    </section>
+
+    <!-- 2-Column Studio Workbench -->
+    <div style="display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(350px, 1fr); gap: 16px; align-items: start">
+
+      <!-- LEFT COLUMN: Unified Shot Stage + Face/Engine Controls + Scored Takes -->
+      <section aria-label="Shot stage and takes" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+
+        <!-- Stage Top Navigation & Mode Switch -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding: 8px 12px; border-bottom: 1px solid {{t.lineSoft}}">
+          <div style="display: flex; align-items: center; gap: 6px">
+            <button type="button" onClick="{{ prevShot }}" aria-label="Previous shot" style="width: 32px; height: 32px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: inline-flex; align-items: center; justify-content: center">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"></path></svg>
+            </button>
+            <button type="button" onClick="{{ nextShot }}" aria-label="Next shot" style="width: 32px; height: 32px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: inline-flex; align-items: center; justify-content: center">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"></path></svg>
+            </button>
+            <strong class="display" style="font-size: 15px; margin-left: 2px">Shot {{ activeShot.num }}</strong>
+            <span class="mono" style="font-size: 12px; color: {{t.muted}}">{{ activeShot.range }}</span>
+            <div role="group" aria-label="Speakers in shot" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; background: {{t.lane}}; margin-left: 4px">
+              <button type="button" onClick="{{ pickSpk1 }}" aria-pressed="{{ isSpk1Str }}" style="min-height: 26px; padding: 0 9px; border: 0; border-radius: 5px; background: {{ spk1Bg }}; color: {{ spk1Fg }}; font-size: 12px; font-weight: 700">Haruka</button>
+              <button type="button" onClick="{{ pickSpk2 }}" aria-pressed="{{ isSpk2Str }}" style="min-height: 26px; padding: 0 9px; border: 0; border-radius: 5px; background: {{ spk2Bg }}; color: {{ spk2Fg }}; font-size: 12px; font-weight: 700">Kenji</button>
+            </div>
+          </div>
+
+          <span style="flex: 1"></span>
+
+          <!-- Stage Mode: Align Face vs Preview Take + Synced/Original A/B -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+            <div role="group" aria-label="Stage view mode" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+              <button type="button" onClick="{{ setAlignMode }}" aria-pressed="{{ isAlignStr }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ alignBg }}; color: {{ alignFg }}; font-size: 12px; font-weight: 700">Align face</button>
+              <button type="button" onClick="{{ setPreviewMode }}" aria-pressed="{{ isPreviewStr }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ previewBg }}; color: {{ previewFg }}; font-size: 12px; font-weight: 700">Preview ({{ activeTakeShort }})</button>
+            </div>
+            <sc-if value="{{ isPreviewMode }}" hint-placeholder-val="{{ false }}">
+              <div role="group" aria-label="Compare synced take with original" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+                <button type="button" onClick="{{ setCompareSynced }}" aria-pressed="{{ isSyncedStr }}" style="min-height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: {{ syncedBg }}; color: {{ syncedFg }}; font-size: 12px; font-weight: 700">Synced</button>
+                <button type="button" onClick="{{ setCompareOrig }}" aria-pressed="{{ isOrigStr }}" style="min-height: 28px; padding: 0 9px; border: 0; border-radius: 6px; background: {{ origBg }}; color: {{ origFg }}; font-size: 12px; font-weight: 700">Original</button>
+              </div>
+              <button type="button" onClick="{{ toggleLoop }}" aria-pressed="{{ loopStr }}" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{ loopBorder }}; background: {{ loopBg }}; color: {{ loopFg }}; font-size: 12px; font-weight: 700">Loop</button>
+            </sc-if>
+          </div>
+        </div>
+
+        <!-- 16:9 Video Stage with Interactive Face Bounding Boxes -->
+        <div style="position: relative; aspect-ratio: 16 / 9; max-height: 410px; background: #0e1614; overflow: hidden">
+          <!-- Stylized Two-Person Station Platform Scene Backdrop -->
+          <svg width="860" height="410" viewBox="0 0 860 410" aria-hidden="true" style="position: absolute; inset: 0; width: 100%; height: 100%">
+            <rect width="860" height="410" fill="#121c19"></rect>
+            <rect x="0" y="290" width="860" height="120" fill="#0d1512"></rect>
+            <line x1="0" y1="290" x2="860" y2="290" stroke="#22342e" stroke-width="2"></line>
+            <!-- Background Commuter (small 6% face) -->
+            <circle cx="712" cy="186" r="14" fill="#20312c"></circle>
+            <path d="M694 246c3-24 10-34 18-34s15 10 18 34" fill="#1b2a25"></path>
+            <!-- Speaker 1: Haruka (left foreground) -->
+            <circle cx="288" cy="148" r="56" fill="#2d4940"></circle>
+            <path d="M204 340c14-78 44-112 84-112s70 34 84 112" fill="#243c34"></path>
+            <!-- Speaker 2: Kenji (right midground) -->
+            <circle cx="536" cy="166" r="46" fill="#2a433b"></circle>
+            <path d="M466 340c12-66 38-96 70-96s58 30 70 96" fill="#213630"></path>
+          </svg>
+
+          <!-- ALIGN MODE: Clickable Tracked Face Boxes -->
+          <sc-if value="{{ isAlignMode }}" hint-placeholder-val="{{ true }}">
+            <!-- Face #1 (Haruka · 28% frame height) -->
+            <button type="button" onClick="{{ assignFace1 }}" aria-label="Assign Face 1 (28% frame height)" style="position: absolute; left: 26%; top: 18%; width: 16.5%; height: 34%; border-radius: 10px; border: {{ face1Border }}; background: {{ face1Bg }}; padding: 0; display: flex; align-items: flex-start; justify-content: flex-start">
+              <span style="margin: 5px; padding: 2px 8px; border-radius: 6px; background: {{ face1TagBg }}; color: {{ face1TagFg }}; font-size: 11.5px; font-weight: 700; white-space: nowrap">Face #1 · Haruka · 28%</span>
+            </button>
+            <!-- Face #2 (Kenji · 22% frame height) -->
+            <button type="button" onClick="{{ assignFace2 }}" aria-label="Assign Face 2 (22% frame height)" style="position: absolute; left: 55.5%; top: 24%; width: 14.5%; height: 29%; border-radius: 10px; border: {{ face2Border }}; background: {{ face2Bg }}; padding: 0; display: flex; align-items: flex-start; justify-content: flex-start">
+              <span style="margin: 5px; padding: 2px 8px; border-radius: 6px; background: {{ face2TagBg }}; color: {{ face2TagFg }}; font-size: 11.5px; font-weight: 700; white-space: nowrap">Face #2 · 22%</span>
+            </button>
+            <!-- Face #3 (Small background face, size-ignored) -->
+            <div style="position: absolute; left: 79.5%; top: 38%; width: 7%; height: 12%; border-radius: 7px; border: 1.5px dashed rgba(233,241,237,0.42); background: rgba(10,16,14,0.2); opacity: 0.72; display: flex; align-items: flex-start">
+              <span class="mono" style="margin: 3px; padding: 1px 5px; border-radius: 4px; background: rgba(10,16,14,0.85); color: #a9bdb3; font-size: 10px; white-space: nowrap">#3 · 6%</span>
+            </div>
+          </sc-if>
+
+          <!-- PREVIEW MODE: Active Take HUD -->
+          <sc-if value="{{ isPreviewMode }}" hint-placeholder-val="{{ false }}">
+            <div style="position: absolute; top: 12px; left: 12px; display: inline-flex; align-items: center; gap: 8px; padding: 5px 11px; border-radius: 8px; background: rgba(10,16,14,0.88); border: 1px solid rgba(102,216,187,0.48); color: #e9f1ed; font-size: 12px; font-weight: 600">
+              <span style="width: 8px; height: 8px; border-radius: 999px; background: {{ hudDotColor }}"></span>
+              <span>{{ previewHudText }}</span>
+            </div>
+          </sc-if>
+
+          <!-- Live Dubbed Subtitle Overlay -->
+          <div style="position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: 88%; padding: 6px 14px; border-radius: 8px; background: rgba(10,16,14,0.86); border: 1px solid rgba(52,70,62,0.9); color: #e9f1ed; font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+            <span style="color: #66d8bb; font-size: 11.5px; font-weight: 700; margin-right: 8px">{{ activeSpeakerName }}</span>
+            If we miss the 8:14 express, there isn't another train until morning.
+          </div>
+        </div>
+
+        <!-- Speaking-Window Span Bar -->
+        <div style="display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-top: 1px solid {{t.lineSoft}}; background: {{t.raised}}">
+          <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">0:18.2</span>
+          <div role="img" aria-label="Speaking windows span 3.4 seconds inside shot" style="position: relative; flex: 1; height: 7px; border-radius: 999px; background: {{t.lane}}; border: 1px solid {{t.line}}; overflow: hidden">
+            <span style="position: absolute; left: 8%; width: 38%; top: 0; bottom: 0; border-radius: 999px; background: {{t.accent}}"></span>
+            <span style="position: absolute; left: 56%; width: 26%; top: 0; bottom: 0; border-radius: 999px; background: {{t.accent}}"></span>
+          </div>
+          <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">0:23.6</span>
+          <span class="mono" style="font-size: 11.5px; color: {{t.accentText}}; font-weight: 600">Speaking · 3.4s (2 windows)</span>
+        </div>
+
+        <!-- Unified Face-Assign + Engine Trigger + Render Shot Ribbon -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-top: 1px solid {{t.lineSoft}}; background: {{t.surface}}">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+            <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: {{t.muted}}; margin-right: 2px">Face</span>
+            <button type="button" onClick="{{ assignFace1 }}" style="min-height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid {{ f1BtnBorder }}; background: {{ f1BtnBg }}; color: {{ f1BtnFg }}; font-size: 12.5px; font-weight: 700">Face #1 · 28%</button>
+            <button type="button" onClick="{{ assignFace2 }}" style="min-height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid {{ f2BtnBorder }}; background: {{ f2BtnBg }}; color: {{ f2BtnFg }}; font-size: 12.5px; font-weight: 600">Face #2 · 22%</button>
+            <button type="button" onClick="{{ assignOff }}" style="min-height: 32px; padding: 0 10px; border-radius: 7px; border: 1px solid {{ offBtnBorder }}; background: {{ offBtnBg }}; color: {{ offBtnFg }}; font-size: 12.5px; font-weight: 600">Off-screen / Skip</button>
+          </div>
+
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 7px">
+            <button type="button" onClick="{{ toggleSettings }}" aria-expanded="{{ settingsOpenStr }}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{ settingsBtnBorder }}; background: {{ settingsBtnBg }}; color: {{ settingsBtnFg }}; font-size: 12.5px; font-weight: 600">
+              <span>{{ enginePillLabel }}</span>
+              <span aria-hidden="true">▾</span>
+            </button>
+            <button type="button" style="min-height: 34px; padding: 0 13px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">New take</button>
+          </div>
+        </div>
+
+        <!-- Inline Collapsible 3-Engine Settings Drawer -->
+        <sc-if value="{{ settingsOpen }}" hint-placeholder-val="{{ false }}">
+          <div style="padding: 12px 14px; border-top: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px">
+              <strong style="font-size: 12.5px">Next-take engine</strong>
+              <div role="group" aria-label="Lip sync engine" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+                <sc-for list="{{ engineOpts }}" as="eo" hint-placeholder-count="3">
+                  <button type="button" onClick="{{ eo.pick }}" aria-pressed="{{ eo.pressed }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ eo.bg }}; color: {{ eo.fg }}; font-size: 12px; font-weight: 700">{{ eo.label }}</button>
+                </sc-for>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">{{ engineDesc }}</span>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px">
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600">
+                <span>{{ param1Label }} <span class="mono" style="color: {{t.accentText}}">{{ param1Val }}</span></span>
+                <input type="range" min="1" max="40" value="20" style="width: 100%; accent-color: {{t.accent}}">
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-weight: 600">
+                <span>Mask feather <span class="mono" style="color: {{t.accentText}}">8 px</span></span>
+                <input type="range" min="2" max="16" value="8" style="width: 100%; accent-color: {{t.accent}}">
+              </label>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- Per-Shot Takes Strip with Visual Gemini Decision Score Bars -->
+        <div style="padding: 11px 14px 14px; border-top: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 9px">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+            <strong style="font-size: 13px">Takes · Shot {{ activeShot.num }}</strong>
+            <span style="font-size: 12px; color: {{t.muted}}">Click a take to preview &amp; set active for fast-splice assembly</span>
+            <span style="flex: 1"></span>
+            <button type="button" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Score takes</button>
+            <button type="button" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.muted}}; font-size: 12px; font-weight: 600">Clear history (3)</button>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 9px">
+            <sc-for list="{{ takeCards }}" as="tk" hint-placeholder-count="3">
+              <button type="button" onClick="{{ tk.pick }}" style="padding: 10px 11px; border-radius: 9px; border: 1.5px solid {{ tk.border }}; background: {{ tk.bg }}; text-align: left; display: flex; flex-direction: column; gap: 6px">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <strong style="font-size: 13px; color: {{t.text}}">{{ tk.title }}</strong>
+                  <sc-if value="{{ tk.recommended }}" hint-placeholder-val="{{ false }}">
+                    <span style="padding: 1px 6px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accentText}}; font-size: 10.5px; font-weight: 700">Recommended</span>
+                  </sc-if>
+                  <span style="flex: 1"></span>
+                  <span style="padding: 1px 7px; border-radius: 999px; background: {{ tk.badgeBg }}; color: {{ tk.badgeFg }}; font-size: 11px; font-weight: 700">{{ tk.badge }}</span>
+                </div>
+                <span class="mono" style="font-size: 11px; color: {{t.muted}}">{{ tk.meta }}</span>
+                <sc-if value="{{ tk.hasScores }}" hint-placeholder-val="{{ true }}">
+                  <div style="display: flex; flex-direction: column; gap: 4px; padding-top: 4px; border-top: 1px solid {{t.lineSoft}}">
+                    <div style="display: grid; grid-template-columns: 76px minmax(0, 1fr) 30px; gap: 6px; align-items: center; font-size: 11px; color: {{t.muted}}">
+                      <span>Mouth fit</span>
+                      <span style="height: 5px; border-radius: 999px; background: {{t.lane}}; overflow: hidden"><span style="display: block; width: {{ tk.mouthPct }}; height: 100%; background: {{t.accent}}"></span></span>
+                      <span class="mono" style="text-align: right; color: {{t.text}}; font-weight: 600">{{ tk.mouthPct }}</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 76px minmax(0, 1fr) 30px; gap: 6px; align-items: center; font-size: 11px; color: {{t.muted}}">
+                      <span>Face keep</span>
+                      <span style="height: 5px; border-radius: 999px; background: {{t.lane}}; overflow: hidden"><span style="display: block; width: {{ tk.facePct }}; height: 100%; background: {{t.accent}}"></span></span>
+                      <span class="mono" style="text-align: right; color: {{t.text}}; font-weight: 600">{{ tk.facePct }}</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: 76px minmax(0, 1fr) 30px; gap: 6px; align-items: center; font-size: 11px; color: {{t.muted}}">
+                      <span>Quality</span>
+                      <span style="height: 5px; border-radius: 999px; background: {{t.lane}}; overflow: hidden"><span style="display: block; width: {{ tk.qualPct }}; height: 100%; background: {{t.accent}}"></span></span>
+                      <span class="mono" style="text-align: right; color: {{t.text}}; font-weight: 600">{{ tk.qualPct }}</span>
+                    </div>
+                  </div>
+                </sc-if>
+              </button>
+            </sc-for>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT RAIL: Smart Shot & Take Queue -->
+      <aside aria-label="Shots queue" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 12px; overflow: hidden; display: flex; flex-direction: column">
+        <div style="padding: 12px 14px 10px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 9px">
+          <div style="display: flex; align-items: center; gap: 8px">
+            <h2 class="display" style="margin: 0; font-size: 16px; font-weight: 700">Shots (16)</h2>
+            <span style="flex: 1"></span>
+            <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">Hide skipped (2)</button>
+          </div>
+          <!-- 4-Way Queue Filter -->
+          <div role="group" aria-label="Filter shots" style="display: flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+            <sc-for list="{{ queueFilters }}" as="qf" hint-placeholder-count="4">
+              <button type="button" onClick="{{ qf.pick }}" aria-pressed="{{ qf.pressed }}" style="flex: 1; min-height: 28px; padding: 0 6px; border: 0; border-radius: 6px; background: {{ qf.bg }}; color: {{ qf.fg }}; font-size: 12px; font-weight: 600">{{ qf.label }}</button>
+            </sc-for>
+          </div>
+          <!-- Batch Selection Bar -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.accentText}}">
+            <div style="display: flex; flex-direction: column; gap: 1px">
+              <strong style="font-size: 12.5px">2 selected</strong>
+              <span style="font-size: 11.5px; opacity: 0.85">Using {{ engineShort }}</span>
+            </div>
+            <div style="display: flex; gap: 6px">
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">Clear</button>
+              <button type="button" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700">Render (2)</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Shot Queue Rows -->
+        <div style="padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px">
+          <sc-for list="{{ visibleShots }}" as="sh" hint-placeholder-count="6">
+            <div style="display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border-radius: 9px; border: 1.5px solid {{ sh.border }}; background: {{ sh.bg }}">
+              <input type="checkbox" checked="{{ sh.checked }}" aria-label="{{ sh.checkAria }}" style="width: 15px; height: 15px; margin-top: 3px; accent-color: {{t.accent}}; flex: none">
+              <button type="button" onClick="{{ sh.select }}" style="flex: 1; min-width: 0; border: 0; background: none; padding: 0; text-align: left; display: flex; flex-direction: column; gap: 3px">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ sh.dotColor }}; flex: none"></span>
+                  <strong style="font-size: 13px; color: {{t.text}}">Shot {{ sh.num }} · {{ sh.speaker }}</strong>
+                  <span style="flex: 1"></span>
+                  <span style="padding: 1px 7px; border-radius: 999px; background: {{ sh.chipBg }}; color: {{ sh.chipFg }}; font-size: 11px; font-weight: 700">{{ sh.statusLabel }}</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">{{ sh.range }}</span>
+                  <span style="font-size: 11.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ sh.meta }}</span>
+                </div>
+              </button>
+            </div>
+          </sc-for>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["Light","Dark"],"default":"Light"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      sizeDrawerOpen: false,
+      assemblyOpen: false,
+      settingsOpen: false,
+      stageMode: 'align',
+      compareOrig: false,
+      loop: true,
+      activeSpk: 'haruka',
+      assignedFace: 'face1',
+      engine: 'latentsync',
+      activeTake: 't2',
+      queueFilter: 'all',
+      activeShotIdx: 1
+    };
+  }
+  renderVals() {
+    const dark = (this.props.theme ?? 'Light') === 'Dark';
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#1e2c28', line: '#34463e', lineSoft: '#2a3a34',
+      text: '#e9f1ed', muted: '#a9bdb3', accent: '#66d8bb', accentInk: '#0b2a23', accentSoft: '#1f3d35',
+      accentText: '#8ee6cf', selected: '#1c332d', lane: '#22312c', off: '#3d514a', amber: '#e08a43',
+      flag: '#ffb3cc', flagBg: '#4a1f2e', warn: '#fdba74', warnBg: '#432010', quiet: '#b8c7c0', quietBg: '#26342f',
+      chrome: '#0a100e', chromeRaised: '#17221f', chromeLine: '#34463e', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#f7f9f8', line: '#dbe3df', lineSoft: '#e8eeeb',
+      text: '#202e2b', muted: '#4f605a', accent: '#087f6c', accentInk: '#ffffff', accentSoft: '#e3f1ec',
+      accentText: '#075b4e', selected: '#f2faf7', lane: '#eef2f0', off: '#c9d4cf', amber: '#d97a2b',
+      flag: '#94264f', flagBg: '#fbe3ea', warn: '#8a420e', warnBg: '#fdecdc', quiet: '#4b5a55', quietBg: '#eef2f0',
+      chrome: '#141c1a', chromeRaised: '#1e2c28', chromeLine: '#3a4a45', chromeText: '#e9f1ed',
+      chromeMuted: '#a9bdb3', chromeAccent: '#66d8bb'
+    };
+
+    const shots = [
+      { num: 3, speaker: 'Haruka', range: '0:12.4–0:16.8', meta: 'T1 · H3 · Face #1 (26%)', status: 'ready', statusLabel: 'In export', checked: false },
+      { num: 4, speaker: 'Haruka', range: '0:18.2–0:23.6', meta: 'T2 · LatentSync · 94% fit', status: 'updated', statusLabel: 'Updated', checked: false },
+      { num: 5, speaker: 'Kenji', range: '0:24.1–0:28.0', meta: 'Check face · 2 faces close', status: 'check', statusLabel: 'Check face', checked: true },
+      { num: 6, speaker: 'Haruka', range: '0:28.5–0:32.2', meta: 'H3 OOM on window 2', status: 'failed', statusLabel: 'Failed', checked: false },
+      { num: 7, speaker: 'Kenji', range: '0:33.0–0:37.4', meta: 'T1 · MuseTalk · Face #2', status: 'updated', statusLabel: 'Updated', checked: false },
+      { num: 8, speaker: 'Haruka', range: '0:38.2–0:41.9', meta: 'Face #1 · 24% · unrendered', status: 'pending', statusLabel: 'Ready to render', checked: true },
+      { num: 9, speaker: 'Conductor', range: '0:42.5–0:45.1', meta: 'Off-screen PA announcement', status: 'off', statusLabel: 'Off-screen', checked: false }
+    ].map((sh, idx) => {
+      const selected = idx === this.state.activeShotIdx;
+      const tone = sh.status === 'failed' ? 'fail' : (sh.status === 'updated' || sh.status === 'check') ? 'warn' : sh.status === 'ready' ? 'ok' : 'quiet';
+      return {
+        ...sh,
+        checkAria: 'Select Shot ' + sh.num,
+        border: selected ? t.accent : t.lineSoft,
+        bg: selected ? t.selected : t.raised,
+        dotColor: tone === 'ok' ? t.accent : (tone === 'warn' ? t.amber : (tone === 'fail' ? t.flag : t.off)),
+        chipBg: tone === 'ok' ? t.accentSoft : (tone === 'warn' ? t.warnBg : (tone === 'fail' ? t.flagBg : t.quietBg)),
+        chipFg: tone === 'ok' ? t.accentText : (tone === 'warn' ? t.warn : (tone === 'fail' ? t.flag : t.quiet)),
+        select: () => this.setState({ activeShotIdx: idx })
+      };
+    });
+
+    const visibleShots = shots.filter((sh) => {
+      if (this.state.queueFilter === 'attention') return sh.status === 'failed' || sh.status === 'check';
+      if (this.state.queueFilter === 'pending') return sh.status === 'updated' || sh.status === 'pending';
+      if (this.state.queueFilter === 'ready') return sh.status === 'ready' || sh.status === 'updated';
+      return true;
+    });
+
+    const queueFilters = [
+      { id: 'all', label: 'All (16)' },
+      { id: 'attention', label: 'Attention (2)' },
+      { id: 'pending', label: 'Pending (6)' },
+      { id: 'ready', label: 'Ready (10)' }
+    ].map((qf) => {
+      const on = this.state.queueFilter === qf.id;
+      return {
+        ...qf,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        pick: () => this.setState({ queueFilter: qf.id })
+      };
+    });
+
+    const mapTiles = [
+      { shot: 'S1', tag: 'T1', tone: 'ok' },
+      { shot: 'S2', tag: 'T1', tone: 'ok' },
+      { shot: 'S3', tag: 'T1', tone: 'ok' },
+      { shot: 'S4', tag: 'T2', tone: 'warn' },
+      { shot: 'S5', tag: 'Orig', tone: 'quiet' },
+      { shot: 'S6', tag: 'Fail', tone: 'fail' },
+      { shot: 'S7', tag: 'T1', tone: 'warn' },
+      { shot: 'S8', tag: 'Orig', tone: 'quiet' }
+    ].map((mt, idx) => ({
+      ...mt,
+      bg: mt.tone === 'ok' ? t.accentSoft : (mt.tone === 'warn' ? t.warnBg : (mt.tone === 'fail' ? t.flagBg : t.quietBg)),
+      fg: mt.tone === 'ok' ? t.accentText : (mt.tone === 'warn' ? t.warn : (mt.tone === 'fail' ? t.flag : t.quiet)),
+      border: mt.tone === 'ok' ? t.accent : (mt.tone === 'warn' ? t.amber : (mt.tone === 'fail' ? t.flag : t.line)),
+      pick: () => this.setState({ activeShotIdx: Math.min(idx, shots.length - 1) })
+    }));
+
+    const engineMeta = {
+      h3: { short: 'MiniMax H3', pill: 'MiniMax H3 · str 0.55 · 8 px', desc: 'Lower-face ComfyUI inpainting matching full-scene lighting.', p1: 'Denoise strength', v1: '0.55' },
+      musetalk: { short: 'MuseTalk 1.5', pill: 'MuseTalk 1.5 · +0 px · 8 px', desc: 'Single-step 256×256 latent inpainting for fast batch dubbing.', p1: 'Mouth box shift', v1: '+0 px' },
+      latentsync: { short: 'LatentSync 1.6', pill: 'LatentSync 1.6 · 20 steps · CFG 1.5', desc: '512×512 Whisper-conditioned latent diffusion for crisp articulation.', p1: 'Diffusion steps', v1: '20 steps' }
+    };
+    const engineOpts = [
+      { id: 'h3', label: 'MiniMax H3' },
+      { id: 'musetalk', label: 'MuseTalk 1.5 · Fast' },
+      { id: 'latentsync', label: 'LatentSync 1.6 · Quality' }
+    ].map((eo) => {
+      const on = this.state.engine === eo.id;
+      return {
+        ...eo,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        pick: () => this.setState({ engine: eo.id })
+      };
+    });
+    const curEng = engineMeta[this.state.engine] || engineMeta.latentsync;
+
+    const takeCards = [
+      { id: 'orig', title: 'Keep original', meta: 'Use source picture in export', recommended: false, hasScores: false, mouthPct: '', facePct: '', qualPct: '' },
+      { id: 't1', title: 'Take 1', meta: 'MiniMax H3 · str 0.55 · 8 px', recommended: false, hasScores: true, mouthPct: '84%', facePct: '96%', qualPct: '91%' },
+      { id: 't2', title: 'Take 2', meta: 'LatentSync 1.6 · 20 steps · CFG 1.5', recommended: true, hasScores: true, mouthPct: '94%', facePct: '97%', qualPct: '92%' }
+    ].map((tk) => {
+      const active = this.state.activeTake === tk.id;
+      return {
+        ...tk,
+        border: active ? t.accent : t.line,
+        bg: active ? t.selected : t.surface,
+        badge: active ? 'Active' : (tk.id === 't1' ? 'In export' : (tk.id === 'orig' ? 'No sync' : 'Saved')),
+        badgeBg: active ? t.accentSoft : t.quietBg,
+        badgeFg: active ? t.accentText : t.quiet,
+        pick: () => this.setState({ activeTake: tk.id, stageMode: tk.id === 'orig' ? 'align' : 'preview', compareOrig: false })
+      };
+    });
+
+    const isAlign = this.state.stageMode === 'align';
+    const isF1 = this.state.assignedFace === 'face1';
+    const isF2 = this.state.assignedFace === 'face2';
+    const isOff = this.state.assignedFace === 'off';
+    const activeShot = shots[this.state.activeShotIdx] || shots[0];
+
+    return {
+      t,
+      activeShot,
+      visibleShots,
+      queueFilters,
+      mapTiles,
+      takeCards,
+      engineOpts,
+      engineShort: curEng.short,
+      enginePillLabel: curEng.pill,
+      engineDesc: curEng.desc,
+      param1Label: curEng.p1,
+      param1Val: curEng.v1,
+      sizeDrawerOpen: this.state.sizeDrawerOpen,
+      sizeDrawerOpenStr: String(this.state.sizeDrawerOpen),
+      sizeTriggerBg: this.state.sizeDrawerOpen ? t.accentSoft : t.surface,
+      sizeTriggerBorder: this.state.sizeDrawerOpen ? t.accent : t.line,
+      sizeTriggerFg: this.state.sizeDrawerOpen ? t.accentText : t.text,
+      toggleSizeDrawer: () => this.setState({ sizeDrawerOpen: !this.state.sizeDrawerOpen }),
+      assemblyOpen: this.state.assemblyOpen,
+      assemblyOpenStr: String(this.state.assemblyOpen),
+      asmBtnBg: this.state.assemblyOpen ? t.accentSoft : t.surface,
+      asmBtnBorder: this.state.assemblyOpen ? t.accent : t.line,
+      asmBtnFg: this.state.assemblyOpen ? t.accentText : t.text,
+      toggleAssemblyDrawer: () => this.setState({ assemblyOpen: !this.state.assemblyOpen }),
+      settingsOpen: this.state.settingsOpen,
+      settingsOpenStr: String(this.state.settingsOpen),
+      settingsBtnBg: this.state.settingsOpen ? t.accentSoft : t.surface,
+      settingsBtnBorder: this.state.settingsOpen ? t.accent : t.line,
+      settingsBtnFg: this.state.settingsOpen ? t.accentText : t.text,
+      toggleSettings: () => this.setState({ settingsOpen: !this.state.settingsOpen }),
+      filterReady: () => this.setState({ queueFilter: 'ready' }),
+      filterPending: () => this.setState({ queueFilter: 'pending' }),
+      filterAttention: () => this.setState({ queueFilter: 'attention' }),
+      prevShot: () => this.setState({ activeShotIdx: Math.max(0, this.state.activeShotIdx - 1) }),
+      nextShot: () => this.setState({ activeShotIdx: Math.min(shots.length - 1, this.state.activeShotIdx + 1) }),
+      isSpk1Str: String(this.state.activeSpk === 'haruka'),
+      isSpk2Str: String(this.state.activeSpk === 'kenji'),
+      spk1Bg: this.state.activeSpk === 'haruka' ? t.surface : 'transparent',
+      spk1Fg: this.state.activeSpk === 'haruka' ? t.text : t.muted,
+      spk2Bg: this.state.activeSpk === 'kenji' ? t.surface : 'transparent',
+      spk2Fg: this.state.activeSpk === 'kenji' ? t.text : t.muted,
+      activeSpeakerName: this.state.activeSpk === 'haruka' ? 'Haruka' : 'Kenji',
+      pickSpk1: () => this.setState({ activeSpk: 'haruka', assignedFace: 'face1' }),
+      pickSpk2: () => this.setState({ activeSpk: 'kenji', assignedFace: 'face2' }),
+      isAlignMode: isAlign,
+      isPreviewMode: !isAlign,
+      isAlignStr: String(isAlign),
+      isPreviewStr: String(!isAlign),
+      alignBg: isAlign ? t.surface : 'transparent',
+      alignFg: isAlign ? t.text : t.muted,
+      previewBg: !isAlign ? t.surface : 'transparent',
+      previewFg: !isAlign ? t.text : t.muted,
+      activeTakeShort: this.state.activeTake === 't1' ? 'T1' : (this.state.activeTake === 't2' ? 'T2' : 'Orig'),
+      setAlignMode: () => this.setState({ stageMode: 'align' }),
+      setPreviewMode: () => this.setState({ stageMode: 'preview' }),
+      isSyncedStr: String(!this.state.compareOrig),
+      isOrigStr: String(this.state.compareOrig),
+      syncedBg: !this.state.compareOrig ? t.surface : 'transparent',
+      syncedFg: !this.state.compareOrig ? t.text : t.muted,
+      origBg: this.state.compareOrig ? t.surface : 'transparent',
+      origFg: this.state.compareOrig ? t.text : t.muted,
+      setCompareSynced: () => this.setState({ compareOrig: false }),
+      setCompareOrig: () => this.setState({ compareOrig: true }),
+      loopStr: String(this.state.loop),
+      loopBg: this.state.loop ? t.accentSoft : t.surface,
+      loopBorder: this.state.loop ? t.accent : t.line,
+      loopFg: this.state.loop ? t.accentText : t.text,
+      toggleLoop: () => this.setState({ loop: !this.state.loop }),
+      hudDotColor: this.state.compareOrig ? '#a9bdb3' : '#66d8bb',
+      previewHudText: this.state.compareOrig ? 'Comparing original · Take 2 stays active' : 'Take 2 · LatentSync 1.6 · 20 steps · CFG 1.5',
+      face1Border: isF1 ? '2.5px solid #66d8bb' : '2px dashed rgba(233,241,237,0.6)',
+      face1Bg: isF1 ? 'rgba(102,216,187,0.16)' : 'rgba(10,16,14,0.14)',
+      face1TagBg: isF1 ? '#66d8bb' : 'rgba(10,16,14,0.85)',
+      face1TagFg: isF1 ? '#0b2a23' : '#e9f1ed',
+      face2Border: isF2 ? '2.5px solid #66d8bb' : '2px dashed rgba(233,241,237,0.6)',
+      face2Bg: isF2 ? 'rgba(102,216,187,0.16)' : 'rgba(10,16,14,0.14)',
+      face2TagBg: isF2 ? '#66d8bb' : 'rgba(10,16,14,0.85)',
+      face2TagFg: isF2 ? '#0b2a23' : '#e9f1ed',
+      f1BtnBg: isF1 ? t.accentSoft : t.surface,
+      f1BtnBorder: isF1 ? t.accent : t.line,
+      f1BtnFg: isF1 ? t.accentText : t.text,
+      f2BtnBg: isF2 ? t.accentSoft : t.surface,
+      f2BtnBorder: isF2 ? t.accent : t.line,
+      f2BtnFg: isF2 ? t.accentText : t.text,
+      offBtnBg: isOff ? t.warnBg : t.surface,
+      offBtnBorder: isOff ? t.amber : t.line,
+      offBtnFg: isOff ? t.warn : t.text,
+      assignFace1: () => this.setState({ assignedFace: 'face1' }),
+      assignFace2: () => this.setState({ assignedFace: 'face2' }),
+      assignOff: () => this.setState({ assignedFace: 'off' })
+    };
+  }
+}
+</script>
+</body>
+</html>

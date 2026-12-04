@@ -39,6 +39,7 @@ const PATHS = {
   next: '<path d="M9 6l6 6-6 6"></path>',
   speaker: '<path d="M11 5L6 9H3v6h3l5 4V5z"></path>',
   download: '<path d="M12 4v12M7 11l5 5 5-5M5 20h14"></path>',
+  upload: '<path d="M12 16V4M7 9l5-5 5 5M5 20h14"></path>',
   search: '<circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path>',
   swap: '<path d="M7 7h13l-4-4M17 17H4l4 4"></path>',
   warn: '<path d="M12 3l9 16H3zM12 10v4M12 17v.5"></path>',

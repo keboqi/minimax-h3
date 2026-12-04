@@ -30,8 +30,11 @@ function fileCard(source, {replace = true, audition = false} = {}) {
           ${icon("play", 30)}${length ? `<span>${length}</span>` : ""}
         </button>
         <div class="file-info">
-          <strong>${esc(source.name)}</strong>
-          <span class="muted small">${[source.kind, length && `${length}`, size(source.size)].filter(Boolean).map(esc).join(" · ")}</span>
+          <div class="row row-wrap align-center">
+            <strong>${esc(source.name)}</strong>
+            ${source.kind ? `<span class="chip ${isVideo ? "" : "chip-quiet"}">${esc(source.kind)}</span>` : ""}
+          </div>
+          <div class="file-meta-strip mono muted small">${[length && `${length}`, size(source.size)].filter(Boolean).map((item) => `<span>${esc(item)}</span>`).join("")}</div>
           <div class="row row-wrap">
             <button type="button" class="btn btn-small" data-action="toggle-audition">${audition ? "Hide preview" : "Preview source"}</button>
             ${replace ? '<button type="button" class="btn btn-small" data-action="replace-file">Replace file</button>' : ""}
@@ -51,9 +54,9 @@ function sourceTabs(app) {
   if (tab === "upload") {
     body = app.source ? fileCard(app.source, {audition: !!app.sourceAudition}) : `
       <label class="drop" data-drop>
-        <input type="file" accept="video/*,audio/*,.mkv,.m4v,.flac,.m4a" data-action="upload" hidden>
-        ${icon("download", 22)}
-        <strong>Drop a video or recording, or choose a file</strong>
+        <input class="sr-only" type="file" aria-label="Choose a video or audio recording" accept="video/*,audio/*,.mkv,.m4v,.flac,.m4a" data-action="upload">
+        <strong>Drop a video or audio recording</strong>
+        <span class="btn">${icon("upload", 16)} Choose a file</span>
         <span class="muted small">MP4, MOV, MKV, WEBM, MP3, WAV, FLAC, OGG, M4A</span>
       </label>`;
   } else if (tab === "media") {
@@ -91,8 +94,11 @@ function sourceTabs(app) {
   return `
     <section class="card" aria-labelledby="src-h">
       <div class="card-head">
-        <h2 id="src-h">What should be dubbed?</h2>
-        <div class="tabs" role="tablist">${tabs.map(([key, label]) => `
+        <div class="row align-center">
+          <h2 id="src-h">Source media</h2>
+          ${app.source ? '<span class="chip">Loaded</span>' : ""}
+        </div>
+        <div class="tabs-pill" role="tablist">${tabs.map(([key, label]) => `
           <button type="button" role="tab" aria-selected="${tab === key}" data-action="source-tab" data-tab="${key}">${label}</button>`).join("")}
         </div>
       </div>
@@ -105,12 +111,16 @@ function styleField(app, {rewrite}) {
   const names = rewrite ? app.boot.rewrite_styles : app.boot.styles;
   const current = app.settings[key];
   const custom = app.customStyle?.[key] || (current && !names.includes(current));
+  const selectedVal = custom ? CUSTOM : current;
   return `
     <div class="field">${rewrite ? "Rewrite style" : "Translation style"}
       <span class="muted small">${rewrite ? "Who the new version is for. Translation notes still keep your terms."
         : "How Hy-MT and Gemini should phrase it. Applies to lines translated from now on."}</span>
-      ${seg(key, [...names.map((name) => [name, name]), [CUSTOM, "Your own…"]], custom ? CUSTOM : current,
-        {label: rewrite ? "Rewrite style" : "Translation style"})}
+      <div class="style-pills" role="group" aria-label="${rewrite ? "Rewrite style" : "Translation style"}">
+        ${[...names.map((name) => [name, name]), [CUSTOM, "Your own…"]].map(([value, label]) => `
+          <button type="button" class="style-pill" data-seg="${esc(key)}" data-value="${esc(value)}"
+            aria-pressed="${String(value) === String(selectedVal)}">${esc(label)}</button>`).join("")}
+      </div>
       ${custom ? `<input data-setting="${key}" value="${esc(names.includes(current) ? "" : current)}"
         placeholder="${rewrite ? "e.g. for 8-year-olds learning science" : "e.g. for adults over 60, warm and unhurried"}"
         aria-label="Your own style">` : ""}
@@ -144,7 +154,13 @@ function languages(app) {
   const custom = !options.includes(target);
   return `
     <section class="card card-pad stack-16" aria-labelledby="lang-h">
-      <h2 id="lang-h">Languages and tone</h2>
+      <div class="row row-wrap align-center">
+        <h2 id="lang-h" class="grow">Languages and tone</h2>
+        <div class="seg" role="group" aria-label="Dubbing language mode">
+          <button type="button" data-action="translate-mode" aria-pressed="${!same}">Translate</button>
+          <button type="button" data-action="same" aria-pressed="${same}">Same language · Fix / Rewrite</button>
+        </div>
+      </div>
       <div class="row row-wrap align-start">
         <label class="field grow">Spoken language
           <select data-setting="source_language">${app.boot.source_languages.map((name) => `
@@ -180,7 +196,18 @@ function languages(app) {
     </section>`;
 }
 
+function pipelineBadge(p) {
+  const key = String(p.key || "").toLowerCase();
+  const label = String(p.label || "").toLowerCase();
+  if (label.includes("by hand") || key.includes("manual")) return "NO KEY · JSON";
+  if (p.cloud || label.includes("gemini")) return "CLOUD · ALL-IN-1";
+  if (label.includes("nemotron") || key.includes("nemotron")) return "NVFP4 · OVERLAP";
+  if (label.includes("moss") || key.includes("moss")) return "LOCAL · MULTI";
+  return "LOCAL · 1 SPK";
+}
+
 function transcription(app) {
+  const s = app.settings;
   const pipe = selectedPipeline(app);
   const manual = pipe === app.boot.pipelines.find((p) => p.label === "Gemini by hand")?.key;
   const same = isSame(app);
@@ -198,11 +225,25 @@ function transcription(app) {
     ? `<a class="btn btn-small" href="${api.url("run-file", {id: prepare.id})}">${icon("download", 14)} ${esc(prepare.file)}</a>` : "";
   return `
     <section class="card card-pad stack-14" aria-labelledby="tr-h">
-      <div><h2 id="tr-h">How to find the lines</h2>
-        <p class="muted">Who speaks when, every line transcribed${same ? "" : ", then translated"}.</p></div>
+      <div class="row row-wrap align-center">
+        <div class="grow">
+          <h2 id="tr-h">How to find the lines</h2>
+          <p class="muted small">Who speaks when, every line transcribed${same ? "" : ", then translated"}.</p>
+        </div>
+        <div class="vocal-inline-pill" title="Keeps music and effects under the dub and gives clean voice references. Off: original is ducked under the dub.">
+          <label class="check">
+            <input type="checkbox" data-setting="separate" data-redraw ${s.separate ? "checked" : ""}>
+            <span>Separate vocals</span>
+          </label>
+          ${s.separate ? `
+            <select data-setting="separator_model" data-redraw aria-label="Vocal separation model">
+              ${app.boot.separators.map((name) => `<option value="${esc(name)}" ${name === s.separator_model ? "selected" : ""}>${esc(name.replace(" (", " · ").replace(")", ""))}</option>`).join("")}
+            </select>` : ""}
+        </div>
+      </div>
       <div class="pick-grid" role="radiogroup" aria-label="Transcription">${app.boot.pipelines.map((p) => `
         <button type="button" role="radio" class="pick" aria-checked="${p.key === pipe}" data-action="pipeline" data-key="${esc(p.key)}">
-          <span class="dot"></span><span><strong>${esc(p.label)}</strong><span class="muted small">${esc(p.desc)}</span></span>
+          <span class="dot"></span><span><span class="pipe-head"><strong>${esc(p.label)}</strong><span class="pipe-badge">${pipelineBadge(p)}</span></span><span class="muted small">${esc(p.desc)}</span></span>
         </button>`).join("")}
       </div>
       ${pipe === app.boot.moss_pipeline ? `
@@ -302,24 +343,26 @@ function analyzeCard(app) {
   return `
     <aside class="rail">
       <section class="card card-pad stack-16" aria-labelledby="an-h">
-        <div><h2 id="an-h">${auto ? "Auto-dub" : "Analyze"}</h2><p class="muted">${auto ? "Analyze, translate and generate the dub without pausing for review." : "Review lines opens when it is done."}</p></div>
-        <label class="check"><input type="checkbox" data-setting="auto_mode" data-redraw ${auto ? "checked" : ""} ${app.boot.gpu ? "" : "disabled"}>Auto mode · analyze through to the finished dub</label>
-        ${auto ? `
-          <details class="sub">
-            <summary><strong>Dub defaults</strong> <span class="muted small">· ${esc(engineLabel)} · ${esc(timingLabel)}</span></summary>
-            <div class="stack-10 top-gap">
-              ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
-              <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
-              <label class="field">Timing
-                <select data-setting="timing">${app.boot.timings.map((t) => `<option value="${esc(t.key)}" ${t.key === s.timing ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
-              </label>
-            </div>
-          </details>` : ""}
+        <div><h2 id="an-h">${auto ? "Auto-dub" : "Analyze"}</h2><p class="muted">${!app.source ? "Add a recording to begin." : auto ? "Generate the dub without pausing for review." : "When analysis finishes, your lines open for review."}</p></div>
+        <div class="auto-box ${auto ? "is-on" : ""}">
+          <label class="check"><input type="checkbox" data-setting="auto_mode" data-redraw ${auto ? "checked" : ""} ${app.boot.gpu ? "" : "disabled"}><span><strong>Auto mode</strong> · analyze through to the finished dub</span></label>
+          ${auto ? `
+            <details class="sub">
+              <summary><strong>Dub defaults</strong> <span class="muted small">· ${esc(engineLabel)} · ${esc(timingLabel)}</span></summary>
+              <div class="stack-10 top-gap">
+                ${app.boot.tts_engines ? `<div class="field">Speech engine ${seg("tts_engine", app.boot.tts_engines.map((e) => [e.key, e.label]), s.tts_engine || "drama3", {label: "Speech engine"})}</div>` : ""}
+                <div class="field">Delivery ${seg("preset", app.boot.presets.map((p) => [p, p]), s.preset, {label: "Delivery"})}</div>
+                <label class="field">Timing
+                  <select data-setting="timing">${app.boot.timings.map((t) => `<option value="${esc(t.key)}" ${t.key === s.timing ? "selected" : ""}>${esc(t.label)}</option>`).join("")}</select>
+                </label>
+              </div>
+            </details>` : ""}
+        </div>
         <ol class="plan" id="plan">${planItems(app.plan)}</ol>
         <div class="run-status" data-run="analyze" hidden><span class="spinner" aria-hidden="true"></span>
           <span data-run-status role="status"></span></div>
         <div class="row">
-          <button type="button" class="btn btn-primary grow" data-action="analyze" data-busy="analyze">${auto ? "Auto-dub source" : "Analyze source"}</button>
+          <button type="button" class="btn btn-primary grow" data-action="analyze" data-busy="analyze" data-locked="${!app.source}">${auto ? "Auto-dub source" : "Analyze source"}</button>
           <button type="button" class="btn" data-stop="analyze" data-action="interrupt" data-kind="analyze" disabled>Interrupt</button>
         </div>
       </section>
@@ -356,6 +399,7 @@ export function renderSource(app) {
   if (app.sourceTab === "media" && !app.media.length && !app.mediaLoaded) loadMedia(app);
   if (app.sourceTab === "sessions" && !app.recentLoaded) loadRecent(app);
   return `
+    <header class="stage-heading"><h1>Set up your source</h1><p class="muted">Choose the recording and the language you want to hear.</p></header>
     <div class="layout">
       <div class="main-col stack-20">
         ${sourceTabs(app)}${languages(app)}${transcription(app)}${options(app)}
@@ -432,6 +476,7 @@ export function bindSource(app) {
       app.sourceTab = target.dataset.tab;
       if (app.sourceTab === "sessions") app.recentLoaded = false;
       app.render();
+      screen.querySelector('[data-action="source-tab"][aria-selected="true"]')?.focus({preventScroll: true});
     } else if (action === "replace-file") {
       selectSource(app, null);
       app.sourceAudition = false;
@@ -475,8 +520,14 @@ export function bindSource(app) {
         app.go("review");
       }
     } else if (action === "same") {
+      if (s.target_language && s.target_language !== app.boot.same) app.lastTargetLanguage = s.target_language;
       s.target_language = app.boot.same;
       app.render();
+    } else if (action === "translate-mode") {
+      if (s.target_language === app.boot.same) {
+        s.target_language = app.lastTargetLanguage || app.boot.target_languages[0] || "English";
+        app.render();
+      }
     } else if (action === "pipeline") {
       s.pipeline = target.dataset.key;
       app.render();
@@ -570,11 +621,19 @@ export function bindSource(app) {
     }
   });
   screen.addEventListener("dragover", (event) => {
-    if (app.screen === "source" && event.target.closest("[data-drop]")) event.preventDefault();
+    const drop = event.target.closest("[data-drop]");
+    if (!drop) return;
+    event.preventDefault();
+    drop.classList.add("dragging");
+  });
+  screen.addEventListener("dragleave", (event) => {
+    const drop = event.target.closest("[data-drop]");
+    if (drop && !drop.contains(event.relatedTarget)) drop.classList.remove("dragging");
   });
   screen.addEventListener("drop", (event) => {
     if (app.screen !== "source" || !event.target.closest("[data-drop]")) return;
     event.preventDefault();
+    event.target.closest("[data-drop]").classList.remove("dragging");
     upload(app, event.dataTransfer.files[0]);
   });
 }

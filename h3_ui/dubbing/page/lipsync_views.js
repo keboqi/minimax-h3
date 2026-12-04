@@ -212,21 +212,31 @@ export function historyTakeCount(data) {
 }
 
 export function takeReviewHtml(take, recommended) {
-  if (take.coverage === "partial") return '<span class="chip chip-warn">Partial render</span>';
-  if (take.coverage === "outdated") return '<span class="chip chip-warn">Plan changed</span>';
+  if (take.coverage === "partial") return '<div class="ls-review-chips"><span class="chip chip-warn">Partial render</span></div>';
+  if (take.coverage === "outdated") return '<div class="ls-review-chips"><span class="chip chip-warn">Plan changed</span></div>';
   const review = take.review;
   if (!review) return "";
-  const metrics = [["Mouth fit", "mouth_fit"], ["Face preservation", "face_preservation"], ["Visual quality", "visual_quality"]];
+  const metrics = [["Mouth fit", "mouth_fit"], ["Face keep", "face_preservation"], ["Quality", "visual_quality"]];
   const percent = (score) => `${Math.round(100 * score)}%`;
+  const chips = [
+    recommended ? '<span class="chip">Recommended</span>' : "",
+    review.status === "uncertain" ? '<span class="chip chip-warn">Needs review</span>' : "",
+    review.status === "scored" && !review.correct_face ? '<span class="chip chip-warn">Check target face</span>' : "",
+  ].filter(Boolean).join("");
   return `
-    ${recommended ? '<span class="chip">Recommended</span>' : ""}
-    ${review.status === "uncertain" ? '<span class="chip chip-warn">Needs review</span>' : ""}
-    ${review.status === "scored" && !review.correct_face ? '<span class="chip chip-warn">Check target face</span>' : ""}
+    ${chips ? `<div class="ls-review-chips">${chips}</div>` : ""}
     ${review.excerpts < review.windows ? `<span class="muted small">Sampled ${review.excerpts} of ${review.windows} windows</span>` : ""}
-    ${metrics.map(([label, key]) => {
-      const metric = review.metrics[key];
-      return `<span class="muted small" title="Gemini confidence ${percent(metric.confidence)}">${label} ${percent(metric.value)}</span>`;
-    }).join("")}`;
+    <div class="ls-score-list">
+      ${metrics.map(([label, key]) => {
+        const metric = review.metrics[key];
+        const pct = Math.max(0, Math.min(100, Math.round(100 * metric.value)));
+        return `<span class="ls-score-row" title="Gemini confidence ${percent(metric.confidence)}">
+          <span>${label}</span>
+          <span class="ls-score-track" aria-hidden="true"><span class="ls-score-fill ${pct < 65 ? "is-warn" : ""}" style="width:${pct}%"></span></span>
+          <span class="ls-score-val">${pct}%</span>
+        </span>`;
+      }).join("")}
+    </div>`;
 }
 
 export function takesPanelHtml(activeItem, activeEntry, activeStatus, data, busy) {

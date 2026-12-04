@@ -192,6 +192,29 @@ class DubbingBrowserTests(PageTests):
             self.assertEqual(generated, [1, 2])
             browser.close()
 
+    def test_mobile_source_picker_and_stage_navigation(self):
+        session = self.session([{"start": 0, "end": 1, "speaker": "speaker1", "source": "Hello",
+                                 "translation": "Bonjour"}])
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("H3_BROWSER_CHANNEL"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.route("http://dubbing.test/**", self.serve)
+            page.goto("http://dubbing.test/dubbing/")
+            expect(page.get_by_role("button", name="Analyze source", exact=True)).to_be_disabled()
+            page.get_by_role("tab", name="Earlier session").focus()
+            page.keyboard.press("Tab")
+            expect(page.locator('[data-action="upload"]')).to_be_focused()
+
+            state = {"screen": "review", "sessionId": session.id}
+            page.evaluate("(state) => localStorage.setItem('h3-dubbing-page', JSON.stringify(state))", state)
+            page.reload()
+            next_stage = page.locator("#step-cta")
+            expect(next_stage).to_be_visible()
+            next_stage.click()
+            expect(page.locator("#screen")).to_have_attribute("data-screen", "dub")
+            expect(page.locator("#screen")).to_be_focused()
+            browser.close()
+
     def test_timeline_scrolls_to_line_in_board_and_table(self):
         session = self.session([
             {"start": i * 2, "end": i * 2 + 1, "speaker": "speaker1",
