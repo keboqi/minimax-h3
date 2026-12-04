@@ -1297,3 +1297,136 @@ class StoryboardPageTests(unittest.TestCase):
         )
         self.assertEqual(edited.status_code, 200, edited.text)
         self.assertEqual(edited.json()["scenes"][0]["state"], sb.OUTDATED)
+
+    def test_subtitle_studio_hymt_translation_cue_edits_and_downloads(self):
+        from h3_app.burned_subtitles import Line, ass_subtitles
+        from h3_app.storyboard import subtitles as sb_subtitles
+        from tests.test_storyboard_media import make_video
+
+        # 1. Boot advertises Hy-MT2 and Gemini translators.
+        boot = self.client.get(f"{API}/boot").json()
+        translator_keys = [item["key"] for item in boot["subtitle_translators"]]
+        self.assertIn("hymt", translator_keys)
+        self.assertIn("gemini", translator_keys)
+
+        # 2. Create a board with dialogue and an uploaded take.
+        created = self.create("Rainy pier. <d>Hello harbor.</d> <d>Meet me soon.</d>")
+        board_id = created["id"]
+        scene_id = created["scenes"][0]["id"]
+        owner = self.store.verify_owner(self.client.cookies[COOKIE])
+        clip_path = make_video(self.root / "sub_clip.mp4", width=320, height=192, seconds=4.0, audio=True, rate=24)
+        uploaded = self.client.post(
+            f"{API}/boards/{board_id}/scenes/{scene_id}/takes",
+            files={"file": ("sub_clip.mp4", clip_path.read_bytes(), "video/mp4")},
+        ).json()
+        take_id = uploaded["take_id"]
+
+        # Prompt-estimated captions show subtitle_source == "prompt".
+        board = self.client.get(f"{API}/boards/{board_id}").json()
+        take_payload = board["scenes"][0]["takes"][0]
+        self.assertEqual(take_payload["subtitle_source"], "prompt")
+        self.assertEqual(take_payload["subtitle_count"], 2)
+
+        # 3. Hy-MT2 translation routes through dubbing.tools.run("translate", ...) with context support.
+        calls = []
+        def fake_tools_run(op, payload, runtime, **kwargs):
+            calls.append((op, payload))
+            return {"texts": ["こんにちは港。", "すぐ会いましょう。"]}
+
+        with patch("h3_app.dubbing.tools.run", side_effect=fake_tools_run):
+            res = self.client.post(
+                f"{API}/boards/{board_id}/subtitle-translations",
+                json={
+                    "language": "Japanese",
+                    "translator": "hymt",
+                    "include_context": True,
+                    "take_ids": [take_id],
+                    "force": True,
+                },
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIn(take_id, res.json()["tracks"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "translate")
+        self.assertEqual(calls[0][1]["target_language"], "Japanese")
+        self.assertEqual(calls[0][1]["contexts"][0], "")
+        self.assertEqual(calls[0][1]["contexts"][1], "Hello harbor.")
+
+        # 4. Read cues JSON, save inline edits (preserving word timings when text fits), and verify download.
+        self.service.save_subtitles(owner, board_id, take_id, [
+            {
+                "text": "Hello harbor.",
+                "start": 0.2,
+                "end": 1.4,
+                "words": [
+                    {"text": "Hello", "start": 0.2, "end": 0.7},
+                    {"text": "harbor", "start": 0.75, "end": 1.35},
+                ],
+            },
+        ])
+        cues_res = self.client.get(
+            f"{API}/boards/{board_id}/takes/{take_id}/subtitles.json",
+            params={"translation": "Japanese"},
+        )
+        self.assertEqual(cues_res.status_code, 200, cues_res.text)
+        cues_data = cues_res.json()
+        self.assertEqual(cues_data["source"], "aligned")
+        self.assertEqual(len(cues_data["cues"][0]["words"]), 2)
+
+        # Minor punctuation edit preserves word alignment and saves manual Japanese translation.
+        put_res = self.client.put(
+            f"{API}/boards/{board_id}/takes/{take_id}/subtitles",
+            json={
+                "language": "Japanese",
+                "cues": [{
+                    "start": 0.2,
+                    "end": 1.4,
+                    "text": "Hello, harbor!",
+                    "translation": "こんにちは、港！",
+                }],
+            },
+        )
+        self.assertEqual(put_res.status_code, 200, put_res.text)
+        after_edit = self.client.get(
+            f"{API}/boards/{board_id}/takes/{take_id}/subtitles.json",
+            params={"translation": "Japanese"},
+        ).json()
+        self.assertEqual(after_edit["source"], "aligned")
+        self.assertEqual(after_edit["cues"][0]["text"], "Hello, harbor!")
+        self.assertEqual(after_edit["cues"][0]["translation"], "こんにちは、港！")
+        self.assertEqual(len(after_edit["cues"][0]["words"]), 2)
+
+        # Board-wide .srt and .vtt downloads respect layout.
+        srt_bi = self.client.get(
+            f"{API}/boards/{board_id}/subtitles.srt",
+            params={"translation": "Japanese", "layout": "bilingual"},
+        )
+        self.assertEqual(srt_bi.status_code, 200)
+        self.assertIn("Hello, harbor!", srt_bi.text)
+        self.assertIn("こんにちは、港！", srt_bi.text)
+
+        vtt_tr = self.client.get(
+            f"{API}/boards/{board_id}/subtitles.vtt",
+            params={"translation": "Japanese", "layout": "translated"},
+        )
+        self.assertEqual(vtt_tr.status_code, 200)
+        self.assertIn("WEBVTT", vtt_tr.text)
+        self.assertIn("こんにちは、港！", vtt_tr.text)
+        self.assertNotIn("Hello, harbor!", vtt_tr.text)
+
+        # Reset reverts take back to prompt-estimated captions.
+        del_res = self.client.delete(f"{API}/boards/{board_id}/takes/{take_id}/subtitles")
+        self.assertEqual(del_res.status_code, 200, del_res.text)
+        self.assertEqual(del_res.json()["scenes"][0]["takes"][0]["subtitle_source"], "prompt")
+
+        # 5. Burn-in ASS options (karaoke=False, backdrop=False) and Hy-MT2 CPU-only guard.
+        from h3_app.errors import H3Error
+        with self.assertRaises(H3Error):
+            sb_subtitles.Translation.from_request({"language": "Japanese", "translator": "hymt"}, gpu_available=False)
+        ass_plain = ass_subtitles(
+            [Line(None, "Hello", 0.0, 1.0, ("", [("Hello", 0.0, 1.0)]))],
+            karaoke=False,
+            backdrop=False,
+        )
+        self.assertNotIn("\\k", ass_plain)
+        self.assertIn(",1,2,1,2,", ass_plain)

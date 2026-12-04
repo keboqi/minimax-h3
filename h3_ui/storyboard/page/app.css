@@ -525,6 +525,80 @@ span.link-toggle { cursor: default; }
 .subtitle-options summary { display: inline list-item; min-height: 24px; font-size: 12px; color: var(--muted); }
 .subtitle-options .subtitle-row { gap: 8px 12px; margin: 6px 0 2px; }
 
+/* Filmstrip Subtitle Pill */
+.thumb-sub {
+  position: absolute; bottom: 4px; left: 4px; padding: 1px 5px; border-radius: 4px;
+  font-size: 9.5px; font-weight: 700; line-height: 1.3; pointer-events: none;
+}
+.thumb-sub.aligned { background: rgba(17, 51, 44, .92); color: #8ee6cf; }
+.thumb-sub.prompt { background: rgba(51, 38, 14, .92); color: #fbbf24; }
+.thumb-sub.manual { background: rgba(20, 40, 56, .92); color: #7dd3fc; }
+
+/* Subtitle Studio Panel */
+.sub-studio-head-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sub-studio-grid {
+  display: grid; grid-template-columns: minmax(240px, 290px) minmax(0, 1.5fr) minmax(260px, 320px);
+  gap: 14px; align-items: start;
+}
+@media (max-width: 1100px) {
+  .sub-studio-grid { grid-template-columns: 1fr; }
+}
+.sub-studio-col {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px;
+  border-radius: 10px; background: var(--surface); border: 1px solid var(--line); min-width: 0;
+}
+.sub-studio-col h3 {
+  margin: 0; font-size: 11.5px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--muted);
+}
+.sub-card-box {
+  display: flex; flex-direction: column; gap: 7px; padding: 10px;
+  border-radius: 8px; background: var(--raised); border: 1px solid var(--line);
+}
+.sub-scene-item {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--control); text-align: left; display: flex; flex-direction: column; gap: 5px;
+  cursor: pointer; color: inherit;
+}
+.sub-scene-item[aria-current="true"] { border: 2px solid var(--accent); background: var(--raised); }
+.sub-scene-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12.5px; }
+.sub-scene-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.sub-pill {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; background: var(--raised); color: var(--muted);
+}
+.sub-pill.aligned { background: var(--done-bg, #11332c); color: var(--done, #5eead4); }
+.sub-pill.prompt { background: var(--warn-bg, #33260e); color: var(--warn, #fbbf24); }
+.sub-pill.ready { background: var(--accent-soft); color: var(--accent); }
+.sub-segmented {
+  display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px;
+  padding: 3px; border-radius: 8px; background: var(--raised); border: 1px solid var(--line);
+}
+.sub-segmented button {
+  min-height: 28px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); font-size: 11.5px; font-weight: 600; cursor: pointer; padding: 0 6px;
+}
+.sub-segmented button[aria-pressed="true"] {
+  background: var(--accent-soft); color: var(--accent); font-weight: 700;
+}
+.sub-segmented button:disabled { opacity: 0.45; cursor: not-allowed; }
+.sub-cue-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border-radius: 9px; border: 1px solid var(--line); background: var(--control);
+}
+.sub-cue-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; }
+.sub-cue-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 720px) { .sub-cue-inputs { grid-template-columns: 1fr; } }
+.sub-word-chips {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  padding-top: 6px; border-top: 1px solid var(--line);
+}
+.sub-word-chip {
+  display: inline-flex; align-items: baseline; gap: 4px; padding: 2px 6px;
+  border-radius: 5px; background: var(--surface); border: 1px solid var(--line); font-size: 11px;
+}
+.sub-word-chip .mono { font-size: 9.5px; color: var(--muted); }
+
 /* Media Slots */
 .slot { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .slot-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--muted); }

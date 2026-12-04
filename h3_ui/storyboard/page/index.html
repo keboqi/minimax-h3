@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Storyboard</title>
-<link rel="stylesheet" href="app.css?v=18">
+<link rel="stylesheet" href="app.css?v=19">
 <link rel="stylesheet" href="score_radar.css?v=1">
 </head>
 <body>
@@ -24,7 +24,8 @@
         <section class="subtitle-tools" id="subtitle-toolbar" aria-labelledby="subtitle-heading">
           <div class="subtitle-row">
             <h2 id="subtitle-heading">Subtitles</h2>
-            <label class="field subtitle-language">Translation language <select id="subtitle-language"></select></label>
+            <label class="field subtitle-language">Target <select id="subtitle-language"></select></label>
+            <label class="field subtitle-language">Engine <select id="subtitle-translator"></select></label>
             <button type="button" class="btn sm" id="translate-scene">Translate this take</button>
             <button type="button" class="btn sm" id="translate-board">Translate missing takes</button>
             <div class="subtitle-checks">
@@ -34,16 +35,21 @@
                 <input type="checkbox" id="export-translation"> Translate on export
               </label>
               <label class="check-label"><input type="checkbox" id="burn-subtitles"> Burn in subtitles</label>
+              <button type="button" class="btn sm quiet" id="open-subtitle-studio">Subtitle Studio →</button>
             </div>
           </div>
           <div class="subtitle-meta-row">
             <p class="small muted" id="subtitle-status" aria-live="polite"></p>
-            <details class="subtitle-options">
+            <details class="subtitle-options" id="subtitle-options-details">
               <summary>Translation options</summary>
-              <div class="subtitle-row">
-                <label class="field">Translation model <select id="subtitle-model"></select></label>
+              <div class="subtitle-row" id="subtitle-gemini-options">
+                <label class="field">Gemini model <select id="subtitle-model"></select></label>
+                <p class="small muted">Uses the session Gemini API key from System, or server GEMINI_API_KEY.</p>
               </div>
-              <p class="small muted">Uses the session Gemini API key from System, or server GEMINI_API_KEY.</p>
+              <div class="subtitle-row" id="subtitle-hymt-options" hidden>
+                <label class="check-label"><input type="checkbox" id="subtitle-hymt-context"> Include previous lines (Hy-MT2, slower)</label>
+                <p class="small muted">Runs local tencent/Hy-MT2-1.8B on the GPU worker. No API key needed.</p>
+              </div>
             </details>
           </div>
         </section>
@@ -72,7 +78,7 @@
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=4"></script>
 <script src="posters.js?v=1"></script>
-<script src="panels.js?v=2"></script>
-<script src="app.js?v=25"></script>
+<script src="panels.js?v=3"></script>
+<script src="app.js?v=26"></script>
 </body>
 </html>

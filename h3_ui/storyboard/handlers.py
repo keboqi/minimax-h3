@@ -449,7 +449,8 @@ class StoryboardHandlers(StoryboardApiHandlers):
                                    subtitle_preview=path.with_suffix(".vtt"))
 
     def export(self, owner, storyboard_id, include_outdated, *, burn_subtitles=False,
-               translation: subtitles.Translation | None = None, report=None) -> Path:
+               translation: subtitles.Translation | None = None,
+               subtitle_options: subtitles.SubtitleExportOptions | None = None, report=None) -> Path:
         service = self.service
         with service.export_source(owner, storyboard_id) as board:
             translation_args = {}
@@ -458,14 +459,18 @@ class StoryboardHandlers(StoryboardApiHandlers):
                 if report:
                     report("Translating subtitles…")
                 takes = [board["takes"][scene["in_use"]] for scene in board["scenes"]]
-                translated = service.translate_subtitles(owner, storyboard_id, takes, translation)
+                translated = service.translate_subtitles(
+                    owner, storyboard_id, takes, translation,
+                    free_gpu=getattr(self.services, "free_gpu", None), report=report,
+                )
                 if translated:
                     translation_args = {"translations": translated, "translation_language": translation.language}
                 if report:
                     report("Exporting to Media…")
+            render_opts = {"subtitle_options": subtitle_options} if subtitle_options is not None else {}
             path = service.render(board, service.export_path(board, burn_subtitles=burn_subtitles),
                                   include_outdated=bool(include_outdated), burn_subtitles=burn_subtitles,
-                                  **translation_args)
+                                  **translation_args, **render_opts)
             self.services.publish(path, {
                 "storyboard": {"id": storyboard_id, "name": board["name"], "scenes": len(board["scenes"])},
                 "settings": {**board["profile"], "burned_subtitles": burn_subtitles,

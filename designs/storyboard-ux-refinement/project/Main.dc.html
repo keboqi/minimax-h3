@@ -102,7 +102,7 @@
         <button type="button" onClick="{{toggleSubtitles}}" aria-expanded="{{subtitlesOpenStr}}" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 11px; border: 1px solid {{subBtnBorder}}; border-radius: 7px; background: {{subBtnBg}}; color: {{subBtnColor}}; font-size: 12.5px; font-weight: 600;">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"></rect><path d="M7 15h4M13 15h4M7 11h2M11 11h6"></path></svg>
           Subtitles
-          <span style="padding: 0 5px; border-radius: 999px; background: {{t.surface}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; color: {{t.muted}};">EN→JA</span>
+          <span style="padding: 0 6px; border-radius: 999px; background: {{t.surface}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; color: {{t.accent}}; font-weight: 700;">3/5 aligned · JA</span>
         </button>
 
         <div style="width: 1px; height: 20px; background: {{t.line}};"></div>
@@ -130,6 +130,9 @@
               <sc-if value="{{sc.hasScore}}" hint-placeholder-val="{{true}}">
                 <span style="position: absolute; top: 4px; right: 4px; padding: 1px 6px; border-radius: 999px; background: {{sc.scoreBg}}; color: {{sc.scoreInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 700; box-shadow: 0 1px 3px rgba(0,0,0,0.45);">{{sc.scoreText}}</span>
               </sc-if>
+              <sc-if value="{{sc.hasSubBadge}}" hint-placeholder-val="{{true}}">
+                <span style="position: absolute; bottom: 4px; left: 4px; padding: 1px 5px; border-radius: 4px; background: {{sc.subBadgeBg}}; color: {{sc.subBadgeInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 9.5px; font-weight: 700;">{{sc.subBadgeText}}</span>
+              </sc-if>
               <span style="position: absolute; bottom: 4px; right: 4px; padding: 1px 6px; border-radius: 999px; background: rgba(10, 15, 14, 0.84); color: #eef4f1; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 600;">{{sc.dur}}</span>
             </span>
 
@@ -155,25 +158,45 @@
       </div>
     </div>
 
-    <!-- Collapsible Subtitles Drawer (collapsed by default to preserve viewport height) -->
+    <!-- Collapsible Subtitles Quick Bar (Preview controls separated from Export/Studio) -->
     <sc-if value="{{subtitlesOpen}}" hint-placeholder-val="{{false}}">
-      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}};">
-        <strong style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Subtitles</strong>
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 9px 12px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}};">
+        <div style="display: inline-flex; align-items: center; gap: 8px;">
+          <strong style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Subtitles</strong>
+          <span style="padding: 2px 7px; border-radius: 999px; background: {{activeScene.subPillBg}}; color: {{activeScene.subPillColor}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; font-weight: 600;">{{activeScene.subDetail}}</span>
+        </div>
+
+        <div style="width: 1px; height: 18px; background: {{t.line}};"></div>
+
+        <div style="display: inline-flex; align-items: center; gap: 6px;">
+          <button type="button" onClick="{{toggleShowCaptions}}" aria-pressed="{{showCaptionsStr}}" style="min-height: 28px; padding: 0 9px; border: 1px solid {{capBtnBorder}}; border-radius: 6px; background: {{capBtnBg}}; color: {{capBtnColor}}; font-size: 12px; font-weight: 600;">CC On</button>
+          <button type="button" onClick="{{toggleShowTranslation}}" aria-pressed="{{showTransStr}}" style="min-height: 28px; padding: 0 9px; border: 1px solid {{transBtnBorder}}; border-radius: 6px; background: {{transBtnBg}}; color: {{transBtnColor}}; font-size: 12px; font-weight: 600;">Bilingual JA</button>
+        </div>
+
+        <div style="width: 1px; height: 18px; background: {{t.line}};"></div>
+
         <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}; font-weight: 600;">
           Target
-          <select style="min-height: 28px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.control}}; color: {{t.text}}; font-size: 12px;">
+          <select aria-label="Translation target language" style="min-height: 28px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.control}}; color: {{t.text}}; font-size: 12px;">
             <option>Japanese</option>
             <option>Chinese (Simplified)</option>
             <option>Spanish</option>
+            <option>Korean</option>
           </select>
         </label>
-        <button type="button" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Translate this take</button>
+        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}; font-weight: 600;">
+          Engine
+          <select aria-label="Subtitle translation engine" style="min-height: 28px; padding: 0 8px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.control}}; color: {{t.text}}; font-size: 12px;">
+            <option>Hy-MT2 1.8B (local)</option>
+            <option>Gemini API</option>
+          </select>
+        </label>
+        <button type="button" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Align audio (GPU)</button>
         <button type="button" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Translate missing (2)</button>
-        <button type="button" style="min-height: 28px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Align words</button>
-        <div style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 12px;">
-          <label style="display: inline-flex; align-items: center; gap: 5px;"><input type="checkbox" checked="checked" style="accent-color: {{t.accent}};"> Show captions</label>
-          <label style="display: inline-flex; align-items: center; gap: 5px;"><input type="checkbox" checked="checked" style="accent-color: {{t.accent}};"> Translation</label>
-          <label style="display: inline-flex; align-items: center; gap: 5px;"><input type="checkbox" style="accent-color: {{t.accent}};"> Burn in</label>
+
+        <div style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+          <span style="font-size: 11.5px; color: {{t.muted}};">Export: Soft SRT + JA</span>
+          <a href="SubtitlesStudio.dc.html" style="display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid {{t.accentBorder}}; border-radius: 6px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 12px; font-weight: 700; text-decoration: none;">Open Subtitle Studio →</a>
         </div>
       </div>
     </sc-if>
@@ -227,11 +250,20 @@
           <span style="font-size: 12px; color: #9ab0a7;">“Mei steps under the flickering pier lamp, rain glistening on her coat.”</span>
         </div>
 
-        <!-- Scrubber & Subtitle Caption Overlay -->
+        <!-- Scrubber & Word-Aligned Bilingual Subtitle Overlay -->
         <div style="display: flex; flex-direction: column; gap: 8px;">
-          <div style="align-self: center; padding: 4px 12px; border-radius: 6px; background: rgba(7, 11, 10, 0.82); color: #eef4f1; font-size: 13px; text-align: center;">
-            <span>“He was supposed to meet us before the ferry docked.”</span>
-          </div>
+          <sc-if value="{{showCaptions}}" hint-placeholder-val="{{true}}">
+            <div style="align-self: center; display: flex; flex-direction: column; align-items: center; gap: 3px; max-width: 88%;">
+              <div style="padding: 5px 13px; border-radius: 6px; background: rgba(0, 0, 0, 0.72); color: #ffffff; font-size: 13.5px; line-height: 1.35; text-align: center;">
+                <span style="color: #8ee6cf; font-weight: 600;">He was supposed to meet us </span><span>before the ferry docked.</span>
+              </div>
+              <sc-if value="{{showTranslation}}" hint-placeholder-val="{{true}}">
+                <div style="padding: 3px 11px; border-radius: 5px; background: rgba(0, 0, 0, 0.66); color: #d7e3de; font-size: 11.5px; line-height: 1.3; text-align: center;">
+                  フェリーが着く前にここで会うはずだったのに。
+                </div>
+              </sc-if>
+            </div>
+          </sc-if>
           <div style="display: flex; align-items: center; gap: 10px;">
             <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #eef4f1;">00:02.4</span>
             <div style="flex: 1 1 auto; height: 5px; border-radius: 999px; background: rgba(255,255,255,0.18); position: relative; overflow: hidden;">
@@ -239,6 +271,8 @@
               <div style="position: absolute; left: 0; top: 0; bottom: 0; width: 36%; background: #2dd4bf;"></div>
             </div>
             <span style="font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11px; color: #9ab0a7;">00:08.0</span>
+            <button type="button" onClick="{{toggleShowCaptions}}" aria-label="Toggle captions" aria-pressed="{{showCaptionsStr}}" style="min-height: 22px; padding: 0 7px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.22); background: {{playerCcBg}}; color: {{playerCcInk}}; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; font-weight: 700;">CC</button>
+            <a href="SubtitlesStudio.dc.html" aria-label="Edit subtitles in Subtitle Studio" style="display: inline-flex; align-items: center; min-height: 22px; padding: 0 7px; border-radius: 5px; border: 1px solid rgba(45, 212, 191, 0.45); background: rgba(45, 212, 191, 0.16); color: #8ee6cf; font-size: 10.5px; font-weight: 600; text-decoration: none;">Edit cues</a>
           </div>
         </div>
       </div>
@@ -507,7 +541,9 @@ class Component extends DCLogic {
       selectedScene: 2,
       selectedTake: 2,
       inspectorTab: 'prompt',
-      subtitlesOpen: false,
+      subtitlesOpen: true,
+      showCaptions: true,
+      showTranslation: true,
     };
   }
 
@@ -544,12 +580,12 @@ class Component extends DCLogic {
     };
 
     const rawScenes = [
-      { id: 1, num: '01', title: 'Ferry horn in fog', dur: '8s', conn: null, state: 'done', score: 91, scoreLvl: 'strong', takesText: '2 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #102422, #1f4842)' },
-      { id: 2, num: '02', title: 'Pier arrival in the rain', dur: '8s (+6.4s)', conn: 'CONT', state: 'done', score: 88, scoreLvl: 'strong', takesText: '3 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #132c2a, #1d4e46)' },
-      { id: 3, num: '03', title: 'Footsteps behind crates', dur: '7s (+5.4s)', conn: 'CONT', state: 'done', score: 79, scoreLvl: 'good', takesText: '2 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #182736, #24465e)' },
-      { id: 4, num: '04', title: 'Dockside warehouse clip', dur: '9s', conn: 'CLIP', state: 'done', score: null, scoreLvl: '', takesText: 'Media clip', runsAs: 'Video clip', thumbBg: 'linear-gradient(135deg, #21242b, #393f4c)' },
-      { id: 5, num: '05', title: 'Lantern confrontation', dur: '8s (+6.4s)', conn: 'CONT', state: 'outdated', score: 66, scoreLvl: 'fair', takesText: '1 take', runsAs: 'Last frame', thumbBg: 'linear-gradient(135deg, #2d2416, #523e1d)' },
-      { id: 6, num: '06', title: 'Departure into mist', dur: '8s', conn: 'CUT', state: 'draft', score: null, scoreLvl: '', takesText: '0 takes', runsAs: 'Text to video', thumbBg: dark ? '#0e1513' : '#dde6e2' },
+      { id: 1, num: '01', title: 'Ferry horn in fog', dur: '8s', conn: null, state: 'done', score: 91, scoreLvl: 'strong', takesText: '2 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #102422, #1f4842)', subKind: 'aligned', subTrans: true, subDetail: 'Word-aligned · JA ready' },
+      { id: 2, num: '02', title: 'Pier arrival in the rain', dur: '8s (+6.4s)', conn: 'CONT', state: 'done', score: 88, scoreLvl: 'strong', takesText: '3 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #132c2a, #1d4e46)', subKind: 'aligned', subTrans: true, subDetail: 'Word-aligned · JA ready' },
+      { id: 3, num: '03', title: 'Footsteps behind crates', dur: '7s (+5.4s)', conn: 'CONT', state: 'done', score: 79, scoreLvl: 'good', takesText: '2 takes', runsAs: 'Reference media', thumbBg: 'linear-gradient(135deg, #182736, #24465e)', subKind: 'prompt', subTrans: false, subDetail: 'Prompt-estimated · JA missing' },
+      { id: 4, num: '04', title: 'Dockside warehouse clip', dur: '9s', conn: 'CLIP', state: 'done', score: null, scoreLvl: '', takesText: 'Media clip', runsAs: 'Video clip', thumbBg: 'linear-gradient(135deg, #21242b, #393f4c)', subKind: 'aligned', subTrans: true, subDetail: 'Word-aligned · JA ready' },
+      { id: 5, num: '05', title: 'Lantern confrontation', dur: '8s (+6.4s)', conn: 'CONT', state: 'outdated', score: 66, scoreLvl: 'fair', takesText: '1 take', runsAs: 'Last frame', thumbBg: 'linear-gradient(135deg, #2d2416, #523e1d)', subKind: 'prompt', subTrans: false, subDetail: 'Prompt-estimated · JA missing' },
+      { id: 6, num: '06', title: 'Departure into mist', dur: '8s', conn: 'CUT', state: 'draft', score: null, scoreLvl: '', takesText: '0 takes', runsAs: 'Text to video', thumbBg: dark ? '#0e1513' : '#dde6e2', subKind: 'none', subTrans: false, subDetail: 'No take yet' },
     ];
 
     const scoreStyle = (lvl) => {
@@ -570,6 +606,8 @@ class Component extends DCLogic {
       const st = stateStyle(sc.state);
       const ss = scoreStyle(sc.scoreLvl);
       const isCut = sc.conn === 'CUT' || sc.conn === 'CLIP';
+      const hasSubBadge = sc.subKind !== 'none';
+      const isAligned = sc.subKind === 'aligned';
       return {
         ...sc,
         hasConnector: Boolean(sc.conn),
@@ -588,6 +626,12 @@ class Component extends DCLogic {
         scoreText: sc.score !== null ? String(sc.score) : '',
         scoreBg: ss.bg,
         scoreInk: ss.ink,
+        hasSubBadge,
+        subBadgeText: isAligned ? (sc.subTrans ? 'CC·JA' : 'CC') : 'CC~',
+        subBadgeBg: isAligned ? 'rgba(17, 51, 44, 0.92)' : 'rgba(51, 38, 14, 0.92)',
+        subBadgeInk: isAligned ? '#8ee6cf' : '#fbbf24',
+        subPillBg: isAligned ? t.doneBg : (sc.subKind === 'prompt' ? t.warnBg : t.surface),
+        subPillColor: isAligned ? t.done : (sc.subKind === 'prompt' ? t.warn : t.muted),
         stateText: st.text,
         stateBg: st.bg,
         stateColor: st.color,
@@ -644,6 +688,8 @@ class Component extends DCLogic {
     });
 
     const subtitlesOpen = this.state.subtitlesOpen;
+    const showCaptions = this.state.showCaptions;
+    const showTranslation = this.state.showTranslation;
 
     return {
       t,
@@ -661,7 +707,21 @@ class Component extends DCLogic {
       subBtnBg: subtitlesOpen ? t.accentSoft : t.raised,
       subBtnBorder: subtitlesOpen ? t.accentBorder : t.line,
       subBtnColor: subtitlesOpen ? t.accent : t.text,
+      showCaptions,
+      showCaptionsStr: String(showCaptions),
+      showTranslation,
+      showTransStr: String(showTranslation),
+      capBtnBg: showCaptions ? t.accentSoft : t.surface,
+      capBtnBorder: showCaptions ? t.accentBorder : t.line,
+      capBtnColor: showCaptions ? t.accent : t.muted,
+      transBtnBg: showCaptions && showTranslation ? t.accentSoft : t.surface,
+      transBtnBorder: showCaptions && showTranslation ? t.accentBorder : t.line,
+      transBtnColor: showCaptions && showTranslation ? t.accent : t.muted,
+      playerCcBg: showCaptions ? 'rgba(45, 212, 191, 0.22)' : 'rgba(255, 255, 255, 0.08)',
+      playerCcInk: showCaptions ? '#8ee6cf' : '#9ab0a7',
       toggleSubtitles: () => this.setState({ subtitlesOpen: !this.state.subtitlesOpen }),
+      toggleShowCaptions: () => this.setState({ showCaptions: !this.state.showCaptions }),
+      toggleShowTranslation: () => this.setState({ showTranslation: !this.state.showTranslation }),
       openReviewTab: () => this.setState({ inspectorTab: 'review' }),
       prevScene: () => this.setState({ selectedScene: Math.max(1, this.state.selectedScene - 1) }),
       nextScene: () => this.setState({ selectedScene: Math.min(6, this.state.selectedScene + 1) }),

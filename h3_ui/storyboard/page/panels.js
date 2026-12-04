@@ -6,8 +6,9 @@
       scenes, scene, closePanel, applyBoard, adoptBoard, flush, dirty,
       openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
       projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
-      renderPreview, renderInspector, translateScene, translateBoard,
+      renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
       syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
+      startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation,
     } = ctx;
 
     const formatBytes = (bytes) => {
@@ -384,32 +385,92 @@
       try { return JSON.parse(stored.get(WRITER_KEY)) || {}; } catch { return {}; }
     };
     const TRANSLATION_MODEL_KEY = "h3-storyboard-subtitle-model";
+    const TRANSLATOR_KEY = "h3-storyboard-subtitle-translator";
+    const HYMT_CONTEXT_KEY = "h3-storyboard-hymt-context";
     const subtitleLanguage = () => {
       const language = state.board.subtitle_language;
-      const supported = state.boot.subtitle_languages;
+      const supported = state.boot.subtitle_languages || ["English"];
       return supported.includes(language) ? language : supported[0];
     };
+    const subtitleTranslator = () => {
+      const saved = state.subtitleTranslator || stored.get(TRANSLATOR_KEY);
+      if (saved === "hymt" && state.boot?.gpu) return "hymt";
+      return "gemini";
+    };
+    const setSubtitleTranslator = (value) => {
+      const next = value === "hymt" && state.boot?.gpu ? "hymt" : "gemini";
+      state.subtitleTranslator = next;
+      stored.set(TRANSLATOR_KEY, next);
+      const sel = $("subtitle-translator");
+      if (sel && sel.value !== next) sel.value = next;
+      const gem = $("subtitle-gemini-options");
+      const hy = $("subtitle-hymt-options");
+      if (gem) gem.hidden = next !== "gemini";
+      if (hy) hy.hidden = next !== "hymt";
+      if (state.panel === "subtitles") renderInspector();
+    };
     const translationOptions = () => {
+      const translator = subtitleTranslator();
+      if (translator === "hymt") {
+        return {
+          language: subtitleLanguage(),
+          translator: "hymt",
+          include_context: Boolean(state.hymtContext),
+        };
+      }
+      const models = state.boot.subtitle_models || [];
       const model = stored.get(TRANSLATION_MODEL_KEY);
       return {
         language: subtitleLanguage(),
-        model: state.boot.subtitle_models.includes(model) ? model : state.boot.subtitle_models[0],
+        translator: "gemini",
+        model: models.includes(model) ? model : models[0],
         gemini_api_key: "",
       };
     };
     const bindSubtitleControls = () => {
       const language = $("subtitle-language");
-      language.replaceChildren(...state.boot.subtitle_languages.map((name) => h("option", {value: name}, name)));
+      language.replaceChildren(...(state.boot.subtitle_languages || []).map((name) => h("option", {value: name}, name)));
       language.onchange = () => {
         state.board.subtitle_language = language.value;
+        state.subtitleCuesKey = null;
         queueSave("PUT", boardUrl("/subtitle-settings"), "subtitle_language", language.value);
         renderPreview();
+        if (state.panel === "subtitles") renderInspector();
       };
+      const translatorSel = $("subtitle-translator");
+      if (translatorSel) {
+        const opts = [
+          ...(state.boot.gpu ? [{key: "hymt", label: "Hy-MT2 1.8B (local)"}] : []),
+          {key: "gemini", label: "Gemini API"},
+        ];
+        translatorSel.replaceChildren(...opts.map((item) => h("option", {value: item.key}, item.label)));
+        translatorSel.value = subtitleTranslator();
+        translatorSel.onchange = () => setSubtitleTranslator(translatorSel.value);
+      }
+      const hymtCtx = $("subtitle-hymt-context");
+      if (hymtCtx) {
+        state.hymtContext = stored.get(HYMT_CONTEXT_KEY) === "true";
+        hymtCtx.checked = state.hymtContext;
+        hymtCtx.onchange = (event) => {
+          state.hymtContext = event.target.checked;
+          stored.set(HYMT_CONTEXT_KEY, String(state.hymtContext));
+        };
+      }
       const model = $("subtitle-model");
-      model.replaceChildren(...state.boot.subtitle_models.map((name) => h("option", {value: name}, name)));
-      model.value = state.boot.subtitle_models.includes(stored.get(TRANSLATION_MODEL_KEY))
-        ? stored.get(TRANSLATION_MODEL_KEY) : state.boot.subtitle_models[0];
+      model.replaceChildren(...(state.boot.subtitle_models || []).map((name) => h("option", {value: name}, name)));
+      model.value = (state.boot.subtitle_models || []).includes(stored.get(TRANSLATION_MODEL_KEY))
+        ? stored.get(TRANSLATION_MODEL_KEY) : (state.boot.subtitle_models || [])[0];
       model.onchange = () => stored.set(TRANSLATION_MODEL_KEY, model.value);
+      setSubtitleTranslator(subtitleTranslator());
+
+      const studioBtn = $("open-subtitle-studio");
+      if (studioBtn) {
+        studioBtn.onclick = () => {
+          state.panel = "subtitles";
+          renderTopbar();
+          renderInspector();
+        };
+      }
 
       $("translate-scene").onclick = translateScene;
       $("translate-board").onclick = translateBoard;
@@ -423,6 +484,373 @@
         stored.set("h3-storyboard-translate-subtitles", String(state.exportTranslation));
       };
       $("burn-subtitles").onchange = (event) => { state.burnSubtitles = event.target.checked; };
+    };
+
+    const formatCueTime = (seconds) => {
+      const s = Math.max(0, Number(seconds || 0));
+      const mins = Math.floor(s / 60);
+      const rem = (s - mins * 60).toFixed(2).padStart(5, "0");
+      return `${String(mins).padStart(2, "0")}:${rem}`;
+    };
+
+    const loadTakeCues = async (take, language) => {
+      if (!take || take.missing) {
+        state.subtitleCues = [];
+        state.subtitleCuesKey = null;
+        state.subtitleCuesLoading = false;
+        return;
+      }
+      const key = `${state.board.id}:${take.id}:${take.subtitles || ""}:${language}`;
+      if (state.subtitleCuesKey === key && !state.subtitleCuesLoading) return;
+      state.subtitleCuesKey = key;
+      state.subtitleCuesLoading = true;
+      try {
+        const qs = language ? `?translation=${encodeURIComponent(language)}` : "";
+        const data = await request("GET", boardUrl(`/takes/${take.id}/subtitles.json${qs}`));
+        if (state.subtitleCuesKey === key) {
+          state.subtitleCues = Array.isArray(data?.cues) ? data.cues.map((c) => ({...c})) : [];
+        }
+      } catch (err) {
+        if (state.subtitleCuesKey === key) {
+          state.subtitleCues = [];
+          toast(err.message || "Could not load subtitle cues.", true);
+        }
+      } finally {
+        if (state.subtitleCuesKey === key) {
+          state.subtitleCuesLoading = false;
+          if (state.panel === "subtitles") renderInspector();
+        }
+      }
+    };
+
+    const subtitlesStudioPanel = () => {
+      const language = subtitleLanguage();
+      const translator = subtitleTranslator();
+      const busy = Boolean(state.run?.active);
+      const allScenes = scenes();
+      const inUseTakes = allScenes.map((s) => ({
+        scene: s,
+        take: (s.takes || []).find((t) => t.id === s.in_use && !t.missing) || null,
+      }));
+      const withTake = inUseTakes.filter((x) => x.take);
+      const alignedCount = withTake.filter((x) => x.take.subtitle_source === "aligned").length;
+      const promptCount = withTake.filter((x) => x.take.subtitle_source === "prompt").length;
+      const captioned = withTake.filter((x) => x.take.subtitles);
+      const translatedCount = captioned.filter((x) => savedTranslation(x.take, language)).length;
+      const missingTrans = captioned.length - translatedCount;
+
+      const activeScene = scene();
+      const activeTake = shownTake();
+      const cueKey = activeTake && !activeTake.missing
+        ? `${state.board.id}:${activeTake.id}:${activeTake.subtitles || ""}:${language}` : null;
+      if (cueKey && state.subtitleCuesKey !== cueKey && !state.subtitleCuesLoading) {
+        loadTakeCues(activeTake, language);
+      }
+
+      const downloadUrl = (ext) => {
+        const qs = new URLSearchParams({
+          translation: language,
+          layout: state.subtitleLayout || "bilingual",
+        });
+        return `${boardUrl(`/subtitles.${ext}`)}?${qs.toString()}`;
+      };
+
+      const sourceBadge = (take) => {
+        if (!take) return {label: "No take", cls: ""};
+        if (take.subtitle_source === "aligned") return {label: "Word-aligned", cls: "aligned"};
+        if (take.subtitle_source === "manual") return {label: "Edited", cls: "ready"};
+        if (take.subtitle_source === "prompt") return {label: "Prompt-est.", cls: "prompt"};
+        return {label: "No captions", cls: ""};
+      };
+
+      const leftCol = h("div", {className: "sub-studio-col"},
+        h("h3", {}, "Board Coverage"),
+        h("div", {className: "sub-card-box"},
+          state.boot.gpu
+            ? (busy && state.run?.kind === "subtitles"
+              ? button("Interrupt audio alignment", interrupt, "btn danger sm")
+              : button(`Align audio on GPU (${Math.max(0, withTake.length - alignedCount)} unaligned)`, startSubtitles, "btn sm quiet", {
+                disabled: busy || !withTake.length,
+              }))
+            : h("p", {className: "small muted"}, "Audio word-alignment runs on the GPU endpoint."),
+          button(
+            missingTrans ? `Translate missing (${missingTrans}) → ${language}` : `Regenerate all (${language})`,
+            async () => {
+              await translateBoard();
+              state.subtitleCuesKey = null;
+              if (state.panel === "subtitles") renderInspector();
+            },
+            "btn sm",
+            {disabled: !captioned.length},
+          ),
+          h("label", {className: "check-label small"},
+            h("input", {
+              type: "checkbox",
+              checked: Boolean(state.board.auto_subtitles),
+              onchange: async (event) => {
+                const input = event.target;
+                input.disabled = true;
+                const data = await act(() => request("PUT", boardUrl("/subtitle-settings"), {auto_subtitles: input.checked}));
+                if (data) applyBoard(data);
+                else { input.checked = !input.checked; input.disabled = false; }
+              },
+            }),
+            "Auto-align subtitles after each take"),
+        ),
+        ...inUseTakes.map(({scene: sc, take}) => {
+          const sb = sourceBadge(take);
+          const hasTr = Boolean(take?.subtitles && savedTranslation(take, language));
+          const isCurrent = sc.id === activeScene.id;
+          return h("button", {
+            type: "button",
+            className: "sub-scene-item",
+            "aria-current": String(isCurrent),
+            onclick: () => {
+              state.sceneId = sc.id;
+              state.takeId = sc.in_use;
+              state.subtitleCuesKey = null;
+              renderInspector();
+            },
+          },
+            h("span", {className: "sub-scene-top"},
+              h("strong", {}, `${String(sc.number).padStart(2, "0")} · ${sc.title}`),
+              h("span", {className: "mono small muted"}, take ? `${take.subtitle_count || 0} cue${take.subtitle_count === 1 ? "" : "s"}` : "—")),
+            h("span", {className: "sub-scene-badges"},
+              h("span", {className: `sub-pill ${sb.cls}`}, sb.label),
+              take?.subtitles
+                ? h("span", {className: `sub-pill ${hasTr ? "ready" : "prompt"}`}, hasTr ? `${language} ready` : `${language} missing`)
+                : null));
+        }),
+        h("div", {className: "sub-card-box"},
+          h("div", {className: "row"},
+            h("strong", {className: "small"}, "Translator"),
+            h("span", {className: `sub-pill ${translator === "hymt" ? "aligned" : ""}`},
+              translator === "hymt" ? "Local GPU" : "Cloud API")),
+          h("div", {className: "sub-segmented"},
+            button("Hy-MT2 1.8B", () => setSubtitleTranslator("hymt"), "", {
+              "aria-pressed": String(translator === "hymt"),
+              disabled: !state.boot.gpu,
+              title: state.boot.gpu ? "Local tencent/Hy-MT2-1.8B on GPU (no API key)" : "Requires GPU endpoint",
+            }),
+            button("Gemini API", () => setSubtitleTranslator("gemini"), "", {
+              "aria-pressed": String(translator === "gemini"),
+            })),
+          translator === "hymt"
+            ? h("div", {className: "column", style: "gap:5px"},
+              h("label", {className: "check-label small"},
+                h("input", {
+                  type: "checkbox",
+                  checked: Boolean(state.hymtContext),
+                  onchange: (event) => {
+                    state.hymtContext = event.target.checked;
+                    stored.set(HYMT_CONTEXT_KEY, String(state.hymtContext));
+                    const box = $("subtitle-hymt-context");
+                    if (box) box.checked = state.hymtContext;
+                  },
+                }),
+                "Include previous lines (slower)"),
+              h("p", {className: "small muted"}, "Runs local tencent/Hy-MT2-1.8B on the GPU worker. No API key needed."))
+            : h("div", {className: "column", style: "gap:5px"},
+              h("label", {className: "field"}, "Gemini model",
+                h("select", {
+                  onchange: (event) => {
+                    stored.set(TRANSLATION_MODEL_KEY, event.target.value);
+                    const sel = $("subtitle-model");
+                    if (sel) sel.value = event.target.value;
+                  },
+                }, (state.boot.subtitle_models || []).map((name) => h("option", {
+                  value: name,
+                  selected: name === (stored.get(TRANSLATION_MODEL_KEY) || (state.boot.subtitle_models || [])[0]),
+                }, name)))),
+              h("p", {className: "small muted"}, "Uses System Gemini key or server GEMINI_API_KEY.")),
+        ),
+      );
+
+      const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
+      const activeSource = sourceBadge(activeTake && !activeTake.missing ? activeTake : null);
+      const centerCol = h("div", {className: "sub-studio-col"},
+        h("div", {className: "row"},
+          h("h3", {}, `Scene ${String(activeScene.number).padStart(2, "0")} · ${activeScene.title}`),
+          h("span", {className: `sub-pill ${activeSource.cls}`}, activeSource.label),
+          h("div", {className: "grow"}),
+          button("Re-translate take", async () => {
+            await translateScene();
+            state.subtitleCuesKey = null;
+            if (state.panel === "subtitles") renderInspector();
+          }, "btn sm", {disabled: !activeTake?.subtitles || activeTake.missing}),
+          button("Reset to prompt", async () => {
+            if (!activeTake) return;
+            const data = await act(() => request("DELETE", boardUrl(`/takes/${activeTake.id}/subtitles`)),
+              "Reset take subtitles to prompt estimate.");
+            if (data) {
+              state.subtitleCuesKey = null;
+              applyBoard(data);
+              renderInspector();
+            }
+          }, "btn sm", {disabled: !activeTake || activeTake.missing || busy}),
+        ),
+        activeTake?.subtitle_error
+          ? h("p", {className: "note"}, activeTake.subtitle_error)
+          : null,
+        state.subtitleCuesLoading
+          ? h("p", {className: "muted small"}, "Loading cues…")
+          : !activeTake || activeTake.missing
+            ? h("p", {className: "muted small"}, "Generate or select a take for this scene to inspect and edit its subtitles.")
+            : !cues.length
+              ? h("p", {className: "muted small"}, "This take has no dialogue cues yet. Tag dialogue in <d>…</d> or run GPU audio alignment.")
+              : [
+                ...cues.map((cue, idx) => h("div", {className: "sub-cue-card"},
+                  h("div", {className: "sub-cue-head"},
+                    h("span", {className: "sub-pill ready mono"},
+                      `#${String(idx + 1).padStart(2, "0")} · ${formatCueTime(cue.start)} → ${formatCueTime(cue.end)}`),
+                    h("span", {className: "small muted"},
+                      cue.words?.length ? `Word-aligned · ${cue.words.length} words` : "Line-level timing")),
+                  h("div", {className: "sub-cue-inputs"},
+                    h("label", {className: "field"}, "Original",
+                      h("input", {
+                        type: "text",
+                        value: cue.text || "",
+                        oninput: (event) => { cue.text = event.target.value; },
+                      })),
+                    h("label", {className: "field"}, `Translation (${language})`,
+                      h("input", {
+                        type: "text",
+                        value: cue.translation || "",
+                        placeholder: `Enter ${language} translation…`,
+                        oninput: (event) => { cue.translation = event.target.value; },
+                      }))),
+                  cue.words?.length
+                    ? h("div", {className: "sub-word-chips"},
+                      h("span", {className: "small muted"}, "Aligned words:"),
+                      ...cue.words.slice(0, 24).map((w) => h("span", {className: "sub-word-chip"},
+                        h("span", {}, w.text),
+                        h("span", {className: "mono"}, `${Number(w.start).toFixed(2)}s`))))
+                    : null)),
+                h("div", {className: "row"},
+                  h("p", {className: "small muted grow"}, "Saving preserves word timings whenever the words still match."),
+                  button("Save cue edits", async () => {
+                    const data = await act(() => request("PUT", boardUrl(`/takes/${activeTake.id}/subtitles`), {
+                      cues: cues.map((c) => ({start: c.start, end: c.end, text: c.text, translation: c.translation})),
+                      language,
+                    }), "Saved subtitle edits.");
+                    if (data) {
+                      state.subtitleCuesKey = null;
+                      applyBoard(data);
+                      renderInspector();
+                    }
+                  }, "btn primary sm", {disabled: busy})),
+              ],
+      );
+
+      const layout = state.subtitleLayout || "bilingual";
+      const size = Number(state.subtitleSize || 100);
+      const exportSummary = `${state.burnSubtitles ? "Burned ASS" : "Soft SRT"} · ${layout} · ${size}%`;
+      const rightCol = h("div", {className: "sub-studio-col"},
+        h("h3", {}, "Export & Burn-in"),
+        h("div", {className: "column", style: "gap:5px"},
+          h("span", {className: "small muted"}, "Delivery mode"),
+          h("div", {className: "sub-segmented"},
+            button("Soft track (SRT)", () => {
+              state.burnSubtitles = false;
+              const box = $("burn-subtitles");
+              if (box) box.checked = false;
+              renderInspector();
+            }, "", {"aria-pressed": String(!state.burnSubtitles)}),
+            button("Burned-in (ASS)", () => {
+              state.burnSubtitles = true;
+              const box = $("burn-subtitles");
+              if (box) box.checked = true;
+              renderInspector();
+            }, "", {"aria-pressed": String(Boolean(state.burnSubtitles))})),
+          h("span", {className: "small muted"}, state.burnSubtitles
+            ? "Renders styled ASS captions into video pixels via FFmpeg libass."
+            : "Muxes switchable SRT tracks into MP4 without re-encoding captions.")),
+        h("div", {className: "column", style: "gap:5px"},
+          h("span", {className: "small muted"}, "Caption rows"),
+          h("div", {className: "sub-segmented"},
+            button("Original", () => { state.subtitleLayout = "original"; renderInspector(); }, "",
+              {"aria-pressed": String(layout === "original")}),
+            button("Bilingual", () => { state.subtitleLayout = "bilingual"; renderInspector(); }, "",
+              {"aria-pressed": String(layout === "bilingual")}),
+            button("Translated", () => { state.subtitleLayout = "translated"; renderInspector(); }, "",
+              {"aria-pressed": String(layout === "translated")}))),
+        h("div", {className: "sub-card-box"},
+          h("div", {className: "row"},
+            h("strong", {className: "small"}, "Caption appearance"),
+            h("span", {className: "mono small muted"}, `${size}%`)),
+          h("div", {className: "sub-segmented"},
+            ...[85, 100, 120].map((pct) => button(`${pct}%`, () => {
+              state.subtitleSize = pct;
+              renderInspector();
+            }, "", {"aria-pressed": String(size === pct)}))),
+          h("label", {className: "check-label small"},
+            h("input", {
+              type: "checkbox",
+              checked: state.subtitleKaraoke !== false,
+              onchange: (event) => { state.subtitleKaraoke = event.target.checked; },
+            }),
+            "Karaoke word highlight (#8ee6cf)"),
+          h("label", {className: "check-label small"},
+            h("input", {
+              type: "checkbox",
+              checked: state.subtitleBackdrop !== false,
+              onchange: (event) => { state.subtitleBackdrop = event.target.checked; },
+            }),
+            "Dark caption backdrop box")),
+        h("div", {className: "sub-card-box"},
+          h("label", {className: "check-label small"},
+            h("input", {
+              type: "checkbox",
+              checked: Boolean(state.exportTranslation),
+              onchange: (event) => {
+                state.exportTranslation = event.target.checked;
+                stored.set("h3-storyboard-translate-subtitles", String(state.exportTranslation));
+                const box = $("export-translation");
+                if (box) box.checked = state.exportTranslation;
+              },
+            }),
+            `Auto-translate missing (${language}) on export`),
+          h("label", {className: "check-label small"},
+            h("input", {
+              type: "checkbox",
+              checked: Boolean(state.includeOutdated),
+              onchange: (event) => { state.includeOutdated = event.target.checked; },
+            }),
+            "Include out-of-date scenes")),
+        h("div", {className: "sub-card-box"},
+          h("div", {className: "row"},
+            h("span", {className: "small muted"}, "Export spec"),
+            h("strong", {className: "mono small"}, exportSummary)),
+          h("div", {className: "chips"},
+            button("Export MP4", exportToMedia, "btn primary sm", {disabled: busy}),
+            h("a", {className: "btn sm", href: downloadUrl("srt"), download: `${state.board.name || "storyboard"}.srt`}, ".srt"),
+            h("a", {className: "btn sm", href: downloadUrl("vtt"), download: `${state.board.name || "storyboard"}.vtt`}, ".vtt"))),
+      );
+
+      const targetSelect = h("select", {
+        "aria-label": "Subtitle Studio target language",
+        onchange: (event) => {
+          state.board.subtitle_language = event.target.value;
+          const barSel = $("subtitle-language");
+          if (barSel) barSel.value = event.target.value;
+          state.subtitleCuesKey = null;
+          queueSave("PUT", boardUrl("/subtitle-settings"), "subtitle_language", event.target.value);
+          renderPreview();
+          renderInspector();
+        },
+      }, (state.boot.subtitle_languages || []).map((name) => h("option", {value: name, selected: name === language}, name)));
+
+      return [
+        panelHead("Subtitle Studio"),
+        h("div", {className: "sub-studio-head-meta"},
+          h("span", {className: "stat-pill mono small"},
+            `${alignedCount}/${withTake.length} aligned · ${promptCount} prompt-est. · ${translatedCount}/${captioned.length} ${language}`),
+          h("label", {className: "field subtitle-language"}, "Target", targetSelect),
+          h("div", {className: "grow"}),
+          h("a", {className: "btn sm", href: downloadUrl("vtt"), download: `${state.board.name || "storyboard"}.vtt`}, "Download .vtt"),
+          button("Export video with subtitles", exportToMedia, "btn primary sm", {disabled: busy})),
+        h("div", {className: "sub-studio-grid"}, leftCol, centerCol, rightCol),
+      ];
     };
     const writerForm = () => {
       const values = writerSettings();
@@ -584,8 +1012,10 @@
       autoPanel,
       writerSettings,
       subtitleLanguage,
+      subtitleTranslator,
       translationOptions,
       bindSubtitleControls,
+      subtitlesStudioPanel,
       writerForm,
       settingsPanel,
     };

@@ -165,7 +165,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
         return runs.start(Run(owner, storyboard_id, "subtitles" if action == GENERATE_SUBTITLES else "generate"), work)
 
-    def start_join(owner, storyboard_id, include, export, *, burn_subtitles=False, translation=None) -> Run:
+    def start_join(owner, storyboard_id, include, export, *, burn_subtitles=False,
+                   translation=None, subtitle_options=None) -> Run:
         def work(run):
             run.status = "Exporting to Media…" if export else "Joining the takes…"
             if export:
@@ -173,6 +174,8 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                     run.status = status
 
                 options = {"translation": translation, "report": report} if translation is not None else {}
+                if subtitle_options is not None:
+                    options["subtitle_options"] = subtitle_options
                 path = handlers.export(owner, storyboard_id, include, burn_subtitles=burn_subtitles, **options)
                 run.message = f"Exported {path.name} to Media and saved a version."
             else:
@@ -265,6 +268,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
                        "openai_models": list(OPENAI_PROMPT_MODELS)},
             "subtitle_languages": subtitles.TARGET_LANGUAGES,
             "subtitle_models": subtitles.TRANSLATION_MODELS,
+            "subtitle_translators": list(subtitles.TRANSLATORS),
         }
 
     @app.get(f"{api}/capabilities", include_in_schema=False)
@@ -1016,10 +1020,86 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         return Response(subtitles.subtitle_text(lines, web=True), media_type="text/vtt",
                         headers={"Cache-Control": "private, no-cache"})
 
+    @app.get(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles.json", include_in_schema=False)
+    @guarded
+    def read_take_subtitles(storyboard_id: str, take_id: str, request: Request, translation: str = ""):
+        board = handlers.service.load(owner_of(request), storyboard_id)
+        take = board["takes"].get(take_id)
+        if take is None:
+            raise H3Error("That take is no longer available in this storyboard.")
+        lines = subtitles.take_lines(take)
+        cached = subtitles.cached_translation(take, translation, lines) if translation and lines else None
+        cues = [
+            {
+                "index": idx,
+                "start": round(float(line["start"]), 3),
+                "end": round(float(line["end"]), 3),
+                "text": line["text"],
+                "translation": cached[idx] if cached and idx < len(cached) else "",
+                "words": [
+                    {"text": str(w.get("text", "")), "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3)}
+                    for w in (line.get("words") or ())
+                    if isinstance(w, dict) and "start" in w and "end" in w
+                ],
+            }
+            for idx, line in enumerate(lines)
+        ]
+        return {
+            "take_id": take_id,
+            "source": subtitles.subtitle_source(take),
+            "language": translation,
+            "cues": cues,
+            "error": take.get("subtitle_error"),
+        }
+
+    @app.put(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles", include_in_schema=False)
+    @guarded
+    def save_take_subtitles(storyboard_id: str, take_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "editing subtitles")
+        cues = body.get("cues")
+        language = str(body.get("language") or "").strip() or None
+        if language is not None and language not in subtitles.TARGET_LANGUAGES:
+            raise H3Error("Choose a valid subtitle translation language.")
+        handlers.service.edit_take_subtitles(owner, storyboard_id, take_id, cues, language=language)
+        return payload(owner, storyboard_id)
+
+    @app.delete(f"{api}/boards/{{storyboard_id}}/takes/{{take_id}}/subtitles", include_in_schema=False)
+    @guarded
+    def reset_take_subtitles(storyboard_id: str, take_id: str, request: Request):
+        owner = owner_of(request)
+        require_idle(owner, storyboard_id, "resetting subtitles")
+        handlers.service.reset_take_subtitles(owner, storyboard_id, take_id)
+        return payload(owner, storyboard_id)
+
+    @app.get(f"{api}/boards/{{storyboard_id}}/subtitles.{{ext}}", include_in_schema=False)
+    def board_subtitles_download(storyboard_id: str, ext: str, request: Request,
+                                 translation: str = "", layout: str = "bilingual"):
+        if ext not in ("vtt", "srt"):
+            raise HTTPException(status_code=404, detail="Unsupported subtitle format")
+        if layout not in subtitles.SUBTITLE_LAYOUTS:
+            layout = "bilingual"
+        try:
+            board = handlers.service.load(owner_of(request), storyboard_id)
+        except (H3Error, ValueError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail="Storyboard not found") from exc
+        captions = handlers.service.board_captions(board, translation_language=translation)
+        text = subtitles.subtitle_text(captions, web=(ext == "vtt"), layout=layout)
+        stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in board["name"])[:60] or "storyboard"
+        media_type = "text/vtt" if ext == "vtt" else "application/x-subrip"
+        return Response(
+            text,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, no-cache",
+                "Content-Disposition": f'attachment; filename="{stem}.{ext}"',
+            },
+        )
+
     @app.post(f"{api}/boards/{{storyboard_id}}/subtitle-translations", include_in_schema=False)
     @guarded
     def translate_subtitles(storyboard_id: str, request: Request, body: dict = Body(...)):
-        translation = subtitles.Translation.from_request(body)
+        translation = subtitles.Translation.from_request(body, gpu_available=gpu and not is_cpu_only())
         force = body.get("force", False)
         if not isinstance(force, bool):
             raise H3Error("Choose whether to regenerate the subtitle translation.")
@@ -1032,7 +1112,10 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         if any(take_id not in board["takes"] for take_id in take_ids):
             raise H3Error("A take is no longer available in this storyboard.")
         takes = [board["takes"][take_id] for take_id in dict.fromkeys(take_ids)]
-        translated = service.translate_subtitles(owner, storyboard_id, takes, translation, force=force)
+        translated = service.translate_subtitles(
+            owner, storyboard_id, takes, translation, force=force,
+            free_gpu=getattr(handlers.services, "free_gpu", None),
+        )
         return {"tracks": {take_id: translation_track_url(storyboard_id, board["takes"][take_id], translation.language, texts)
                            for take_id, texts in translated.items()}}
 
@@ -1118,8 +1201,18 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
         burn_subtitles = body.get("burn_subtitles", False)
         if not isinstance(burn_subtitles, bool):
             raise H3Error("Choose whether to burn subtitles into the export.")
-        translation = subtitles.Translation.from_request(body.get("translation")) if export else None
-        start_join(owner, storyboard_id, include, export, burn_subtitles=burn_subtitles, translation=translation)
+        translation = (
+            subtitles.Translation.from_request(body.get("translation"), gpu_available=gpu and not is_cpu_only())
+            if export else None
+        )
+        subtitle_options = (
+            subtitles.SubtitleExportOptions.from_request(body.get("subtitle_options"))
+            if export and body.get("subtitle_options") is not None else None
+        )
+        start_join(
+            owner, storyboard_id, include, export,
+            burn_subtitles=burn_subtitles, translation=translation, subtitle_options=subtitle_options,
+        )
         return {"run": run_payload(owner, storyboard_id)}
 
     # Auto render -----------------------------------------------------------

@@ -35,6 +35,9 @@
     manualTakeFit: "resize",
     includeOutdated: true, showSubtitles: true, burnSubtitles: false, subtitlesOpen: false,
     showTranslation: true, exportTranslation: stored.get("h3-storyboard-translate-subtitles") === "true",
+    subtitleLayout: "bilingual", subtitleSize: 100, subtitleKaraoke: true, subtitleBackdrop: true,
+    hymtContext: stored.get("h3-storyboard-hymt-context") === "true",
+    subtitleCues: null, subtitleCuesKey: null, subtitleCuesLoading: false,
     autoBurnSubtitles: false, autoTranslateSubtitles: false,
     saveLabel: "All changes saved",
     run: null, seenRevision: null, pollTimer: null, reviewTimer: null, previewKey: null,
@@ -255,6 +258,7 @@
       state.auto?.active ? h("div", {className: "small muted", id: "auto-state", role: "status"}, autoSummary()) : null,
       h("nav", {className: "chips topbar-nav", role: "group", "aria-label": "Panels"},
         directorButton,
+        panelButton("subtitles", "Subtitles"),
         panelButton("auto", "Auto render"),
         panelButton("cast", "Cast"), panelButton("versions", "Versions"), panelButton("settings", "Settings")),
       button("Play full video", playFullVideo, "btn primary sm"),
@@ -1504,6 +1508,16 @@
         ? `${formatTimecode(item.start_seconds)}–${formatTimecode(item.end_seconds)}`
         : "";
       const inUseTake = item.kind === "media" ? null : (item.takes || []).find((take) => take.id === item.in_use) || null;
+      const activeTakeForSub = (item.takes || []).find((take) => take.id === item.in_use && !take.missing) || null;
+      const subSrc = activeTakeForSub?.subtitle_source;
+      const subHasTr = Boolean(activeTakeForSub?.subtitles && savedTranslation(activeTakeForSub, subtitleLanguage()));
+      const subBadgeText = subSrc === "aligned" ? (subHasTr ? "CC·T" : "CC")
+        : subSrc === "manual" ? (subHasTr ? "CC·E" : "CC")
+        : subSrc === "prompt" ? "CC~" : "";
+      const subBadgeTitle = subSrc === "aligned"
+        ? (subHasTr ? "Word-aligned subtitles + translation ready" : "Word-aligned subtitles")
+        : subSrc === "manual" ? "Edited subtitles"
+        : subSrc === "prompt" ? "Prompt-estimated subtitles (not yet audio-aligned)" : "";
       const badge = takeBadgeInfo(inUseTake && !inUseTake.missing ? inUseTake : null);
       const scoreBadgeClass = badge.level ? `thumb-score mono score-level-${badge.level}` : "thumb-score mono";
       const scoreBadgeTitle = badge.label
@@ -1518,6 +1532,7 @@
           : badge.pending
             ? h("span", {className: "thumb-score mono", title: "Scoring in-use take in the background…"}, "…")
             : null,
+        subBadgeText ? h("span", {className: `thumb-sub mono ${subSrc}`, title: subBadgeTitle}, subBadgeText) : null,
         h("span", {className: "thumb-dur mono"}, durationText));
       const clearDropHighlight = () => {
         card.classList.remove("drag-over", "drag-over-before", "drag-over-after");
@@ -1900,7 +1915,10 @@
 
   // The inspector ---------------------------------------------------------
   const renderInspector = () => {
-    const panels = {cast: castPanel, versions: versionsPanel, settings: settingsPanel, auto: autoPanel};
+    const panels = {
+      cast: castPanel, versions: versionsPanel, settings: settingsPanel,
+      auto: autoPanel, subtitles: subtitlesStudioPanel,
+    };
     const isPanel = Boolean(panels[state.panel]);
     const workarea = document.querySelector(".workarea");
     if (workarea) workarea.classList.toggle("panel-open", isPanel);
@@ -2828,6 +2846,14 @@
       include_outdated: state.includeOutdated,
       export: true,
       burn_subtitles: state.burnSubtitles && hasSubtitles,
+      ...(hasSubtitles ? {
+        subtitle_options: {
+          layout: state.subtitleLayout || "bilingual",
+          size: Number(state.subtitleSize || 100),
+          karaoke: state.subtitleKaraoke !== false,
+          backdrop: state.subtitleBackdrop !== false,
+        },
+      } : {}),
       ...(state.exportTranslation && hasSubtitles ? {translation: translationOptions()} : {}),
     }));
     if (data) followRun(data.run, {started: true});
@@ -3268,14 +3294,16 @@
   };
   const {
     castPanel, versionsPanel, autoSummary, autoPanel, writerSettings,
-    subtitleLanguage, translationOptions, bindSubtitleControls, writerForm, settingsPanel,
+    subtitleLanguage, subtitleTranslator, translationOptions, bindSubtitleControls,
+    subtitlesStudioPanel, writerForm, settingsPanel,
   } = globalThis.H3StoryboardPanels.createStoryboardPanels({
     state, h, $, button, chip, toast, stored, act, request, boardUrl,
     scenes, scene, closePanel, applyBoard, adoptBoard, flush, dirty,
     openBoard, showStart, pickFiles, openLibrary, collectProjectMedia,
     projectMediaForKind, browseGlobalMedia, posterImg, queueSave,
-    renderPreview, renderInspector, translateScene, translateBoard,
+    renderPreview, renderInspector, renderTopbar, translateScene, translateBoard,
     syncSubtitleVisibility, startAuto, stopAuto, resumeAuto, loadStorage,
+    startSubtitles, interrupt, exportToMedia, shownTake, savedTranslation,
   });
 
   start();

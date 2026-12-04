@@ -802,7 +802,65 @@ class StoryboardService:
             take["subtitle_error"] = error
         self.change(owner, storyboard_id, edit)
 
-    def translate_subtitles(self, owner, storyboard_id, takes, translation: subtitles.Translation, *, force=False):
+    def edit_take_subtitles(self, owner, storyboard_id, take_id, cues: list[dict], *, language: str | None = None):
+        """Save user-edited subtitle cues and optional translations for one take, preserving word timings when text still fits."""
+        if not isinstance(cues, list):
+            raise H3Error("Provide a list of subtitle cues.")
+
+        def edit(board):
+            take = board["takes"].get(take_id)
+            if take is None:
+                raise H3Error("That take is no longer available in this storyboard.")
+            existing = subtitles.take_lines(take)
+            updated_lines = []
+            translations = []
+            has_any_translation = False
+            for idx, cue in enumerate(cues):
+                if not isinstance(cue, dict):
+                    raise H3Error("Each subtitle cue must be an object.")
+                text = " ".join(str(cue.get("text") or "").split())
+                if not text:
+                    continue
+                prior = existing[idx] if idx < len(existing) else {}
+                try:
+                    start = float(cue["start"]) if "start" in cue and cue["start"] is not None else float(prior.get("start", 0.0))
+                    end = float(cue["end"]) if "end" in cue and cue["end"] is not None else float(prior.get("end", start + 1.0))
+                except (TypeError, ValueError) as exc:
+                    raise H3Error("Cue timestamps must be numbers.") from exc
+                if end <= start:
+                    end = start + 0.1
+                prior_words = prior.get("words") or []
+                words = prior_words if prior_words and word_pieces(text, prior_words) else []
+                updated_lines.append({"text": text, "start": round(start, 3), "end": round(end, 3), "words": words})
+                trans = " ".join(str(cue.get("translation") or "").split())
+                if trans:
+                    has_any_translation = True
+                translations.append(trans)
+            take["subtitles"] = updated_lines
+            take["subtitle_revision"] = time.time_ns()
+            take["subtitle_error"] = None
+            if language and updated_lines and has_any_translation and all(translations):
+                cache = take.setdefault("subtitle_translations", {})
+                cache[language] = {
+                    "source": subtitles.source_digest(updated_lines),
+                    "texts": translations,
+                    "model": "manual",
+                }
+        return self.change(owner, storyboard_id, edit)[0]
+
+    def reset_take_subtitles(self, owner, storyboard_id, take_id):
+        """Clear saved/edited audio subtitles so the take falls back to prompt-estimated captions."""
+        def edit(board):
+            take = board["takes"].get(take_id)
+            if take is None:
+                raise H3Error("That take is no longer available in this storyboard.")
+            take.pop("subtitles", None)
+            take["subtitle_error"] = None
+            take["subtitle_revision"] = time.time_ns()
+        return self.change(owner, storyboard_id, edit)[0]
+
+    def translate_subtitles(self, owner, storyboard_id, takes, translation: subtitles.Translation, *,
+                            force=False, free_gpu=None, report=None):
         """Translate the supplied take snapshot in board order, reusing its cached caption text."""
         with self.lock:
             locks = [self._translation_locks.setdefault((storyboard_id, take_id, translation.language), RLock())
@@ -810,9 +868,10 @@ class StoryboardService:
         with ExitStack() as stack:
             for lock in locks:
                 stack.enter_context(lock)
-            return self._translate_subtitles(owner, storyboard_id, takes, translation, force)
+            return self._translate_subtitles(owner, storyboard_id, takes, translation, force,
+                                             free_gpu=free_gpu, report=report)
 
-    def _translate_subtitles(self, owner, storyboard_id, takes, translation, force):
+    def _translate_subtitles(self, owner, storyboard_id, takes, translation, force, *, free_gpu=None, report=None):
         # Another scene preview or export may have saved these captions while we waited.
         current = self.load(owner, storyboard_id)["takes"]
         results, pending, texts = {}, {}, []
@@ -830,10 +889,13 @@ class StoryboardService:
         if not pending:
             return results
 
-        batch_size = subtitles.TRANSLATION_BATCH
-        batches = (texts[start:start + batch_size] for start in range(0, len(texts), batch_size))
-        # map returns results in submission order even when requests finish out of order.
-        translated = list(chain.from_iterable(_TRANSLATION_POOL.map(translation.translate, batches)))
+        if translation.translator == subtitles.TRANSLATOR_HYMT:
+            translated = translation.translate(texts, runtime=self.runtime(), free_gpu=free_gpu, report=report)
+        else:
+            batch_size = subtitles.TRANSLATION_BATCH
+            batches = (texts[start:start + batch_size] for start in range(0, len(texts), batch_size))
+            # map returns results in submission order even when requests finish out of order.
+            translated = list(chain.from_iterable(_TRANSLATION_POOL.map(translation.translate, batches)))
 
         def save(board):
             for take_id, (source, start, count) in pending.items():
@@ -1297,9 +1359,34 @@ class StoryboardService:
             clips.append({"video": take["video"], "trim_frames": trim, "blend": blend})
         return clips
 
+    def board_captions(self, board, *, translation_language: str = "") -> list[dict]:
+        """Collect timeline-shifted subtitle cues across all scenes that currently have an in-use take."""
+        captions: list[dict] = []
+        elapsed = 0.0
+        for index, scene in enumerate(board["scenes"]):
+            take = board["takes"].get(scene["in_use"]) if scene.get("in_use") else None
+            if take is None:
+                continue
+            flows = model.flows_from_previous(board, index)
+            trim_frames = int(take.get("prefix_frames", 0)) if flows else 0
+            start = trim_frames / model.FPS
+            total = float(take.get("duration") or take.get("inputs", {}).get("seconds") or 0)
+            if total <= start:
+                continue
+            lines = subtitles.take_lines(take)
+            if translation_language and lines:
+                cached = subtitles.cached_translation(take, translation_language, lines)
+                if cached:
+                    lines = subtitles.with_translation(lines, cached)
+            if lines:
+                captions.extend(subtitles.shifted_lines(lines, start, total, elapsed - start))
+            elapsed += max(0.0, total - start)
+        return captions
+
     def render(self, board, destination: Path, *, include_outdated=True, timeout=3600,
                subtitle_preview: Path | None = None, burn_subtitles: bool = False,
-               translations: dict[str, list[str]] | None = None, translation_language: str = "") -> Path:
+               translations: dict[str, list[str]] | None = None, translation_language: str = "",
+               subtitle_options: subtitles.SubtitleExportOptions | None = None) -> Path:
         """Join the takes, trimming repeated overlap and optionally burning captions into the picture."""
         clips = self.clips(board, include_outdated=include_outdated)
         # Media and experimental takes can have different dimensions from regular generated takes.
@@ -1428,7 +1515,8 @@ class StoryboardService:
                 elapsed_frames += total - start
         count = videos.count("[")
         graph = ";".join(chains) + f";{videos}concat=n={count}:v=1:a=0[v]"
-        srt_text = subtitles.subtitle_text(captions, web=False)
+        opts = subtitle_options or subtitles.SubtitleExportOptions()
+        srt_text = subtitles.subtitle_text(captions, web=False, layout="original")
         has_translations = any(line.get("translation") for line in captions)
         if burn_subtitles and not srt_text:
             raise H3Error("The takes in use have no subtitles to burn in.")
@@ -1440,11 +1528,20 @@ class StoryboardService:
             if burn_subtitles:
                 # A relative filter path works on Windows as well as Unix.
                 cwd = temporary.enter_context(TemporaryDirectory(prefix="h3-storyboard-captions-"))
-                lines = [Line(None, line["text"], line["start"], line["end"],
-                              word_pieces(line["text"], line.get("words"))) for line in captions]
-                below = [Line(None, line["translation"], line["start"], line["end"])
-                         for line in captions if line.get("translation")]
-                script = ass_subtitles(lines, width=width, height=height, below=below, linger=0)
+                if opts.layout == "translated" and has_translations:
+                    lines = [Line(None, line.get("translation") or line["text"], line["start"], line["end"])
+                             for line in captions]
+                    below = None
+                else:
+                    lines = [Line(None, line["text"], line["start"], line["end"],
+                                  word_pieces(line["text"], line.get("words"))) for line in captions]
+                    below = ([Line(None, line["translation"], line["start"], line["end"])
+                              for line in captions if line.get("translation")]
+                             if opts.layout == "bilingual" else None)
+                script = ass_subtitles(
+                    lines, width=width, height=height, size=opts.size,
+                    below=below, linger=0, karaoke=opts.karaoke, backdrop=opts.backdrop,
+                )
                 (Path(cwd) / "subtitles.ass").write_text(script, encoding="utf-8")
                 graph += ";[v]ass=subtitles.ass[burned]"
             elif srt_text:
@@ -1453,16 +1550,19 @@ class StoryboardService:
                 srt.write_text(srt_text, encoding="utf-8")
                 arguments += ["-i", str(srt)]
                 tracks = ["-map", f"{len(clips)}:s:0", "-c:s", "mov_text", "-disposition:s:0", "0"]
-                if has_translations:
+                if has_translations and opts.layout != "original":
                     bilingual = Path(folder) / "bilingual.srt"
-                    size = font_size(100, width)
+                    size = font_size(opts.size, width)
                     bilingual.write_text(subtitles.subtitle_text(
-                        captions, web=False, translation_size=(size, round(size * 0.75))),
+                        captions, web=False,
+                        translation_size=(size, round(size * 0.75)) if opts.layout == "bilingual" else None,
+                        layout=opts.layout),
                         encoding="utf-8")
                     arguments += ["-i", str(bilingual)]
+                    label = translation_language if opts.layout == "translated" else f"Original + {translation_language}"
                     tracks += ["-map", f"{len(clips) + 1}:s:0", "-disposition:s:1", "0",
                                "-metadata:s:s:0", "handler_name=Original subtitles",
-                               "-metadata:s:s:1", f"handler_name=Original + {translation_language}"]
+                               "-metadata:s:s:1", f"handler_name={label}"]
             try:
                 process = run_media_process(
                     ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *arguments,

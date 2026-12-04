@@ -208,8 +208,9 @@ def translation_track_url(storyboard_id, take, language, texts):
 
 def _subtitle_tracks(storyboard_id, take):
     lines = subtitles.take_lines(take)
+    source_kind = subtitles.subtitle_source(take)
     if not lines:
-        return {"subtitles": None, "subtitle_translations": {}}
+        return {"subtitles": None, "subtitle_translations": {}, "subtitle_source": source_kind, "subtitle_count": 0}
     track = (f"/storyboard/api/boards/{storyboard_id}/takes/{take['id']}/subtitles.vtt"
              f"?v={take.get('subtitle_revision', 0)}")
     source = subtitles.source_digest(lines)
@@ -218,7 +219,12 @@ def _subtitle_tracks(storyboard_id, take):
         for language, record in take.get("subtitle_translations", {}).items()
         if record["source"] == source
     }
-    return {"subtitles": track, "subtitle_translations": translations}
+    return {
+        "subtitles": track,
+        "subtitle_translations": translations,
+        "subtitle_source": source_kind,
+        "subtitle_count": len(lines),
+    }
 
 
 def _video(storyboard_id, board, index) -> dict[str, Any] | None:

@@ -1201,6 +1201,7 @@ test("renderTakes exposes Fit selector and A/B compare, and renderStripActions o
       scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
     },
     document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
     setTimeout() {}, clearTimeout() {},
   });
   vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
@@ -1269,6 +1270,7 @@ test("outdated selected take offers Mark up to date and respects predecessor sta
       scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
     },
     document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
     setTimeout() {}, clearTimeout() {},
     fetch: async (url, opts) => {
       called = {url, method: opts.method};
@@ -1310,4 +1312,89 @@ test("outdated selected take offers Mark up to date and respects predecessor sta
   sceneItem.state = "done";
   page.renderTakes();
   assert.equal(findAll(takeRow, (n) => n.id === "mark-take-current").length, 0);
+});
+
+test("Subtitle Studio supports Hy-MT2 1.8B local translator, cue editing, and burn-in export options", async () => {
+  const findAll = (root, matches, out = []) => {
+    if (!root || typeof root !== "object") return out;
+    if (matches(root)) out.push(root);
+    for (const child of root.children || []) findAll(child, matches, out);
+    return out;
+  };
+  const h = (tag, props, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...n) { this.children = n; },
+    replaceWith() {},
+    append(...n) { this.children.push(...n); },
+    setAttribute(k, v) { this.props[k] = v; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  const storage = new Map();
+  const localStorage = {
+    getItem: (k) => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+  const inspector = h("aside", {id: "inspector"});
+  const toast = h("div", {id: "toast"});
+  const nodes = {inspector, toast};
+  const context = pageContext({
+    localStorage,
+    H3PageCommon: {
+      $: (id) => nodes[id] || h("div", {id}), h,
+      visibleArea: () => ({top: 0, bottom: 800}), createToast: () => ({toast() {}}),
+      scoreTone: () => "", decisionScoreChips: () => [], llmReviewNodes: () => [], copyToClipboard() {},
+    },
+    document: {addEventListener() {}, querySelector: () => null, querySelectorAll: () => [], createElementNS: () => h("svg", {})},
+    URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+    fetch: async () => ({ok: true, json: async () => ({id: "b1", scenes: []})}),
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector, translationOptions, subtitlesStudioPanel};\n})();"), context);
+  const page = context.page;
+  page.state.boot = {
+    gpu: true, library: true, boards: [],
+    subtitle_languages: ["Japanese", "English"],
+    subtitle_models: ["gemma-4-26b-a4b-it"],
+    subtitle_translators: [{key: "hymt", label: "Hy-MT2 1.8B (local)", local: true}, {key: "gemini", label: "Gemini API", local: false}],
+    writer: {gemini_models: []},
+  };
+  page.state.board = {
+    id: "b1", name: "Noir", subtitle_language: "Japanese", auto_subtitles: true,
+    scenes: [{
+      id: "s1", number: 1, title: "Pier", kind: "generated", state: "done", issues: [],
+      in_use: "t1", takes: [{
+        id: "t1", number: 1, missing: false, subtitles: "/vtt", subtitle_source: "aligned",
+        subtitle_count: 1, subtitle_translations: {Japanese: "/vtt-ja"},
+      }],
+    }],
+  };
+  page.state.sceneId = "s1";
+  page.state.panel = "subtitles";
+  page.state.subtitleCuesKey = "b1:t1:/vtt:Japanese";
+  page.state.subtitleCues = [{index: 0, start: 0.2, end: 1.5, text: "Hello harbor.", translation: "こんにちは港。", words: [{text: "Hello", start: 0.2, end: 0.7}]}];
+
+  // Default translator is Gemini; clicking Hy-MT2 switches translationOptions to local Hy-MT2.
+  assert.equal(page.translationOptions().translator, "gemini");
+  page.renderInspector();
+  const hymtBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Hy-MT2 1.8B"))[0];
+  assert.ok(hymtBtn);
+  hymtBtn.onclick();
+  assert.equal(page.translationOptions().translator, "hymt");
+
+  // Switching delivery to Burned-in updates burnSubtitles state.
+  const burnBtn = findAll(inspector, (n) => n.tag === "button" && n.children.includes("Burned-in (ASS)"))[0];
+  assert.ok(burnBtn);
+  burnBtn.onclick();
+  assert.equal(page.state.burnSubtitles, true);
+
+  // Cue inputs and word timing chips render in the studio.
+  const wordChips = findAll(inspector, (n) => n.className === "sub-word-chip");
+  assert.equal(wordChips.length, 1);
 });

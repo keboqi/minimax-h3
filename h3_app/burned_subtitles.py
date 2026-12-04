@@ -115,10 +115,10 @@ def _clock(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
 
 
-def _dialogue(line: Line, shown_until: float, style: str) -> str:
+def _dialogue(line: Line, shown_until: float, style: str, *, karaoke: bool = True) -> str:
     name = f"{{\\b1}}{_plain(line.speaker)}:{{\\b0}} " if line.speaker else ""
     words = _plain(line.text)
-    if line.words is not None and line.words[1]:
+    if karaoke and line.words is not None and line.words[1]:
         lead, timed = line.words
         # Karaoke: a word shows in the secondary colour (the row's own) until its syllable starts,
         # then in the primary one (teal). Animated \t tags would also do it, but libass then stops
@@ -132,7 +132,7 @@ def _dialogue(line: Line, shown_until: float, style: str) -> str:
     return f"Dialogue: 0,{_clock(line.start)},{_clock(shown_until)},{style},,0,0,0,,{name}{words}"
 
 
-def _events(lines: list[Line], style: str, linger: float) -> list[str]:
+def _events(lines: list[Line], style: str, linger: float, *, karaoke: bool = True) -> list[str]:
     lines = sorted((line for line in lines if line.text.strip() and line.end >= line.start),
                    key=lambda line: (line.start, line.end))
     out = []
@@ -143,13 +143,14 @@ def _events(lines: list[Line], style: str, linger: float) -> list[str]:
             following = next((later.start for later in lines[index + 1:] if later.start >= line.end), None)
             if following is not None:
                 until = max(line.end, min(until, following))
-        out.append(_dialogue(line, until, style))
+        out.append(_dialogue(line, until, style, karaoke=karaoke))
     return out
 
 
 def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, size: float = 100,
                   row: Row = SOUNDSTAGE, below: list[Line] | None = None, below_row: Row = DUB_SOURCE,
-                  linger: float = LINGER_SECONDS, font: str | None = None) -> str:
+                  linger: float = LINGER_SECONDS, font: str | None = None,
+                  karaoke: bool = True, backdrop: bool = True) -> str:
     """An ASS script showing ``lines`` over a ``width``×``height`` video at ``size`` percent.
 
     ``below`` lines (a dub's original words) show in ``below_row``'s smaller, softer style at
@@ -161,22 +162,26 @@ def ass_subtitles(lines: list[Line], *, width: int = 1280, height: int = 720, si
     styles = []
 
     def style(name, row_points, colour, raised):
-        # BorderStyle 4 (libass) draws one box in the back colour behind the whole line, padded
-        # by Outline; per-run boxes (style 3) overlap into darker stripes. Letters get no outline.
-        styles.append(f"Style: {name},{font},{row_points},{colour},{colour},{HIDDEN},{BOX},0,0,0,0,100,100,0,0,"
-                      f"4,{PADDING},0,2,{margin_x},{margin_x},{margin_v + raised},1")
+        if backdrop:
+            # BorderStyle 4 (libass) draws one box in the back colour behind the whole line, padded
+            # by Outline; per-run boxes (style 3) overlap into darker stripes. Letters get no outline.
+            styles.append(f"Style: {name},{font},{row_points},{colour},{colour},{HIDDEN},{BOX},0,0,0,0,100,100,0,0,"
+                          f"4,{PADDING},0,2,{margin_x},{margin_x},{margin_v + raised},1")
+        else:
+            styles.append(f"Style: {name},{font},{row_points},{colour},{colour},&H20000000,{HIDDEN},0,0,0,0,100,100,0,0,"
+                          f"1,2,1,2,{margin_x},{margin_x},{margin_v + raised},1")
 
     raised = 0
     events = []
     if below:
         under = min(font_size(size, width, below_row.share), round(points * 0.85))
         style("Below", under, below_row.colour, 0)
-        events += _events(below, "Below", linger)
+        events += _events(below, "Below", linger, karaoke=karaoke)
         # One row of the smaller text and its box, then a small gap: a wrapped row underneath
         # pushes the line up further, as libass keeps boxes from overlapping.
-        raised = round(under * 1.3) + 2 * PADDING + 4
+        raised = round(under * 1.3) + (2 * PADDING + 4 if backdrop else 8)
     style("Caption", points, row.colour, raised)
-    events += _events(lines, "Caption", linger)
+    events += _events(lines, "Caption", linger, karaoke=karaoke)
     return "\n".join([
         "[Script Info]",
         "ScriptType: v4.00+",
