@@ -77,6 +77,7 @@
     engineFilter: "all",
     runs: {},
     startingRuns: new Set(),
+    dismissedTransferRunId: null,
     polling: false,
   };
 
@@ -727,24 +728,197 @@
     }
   };
 
+  const TRANSFER_TERMINAL_STATES = new Set(["done", "up_to_date", "skipped", "failed"]);
+
+  const transferPhaseClass = (state) => {
+    if (state === "failed") return "pill fail transfer-phase";
+    if (state === "active" || state === "done") return "pill transfer-phase";
+    return "pill muted-pill transfer-phase";
+  };
+
+  const transferItemClass = (state) => {
+    const slug = String(state || "queued").replace(/_/g, "-");
+    return `transfer-item is-${slug}`;
+  };
+
+  const ensureTransferCardDom = (prog, runId, items) => {
+    if (prog.dataset.runId === runId && Number(prog.dataset.itemCount || -1) === items.length) {
+      return;
+    }
+    prog.dataset.runId = runId;
+    prog.dataset.itemCount = String(items.length);
+    const dismissBtn = h("button", {
+      type: "button",
+      class: "btn compact transfer-dismiss",
+      "data-role": "dismiss",
+      text: "Dismiss",
+      hidden: true,
+      onclick: () => {
+        app.dismissedTransferRunId = runId;
+        renderTransferRun(app.runs.import);
+        queueFit();
+      },
+    });
+    const listEl = h("div", {class: "transfer-items", "data-role": "items"}, ...items.map((item, idx) =>
+      h("div", {class: transferItemClass(item.state), "data-index": String(idx)},
+        h("div", {class: "transfer-item-head"},
+          h("div", {class: "transfer-item-left"},
+            h("span", {class: "transfer-dot", "aria-hidden": "true"}),
+            h("span", {class: "pill transfer-kind", "data-role": "kind", text: item.kind_label || KIND_LABELS[item.kind] || item.kind || "Project"}),
+            h("strong", {class: "transfer-item-name", "data-role": "name", text: item.name || item.id || ""})),
+          h("span", {class: transferPhaseClass(item.state), "data-role": "phase", text: item.phase || "Queued"})),
+        h("div", {class: "transfer-item-bar", "data-role": "bar-wrap", hidden: true},
+          h("div", {class: "bar-track sm"}, h("div", {class: "bar-fill", "data-role": "item-fill"})),
+          h("div", {class: "transfer-item-meta"},
+            h("span", {class: "mono", "data-role": "bar-detail"}),
+            h("span", {class: "mono", "data-role": "item-pct"}))),
+        h("div", {class: "transfer-item-detail", "data-role": "detail", hidden: true}))));
+
+    prog.replaceChildren(
+      h("div", {class: "transfer-head"},
+        h("strong", {class: "transfer-title", "data-role": "title"}),
+        h("div", {class: "row tight"},
+          h("span", {class: "mono small ink", "data-role": "pct"}),
+          dismissBtn)),
+      h("div", {class: "transfer-overall", "data-role": "overall"},
+        h("div", {class: "bar-track lg"}, h("div", {class: "bar-fill", "data-role": "overall-fill"})),
+        h("span", {class: "transfer-sub", "data-role": "sub", hidden: true})),
+      listEl);
+  };
+
   const renderTransferRun = (previous) => {
     const importRun = app.runs.import;
     renderTransferActions();
     const prog = $("remote-progress");
-    const percent = Number.isFinite(importRun?.progress) ? ` · ${Math.round(importRun.progress * 100)}%` : "";
-    const progText = importRun?.active ? `${importRun.status}${percent}` : importRun?.error;
-    prog.hidden = !progText;
-    prog.className = importRun?.error ? "callout fail small" : "callout soft small";
-    if (prog.textContent !== (progText || "")) prog.textContent = progText || "";
-
     const resBox = $("remote-results");
-    const results = importRun?.active ? null : importRun?.results;
-    resBox.hidden = !results || !results.length;
-    if (!resBox.hidden && (previous?.id !== importRun.id || previous?.active)) {
-      resBox.replaceChildren(
-        h("strong", {text: importRun.message || `Transfer finished (${results.length} processed)`}),
-        ...results.map((r) => h("span", {text: `· ${r.message}`})));
+
+    if (!importRun || (!importRun.active && app.dismissedTransferRunId === importRun.id)) {
+      prog.hidden = true;
+      resBox.hidden = true;
+      return;
     }
+
+    const items = Array.isArray(importRun.items) ? importRun.items : null;
+    if (!items || !items.length) {
+      delete prog.dataset.runId;
+      delete prog.dataset.itemCount;
+      const percent = Number.isFinite(importRun.progress) ? ` · ${Math.round(importRun.progress * 100)}%` : "";
+      const progText = importRun.active ? `${importRun.status}${percent}` : importRun.error;
+      prog.hidden = !progText;
+      prog.className = importRun.error ? "callout fail small" : "callout soft small";
+      if (prog.textContent !== (progText || "")) prog.textContent = progText || "";
+
+      const results = importRun.active ? null : importRun.results;
+      resBox.hidden = !results || !results.length;
+      if (!resBox.hidden && (previous?.id !== importRun.id || previous?.active)) {
+        resBox.replaceChildren(
+          h("strong", {text: importRun.message || `Transfer finished (${results.length} processed)`}),
+          ...results.map((r) => h("span", {text: `· ${r.message}`})));
+      }
+      return;
+    }
+
+    resBox.hidden = true;
+    prog.hidden = false;
+    ensureTransferCardDom(prog, String(importRun.id || "transfer"), items);
+
+    const active = Boolean(importRun.active);
+    const total = items.length;
+    const doneCount = items.filter((it) => TRANSFER_TERMINAL_STATES.has(it.state)).length;
+    const activeCount = items.filter((it) => it.state === "active").length;
+    const queuedCount = items.filter((it) => it.state === "queued").length;
+    const failedCount = items.filter((it) => it.state === "failed").length;
+    const allFailed = total > 0 && failedCount === total;
+
+    if (active) {
+      prog.className = "transfer-card";
+    } else if (importRun.error || allFailed) {
+      prog.className = "transfer-card is-fail";
+    } else if (failedCount > 0) {
+      prog.className = "transfer-card is-warn";
+    } else {
+      prog.className = "transfer-card is-done";
+    }
+
+    const verb = importRun.direction === "push" ? "Pushing" : "Importing";
+    const titleText = active
+      ? `${verb} ${total} project${total === 1 ? "" : "s"}`
+      : (importRun.error || importRun.message || `Transfer finished (${total} processed)`);
+    const titleEl = prog.querySelector('[data-role="title"]');
+    if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
+
+    const overallPct = Number.isFinite(importRun.progress)
+      ? Math.round(Math.min(1, Math.max(0, importRun.progress)) * 100)
+      : (active ? 0 : 100);
+    const pctEl = prog.querySelector('[data-role="pct"]');
+    pctEl.hidden = !active;
+    if (active) {
+      const pctText = total > 1 ? `${doneCount}/${total} done · ${overallPct}%` : `${overallPct}%`;
+      if (pctEl.textContent !== pctText) pctEl.textContent = pctText;
+    }
+
+    prog.querySelector('[data-role="dismiss"]').hidden = active;
+
+    const overallWrap = prog.querySelector('[data-role="overall"]');
+    overallWrap.hidden = !active && Boolean(importRun.error);
+    prog.querySelector('[data-role="overall-fill"]').style.width = `${active ? overallPct : 100}%`;
+
+    const subEl = prog.querySelector('[data-role="sub"]');
+    let subText = "";
+    if (active) {
+      const statusStr = String(importRun.status || "");
+      if (/^(Indexing|Saving|Connecting)\b/.test(statusStr)) {
+        subText = statusStr;
+      } else if (total > 1) {
+        subText = [
+          activeCount ? `${activeCount} active` : "",
+          queuedCount ? `${queuedCount} queued` : "",
+          doneCount ? `${doneCount} done` : "",
+        ].filter(Boolean).join(" · ");
+      }
+    }
+    subEl.hidden = !subText;
+    if (subEl.textContent !== subText) subEl.textContent = subText;
+
+    const rows = prog.querySelectorAll(".transfer-item");
+    items.forEach((item, idx) => {
+      const row = rows[idx];
+      if (!row) return;
+      const state = item.state || "queued";
+      const nextRowClass = transferItemClass(state);
+      if (row.className !== nextRowClass) row.className = nextRowClass;
+
+      const nameEl = row.querySelector('[data-role="name"]');
+      const nextName = item.name || item.id || "";
+      if (nameEl.textContent !== nextName) nameEl.textContent = nextName;
+
+      const phaseEl = row.querySelector('[data-role="phase"]');
+      const nextPhaseClass = transferPhaseClass(state);
+      if (phaseEl.className !== nextPhaseClass) phaseEl.className = nextPhaseClass;
+      const nextPhase = item.phase || "Queued";
+      if (phaseEl.textContent !== nextPhase) phaseEl.textContent = nextPhase;
+
+      const barWrap = row.querySelector('[data-role="bar-wrap"]');
+      const detailEl = row.querySelector('[data-role="detail"]');
+      const itemDetail = String(item.detail || "");
+
+      if (state === "active") {
+        barWrap.hidden = false;
+        detailEl.hidden = true;
+        const itemPct = Math.round(Math.min(1, Math.max(0, Number(item.progress) || 0)) * 100);
+        row.querySelector('[data-role="item-fill"]').style.width = `${itemPct}%`;
+        const barDetailEl = row.querySelector('[data-role="bar-detail"]');
+        if (barDetailEl.textContent !== itemDetail) barDetailEl.textContent = itemDetail;
+        const itemPctEl = row.querySelector('[data-role="item-pct"]');
+        const pctLabel = `${itemPct}%`;
+        if (itemPctEl.textContent !== pctLabel) itemPctEl.textContent = pctLabel;
+      } else {
+        barWrap.hidden = true;
+        const showDetail = TRANSFER_TERMINAL_STATES.has(state) && Boolean(itemDetail);
+        detailEl.hidden = !showDetail;
+        if (showDetail && detailEl.textContent !== itemDetail) detailEl.textContent = itemDetail;
+      }
+    });
   };
 
   const renderModels = () => {

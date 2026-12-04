@@ -451,6 +451,94 @@ class SystemPageTests(unittest.TestCase):
             "Unsupported storyboard takes mode",
         )
 
+    def test_multi_project_transfer_exposes_monotonic_per_item_progress_and_ui(self):
+        from h3_app.project_transfer.remote import _TransferProgressTracker
+
+        # 1. Tracker guarantees monotonic progress and calm multi-project summaries
+        snapshots: list[dict] = []
+        summaries: list[tuple[float, str]] = []
+        tracker = _TransferProgressTracker(
+            [
+                ("storyboard", "sb-1", "Film Alpha"),
+                ("soundstage", "ss-1", "Stage Beta"),
+                ("dubbing", "dub-1", "Dub Gamma"),
+            ],
+            direction="pull",
+            active_cap=0.94,
+            on_summary=lambda frac, desc: summaries.append((frac, desc)),
+            on_snapshot=lambda snap: snapshots.append(snap),
+        )
+        tracker.update_item(0, phase="Downloading", progress=0.10, detail="1.0 MB / 10.0 MB", force=True)
+        tracker.update_item(1, phase="Downloading", progress=0.20, detail="2.0 MB / 10.0 MB", force=True)
+        # Simulate a retry reporting fewer bytes on item 0 — bytes and progress must stay monotonic.
+        tracker.update_item_bytes(
+            0, phase="Downloading", done_bytes=6 << 20, total_bytes=10 << 20,
+            base_progress=0.05, span_progress=0.65,
+        )
+        tracker.update_item_bytes(
+            0, phase="Downloading", done_bytes=2 << 20, total_bytes=10 << 20,
+            base_progress=0.05, span_progress=0.65,
+        )
+        tracker.finish_item(1, {"status": "up_to_date", "message": 'Soundstage "Stage Beta" is already up to date.'})
+        tracker.finish_item(0, {"status": "imported", "message": 'Imported Storyboard "Film Alpha".'})
+        tracker.finish_item(2, {"status": "failed", "message": 'Failed Dubbing "Dub Gamma": timeout'})
+        tracker.set_stage(1.0, "Import complete.")
+
+        fracs = [s["progress"] for s in snapshots]
+        self.assertEqual(fracs, sorted(fracs))
+        self.assertEqual(fracs[-1], 1.0)
+        # Multi-project summary never flickers individual project names
+        for snap in snapshots[:-1]:
+            self.assertNotIn("Film Alpha", snap["status"])
+            self.assertNotIn("Stage Beta", snap["status"])
+        final_items = snapshots[-1]["items"]
+        self.assertEqual([it["state"] for it in final_items], ["done", "up_to_date", "failed"])
+        self.assertEqual([it["phase"] for it in final_items], ["Imported", "Up to date", "Failed"])
+        self.assertTrue(all(it["progress"] == 1.0 for it in final_items))
+
+        # 2. System API exposes structured items for both pull and push runs
+        def fake_push(_target, _selections, *, on_progress_update, **_kwargs):
+            on_progress_update({
+                "progress": 0.45,
+                "status": "Pushing 2 projects · 0 of 2 done",
+                "items": [
+                    {"index": 0, "kind": "storyboard", "kind_label": "Storyboard", "id": "sb-1", "name": "Film Alpha", "state": "active", "phase": "Uploading", "detail": "5.0 MB / 10.0 MB", "progress": 0.55},
+                    {"index": 1, "kind": "soundstage", "kind_label": "Soundstage", "id": "ss-1", "name": "Stage Beta", "state": "active", "phase": "Ready to upload", "detail": "2.0 MB", "progress": 0.25},
+                ],
+            })
+            return [
+                {"kind": "storyboard", "id": "sb-1", "source_name": "Film Alpha", "status": "imported", "message": 'Imported Storyboard "Film Alpha".'},
+                {"kind": "soundstage", "id": "ss-1", "source_name": "Stage Beta", "status": "up_to_date", "message": 'Soundstage "Stage Beta" is already up to date.'},
+            ]
+
+        fake_peer = type("Peer", (), {"url": "http://workshop.ts:7860"})()
+        with (
+            patch("h3_ui.system.page.tailscale.peer_target", return_value=(fake_peer, "socks5://127.0.0.1:1055")),
+            patch("h3_ui.system.page.push_remote_projects", side_effect=fake_push),
+        ):
+            self.ok(self.client.post(f"{API}/projects/import", json={
+                "peer_id": "peer-1",
+                "direction": "push",
+                "items": [
+                    {"kind": "storyboard", "id": "sb-1", "name": "Film Alpha"},
+                    {"kind": "soundstage", "id": "ss-1", "name": "Stage Beta"},
+                ],
+                "conflict": "overwrite",
+            }))
+            push_run = self.wait_run("import")
+            self.assertEqual(push_run["direction"], "push")
+            self.assertEqual(push_run["progress"], 1.0)
+            self.assertEqual([it["phase"] for it in push_run["items"]], ["Pushed", "Up to date"])
+            self.assertEqual([it["state"] for it in push_run["items"]], ["done", "up_to_date"])
+
+        # 3. UI assets serve the unified transfer progress card
+        html = self.client.get("/system/").text
+        css = self.client.get("/system/app.css").text
+        js = self.client.get("/system/app.js").text
+        self.assertIn('class="transfer-card"', html)
+        self.assertIn(".transfer-items", css)
+        self.assertIn("ensureTransferCardDom", js)
+
     def test_remote_projects_orders_by_kind_preserving_relative_order_and_counts(self):
         mixed = [
             {"kind": "remake", "id": "rem-1", "name": "Remake One"},

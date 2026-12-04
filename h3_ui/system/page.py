@@ -48,7 +48,11 @@ from h3_app.project_transfer import (
 )
 from h3_gpu import CPU_ONLY_MESSAGE, is_a100, is_cpu_only
 from h3_app.project_transfer import tailscale
-from h3_app.project_transfer.remote import push_remote_projects
+from h3_app.project_transfer.remote import (
+    apply_transfer_result_to_item,
+    build_transfer_progress_items,
+    push_remote_projects,
+)
 
 from ..page_fields import plain
 from ..page_routes import install_static_page, owner_of
@@ -342,8 +346,10 @@ class SystemRun(Run):
     direction: str | None = None
     peer_id: str | None = None
     progress: float | None = None
+    items: list[dict[str, Any]] | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
+        items_snapshot = [dict(item) for item in self.items] if self.items is not None else None
         return {
             **super().public(scene_id),
             "results": self.results,
@@ -351,6 +357,7 @@ class SystemRun(Run):
             "direction": self.direction,
             "peer_id": self.peer_id,
             "progress": self.progress,
+            "items": items_snapshot,
         }
 
 
@@ -848,13 +855,20 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         if not isinstance(raw_items, list) or not raw_items:
             raise H3Error("Select at least one project to import.")
         selections: list[tuple[str, str] | tuple[str, str, str]] = []
+        progress_seed: list[tuple[str, str, str | None]] = []
         for entry in raw_items:
             if not isinstance(entry, dict) or not entry.get("kind") or not entry.get("id"):
                 raise H3Error("Each item must specify kind and id.")
+            kind = str(entry["kind"])
+            project_id = str(entry["id"])
             if entry.get("name"):
-                selections.append((str(entry["kind"]), str(entry["id"]), str(entry["name"])))
+                name = str(entry["name"])
+                selections.append((kind, project_id, name))
+                progress_seed.append((kind, project_id, name))
             else:
-                selections.append((str(entry["kind"]), str(entry["id"])))
+                selections.append((kind, project_id))
+                progress_seed.append((kind, project_id, None))
+        initial_items = build_transfer_progress_items(progress_seed)
         conflict = str(body.get("conflict") or "rename")
         if conflict not in CONFLICT_MODES:
             raise H3Error(f"Unsupported conflict mode: {conflict!r}")
@@ -866,8 +880,21 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
 
         def work(run: SystemRun):
             def on_progress(fraction: float | None, desc: str) -> None:
-                run.progress = fraction
-                run.status = str(desc or "Importing projects…")
+                if fraction is not None:
+                    current = run.progress if run.progress is not None else 0.0
+                    run.progress = max(current, min(1.0, max(0.0, float(fraction))))
+                run.status = str(desc or ("Pushing projects…" if direction == "push" else "Importing projects…"))
+                run.revision += 1
+
+            def on_progress_update(snapshot: dict[str, Any]) -> None:
+                frac = snapshot.get("progress")
+                if frac is not None:
+                    current = run.progress if run.progress is not None else 0.0
+                    run.progress = max(current, min(1.0, max(0.0, float(frac))))
+                if snapshot.get("status"):
+                    run.status = str(snapshot["status"])
+                if isinstance(snapshot.get("items"), list):
+                    run.items = snapshot["items"]
                 run.revision += 1
 
             target = url
@@ -881,24 +908,42 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
                     conflict=conflict, storyboard_takes=storyboard_takes,
                     proxy=transport["proxy"], progress=lambda status: on_progress(None, status),
+                    on_progress_update=on_progress_update,
                 )
             else:
                 results = import_remote_projects(
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
-                    conflict=conflict, headers=headers, progress=on_progress, owner=owner,
+                    conflict=conflict, headers=headers, progress=on_progress,
+                    on_progress_update=on_progress_update, owner=owner,
                     on_imported=pages.services.on_changed, storyboard_takes=storyboard_takes, **transport,
                 )
+            final_items = list(run.items or initial_items)
+            for idx, res in enumerate(results):
+                if idx < len(final_items) and isinstance(res, dict):
+                    final_items[idx] = apply_transfer_result_to_item(final_items[idx], res, direction=direction)
             summary = _format_import_summary(results)
             if direction == "push":
                 summary = summary.replace("Import finished", "Push finished", 1)
+            run.items = final_items
+            run.progress = 1.0
             run.results = results
             run.message = summary
             run.status = summary
             run.revision += 1
 
+        initial_status = (
+            f"Pushing {len(selections)} projects…"
+            if direction == "push" and len(selections) > 1
+            else (
+                f"Importing {len(selections)} projects…"
+                if direction == "pull" and len(selections) > 1
+                else "Connecting to remote server…"
+            )
+        )
         return start(SystemRun(
-            owner, IMPORT, IMPORT, status="Connecting to remote server…",
+            owner, IMPORT, IMPORT, status=initial_status,
             direction=direction, peer_id=peer_id or None,
+            progress=0.0, items=initial_items,
         ), work)
 
     @app.get(f"{API}/models", include_in_schema=False)

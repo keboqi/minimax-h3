@@ -110,6 +110,211 @@ def fetch_remote_projects(
     return data
 
 
+_TERMINAL_STATES = frozenset({"done", "up_to_date", "skipped", "failed"})
+
+
+def _result_state_and_phase(status: str, *, direction: str) -> tuple[str, str]:
+    cleaned = str(status or "").strip().lower()
+    if cleaned == "imported":
+        return "done", ("Pushed" if direction == "push" else "Imported")
+    if cleaned == "overwritten":
+        return "done", "Overwritten"
+    if cleaned == "renamed":
+        return "done", "Copied"
+    if cleaned == "up_to_date":
+        return "up_to_date", "Up to date"
+    if cleaned == "skipped":
+        return "skipped", "Skipped"
+    if cleaned == "failed":
+        return "failed", "Failed"
+    return "done", cleaned.replace("_", " ").capitalize() or "Done"
+
+
+def build_transfer_progress_items(
+    items: Sequence[tuple[str, str, str | None]],
+) -> list[dict[str, Any]]:
+    """Build initial per-project progress entries in selection order."""
+    entries: list[dict[str, Any]] = []
+    for idx, (kind, project_id, name) in enumerate(items):
+        entries.append({
+            "index": idx,
+            "kind": kind,
+            "kind_label": KIND_LABELS.get(kind, kind.title()),
+            "id": project_id,
+            "name": name or project_id,
+            "state": "queued",
+            "phase": "Queued",
+            "detail": "",
+            "progress": 0.0,
+        })
+    return entries
+
+
+def apply_transfer_result_to_item(
+    item: dict[str, Any],
+    result: Mapping[str, Any],
+    *,
+    direction: str,
+) -> dict[str, Any]:
+    """Return a completed item progress entry derived from a transfer result dict."""
+    state, phase = _result_state_and_phase(str(result.get("status") or ""), direction=direction)
+    detail = str(result.get("message") or "").strip()
+    name = (
+        str(result.get("target_name") or result.get("source_name") or item.get("name") or item.get("id") or "")
+    )
+    return {
+        **item,
+        "name": name,
+        "state": state,
+        "phase": phase,
+        "detail": detail,
+        "progress": 1.0,
+    }
+
+
+class _TransferProgressTracker:
+    """Thread-safe, strictly monotonic progress tracker for multi-project pull/push transfers."""
+
+    def __init__(
+        self,
+        items: Sequence[tuple[str, str, str | None]],
+        *,
+        direction: str,
+        active_cap: float,
+        on_summary: Callable[[float, str], None] | None = None,
+        on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._direction = direction
+        self._active_cap = active_cap
+        self._on_summary = on_summary
+        self._on_snapshot = on_snapshot
+        self._lock = threading.Lock()
+        self._items: list[dict[str, Any]] = build_transfer_progress_items(items)
+        self._max_bytes: list[int] = [0] * len(self._items)
+        self._max_progress = 0.0
+        self._stage_status: str | None = None
+        self._last_emit_at = 0.0
+
+    def _compute_progress_locked(self, floor: float = 0.0) -> float:
+        total = len(self._items)
+        if total == 0:
+            raw = 1.0
+        else:
+            raw = self._active_cap * (sum(float(it["progress"]) for it in self._items) / total)
+        target = max(raw, floor)
+        self._max_progress = max(self._max_progress, min(1.0, target))
+        return self._max_progress
+
+    def _summary_locked(self, single_desc: str | None = None) -> str:
+        if self._stage_status:
+            return self._stage_status
+        total = len(self._items)
+        if total == 1:
+            if single_desc:
+                return single_desc
+            it = self._items[0]
+            if it["detail"]:
+                return f"{it['phase']} {it['name']} · {it['detail']}"
+            return f"{it['phase']} {it['name']}…"
+        done = sum(1 for it in self._items if it["state"] in _TERMINAL_STATES)
+        verb = "Pushing" if self._direction == "push" else "Importing"
+        return f"{verb} {total} projects · {done} of {total} done"
+
+    def _emit(
+        self,
+        *,
+        force: bool = False,
+        single_desc: str | None = None,
+        floor: float = 0.0,
+    ) -> None:
+        if self._on_summary is None and self._on_snapshot is None:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if not force and now - self._last_emit_at < 0.25:
+                return
+            self._last_emit_at = now
+            frac = self._compute_progress_locked(floor=floor)
+            summary = self._summary_locked(single_desc=single_desc)
+            snapshot = (
+                {
+                    "progress": frac,
+                    "status": summary,
+                    "items": [dict(it) for it in self._items],
+                }
+                if self._on_snapshot is not None
+                else None
+            )
+        if self._on_summary is not None:
+            self._on_summary(frac, summary)
+        if self._on_snapshot is not None and snapshot is not None:
+            self._on_snapshot(snapshot)
+
+    def update_item(
+        self,
+        idx: int,
+        *,
+        phase: str,
+        progress: float,
+        detail: str = "",
+        single_desc: str | None = None,
+        force: bool = False,
+    ) -> None:
+        with self._lock:
+            it = self._items[idx]
+            if it["state"] in _TERMINAL_STATES:
+                return
+            it["state"] = "active"
+            it["phase"] = phase
+            it["detail"] = detail
+            it["progress"] = max(float(it["progress"]), min(0.99, max(0.0, progress)))
+        self._emit(force=force, single_desc=single_desc)
+
+    def update_item_bytes(
+        self,
+        idx: int,
+        *,
+        phase: str,
+        done_bytes: int,
+        total_bytes: int,
+        base_progress: float,
+        span_progress: float,
+        unknown_progress: float = 0.35,
+        single_desc: str | None = None,
+    ) -> None:
+        with self._lock:
+            it = self._items[idx]
+            if it["state"] in _TERMINAL_STATES:
+                return
+            clamped_done = min(done_bytes, total_bytes) if total_bytes > 0 else done_bytes
+            monotonic_done = max(self._max_bytes[idx], max(0, clamped_done))
+            self._max_bytes[idx] = monotonic_done
+            ratio = (monotonic_done / total_bytes) if total_bytes > 0 else unknown_progress
+            target = base_progress + span_progress * min(1.0, max(0.0, ratio))
+            detail = (
+                f"{_format_bytes(monotonic_done)} / {_format_bytes(total_bytes)}"
+                if total_bytes > 0
+                else _format_bytes(monotonic_done)
+            )
+            it["state"] = "active"
+            it["phase"] = phase
+            it["detail"] = detail
+            it["progress"] = max(float(it["progress"]), min(0.99, target))
+        self._emit(force=False, single_desc=single_desc)
+
+    def finish_item(self, idx: int, result: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._items[idx] = apply_transfer_result_to_item(
+                self._items[idx], result, direction=self._direction
+            )
+        self._emit(force=True)
+
+    def set_stage(self, fraction: float, status: str) -> None:
+        with self._lock:
+            self._stage_status = status
+        self._emit(force=True, floor=fraction)
+
+
 @dataclass
 class _PreparedPush:
     kind: str
@@ -129,6 +334,9 @@ def _upload_archive_multipart(
     upload_params: Mapping[str, str],
     display: str,
     progress: Callable[[str], None],
+    *,
+    on_bytes: Callable[[int, int], None] | None = None,
+    on_saving: Callable[[], None] | None = None,
 ) -> dict[str, Any] | None:
     """Upload ``archive`` across parallel byte-range streams; returns ``None`` if unsupported by Workshop."""
     init_resp: httpx.Response | None = None
@@ -158,19 +366,24 @@ def _upload_archive_multipart(
     span = (size + part_workers - 1) // part_workers
     sent_lock = threading.Lock()
     sent_total = 0
+    max_reported_sent = 0
     last_report = time.monotonic()
 
     def report_delta(delta: int) -> None:
-        nonlocal sent_total, last_report
-        msg: str | None = None
+        nonlocal sent_total, max_reported_sent, last_report
+        reported: int | None = None
         with sent_lock:
             sent_total += delta
             now = time.monotonic()
-            if now - last_report >= 0.4:
+            if now - last_report >= 0.25 or sent_total >= size:
                 last_report = now
-                msg = f"Uploading {display} · {_format_bytes(sent_total)} of {_format_bytes(size)}"
-        if msg is not None:
-            progress(msg)
+                max_reported_sent = max(max_reported_sent, min(size, sent_total))
+                reported = max_reported_sent
+        if reported is not None:
+            if on_bytes is not None:
+                on_bytes(reported, size)
+            else:
+                progress(f"Uploading {display} · {_format_bytes(reported)} of {_format_bytes(size)}")
 
     def send_part(first: int, end_excl: int) -> None:
         part_len = end_excl - first
@@ -221,7 +434,10 @@ def _upload_archive_multipart(
             ]
             for fut in futures:
                 fut.result()
-        progress(f"Saving {display} on Workshop…")
+        if on_saving is not None:
+            on_saving()
+        else:
+            progress(f"Saving {display} on Workshop…")
         comp_resp = client.post(
             f"{upload_url}/complete",
             params={**upload_params, "upload_id": upload_id},
@@ -244,6 +460,7 @@ def _upload_archive_multipart(
 def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
     storyboard_takes: str, proxy: str, progress: Callable[[str], None],
+    on_progress_update: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Push selected projects, reusing content on overwrite, skipping existing fast, and pipelining prep."""
     if conflict not in CONFLICT_MODES:
@@ -254,6 +471,13 @@ def push_remote_projects(
         return []
 
     total_items = len(items)
+    tracker = _TransferProgressTracker(
+        items,
+        direction="push",
+        active_cap=0.95,
+        on_summary=(lambda _frac, desc: progress(desc)) if progress is not None else None,
+        on_snapshot=on_progress_update,
+    )
     results: list[dict[str, Any]] = []
     timeout = httpx.Timeout(60, connect=10, read=600)
     limits = httpx.Limits(max_connections=16, max_keepalive_connections=12, keepalive_expiry=30.0)
@@ -276,8 +500,14 @@ def push_remote_projects(
             target: dict[str, Any] = {}
 
             if conflict in {"overwrite", "skip"}:
-                if idx == 0 or total_items == 1:
-                    progress(f"Checking {display} on Workshop…")
+                tracker.update_item(
+                    idx,
+                    phase="Checking",
+                    progress=0.05,
+                    detail="Checking on Workshop…",
+                    single_desc=f"Checking {display} on Workshop…",
+                    force=True,
+                )
                 query_params: dict[str, str] = {
                     "kind": kind,
                     "id": project_id,
@@ -299,17 +529,25 @@ def push_remote_projects(
                 local_id = str(target["id"])
                 local_name = str(target.get("name") or local_id)
                 orig_name = (name or local_name) if kind in {"storyboard", "remake"} else local_name
+                immediate = _transfer_result(
+                    kind, project_id, orig_name, local_id, local_name, "skipped"
+                )
+                tracker.finish_item(idx, immediate)
                 return _PreparedPush(
                     kind=kind,
                     project_id=project_id,
                     display=display,
-                    immediate_result=_transfer_result(
-                        kind, project_id, orig_name, local_id, local_name, "skipped"
-                    ),
+                    immediate_result=immediate,
                 )
 
-            if idx == 0 or total_items == 1:
-                progress(f"Preparing {display}…")
+            tracker.update_item(
+                idx,
+                phase="Preparing",
+                progress=0.12,
+                detail="Packaging project…",
+                single_desc=f"Preparing {display}…",
+                force=True,
+            )
             plan = None
             if conflict == "overwrite" and (tree_digest := target.get("tree_digest")):
                 plan = build_project_export_plan(
@@ -317,14 +555,16 @@ def push_remote_projects(
                     storyboard_takes=takes_mode, compute_digests=True,
                 )
                 if plan.portable_digest == tree_digest:
+                    immediate = _transfer_result(
+                        kind, project_id, plan.display_name,
+                        target["id"], target["name"], "up_to_date",
+                    )
+                    tracker.finish_item(idx, immediate)
                     return _PreparedPush(
                         kind=kind,
                         project_id=project_id,
                         display=display,
-                        immediate_result=_transfer_result(
-                            kind, project_id, plan.display_name,
-                            target["id"], target["name"], "up_to_date",
-                        ),
+                        immediate_result=immediate,
                     )
                 known = target.get("known_digests") or ()
                 if plan.reusable_digests.intersection(known):
@@ -338,6 +578,15 @@ def push_remote_projects(
                 export_project_archive(
                     kind, project_id, archive, store=store, runtime=runtime,
                     storyboard_takes=takes_mode, **extra,
+                )
+            if total_items > 1:
+                archive_size = archive.stat().st_size if archive.exists() else 0
+                tracker.update_item(
+                    idx,
+                    phase="Ready to upload",
+                    progress=0.25,
+                    detail=_format_bytes(archive_size) if archive_size > 0 else "",
+                    force=True,
                 )
             return _PreparedPush(
                 kind=kind,
@@ -360,11 +609,42 @@ def push_remote_projects(
                 upload_params["commit"] = "false"
 
             size = archive.stat().st_size
-            progress(f"Uploading {display} to Workshop…")
+            tracker.update_item(
+                idx,
+                phase="Uploading",
+                progress=0.25,
+                detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
+                single_desc=f"Uploading {display} to Workshop…",
+                force=True,
+            )
+
+            def on_upload_bytes(sent_bytes: int, total_bytes: int) -> None:
+                tracker.update_item_bytes(
+                    idx,
+                    phase="Uploading",
+                    done_bytes=sent_bytes,
+                    total_bytes=total_bytes,
+                    base_progress=0.25,
+                    span_progress=0.60,
+                    single_desc=f"Uploading {display} · {_format_bytes(sent_bytes)} of {_format_bytes(total_bytes)}",
+                )
+
+            def on_saving() -> None:
+                tracker.update_item(
+                    idx,
+                    phase="Saving",
+                    progress=0.90,
+                    detail="Saving on Workshop…",
+                    single_desc=f"Saving {display} on Workshop…",
+                    force=True,
+                )
+
             result: dict[str, Any] | None = None
             if multipart_supported and size >= _pkg._PARALLEL_UPLOAD_MIN_BYTES:
                 result = _upload_archive_multipart(
-                    client, upload_url, normalized_base, archive, size, upload_params, display, progress
+                    client, upload_url, normalized_base, archive, size, upload_params, display, progress,
+                    on_bytes=on_upload_bytes,
+                    on_saving=on_saving,
                 )
                 if result is None:
                     multipart_supported = False
@@ -378,10 +658,10 @@ def push_remote_projects(
                             yield chunk
                             sent += len(chunk)
                             now = time.monotonic()
-                            if now - last_report >= 0.5:
-                                progress(f"Uploading {display} · {_format_bytes(sent)} of {_format_bytes(size)}")
+                            if now - last_report >= 0.25 or sent >= size:
+                                on_upload_bytes(sent, size)
                                 last_report = now
-                    progress(f"Saving {display} on Workshop…")
+                    on_saving()
 
                 response = client.put(
                     upload_url, params=upload_params,
@@ -397,6 +677,7 @@ def push_remote_projects(
 
             if result.get("status") in {"imported", "renamed", "overwritten"}:
                 has_uncommitted_changes = not commit_now
+            tracker.finish_item(idx, result)
             return result
 
         try:
@@ -408,10 +689,12 @@ def push_remote_projects(
                     prepared = prepare_item(0)
                     results.append(send_prepared(0, prepared))
                 except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
-                    results.append({
+                    failed = {
                         "kind": kind, "source_id": project_id, "source_name": display,
                         "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
-                    })
+                    }
+                    tracker.finish_item(0, failed)
+                    results.append(failed)
                 finally:
                     archive.unlink(missing_ok=True)
             else:
@@ -436,22 +719,25 @@ def push_remote_projects(
                             prepared = fut.result()
                             results.append(send_prepared(idx, prepared))
                         except (H3Error, OSError, ValueError, TypeError, KeyError, httpx.RequestError) as exc:
-                            results.append({
+                            failed = {
                                 "kind": kind, "source_id": project_id, "source_name": display,
                                 "status": "failed", "message": f'Could not confirm push of "{display}": {exc}',
-                            })
+                            }
+                            tracker.finish_item(idx, failed)
+                            results.append(failed)
                         finally:
                             archive.unlink(missing_ok=True)
                             refill()
         finally:
             if has_uncommitted_changes:
-                progress("Saving pushed projects on Workshop…")
+                tracker.set_stage(0.97, "Saving pushed projects on Workshop…")
                 try:
                     commit_resp = client.post(f"{upload_url}/commit")
                     if commit_resp.status_code not in (404, 405) and not commit_resp.is_success:
                         raise _translate_http_error(commit_resp, normalized_base)
                 except (H3Error, httpx.RequestError):
                     pass
+    tracker.set_stage(1.0, "Push complete.")
     return results
 
 
@@ -794,6 +1080,7 @@ def import_remote_projects(
     headers: dict[str, str] | None = None,
     owner: str = "imported",
     progress: Callable[[float, str], None] | None = None,
+    on_progress_update: Callable[[dict[str, Any]], None] | None = None,
     on_imported: Callable[[], None] | None = None,
     timeout: float = 300.0,
     storyboard_takes: str = "all",
@@ -811,6 +1098,13 @@ def import_remote_projects(
     total_items = len(items)
     ordered_results: list[dict[str, Any] | None] = [None] * total_items
     pending_indices: list[int] = []
+    tracker = _TransferProgressTracker(
+        items,
+        direction="pull",
+        active_cap=0.94,
+        on_summary=progress,
+        on_snapshot=on_progress_update,
+    )
 
     if conflict == "skip":
         check_kinds = {kind for kind, _pid, _name in items if kind in PROJECT_KINDS}
@@ -821,39 +1115,21 @@ def import_remote_projects(
                 if found is not None:
                     local_id, local_name = found
                     orig_name = (remote_name or local_name) if kind in {"storyboard", "remake"} else local_name
-                    ordered_results[index] = _transfer_result(
+                    skipped_res = _transfer_result(
                         kind, project_id, orig_name, local_id, local_name, "skipped"
                     )
+                    ordered_results[index] = skipped_res
+                    tracker.finish_item(index, skipped_res)
                     continue
             pending_indices.append(index)
     else:
         pending_indices = list(range(total_items))
 
     if not pending_indices:
-        if progress is not None:
-            progress(1.0, "Import complete.")
+        tracker.set_stage(1.0, "Import complete.")
         return [res for res in ordered_results if res is not None]
 
-    progress_lock = threading.Lock()
-    item_units: list[float] = [1.0 if ordered_results[i] is not None else 0.0 for i in range(total_items)]
-    max_fraction = 0.0
-    last_report_at = 0.0
     delta_supported = True
-
-    def emit_progress(desc: str, *, force: bool = False) -> None:
-        nonlocal max_fraction, last_report_at
-        if progress is None:
-            return
-        with progress_lock:
-            now = time.monotonic()
-            if not force and now - last_report_at < 0.25:
-                return
-            last_report_at = now
-            raw = 0.94 * (sum(item_units) / total_items)
-            max_fraction = max(max_fraction, min(0.94, raw))
-            frac = max_fraction
-        progress(frac, desc)
-
     changed = False
     deferred_media: list[tuple[Path, dict[str, Any] | None]] = []
     http_timeout = httpx.Timeout(connect=30.0, read=max(float(timeout), 600.0), write=60.0, pool=30.0)
@@ -876,22 +1152,31 @@ def import_remote_projects(
                 archive_path = tmp_root / f"transfer_{item_idx}.zip"
 
                 def on_bytes(done_bytes: int, expected_bytes: int, *, verb: str = "Downloading") -> None:
-                    frac = (done_bytes / expected_bytes) if expected_bytes > 0 else 0.35
-                    with progress_lock:
-                        item_units[item_idx] = max(item_units[item_idx], 0.5 * min(1.0, frac))
                     mb_done = done_bytes / (1 << 20)
                     size_note = (
                         f"{mb_done:.1f} / {expected_bytes / (1 << 20):.1f} MB"
                         if expected_bytes > 0
                         else f"{mb_done:.1f} MB"
                     )
-                    emit_progress(f"{verb} {label} project {display}… ({size_note})")
+                    tracker.update_item_bytes(
+                        item_idx,
+                        phase=verb,
+                        done_bytes=done_bytes,
+                        total_bytes=expected_bytes,
+                        base_progress=0.05,
+                        span_progress=0.65,
+                        single_desc=f"{verb} {label} project {display}… ({size_note})",
+                    )
 
                 local_state: _LocalOverwriteState | None = None
                 if conflict == "overwrite" and kind in PROJECT_KINDS and delta_supported:
-                    emit_progress(
-                        f"Checking local {label} project {display} for incremental sync…",
-                        force=item_idx == pending_indices[0],
+                    tracker.update_item(
+                        item_idx,
+                        phase="Checking",
+                        progress=0.05,
+                        detail="Checking local files…",
+                        single_desc=f"Checking local {label} project {display} for incremental sync…",
+                        force=True,
                     )
                     local_state = _pkg.inspect_local_project_for_delta(
                         kind,
@@ -903,6 +1188,14 @@ def import_remote_projects(
                     )
 
                 if local_state is not None and delta_supported:
+                    tracker.update_item(
+                        item_idx,
+                        phase="Syncing",
+                        progress=0.08,
+                        detail="Requesting changed files…",
+                        single_desc=f"Syncing {label} project {display}…",
+                        force=True,
+                    )
                     outcome, payload = _download_project_delta(
                         client,
                         normalized,
@@ -921,6 +1214,14 @@ def import_remote_projects(
                             up_to_date_meta=payload if isinstance(payload, dict) else {},
                         )
                     if outcome == "archive" and isinstance(payload, Path):
+                        if total_items > 1:
+                            tracker.update_item(
+                                item_idx,
+                                phase="Waiting to import",
+                                progress=0.72,
+                                detail="Downloaded · queued to unpack",
+                                force=True,
+                            )
                         return _DownloadedItem(
                             outcome="archive",
                             archive_path=payload,
@@ -928,7 +1229,14 @@ def import_remote_projects(
                         )
                     delta_supported = False
 
-                emit_progress(f"Downloading {label} project {display}…", force=item_idx == pending_indices[0])
+                tracker.update_item(
+                    item_idx,
+                    phase="Downloading",
+                    progress=0.05,
+                    detail="Connecting…",
+                    single_desc=f"Downloading {label} project {display}…",
+                    force=True,
+                )
                 full_path = _download_project_archive(
                     client,
                     normalized,
@@ -939,6 +1247,14 @@ def import_remote_projects(
                     on_bytes=on_bytes,
                     storyboard_takes=takes_mode,
                 )
+                if total_items > 1:
+                    tracker.update_item(
+                        item_idx,
+                        phase="Waiting to import",
+                        progress=0.72,
+                        detail="Downloaded · queued to unpack",
+                        force=True,
+                    )
                 return _DownloadedItem(outcome="archive", archive_path=full_path, local_state=local_state)
 
             max_buffered = workers + 2
@@ -995,7 +1311,7 @@ def import_remote_projects(
                             up_msg = f'{label} "{ls.local_name}" is already up to date ({detail}).'
                         else:
                             up_msg = f'{label} "{ls.local_name}" is already up to date.'
-                        ordered_results[item_idx] = _transfer_result(
+                        up_result = _transfer_result(
                             kind,
                             project_id,
                             remote_disp,
@@ -1012,12 +1328,19 @@ def import_remote_projects(
                                 "reused_bytes": reused_bytes,
                             },
                         )
+                        ordered_results[item_idx] = up_result
+                        tracker.finish_item(item_idx, up_result)
                         return
 
                     assert downloaded.archive_path is not None
-                    with progress_lock:
-                        item_units[item_idx] = max(item_units[item_idx], 0.55)
-                    emit_progress(f"Importing {label} project {display}…", force=True)
+                    tracker.update_item(
+                        item_idx,
+                        phase="Importing",
+                        progress=0.78,
+                        detail="Unpacking & saving…",
+                        single_desc=f"Importing {label} project {display}…",
+                        force=True,
+                    )
                     local_map = downloaded.local_state.files_by_sha256 if downloaded.local_state else None
                     try:
                         result = import_project_archive(
@@ -1031,7 +1354,14 @@ def import_remote_projects(
                         )
                     except _MissingReusedFileError:
                         downloaded.archive_path.unlink(missing_ok=True)
-                        emit_progress(f"Downloading full {label} project {display}…", force=True)
+                        tracker.update_item(
+                            item_idx,
+                            phase="Downloading",
+                            progress=0.80,
+                            detail="Downloading full archive…",
+                            single_desc=f"Downloading full {label} project {display}…",
+                            force=True,
+                        )
                         fallback_path = _download_project_archive(
                             client,
                             normalized,
@@ -1040,6 +1370,14 @@ def import_remote_projects(
                             archive_path,
                             headers=headers,
                             storyboard_takes=takes_mode,
+                        )
+                        tracker.update_item(
+                            item_idx,
+                            phase="Importing",
+                            progress=0.88,
+                            detail="Unpacking & saving…",
+                            single_desc=f"Importing {label} project {display}…",
+                            force=True,
                         )
                         result = import_project_archive(
                             fallback_path,
@@ -1052,8 +1390,9 @@ def import_remote_projects(
                     if result["status"] in {"imported", "renamed", "overwritten"}:
                         changed = True
                     ordered_results[item_idx] = result
+                    tracker.finish_item(item_idx, result)
                 except (H3Error, httpx.RequestError, zipfile.BadZipFile, KeyError, OSError, ValueError) as exc:
-                    ordered_results[item_idx] = {
+                    failed_result = {
                         "kind": kind,
                         "source_id": project_id,
                         "source_name": display,
@@ -1062,11 +1401,11 @@ def import_remote_projects(
                         "status": "failed",
                         "message": f'Failed {label} "{display}": {exc}',
                     }
+                    ordered_results[item_idx] = failed_result
+                    tracker.finish_item(item_idx, failed_result)
                 finally:
                     archive_path.unlink(missing_ok=True)
                     unfinished.discard(item_idx)
-                    with progress_lock:
-                        item_units[item_idx] = 1.0
                     refill_window()
 
             refill_window()
@@ -1089,14 +1428,11 @@ def import_remote_projects(
                 refill_window()
     finally:
         if deferred_media:
-            if progress is not None:
-                progress(0.94, "Indexing imported media…")
+            tracker.set_stage(0.94, "Indexing imported media…")
             _register_imported_media_batch(deferred_media, store=store, runtime=runtime)
         if changed and on_imported is not None:
-            if progress is not None:
-                progress(0.97, "Saving imported projects to workspace…")
+            tracker.set_stage(0.97, "Saving imported projects to workspace…")
             on_imported()
 
-    if progress is not None:
-        progress(1.0, "Import complete.")
+    tracker.set_stage(1.0, "Import complete.")
     return [res for res in ordered_results if res is not None]
