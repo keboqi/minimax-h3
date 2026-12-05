@@ -926,8 +926,17 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
         elif nearby:
             best = nearest_clean(lines, index, clean)
             if best is None:
-                # No clean speech from this speaker anywhere: the line's own audio, cross-talk and all.
-                reference = (_reference_clip(session, segment), segment["source"] or segment["translation"])
+                if segment["source"] and own_length >= MIN_REFERENCE_SECONDS:
+                    # No clean speech from this speaker anywhere: the line's own audio, cross-talk and all.
+                    reference = (_reference_clip(session, segment), segment["source"])
+                else:
+                    # Short or untranscribed line with no clean speech: prefer the speaker's best available clip.
+                    best_any = speaker_reference(lines, segment["speaker"], clean=solo_clean)
+                    if best_any is not None and best_any != index:
+                        clip, transcript = _trimmed(session, lines[best_any])
+                        reference = (_reference_clip(session, clip), transcript)
+                    else:
+                        reference = (_reference_clip(session, segment), segment["source"] or segment["translation"])
             else:
                 clip, transcript = _trimmed(session, lines[best])
                 reference = (_reference_clip(session, clip), transcript)
@@ -1148,6 +1157,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
     staged: dict[Path, Path] = {}
     pending = []
     speech_inputs = []
+    line_texts: dict[int, str] = {}
     instructions = {}
     for line in planned:
         if line.reference not in staged:
@@ -1163,6 +1173,7 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
             plain = line.segment["translation"]
             tagged = str(line.segment.get("drama3_text") or "").strip()
             text = (clean_drama3_text(tagged, plain_fallback=plain) or plain) if tagged else plain
+        line_texts[line.index] = text
         budget = speaker.budget(text)
         content = take_store.take_key(speaker=f"dub:{line.segment['speaker']}", text=text,
                                       reference=reference.stem, transcript=line.transcript,
@@ -1240,11 +1251,131 @@ def _synthesize(planned: list[_Line], request: DubRequest, session: sessions.Ses
         # Recorded even when interrupted, so the lines voiced so far keep their marks.
         if outcomes:
             _record_take_problems(session, outcomes)
+    if not is_breeze:
+        yield from _drama3_fallback_retries(
+            pending, line_texts, staged, speaker, sampling, request, session, store, audio, take_store
+        )
     _record_line_take_keys(session, planned)
     if getattr(speaker, "settings", None) is not None:
         persist_caches()
     take_store.prune(store)
     return serving
+
+
+def _drama3_fallback_retries(
+    pending: list[_Line],
+    line_texts: dict[int, str],
+    staged: dict[Path, Path],
+    speaker,
+    sampling: dict,
+    request: DubRequest,
+    session: sessions.Session,
+    store: Path,
+    audio,
+    take_store,
+) -> Iterator[str]:
+    """Retry failed Drama 3 lines with progressively simpler inputs before giving up.
+
+    1. Speaker's best clean reference (keeping Drama 3 tags) when the planned clip differed.
+    2. Plain ``translation`` without Drama 3 cues/tags.
+    3. Plain ``translation`` without ``{phoneme}`` pronunciation notes.
+    """
+    failed = [line for line in pending if line.take is None and line.note]
+    if not failed:
+        return
+
+    chosen_voices = {
+        sp: entry["voice"]
+        for sp, entry in speaker_settings(session).items()
+        if entry["voice"] != ORIGINAL_VOICE
+    }
+    lines = session.segments
+    solo_clean = clean_lines(lines, speaker_activity(session)) if lines else set()
+    has_audio = session.speech_audio is not None and session.speech_audio.is_file()
+    alt_refs: dict[int, tuple[Path, str]] = {}
+    if has_audio and lines:
+        for line in failed:
+            sp = line.segment["speaker"]
+            if sp in chosen_voices:
+                continue
+            best = speaker_reference(lines, sp, clean=solo_clean)
+            if best is None:
+                continue
+            try:
+                clip, transcript = _trimmed(session, lines[best])
+                ref_path = _reference_clip(session, clip)
+            except (OSError, ValueError, H3Error):
+                continue
+            if ref_path == line.reference and transcript == line.transcript:
+                continue
+            if ref_path not in staged:
+                staged[ref_path] = speaker.reference(ref_path)
+            alt_refs[line.index] = (staged[ref_path], transcript)
+
+    def run_pass(label: str, inputs: list[tuple[_Line, str, Path, str]]) -> Iterator[str]:
+        if not inputs:
+            return
+        yield label
+        cleared: dict[int, tuple[dict, str]] = {}
+        try:
+            with closing(speaker.speak(inputs, sampling=sampling, parallel=request.parallel,
+                                       thread_prefix="dub-sglang", keep_going=True)) as batches:
+                for batch in batches:
+                    for spoken in batch:
+                        if spoken.no_audio or spoken.problem or not spoken.samples.size:
+                            continue
+                        line = spoken.key
+                        line.take = _resample(audio.tidy_take(spoken.samples, spoken.rate), spoken.rate, RATE)
+                        line.note = ""
+                        try:
+                            take_store.save_take(store, line.key, spoken.wav)
+                        except OSError as exc:
+                            line.note = f"take not saved: {exc}"
+                        cleared[line.index] = (line.segment, "")
+                    if cleared:
+                        _record_take_problems(session, cleared)
+                        cleared.clear()
+        finally:
+            if cleared:
+                _record_take_problems(session, cleared)
+
+    # Pass 1: try the speaker's best clean reference while keeping expressive Drama 3 tags.
+    ref_inputs = [
+        (line, line_texts[line.index], *alt_refs[line.index])
+        for line in failed
+        if line.index in alt_refs
+    ]
+    yield from run_pass(
+        f"Retrying {len(ref_inputs)} failed line(s) with speaker's best voice clip",
+        ref_inputs,
+    )
+
+    # Pass 2: drop Drama 3 cues/tags and retry with plain translation.
+    still_failed = [line for line in failed if line.take is None and line.note]
+    plain_inputs = []
+    for line in still_failed:
+        plain = line.segment["translation"]
+        if plain and plain != line_texts[line.index]:
+            ref, transcript = alt_refs.get(line.index, (staged[line.reference], line.transcript))
+            plain_inputs.append((line, plain, ref, transcript))
+    yield from run_pass(
+        f"Retrying {len(plain_inputs)} failed line(s) without Drama 3 tags",
+        plain_inputs,
+    )
+
+    # Pass 3: drop pronunciation notes as a last resort.
+    still_failed = [line for line in failed if line.take is None and line.note]
+    bare_inputs = []
+    for line in still_failed:
+        plain = line.segment["translation"]
+        bare = strip_notes(plain)
+        if bare and bare != plain and bare != line_texts[line.index]:
+            ref, transcript = alt_refs.get(line.index, (staged[line.reference], line.transcript))
+            bare_inputs.append((line, bare, ref, transcript))
+    yield from run_pass(
+        f"Retrying {len(bare_inputs)} failed line(s) without pronunciation notes",
+        bare_inputs,
+    )
 
 
 def _record_line_take_keys(session: sessions.Session, planned: list[_Line]) -> None:

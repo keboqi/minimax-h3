@@ -238,5 +238,5 @@ def expected_seconds(text: str) -> float:
     cues = len(re.findall(r"\[[^\[\]]*\]", str(text or "")))
     spoken = spoken_text(text)
     wide = len(WIDE_CHAR.findall(spoken))
-    words = len(WIDE_CHAR.sub(" ", spoken).split())
+    words = sum(1 for token in WIDE_CHAR.sub(" ", spoken).split() if any(ch.isalnum() for ch in token))
     return words / 2.5 + wide / 4.5 + cues * 0.5

@@ -105,6 +105,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(spoken_text("<|speaker:0|> I got [laughing] <emphasis>the job</emphasis>."), "I got the job .")
         self.assertAlmostEqual(expected_seconds("one two three four five [sighs]"), 2.5)
         self.assertAlmostEqual(expected_seconds("等我一下咱们继续看这只包"), 12 / 4.5)
+        self.assertAlmostEqual(expected_seconds("喂{wei4}。[small laugh]喂{wei4}，不要，等下"), 6 / 4.5 + 0.5)
 
 
 class AudioTests(unittest.TestCase):

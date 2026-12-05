@@ -3079,6 +3079,80 @@ class SpeechEnhancementTests(Workspace):
         flagged = dub_text.long_lines(breeze_segs)
         self.assertIn(0, flagged)
 
+    def test_nearby_mode_short_line_without_clean_speech_uses_speakers_best_clip(self):
+        source = _tone_wav(self.root / "overlap_short.wav", 16.0)
+        session = sessions.create(self.runtime, source, video=False)
+        session.set_file("vocals", _tone_wav(session.root / "vocals.wav", 16.0))
+        session.segments = [
+            {"start": 0.0, "end": 5.0, "speaker": "speaker1", "source": "long overlapping line", "translation": "长句"},
+            {"start": 0.5, "end": 4.5, "speaker": "speaker2", "source": "other talking", "translation": "另一句"},
+            {"start": 10.0, "end": 11.2, "speaker": "speaker1", "source": "short one", "translation": "短句"},
+            {"start": 10.2, "end": 11.5, "speaker": "speaker2", "source": "overlap too", "translation": "重叠"},
+        ]
+        session.save()
+        planned = pipeline._plan(session, [2], pipeline.VOICE_OVERLAP, self.runtime)
+        self.assertEqual(planned[0].transcript, "long overlapping line")
+        self.assertIn("0.000_5.000", planned[0].reference.name)
+
+    def test_drama3_fallback_retries_with_best_reference_then_plain_then_bare(self):
+        from h3_app.drama3.serving.audio import encode_wav
+        from h3_app.drama3.serving.speech import LineSpeaker, SpokenLine
+
+        source = _tone_wav(self.root / "fallback_src.wav", 16.0)
+        session = sessions.create(self.runtime, source, video=False)
+        session.set_file("vocals", _tone_wav(session.root / "vocals.wav", 16.0))
+        plain = "喂{wei4}。喂{wei4}，不要，等下"
+        tagged = "喂{wei4}。[small laugh]喂{wei4}，不要，等下"
+        bare = "喂。喂，不要，等下"
+        session.segments = [
+            {"start": 0.0, "end": 5.0, "speaker": "speaker1", "source": "long clean reference", "translation": "长参考"},
+            {"start": 10.0, "end": 12.1, "speaker": "speaker1", "source": "near short", "translation": "近参考"},
+            {"start": 12.3, "end": 13.5, "speaker": "speaker1", "source": "ねえ、ねえ、やだちょっと",
+             "translation": plain, "drama3_text": tagged},
+        ]
+        session.save()
+        good_samples = np.full(int(pipeline.RATE * 1.2), 0.2, dtype=np.float32)
+        good_wav = encode_wav(good_samples, pipeline.RATE)
+
+        def run_case(succeed_on_call: int):
+            seen: list[tuple[str, str]] = []
+
+            def fake_speak(inputs, **_kwargs):
+                out = []
+                for line, text, _ref, transcript in inputs:
+                    seen.append((text, transcript))
+                    if len(seen) == succeed_on_call:
+                        out.append(SpokenLine(line, good_wav, good_samples, pipeline.RATE, ""))
+                    else:
+                        out.append(SpokenLine(line, b"", np.zeros(0, dtype=np.float32), pipeline.RATE,
+                                              "ran until the length cap stopped it"))
+                yield out
+
+            planned = pipeline._plan(session, [2], pipeline.VOICE_OVERLAP, self.runtime)
+            req = pipeline.DubRequest(session.id, voice_mode=pipeline.VOICE_OVERLAP, regenerate=(2,))
+            with patch.object(LineSpeaker, "reference", side_effect=Path), \
+                    patch.object(LineSpeaker, "ready", return_value=iter(())), \
+                    patch.object(LineSpeaker, "speak", side_effect=fake_speak):
+                list(pipeline._synthesize(planned, req, session, runtime=self.runtime, free_gpu=lambda: None))
+            return planned[0], seen
+
+        # Pass 1 succeeds: keeps drama3_text and switches from nearest short clip to speaker's best reference.
+        line1, seen1 = run_case(2)
+        self.assertIsNotNone(line1.take)
+        self.assertEqual(line1.note, "")
+        self.assertEqual(seen1, [(tagged, "near short"), (tagged, "long clean reference")])
+        self.assertNotIn(2, pipeline.take_problems(sessions.load(self.runtime, session.id)))
+
+        # Pass 2 succeeds: drops Drama 3 tags to plain translation (keeping {wei4}).
+        line2, seen2 = run_case(3)
+        self.assertIsNotNone(line2.take)
+        self.assertEqual(seen2[-1], (plain, "long clean reference"))
+
+        # Pass 3 succeeds: drops {wei4} pronunciation notes as a last resort.
+        line3, seen3 = run_case(4)
+        self.assertIsNotNone(line3.take)
+        self.assertEqual(seen3[-1], (bare, "long clean reference"))
+
 
 if __name__ == "__main__":
     unittest.main()
