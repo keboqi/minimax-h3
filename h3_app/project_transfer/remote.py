@@ -415,7 +415,8 @@ def _upload_archive_parts(
         part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + IO_CHUNK_BYTES - 1) // IO_CHUNK_BYTES))
     else:
         part_workers = 1
-    span = (size + part_workers - 1) // part_workers
+    # Bound retransmission on long uploads independently of the connection count.
+    span = min(2 * IO_CHUNK_BYTES, (size + part_workers - 1) // part_workers)
     sent_lock = threading.Lock()
     sent_total = 0
     max_reported_sent = 0
@@ -490,7 +491,8 @@ def _upload_archive_parts(
     uploaded = False
     try:
         if part_workers == 1:
-            send_part(0, size)
+            for first in range(0, size, span):
+                send_part(first, min(first + span, size))
         else:
             with ThreadPoolExecutor(max_workers=part_workers, thread_name_prefix="h3-push-part") as pool:
                 futures = [
@@ -1003,11 +1005,25 @@ def _normalize_selection_item(raw: Any) -> tuple[str, str, str | None]:
     raise H3Error("Each selection item must specify kind and id.")
 
 
-def _parse_content_range_start(header_value: str | None) -> int | None:
-    if not header_value:
+def _archive_validator(headers: httpx.Headers) -> str | None:
+    etag = headers.get("etag")
+    if etag and not etag.startswith("W/"):
+        return etag
+    return headers.get("last-modified")
+
+
+def _archive_range_extent(
+    headers: httpx.Headers, start: int, known_total: int, prefix: bool,
+) -> tuple[int, int] | None:
+    """Return the exclusive end and archive size for the requested byte range."""
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", headers.get("content-range", ""), re.I)
+    if not match or headers.get("content-encoding", "identity") != "identity":
         return None
-    match = re.match(r"^bytes\s+(\d+)-\d+/(\d+|\*)$", header_value.strip(), flags=re.IGNORECASE)
-    return int(match.group(1)) if match else None
+    first, last, total = map(int, match.groups())
+    end = min(_pkg._ARCHIVE_FIRST_RANGE_BYTES, total) if prefix else total
+    if first != start or first >= end or last + 1 != end or (known_total and total != known_total):
+        return None
+    return end, total
 
 
 def _download_archive_tail(
@@ -1127,10 +1143,9 @@ def _stream_archive_with_resume(
         split_tail = False
         if first_range:
             req_headers["Range"] = f"bytes=0-{_pkg._ARCHIVE_FIRST_RANGE_BYTES - 1}"
-        if downloaded > 0 and archive_path.is_file():
+        if downloaded > 0 and etag and archive_path.is_file():
             req_headers["Range"] = f"bytes={downloaded}-"
-            if etag:
-                req_headers["If-Range"] = etag
+            req_headers["If-Range"] = etag
 
         try:
             with client.stream(
@@ -1173,37 +1188,33 @@ def _stream_archive_with_resume(
                             return "up_to_date", meta
                         raise H3Error("Unexpected JSON response from delta transfer endpoint.")
 
-                range_start = _parse_content_range_start(response.headers.get("content-range"))
-                if status == 206 and downloaded > 0 and range_start == downloaded:
-                    mode = "ab"
-                    used_range_resume = True
-                    if total_bytes <= 0:
-                        try:
-                            rem = int(response.headers.get("content-length") or 0)
-                            if rem > 0:
-                                total_bytes = downloaded + rem
-                        except ValueError:
-                            pass
+                validator = _archive_validator(response.headers)
+                if status == 206:
+                    extent = _archive_range_extent(response.headers, downloaded, total_bytes, first_range)
+                    if "Range" not in req_headers or extent is None or (downloaded and validator != etag):
+                        downloaded = total_bytes = 0
+                        etag = None
+                        continue
+                    mode = "ab" if downloaded else "wb"
+                    used_range_resume = bool(downloaded)
+                    etag = validator
+                    expected_end, total_bytes = extent
+                    split_tail = expected_end < total_bytes
+                    if split_tail and (not etag or etag != response.headers.get("etag")):
+                        continue
                 else:
                     mode = "wb"
                     downloaded = 0
-                    etag = response.headers.get("etag") or response.headers.get("last-modified")
+                    etag = validator
                     try:
                         total_bytes = int(response.headers.get("content-length") or 0)
                     except ValueError:
                         total_bytes = 0
 
-                if first_range and status == 206:
-                    extent = re.fullmatch(r"bytes 0-(\d+)/(\d+)", response.headers.get("content-range", ""))
-                    if not extent:
-                        continue
-                    end, total_bytes = map(int, extent.groups())
-                    if end != min(_pkg._ARCHIVE_FIRST_RANGE_BYTES, total_bytes) - 1:
-                        continue
-                    if end + 1 < total_bytes:
-                        if not response.headers.get("etag") or response.headers.get("content-encoding", "identity") != "identity":
-                            continue
-                        split_tail = True
+                    if response.headers.get("content-encoding", "identity") != "identity":
+                        # iter_bytes yields decoded bytes, which cannot be used as wire offsets.
+                        etag = None
+                        total_bytes = 0
 
                 last_reported_bytes = downloaded
                 with archive_path.open(mode, buffering=IO_CHUNK_BYTES) as handle:
@@ -1212,6 +1223,10 @@ def _stream_archive_with_resume(
                             cancel_check()
                         if not chunk:
                             continue
+                        if status == 206 and downloaded + len(chunk) > expected_end:
+                            downloaded = total_bytes = 0
+                            etag = None
+                            break
                         handle.write(chunk)
                         downloaded += len(chunk)
                         if on_bytes is not None and (
@@ -1220,6 +1235,8 @@ def _stream_archive_with_resume(
                         ):
                             last_reported_bytes = downloaded
                             on_bytes(downloaded, total_bytes)
+                if status == 206 and not total_bytes:
+                    continue
                 if on_bytes is not None and downloaded > last_reported_bytes:
                     on_bytes(downloaded, total_bytes)
 

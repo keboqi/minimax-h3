@@ -15,7 +15,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, BinaryIO, Callable, Iterable
 
 import gradio as gr
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -58,6 +58,41 @@ from h3_gpu import is_cpu_only
 _EXPORT_CACHE_TTL_SECONDS = 300.0
 _EXPORT_CACHE_MAX_ENTRIES = 8
 _EXPORT_CACHE_MAX_BYTES = 4 << 30
+
+
+async def _receive_upload(request: Request, handle: BinaryIO, limit: int, limit_message: str) -> int:
+    """Overlap receiving the next buffer with writing the previous one."""
+    def write_buffer(buffer: bytearray) -> None:
+        remaining = memoryview(buffer)
+        while remaining:
+            written = handle.write(remaining)
+            if not written:
+                raise OSError("Could not write project upload.")
+            remaining = remaining[written:]
+
+    received = 0
+    buffer = bytearray()
+    pending = None
+    try:
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > limit:
+                raise HTTPException(status_code=413, detail=limit_message)
+            buffer.extend(chunk)
+            if len(buffer) >= IO_CHUNK_BYTES:
+                if pending is not None:
+                    await asyncio.shield(pending)
+                pending = asyncio.create_task(run_in_threadpool(write_buffer, buffer))
+                buffer = bytearray()
+        if pending is not None:
+            await asyncio.shield(pending)
+        if buffer:
+            pending = asyncio.create_task(run_in_threadpool(write_buffer, buffer))
+            await asyncio.shield(pending)
+    finally:
+        if pending is not None and not pending.done():
+            await pending
+    return received
 
 
 @dataclass
@@ -661,42 +696,17 @@ def install_project_transfer_routes(
                 session.updated_at = time.monotonic()
 
             reap_dir: tempfile.TemporaryDirectory | None = None
-            cur_pos = offset
             try:
-                pending_write: asyncio.Task[int] | None = None
-                buffer = bytearray()
                 with session.archive.open("r+b", buffering=0) as handle:
                     handle.seek(offset)
-                    try:
-                        async for chunk in request.stream():
-                            if not chunk:
-                                continue
-                            if cur_pos + len(buffer) + len(chunk) > session.size:
-                                raise HTTPException(status_code=413, detail="Upload part exceeds archive size.")
-                            buffer.extend(chunk)
-                            if len(buffer) >= IO_CHUNK_BYTES:
-                                payload = bytes(buffer)
-                                buffer.clear()
-                                if pending_write is not None:
-                                    await pending_write
-                                cur_pos += len(payload)
-                                pending_write = asyncio.create_task(run_in_threadpool(handle.write, payload))
-                        if pending_write is not None:
-                            await pending_write
-                            pending_write = None
-                        if buffer:
-                            payload = bytes(buffer)
-                            buffer.clear()
-                            cur_pos += len(payload)
-                            await run_in_threadpool(handle.write, payload)
-                    finally:
-                        if pending_write is not None:
-                            await asyncio.gather(pending_write, return_exceptions=True)
+                    written = await _receive_upload(
+                        request, handle, session.size - offset, "Upload part exceeds archive size."
+                    )
 
                 with uploads_lock:
                     session.updated_at = time.monotonic()
-                    session.record_range(offset, cur_pos)
-                return {"written": cur_pos - offset}
+                    session.record_range(offset, offset + written)
+                return {"written": written}
             finally:
                 with uploads_lock:
                     session.active_writers -= 1
@@ -773,31 +783,8 @@ def install_project_transfer_routes(
             try:
                 with tempfile.TemporaryDirectory(prefix="h3-workshop-upload-") as directory:
                     archive = Path(directory) / "project.zip"
-                    size = 0
-                    pending_write: asyncio.Task[int] | None = None
-                    buffer = bytearray()
                     with archive.open("wb", buffering=0) as handle:
-                        try:
-                            async for chunk in request.stream():
-                                size += len(chunk)
-                                if size > max_archive_bytes:
-                                    raise HTTPException(status_code=413, detail="Project archive exceeds 20 GiB.")
-                                buffer.extend(chunk)
-                                if len(buffer) >= IO_CHUNK_BYTES:
-                                    payload = bytes(buffer)
-                                    buffer.clear()
-                                    if pending_write is not None:
-                                        await pending_write
-                                    pending_write = asyncio.create_task(run_in_threadpool(handle.write, payload))
-                            if pending_write is not None:
-                                await pending_write
-                                pending_write = None
-                            if buffer:
-                                await run_in_threadpool(handle.write, bytes(buffer))
-                                buffer.clear()
-                        finally:
-                            if pending_write is not None:
-                                await asyncio.gather(pending_write, return_exceptions=True)
+                        await _receive_upload(request, handle, max_archive_bytes, "Project archive exceeds 20 GiB.")
                     result = await run_in_threadpool(
                         import_project_archive, archive, store=store, runtime=runtime_config(), conflict=conflict,
                         expected_local_digest=expected_local_digest,

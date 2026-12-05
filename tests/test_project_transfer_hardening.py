@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from h3_app.errors import H3Error
 from h3_app.project_transfer import export_project_archive, import_project_archive
 from h3_app.project_transfer import archive as transfer_archive
+from h3_app.project_transfer import remote
 from h3_app.project_transfer.dubbing import _validate_session_files
 from h3_app.provenance import write_snapshot
 from h3_app.remake.project import Projects as RemakeProjects
@@ -24,6 +25,72 @@ from h3_ui import project_transfer as ui_transfer
 from h3_ui.project_transfer import install_project_transfer_routes
 
 from tests.test_project_transfer import _make_workspace, _serve_fastapi
+
+
+@pytest.mark.parametrize("fault", ["changed_etag", "wrong_offset", "wrong_total", "oversized_body"])
+def test_invalid_resume_restarts_with_a_whole_archive(tmp_path, monkeypatch, fault):
+    archive = tmp_path / "source.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("audio", b"a" * 1000)
+    data = archive.read_bytes()
+    split = 200
+    requests = []
+    monkeypatch.setattr(remote._pkg, "_retry_sleep_seconds", lambda *_: 0)
+
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"x" * split
+            raise httpx.ReadError("interrupted")
+
+    def serve(request):
+        requests.append(request.headers.get("range"))
+        if len(requests) == 1:
+            return httpx.Response(200, headers={"etag": '"old"', "content-length": str(len(data))},
+                                  stream=Interrupted())
+        if len(requests) == 2:
+            assert request.headers["if-range"] == '"old"'
+            start = split + int(fault == "wrong_offset")
+            total = len(data) + int(fault == "wrong_total")
+            return httpx.Response(206, headers={
+                "etag": '"new"' if fault == "changed_etag" else '"old"',
+                "content-range": f"bytes {start}-{total - 1}/{total}",
+            }, content=data[start:] + (b"x" if fault == "oversized_body" else b""))
+        return httpx.Response(200, content=data)
+
+    path = tmp_path / "download.zip"
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        remote._download_project_archive(client, "http://source", "soundstage", "demo", path)
+    assert requests[1:] == [f"bytes={split}-", None]
+    assert path.read_bytes() == data
+
+
+def test_large_push_retries_only_one_bounded_part(tmp_path, monkeypatch):
+    monkeypatch.setattr(remote, "IO_CHUNK_BYTES", 64)
+    monkeypatch.setattr(remote._pkg, "_retry_sleep_seconds", lambda *_: 0)
+    data = bytes(range(256)) * 10
+    archive = tmp_path / "project.zip"
+    archive.write_bytes(data)
+    offsets = []
+    received = {}
+
+    def serve(request):
+        if request.url.path.endswith("/init"):
+            return httpx.Response(200, json={"upload_id": "demo"})
+        start = int(request.url.params["offset"])
+        offsets.append(start)
+        if start == 128 and offsets.count(start) == 1:
+            return httpx.Response(503)
+        received[start] = request.read()
+        return httpx.Response(200, json={"written": len(received[start])})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert remote._upload_archive_parts(
+            client, "http://peer/upload", "http://peer", archive, len(data), "demo", lambda _: None,
+        ) == "demo"
+    assert len(offsets) == len(received) + 1
+    assert offsets.count(128) == 2
+    assert max(map(len, received.values())) == 128
+    assert b"".join(received[offset] for offset in sorted(received)) == data
 
 
 def _rewrite_archive_json(archive: Path, name: str, mutate) -> None:
