@@ -506,6 +506,8 @@
       const key = `${state.board.id}:${take.id}:${take.subtitles || ""}:${language}`;
       if (state.subtitleCuesKey === key && !state.subtitleCuesLoading) return;
       state.subtitleCuesKey = key;
+      state.subtitlePreviewCueIdx = 0;
+      state.subtitlePreviewWordIdx = null;
       state.subtitleCuesLoading = true;
       try {
         const qs = language ? `?translation=${encodeURIComponent(language)}` : "";
@@ -688,7 +690,10 @@
         ),
       );
 
-      const cues = Array.isArray(state.subtitleCues) ? state.subtitleCues : [];
+      const cues = cueKey && Array.isArray(state.subtitleCues) && !state.subtitleCuesLoading ? state.subtitleCues : [];
+      const previewIdx = state.subtitlePreviewCueIdx ?? 0;
+      const previewCue = cues[previewIdx];
+      const previewWordIdx = state.subtitlePreviewWordIdx ?? Math.floor((previewCue?.words?.length || 0) / 2);
       const activeSource = sourceBadge(activeTake && !activeTake.missing ? activeTake : null);
       const centerCol = h("div", {className: "sub-studio-col"},
         h("div", {className: "row"},
@@ -747,13 +752,12 @@
                       ...cue.words.slice(0, 24).map((w, wIdx) => h("button", {
                         type: "button",
                         className: "sub-word-chip",
-                        "data-active": idx === 0 && wIdx <= (state.subtitlePreviewWordIdx ?? 2) ? "true" : "false",
+                        "data-active": idx === previewIdx && wIdx <= previewWordIdx ? "true" : "false",
                         title: `Preview karaoke timing at ${Number(w.start).toFixed(2)}s`,
                         onclick: () => {
-                          if (idx === 0) {
-                            state.subtitlePreviewWordIdx = wIdx;
-                            renderInspector();
-                          }
+                          state.subtitlePreviewCueIdx = idx;
+                          state.subtitlePreviewWordIdx = wIdx;
+                          renderInspector();
                         },
                       },
                         h("span", {}, w.text),
@@ -778,7 +782,6 @@
       const layout = state.subtitleLayout || "bilingual";
       const size = Number(state.subtitleSize || 100);
       const exportSummary = `${state.burnSubtitles ? "Burned ASS" : "Soft SRT"} · ${layout} · ${size}%`;
-      const previewCue = cues[0] || null;
       const previewOrig = (previewCue?.text || "Sample dialogue caption line").trim();
       const previewTrans = (previewCue?.translation || `(${language} translation preview)`).trim();
       const previewWords = previewCue?.words?.length

@@ -218,7 +218,7 @@ class DubbingBrowserTests(PageTests):
     def test_timeline_scrolls_to_line_in_board_and_table(self):
         session = self.session([
             {"start": i * 2, "end": i * 2 + 1, "speaker": "speaker1",
-             "source": f"Line {i + 1}", "translation": f"Translation {i + 1}"}
+             "source": f"Line {i + 1}", "translation": f"Translation {i + 1}" if i else ""}
             for i in range(40)
         ])
         with sync_playwright() as playwright:
@@ -233,8 +233,10 @@ class DubbingBrowserTests(PageTests):
                     page.locator('[data-action="table-open"]').click()
                 else:
                     # Timeline navigation must reveal a line hidden by the current filter.
+                    page.locator('[data-action="triage-filter"][data-triage="ready"]').click()
+                    expect(page.locator(".line-list .line-row")).to_have_count(39)
                     page.locator('[data-filter="untranslated"]').click()
-                    expect(page.locator(".line-list .line-row")).to_have_count(0)
+                    expect(page.locator(".line-list .line-row")).to_have_count(1)
                 page.locator('.timeline [data-line="35"]').click()
                 row = page.locator('.lines-table tr[data-row="35"]' if table else '.line-row.selected')
                 expect(row).to_be_in_viewport(ratio=1)

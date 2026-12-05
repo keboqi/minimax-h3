@@ -30,7 +30,7 @@ function filters(app) {
   const same = session.same;
   const list = [["all", "All"], ["attention", "Needs attention"]];
   if (same) list.push(["edited", "Edited"]);
-  else list.push(["untranslated", "Untranslated"]);
+  else list.push(["ready", "Ready"], ["untranslated", "Untranslated"]);
   if (session.board.lines.some((line) => line.flags.includes("failed"))) list.push(["failed", "Failed takes"]);
   if (app.mergeGroups?.length) list.push(["combine", "To combine"]);
   if (session.board.speakers.length > 1) list.push(...session.board.speakers.map((s) => [`speaker:${s.k}`, s.label]));
@@ -39,6 +39,7 @@ function filters(app) {
 
 function visible(app, line, index) {
   const f = app.filter;
+  if (f === "ready") return kindOf(line, app.session.same) === "ready";
   if (f === "attention") return needsAttention(line);
   if (f === "untranslated") return !line.translation;
   if (f === "edited") return line.dub && line.translation && line.edited;
@@ -96,7 +97,7 @@ function legend(app, ready) {
     ].join("");
   }
   return [
-    item("ready", ready, "ready", "all"),
+    item("ready", ready, "ready", app.table ? "" : "ready"),
     r.untranslated ? item("warn", r.untranslated, "untranslated", "untranslated") : "",
     r.long.length ? item("warn", r.long.length, "may be too long", "attention") : "",
     r.issues.length ? item("warn", r.issues.length, "to check", "attention") : "",

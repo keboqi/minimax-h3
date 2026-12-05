@@ -1580,14 +1580,24 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
   page.state.inspectorTab = "timing";
   page.renderInspector();
   assert.equal(findAll(nodes.inspector, (n) => n.className === "timing-meter-bar").length, 1);
+  const importedScene = page.state.board.scenes[1];
+  importedScene.in_use = "external";
+  importedScene.takes = [{id: "external", number: 1, source: "upload", duration: 4, prefix_frames: 24}];
+  importedScene.end_seconds = importedScene.start_seconds + 3;
+  page.renderInspector();
+  assert.equal(findAll(nodes.inspector, (n) => n.textContent === "Net added: +3s").length, 1);
+  assert.equal(findAll(nodes.inspector, (n) => n.textContent === "Overlap: 1s (24f)").length, 1);
 
   // 3. Subtitle Studio live 16:9 caption preview monitor
   page.state.sceneId = "s1";
   page.state.panel = "subtitles";
   page.state.subtitleCuesKey = "b1:t1:/vtt:Chinese";
   page.state.subtitleCues = [{start: 0.4, end: 2.0, text: "Clear the ledge", translation: "跃过边缘", words: [{text: "Clear", start: 0.4}, {text: "ledge", start: 1.2}]}];
+  page.state.subtitleCues.push({start: 3, end: 4, text: "Jump now", words: [{text: "Jump", start: 3}, {text: "now", start: 3.5}]});
   page.renderInspector();
   assert.equal(findAll(nodes.inspector, (n) => n.className === "sub-live-preview").length, 1);
+  findAll(nodes.inspector, (n) => n.className === "sub-word-chip")[2].onclick();
+  assert.equal(findAll(nodes.inspector, (n) => n.className === "sub-live-past")[0].textContent.trim(), "Jump");
 
   // 4. Settings visual disk storage meter
   page.state.panel = "settings";

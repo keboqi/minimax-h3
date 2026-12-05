@@ -630,9 +630,8 @@ export function startWorkspace() {
     }
     $("speak").textContent = result ? "Speak again" : "Speak";
     $("speak").disabled = running || savingVideo || !state.boot.gpu;
-    $("remix").disabled = running || savingVideo || !result || !state.boot.gpu;
+    $("remix").disabled = running || savingVideo || !result;
     $("speak").title = state.boot.gpu ? "" : NO_GPU;
-    $("remix").title = state.boot.gpu ? "" : NO_GPU;
     $("remix").hidden = !result;
     $("interrupt").hidden = !running;
     $("video-interrupt").hidden = !savingVideo;

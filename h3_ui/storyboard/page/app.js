@@ -669,7 +669,7 @@
   const generateSceneButton = (item, id) => state.boot.gpu && button(generateSceneLabel(item),
     () => startGeneration({action: "scene", scene_id: item.id}), "btn primary",
     {disabled: generateSceneDisabled(item), id});
-  const generateWithH3Button = (item) => state.boot.gpu && button("H3 settings",
+  const generateWithH3Button = (item) => state.boot.gpu && button("Generate with H3 settings",
     () => startGeneration({action: "scene_h3_settings", scene_id: item.id}), "btn",
     {disabled: generateSceneDisabled(item), id: "inspector-generate-h3",
       title: "Generate one take using the settings last saved in MiniMax H3"});
@@ -2008,6 +2008,8 @@
     set("prompt-hint", item.hint);
     set("added-seconds", item.added);
     set("seconds-label", `Length: ${item.seconds} s`);
+    const meter = $("timing-meter-summary");
+    if (meter) meter.replaceWith(timingMeterSummary(item));
     const check = $("checklist");
     if (check) check.replaceWith(checklist(item));
     syncInspectorGenerate();
@@ -2178,6 +2180,23 @@
       h("div", {className: "prompt-editor"}, mirror, textarea));
   };
 
+  const timingMeterSummary = (item) => {
+    const activeTake = item.takes.find((take) => take.id === item.in_use);
+    const imported = activeTake?.duration != null && ["upload", "library", "h3_edit"].includes(activeTake.source);
+    const overlapFrames = item.flow ? (imported ? activeTake.prefix_frames : item.overlap) : 0;
+    const overlapSec = overlapFrames / 24;
+    const duration = imported ? activeTake.duration : item.seconds;
+    const width = duration > 0 ? Math.min(100, 100 * overlapSec / duration) : 0;
+    const netSec = Number((item.end_seconds - item.start_seconds).toFixed(1));
+    return h("div", {id: "timing-meter-summary"},
+      h("div", {className: "timing-meter-bar", "aria-hidden": "true"},
+        item.flow ? h("div", {className: "timing-meter-overlap", style: `width:${width}%`}) : null,
+        h("div", {className: "timing-meter-net"})),
+      h("div", {className: "timing-meter-legend mono"},
+        h("span", {}, item.flow ? `Overlap: ${Number(overlapSec.toFixed(1))}s (${overlapFrames}f)` : "Fresh shot · No overlap"),
+        h("span", {}, `Net added: +${netSec}s`)));
+  };
+
   const scenePanel = () => {
     const item = scene();
     if (item.kind === "media") return mediaScenePanel(item);
@@ -2310,29 +2329,19 @@
       ]),
     ];
 
-    const overlapSec = item.flow ? Number(((item.overlap || 39) / 24).toFixed(1)) : 0;
-    const netSec = Math.max(0.5, Number((item.seconds - overlapSec).toFixed(1)));
-    const overlapWidthPct = item.flow ? Math.min(60, Math.round((overlapSec / Math.max(1, item.seconds)) * 100)) : 0;
     const timingTab = [
       h("div", {className: "column"}, [
         h("div", {className: "timing-meter-card"},
           h("div", {className: "timing-meter-head"},
             h("span", {id: "seconds-label", style: "font-weight:700;font-size:13px"}, `Length: ${item.seconds} s`),
             h("span", {className: "mono small", style: "color:var(--accent)", id: "added-seconds"},
-              item.added || `+${netSec}s new footage`)),
+              item.added)),
           h("input", {type: "range", min: low, max: high, step: 1, value: item.seconds, "aria-label": "Scene length in seconds", oninput: (event) => {
             const val = Number(event.target.value);
             edit("seconds", val);
             $("seconds-label").textContent = `Length: ${val} s`;
-            const bar = $("timing-overlap-bar");
-            if (bar && item.flow) bar.style.width = `${Math.min(60, Math.round((overlapSec / Math.max(1, val)) * 100))}%`;
           }}),
-          h("div", {className: "timing-meter-bar", "aria-hidden": "true"},
-            item.flow ? h("div", {className: "timing-meter-overlap", id: "timing-overlap-bar", style: `width:${overlapWidthPct}%`}) : null,
-            h("div", {className: "timing-meter-net"})),
-          h("div", {className: "timing-meter-legend mono"},
-            h("span", {}, item.flow ? `Overlap: ${overlapSec}s (${item.overlap || 39}f)` : "Fresh shot · No overlap"),
-            h("span", {}, `Net added: +${netSec}s`))),
+          timingMeterSummary(item)),
         h("div", {className: "split"},
           h("label", {className: "field"}, "Frames shared with the previous scene",
             h("select", {disabled: !item.flow, onchange: (event) => edit("overlap", Number(event.target.value))},

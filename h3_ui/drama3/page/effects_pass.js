@@ -975,6 +975,10 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     h("div", {class: "style-body pass-body"},
       running ? h("p", {role: "status"}, run.status) : null,
       ...(mode === "edit" && shot ? edit(shot, chatOpen) : batch())));
+    modal.oncancel = (event) => {
+      event.preventDefault();
+      closeDialog();
+    };
     modal.onclose = () => { releasePreview(); closePresetDialog(); };
     modal.querySelector(".style-body").scrollTop = scroll;
   }
