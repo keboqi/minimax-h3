@@ -117,7 +117,7 @@ class GpuProfileTests(unittest.TestCase):
 import json
 from types import SimpleNamespace
 from pathlib import Path
-from h3_app.catalog import DEFAULT_MOSS_IMAGE_PRESET, QWEN_IMAGE21_DEFAULTS, UI_DEFAULTS
+from h3_app.catalog import DEFAULT_MOSS_IMAGE_PRESET, DEFAULT_RECAVSR_OPTION, QWEN_IMAGE21_DEFAULTS, UI_DEFAULTS
 from h3_app.settings import DEFAULT_PRESET, preset_settings
 from h3_app.generation.requests import Flux3Request
 from h3_app.drama3.serving.server import ServerSettings
@@ -133,6 +133,7 @@ print(json.dumps(dict(
     default_preset=DEFAULT_PRESET,
     model_profile=UI_DEFAULTS['model_profile'],
     postprocess=UI_DEFAULTS['postprocess'],
+    recavsr=DEFAULT_RECAVSR_OPTION,
     encoder=UI_DEFAULTS['text_encoder'], offload=UI_DEFAULTS['stage_model_offload'],
     preset=preset_settings('Singularity','Turbo').text_encoder,
     preset_offload=preset_settings('Fast','Turbo').stage_model_offload,
@@ -160,7 +161,8 @@ print(json.dumps(dict(
             encoder = "INT8 ConvRot" if use_int8 else "NVFP4 / AWQ"
             self.assertEqual(data['default_preset'], "Quality" if b300 else "Balanced")
             self.assertEqual(data['model_profile'], "Original" if b300 else "Quality")
-            self.assertEqual(data['postprocess'], "ReCaVSR 4x (BF16)" if b300 else "ReCaVSR 4x")
+            self.assertEqual(data['postprocess'], "None")
+            self.assertEqual(data['recavsr'], "ReCaVSR 4x (BF16)" if b300 else "ReCaVSR 4x")
             self.assertEqual(data['encoder'], "BF16" if b300 else "INT8 ConvRot")
             self.assertEqual(data['preset'], encoder)
             self.assertEqual(data['offload'], offload)

@@ -61,7 +61,7 @@
         {"parameter_name": "easycache_end", "parameter_has_default": true, "parameter_default": 0.85, "type": "type_25"},
         {"parameter_name": "easycache_verbose", "parameter_has_default": true, "parameter_default": false, "type": "type_6"},
         {"parameter_name": "ref_image_size", "parameter_has_default": true, "parameter_default": "match", "type": "type_28"},
-        {"parameter_name": "postprocess", "parameter_has_default": true, "parameter_default": "ReCaVSR 4x", "type": "type_100"},
+        {"parameter_name": "postprocess", "parameter_has_default": true, "parameter_default": "None", "type": "type_100"},
         {"parameter_name": "reuse_unchanged_inputs", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
         {"parameter_name": "latent_upscale", "parameter_has_default": true, "parameter_default": true, "type": "type_6"},
         {"parameter_name": "latent_upscaler_model", "parameter_has_default": true, "parameter_default": "Quality (FP32)", "type": "type_30"},

@@ -820,7 +820,7 @@ UI_DEFAULTS = {
     "latent_upscale_refine_steps": 2,
     "latent_upscale_refine_lora": SAME_REFINEMENT_LORA,
     "latent_upscale_method": H3_LATENT_UPSCALE_STANDARD,
-    "postprocess": DEFAULT_RECAVSR_OPTION,
+    "postprocess": "None",
     "seedvr2_model": DEFAULT_SEEDVR2_MODEL,
     "upscale_force_offload": False,
     "face_refine": False,

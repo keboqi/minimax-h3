@@ -81,12 +81,16 @@ def make_services(**overrides) -> MediaServices:
 
 
 class ReCaVSRTests(unittest.TestCase):
-    def test_h3_default_finishing_uses_recavsr_at_four_times_the_source_size(self):
+    def test_h3_default_postprocess_is_none(self):
+        self.assertEqual(UI_DEFAULTS["postprocess"], "None")
+
+    def test_h3_recavsr_finishing_uses_four_times_the_source_size(self):
         import h3_ui.application as app
+        from h3_app.catalog import RECAVSR_4X
 
         services = make_services(build_upscale_graph=app.build_upscale_graph)
         finishing = SimpleNamespace(
-            face_refine=False, postprocess=UI_DEFAULTS["postprocess"], upscale_resolution="unused",
+            face_refine=False, postprocess=RECAVSR_4X, upscale_resolution="unused",
             upscale_force_offload=False, seedvr2_model="unused", ltx25_model="unused",
         )
         run = finish_video(
