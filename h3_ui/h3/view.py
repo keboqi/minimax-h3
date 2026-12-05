@@ -49,6 +49,10 @@ class H3View:
     image_edit_size: gr.components.Component
     batch_count: gr.components.Component
     cache_mode: gr.components.Component
+    codecopsd: gr.components.Component
+    codecopsd_drop_rate: gr.components.Component
+    codecopsd_pruning: gr.components.Component
+    codecopsd_vlm_drop: gr.components.Component
     draft_resolution: gr.components.Component
     duration: gr.components.Component
     easycache_end: gr.components.Component

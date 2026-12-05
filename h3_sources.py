@@ -35,3 +35,6 @@ VIDEO_DEPTH_REF = "a0db08e63d1ea571601c45cde4aaee0acdd0544d"
 VIDEO_DEPTH_REPO = "https://github.com/yuvraj108c/ComfyUI-Video-Depth-Anything.git"
 DEPTH_PRO2_REF = "aa389cbb0b74341664ed663a0966c859905cd6c0"
 DEPTH_PRO2_REPO = "https://github.com/apple-aiml-research/ml-depth-pro-2.git"
+# CodecOPSD (research/non-commercial code license): standalone ComfyUI pack lives under comfyui/.
+CODECOPSD_REF = "9ab8dc0f4be972d537d9082d0e64f5103f957903"
+CODECOPSD_REPO = "https://github.com/Kiteretsu77/CodecOPSD.git"

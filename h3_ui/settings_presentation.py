@@ -9,6 +9,10 @@ from h3_app.settings import BUILTIN_TURBO, PIKA_FLEX, ResolvedSettings
 
 LABELS = {
     "semantic_bridge": "Semantic Bridge",
+    "codecopsd": "CodecOPSD reference pruning",
+    "codecopsd_pruning": "CodecOPSD pruning mode",
+    "codecopsd_drop_rate": "CodecOPSD video drop rate",
+    "codecopsd_vlm_drop": "CodecOPSD VLM drop",
     "steps": "Base sampling steps",
     "text_encoder": "Text encoder",
     "encoder_small_input": "Qwen small input attention",
@@ -47,6 +51,10 @@ FINE_TUNE_TABS = {
     "sol_exact_mode": "Speed & attention",
     "sol_dense_steps": "Speed & attention",
     "cache_mode": "Speed & attention",
+    "codecopsd": "Speed & attention",
+    "codecopsd_pruning": "Speed & attention",
+    "codecopsd_drop_rate": "Speed & attention",
+    "codecopsd_vlm_drop": "Speed & attention",
     "text_encoder": "Memory & decoding",
     "stage_model_offload": "Memory & decoding",
     "encoder_small_input": "Memory & decoding",
@@ -218,6 +226,17 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     if sampling.attention_mode in {"SLA", "Veda"}:
         technical += detail(f"{sampling.attention_mode} preset", sampling.sla_preset)
     technical += detail("Acceleration", effective.cache_mode)
+    if effective.mode == "Reference media":
+        if effective.codecopsd:
+            pruning_summary = (
+                f"priority {effective.codecopsd_drop_rate}%"
+                if effective.codecopsd_pruning == "priority"
+                else effective.codecopsd_pruning
+            )
+            vlm_summary = "VLM drop on (BF16)" if effective.codecopsd_vlm_drop else "VLM drop off (BF16)"
+            technical += detail("CodecOPSD", f"On · {pruning_summary} · {vlm_summary}")
+        else:
+            technical += detail("CodecOPSD", "Off")
     technical += detail("Video encoder", effective.video_encoder)
     try:
         decoder_label = VideoDecoder.from_flags(

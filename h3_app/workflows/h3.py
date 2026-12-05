@@ -21,6 +21,8 @@ from h3_app.catalog import (
     PIKA_FLEX,
     PIKA_FLEX_SIGMAS,
     FUSED_MODULATION_NODE,
+    H3_CODECOPSD_ENCODE_NODE,
+    H3_CODECOPSD_LORA_NODE,
     H3_COMBINE_AV_LATENT_NODE,
     H3_CONTINUATION_PREFIX_NODE,
     H3_ENCODE_AV_TAIL_NODE,
@@ -229,6 +231,7 @@ def add_model_stack(
     sampling_steps: int = 4,
     sla_preset: str = DEFAULT_SLA_PRESET,
     adapter_lora_name: str | None = None,
+    use_codecopsd: bool = False,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
     from h3_gpu import uses_pytorch_attention, validate_attention_mode
 
@@ -240,6 +243,14 @@ def add_model_stack(
         raise H3Error(str(exc)) from exc
     if use_veda and (use_sla or use_sol or use_sage):
         raise H3Error("Veda must be selected as the only attention override.")
+    if use_codecopsd and use_sol:
+        raise H3Error(
+            "CodecOPSD bypasses Sol-Attn's attn.forward hook; use SLA, Veda, Sage 2, Kitchen, or PyTorch."
+        )
+    if use_codecopsd and str(cache_mode).strip().lower() in {"firstblockcache", "spectrum", "easycache"}:
+        raise H3Error(
+            "Sampling cache acceleration is incompatible with CodecOPSD reference pruning."
+        )
     unet = graph.add("UNETLoader", unet_name=model_name, weight_dtype="default")
     model_ref = Graph.out(unet)
 
@@ -392,6 +403,24 @@ def add_model_stack(
             min_tokens=AUTO_SOL_TOKEN_THRESHOLD,
         )
         model_ref = Graph.out(chunked)
+
+    # Apply CodecOPSD after attention overrides (SLA/Veda/Sage) so DropWrapper runs
+    # outermost in DIFFUSION_MODEL and supplies the pruned PackedLayout to them, while
+    # leaving optimized_attention_override intact (sage_attention=False).
+    if use_codecopsd:
+        if H3_CODECOPSD_LORA_NODE not in available_nodes:
+            raise H3Error(
+                "CodecOPSD was requested, but CodecOPSDLoRA is not loaded. "
+                "Re-run setup_h3.py and restart ComfyUI."
+            )
+        codecopsd = graph.add(
+            H3_CODECOPSD_LORA_NODE,
+            model=model_ref,
+            lora_name=MODEL_SPECS["codecopsd_ref2va_lora"].local_name,
+            strength=1.0,
+            sage_attention=False,
+        )
+        model_ref = Graph.out(codecopsd)
 
     # Keep Spectrum after LoRA, Sol-Attn, and feed-forward patches so actual
     # anchor evaluations observe the final H3 model path. The selected radio
@@ -1063,6 +1092,11 @@ class H3GraphOptions:
     # FL2VA only: Ref2VA never applies the bridge.
     semantic_bridge: bool = False
     semantic_bridge_alpha: float = 0.10
+    # Ref2VA only: reference-token codec pruning + reference-row LoRA.
+    codecopsd: bool = False
+    codecopsd_pruning: str = "default"
+    codecopsd_drop_rate: int = 66
+    codecopsd_vlm_drop: bool = True
     # Storyboard: output-relative latents of the previous take (full resolution,
     # and stage one when latent upscale is on), and where this take saves its own.
     continuation_source: str | None = None
@@ -1076,6 +1110,9 @@ class H3GraphOptions:
 
 
 FL2VA_ONLY_OPTIONS = frozenset({"semantic_bridge", "semantic_bridge_alpha"})
+REF2VA_ONLY_OPTIONS = frozenset({
+    "codecopsd", "codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop",
+})
 
 
 def _options_signature(mode_parameters, *, exclude=frozenset()):
@@ -1096,6 +1133,7 @@ def _options_signature(mode_parameters, *, exclude=frozenset()):
 
 def _add_options_model_stack(
     graph: Graph, options: H3GraphOptions, veda_key: str, *, adapter_lora_name: str | None = None,
+    use_codecopsd: bool = False,
 ):
     o = options
     return add_model_stack(
@@ -1137,6 +1175,7 @@ def _add_options_model_stack(
         veda_predictor=MODEL_SPECS[veda_key].local_name,
         sla_preset=o.sla_preset,
         adapter_lora_name=adapter_lora_name,
+        use_codecopsd=use_codecopsd,
     )
 
 
@@ -1152,6 +1191,7 @@ def _build_h3_graph(
     semantic_bridge: bool,
     output_stamp: str,
     output_nonce: str,
+    use_codecopsd: bool = False,
 ) -> dict[str, Any]:
     """The graph both H3 tasks share around their conditioning node.
 
@@ -1161,7 +1201,9 @@ def _build_h3_graph(
     """
     o = options
     graph = Graph()
-    model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(graph, o, veda_key)
+    model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(
+        graph, o, veda_key, use_codecopsd=use_codecopsd,
+    )
     conditioning_vae_ref = h3_conditioning_video_vae(
         graph,
         o.models,
@@ -1374,6 +1416,9 @@ def build_fl2va_graph(
     **settings: Any,
 ) -> dict[str, Any]:
     """Text, first/last-frame and FL2VA voice-reference generation. ``settings`` are :class:`H3GraphOptions`."""
+    unexpected = REF2VA_ONLY_OPTIONS & set(settings)
+    if unexpected:
+        raise TypeError(f"build_fl2va_graph() got unexpected keyword arguments: {', '.join(sorted(unexpected))}")
     options = H3GraphOptions(**settings)
 
     def add_conditioning(graph, inputs, audio_vae_ref):
@@ -1436,7 +1481,7 @@ build_fl2va_graph.__signature__ = _options_signature([
     inspect.Parameter("last_image", inspect.Parameter.KEYWORD_ONLY, annotation=str | None),
     inspect.Parameter("voice_reference_audios", inspect.Parameter.KEYWORD_ONLY, default=None,
                       annotation=list[str] | None),
-])
+], exclude=REF2VA_ONLY_OPTIONS)
 
 
 def build_ref2va_graph(
@@ -1455,10 +1500,27 @@ def build_ref2va_graph(
     if unexpected:
         raise TypeError(f"build_ref2va_graph() got unexpected keyword arguments: {', '.join(sorted(unexpected))}")
     options = H3GraphOptions(**settings)
+    use_codecopsd = bool(options.codecopsd and (reference_images or reference_videos))
 
     def add_conditioning(graph, inputs, audio_vae_ref):
-        inputs.update(audio_vae=audio_vae_ref, ref_image_size=ref_image_size)
         conditioning_media: list[tuple[str, str]] = []
+        if use_codecopsd:
+            if H3_CODECOPSD_ENCODE_NODE not in options.available_nodes:
+                raise H3Error(
+                    "CodecOPSD was requested, but CodecOPSDRef2VAEncode is not loaded. "
+                    "Re-run setup_h3.py and restart ComfyUI."
+                )
+            inputs.update(
+                audio_vae=audio_vae_ref,
+                codec_pruning=str(options.codecopsd_pruning),
+                drop_rate=int(options.codecopsd_drop_rate),
+                vlm_drop=bool(options.codecopsd_vlm_drop),
+                picture_size="Adjusted (CodecOPSD)",
+                video_size="Adjusted (CodecOPSD)",
+                vlm_precision="bf16",
+            )
+        else:
+            inputs.update(audio_vae=audio_vae_ref, ref_image_size=ref_image_size)
         for index, path in enumerate(reference_images[:MAX_REFERENCE_IMAGES]):
             conditioning_media.append((f"reference_image_{index}", path))
             inputs[f"ref_images.ref_image_{index}"] = Graph.out(graph.add("LoadImage", image=path))
@@ -1466,12 +1528,16 @@ def build_ref2va_graph(
             conditioning_media.append((f"reference_video_{index}", path))
             loaded = graph.add("LoadVideo", file=path)
             components = graph.add("GetVideoComponents", video=Graph.out(loaded))
-            inputs[f"ref_videos.ref_video_{index}"] = Graph.out(components, 0)
+            # Pass LoadVideo directly into CodecOPSD so it decodes via imageio-ffmpeg
+            # bit-exact with training and reuses its decoded-frame cache across prompt edits.
+            inputs[f"ref_videos.ref_video_{index}"] = (
+                Graph.out(loaded) if use_codecopsd else Graph.out(components, 0)
+            )
             inputs[f"ref_video_audios.ref_video_audio_{index}"] = Graph.out(components, 1)
         for index, path in enumerate(reference_audios[:MAX_REFERENCE_AUDIOS]):
             conditioning_media.append((f"reference_audio_{index}", path))
             inputs[f"ref_audios.ref_audio_{index}"] = Graph.out(graph.add("LoadAudio", audio=path))
-        return "MiniMaxH3ReferenceToVideo", conditioning_media
+        return (H3_CODECOPSD_ENCODE_NODE if use_codecopsd else "MiniMaxH3ReferenceToVideo"), conditioning_media
 
     return _build_h3_graph(
         "ref2va", prompt, options,
@@ -1482,10 +1548,21 @@ def build_ref2va_graph(
             **({"video_encoder": options.video_encoder} if options.video_encoder != "Original" else {}),
             "ref_image_size": ref_image_size,
             "encoder_small_input": options.encoder_small_input,
+            **(
+                {
+                    "codecopsd": True,
+                    "codecopsd_pruning": str(options.codecopsd_pruning),
+                    "codecopsd_drop_rate": int(options.codecopsd_drop_rate),
+                    "codecopsd_vlm_drop": bool(options.codecopsd_vlm_drop),
+                }
+                if use_codecopsd
+                else {}
+            ),
         },
         semantic_bridge=False,
         output_stamp=output_stamp,
         output_nonce=output_nonce,
+        use_codecopsd=use_codecopsd,
     )
 
 
@@ -1629,6 +1706,7 @@ def required_nodes_for(
     stage_model_offload: bool = False,
     smart_stage_offload: bool = False,
     text_encoder_name: str = "",
+    use_codecopsd: bool = False,
 ) -> set[str]:
     result_format = normalize_result_format(result_format)
     common = {
@@ -1662,12 +1740,14 @@ def required_nodes_for(
         }
     if mode == "Reference media":
         common |= {
-            "MiniMaxH3ReferenceToVideo",
+            H3_CODECOPSD_ENCODE_NODE if use_codecopsd else "MiniMaxH3ReferenceToVideo",
             "LoadImage",
             "LoadVideo",
             "GetVideoComponents",
             "LoadAudio",
         }
+        if use_codecopsd:
+            common.add(H3_CODECOPSD_LORA_NODE)
     else:
         common |= {"MiniMaxH3ImageToVideo", "LoadImage"}
     if use_turbo:

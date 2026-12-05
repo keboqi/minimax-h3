@@ -442,6 +442,16 @@ def ensure_h3_semantic_bridge(*, runtime: RuntimeConfig) -> None:
     )
 
 
+def ensure_h3_codecopsd(*, runtime: RuntimeConfig) -> None:
+    """Fetch the CodecOPSD Ref2VA condition LoRA on first Ref2VA use."""
+    key = "codecopsd_ref2va_lora"
+    ensure_models(
+        (key,), runtime=runtime, log_prefix="[h3-codecopsd-on-demand]",
+        files=spec_files((key,)), verify_always=True,
+        failure="CodecOPSD Ref2VA LoRA download did not produce a valid model file.",
+    )
+
+
 def ensure_h3_latent_upscaler_model(
     model_choice: str, *, runtime: RuntimeConfig
 ) -> bool:

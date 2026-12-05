@@ -99,6 +99,10 @@ class EnsureH3SemanticBridge(Protocol):
     def __call__(self) -> None: ...
 
 
+class EnsureH3CodecOpsd(Protocol):
+    def __call__(self) -> None: ...
+
+
 class EnsureH3VedaPredictor(Protocol):
     def __call__(self, mode: str) -> None: ...
 
@@ -300,6 +304,7 @@ class ModelsServices:
     unload_prompt_rewriter: UnloadPromptRewriter
     ensure_model_keys: Callable[[tuple[str, ...]], bool]
     ensure_h3_regenerate_models: Callable[[ModelConfig, str], bool]
+    ensure_h3_codecopsd: EnsureH3CodecOpsd | None = None
 
 
 @dataclass(frozen=True)

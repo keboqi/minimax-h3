@@ -179,6 +179,10 @@ class H3SamplingInputs:
     semantic_bridge: bool
     semantic_bridge_alpha: float
     encoder_small_input: bool = False
+    codecopsd: bool = True
+    codecopsd_pruning: str = "default"
+    codecopsd_drop_rate: int = 66
+    codecopsd_vlm_drop: bool = True
 
 
 @dataclass

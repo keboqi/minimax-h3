@@ -1,7 +1,13 @@
 """Stable positional API boundary; internal callers use named request values."""
 
 from dataclasses import dataclass, replace
-from h3_app.catalog import H3_EDIT_SIZE_MATCH
+from h3_app.catalog import (
+    DEFAULT_CODECOPSD,
+    DEFAULT_CODECOPSD_DROP_RATE,
+    DEFAULT_CODECOPSD_PRUNING,
+    DEFAULT_CODECOPSD_VLM_DROP,
+    H3_EDIT_SIZE_MATCH,
+)
 from typing import Any
 
 GENERATION_FIELDS = (
@@ -85,6 +91,10 @@ GENERATION_FIELDS = (
     "image_edit_size",
     "face_refine",
     "face_refine_strength",
+    "codecopsd",
+    "codecopsd_pruning",
+    "codecopsd_drop_rate",
+    "codecopsd_vlm_drop",
 )
 GENERATION_COMPONENTS = (
     "mode",
@@ -167,6 +177,10 @@ GENERATION_COMPONENTS = (
     "image_edit_size",
     "face_refine",
     "face_refine_strength",
+    "codecopsd",
+    "codecopsd_pruning",
+    "codecopsd_drop_rate",
+    "codecopsd_vlm_drop",
 )
 
 
@@ -197,6 +211,14 @@ class GenerationArguments:
             args = (*args, H3_EDIT_SIZE_MATCH)
         if len(args) == GENERATION_FIELDS.index("face_refine"):
             args = (*args, False, 0.4)
+        if len(args) == GENERATION_FIELDS.index("codecopsd"):
+            args = (
+                *args,
+                DEFAULT_CODECOPSD,
+                DEFAULT_CODECOPSD_PRUNING,
+                DEFAULT_CODECOPSD_DROP_RATE,
+                DEFAULT_CODECOPSD_VLM_DROP,
+            )
         if len(args) != len(GENERATION_FIELDS):
             raise ValueError(
                 f"Expected {len(GENERATION_FIELDS)} generation inputs, received {len(args)}."

@@ -76,7 +76,7 @@ SETTING_FIELDS = (*(name for name in GENERATION_FIELDS if name not in MEDIA_FIEL
                   "preset", "batch_count")
 INTEGER_FIELDS = frozenset({"width", "height", "steps", "seed", "sol_dense_steps", "sol_sink_tokens",
                             "fbcache_max_hits", "latent_upscale_refine_steps", "batch_count", "image_frames",
-                            "local_prompt_max_tokens", "local_prompt_seed"})
+                            "local_prompt_max_tokens", "local_prompt_seed", "codecopsd_drop_rate"})
 DECODER_FLAGS = ("use_int8_vae", "use_lynnreal_vae", "use_trt_vae", "lightvae_decoder", "use_sol_vae")
 FBCACHE_VALUES = ("fbcache_threshold", "fbcache_start", "fbcache_end", "fbcache_max_hits")
 # ``upscale_selected_input_images`` answers with these eleven pictures, then the files and a status.
@@ -412,6 +412,8 @@ class H3PageState(OwnerPageState):
                 locked["stage_model_offload"] = True
             if "semantic_bridge" in plan.inactive:
                 locked["semantic_bridge"] = False
+            if "codecopsd" in plan.inactive and plan.effective.mode == "Reference media":
+                locked["codecopsd"] = False
         references = [name for name in REFERENCE_SLOTS if state["media"].get(name)]
         ready = generation_readiness(values["mode"], state["prompt"], state["media"].get("first_image"),
                                      state["media"].get("last_image"), references)
@@ -577,6 +579,7 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 "sol_thresh_type": ["diag", "exact"],
                 "sol_exact_mode": ["off", "exact_kv", "exact_kv_and_rows"],
                 "cache_mode": ["Spectrum", "FirstBlockCache", "EasyCache", "Off"],
+                "codecopsd_pruning": list(catalog.CODECOPSD_PRUNING_CHOICES),
                 "fbcache_preset": ["Safe", "Fast", "Aggressive", "Custom"],
                 "text_encoder": list(H3_TEXT_ENCODER_CHOICES),
                 "video_encoder": ["Original", "LightVAE Lite"],
@@ -601,7 +604,8 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                             "large": list(catalog.LARGE_RESOLUTIONS)},
             "input_presets": {name: size for name, size in catalog.INPUT_IMAGE_FRAME_PRESETS.items()},
             "limits": {"batch": [catalog.MIN_VIDEO_BATCH_COUNT, catalog.MAX_VIDEO_BATCH_COUNT],
-                       "face_refine_strength": list(catalog.FACE_REFINE_STRENGTH_RANGE)},
+                       "face_refine_strength": list(catalog.FACE_REFINE_STRENGTH_RANGE),
+                       "codecopsd_drop_rate": list(catalog.CODECOPSD_DROP_RATE_RANGE)},
             "postprocess_kinds": {"ai": sorted(catalog.AI_POSTPROCESS_OPTIONS), "seedvr2": catalog.SEEDVR2_UPSCALE,
                                   "fixed_scale": list(catalog.RECAVSR_OPTIONS),
                                   "ltx": [catalog.LTX25_UPSCALE, catalog.LTX25_TILED_UPSCALE],

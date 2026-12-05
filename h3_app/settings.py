@@ -181,6 +181,10 @@ class GenerationRequest:
     lightvae_decoder: str = "none"
     semantic_bridge: bool = True
     semantic_bridge_alpha: float = 0.10
+    codecopsd: bool = True
+    codecopsd_pruning: str = "default"
+    codecopsd_drop_rate: int = 66
+    codecopsd_vlm_drop: bool = True
     fl2va_audio_1: Any = None
     fl2va_audio_2: Any = None
     fl2va_audio_3: Any = None
@@ -519,6 +523,63 @@ def resolve_settings(
         issues.append(
             "Semantic Bridge strength must be a finite number between 0 and 1."
         )
+    from .catalog import CODECOPSD_DROP_RATE_RANGE, CODECOPSD_PRUNING_CHOICES
+
+    codecopsd = bool(request.codecopsd)
+    codecopsd_pruning = str(request.codecopsd_pruning).strip().lower()
+    codecopsd_drop_rate = request.codecopsd_drop_rate
+    codecopsd_vlm_drop = bool(request.codecopsd_vlm_drop)
+    if request.mode != "Reference media" or fmt == "Image":
+        codecopsd = False
+        inactive.update({"codecopsd", "codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop"})
+    elif codecopsd and str(sampling.text_encoder).startswith("Qwen3.5 9B"):
+        codecopsd = adjusted(
+            "codecopsd",
+            codecopsd,
+            False,
+            "CodecOPSD requires a 32B Qwen3-VL text encoder; disabled for Qwen3.5 9B.",
+        )
+        inactive.update({"codecopsd", "codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop"})
+    elif not codecopsd:
+        inactive.update({"codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop"})
+    else:
+        if codecopsd_pruning not in CODECOPSD_PRUNING_CHOICES:
+            issues.append(
+                "CodecOPSD pruning mode must be one of: " + ", ".join(CODECOPSD_PRUNING_CHOICES) + "."
+            )
+        if codecopsd_pruning != "priority":
+            inactive.add("codecopsd_drop_rate")
+        else:
+            low, high = CODECOPSD_DROP_RATE_RANGE
+            valid_rate = (
+                not isinstance(codecopsd_drop_rate, bool)
+                and isinstance(codecopsd_drop_rate, (int, float))
+                and math.isfinite(codecopsd_drop_rate)
+                and low <= float(codecopsd_drop_rate) <= high
+            )
+            if not valid_rate:
+                issues.append(f"CodecOPSD drop rate must be a number between {low} and {high}%.")
+            else:
+                codecopsd_drop_rate = int(round(float(codecopsd_drop_rate)))
+        if sampling.attention_mode == "Sol-Attn":
+            sampling = replace(
+                sampling,
+                attention_mode=adjusted(
+                    "attention_mode",
+                    sampling.attention_mode,
+                    "SLA",
+                    "Sol-Attn patches attn.forward, which CodecOPSD bypasses; using SLA.",
+                ),
+            )
+            inactive.update({"sol_tau", "sol_thresh_type", "sol_exact_mode", "sol_dense_steps"})
+            inactive.discard("sla_preset")
+        if cache != "Off":
+            cache = adjusted(
+                "cache_mode",
+                cache,
+                "Off",
+                "Sampling cache acceleration is disabled while CodecOPSD reference pruning is enabled.",
+            )
     try:
         decoders = resolve_decoders(
             fmt,
@@ -543,6 +604,10 @@ def resolve_settings(
         generation_mode=generation_mode,
         cache_mode=cache,
         semantic_bridge=bridge,
+        codecopsd=codecopsd,
+        codecopsd_pruning=codecopsd_pruning if codecopsd_pruning in CODECOPSD_PRUNING_CHOICES else request.codecopsd_pruning,
+        codecopsd_drop_rate=codecopsd_drop_rate if isinstance(codecopsd_drop_rate, int) and not isinstance(codecopsd_drop_rate, bool) else request.codecopsd_drop_rate,
+        codecopsd_vlm_drop=codecopsd_vlm_drop,
         lightvae_decoder=request.lightvae_decoder if decoders and decoders.video_decoder != "none" else "none",
         use_trt_vae=decoders.use_trt_vae if decoders else request.use_trt_vae,
         use_int8_vae=decoders.use_int8_vae if decoders else request.use_int8_vae,

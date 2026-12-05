@@ -504,6 +504,14 @@ H3_STAGE_OFFLOAD_NODE = "H3StageModelOffload"
 
 
 H3_SEMANTIC_BRIDGE_NODE = "H3SemanticBridge"
+H3_CODECOPSD_ENCODE_NODE = "CodecOPSDRef2VAEncode"
+H3_CODECOPSD_LORA_NODE = "CodecOPSDLoRA"
+CODECOPSD_PRUNING_CHOICES = ("default", "priority", "threshold")
+CODECOPSD_DROP_RATE_RANGE = (5, 95)
+DEFAULT_CODECOPSD = True
+DEFAULT_CODECOPSD_PRUNING = "default"
+DEFAULT_CODECOPSD_DROP_RATE = 66
+DEFAULT_CODECOPSD_VLM_DROP = True
 
 
 H3_CONDITIONING_CACHE_NODE = "H3ConditioningCache"
@@ -787,6 +795,10 @@ UI_DEFAULTS = {
     "encoder_small_input": _DEFAULT_SAMPLING.encoder_small_input,
     "semantic_bridge": True,
     "semantic_bridge_alpha": 0.10,
+    "codecopsd": DEFAULT_CODECOPSD,
+    "codecopsd_pruning": DEFAULT_CODECOPSD_PRUNING,
+    "codecopsd_drop_rate": DEFAULT_CODECOPSD_DROP_RATE,
+    "codecopsd_vlm_drop": DEFAULT_CODECOPSD_VLM_DROP,
     "reuse_unchanged_inputs": True,
     **preset_vae_settings(DEFAULT_PRESET),
     "generation_mode": "Turbo",

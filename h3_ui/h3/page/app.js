@@ -112,6 +112,11 @@
     [3, "easycache_start", "Start percent", "num", {when: is("cache_mode", "EasyCache"), range: "0 – 0.9"}],
     [3, "easycache_end", "End percent", "num", {when: is("cache_mode", "EasyCache"), range: "0.1 – 1.0"}],
     [3, "easycache_verbose", "Log EasyCache decisions", "bool", {when: is("cache_mode", "EasyCache"), hint: "Logs skipped-step counts and estimated speedup in ComfyUI."}],
+    [3, null, "Reference token pruning (CodecOPSD)", "head", {when: is("mode", "Reference media")}],
+    [3, "codecopsd", "CodecOPSD reference pruning", "bool", {when: is("mode", "Reference media"), hint: "Prunes ~66–70% of redundant reference tokens with a video codec and applies the rank-128 reference-row LoRA (~2.6 GB, downloaded on first use). Reference media with a 32B text encoder only."}],
+    [3, "codecopsd_pruning", "CodecOPSD pruning mode", "choice", {when: () => v("mode") === "Reference media" && v("codecopsd") && !("codecopsd" in app.s.locked), hint: "default drops 66% at 480p (70% at 768p) or more where redundant. priority drops the exact drop rate below. threshold uses only codec thresholds."}],
+    [3, "codecopsd_drop_rate", "CodecOPSD video drop rate (%)", "num", {range: "5 – 95", when: () => v("mode") === "Reference media" && v("codecopsd") && !("codecopsd" in app.s.locked) && v("codecopsd_pruning") === "priority", hint: "Exact percentage of reference video tokens dropped in priority mode."}],
+    [3, "codecopsd_vlm_drop", "Prune VLM reference tokens", "bool", {when: () => v("mode") === "Reference media" && v("codecopsd") && !("codecopsd" in app.s.locked), hint: "Let Qwen3-VL 32B read only kept reference tokens (as trained) in BF16."}],
 
     [4, "text_encoder", "Text encoder", "choice", {hint: "32B BF16 is 51.5 GB. Qwen3.5 9B encodes text and static images. Its encoder and H3 adapters download on first use."}],
     [4, "stage_model_offload", "Offload models between H3 stages", "bool", {hint: "Unload resident models between text encoding, diffusion, latent upscaling, and VAE decoding. Required by the BF16 encoder."}],

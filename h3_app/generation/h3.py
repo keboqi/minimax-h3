@@ -265,6 +265,30 @@ def generate(
             semantic_bridge_magnitude_match=(
                 "per_token" if request.sampling.semantic_bridge else None
             ),
+            codecopsd=prepared.effective_codecopsd,
+            codecopsd_pruning=(
+                request.sampling.codecopsd_pruning if prepared.effective_codecopsd else None
+            ),
+            codecopsd_drop_rate=(
+                int(request.sampling.codecopsd_drop_rate)
+                if prepared.effective_codecopsd and request.sampling.codecopsd_pruning == "priority"
+                else None
+            ),
+            codecopsd_vlm_drop=(
+                bool(request.sampling.codecopsd_vlm_drop) if prepared.effective_codecopsd else None
+            ),
+            codecopsd_lora=(
+                MODEL_SPECS["codecopsd_ref2va_lora"].local_name if prepared.effective_codecopsd else None
+            ),
+            codecopsd_repo_id=(
+                MODEL_SPECS["codecopsd_ref2va_lora"].repo_id if prepared.effective_codecopsd else None
+            ),
+            codecopsd_revision=(
+                MODEL_SPECS["codecopsd_ref2va_lora"].revision if prepared.effective_codecopsd else None
+            ),
+            codecopsd_sha256=(
+                MODEL_SPECS["codecopsd_ref2va_lora"].expected_sha256 if prepared.effective_codecopsd else None
+            ),
             sampled_frames=prepared.generation_frames,
             use_trt_vae=request.output.use_trt_vae,
             use_int8_vae=request.output.use_int8_vae,

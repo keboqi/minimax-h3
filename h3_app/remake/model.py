@@ -168,6 +168,7 @@ def request_overrides(*, prompt: str, first_picture: str, width: int, height: in
         "scheduler": "simple",
         "semantic_bridge": False,
         "semantic_bridge_alpha": 0.0,
+        "codecopsd": False,
         "latent_upscale": bool(latent_upscale),
         "latent_upscale_refine_lora": "Same as generation",
         "fl2va_audio_1": None,

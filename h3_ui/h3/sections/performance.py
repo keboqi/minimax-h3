@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from h3_app.catalog import CODECOPSD_DROP_RATE_RANGE, CODECOPSD_PRUNING_CHOICES
 from h3_gpu import attention_choices, uses_pytorch_attention
 
 from dataclasses import dataclass
@@ -17,6 +18,10 @@ if TYPE_CHECKING:
 class PerformanceSection:
     attention_mode: gr.components.Component
     cache_mode: gr.components.Component
+    codecopsd: gr.components.Component
+    codecopsd_drop_rate: gr.components.Component
+    codecopsd_pruning: gr.components.Component
+    codecopsd_vlm_drop: gr.components.Component
     easycache_end: gr.components.Component
     easycache_settings: gr.components.Component
     easycache_start: gr.components.Component
@@ -266,10 +271,52 @@ def build_performance_section(
                     label="Log EasyCache decisions",
                     info="Logs skipped-step counts and estimated speedup in ComfyUI.",
                 )
+        with gr.Column():
+            gr.Markdown("**Reference token pruning (CodecOPSD)**")
+            codecopsd_active = defaults["mode"] == "Reference media" and bool(defaults["codecopsd"])
+            codecopsd = gr.Checkbox(
+                value=defaults["codecopsd"],
+                interactive=defaults["mode"] == "Reference media",
+                label="CodecOPSD reference pruning",
+                info=(
+                    "Prunes ~66–70% of redundant reference tokens with a video codec and applies "
+                    "the rank-128 reference-row LoRA (~2.6 GB, downloaded on first use). "
+                    "Reference media with a 32B text encoder only."
+                ),
+            )
+            codecopsd_pruning = gr.Radio(
+                list(CODECOPSD_PRUNING_CHOICES),
+                value=defaults["codecopsd_pruning"],
+                visible=codecopsd_active,
+                label="CodecOPSD pruning mode",
+                info=(
+                    "default drops 66% of each video at 480p (70% at 768p) or more where the codec finds redundancy. "
+                    "priority drops the exact drop rate below. threshold uses only the codec thresholds."
+                ),
+            )
+            codecopsd_drop_rate = gr.Slider(
+                CODECOPSD_DROP_RATE_RANGE[0],
+                CODECOPSD_DROP_RATE_RANGE[1],
+                step=1,
+                value=defaults["codecopsd_drop_rate"],
+                visible=codecopsd_active and defaults["codecopsd_pruning"] == "priority",
+                label="CodecOPSD video drop rate (%)",
+                info="Exact percentage of reference video tokens dropped when pruning mode is priority.",
+            )
+            codecopsd_vlm_drop = gr.Checkbox(
+                value=defaults["codecopsd_vlm_drop"],
+                visible=codecopsd_active,
+                label="Prune VLM reference tokens",
+                info="Let Qwen3-VL 32B read only the kept reference tokens (as trained) in BF16.",
+            )
 
     return PerformanceSection(
         attention_mode=attention_mode,
         cache_mode=cache_mode,
+        codecopsd=codecopsd,
+        codecopsd_drop_rate=codecopsd_drop_rate,
+        codecopsd_pruning=codecopsd_pruning,
+        codecopsd_vlm_drop=codecopsd_vlm_drop,
         easycache_end=easycache_end,
         easycache_settings=easycache_settings,
         easycache_start=easycache_start,

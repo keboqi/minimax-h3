@@ -83,6 +83,8 @@ AVAILABLE_NODES = {
     "MiniMaxH3ImageToVideo",
     "MiniMaxH3MemoryEfficientSolAttentionPatch",
     "MiniMaxH3ReferenceToVideo",
+    "CodecOPSDRef2VAEncode",
+    "CodecOPSDLoRA",
     "MiniMaxH3SigmaShift",
     "MiniMaxH3TurboLoRA",
     "MiniMaxH3TurboSampler",

@@ -49,6 +49,8 @@ NEMOTRON_IMAGE_REPO = "PedroMarinhoDev/Nemotron-Labs-Image-ComfyUI"
 NEMOTRON_IMAGE_REVISION = "125b2ec3c90ea443664f42d0c9ce49965059e886"
 DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
+CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
+CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
 
 HF_METADATA_WORKERS = 2
 HF_DOWNLOAD_WORKERS = 6
@@ -553,6 +555,14 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "MiniMaxH3_SemanticBridge_v1.safetensors",
         "Semantic Bridge v1 · experimental FL2VA conditioning",
         expected_sha256="ac0dc8ac05f545ebdee12e2fcebe4515b049f9cfd9558eb4887a9bf3fd6d562e",
+    ),
+    "codecopsd_ref2va_lora": ModelSpec(
+        CODECOPSD_REF2VA_REPO,
+        "loras",
+        "codecopsd_minimax_h3_ref2va.safetensors",
+        "CodecOPSD Ref2VA · reference-row token pruning LoRA (rank 128)",
+        expected_sha256="6836d3496613f806e2c3bd69b81e267c9f8741a0bb9ef24ad1ea3692ed1b79c8",
+        revision=CODECOPSD_REF2VA_REVISION,
     ),
     "speed_fl2va": ModelSpec(
         MODEL_REPO,
@@ -1555,6 +1565,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     "veda_t2va",
     "veda_r2va",
     "semantic_bridge_v1",
+    "codecopsd_ref2va_lora",
     *QWEN35_H3_ADAPTER_KEYS,
     *H3_OPTIONAL_TEXT_ENCODER_KEYS,
     "video_vae_int8",

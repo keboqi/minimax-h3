@@ -10,6 +10,8 @@ from h3_app.catalog import (
     CORE_LORA_LOADER_NODE,
     CORE_SAMPLER_NODE,
     FUSED_MODULATION_NODE,
+    H3_CODECOPSD_ENCODE_NODE,
+    H3_CODECOPSD_LORA_NODE,
     H3_COMBINE_AV_LATENT_NODE,
     H3_LATENT_UPSCALER_NODE,
     H3_LATENT_UPSCALER_LOADER_NODE,
@@ -121,6 +123,8 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         return "Configuring Qwen attention and cache"
     if name == "MiniMaxH3AudioConditioningT8":
         return "Preparing prompt, keyframe and voice conditioning"
+    if name == H3_CODECOPSD_ENCODE_NODE:
+        return "Encoding prompt and pruning reference tokens"
     if "ImageToVideo" in name or "ReferenceToVideo" in name:
         return "Encoding prompt and conditioning"
     if name in {
@@ -128,6 +132,7 @@ def node_stage(class_type: str, workflow_classes: set[str] | None = None) -> str
         SAGE_ATTENTION_NODE,
         FUSED_MODULATION_NODE,
         CHUNK_FEED_FORWARD_NODE,
+        H3_CODECOPSD_LORA_NODE,
         "SpectrumApplyMiniMaxH3",
         "H3FirstBlockCache",
         "EasyCache",

@@ -54,6 +54,8 @@ from h3_sources import (
     VIDEO_DEPTH_REPO,
     DEPTH_PRO2_REF,
     DEPTH_PRO2_REPO,
+    CODECOPSD_REF,
+    CODECOPSD_REPO,
 )
 from h3_models import prune_hf_cache, read_json, sync_models, write_json_atomic
 from h3_node_patches import (
@@ -79,6 +81,7 @@ from h3_requirements import (
     COMFY_FRONTEND_VERSION,
     COMFY_REF,
     GRADIO_VERSION,
+    IMAGEIO_FFMPEG_VERSION,
     PEDALBOARD_VERSION,
     PLAYWRIGHT_REQUIREMENT,
     TIMM_REQUIREMENT,
@@ -816,7 +819,7 @@ def install_environment(comfy: Path) -> None:
             "onnx>=1.19,<2",  # TensorRT compiler graph-based quantization detection
             "decord==0.6.0",
             "imageio>=2.37.2",
-            "imageio-ffmpeg>=0.6",
+            f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",
             "requests>=2.32",
             "openai>=3.16.2,<4",
             "json-repair>=0.60",
@@ -956,6 +959,7 @@ def sync_external_nodes(
     install_requirements: bool,
 ) -> None:
     kandinsky_vsr_checkout = comfy.parent / "kandinsky-video-sr-src"
+    codecopsd_checkout = comfy.parent / "codecopsd-src"
     sol = comfy / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
     sla = comfy / "custom_nodes" / "ComfyUI-PlagueKind-Nodes"
     veda = comfy / "custom_nodes" / "Veda-on-ComfyUI"
@@ -994,6 +998,8 @@ def sync_external_nodes(
          ("__init__.py", "nodes.py")),
         (KANDINSKY_VSR_REPO, kandinsky_vsr_checkout, KANDINSKY_VSR_REF,
          ("comfyui/__init__.py", "comfyui/kandinsky6_vsr/nodes.py")),
+        (CODECOPSD_REPO, codecopsd_checkout, CODECOPSD_REF,
+         ("comfyui/__init__.py", "comfyui/nodes.py", "comfyui/patch.py", "comfyui/requirements.txt")),
         (SOL_REPO, sol, SOL_REF, ("__init__.py",)),
         (SLA_REPO, sla, SLA_REF, ("__init__.py", "ComfyUI-H3-SLA-Attention/sla_node.py")),
         (VEDA_REPO, veda, VEDA_REF, ("__init__.py", "veda_comfy/nodes.py")),
@@ -1022,6 +1028,12 @@ def sync_external_nodes(
         shutil.rmtree(kandinsky_vsr_node)
     shutil.copytree(kandinsky_vsr_checkout / "comfyui", kandinsky_vsr_node)
 
+    # CodecOPSD standalone ComfyUI pack lives under comfyui/.
+    codecopsd_node = comfy / "custom_nodes" / "ComfyUI-CodecOPSD"
+    if codecopsd_node.exists():
+        shutil.rmtree(codecopsd_node)
+    shutil.copytree(codecopsd_checkout / "comfyui", codecopsd_node)
+
     patch_qwen_spectrum_node(spectrum_qwen)
     patch_trt_vae_node(trt_vae)
     patch_larry_turbo_node(larry_turbo)
@@ -1035,6 +1047,7 @@ def sync_external_nodes(
     if install_requirements:
         batched_requirement_files.extend([
             kandinsky_vsr_node / "requirements.txt",
+            codecopsd_node / "requirements.txt",
             sol / "requirements.txt",
             sla / "requirements.txt",
             veda / "requirements.txt",

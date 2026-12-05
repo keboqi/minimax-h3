@@ -171,6 +171,7 @@ class VedaAttentionTests(unittest.TestCase):
                     ensure_h3_text_encoder=Mock(return_value=(MODELS.text_encoder, False)),
                     ensure_profile_model=Mock(), ensure_audio_vae=Mock(),
                     model_file_is_ready=Mock(return_value=True), ensure_h3_veda_predictor=Mock(),
+                    ensure_h3_codecopsd=Mock(),
                 )
                 available = AVAILABLE_NODES | {catalog.VEDA_ATTENTION_NODE}
                 services = SimpleNamespace(

@@ -156,6 +156,8 @@ from h3_sources import (  # noqa: E402
     VIDEO_DEPTH_REPO,
     DEPTH_PRO2_REF,
     DEPTH_PRO2_REPO,
+    CODECOPSD_REF,
+    CODECOPSD_REPO,
 )
 from h3_requirements import (  # noqa: E402
     DRAMA3_SGLANG_READY_MARKER,
@@ -204,6 +206,7 @@ from h3_requirements import (  # noqa: E402
     COMFY_FRONTEND_VERSION,
     COMFY_REF,
     GRADIO_VERSION,
+    IMAGEIO_FFMPEG_VERSION,
     PEDALBOARD_VERSION,
     ULTRALYTICS_VERSION,
     HUGGINGFACE_HUB_REQUIREMENT,
@@ -363,6 +366,15 @@ def build(revision: str) -> None:
         shutil.rmtree(kandinsky_vsr_dir)
     shutil.copytree(kandinsky_vsr_src / "comfyui", kandinsky_vsr_dir)
     shutil.rmtree(kandinsky_vsr_src, ignore_errors=True)
+
+    codecopsd_src = Path(ROOT) / "codecopsd-src"
+    _clone(CODECOPSD_REPO, codecopsd_src, ref=CODECOPSD_REF)
+    _print_git_revision(codecopsd_src)
+    codecopsd_dir = Path(COMFY) / "custom_nodes" / "ComfyUI-CodecOPSD"
+    if codecopsd_dir.exists():
+        shutil.rmtree(codecopsd_dir)
+    shutil.copytree(codecopsd_src / "comfyui", codecopsd_dir)
+    shutil.rmtree(codecopsd_src, ignore_errors=True)
 
     sol_dir = Path(COMFY) / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
     _clone(SOL_REPO, sol_dir, ref=SOL_REF)
@@ -531,7 +543,7 @@ def build(revision: str) -> None:
         "onnx>=1.19,<2",  # TensorRT compiler graph-based quantization detection
         "decord==0.6.0",
         "imageio>=2.37.2",
-        "imageio-ffmpeg>=0.6",
+        f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",
         "requests>=2.32",
         "openai>=3.16.2,<4",
         "json-repair>=0.60",
@@ -611,6 +623,7 @@ def build(revision: str) -> None:
 
     custom_requirements = [
         kandinsky_vsr_dir / "requirements.txt",
+        codecopsd_dir / "requirements.txt",
         sol_dir / "requirements.txt",
         sla_dir / "requirements.txt",
         veda_dir / "requirements.txt",

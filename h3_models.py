@@ -1062,6 +1062,7 @@ def selftest() -> None:
         "veda_t2va",
         "veda_r2va",
         "semantic_bridge_v1",
+        "codecopsd_ref2va_lora",
         "speed_fl2va",
         "speed_ref2va",
         "quality_fl2va",

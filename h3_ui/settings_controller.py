@@ -42,6 +42,10 @@ SETTING_NAMES = tuple(
             "reuse_unchanged_inputs",
             "semantic_bridge",
             "semantic_bridge_alpha",
+            "codecopsd",
+            "codecopsd_pruning",
+            "codecopsd_drop_rate",
+            "codecopsd_vlm_drop",
             "latent_upscale",
             "latent_upscaler_model",
             "latent_upscale_refine_lora",
@@ -320,6 +324,15 @@ class SettingsController:
                 props["interactive"] = "semantic_bridge" not in plan.inactive
             if name == "semantic_bridge_alpha":
                 props["visible"] = bool(plan.effective.semantic_bridge)
+            if name == "codecopsd":
+                props["interactive"] = "codecopsd" not in plan.inactive
+            if name in {"codecopsd_pruning", "codecopsd_vlm_drop"}:
+                props["visible"] = bool(plan.effective.codecopsd)
+            if name == "codecopsd_drop_rate":
+                props["visible"] = (
+                    bool(plan.effective.codecopsd)
+                    and plan.effective.codecopsd_pruning == "priority"
+                )
             if name == "turbo_variant":
                 props["visible"] = current["generation_mode"] == "Turbo"
                 if "turbo_variant" in plan.inactive and plan.effective.generation_mode == "Turbo":
@@ -598,6 +611,8 @@ class SettingsController:
             "image_frames",
             "latent_upscale_refine_steps",
             "semantic_bridge_alpha",
+            "codecopsd_drop_rate",
+            "codecopsd_vlm_drop",
             "easycache_threshold",
             "easycache_start",
             "easycache_end",

@@ -99,6 +99,7 @@ class PreparedH3:
     available: set[str]
     cache_note: str | None
     effective_cache_mode: str
+    effective_codecopsd: bool
     effective_sage: bool
     effective_scheduler: str
     effective_sla: bool
@@ -349,13 +350,15 @@ def _resolve_turbo(request, effective, services, models, profile, *, progress) -
 
 
 def _run_label(request, turbo: _TurboChoice, *, needs_video_encoder, effective_stage_offload,
-               selected_image_vae) -> str:
+               selected_image_vae, use_codecopsd: bool = False) -> str:
     """What the status reports this run uses."""
     decoder_label = VideoDecoder.from_flags(
         request.output.use_int8_vae, request.output.use_lynnreal_vae,
         request.output.use_trt_vae, request.output.lightvae_decoder, request.output.use_sol_vae,
     ).value
     selected_label = turbo.label + f" · {decoder_label} VAE"
+    if use_codecopsd:
+        selected_label += " · CodecOPSD"
     if needs_video_encoder:
         selected_label += f" · video encoder {request.output.video_encoder}"
     selected_label += (
@@ -507,7 +510,9 @@ class _Attention:
     cache_note: str | None
 
 
-def _resolve_attention(request, effective, services, *, use_turbo, width, height, duration) -> _Attention:
+def _resolve_attention(
+    request, effective, services, *, use_turbo, width, height, duration, use_codecopsd: bool = False,
+) -> _Attention:
     """Attention route (Sol, Sage, SLA, Veda) and cache mode for this run."""
     effective_sol, packed_tokens, sol_reason = services.policy.resolve_sol_policy(
         effective.sampling.attention_mode,
@@ -519,6 +524,9 @@ def _resolve_attention(request, effective, services, *, use_turbo, width, height
         request.media.last_image,
         use_turbo=use_turbo,
     )
+    if use_codecopsd and effective_sol:
+        effective_sol = False
+        sol_reason = "CodecOPSD bypasses Sol-Attn; using dense attention"
     attention = str(effective.sampling.attention_mode).strip().lower()
     effective_sage = attention in {"sage", "sage 2", "sage2"}
     effective_sla = attention in {"sla", "sla attention", "sparse-linear"}
@@ -529,6 +537,12 @@ def _resolve_attention(request, effective, services, *, use_turbo, width, height
     effective_cache_mode, cache_note = resolve_cache_policy(
         effective.cache_mode, use_turbo=use_turbo
     )
+    if use_codecopsd and effective_cache_mode.lower() != "off":
+        cache_note = (
+            f"{effective_cache_mode} was disabled because sampling cache acceleration "
+            "is incompatible with CodecOPSD reference pruning."
+        )
+        effective_cache_mode = "Off"
     if request.finishing.latent_upscale and effective_cache_mode.lower() != "off":
         cache_note = (
             f"{effective_cache_mode} was disabled because cache state is not "
@@ -604,6 +618,16 @@ def prepare_h3(
         effective.semantic_bridge and effective.semantic_bridge_alpha != 0
     )
     request.sampling.semantic_bridge_alpha = effective.semantic_bridge_alpha
+    has_visual = _has_visual_conditioning(request)
+    use_codecopsd = bool(
+        effective.codecopsd
+        and request.media.mode == "Reference media"
+        and has_visual
+    )
+    request.sampling.codecopsd = use_codecopsd
+    request.sampling.codecopsd_pruning = effective.codecopsd_pruning
+    request.sampling.codecopsd_drop_rate = int(effective.codecopsd_drop_rate)
+    request.sampling.codecopsd_vlm_drop = bool(effective.codecopsd_vlm_drop)
     request.output.result_format = normalize_result_format(
         effective.output.result_format
     )
@@ -644,9 +668,11 @@ def prepare_h3(
     )
     bf16_text_encoder = text_encoder_settings[2]
     effective_stage_offload = effective.sampling.stage_model_offload
+    # CodecOPSDRef2VAEncode runs its own VLM forward rather than H3ConditioningCache's
+    # encode_from_tokens_scheduled hook, so BF16 offload must not depend on smart reuse.
     smart_stage_offload = bf16_text_encoder and bool(
         request.media.reuse_unchanged_inputs
-    )
+    ) and not use_codecopsd
     if effective_stage_offload and runtime.memory_profile == "gpu-only":
         raise H3Error(
             "H3 stage offload cannot release VRAM while ComfyUI is running "
@@ -680,6 +706,7 @@ def prepare_h3(
     selected_label = _run_label(
         request, turbo, needs_video_encoder=needs_video_encoder,
         effective_stage_offload=effective_stage_offload, selected_image_vae=selected_image_vae,
+        use_codecopsd=use_codecopsd,
     )
 
     # Variant defaults update outside the generation queue, while this
@@ -709,6 +736,7 @@ def prepare_h3(
     attention = _resolve_attention(
         request, effective, services, use_turbo=turbo.use_turbo,
         width=resolved_width, height=resolved_height, duration=policy_duration,
+        use_codecopsd=use_codecopsd,
     )
     missing = (
         required_nodes_for(
@@ -729,6 +757,7 @@ def prepare_h3(
             image_vae=selected_image_vae,
             stage_model_offload=effective_stage_offload,
             smart_stage_offload=smart_stage_offload,
+            use_codecopsd=use_codecopsd,
         )
         - available
     )
@@ -747,6 +776,24 @@ def prepare_h3(
         )
         services.models.ensure_h3_veda_predictor(request.media.mode)
 
+    if use_codecopsd:
+        codecopsd_spec = MODEL_SPECS["codecopsd_ref2va_lora"]
+        codecopsd_path = runtime.comfy_dir / "models" / codecopsd_spec.folder / codecopsd_spec.local_name
+        if not services.models.model_file_is_ready(codecopsd_path):
+            progress(0, desc="Downloading CodecOPSD Ref2VA LoRA")
+            yield GenerationUpdate(
+                None,
+                progress_status(
+                    "Downloading CodecOPSD Ref2VA LoRA on first use",
+                    started=started,
+                    detail="Rank-128 reference-row pruning adapter (~2.6 GB).",
+                ),
+            )
+        if services.models.ensure_h3_codecopsd is not None:
+            services.models.ensure_h3_codecopsd()
+        else:
+            services.models.ensure_model_keys(("codecopsd_ref2va_lora",))
+
     refs_i, refs_v, refs_a = _collect_references(request)
 
     return PreparedH3(
@@ -756,6 +803,7 @@ def prepare_h3(
         available=available,
         cache_note=attention.cache_note,
         effective_cache_mode=attention.cache_mode,
+        effective_codecopsd=use_codecopsd,
         effective_sage=attention.sage,
         effective_scheduler=effective_scheduler,
         effective_sla=attention.sla,

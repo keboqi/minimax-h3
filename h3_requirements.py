@@ -162,6 +162,8 @@ WSPROTO_VERSION = "1.2.0"
 PEDALBOARD_VERSION = "0.9.19"
 # Face refine's YOLO face detector. AGPL-3.0, used as an installed runtime dependency.
 ULTRALYTICS_VERSION = "8.4.188"
+# CodecOPSD codec pruning requires imageio-ffmpeg's exact ffmpeg 7.0.2 / x264 build.
+IMAGEIO_FFMPEG_VERSION = "0.7.0"
 GRADIO_VERSION = "6.31.0"
 LTX25_WORKFLOW_FILENAMES = (
     "LTX-2.5_T2V_I2V_Single_Stage_Distilled.json",
@@ -202,6 +204,7 @@ INSTALL_CONSTRAINTS = (
     f"opencv-python=={OPENCV_VERSION}",
     f"opencv-python-headless=={OPENCV_VERSION}",
     f"opencv-contrib-python=={OPENCV_VERSION}",
+    f"imageio-ffmpeg=={IMAGEIO_FFMPEG_VERSION}",
 )
 
 PINNED_REQUIREMENTS = frozenset(

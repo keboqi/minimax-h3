@@ -121,6 +121,10 @@ def construct_graph(
             reference_videos=prepared.refs_v,
             reference_audios=prepared.refs_a,
             ref_image_size=request.media.ref_image_size,
+            codecopsd=prepared.effective_codecopsd,
+            codecopsd_pruning=request.sampling.codecopsd_pruning,
+            codecopsd_drop_rate=int(request.sampling.codecopsd_drop_rate),
+            codecopsd_vlm_drop=bool(request.sampling.codecopsd_vlm_drop),
             **options,
         )
     return services.workflows.build_fl2va_graph(
