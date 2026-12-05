@@ -890,7 +890,7 @@ export function createScriptView({state, $, h, svg, toneColor, scriptSpeakers, p
       box.classList.toggle("open", timelineOpen);
       toggle.setAttribute("aria-expanded", String(timelineOpen));
       updateWindow();
-    }}, svg("m6 15 6-6 6 6", 14), estimate.actual ? "Spoken timeline" : "Estimated timeline");
+    }}, svg("m6 15 6-6 6 6", 14), estimate.actual ? "Exact timeline" : "Estimated timeline");
     const spoken = state.project?.result
       ? "script changed since the last mix, so this is an estimate" : "no audio yet";
     box.replaceChildren(

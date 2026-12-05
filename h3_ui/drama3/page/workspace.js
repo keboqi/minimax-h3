@@ -734,9 +734,10 @@ export function startWorkspace() {
       playhead.hidden = false;
       playhead.style.left = `${Math.min(100, time / duration * 100)}%`;
     }
-    const compactFill = $("compact-scrub-fill");
-    if (compactFill && duration > 0) {
-      compactFill.style.width = `${Math.min(100, time / duration * 100)}%`;
+    const compactPlayhead = $("compact-playhead");
+    if (compactPlayhead && duration > 0) {
+      compactPlayhead.hidden = false;
+      compactPlayhead.style.left = `${Math.min(100, time / duration * 100)}%`;
     }
     const clockText = $("clock");
     if (clockText) clockText.textContent = `${clock(time)} / ${clock(duration)}`;
@@ -754,7 +755,7 @@ export function startWorkspace() {
     const playing = started.filter(({line}) => line.end > time);
     const lit = new Set((playing.length ? playing : started.slice(-1)).map(({index}) => index));
     const active = Math.max(-1, ...lit);
-    for (const clip of document.querySelectorAll("#lanes .clip[data-line]")) {
+    for (const clip of document.querySelectorAll("#lanes .clip[data-line], #compact-lanes .clip[data-line]")) {
       clip.classList.toggle("active", lit.has(Number(clip.dataset.line)));
     }
     if (state.screen === "mix") {

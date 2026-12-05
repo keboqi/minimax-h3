@@ -196,3 +196,88 @@ test("voice library keeps stable audio src across polling and marks unsaved draf
   assert.equal(src1, src2);
   assert.ok(dirtyBadge);
 });
+
+test("renderPlayer places Fullscreen below video and renders Exact timeline clips in compact mode", () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.window = {matchMedia: () => ({matches: false})};
+  const h = (tag, attrs = {}, ...children) => {
+    const dataset = {};
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k.startsWith("data-")) dataset[k.slice(5)] = String(v);
+    }
+    return {
+      tag, ...attrs, dataset,
+      children: children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false),
+      addEventListener() {},
+      setAttribute(k, v) { this[k] = v; },
+      replaceChildren(...nodes) { this.children = nodes; },
+      querySelectorAll() { return []; },
+      cloneNode() { return {tag, ...attrs, dataset, children: []}; },
+    };
+  };
+  const box = {
+    children: [],
+    parentElement: {hidden: false},
+    classList: {toggle() {}},
+    requestFullscreen() {},
+    addEventListener() {},
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  const mixVideo = {hidden: false};
+  globalThis.document = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    body: {append() {}},
+    createElement: (tag) => h(tag),
+    querySelectorAll: () => [],
+  };
+  try {
+    const $ = (id) => (id === "player" ? box : null);
+    const state = {
+      boot: {video: {subtitle_sizes: [80, 120, 10]}},
+      mediaMode: "video",
+      project: {
+        name: "Beacon",
+        title: "The Beacon",
+        video: {subtitles: true, subtitle_size: 100, effects_enabled: true, orientation: "landscape", stills: {orientation: "landscape"}},
+        result: {
+          title: "The Beacon",
+          version: "1",
+          file: "mix.mp3",
+          duration: 10,
+          speakers: [{name: "Elena", tone: "0"}],
+          lines: [
+            {speaker: "Elena", text: "Line one.", start: 0, end: 4},
+            {speaker: "Elena", text: "Line two.", start: 5, end: 9},
+          ],
+          sounds: [],
+          takes: [],
+        },
+      },
+    };
+    const mix = createMix({
+      state, $, h, API: "/api", STATUS_LABELS: {}, FILTERS: [], ICONS: {play: ""},
+      mixVideo, clock: (s) => `0:0${Math.floor(s)}`, isRunning: () => false, lineTakes,
+      named: (p) => p, pick: () => {}, rows: (items) => ({placed: items.map(() => 0), count: 1}),
+      seek: () => {}, setMediaMode: () => {}, speakerTone: () => "0", svg: () => null, sync: () => {},
+      toneColor: () => "#4ecdc4", videoFileButton: () => h("button", {id: "video-file"}, "Save to Media"),
+      visualSource: () => "stills", shotLanes: () => [], getPlayer: () => ({paused: true}), toast: () => {},
+    });
+    mix.renderPlayer();
+    const walk = (node) => (node && typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : []);
+    const head = box.children[0];
+    const deck = box.children[1];
+    assert.equal(walk(head).find((n) => n.id === "player-fullscreen"), undefined);
+    const stageControls = walk(deck).find((n) => String(n.class || "").includes("stage-controls"));
+    assert.ok(walk(stageControls).find((n) => n.id === "player-fullscreen"));
+    const compact = walk(deck).find((n) => n.class === "compact-scrub-wrap");
+    assert.ok(walk(compact).some((n) => n.tag === "strong" && n.children.join("") === "Exact timeline"));
+    const compactLanes = walk(compact).find((n) => n.id === "compact-lanes");
+    assert.equal(walk(compactLanes).filter((n) => n.class === "clip").length, 2);
+    assert.ok(walk(compactLanes).find((n) => n.id === "compact-playhead"));
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});

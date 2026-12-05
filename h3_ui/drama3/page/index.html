@@ -101,7 +101,7 @@
             <span class="chip" id="overview-mode"></span>
           </div>
           <div class="overview-stats">
-            <div class="overview-stat"><strong class="num" id="overview-duration">—</strong><span>Est. time</span></div>
+            <div class="overview-stat"><strong class="num" id="overview-duration">—</strong><span id="overview-duration-label">Est. time</span></div>
             <div class="overview-stat"><strong class="num" id="overview-lines">0</strong><span>Lines</span></div>
             <div class="overview-stat"><strong class="num" id="overview-assets">0/0</strong><span>Cast ready</span></div>
           </div>
@@ -325,9 +325,6 @@
 
   <!-- Illustrate: the shot plan, or its characters and places, drawn into stills that play in the shared player -->
   <main class="main" id="screen-illustrate" hidden>
-    <div class="illustrate-bar" id="illustrate-bar">
-      <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
-    </div>
     <div class="columns illustrate-columns">
       <section class="card illustrate-main" id="illustrate-main" aria-label="Shot plan"></section>
       <aside class="side illustrate-side">
@@ -337,6 +334,7 @@
   </main>
 
   <footer class="actionbar">
+    <button type="button" class="drawn-chip" id="drawn-chip" aria-haspopup="dialog" hidden></button>
     <div class="actionbar-text" id="action-text">
       <strong id="action-title"></strong>
       <span id="action-detail" class="muted small"></span>

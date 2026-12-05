@@ -136,13 +136,16 @@ export function createLayout({$, shortMode, clock}) {
       assets.dataset.state = total && ready === total ? "ready" : "needs";
     }
     const dur = $("overview-duration");
+    const durLabel = $("overview-duration-label");
     if (dur) {
+      const exact = Boolean(estimate?.lines?.length ? estimate.actual : project.result);
       if (estimate?.lines?.length) {
         const duration = estimate.duration || Math.max(...estimate.lines.map((line) => line.end));
         dur.textContent = estimate.actual ? clock(duration) : `≈ ${clock(duration)}`;
       } else {
         dur.textContent = project.result ? clock(project.result.duration) : "—";
       }
+      if (durLabel) durLabel.textContent = exact ? "Exact time" : "Est. time";
     }
   }
 

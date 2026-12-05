@@ -148,8 +148,9 @@ button.step:hover { background: var(--surface); }
 .player-title strong { font-size: 15px; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #clock { font-family: var(--mono); }
 .player-deck { display: flex; align-items: stretch; gap: 14px; min-height: 0; }
-.player.is-compact .player-timeline-wrap { display: none; }
-.player.is-compact .player-deck { align-items: center; }
+.player.is-compact .player-timeline-wrap,
+.player.is-compact .video-area { display: none; }
+.player.is-compact .player-deck { align-items: stretch; }
 .player .video-area { flex: 0 0 clamp(240px, 25vw, 344px); display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 6px; }
 .player .video-area.is-portrait { flex: 0 0 148px; }
 .stage-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; padding: 5px 8px; border-radius: 8px; background: var(--raised); border: 1px solid var(--line-soft); font-size: 12px; }
@@ -158,11 +159,18 @@ button.step:hover { background: var(--surface); }
 .stage-controls .subtitle-size { padding: 2px; }
 .stage-controls .subtitle-size button { min-height: 24px; min-width: 28px; padding: 0 6px; font-size: 11.5px; }
 .stage-controls .subtitle-size span { min-width: 38px; font-size: 11.5px; }
-.compact-scrub-wrap { flex: 1 1 240px; min-width: 0; display: none; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line-soft); }
+.stage-controls .btn-small { min-height: 26px; padding: 0 9px; font-size: 12px; }
+.stage-controls #player-fullscreen { margin-left: auto; }
+.compact-scrub-wrap { flex: 1 1 240px; min-width: 0; display: none; flex-direction: column; gap: 6px; padding: 8px 12px; border-radius: 10px; background: var(--raised); border: 1px solid var(--line-soft); }
 .player.is-compact .compact-scrub-wrap { display: flex; }
-.compact-scrub-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-.compact-scrub-bar { position: relative; height: 10px; border-radius: 999px; background: var(--lane); cursor: ew-resize; overflow: hidden; }
-.compact-scrub-fill { display: block; height: 100%; width: 0; border-radius: 999px; background: var(--accent); pointer-events: none; }
+.compact-scrub-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12px; color: var(--muted); }
+.compact-scrub-head strong { color: var(--text); }
+.compact-scrub-head .spacer { flex: 1; }
+.compact-lanes { position: relative; cursor: ew-resize; }
+.compact-lanes .lane { height: calc(var(--rows, 1) * 10px + 4px); cursor: ew-resize; }
+.compact-lanes .clip { top: calc(2px + var(--row, 0) * 10px); height: 8px; border-radius: 3px; cursor: pointer; }
+.compact-lanes .clip.active { opacity: 1; box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--playhead); z-index: 1; }
+.compact-playhead { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--playhead); pointer-events: none; z-index: 2; }
 .player-rate { min-height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--raised); color: var(--text); font-size: 12px; font-weight: 600; }
 .player-timeline-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; min-height: 0; }
 .player-timeline-scroll { overflow-y: auto; max-height: 290px; }
@@ -254,16 +262,14 @@ button.step:hover { background: var(--surface); }
   padding: 8px 16px; background: var(--surface); border-top: 1px solid var(--line);
   box-shadow: 0 -4px 14px rgba(23, 33, 30, .05); }
 .actionbar .btn { min-height: 38px; }
-.actionbar-text { flex: 999 1 360px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.actionbar-text { flex: 999 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .actionbar-text .error { color: var(--flag); }
 .actionbar-buttons { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; flex: 1 1 auto; }
-/* How it's drawn on Illustrate: promoted to top bar above Shot Plan so footer stays focused. */
-.illustrate-bar { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
-.illustrate-bar:has(.drawn-chip[hidden]) { display: none; }
-.drawn-chip { flex: 1 1 360px; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 7px 14px 7px 7px;
-  border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
-.drawn-chip:hover { border-color: var(--accent); background: var(--raised); }
-.drawn-chip .style-thumb { flex: 0 0 76px; border-radius: 6px; }
+/* How it's drawn on Illustrate: anchored at the start of the bottom action bar in front of the status text. */
+.drawn-chip { flex: 0 1 340px; display: flex; align-items: center; gap: 12px; min-width: 0; padding: 6px 12px 6px 6px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--raised); color: var(--text); text-align: left; cursor: pointer; }
+.drawn-chip:hover { border-color: var(--accent); background: var(--surface); }
+.drawn-chip .style-thumb { flex: 0 0 64px; border-radius: 6px; }
 .drawn-chip .style-thumb-empty > span { display: none; }
 .drawn-chip-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; line-height: 1.25; }
 .drawn-chip-text .label { font-size: 11px; }
@@ -773,9 +779,10 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .video-stage.portrait { aspect-ratio: 9 / 16; width: 100%; max-height: 210px; margin: 0; }
 .player:fullscreen { display: grid; grid-template-rows: auto minmax(0, 1fr); border: 0; border-radius: 0; padding: 12px 16px; }
 .player:fullscreen .player-deck { display: flex; flex: 1; min-height: 0; }
-.player:fullscreen .video-area { flex: 1; width: auto; max-width: none; container-type: size; display: grid; place-items: center; background: #000; border-radius: 8px; }
-.player:fullscreen .video-stage { width: min(100cqw, calc(100cqh * 16 / 9)); max-height: none; border-radius: 0; }
-.player:fullscreen .video-stage.portrait { width: min(100cqw, calc(100cqh * 9 / 16)); max-height: none; }
+.player:fullscreen .video-area { flex: 1; width: auto; max-width: none; container-type: size; display: grid; grid-template-rows: minmax(0, 1fr) auto; place-items: center; gap: 8px; background: #000; border-radius: 8px; padding-bottom: 8px; }
+.player:fullscreen .video-stage { width: min(100cqw, calc((100cqh - 52px) * 16 / 9)); max-height: 100%; border-radius: 0; }
+.player:fullscreen .video-stage.portrait { width: min(100cqw, calc((100cqh - 52px) * 9 / 16)); max-height: 100%; }
+.player:fullscreen .stage-controls { justify-self: center; width: auto; }
 .player:fullscreen .player-timeline-wrap { display: none; }
 .video-stage video { display: block; width: 100%; height: 100%; object-fit: contain; cursor: pointer; }
 /* The stills: the current shot behind, the next dissolving in over it. */

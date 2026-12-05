@@ -119,7 +119,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
           }}), "FX") : null,
       visualSource() === "stills" ? h("span", {id: "effects-engine", class: "muted small"}, "FX · Idle") : null,
       visualSource() === "stills" ? h("span", {id: "effects-motion-hint", class: "muted small", hidden: !motionPaused},
-        "Reduced motion") : null);
+        "Reduced motion") : null,
+      fullscreen ? fullscreenButton : null);
   }
 
   function renderPlayer() {
@@ -168,7 +169,6 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
         ["audio", "video"].map((mode) => h("button", {type: "button", "aria-pressed": String(state.mediaMode === mode),
                                                        onclick: () => setMediaMode(mode)}, mode === "audio" ? "Audio" : "Video"))) : null,
       compactButton,
-      showingVideo && fullscreen ? fullscreenButton : null,
       showingVideo
         ? videoFileButton()
         : h("a", {class: "btn btn-small", href: `${API}${named(`/audio?v=${encodeURIComponent(result.version)}`)}`, download: result.file}, "Download"),
@@ -355,14 +355,63 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       h("span", {class: "spacer"}),
       zoomControls,
       h("span", {}, "Drag ruler to scrub · double-click clip to view in Script"));
-    const compactBar = h("div", {class: "compact-scrub-bar", title: "Click or drag to scrub mix"},
-      h("span", {class: "compact-scrub-fill", id: "compact-scrub-fill"}));
-    bindScrub(compactBar);
+    const compactVoices = rows(result.lines);
+    const compactLanes = [
+      h("div", {class: "lane", style: {"--rows": compactVoices.count}}, result.lines.map((line, index) => h("button", {
+        type: "button", class: "clip", "data-line": index,
+        title: `${line.speaker}: ${line.text} · click to seek, double-click to view in script`,
+        "aria-label": `Play from ${line.speaker}: ${line.text}`,
+        style: {...place(line.start, line.end), "--row": compactVoices.placed[index], background: toneColor(speakerTone(line.speaker))},
+        onclick: (event) => { event.stopPropagation(); pickedSound = null; pick(index, {seek: true}); },
+        ondblclick: (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          window.getSelection()?.removeAllRanges();
+          jumpToScript("line", index);
+        },
+      }))),
+    ];
+    const compactLanesBox = h("div", {class: "lanes compact-lanes", id: "compact-lanes", title: "Click or drag to scrub mix"},
+      compactLanes,
+      h("span", {class: "compact-playhead", id: "compact-playhead", hidden: true, "aria-hidden": "true"}));
+    let compactDrag = null;
+    compactLanesBox.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      compactDrag = {x: event.clientX, moved: false, id: event.pointerId};
+      if (!event.target.closest(".clip")) {
+        compactDrag.moved = true;
+        compactLanesBox.setPointerCapture?.(event.pointerId);
+        seekFromEvent(event, compactLanesBox);
+      }
+    });
+    compactLanesBox.addEventListener("pointermove", (event) => {
+      if (!compactDrag) return;
+      if (!compactDrag.moved && Math.abs(event.clientX - compactDrag.x) > 4) {
+        compactDrag.moved = true;
+        compactLanesBox.setPointerCapture?.(compactDrag.id);
+      }
+      if (compactDrag.moved) seekFromEvent(event, compactLanesBox);
+    });
+    const endCompactDrag = () => {
+      if (!compactDrag) return;
+      if (compactDrag.moved) compactLanesBox.releasePointerCapture?.(compactDrag.id);
+      compactDrag = null;
+    };
+    compactLanesBox.addEventListener("pointerup", endCompactDrag);
+    compactLanesBox.addEventListener("pointercancel", endCompactDrag);
+    compactLanesBox.addEventListener("click", (event) => {
+      if (event.target.closest(".clip")) return;
+      seekFromEvent(event, compactLanesBox);
+    });
     const compactScrub = h("div", {class: "compact-scrub-wrap"},
       h("div", {class: "compact-scrub-head"},
-        h("span", {}, "Compact timeline · drag bar to scrub"),
-        stereoStage ? stereoStage.cloneNode(true) : null),
-      compactBar);
+        h("span", {},
+          h("strong", {}, "Exact timeline"),
+          ` · ${result.lines.length} line${result.lines.length === 1 ? "" : "s"} · click or drag to scrub`),
+        h("span", {class: "spacer"}),
+        stereoStage ? stereoStage.cloneNode(true) : null,
+        h("span", {class: "num"}, clock(duration))),
+      compactLanesBox);
     const deck = h("div", {class: "player-deck"},
       stage,
       compactScrub,
