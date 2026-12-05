@@ -17,9 +17,9 @@
   ];
   const KIND_LABELS = Object.fromEntries(PROJECT_KINDS.filter(([kind]) => kind !== "all"));
   const CONFLICT_MODES = [
-    ["rename", "Transfer as a copy"],
-    ["skip", "Skip existing"],
-    ["overwrite", "Overwrite existing"],
+    ["rename", "Transfer as a copy", "Keep both. The incoming project gets a new name."],
+    ["skip", "Skip existing", "Leave the project at the destination untouched."],
+    ["overwrite", "Overwrite existing", "Replace it. Unchanged clips, stems, cast and takes are reused, so only changes move."],
   ];
   const STORYBOARD_TAKES_MODES = [
     ["all", "All takes"],
@@ -27,6 +27,7 @@
     ["none", "Without takes"],
   ];
   const STORYBOARD_TAKES_NOTES = {
+    all: "Every take, alternate and version history comes along.",
     in_use: "Transfers only each scene's active take, skipping alternate takes and version history. Re-importing back with Overwrite preserves existing local takes.",
     none: "Skips take videos while keeping scene states (Done / Out of date) and continuation latents needed by pending flow scenes. Generate outdated scenes, then re-import back with Overwrite to merge them in.",
   };
@@ -61,11 +62,22 @@
     confirmDeleteKey: null,
     localClearResults: [],
     localClearing: false,
+    localSort: "updated",
+    menuKey: null,
+    projectsView: "manage",
+    reviewShow: "all",
+    reviewQuery: "",
+    reviewShown: [],
     remoteServerApp: "",
+    remoteApp: "",
     remoteLoadedUrl: "",
+    remoteError: "",
     remoteProjects: [],
-    remoteKind: "all",
     remoteSelected: new Set(),
+    tailscalePeers: [],
+    tailscaleStatus: "",
+    lastTransfer: null,
+    confirmAbortAll: false,
     transferDirection: "pull",
     conflict: "rename",
     storyboardTakes: "all",
@@ -136,12 +148,6 @@
     }
     return ordered;
   };
-
-  const visibleRemoteProjects = () => (
-    app.remoteKind === "all"
-      ? app.remoteProjects
-      : app.remoteProjects.filter((rp) => rp.kind === app.remoteKind)
-  );
 
   const renderHeroAndTiles = () => {
     const b = app.backend || {};
@@ -360,49 +366,132 @@
     $("gemini-key-clear").hidden = !gk.session_set;
   };
 
+  // Projects: helpers ------------------------------------------------------------
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM"};
+  const KIND_ORDER = Object.fromEntries(PROJECT_KINDS.map(([kind], index) => [kind, index]));
+  const ICONS = {
+    pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+    more: '<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>',
+    up: '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>',
+    eraser: '<path d="m7 21-4-4 10-10 8 8-6 6H7z"/><path d="M14 21h7"/>',
+    trash: '<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  };
+  const icon = (name, size = 16) => {
+    const span = document.createElement("span");
+    span.className = "icon";
+    span.setAttribute("aria-hidden", "true");
+    span.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+    return span;
+  };
+  const kindBadge = (kind, extra = "") => h("span", {
+    class: `kind-badge kind-${kind} mono ${extra}`.trim(),
+    "aria-hidden": "true",
+    text: KIND_ABBR[kind] || String(kind || "?").slice(0, 2).toUpperCase(),
+  });
+  const kindLabel = (item) => item.kind_label || KIND_LABELS[item.kind] || item.kind || "Project";
+  const relativeTime = (seconds) => {
+    const ts = Number(seconds) || 0;
+    if (!ts) return "";
+    const age = Date.now() / 1000 - ts;
+    if (age < 60) return "Just now";
+    if (age < 3600) return `${Math.floor(age / 60)} min ago`;
+    if (age < 86400) return `${Math.floor(age / 3600)} h ago`;
+    if (age < 172800) return "Yesterday";
+    if (age < 604800) return `${Math.floor(age / 86400)} d ago`;
+    if (age < 2592000) return `${Math.floor(age / 604800)} w ago`;
+    return new Date(ts * 1000).toLocaleDateString();
+  };
+  // Returns a predicate telling whether an item matches a project in `projects` by id or name.
+  const projectIndex = (projects) => {
+    const ids = new Set();
+    const names = new Set();
+    for (const p of projects || []) {
+      ids.add(projectKey(p));
+      names.add(`${p.kind}:${String(p.name || "").toLowerCase()}`);
+    }
+    return (item) => ids.has(projectKey(item)) || names.has(`${item.kind}:${String(item.name || "").toLowerCase()}`);
+  };
+  const localProjects = () => app.projects?.projects || [];
+  const isConnected = () => Boolean(app.remoteLoadedUrl);
+  const canPush = () => Boolean(app.tailscalePeer && app.remoteLoadedUrl);
+  const transferBusy = () => Boolean(app.remoteLoading || app.startingRuns.has("import") || app.runs.import?.active);
+  const peerById = (id) => (app.tailscalePeers || []).find((peer) => peer.id === id) || null;
+  const peerLink = (peer) => {
+    if (!peer) return "Tailscale";
+    if (peer.direct) return "Tailscale direct";
+    return peer.relay ? `Relayed via ${peer.relay.toUpperCase()}` : "Tailscale";
+  };
+  const remoteName = () => app.remoteServerApp || "remote server";
+  const remoteSub = () => (app.tailscalePeer
+    ? `${app.remoteApp || "Workshop"} · ${peerLink(peerById(app.tailscalePeer))}`
+    : app.remoteLoadedUrl);
+  const visibleRun = () => {
+    const run = app.runs.import;
+    return run && (run.active || app.dismissedTransferRunId !== run.id) ? run : null;
+  };
+  const resetRowState = () => {
+    app.editingKey = null;
+    app.confirmClearKey = null;
+    app.confirmDeleteKey = null;
+    app.menuKey = null;
+  };
+
   const visibleLocalProjects = () => {
     const q = app.localQuery.trim().toLowerCase();
-    return (app.projects?.projects || []).filter((item) => {
+    const items = localProjects().filter((item) => {
       if (app.localKind !== "all" && item.kind !== app.localKind) return false;
       if (q && !String(item.name || "").toLowerCase().includes(q)
           && !String(item.summary || "").toLowerCase().includes(q)) return false;
       return true;
     });
+    const newest = (a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0);
+    if (app.localSort === "name") {
+      return items.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, {sensitivity: "base"}));
+    }
+    if (app.localSort === "kind") {
+      return items.sort((a, b) => ((KIND_ORDER[a.kind] ?? 99) - (KIND_ORDER[b.kind] ?? 99)) || newest(a, b));
+    }
+    return items.sort(newest);
   };
 
-  const selectedLocalProjects = () => (app.projects?.projects || [])
+  const selectedLocalProjects = () => localProjects()
     .filter((item) => app.localSelected.has(projectKey(item)));
 
   const selectedRemoteProjects = () => app.remoteProjects
     .filter((item) => app.remoteSelected.has(projectKey(item)));
 
   const syncSelectionWithProjects = () => {
-    const valid = new Set((app.projects?.projects || []).map(projectKey));
+    const valid = new Set(localProjects().map(projectKey));
     app.localSelected = new Set([...app.localSelected].filter((key) => valid.has(key)));
     if (!app.localSelected.size) app.confirmBatchClear = false;
   };
 
-  const renderBatchControls = (visible) => {
-    const selectedCount = app.localSelected.size;
-    const allVisibleSelected = visible.length > 0 && visible.every((item) => app.localSelected.has(projectKey(item)));
-    $("local-selection-banner").textContent = selectedCount
-      ? `${selectedCount} project(s) selected.`
-      : "Select local projects to push or clear history takes.";
+  // Projects: local list ---------------------------------------------------------
+  const renderSelectionBar = (visible) => {
+    const count = app.localSelected.size;
+    $("local-select-hint").hidden = count > 0;
+    $("local-selection-bar").hidden = count === 0;
     const selectAllBtn = $("local-select-all");
-    selectAllBtn.textContent = allVisibleSelected ? "Unselect visible" : "Select visible";
+    selectAllBtn.textContent = `Select ${visible.length} shown`;
     selectAllBtn.disabled = !visible.length || app.localClearing;
-    const clearSelBtn = $("local-clear-selection");
-    clearSelBtn.hidden = selectedCount === 0;
-    clearSelBtn.disabled = app.localClearing;
-    const batchBtn = $("local-batch-clear-btn");
-    batchBtn.disabled = selectedCount === 0 || app.localClearing;
-    batchBtn.textContent = app.localClearing ? "Clearing takes…" : (selectedCount ? `Clear history takes (${selectedCount})` : "Clear history takes");
+    $("local-selection-count").textContent = String(count);
+    $("local-clear-selection").disabled = app.localClearing;
+    $("local-batch-clear-btn").disabled = !count || app.localClearing;
+    $("local-batch-clear-label").textContent = app.localClearing ? "Clearing takes…" : "Clear history takes";
+    const pushable = canPush();
+    $("local-push-btn").hidden = !pushable;
+    $("local-push-btn").disabled = !count || transferBusy();
+    $("local-push-label").textContent = `Push ${count} to ${remoteName()}`;
+    $("local-push-hint").hidden = pushable;
 
     const confirmBox = $("local-batch-confirm");
-    confirmBox.hidden = !app.confirmBatchClear || selectedCount === 0;
+    confirmBox.hidden = !app.confirmBatchClear || count === 0;
     if (!confirmBox.hidden) {
       $("local-batch-confirm-text").textContent =
-        `Clear history takes for ${selectedCount} selected project(s)? Only the take(s) currently in use and published Media outputs are kept.`;
+        `Clear history takes in ${plural(count, "project")}? Takes in use and published Media outputs are kept; alternate takes and version history are deleted.`;
       $("local-batch-confirm-cancel").disabled = app.localClearing;
       $("local-batch-confirm-go").disabled = app.localClearing;
     }
@@ -415,114 +504,37 @@
       resultsEl.hidden = false;
       resultsEl.replaceChildren(...app.localClearResults.map((row) => {
         const failed = row.ok === false || Boolean(row.error);
-        return h("div", {class: failed ? "project-item danger" : "project-item"},
-          h("div", {class: "row between"},
-            h("div", {class: "row tight"},
-              h("span", {class: "pill", text: row.kind_label || KIND_LABELS[row.kind] || row.kind || "Project"}),
-              h("strong", {text: row.name || row.id || ""})),
-            h("span", {class: failed ? "small fail-text" : "small muted", text: row.message || row.error || ""})));
+        return h("div", {class: failed ? "result-row is-fail" : "result-row"},
+          kindBadge(row.kind, "sm"),
+          h("strong", {class: "small", text: row.name || row.id || ""}),
+          h("span", {class: failed ? "small fail-text grow" : "small muted grow", text: row.message || row.error || ""}));
       }));
     }
   };
 
-  const renderLocalProjects = () => {
-    syncSelectionWithProjects();
-    $("projects-content").hidden = false;
-    renderTransferOptions();
-    const counts = app.projects?.counts || {};
-    $("local-kind-filters").replaceChildren(...PROJECT_KINDS.map(([kind, label]) => {
-      const count = counts[kind] ?? 0;
-      const pressed = app.localKind === kind;
-      return h("button", {
-        type: "button",
-        "aria-pressed": String(pressed),
-        onclick: () => { app.localKind = kind; renderLocalProjects(); queueFit(); },
-      }, label, " ", h("span", {class: "count mono", text: String(count)}));
-    }));
+  const menuItem = (iconName, label, onclick, extra = "") => h("button", {
+    type: "button", role: "menuitem", class: `row-menu-item ${extra}`.trim(), onclick,
+  }, icon(iconName), h("span", {text: label}));
 
-    const visible = visibleLocalProjects();
-    renderBatchControls(visible);
+  const renderProjectRow = (item, onRemote) => {
+    const key = projectKey(item);
+    const name = item.name || item.id || "";
+    const selected = app.localSelected.has(key);
+    const renaming = app.editingKey === key;
+    const confirmingClear = app.confirmClearKey === key;
+    const confirming = app.confirmDeleteKey === key;
+    const menuOpen = app.menuKey === key;
+    const busy = app.localClearing;
+    const rerender = () => { renderLocalProjects(); queueFit(); };
+    const rowClass = ["prow",
+      selected ? "is-selected" : "",
+      confirmingClear ? "is-warn" : "",
+      confirming ? "is-danger" : "",
+      menuOpen ? "is-menu" : ""].filter(Boolean).join(" ");
 
-    const listEl = $("local-projects-list");
-    const renameInput = document.activeElement;
-    const restoreRenameFocus = renameInput && renameInput === listEl.querySelector(".local-rename-input");
-    $("local-projects-empty").hidden = visible.length > 0;
-    listEl.replaceChildren(...visible.map((item) => {
-      const key = projectKey(item);
-      const selected = app.localSelected.has(key);
-      const renaming = app.editingKey === key;
-      const confirmingClear = app.confirmClearKey === key;
-      const confirming = app.confirmDeleteKey === key;
-      const cardClass = confirming
-        ? "project-item danger"
-        : (confirmingClear ? "project-item warn" : (selected ? "project-item selected" : "project-item"));
-
-      const card = h("div", {class: cardClass},
-        h("div", {class: "project-row"},
-          h("div", {class: "row tight grow"},
-            h("input", {
-              type: "checkbox",
-              class: "local-check-input",
-              checked: selected,
-              disabled: app.localClearing,
-              "aria-label": `Select ${item.name || item.id}`,
-              onchange: (event) => {
-                if (event.target.checked) app.localSelected.add(key);
-                else app.localSelected.delete(key);
-                renderLocalProjects();
-                queueFit();
-              },
-            }),
-            h("div", {class: "stack-4 grow"},
-              h("div", {class: "row tight"},
-                h("span", {class: "pill", text: item.kind_label || item.kind}),
-                h("strong", {text: item.name})),
-              item.summary ? h("span", {class: "small muted", text: item.summary}) : null)),
-          h("div", {class: "row tight"},
-            h("button", {
-              type: "button",
-              class: "btn compact",
-              disabled: app.localClearing,
-              text: "Rename",
-              onclick: () => {
-                app.editingKey = key;
-                app.confirmClearKey = null;
-                app.confirmDeleteKey = null;
-                app.renameDraft = item.name || "";
-                renderLocalProjects();
-                $("local-projects-list").querySelector(".local-rename-input")?.focus();
-                queueFit();
-              },
-            }),
-            h("button", {
-              type: "button",
-              class: "btn compact warn",
-              disabled: app.localClearing,
-              text: "Clear takes",
-              onclick: () => {
-                app.confirmClearKey = confirmingClear ? null : key;
-                app.editingKey = null;
-                app.confirmDeleteKey = null;
-                renderLocalProjects();
-                queueFit();
-              },
-            }),
-            h("button", {
-              type: "button",
-              class: "btn compact danger",
-              disabled: app.localClearing,
-              text: "Remove",
-              onclick: () => {
-                app.confirmDeleteKey = key;
-                app.confirmClearKey = null;
-                app.editingKey = null;
-                renderLocalProjects();
-                queueFit();
-              },
-            }))));
-
-      if (renaming) {
-        const input = h("input", {
+    const title = renaming
+      ? h("div", {class: "rename-row"},
+        h("input", {
           type: "text",
           class: "field grow local-rename-input",
           value: app.renameDraft,
@@ -530,32 +542,151 @@
           oninput: (event) => { app.renameDraft = event.target.value; },
           onkeydown: (event) => {
             if (event.key === "Enter") { event.preventDefault(); commitRename(item); }
-            if (event.key === "Escape") { app.editingKey = null; renderLocalProjects(); queueFit(); }
+            if (event.key === "Escape") { app.editingKey = null; rerender(); }
           },
-        });
-        card.append(h("div", {class: "row tight line-above"},
-          input,
-          h("button", {type: "button", class: "btn compact primary", text: "Save name", onclick: () => commitRename(item)}),
-          h("button", {type: "button", class: "btn compact", text: "Cancel", onclick: () => { app.editingKey = null; renderLocalProjects(); queueFit(); }})));
-      }
+        }),
+        h("button", {type: "button", class: "btn compact primary", text: "Save", onclick: () => commitRename(item)}),
+        h("button", {type: "button", class: "btn compact", text: "Cancel", onclick: () => { app.editingKey = null; rerender(); }}))
+      : h("div", {class: "prow-title"},
+        h("strong", {text: name}),
+        h("span", {class: "prow-kind", text: kindLabel(item)}));
 
-      if (confirmingClear) {
-        card.append(h("div", {class: "row between line-above", role: "alert"},
-          h("span", {class: "small", text: `Clear history takes for "${item.name}"? Only the take(s) currently in use and published Media outputs are kept.`}),
-          h("div", {class: "row tight"},
-            h("button", {type: "button", class: "btn compact", disabled: app.localClearing, text: "Cancel", onclick: () => { app.confirmClearKey = null; renderLocalProjects(); queueFit(); }}),
-            h("button", {type: "button", class: "btn compact solid-warn", disabled: app.localClearing, text: "Clear history takes", onclick: () => commitClearTakes(item)}))));
-      }
+    const updated = Number(item.updated) || 0;
+    const li = h("li", {class: rowClass},
+      h("div", {class: "prow-line"},
+        h("input", {
+          type: "checkbox",
+          class: "local-check-input",
+          checked: selected,
+          disabled: busy,
+          "aria-label": `Select ${name}`,
+          onchange: (event) => {
+            if (event.target.checked) app.localSelected.add(key);
+            else app.localSelected.delete(key);
+            app.confirmBatchClear = false;
+            rerender();
+          },
+        }),
+        kindBadge(item.kind),
+        h("div", {class: "prow-main"},
+          title,
+          item.summary ? h("span", {class: "small muted", text: item.summary}) : null),
+        h("div", {class: "prow-meta"},
+          onRemote && onRemote(item)
+            ? h("span", {class: "remote-chip", title: `A project with this id or name exists on ${remoteName()}`},
+              icon("check", 12), `On ${remoteName()}`)
+            : null,
+          updated
+            ? h("time", {
+              class: "mono small muted prow-time",
+              datetime: new Date(updated * 1000).toISOString(),
+              title: new Date(updated * 1000).toLocaleString(),
+              text: relativeTime(updated),
+            })
+            : null),
+        h("div", {class: "prow-actions"},
+          h("button", {
+            type: "button",
+            class: "icon-btn",
+            disabled: busy,
+            title: "Rename",
+            "aria-label": `Rename ${name}`,
+            onclick: () => {
+              resetRowState();
+              app.editingKey = key;
+              app.renameDraft = item.name || "";
+              rerender();
+              $("local-projects-list").querySelector(".local-rename-input")?.focus();
+            },
+          }, icon("pencil")),
+          h("button", {
+            type: "button",
+            class: "icon-btn row-more",
+            disabled: busy,
+            title: "More actions",
+            "aria-label": `More actions for ${name}`,
+            "aria-haspopup": "menu",
+            "aria-expanded": String(menuOpen),
+            onclick: () => {
+              const opening = !menuOpen;
+              resetRowState();
+              app.menuKey = opening ? key : null;
+              rerender();
+              if (opening) $("local-projects-list").querySelector('.row-menu [role="menuitem"]')?.focus();
+            },
+          }, icon("more")))));
 
-      if (confirming) {
-        card.append(h("div", {class: "row between line-above", role: "alert"},
-          h("span", {class: "small", text: `Delete "${item.name}" permanently? Clips, cast, takes, and results will be removed.`}),
-          h("div", {class: "row tight"},
-            h("button", {type: "button", class: "btn compact", text: "Cancel", onclick: () => { app.confirmDeleteKey = null; renderLocalProjects(); queueFit(); }}),
-            h("button", {type: "button", class: "btn compact solid-danger", text: "Remove permanently", onclick: () => commitDelete(item)}))));
-      }
-      return card;
-    }));
+    if (menuOpen) {
+      li.append(h("div", {
+        class: "row-menu",
+        role: "menu",
+        "aria-label": `Actions for ${name}`,
+        onkeydown: (event) => {
+          if (event.key !== "Escape") return;
+          app.menuKey = null;
+          rerender();
+          $("local-projects-list").querySelector(`button[aria-label="More actions for ${CSS.escape(name)}"]`)?.focus();
+        },
+      },
+      canPush()
+        ? menuItem("up", `Push to ${remoteName()}…`, () => {
+          resetRowState();
+          app.localSelected = new Set([key]);
+          openReview("push");
+        })
+        : null,
+      menuItem("eraser", "Clear history takes…", () => { resetRowState(); app.confirmClearKey = key; rerender(); }),
+      h("div", {class: "row-menu-sep", role: "separator"}),
+      menuItem("trash", "Remove project…", () => { resetRowState(); app.confirmDeleteKey = key; rerender(); }, "danger")));
+    }
+
+    if (confirmingClear) {
+      li.append(h("div", {class: "prow-confirm is-warn", role: "alert"},
+        h("span", {class: "small"}, "Keep only the takes in use and published Media outputs for ", h("strong", {text: name}), "?"),
+        h("div", {class: "row tight"},
+          h("button", {type: "button", class: "btn compact", disabled: busy, text: "Cancel", onclick: () => { app.confirmClearKey = null; rerender(); }}),
+          h("button", {type: "button", class: "btn compact solid-warn", disabled: busy, text: "Clear takes", onclick: () => commitClearTakes(item)}))));
+    }
+
+    if (confirming) {
+      li.append(h("div", {class: "prow-confirm is-danger", role: "alert"},
+        h("span", {class: "small"}, h("strong", {text: `Remove ${name} permanently?`}), " Clips, cast, takes and results on this server are deleted. This can't be undone."),
+        h("div", {class: "row tight"},
+          h("button", {type: "button", class: "btn compact", text: "Keep", onclick: () => { app.confirmDeleteKey = null; rerender(); }}),
+          h("button", {type: "button", class: "btn compact solid-danger", text: "Remove permanently", onclick: () => commitDelete(item)}))));
+    }
+    return li;
+  };
+
+  const renderLocalProjects = () => {
+    if (!app.projects) {
+      renderTransferPanel();
+      return;
+    }
+    syncSelectionWithProjects();
+    $("projects-content").hidden = false;
+    const counts = app.projects.counts || {};
+    $("local-kind-filters").replaceChildren(...PROJECT_KINDS.map(([kind, label]) => h("button", {
+      type: "button",
+      class: "chip",
+      "aria-pressed": String(app.localKind === kind),
+      onclick: () => { app.localKind = kind; renderLocalProjects(); queueFit(); },
+    }, label, " ", h("span", {class: "count mono", text: String(counts[kind] ?? 0)}))));
+    $("local-sort").value = app.localSort;
+
+    const visible = visibleLocalProjects();
+    renderSelectionBar(visible);
+    const onRemote = isConnected() ? projectIndex(app.remoteProjects) : null;
+
+    const listEl = $("local-projects-list");
+    const renameInput = document.activeElement;
+    const restoreRenameFocus = renameInput && renameInput === listEl.querySelector(".local-rename-input");
+    $("local-projects-empty").hidden = visible.length > 0;
+    $("local-projects-empty").textContent = localProjects().length
+      ? "No saved projects match this filter."
+      : "No saved projects on this server yet.";
+    $("local-shown-count").textContent = `Showing ${visible.length} of ${localProjects().length}`;
+    listEl.replaceChildren(...visible.map((item) => renderProjectRow(item, onRemote)));
     if (restoreRenameFocus) {
       const replacement = listEl.querySelector(".local-rename-input");
       if (replacement) {
@@ -563,169 +694,295 @@
         replacement.setSelectionRange(renameInput.selectionStart, renameInput.selectionEnd, renameInput.selectionDirection);
       }
     }
+    renderTransferPanel();
   };
 
-  const renderRemoteImport = () => {
-    const hasLoaded = Boolean(app.remoteLoadedUrl);
-    $("remote-idle").hidden = hasLoaded;
-    $("remote-loaded").hidden = !hasLoaded;
-    $("remote-load-btn").disabled = Boolean(app.remoteLoading || app.runs.import?.active);
-    if (!hasLoaded) return;
-    renderTransferOptions();
-    if (app.transferDirection === "push") return;
+  // Projects: transfer rail ------------------------------------------------------
+  const renderPeers = () => {
+    $("tailscale-projects").hidden = !app.tailscaleEnabled;
+    $("url-divider").hidden = !app.tailscaleEnabled;
+    if (!app.tailscaleEnabled) return;
+    const peers = app.tailscalePeers || [];
+    const busy = transferBusy();
+    $("tailscale-refresh").disabled = Boolean(app.tailscaleDiscovering) || busy;
+    $("tailscale-refresh").textContent = app.tailscaleDiscovering ? "Discovering…" : "Discover again";
+    $("tailscale-peers").hidden = !peers.length;
+    $("tailscale-peers").replaceChildren(...peers.map((peer) => {
+      const connecting = app.remoteLoading && app.connectingPeer === peer.id;
+      const relayed = !peer.direct && Boolean(peer.relay);
+      return h("button", {
+        type: "button",
+        class: "peer-card",
+        role: "radio",
+        "aria-checked": String(app.tailscalePeer === peer.id),
+        disabled: busy,
+        onclick: guard(() => loadTransferProjects({peer_id: peer.id}, peer.id)),
+      },
+      h("span", {class: relayed ? "peer-dot relay" : "peer-dot", "aria-hidden": "true"}),
+      h("span", {class: "peer-text"},
+        h("strong", {class: "mono", text: peer.name || peer.id}),
+        h("span", {
+          class: "small muted",
+          text: peer.direct ? "Direct connection" : (relayed ? `Relayed via ${peer.relay.toUpperCase()} · transfers may be slower` : "On your tailnet"),
+        })),
+      h("span", {class: "peer-cta", text: connecting ? "Connecting…" : "Connect"}));
+    }));
+    $("tailscale-status").textContent = app.tailscaleStatus || "";
+    $("tailscale-status").hidden = !app.tailscaleStatus;
+  };
 
-    const groups = groupRemoteProjects(app.remoteProjects);
-    if (app.remoteKind !== "all" && !groups.some((g) => g.kind === app.remoteKind)) {
-      app.remoteKind = "all";
+  const renderTransferPanel = () => {
+    const connected = isConnected();
+    const busy = transferBusy();
+    $("transfer-connect").hidden = connected;
+    $("transfer-connected").hidden = !connected;
+    $("transfer-conn-label").textContent = app.remoteLoading ? "Connecting…" : (connected ? "Connected" : "Not connected");
+    $("remote-load-btn").disabled = busy;
+    $("remote-load-btn").textContent = app.remoteLoading && !app.connectingPeer ? "Connecting…" : "Connect";
+    $("remote-error").hidden = !app.remoteError;
+    $("remote-error").textContent = app.remoteError || "";
+    renderPeers();
+    if (!connected) return;
+
+    $("conn-name").textContent = remoteName();
+    $("conn-sub").textContent = [remoteSub(), plural(app.remoteProjects.length, "project")].filter(Boolean).join(" · ");
+    $("remote-disconnect").disabled = busy;
+
+    const pushing = app.transferDirection === "push";
+    $("transfer-direction").hidden = !app.tailscalePeer;
+    $("transfer-pull").setAttribute("aria-pressed", String(!pushing));
+    $("transfer-push").setAttribute("aria-pressed", String(pushing));
+    $("transfer-pull").disabled = busy;
+    $("transfer-push").disabled = busy;
+    $("transfer-pull-sub").textContent = `${remoteName()} → this server`;
+    $("transfer-push-sub").textContent = `This server → ${remoteName()}`;
+    $("transfer-pull-summary").hidden = pushing;
+    $("transfer-push-summary").hidden = !pushing;
+
+    if (!pushing) {
+      const here = projectIndex(localProjects());
+      const existing = app.remoteProjects.filter(here).length;
+      $("pull-new-count").textContent = String(app.remoteProjects.length - existing);
+      $("pull-exist-count").textContent = String(existing);
+      $("open-import").disabled = !app.remoteProjects.length;
+      $("open-import-label").textContent = app.remoteProjects.length
+        ? "Choose projects to import"
+        : `No transferable projects on ${remoteName()}`;
+      return;
     }
+    const selected = selectedLocalProjects();
+    $("push-selection").hidden = !selected.length;
+    $("push-empty").hidden = selected.length > 0;
+    $("push-selection-list").replaceChildren(...selected.map((item) => h("li", {class: "push-chip"},
+      kindBadge(item.kind, "sm"),
+      h("span", {class: "push-chip-name", text: item.name || item.id}),
+      h("button", {
+        type: "button",
+        class: "icon-btn sm",
+        "aria-label": `Remove ${item.name || item.id} from selection`,
+        onclick: () => { app.localSelected.delete(projectKey(item)); renderLocalProjects(); queueFit(); },
+      }, icon("close", 14)))));
+    $("open-push").disabled = !selected.length;
+    $("open-push-label").textContent = selected.length
+      ? `Review push of ${plural(selected.length, "project")}`
+      : "Review push";
+  };
 
-    const total = app.remoteProjects.length;
-    const selectedCount = app.remoteSelected.size;
-    $("remote-server-banner").textContent =
-      `Connected to ${app.remoteServerApp} · ${total} project${total === 1 ? "" : "s"}`
-      + (selectedCount > 0 ? ` · ${selectedCount} selected` : "");
+  // Projects: pick & review ------------------------------------------------------
+  const EXIST_OUTCOME = {
+    rename: "Kept side by side as a renamed copy",
+    skip: "Skipped — the destination stays as it is",
+    overwrite: "Replaced — unchanged files are reused, only changes move",
+  };
 
-    const visibleItems = visibleRemoteProjects();
-    const selectAllBtn = $("remote-select-all");
-    selectAllBtn.textContent = app.remoteKind === "all" ? "Select all" : "Select shown";
-    selectAllBtn.disabled = visibleItems.length === 0;
-    $("remote-clear").disabled = selectedCount === 0;
+  const renderReview = () => {
+    const pushing = app.transferDirection === "push";
+    const name = remoteName();
+    const list = pushing ? localProjects() : app.remoteProjects;
+    const selected = pushing ? app.localSelected : app.remoteSelected;
+    const existsAtDest = projectIndex(pushing ? app.remoteProjects : localProjects());
+    const destLabel = pushing ? name : "this server";
 
-    const filterEl = $("remote-kind-filters");
-    filterEl.hidden = groups.length <= 1;
-    if (groups.length > 1) {
-      const filterButtons = [
-        ["all", "All", total],
-        ...groups.map((g) => [g.kind, g.label, g.items.length]),
-      ];
-      filterEl.replaceChildren(...filterButtons.map(([kind, label, itemCount]) =>
-        h("button", {
-          type: "button",
-          "aria-pressed": String(app.remoteKind === kind),
-          onclick: () => { app.remoteKind = kind; renderRemoteImport(); queueFit(); },
-        }, label, " ", h("span", {class: "count mono", text: String(itemCount)}))));
-    } else {
-      filterEl.replaceChildren();
-    }
+    $("review-heading").textContent = pushing ? `Push to ${name}` : `Import from ${name}`;
+    const here = {name: "This server", sub: plural(localProjects().length, "project")};
+    const there = {name, sub: remoteSub()};
+    const [from, to] = pushing ? [here, there] : [there, here];
+    $("route-from-name").textContent = from.name;
+    $("route-from-sub").textContent = from.sub;
+    $("route-to-name").textContent = to.name;
+    $("route-to-sub").textContent = to.sub;
+    $("route-swap").hidden = !app.tailscalePeer;
+    $("route-swap").disabled = transferBusy();
+    $("review-pick-title").textContent = pushing ? "Projects on this server" : `Projects on ${name}`;
+    $("review-pick-sub").textContent = `Grouped by type. Badges compare each project with ${destLabel}.`;
 
-    const visibleGroups = app.remoteKind === "all"
-      ? groups
-      : groups.filter((g) => g.kind === app.remoteKind);
-    $("remote-projects-empty").hidden = visibleGroups.length > 0;
+    const newTotal = list.filter((p) => !existsAtDest(p)).length;
+    seg($("review-show"), [
+      [`All ${list.length}`, "all"],
+      [`New ${newTotal}`, "new"],
+      [`Already there ${list.length - newTotal}`, "exists"],
+    ], app.reviewShow, (value) => { app.reviewShow = value; renderReview(); queueFit(); });
 
-    const localProjects = app.projects?.projects || [];
-    const localIds = new Set(localProjects.map((p) => `${p.kind}:${p.id}`));
-    const localNames = new Set(
-      localProjects.map((p) => `${p.kind}:${String(p.name || "").toLowerCase()}`),
-    );
-    $("remote-projects-list").replaceChildren(...visibleGroups.map((group) => {
-      const groupKeys = group.items.map(projectKey);
-      const selectedInGroup = groupKeys.filter((k) => app.remoteSelected.has(k)).length;
-      const allGroupSelected = group.items.length > 0 && selectedInGroup === group.items.length;
+    const q = app.reviewQuery.trim().toLowerCase();
+    const shown = list.filter((p) => {
+      const exists = existsAtDest(p);
+      if (app.reviewShow === "new" && exists) return false;
+      if (app.reviewShow === "exists" && !exists) return false;
+      return !q || String(p.name || "").toLowerCase().includes(q) || String(p.summary || "").toLowerCase().includes(q);
+    });
+    app.reviewShown = shown;
+    $("remote-select-all").textContent = `Select ${shown.length} shown`;
+    $("remote-select-all").disabled = !shown.length;
+    $("remote-clear").disabled = !selected.size;
 
-      return h("section", {class: "remote-group", "data-kind": group.kind},
+    const groups = groupRemoteProjects(shown);
+    const empty = $("remote-projects-empty");
+    empty.hidden = groups.length > 0;
+    empty.textContent = !list.length
+      ? (pushing ? "No local projects to push." : "No transferable projects found on this server.")
+      : "Nothing matches this filter.";
+
+    const rerender = () => { renderReview(); queueFit(); };
+    $("remote-projects-list").replaceChildren(...groups.map((group) => {
+      const keys = group.items.map(projectKey);
+      const picked = keys.filter((k) => selected.has(k)).length;
+      const allOn = picked === keys.length;
+      return h("section", {class: "remote-group", "data-kind": group.kind, "aria-label": group.label},
         h("div", {class: "remote-group-head"},
           h("div", {class: "row tight"},
-            h("span", {class: "pill", text: group.label}),
+            kindBadge(group.kind, "sm"),
+            h("h4", {class: "group-title", text: group.label}),
             h("span", {
               class: "small muted mono",
-              text: selectedInGroup > 0
-                ? `${selectedInGroup}/${group.items.length} selected`
-                : `${group.items.length} project${group.items.length === 1 ? "" : "s"}`,
+              text: picked ? `${picked}/${keys.length} selected` : plural(keys.length, "project"),
             })),
           h("button", {
             type: "button",
-            class: "btn compact remote-group-toggle",
-            text: allGroupSelected ? "Clear" : "Select all",
+            class: "btn compact ghost remote-group-toggle",
+            text: allOn ? "Clear" : "Select all",
             onclick: () => {
-              if (allGroupSelected) {
-                for (const k of groupKeys) app.remoteSelected.delete(k);
-              } else {
-                for (const k of groupKeys) app.remoteSelected.add(k);
+              for (const k of keys) {
+                if (allOn) selected.delete(k);
+                else selected.add(k);
               }
-              renderRemoteImport();
-              queueFit();
+              rerender();
             },
           })),
-        h("div", {class: "project-list"}, ...group.items.map((rp) => {
-          const key = projectKey(rp);
-          const checked = app.remoteSelected.has(key);
-          const collides = localIds.has(`${rp.kind}:${rp.id}`)
-            || localNames.has(`${rp.kind}:${String(rp.name || "").toLowerCase()}`);
-          const matchBadge = collides
-            ? (app.conflict === "overwrite" ? "Exists locally · incremental sync" : "Matches local")
-            : "";
+        h("div", {class: "project-list"}, ...group.items.map((p) => {
+          const key = projectKey(p);
+          const checked = selected.has(key);
+          const exists = existsAtDest(p);
+          const [badgeText, badgeClass] = !exists
+            ? ["New", "pill"]
+            : app.conflict === "skip"
+              ? ["Exists · will skip", "pill muted-pill"]
+              : app.conflict === "overwrite"
+                ? ["Exists · incremental sync", "pill warn"]
+                : ["Exists · kept as a copy", "pill warn"];
+          const meta = [p.summary, p.updated ? `updated ${relativeTime(p.updated)}` : ""].filter(Boolean).join(" · ");
           return h("label", {class: checked ? "project-check selected" : "project-check"},
             h("input", {
               type: "checkbox",
               checked,
+              "aria-label": `Select ${p.name || p.id}`,
               onchange: (event) => {
-                if (event.target.checked) app.remoteSelected.add(key);
-                else app.remoteSelected.delete(key);
-                renderRemoteImport();
-                queueFit();
+                if (event.target.checked) selected.add(key);
+                else selected.delete(key);
+                rerender();
               },
             }),
             h("span", {class: "stack-4 grow"},
-              h("span", {class: "row tight"},
-                h("strong", {class: "project-check-title", text: rp.name}),
-                matchBadge ? h("span", {class: app.conflict === "overwrite" ? "pill" : "pill warn", text: matchBadge}) : null),
-              rp.summary ? h("span", {class: "small muted", text: rp.summary}) : null));
+              h("strong", {class: "project-check-title", text: p.name || p.id}),
+              meta ? h("span", {class: "small muted", text: meta}) : null),
+            h("span", {class: `${badgeClass} status-badge`}, h("span", {class: "dot", "aria-hidden": "true"}), badgeText));
         })));
     }));
 
-  };
+    const picked = list.filter((p) => selected.has(projectKey(p)));
+    const existing = picked.filter(existsAtDest).length;
+    $("review-selected-count").textContent = `${picked.length} selected`;
+    $("review-new-count").textContent = String(picked.length - existing);
+    $("review-new-label").textContent = `New at ${destLabel}`;
+    $("review-exist-count").textContent = String(existing);
+    $("review-exist-label").textContent = `Already at ${destLabel}`;
+    $("review-exist-outcome").textContent = existing ? EXIST_OUTCOME[app.conflict] : "No conflicts in this selection";
+    $("review-exist-row").classList.toggle("has-conflict", existing > 0);
 
-  const renderTransferOptions = () => {
-    if (!app.remoteLoadedUrl) return;
-    const pushing = app.transferDirection === "push";
-    const direction = $("transfer-direction");
-    direction.hidden = !app.tailscalePeer;
-    $("transfer-pull").setAttribute("aria-pressed", String(!pushing));
-    $("transfer-push").setAttribute("aria-pressed", String(pushing));
-    $("remote-pull-selection").hidden = pushing;
+    $("conflict-legend").textContent = `If a project already exists at ${destLabel}`;
+    $("remote-conflict").replaceChildren(...CONFLICT_MODES.map(([mode, label, desc]) => h("button", {
+      type: "button",
+      class: "card-radio",
+      role: "radio",
+      "aria-checked": String(app.conflict === mode),
+      onclick: () => { app.conflict = mode; rerender(); },
+    }, h("strong", {class: "small-title", text: label}), h("span", {class: "small muted", text: desc}))));
 
-    const selected = pushing ? selectedLocalProjects() : selectedRemoteProjects();
-    const hasStoryboard = selected.some((project) => project.kind === "storyboard");
-    $("remote-storyboard-takes-wrap").hidden = !hasStoryboard;
-    if (hasStoryboard) {
+    const storyboards = picked.filter((p) => p.kind === "storyboard").length;
+    $("remote-storyboard-takes-wrap").hidden = !storyboards;
+    if (storyboards) {
+      $("storyboard-takes-legend").textContent = `Storyboard takes · ${plural(storyboards, "storyboard")} selected`;
       seg($("remote-storyboard-takes"), STORYBOARD_TAKES_MODES.map(([mode, label]) => [label, mode]),
-        app.storyboardTakes, (mode) => { app.storyboardTakes = mode; renderTransferOptions(); queueFit(); });
-      const note = STORYBOARD_TAKES_NOTES[app.storyboardTakes] || "";
-      $("storyboard-takes-note").hidden = !note;
-      $("storyboard-takes-note").textContent = note;
+        app.storyboardTakes, (mode) => { app.storyboardTakes = mode; rerender(); });
+      $("storyboard-takes-note").textContent = STORYBOARD_TAKES_NOTES[app.storyboardTakes] || "";
     }
-
-    seg($("remote-conflict"), CONFLICT_MODES.map(([mode, label]) => [label, mode]),
-      app.conflict, (mode) => { app.conflict = mode; renderRemoteImport(); queueFit(); });
-
-    const overwriteWarning = $("overwrite-warning");
-    overwriteWarning.hidden = app.conflict !== "overwrite";
-    overwriteWarning.textContent = app.tailscalePeer
-      ? "Pull and push reuse unchanged files when supported by the destination. Overwrite replaces the matching project."
-      : "Incremental sync downloads changed or new files and reuses unchanged local media.";
 
     $("transfer-destination").textContent = pushing
-      ? `Destination: ${app.remoteServerApp}. Select projects in the local list.`
-      : "Destination: This server.";
+      ? `Destination: ${name}. Files it already has are reused when supported.`
+      : "Destination: this server. Unchanged local clips, stems, cast and takes are reused.";
+    const running = Boolean(app.runs.import?.active);
+    const busy = transferBusy();
     $("remote-import-btn").hidden = pushing;
     $("remote-push-btn").hidden = !pushing;
-    renderTransferActions();
+    const button = pushing ? $("remote-push-btn") : $("remote-import-btn");
+    button.disabled = busy || !picked.length;
+    button.textContent = running
+      ? "Another transfer is running"
+      : (picked.length ? `${pushing ? "Push" : "Import"} ${plural(picked.length, "project")}` : "Select at least one project");
   };
 
-  const renderTransferActions = () => {
-    const busy = Boolean(app.remoteLoading || app.startingRuns.has("import") || app.runs.import?.active);
-    $("remote-load-btn").disabled = busy;
-    $("transfer-pull").disabled = busy;
-    $("transfer-push").disabled = busy;
-    for (const [id, count, verb, emptyLabel] of [
-      ["remote-import-btn", app.remoteSelected.size, "Import", "Select projects to import"],
-      ["remote-push-btn", app.localSelected.size, "Push", "Select local projects to push"],
-    ]) {
-      const button = $(id);
-      button.disabled = busy || count === 0;
-      button.textContent = count ? `${verb} ${count} project${count === 1 ? "" : "s"}` : emptyLabel;
-    }
+  // Projects: views --------------------------------------------------------------
+  const renderProjectsView = () => {
+    let view = app.projectsView;
+    if (view === "review" && !isConnected()) view = "manage";
+    if (view === "run" && !visibleRun() && !app.startingRuns.has("import")) view = "manage";
+    app.projectsView = view;
+    $("projects-manage").hidden = view !== "manage";
+    $("projects-review").hidden = view !== "review";
+    $("projects-run").hidden = view !== "run";
+    renderLocalProjects();
+    if (view === "review") renderReview();
+  };
+  const renderRemoteImport = () => renderProjectsView();
+
+  const focusHeading = (id) => {
+    const heading = $(id);
+    try { heading.focus({preventScroll: true}); } catch { /* Ignore focus errors. */ }
+    try { (window.frameElement ? window.parent : window).scrollTo({top: 0}); } catch { window.scrollTo(0, 0); }
+  };
+
+  const showProjectsView = (view) => {
+    app.projectsView = view;
+    resetRowState();
+    renderProjectsView();
+    queueFit();
+    if (view === "run") focusHeading("run-heading");
+  };
+
+  const openReview = (direction = app.transferDirection) => {
+    if (!isConnected()) return;
+    app.transferDirection = direction === "push" && app.tailscalePeer ? "push" : "pull";
+    app.reviewShow = "all";
+    app.reviewQuery = "";
+    $("review-search").value = "";
+    showProjectsView("review");
+    focusHeading("review-heading");
+  };
+
+  // Projects: transfer run -------------------------------------------------------
+  const renderTransferControls = () => {
+    if (app.projects) renderSelectionBar(visibleLocalProjects());
+    renderTransferPanel();
+    if (app.projectsView === "review" && isConnected()) renderReview();
   };
 
   const TRANSFER_TERMINAL_STATES = new Set(["done", "up_to_date", "skipped", "cancelled", "failed"]);
@@ -738,7 +995,8 @@
 
   const transferPhaseClass = (state) => {
     if (state === "failed") return "pill fail transfer-phase";
-    if (state === "active" || state === "done") return "pill transfer-phase";
+    if (state === "active") return "pill solid-pill transfer-phase";
+    if (state === "done" || state === "up_to_date") return "pill transfer-phase";
     return "pill muted-pill transfer-phase";
   };
 
@@ -759,7 +1017,11 @@
       "data-role": "abort-all",
       text: "Abort all",
       hidden: true,
-      onclick: () => abortTransfer({all: true}),
+      onclick: () => {
+        app.confirmAbortAll = true;
+        renderTransferRun(app.runs.import);
+        queueFit();
+      },
     });
     const dismissBtn = h("button", {
       type: "button",
@@ -769,16 +1031,29 @@
       hidden: true,
       onclick: () => {
         app.dismissedTransferRunId = runId;
+        app.projectsView = "manage";
         renderTransferRun(app.runs.import);
+        renderProjectsView();
         queueFit();
       },
     });
-    const listEl = h("div", {class: "transfer-items", "data-role": "items"}, ...items.map((item, idx) =>
-      h("div", {class: transferItemClass(item.state), "data-index": String(idx)},
+    const confirmAbort = h("div", {class: "callout fail row between small", "data-role": "abort-confirm", role: "alert", hidden: true},
+      h("span", {"data-role": "abort-confirm-text"}),
+      h("div", {class: "row tight"},
+        h("button", {
+          type: "button", class: "btn compact", text: "Keep going",
+          onclick: () => { app.confirmAbortAll = false; renderTransferRun(app.runs.import); queueFit(); },
+        }),
+        h("button", {
+          type: "button", class: "btn compact solid-danger", "data-role": "abort-confirm-go", text: "Abort",
+          onclick: () => { app.confirmAbortAll = false; abortTransfer({all: true}); },
+        })));
+    const listEl = h("ol", {class: "transfer-items", "data-role": "items", "aria-label": "Projects in this transfer"}, ...items.map((item, idx) =>
+      h("li", {class: transferItemClass(item.state), "data-index": String(idx)},
         h("div", {class: "transfer-item-head"},
           h("div", {class: "transfer-item-left"},
             h("span", {class: "transfer-dot", "aria-hidden": "true"}),
-            h("span", {class: "pill transfer-kind", "data-role": "kind", text: item.kind_label || KIND_LABELS[item.kind] || item.kind || "Project"}),
+            kindBadge(item.kind, "sm"),
             h("strong", {class: "transfer-item-name", "data-role": "name", text: item.name || item.id || ""})),
           h("div", {class: "row tight"},
             h("span", {class: transferPhaseClass(item.state), "data-role": "phase", text: item.phase || "Queued"}),
@@ -787,6 +1062,7 @@
               class: "btn compact danger transfer-abort-item",
               "data-role": "abort-item",
               text: "Abort",
+              "aria-label": `Abort ${item.name || item.id || "project"}`,
               hidden: true,
               onclick: () => abortTransfer({index: idx}),
             }))),
@@ -799,20 +1075,21 @@
 
     prog.replaceChildren(
       h("div", {class: "transfer-head"},
-        h("strong", {class: "transfer-title", "data-role": "title"}),
+        h("div", {class: "stack-4"},
+          h("strong", {class: "transfer-title", "data-role": "title"}),
+          h("span", {class: "transfer-sub", "data-role": "sub", hidden: true})),
         h("div", {class: "row tight"},
-          h("span", {class: "mono small ink", "data-role": "pct"}),
+          h("span", {class: "mono transfer-pct ink", "data-role": "pct"}),
           abortAllBtn,
           dismissBtn)),
       h("div", {class: "transfer-overall", "data-role": "overall"},
-        h("div", {class: "bar-track lg"}, h("div", {class: "bar-fill", "data-role": "overall-fill"})),
-        h("span", {class: "transfer-sub", "data-role": "sub", hidden: true})),
+        h("div", {class: "bar-track lg"}, h("div", {class: "bar-fill", "data-role": "overall-fill"}))),
+      confirmAbort,
       listEl);
   };
 
-  const renderTransferRun = (previous) => {
+  const renderTransferCard = (previous) => {
     const importRun = app.runs.import;
-    renderTransferActions();
     const prog = $("remote-progress");
     const resBox = $("remote-results");
 
@@ -866,7 +1143,7 @@
 
     const verb = importRun.direction === "push" ? "Pushing" : "Importing";
     const titleText = active
-      ? `${verb} ${total} project${total === 1 ? "" : "s"}`
+      ? `${verb} ${plural(total, "project")}`
       : (importRun.error || importRun.message || `Transfer finished (${total} processed)`);
     const titleEl = prog.querySelector('[data-role="title"]');
     if (titleEl.textContent !== titleText) titleEl.textContent = titleText;
@@ -876,22 +1153,29 @@
       : (active ? 0 : 100);
     const pctEl = prog.querySelector('[data-role="pct"]');
     pctEl.hidden = !active;
-    if (active) {
-      const pctText = total > 1 ? `${doneCount}/${total} done · ${overallPct}%` : `${overallPct}%`;
-      if (pctEl.textContent !== pctText) pctEl.textContent = pctText;
-    }
+    if (active && pctEl.textContent !== `${overallPct}%`) pctEl.textContent = `${overallPct}%`;
 
     const abortAllBtn = prog.querySelector('[data-role="abort-all"]');
+    const abortingAll = String(importRun.status || "").startsWith("Aborting");
     abortAllBtn.hidden = !active;
     if (active) {
-      const abortingAll = String(importRun.status || "").startsWith("Aborting");
       abortAllBtn.disabled = abortingAll;
       abortAllBtn.textContent = abortingAll ? "Aborting…" : (total > 1 ? "Abort all" : "Abort");
+    }
+    const unfinished = total - doneCount;
+    const confirmBox = prog.querySelector('[data-role="abort-confirm"]');
+    if (!active || abortingAll) app.confirmAbortAll = false;
+    confirmBox.hidden = !app.confirmAbortAll;
+    if (app.confirmAbortAll) {
+      const finished = total - unfinished;
+      prog.querySelector('[data-role="abort-confirm-text"]').textContent =
+        `Abort ${plural(unfinished, "unfinished project")}?` + (finished ? ` ${plural(finished, "finished project")} stay as they are.` : "");
+      prog.querySelector('[data-role="abort-confirm-go"]').textContent = `Abort ${unfinished}`;
     }
     prog.querySelector('[data-role="dismiss"]').hidden = active;
 
     const overallWrap = prog.querySelector('[data-role="overall"]');
-    overallWrap.hidden = !active && Boolean(importRun.error);
+    overallWrap.hidden = !active;
     prog.querySelector('[data-role="overall-fill"]').style.width = `${active ? overallPct : 100}%`;
 
     const subEl = prog.querySelector('[data-role="sub"]');
@@ -907,6 +1191,9 @@
           doneCount ? `${doneCount} done` : "",
         ].filter(Boolean).join(" · ");
       }
+    } else if (total > 1) {
+      const ok = items.filter((it) => it.state === "done" || it.state === "up_to_date").length;
+      subText = [`${ok} of ${total} transferred`, failedCount ? `${failedCount} failed` : ""].filter(Boolean).join(" · ");
     }
     subEl.hidden = !subText;
     if (subEl.textContent !== subText) subEl.textContent = subText;
@@ -959,6 +1246,72 @@
         if (showDetail && detailEl.textContent !== itemDetail) detailEl.textContent = itemDetail;
       }
     });
+  };
+
+  const runStats = (run) => {
+    const items = Array.isArray(run?.items) ? run.items : [];
+    const count = (states) => items.filter((it) => states.includes(it.state)).length;
+    return {items, total: items.length, ok: count(["done", "up_to_date"]), failed: count(["failed"])};
+  };
+
+  // Rail summary card, run-view heading, retry and settings.
+  const renderRunChrome = () => {
+    const run = visibleRun();
+    const card = $("transfer-last");
+    card.hidden = !run;
+    if (!run) return;
+    const stats = runStats(run);
+    const pushing = run.direction === "push";
+    const last = app.lastTransfer && app.lastTransfer.runId === run.id ? app.lastTransfer : null;
+    const where = last?.remote || "";
+    const pct = Number.isFinite(run.progress) ? Math.round(Math.min(1, Math.max(0, run.progress)) * 100) : 0;
+    const failedAll = Boolean(run.error) || (stats.total > 0 && stats.failed === stats.total);
+    const state = run.active ? "is-active" : (failedAll ? "is-fail" : (stats.failed ? "is-warn" : "is-done"));
+    card.className = `panel transfer-last ${state}`;
+
+    const noun = pushing ? "Push" : "Import";
+    let title;
+    if (run.active) title = `${pushing ? "Pushing" : "Importing"} ${plural(stats.total || 1, "project")}`;
+    else if (run.error) title = `${noun} failed`;
+    else if (stats.total) title = `${noun} finished · ${stats.ok} of ${stats.total} transferred`;
+    else title = run.message || `${noun} finished`;
+    $("transfer-last-title").textContent = title;
+    const route = where ? (pushing ? `to ${where}` : `from ${where}`) : "";
+    $("transfer-last-sub").textContent = run.active
+      ? [`${pct}%`, route].filter(Boolean).join(" · ")
+      : ([stats.failed ? `${stats.failed} failed` : "", route].filter(Boolean).join(" · ") || run.error || run.message || "");
+    $("transfer-last-bar").hidden = !run.active;
+    $("transfer-last-fill").style.width = `${pct}%`;
+
+    $("run-heading").textContent = run.active
+      ? (where ? `${pushing ? "Pushing to" : "Importing from"} ${where}` : `${pushing ? "Pushing" : "Importing"} projects`)
+      : `${noun} finished`;
+
+    const retryable = !run.active && stats.failed > 0 && Boolean(last?.payload);
+    $("run-retry").hidden = !retryable;
+    $("run-retry").disabled = transferBusy();
+    $("run-retry").textContent = `Retry ${stats.failed} failed`;
+    $("run-new").hidden = run.active || !isConnected();
+
+    const rows = [
+      ["Direction", pushing ? "Push" : "Import"],
+      where ? [pushing ? "To" : "From", where] : null,
+      last?.conflict ? ["Existing projects", last.conflict] : null,
+      last?.takes ? ["Storyboard takes", last.takes] : null,
+      last?.startedAt ? ["Started", last.startedAt.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})] : null,
+    ].filter(Boolean);
+    $("run-settings").replaceChildren(...rows.map(([label, value]) => h("div", {},
+      h("dt", {text: label}),
+      h("dd", {text: value}))));
+  };
+
+  const renderTransferRun = (previous) => {
+    renderTransferCard(previous);
+    renderRunChrome();
+    renderTransferControls();
+    if (app.projectsView === "run" && ($("projects-run").hidden || (!visibleRun() && !app.startingRuns.has("import")))) {
+      renderProjectsView();
+    }
   };
 
   const renderModels = () => {
@@ -1056,62 +1409,128 @@
   const loadTransferProjects = async (payload, peer = null) => {
     if (app.remoteLoading) return;
     app.remoteLoading = true;
-    renderRemoteImport();
+    app.connectingPeer = peer;
+    app.remoteError = "";
+    renderProjectsView();
     try {
       const data = await post("/projects/remote", payload);
       app.tailscalePeer = peer;
       app.remoteLoadedUrl = peer || payload.url;
-      app.remoteServerApp = peer ? `${$("tailscale-peer").selectedOptions[0]?.textContent || "Workshop"} (Tailscale)`
-        : data.app || "remote server";
+      app.remoteApp = data.app || "";
+      app.remoteServerApp = peer ? (peerById(peer)?.name || data.app || "Workshop") : (data.app || "remote server");
       app.remoteProjects = data.projects || [];
-      app.remoteKind = "all";
       app.remoteSelected = new Set();
       app.transferDirection = "pull";
-      toast(`Loaded ${app.remoteProjects.length} project(s) from ${app.remoteServerApp}.`);
+      toast(`Connected to ${app.remoteServerApp} · ${plural(app.remoteProjects.length, "project")}.`);
+    } catch (error) {
+      const message = String(error?.message || "Could not connect.");
+      const authHint = /\b(401|403)\b|unauthori[sz]ed|forbidden/i.test(message);
+      app.remoteError = authHint && !peer
+        ? `${message} Modal endpoints need a Modal-Key and Modal-Secret — add them under Authentication, then connect again.`
+        : message;
+      if (authHint && !peer) $("remote-auth").open = true;
+      throw error;
     } finally {
-      $("tailscale-peer").value = app.tailscalePeer || "";
       app.remoteLoading = false;
-      renderRemoteImport();
+      app.connectingPeer = null;
+      renderProjectsView();
       queueFit();
     }
   };
 
+  const disconnectRemote = () => {
+    if (transferBusy()) return;
+    app.tailscalePeer = null;
+    app.remoteLoadedUrl = "";
+    app.remoteServerApp = "";
+    app.remoteApp = "";
+    app.remoteProjects = [];
+    app.remoteSelected = new Set();
+    app.transferDirection = "pull";
+    app.remoteError = "";
+    if (app.projectsView === "review") app.projectsView = "manage";
+    renderProjectsView();
+    queueFit();
+  };
+
   const discoverWorkshop = async () => {
     app.tailscaleDiscovered = true;
-    const select = $("tailscale-peer");
-    const status = $("tailscale-status");
-    $("tailscale-refresh").disabled = true;
-    select.disabled = true;
-    status.textContent = "Looking for Workshop on Tailscale…";
+    app.tailscaleDiscovering = true;
+    app.tailscaleStatus = "Looking for workshops on Tailscale…";
+    renderTransferPanel();
     try {
       const {peers} = await request("GET", "/projects/tailscale");
-      app.tailscalePeers = peers;
-      select.replaceChildren(h("option", {value: "", text: "Select a Workshop"}),
-        ...peers.map((peer) => {
-          const linkNote = peer.direct
-            ? " · Direct P2P"
-            : (peer.relay ? ` · Relayed (${peer.relay.toUpperCase()})` : "");
-          return h("option", {value: peer.id, text: `${peer.name}${linkNote}`});
-        }));
-      select.disabled = !peers.length;
-      select.value = app.tailscalePeer || "";
-      const activePeer = peers.find((peer) => peer.id === select.value) || (peers.length === 1 ? peers[0] : null);
-      status.textContent = !peers.length
-        ? "No tagged Workshop is online."
-        : (activePeer && !activePeer.direct && activePeer.relay
-          ? `Connected via Tailscale DERP relay (${activePeer.relay.toUpperCase()}) — direct P2P UDP not established yet.`
-          : "");
-      if (peers.length === 1 && !app.remoteLoadedUrl) {
-        select.value = peers[0].id;
-        await loadTransferProjects({peer_id: select.value}, select.value);
+      app.tailscalePeers = peers || [];
+      app.tailscaleStatus = app.tailscalePeers.length ? "" : "No tagged workshop is online.";
+      if (app.tailscalePeers.length === 1 && !app.remoteLoadedUrl) {
+        app.tailscaleDiscovering = false;
+        await loadTransferProjects({peer_id: app.tailscalePeers[0].id}, app.tailscalePeers[0].id);
       }
     } catch (error) {
-      status.textContent = error.message;
+      app.tailscaleStatus = error.message;
     } finally {
-      $("tailscale-refresh").disabled = false;
+      app.tailscaleDiscovering = false;
+      renderTransferPanel();
       queueFit();
     }
   };
+
+  const launchTransfer = async (payload, meta) => {
+    const previous = app.runs.import;
+    if (previous && !previous.active) app.dismissedTransferRunId = previous.id;
+    app.lastTransfer = {...meta, payload, runId: null, startedAt: new Date()};
+    app.confirmAbortAll = false;
+    app.projectsView = "run";
+    resetRowState();
+    try {
+      await startRun("import", "/projects/import", payload);
+    } finally {
+      if (app.runs.import && app.runs.import.id !== previous?.id) app.lastTransfer.runId = app.runs.import.id;
+      renderRunChrome();
+      renderProjectsView();
+      if (app.projectsView === "run") focusHeading("run-heading");
+      queueFit();
+    }
+  };
+
+  const startReviewedTransfer = guard(async () => {
+    const pushing = app.transferDirection === "push";
+    const picked = pushing ? selectedLocalProjects() : selectedRemoteProjects();
+    if (!picked.length || (pushing && !app.tailscalePeer)) return;
+    const items = picked.map((p) => ({kind: p.kind, id: p.id, name: p.name || ""}));
+    const payload = pushing
+      ? {
+        peer_id: app.tailscalePeer, direction: "push", items,
+        conflict: app.conflict, storyboard_takes: app.storyboardTakes,
+      }
+      : {
+        url: app.tailscalePeer ? "" : app.remoteLoadedUrl,
+        peer_id: app.tailscalePeer,
+        items,
+        conflict: app.conflict,
+        storyboard_takes: app.storyboardTakes,
+        modal_key: $("modal-key").value,
+        modal_secret: $("modal-secret").value,
+      };
+    const hasStoryboard = picked.some((p) => p.kind === "storyboard");
+    await launchTransfer(payload, {
+      direction: pushing ? "push" : "pull",
+      remote: remoteName(),
+      conflict: CONFLICT_MODES.find(([mode]) => mode === app.conflict)?.[1] || "",
+      takes: hasStoryboard ? (STORYBOARD_TAKES_MODES.find(([mode]) => mode === app.storyboardTakes)?.[1] || "") : "",
+    });
+  });
+
+  const retryFailedTransfer = guard(async () => {
+    const run = app.runs.import;
+    const last = app.lastTransfer;
+    if (!run || run.active || !last?.payload || last.runId !== run.id) return;
+    const failed = runStats(run).items
+      .filter((it) => it.state === "failed")
+      .map((it) => ({kind: it.kind, id: it.id, name: it.name || ""}));
+    if (!failed.length) return;
+    await launchTransfer({...last.payload, items: failed}, last);
+  });
 
   // Actions & run polling -------------------------------------------------------
   const saveDrama3 = guard(async (backend, model, comfyExperts) => {
@@ -1308,7 +1727,7 @@
     session: ["transfer discovery and operation status", "/session", (data, before) => {
       takeRuns(data.runs, before);
       app.tailscaleEnabled = Boolean(data.tailscale_projects);
-      $("tailscale-projects").hidden = !app.tailscaleEnabled;
+      renderTransferPanel();
       if (app.tab === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
     }],
   };
@@ -1425,7 +1844,7 @@
     }));
 
     $("projects-refresh").addEventListener("click", async () => {
-      if (await loadSection("projects")) toast(`Showing ${app.projects.projects.length} local project(s).`);
+      if (await loadSection("projects")) toast(`Showing ${plural(app.projects.projects.length, "local project")}.`);
     });
 
     $("local-search").addEventListener("input", (event) => {
@@ -1434,14 +1853,14 @@
       queueFit();
     });
 
+    $("local-sort").addEventListener("change", (event) => {
+      app.localSort = event.target.value;
+      renderLocalProjects();
+      queueFit();
+    });
+
     $("local-select-all").addEventListener("click", () => {
-      const visible = visibleLocalProjects();
-      const allSelected = visible.length > 0 && visible.every((item) => app.localSelected.has(projectKey(item)));
-      for (const item of visible) {
-        const key = projectKey(item);
-        if (allSelected) app.localSelected.delete(key);
-        else app.localSelected.add(key);
-      }
+      for (const item of visibleLocalProjects()) app.localSelected.add(projectKey(item));
       renderLocalProjects();
       queueFit();
     });
@@ -1456,8 +1875,7 @@
     $("local-batch-clear-btn").addEventListener("click", () => {
       if (!app.localSelected.size) return;
       app.confirmBatchClear = !app.confirmBatchClear;
-      app.confirmClearKey = null;
-      app.confirmDeleteKey = null;
+      resetRowState();
       renderLocalProjects();
       queueFit();
     });
@@ -1469,10 +1887,25 @@
     });
 
     $("local-batch-confirm-go").addEventListener("click", commitBatchClearTakes);
+    $("local-push-btn").addEventListener("click", () => openReview("push"));
+
+    // Close an open row menu when clicking anywhere else.
+    document.addEventListener("click", (event) => {
+      if (!app.menuKey || event.target.closest(".row-menu, .row-more")) return;
+      app.menuKey = null;
+      renderLocalProjects();
+      queueFit();
+    });
 
     $("remote-load-form").addEventListener("submit", guard(async (event) => {
       event.preventDefault();
       const url = $("remote-url").value.trim();
+      if (!url) {
+        app.remoteError = "Enter a Studio or Workshop URL first.";
+        renderTransferPanel();
+        $("remote-url").focus();
+        return;
+      }
       await loadTransferProjects({
         url,
         modal_key: $("modal-key").value,
@@ -1481,60 +1914,55 @@
     }));
 
     $("tailscale-refresh").addEventListener("click", discoverWorkshop);
-    $("tailscale-peer").addEventListener("change", guard(async (event) => {
-      const peer = event.target.value;
-      if (peer) await loadTransferProjects({peer_id: peer}, peer);
-      else if (app.tailscalePeer) {
-        app.tailscalePeer = null;
-        app.remoteLoadedUrl = "";
-        renderRemoteImport();
-        queueFit();
-      }
-    }));
-
-    $("remote-select-all").addEventListener("click", () => {
-      for (const rp of visibleRemoteProjects()) app.remoteSelected.add(projectKey(rp));
-      renderRemoteImport();
-      queueFit();
-    });
-
-    $("remote-clear").addEventListener("click", () => {
-      app.remoteSelected = new Set();
-      renderRemoteImport();
-      queueFit();
-    });
+    $("remote-disconnect").addEventListener("click", disconnectRemote);
 
     for (const direction of ["pull", "push"]) {
       $(`transfer-${direction}`).addEventListener("click", () => {
         app.transferDirection = direction;
-        renderRemoteImport();
+        renderTransferPanel();
         queueFit();
       });
     }
 
-    $("remote-import-btn").addEventListener("click", guard(async () => {
-      const items = selectedRemoteProjects()
-        .map((rp) => ({kind: rp.kind, id: rp.id, name: rp.name || ""}));
-      await startRun("import", "/projects/import", {
-        url: app.tailscalePeer ? "" : app.remoteLoadedUrl,
-        peer_id: app.tailscalePeer,
-        items,
-        conflict: app.conflict,
-        storyboard_takes: app.storyboardTakes,
-        modal_key: $("modal-key").value,
-        modal_secret: $("modal-secret").value,
-      });
-    }));
+    $("open-import").addEventListener("click", () => openReview("pull"));
+    $("open-push").addEventListener("click", () => openReview("push"));
+    $("review-back").addEventListener("click", () => showProjectsView("manage"));
+    $("run-back").addEventListener("click", () => showProjectsView("manage"));
+    $("transfer-last-open").addEventListener("click", () => showProjectsView("run"));
+    $("run-new").addEventListener("click", () => openReview(app.transferDirection));
+    $("run-retry").addEventListener("click", retryFailedTransfer);
 
-    $("remote-push-btn").addEventListener("click", guard(async () => {
-      const items = selectedLocalProjects();
-      if (!items.length || !app.tailscalePeer) return;
-      if (app.conflict === "overwrite" && !window.confirm(`Overwrite matching projects on ${app.remoteServerApp}?`)) return;
-      await startRun("import", "/projects/import", {
-        peer_id: app.tailscalePeer, direction: "push", items,
-        conflict: app.conflict, storyboard_takes: app.storyboardTakes,
-      });
-    }));
+    $("route-swap").addEventListener("click", () => {
+      if (!app.tailscalePeer) return;
+      app.transferDirection = app.transferDirection === "push" ? "pull" : "push";
+      app.reviewShow = "all";
+      renderReview();
+      renderTransferPanel();
+      queueFit();
+    });
+
+    $("review-search").addEventListener("input", (event) => {
+      app.reviewQuery = event.target.value;
+      renderReview();
+      queueFit();
+    });
+
+    $("remote-select-all").addEventListener("click", () => {
+      const selected = app.transferDirection === "push" ? app.localSelected : app.remoteSelected;
+      for (const item of app.reviewShown || []) selected.add(projectKey(item));
+      renderReview();
+      queueFit();
+    });
+
+    $("remote-clear").addEventListener("click", () => {
+      if (app.transferDirection === "push") app.localSelected.clear();
+      else app.remoteSelected = new Set();
+      renderReview();
+      queueFit();
+    });
+
+    $("remote-import-btn").addEventListener("click", startReviewedTransfer);
+    $("remote-push-btn").addEventListener("click", startReviewedTransfer);
 
     $("models-refresh").addEventListener("click", async () => {
       if (await loadSection("models", "/models?refresh=1")) {

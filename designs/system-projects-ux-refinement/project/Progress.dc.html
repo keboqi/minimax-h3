@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>System · Transfer progress &amp; results</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&amp;family=IBM+Plex+Mono:wght@500;600&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #065f51; text-decoration: none; }
+a:hover { color: #087f6c; text-decoration: underline; }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+.mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+</style>
+</helmet>
+<div style="min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; font-size: 15px; line-height: 1.45">
+
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px clamp(16px, 3vw, 40px); background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px">
+      <span aria-hidden="true" style="display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: #087f6c; color: #ffffff; font-size: 13px">PS</span>
+      <span>Prism Studio</span>
+    </div>
+    <div role="group" aria-label="Preview state" style="display: inline-flex; padding: 3px; gap: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.line}}">
+      <button type="button" aria-pressed="{{isRunning}}" onClick="{{showRunning}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 6px; background: {{runBg}}; color: {{runColor}}; font-size: 13px; font-weight: 700">Running</button>
+      <button type="button" aria-pressed="{{isFinished}}" onClick="{{showFinished}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 6px; background: {{finBg}}; color: {{finColor}}; font-size: 13px; font-weight: 700">Finished</button>
+    </div>
+  </header>
+
+  <main style="max-width: 1240px; margin: 0 auto; padding: 18px clamp(16px, 3vw, 40px) 48px; display: flex; flex-direction: column; gap: 16px">
+
+    <div style="display: flex; align-items: center; gap: 12px">
+      <a href="Main.dc.html" aria-label="Back to Projects" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+      </a>
+      <div style="display: flex; flex-direction: column">
+        <span style="font-size: 13px; color: {{t.muted}}; font-weight: 600">System · Projects · Transfer</span>
+        <h1 style="margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.01em">{{heading}}</h1>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <section aria-label="Transfer status" style="flex: 999 1 620px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+
+        <!-- Overall card -->
+        <div role="status" aria-live="polite" style="padding: 18px; border-radius: 14px; background: {{t.surface}}; border: 1px solid {{cardLine}}; display: flex; flex-direction: column; gap: 12px">
+          <sc-if value="{{isRunning}}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-direction: column; gap: 12px">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+                <div style="display: flex; flex-direction: column">
+                  <strong style="font-size: 17px">Importing 4 projects from workshop-4090</strong>
+                  <span style="font-size: 13px; color: {{t.muted}}">1 active · 2 queued · 1 done · about 2 min left</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 12px">
+                  <span class="mono" style="font-size: 22px; font-weight: 600; color: {{t.ink}}">38%</span>
+                  <button type="button" onClick="{{askAbort}}" style="min-height: 38px; padding: 0 14px; border-radius: 9px; border: 1px solid {{t.failLine}}; background: {{t.surface}}; color: {{t.failInk}}; font-weight: 700; font-size: 14px">Abort all</button>
+                </div>
+              </div>
+              <div aria-hidden="true" style="height: 10px; border-radius: 999px; background: {{t.raised}}; overflow: hidden"><div style="width: 38%; height: 100%; border-radius: 999px; background: {{t.accent}}"></div></div>
+              <sc-if value="{{confirmAbort}}" hint-placeholder-val="{{ false }}">
+                <div role="alert" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; background: {{t.fail}}; color: {{t.failInk}}; font-size: 14px">
+                  <span><strong>Abort 3 unfinished projects?</strong> Night Market Pilot is already imported and stays.</span>
+                  <div style="display: flex; gap: 6px">
+                    <button type="button" onClick="{{cancelAbort}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.failLine}}; background: transparent; color: {{t.failInk}}; font-weight: 600">Keep going</button>
+                    <button type="button" onClick="{{showFinished}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 0; background: {{t.failInk}}; color: {{t.fail}}; font-weight: 700">Abort 3</button>
+                  </div>
+                </div>
+              </sc-if>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{isFinished}}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px">
+              <div style="display: flex; align-items: center; gap: 12px">
+                <span aria-hidden="true" style="display: grid; place-items: center; width: 44px; height: 44px; border-radius: 12px; background: {{t.warn}}; color: {{t.warnInk}}">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"></path><path d="M12 17h.01"></path><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"></path></svg>
+                </span>
+                <div style="display: flex; flex-direction: column">
+                  <strong style="font-size: 17px">3 of 4 imported · 1 failed</strong>
+                  <span style="font-size: 13px; color: {{t.muted}}">Finished 12 min ago · 7.4 GB moved, 1.9 GB reused</span>
+                </div>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <button type="button" onClick="{{showRunning}}" style="min-height: 40px; padding: 0 14px; border-radius: 10px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700; font-size: 14px; display: inline-flex; align-items: center; gap: 7px">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+                  Retry 1 failed
+                </button>
+                <a href="Transfer.dc.html" style="min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; text-decoration: none">New transfer</a>
+                <a href="Main.dc.html" style="min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; text-decoration: none">Dismiss</a>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+
+        <!-- Items -->
+        <ol aria-label="Projects in this transfer" style="list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px">
+          <sc-for list="{{items}}" as="it" hint-placeholder-count="4">
+            <li style="padding: 14px 16px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{it.line}}; display: flex; flex-direction: column; gap: 10px">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px">
+                <span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: {{it.dot}}; flex: 0 0 auto"></span>
+                <span class="mono" style="font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: {{it.kindBg}}; color: {{it.kindInk}}">{{it.abbr}}</span>
+                <strong style="flex: 1 1 200px; min-width: 0; font-size: 15px">{{it.name}}</strong>
+                <span style="padding: 2px 10px; border-radius: 999px; background: {{it.phaseBg}}; color: {{it.phaseInk}}; font-size: 12.5px; font-weight: 700">{{it.phase}}</span>
+                <sc-if value="{{it.canAbort}}" hint-placeholder-val="{{ false }}">
+                  <button type="button" aria-label="Abort {{it.name}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.failInk}}; font-size: 13px; font-weight: 700">Abort</button>
+                </sc-if>
+                <sc-if value="{{it.canOpen}}" hint-placeholder-val="{{ false }}">
+                  <a href="Main.dc.html" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center">Open in {{it.kindLabel}}</a>
+                </sc-if>
+                <sc-if value="{{it.canRetry}}" hint-placeholder-val="{{ false }}">
+                  <button type="button" onClick="{{showRunning}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.failLine}}; background: {{t.surface}}; color: {{t.failInk}}; font-size: 13px; font-weight: 700">Retry</button>
+                </sc-if>
+              </div>
+              <sc-if value="{{it.hasBar}}" hint-placeholder-val="{{ false }}">
+                <div style="display: flex; flex-direction: column; gap: 4px; padding-left: 22px">
+                  <div aria-hidden="true" style="height: 6px; border-radius: 999px; background: {{t.raised}}; overflow: hidden"><div style="width: {{it.pct}}; height: 100%; border-radius: 999px; background: {{t.accent}}"></div></div>
+                  <div style="display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; color: {{t.muted}}">
+                    <span class="mono">{{it.detail}}</span>
+                    <span class="mono">{{it.pct}}</span>
+                  </div>
+                </div>
+              </sc-if>
+              <sc-if value="{{it.hasNote}}" hint-placeholder-val="{{ false }}">
+                <p style="margin: 0; padding-left: 22px; font-size: 13px; color: {{it.noteInk}}">{{it.detail}}</p>
+              </sc-if>
+            </li>
+          </sc-for>
+        </ol>
+      </section>
+
+      <aside aria-label="Transfer settings" style="flex: 1 1 320px; max-width: 100%; padding: 16px; border-radius: 14px; background: {{t.surface}}; border: 1px solid {{t.line}}; display: flex; flex-direction: column; gap: 12px">
+        <h2 style="margin: 0; font-size: 16px; font-weight: 700">This transfer</h2>
+        <dl style="margin: 0; display: flex; flex-direction: column; gap: 10px; font-size: 14px">
+          <div style="display: flex; justify-content: space-between; gap: 12px"><dt style="color: {{t.muted}}">From</dt><dd class="mono" style="margin: 0; font-size: 13px">workshop-4090</dd></div>
+          <div style="display: flex; justify-content: space-between; gap: 12px"><dt style="color: {{t.muted}}">To</dt><dd class="mono" style="margin: 0; font-size: 13px">This server</dd></div>
+          <div style="display: flex; justify-content: space-between; gap: 12px"><dt style="color: {{t.muted}}">Existing projects</dt><dd style="margin: 0; font-weight: 600">Transfer as a copy</dd></div>
+          <div style="display: flex; justify-content: space-between; gap: 12px"><dt style="color: {{t.muted}}">Storyboard takes</dt><dd style="margin: 0; font-weight: 600">All takes</dd></div>
+          <div style="display: flex; justify-content: space-between; gap: 12px"><dt style="color: {{t.muted}}">Started</dt><dd class="mono" style="margin: 0; font-size: 13px">14:02</dd></div>
+        </dl>
+        <p style="margin: 0; padding: 10px 12px; border-radius: 10px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px">Runs on the server. Close this page or switch tabs — progress is here when you come back, and the Projects tab shows it too.</p>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"dark":{"editor":"boolean","default":false},"stage":{"editor":"enum","options":["running","finished"],"default":"running"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { stage: null, confirmAbort: false };
+  }
+  renderVals() {
+    const dark = this.props.dark ?? false;
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#20362f', line: '#34463e', dash: '#4b6b5e', text: '#e9f1ed', muted: '#a9bdb3',
+      accent: '#66d8bb', accentInk: '#0b2a23', soft: '#1f3d35', ink: '#8ee6cf',
+      warn: '#4a3a14', warnInk: '#fde7b0', warnLine: '#8d6c26', fail: '#4a1d1d', failInk: '#fecaca', failLine: '#7a3434'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#edf4f1', line: '#dbe3df', dash: '#b7ccc2', text: '#202e2b', muted: '#596963',
+      accent: '#087f6c', accentInk: '#ffffff', soft: '#e3f1ec', ink: '#065f51',
+      warn: '#fbf1dc', warnInk: '#7a4f00', warnLine: '#d6b46b', fail: '#fdeaea', failInk: '#9b1c1c', failLine: '#e6c9c9'
+    };
+    const ks = dark ? {
+      storyboard: ['#22324a', '#bcd3ff'], soundstage: ['#3a2a44', '#e7c8ff'], dubbing: ['#41301c', '#ffd8a8']
+    } : {
+      storyboard: ['#e6eefc', '#1f4b99'], soundstage: ['#f1e8f8', '#6a2c91'], dubbing: ['#fbeedd', '#8a4b08']
+    };
+    const stage = this.state.stage ?? (this.props.stage ?? 'running');
+    const running = stage === 'running';
+    const st = {
+      done: { dot: t.accent, phaseBg: t.soft, phaseInk: t.ink, line: t.line },
+      active: { dot: t.accent, phaseBg: t.accent, phaseInk: t.accentInk, line: t.accent },
+      queued: { dot: t.dash, phaseBg: t.raised, phaseInk: t.muted, line: t.line },
+      failed: { dot: t.failInk, phaseBg: t.fail, phaseInk: t.failInk, line: t.failLine }
+    };
+    const KL = { storyboard: 'Storyboard', soundstage: 'Soundstage', dubbing: 'Dubbing' };
+    const AB = { storyboard: 'SB', soundstage: 'SS', dubbing: 'DB' };
+    const runItems = [
+      { kind: 'storyboard', name: 'Night Market Pilot', state: 'done', phase: 'Done', detail: '212 files · 3.1 GB', bar: false },
+      { kind: 'storyboard', name: 'Rooftop Chase → Rooftop Chase (2)', state: 'active', phase: 'Downloading', detail: '1.4 GB / 3.0 GB · 52 MB/s', pct: '46%', bar: true },
+      { kind: 'dubbing', name: 'Product Demo KO', state: 'queued', phase: 'Queued', detail: '', bar: false },
+      { kind: 'soundstage', name: 'Museum Audio Guide', state: 'queued', phase: 'Queued', detail: '', bar: false }
+    ];
+    const finItems = [
+      { kind: 'storyboard', name: 'Night Market Pilot', state: 'done', phase: 'Done', detail: '212 files · 3.1 GB', bar: false },
+      { kind: 'storyboard', name: 'Rooftop Chase (2)', state: 'done', phase: 'Done', detail: 'Imported as a copy · 3.0 GB', bar: false },
+      { kind: 'dubbing', name: 'Product Demo KO', state: 'failed', phase: 'Failed', detail: 'Connection reset at 1.1 GB of 2.4 GB. Retry resumes from there instead of starting over.', bar: false },
+      { kind: 'soundstage', name: 'Museum Audio Guide', state: 'done', phase: 'Done', detail: '63 lines · 1.3 GB, 1.9 GB of shared voices reused', bar: false }
+    ];
+    const items = (running ? runItems : finItems).map((it) => ({
+      ...it, ...st[it.state],
+      abbr: AB[it.kind], kindLabel: KL[it.kind], kindBg: ks[it.kind][0], kindInk: ks[it.kind][1],
+      hasBar: it.bar, hasNote: !it.bar && Boolean(it.detail),
+      noteInk: it.state === 'failed' ? t.failInk : t.muted,
+      canAbort: running && (it.state === 'active' || it.state === 'queued'),
+      canOpen: !running && it.state === 'done',
+      canRetry: !running && it.state === 'failed'
+    }));
+    return {
+      t, items,
+      isRunning: running, isFinished: !running,
+      heading: running ? 'Importing from workshop-4090' : 'Import finished',
+      cardLine: running ? t.accent : t.warnLine,
+      runBg: running ? t.surface : 'transparent', runColor: running ? t.ink : t.muted,
+      finBg: !running ? t.surface : 'transparent', finColor: !running ? t.ink : t.muted,
+      confirmAbort: this.state.confirmAbort,
+      askAbort: () => this.setState({ confirmAbort: true }),
+      cancelAbort: () => this.setState({ confirmAbort: false }),
+      showRunning: () => this.setState({ stage: 'running', confirmAbort: false }),
+      showFinished: () => this.setState({ stage: 'finished', confirmAbort: false })
+    };
+  }
+}
+</script>
+</body>
+</html>

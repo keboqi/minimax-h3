@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>System · Import or push — pick &amp; review</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&amp;family=IBM+Plex+Mono:wght@500;600&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #065f51; text-decoration: none; }
+a:hover { color: #087f6c; text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+.mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+</style>
+</helmet>
+<div style="min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; font-size: 15px; line-height: 1.45">
+
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px clamp(16px, 3vw, 40px); background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px">
+      <span aria-hidden="true" style="display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: #087f6c; color: #ffffff; font-size: 13px">PS</span>
+      <span>Prism Studio</span>
+    </div>
+    <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px; font-weight: 600">
+      <span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 50%; background: {{t.accent}}"></span>GPU ready · RTX 4090
+    </span>
+  </header>
+
+  <main style="max-width: 1360px; margin: 0 auto; padding: 18px clamp(16px, 3vw, 40px) 48px; display: flex; flex-direction: column; gap: 16px">
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px">
+      <div style="display: flex; align-items: center; gap: 12px">
+        <a href="Main.dc.html" aria-label="Back to Projects" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+        </a>
+        <div style="display: flex; flex-direction: column">
+          <span style="font-size: 13px; color: {{t.muted}}; font-weight: 600">System · Projects</span>
+          <h1 style="margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.01em">{{heading}}</h1>
+        </div>
+      </div>
+
+      <!-- Route: source → destination -->
+      <div aria-label="Transfer route" style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px">
+        <div style="display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+          <span style="font-size: 12px; font-weight: 700; color: {{t.muted}}; text-transform: uppercase; letter-spacing: 0.04em">From</span>
+          <span style="display: flex; flex-direction: column">
+            <strong class="mono" style="font-size: 13.5px">{{fromName}}</strong>
+            <span style="font-size: 12px; color: {{t.muted}}">{{fromSub}}</span>
+          </span>
+        </div>
+        <button type="button" onClick="{{swap}}" aria-label="Swap direction" title="Swap direction" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 999px; border: 1px solid {{t.accent}}; background: {{t.soft}}; color: {{t.ink}}">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h14"></path><path d="m14 4 4 4-4 4"></path><path d="M20 16H6"></path><path d="m10 12-4 4 4 4"></path></svg>
+        </button>
+        <div style="display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 12px; background: {{t.surface}}; border: 2px solid {{t.accent}}">
+          <span style="font-size: 12px; font-weight: 700; color: {{t.ink}}; text-transform: uppercase; letter-spacing: 0.04em">To</span>
+          <span style="display: flex; flex-direction: column">
+            <strong class="mono" style="font-size: 13.5px">{{toName}}</strong>
+            <span style="font-size: 12px; color: {{t.muted}}">{{toSub}}</span>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <!-- LEFT: picker -->
+      <section aria-label="Choose projects" style="flex: 999 1 620px; min-width: 0; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px; display: flex; flex-direction: column">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 18px 10px">
+          <div style="display: flex; flex-direction: column; gap: 2px">
+            <h2 style="margin: 0; font-size: 18px; font-weight: 700">{{pickTitle}}</h2>
+            <p style="margin: 0; font-size: 13px; color: {{t.muted}}">{{pickSub}}</p>
+          </div>
+          <div style="display: flex; gap: 6px">
+            <button type="button" onClick="{{selectShown}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13.5px; font-weight: 600">Select {{shownCount}} shown</button>
+            <button type="button" onClick="{{clearAll}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13.5px; font-weight: 600">Clear</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 18px 12px">
+          <div role="group" aria-label="Show" style="display: inline-flex; padding: 3px; gap: 3px; border-radius: 10px; background: {{t.raised}}">
+            <sc-for list="{{shows}}" as="s" hint-placeholder-count="3">
+              <button type="button" aria-pressed="{{s.pressed}}" onClick="{{s.pick}}" style="min-height: 32px; padding: 0 12px; border: 0; border-radius: 7px; background: {{s.bg}}; color: {{s.color}}; font-size: 13.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px">{{s.label}} <span class="mono" style="font-size: 11.5px; opacity: 0.8">{{s.count}}</span></button>
+            </sc-for>
+          </div>
+          <label style="flex: 1 1 200px; min-width: 160px; display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.bg}}">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="{{t.muted}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Filter projects</span>
+            <input type="search" value="{{query}}" onInput="{{onSearch}}" placeholder="Filter by name…" style="flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 14px">
+          </label>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 14px; padding: 0 12px 14px">
+          <sc-for list="{{groups}}" as="g" hint-placeholder-count="4">
+            <section aria-label="{{g.label}}" style="display: flex; flex-direction: column; gap: 4px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px">
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="mono" aria-hidden="true" style="font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: {{g.kindBg}}; color: {{g.kindInk}}">{{g.abbr}}</span>
+                  <h3 style="margin: 0; font-size: 14px; font-weight: 700">{{g.label}}</h3>
+                  <span class="mono" style="font-size: 12px; color: {{t.muted}}">{{g.countText}}</span>
+                </div>
+                <button type="button" onClick="{{g.toggleAll}}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 0; background: transparent; color: {{t.ink}}; font-size: 13px; font-weight: 700">{{g.toggleLabel}}</button>
+              </div>
+              <sc-for list="{{g.items}}" as="p" hint-placeholder-count="2">
+                <label style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 56px; padding: 8px 12px; border-radius: 11px; border: 1px solid {{p.border}}; background: {{p.bg}}; cursor: pointer">
+                  <input type="checkbox" checked="{{p.checked}}" onChange="{{p.toggle}}" style="width: 18px; height: 18px; accent-color: #087f6c; margin: 0">
+                  <span style="flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column">
+                    <strong style="font-size: 15px">{{p.name}}</strong>
+                    <span style="font-size: 13px; color: {{t.muted}}">{{p.summary}} · updated {{p.updated}}</span>
+                  </span>
+                  <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: {{p.badgeBg}}; color: {{p.badgeInk}}; border: 1px solid {{p.badgeLine}}; font-size: 12.5px; font-weight: 700">
+                    <span aria-hidden="true" style="width: 6px; height: 6px; border-radius: 50%; background: {{p.badgeInk}}"></span>{{p.badge}}
+                  </span>
+                </label>
+              </sc-for>
+            </section>
+          </sc-for>
+          <sc-if value="{{isEmpty}}" hint-placeholder-val="{{ false }}">
+            <div style="padding: 28px; text-align: center; border-radius: 12px; border: 1px dashed {{t.dash}}; color: {{t.muted}}; font-size: 14px">Nothing matches. Try another filter.</div>
+          </sc-if>
+        </div>
+      </section>
+
+      <!-- RIGHT: review -->
+      <aside aria-label="Review transfer" style="flex: 1 1 380px; max-width: 100%; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px; padding: 18px; display: flex; flex-direction: column; gap: 16px">
+        <div style="display: flex; align-items: baseline; justify-content: space-between; gap: 8px">
+          <h2 style="margin: 0; font-size: 18px; font-weight: 700">Review</h2>
+          <span class="mono" style="font-size: 13px; color: {{t.muted}}">{{selectedCount}} selected</span>
+        </div>
+
+        <!-- Outcome -->
+        <div style="display: flex; flex-direction: column; gap: 0; border-radius: 12px; border: 1px solid {{t.line}}; overflow: hidden">
+          <div style="display: flex; align-items: center; gap: 12px; padding: 12px 14px">
+            <span class="mono" style="min-width: 34px; font-size: 22px; font-weight: 600; color: {{t.ink}}">{{newCount}}</span>
+            <span style="display: flex; flex-direction: column">
+              <strong style="font-size: 14px">New at {{toShort}}</strong>
+              <span style="font-size: 12.5px; color: {{t.muted}}">Transferred in full</span>
+            </span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-top: 1px solid {{t.line}}; background: {{existBg}}">
+            <span class="mono" style="min-width: 34px; font-size: 22px; font-weight: 600; color: {{existInk}}">{{existCount}}</span>
+            <span style="display: flex; flex-direction: column">
+              <strong style="font-size: 14px">Already at {{toShort}}</strong>
+              <span style="font-size: 12.5px; color: {{t.muted}}">{{existOutcome}}</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- Conflict policy -->
+        <fieldset style="margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px">
+          <legend style="padding: 0 0 6px; font-size: 13px; font-weight: 700; color: {{t.muted}}">If a project already exists at {{toShort}}</legend>
+          <sc-for list="{{conflicts}}" as="c" hint-placeholder-count="3">
+            <label style="display: flex; align-items: flex-start; gap: 10px; min-height: 48px; padding: 10px 12px; border-radius: 11px; border: 2px solid {{c.border}}; background: {{c.bg}}; cursor: pointer">
+              <input type="radio" name="conflict" checked="{{c.checked}}" onChange="{{c.pick}}" style="width: 17px; height: 17px; margin: 2px 0 0; accent-color: #087f6c">
+              <span style="display: flex; flex-direction: column">
+                <strong style="font-size: 14px">{{c.label}}</strong>
+                <span style="font-size: 12.5px; color: {{t.muted}}">{{c.desc}}</span>
+              </span>
+            </label>
+          </sc-for>
+        </fieldset>
+
+        <!-- Storyboard takes -->
+        <sc-if value="{{hasStoryboard}}" hint-placeholder-val="{{ true }}">
+          <fieldset style="margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px">
+            <legend style="padding: 0 0 6px; font-size: 13px; font-weight: 700; color: {{t.muted}}">Storyboard takes · {{sbCount}} storyboard selected</legend>
+            <div role="radiogroup" aria-label="Storyboard takes" style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 3px; border-radius: 10px; background: {{t.raised}}">
+              <sc-for list="{{takes}}" as="k" hint-placeholder-count="3">
+                <button type="button" role="radio" aria-checked="{{k.pressed}}" onClick="{{k.pick}}" style="min-height: 36px; padding: 0 8px; border: 0; border-radius: 7px; background: {{k.bg}}; color: {{k.color}}; font-size: 13px; font-weight: 600">{{k.label}}</button>
+              </sc-for>
+            </div>
+            <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}">{{takesNote}}</p>
+          </fieldset>
+        </sc-if>
+
+        <div style="display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid {{t.line}}">
+          <sc-if value="{{canStart}}" hint-placeholder-val="{{ true }}">
+            <a href="Progress.dc.html" style="min-height: 46px; border-radius: 11px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700; font-size: 15.5px; display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none">
+              {{ctaLabel}}
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+            </a>
+          </sc-if>
+          <sc-if value="{{cannotStart}}" hint-placeholder-val="{{ false }}">
+            <button type="button" disabled style="min-height: 46px; border-radius: 11px; border: 0; background: {{t.raised}}; color: {{t.muted}}; font-weight: 700; font-size: 15px; cursor: not-allowed">Select at least one project</button>
+          </sc-if>
+          <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}; text-align: center">Runs in the background — you can leave this page. Unchanged clips, stems and takes are reused when the destination supports it.</p>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"dark":{"editor":"boolean","default":false},"direction":{"editor":"enum","options":["pull","push"],"default":"pull"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      dir: null, show: 'all', query: '', conflict: 'rename', takes: 'all',
+      pullSel: ['sb-night', 'sb-rooftop', 'db-demo', 'ss-museum'],
+      pushSel: ['sb-rooftop', 'ss-harbor', 'db-trailer']
+    };
+  }
+  renderVals() {
+    const dark = this.props.dark ?? false;
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#20362f', line: '#34463e', dash: '#4b6b5e', text: '#e9f1ed', muted: '#a9bdb3',
+      accent: '#66d8bb', accentInk: '#0b2a23', soft: '#1f3d35', ink: '#8ee6cf', sel: '#1d332d',
+      warn: '#4a3a14', warnInk: '#fde7b0', warnLine: '#8d6c26', fail: '#4a1d1d', failInk: '#fecaca', failLine: '#7a3434'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#edf4f1', line: '#dbe3df', dash: '#b7ccc2', text: '#202e2b', muted: '#596963',
+      accent: '#087f6c', accentInk: '#ffffff', soft: '#e3f1ec', ink: '#065f51', sel: '#eef7f3',
+      warn: '#fbf1dc', warnInk: '#7a4f00', warnLine: '#d6b46b', fail: '#fdeaea', failInk: '#9b1c1c', failLine: '#e6c9c9'
+    };
+    const kindStyle = dark ? {
+      storyboard: ['#22324a', '#bcd3ff'], soundstage: ['#3a2a44', '#e7c8ff'], dubbing: ['#41301c', '#ffd8a8'], remake: ['#1f3a3a', '#a8eee6']
+    } : {
+      storyboard: ['#e6eefc', '#1f4b99'], soundstage: ['#f1e8f8', '#6a2c91'], dubbing: ['#fbeedd', '#8a4b08'], remake: ['#e2f4f2', '#0f5f58']
+    };
+    const S = this.state;
+    const set = (patch) => this.setState(patch);
+    const dir = S.dir ?? (this.props.direction ?? 'pull');
+    const pull = dir === 'pull';
+
+    const remote = [
+      { id: 'sb-rooftop', kind: 'storyboard', name: 'Rooftop Chase', summary: '12 scenes · 41 takes', updated: '1 h ago', exists: true },
+      { id: 'sb-night', kind: 'storyboard', name: 'Night Market Pilot', summary: '7 scenes · 19 takes', updated: '3 h ago', exists: false },
+      { id: 'sb-glacier', kind: 'storyboard', name: 'Glacier Doc Intro', summary: '4 scenes · 8 takes', updated: '4 d ago', exists: false },
+      { id: 'ss-kids', kind: 'soundstage', name: 'Bedtime Stories Ep. 3', summary: 'Mixed · 28 lines', updated: '2 d ago', exists: true },
+      { id: 'ss-museum', kind: 'soundstage', name: 'Museum Audio Guide', summary: 'Draft · 63 lines', updated: '6 h ago', exists: false },
+      { id: 'db-trailer', kind: 'dubbing', name: 'Launch Trailer JP', summary: '86 lines · English → Japanese', updated: 'Yesterday', exists: true },
+      { id: 'db-demo', kind: 'dubbing', name: 'Product Demo KO', summary: '54 lines · English → Korean', updated: '8 h ago', exists: false },
+      { id: 'rm-skate', kind: 'remake', name: 'Skate Edit Restyle', summary: '10 windows · 6 done', updated: '1 w ago', exists: false }
+    ];
+    const local = [
+      { id: 'sb-rooftop', kind: 'storyboard', name: 'Rooftop Chase', summary: '12 scenes · 37 takes', updated: '2 h ago', exists: true },
+      { id: 'sb-desert', kind: 'storyboard', name: 'Desert Signal', summary: '6 scenes · 11 takes', updated: '2 d ago', exists: false },
+      { id: 'sb-lab', kind: 'storyboard', name: 'Lab Incident Teaser', summary: '9 scenes · 54 takes', updated: '1 w ago', exists: false },
+      { id: 'ss-harbor', kind: 'soundstage', name: 'Harbor Night Radio Play', summary: 'Draft · 42 lines', updated: '5 h ago', exists: false },
+      { id: 'ss-kids', kind: 'soundstage', name: 'Bedtime Stories Ep. 3', summary: 'Mixed · 28 lines', updated: '3 d ago', exists: true },
+      { id: 'ss-ads', kind: 'soundstage', name: 'Retail Ad Pack', summary: 'Final · 16 lines', updated: '3 w ago', exists: false },
+      { id: 'db-trailer', kind: 'dubbing', name: 'Launch Trailer JP', summary: '86 lines · English → Japanese', updated: 'Yesterday', exists: true },
+      { id: 'db-podcast', kind: 'dubbing', name: 'Podcast Ep. 12 ES', summary: '140 lines · English → Spanish', updated: '5 d ago', exists: false },
+      { id: 'rm-cafe', kind: 'remake', name: 'Café Opening Remake', summary: '8 windows · 5 done', updated: 'Yesterday', exists: false },
+      { id: 'rm-mv', kind: 'remake', name: 'Music Video Restyle', summary: '14 windows · 14 done', updated: '2 w ago', exists: false }
+    ];
+    const list = pull ? remote : local;
+    const selKey = pull ? 'pullSel' : 'pushSel';
+    const sel = S[selKey];
+    const setSel = (next) => set({ [selKey]: next });
+
+    const existOutcomeFor = {
+      rename: 'Kept side by side as a renamed copy',
+      skip: 'Skipped — destination stays as it is',
+      overwrite: 'Synced incrementally — only changed files move'
+    };
+    const badgeFor = (p) => {
+      if (!p.exists) return { badge: 'New', badgeBg: t.soft, badgeInk: t.ink, badgeLine: 'transparent' };
+      if (S.conflict === 'skip') return { badge: 'Exists · will skip', badgeBg: t.raised, badgeInk: t.muted, badgeLine: t.line };
+      if (S.conflict === 'overwrite') return { badge: 'Exists · incremental sync', badgeBg: t.warn, badgeInk: t.warnInk, badgeLine: t.warnLine };
+      return { badge: 'Exists · copy as “' + p.name + ' (2)”', badgeBg: t.warn, badgeInk: t.warnInk, badgeLine: t.warnLine };
+    };
+
+    const q = S.query.trim().toLowerCase();
+    const shown = list.filter((p) => (S.show === 'all' || (S.show === 'new' ? !p.exists : p.exists)) && (!q || p.name.toLowerCase().includes(q)));
+    const KL = { storyboard: 'Storyboard', soundstage: 'Soundstage', dubbing: 'Dubbing', remake: 'Remake' };
+    const AB = { storyboard: 'SB', soundstage: 'SS', dubbing: 'DB', remake: 'RM' };
+    const groups = ['storyboard', 'soundstage', 'dubbing', 'remake'].map((kind) => {
+      const items = shown.filter((p) => p.kind === kind);
+      if (!items.length) return null;
+      const ids = items.map((p) => p.id);
+      const picked = ids.filter((id) => sel.includes(id)).length;
+      const allOn = picked === ids.length;
+      return {
+        label: KL[kind], abbr: AB[kind], kindBg: kindStyle[kind][0], kindInk: kindStyle[kind][1],
+        countText: picked ? picked + '/' + ids.length + ' selected' : ids.length + (ids.length === 1 ? ' project' : ' projects'),
+        toggleLabel: allOn ? 'Clear' : 'Select all',
+        toggleAll: () => setSel(allOn ? sel.filter((id) => !ids.includes(id)) : Array.from(new Set(sel.concat(ids)))),
+        items: items.map((p) => {
+          const checked = sel.includes(p.id);
+          return {
+            ...p, ...badgeFor(p), checked,
+            bg: checked ? t.sel : t.surface, border: checked ? t.dash : t.line,
+            toggle: () => setSel(checked ? sel.filter((x) => x !== p.id) : sel.concat(p.id))
+          };
+        })
+      };
+    }).filter(Boolean);
+
+    const picked = list.filter((p) => sel.includes(p.id));
+    const newCount = picked.filter((p) => !p.exists).length;
+    const existCount = picked.length - newCount;
+    const sbCount = picked.filter((p) => p.kind === 'storyboard').length;
+    const newTotal = list.filter((p) => !p.exists).length;
+    const shows = [['all', 'All', list.length], ['new', 'New', newTotal], ['exists', 'Already there', list.length - newTotal]].map(([k, label, count]) => {
+      const on = S.show === k;
+      return { label, count, pressed: on ? 'true' : 'false', bg: on ? t.surface : 'transparent', color: on ? t.ink : t.muted, pick: () => set({ show: k }) };
+    });
+    const conflicts = [
+      ['rename', 'Transfer as a copy', 'Keep both. The incoming project gets a new name.'],
+      ['skip', 'Skip existing', 'Leave the project at the destination untouched.'],
+      ['overwrite', 'Overwrite existing', 'Replace it. Unchanged clips, stems, cast and takes are reused, so only changes move.']
+    ].map(([k, label, desc]) => {
+      const on = S.conflict === k;
+      return { label, desc, checked: on, border: on ? t.accent : t.line, bg: on ? t.soft : t.surface, pick: () => set({ conflict: k }) };
+    });
+    const takesNotes = {
+      all: 'Every take, alternate and version history comes along.',
+      in_use: 'Only each scene’s active take. Re-importing back with Overwrite keeps existing takes there.',
+      none: 'Skips take videos but keeps scene states and the continuation latents pending flow scenes need.'
+    };
+    const takes = [['all', 'All takes'], ['in_use', 'In use only'], ['none', 'Without takes']].map(([k, label]) => {
+      const on = S.takes === k;
+      return { label, pressed: on ? 'true' : 'false', bg: on ? t.surface : 'transparent', color: on ? t.ink : t.muted, pick: () => set({ takes: k }) };
+    });
+    const n = picked.length;
+    const plural = n === 1 ? ' project' : ' projects';
+
+    return {
+      t,
+      heading: pull ? 'Import from workshop-4090' : 'Push to workshop-4090',
+      fromName: pull ? 'workshop-4090' : 'This server',
+      fromSub: pull ? 'Prism Workshop · Tailscale direct' : 'Prism Studio · 10 projects',
+      toName: pull ? 'This server' : 'workshop-4090',
+      toSub: pull ? 'Prism Studio · 10 projects' : 'Prism Workshop · Tailscale direct',
+      toShort: pull ? 'this server' : 'workshop-4090',
+      pickTitle: pull ? 'Projects on workshop-4090' : 'Projects on this server',
+      pickSub: pull ? 'Grouped by type. Badges compare each one with this server.' : 'Grouped by type. Badges compare each one with workshop-4090.',
+      shows, groups, conflicts, takes,
+      query: S.query, shownCount: shown.length, isEmpty: groups.length === 0,
+      selectedCount: n, newCount, existCount,
+      existBg: existCount ? t.warn : t.surface, existInk: existCount ? t.warnInk : t.muted,
+      existOutcome: existCount ? existOutcomeFor[S.conflict] : 'No conflicts in this selection',
+      hasStoryboard: sbCount > 0, sbCount, takesNote: takesNotes[S.takes],
+      canStart: n > 0, cannotStart: n === 0,
+      ctaLabel: (pull ? 'Import ' : 'Push ') + n + plural,
+      swap: () => set({ dir: pull ? 'push' : 'pull', show: 'all', query: '' }),
+      onSearch: (e) => set({ query: e.target.value }),
+      selectShown: () => setSel(Array.from(new Set(sel.concat(shown.map((p) => p.id))))),
+      clearAll: () => setSel([])
+    };
+  }
+}
+</script>
+</body>
+</html>

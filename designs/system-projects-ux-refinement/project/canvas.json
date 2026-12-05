@@ -1,0 +1,72 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-05T05:58:00Z"
+  },
+  "title": "System · Projects & Transfer UX Refinement",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 1120,
+      "title": "Projects — manage & connect",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "Transfer.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 1120,
+      "title": "Import / Push — pick & review",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "Progress.dc.html": {
+      "x": 0,
+      "y": 1460,
+      "w": 1440,
+      "h": 980,
+      "title": "Transfer progress & results",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "Mobile.dc.html": {
+      "x": 1520,
+      "y": 1460,
+      "w": 390,
+      "h": 844,
+      "title": "Mobile — projects & transfer",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Transfer.dc.html",
+    "Progress.dc.html",
+    "Mobile.dc.html"
+  ],
+  "notes": {
+    "row-core": {
+      "x": 0,
+      "y": -260,
+      "text": "Manage local projects → pick & review a transfer",
+      "kind": "title1",
+      "maxW": 2960
+    },
+    "row-run": {
+      "x": 0,
+      "y": 1220,
+      "text": "Run, recover & mobile",
+      "kind": "title1",
+      "maxW": 1910
+    }
+  },
+  "designSystems": []
+}

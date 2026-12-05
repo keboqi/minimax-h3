@@ -185,136 +185,314 @@
 
   <!-- TAB 2: Projects & Transfer -->
   <section id="panel-projects" role="tabpanel" class="tab-panel" hidden>
-    <div class="split">
-      <!-- Left: Manage local projects -->
-      <section class="panel main-col">
+
+    <!-- VIEW: manage local projects + connect -->
+    <div class="split" id="projects-manage">
+      <section class="panel main-col projects-panel" aria-labelledby="projects-heading">
         <div class="panel-head">
-          <div>
-            <h2>Manage local projects</h2>
-            <p class="muted small">Rename, clear history takes, or remove saved Soundstage, Storyboard, Dubbing, and Remake projects on this server.</p>
+          <div class="panel-head-col">
+            <h2 id="projects-heading">Projects on this server</h2>
+            <p class="muted small">Soundstage, Storyboard, Dubbing and Remake projects saved here. Select some to push them or clear their history takes.</p>
           </div>
-          <button type="button" class="btn" id="projects-refresh">Refresh list</button>
+          <button type="button" class="icon-btn bordered" id="projects-refresh" aria-label="Refresh project list" title="Refresh project list">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.2L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 15.5 6.2L21 16"></path><path d="M16 16h5v5"></path></svg>
+          </button>
         </div>
 
         <div id="projects-load" role="status"></div>
         <div id="projects-content" class="stack-10" hidden>
           <div class="filter-bar">
-            <div class="seg" role="group" aria-label="Project type" id="local-kind-filters"></div>
-            <input type="search" class="field grow" id="local-search" placeholder="Filter local projects…" aria-label="Filter local projects">
+            <div class="chips" role="group" aria-label="Project type" id="local-kind-filters"></div>
+            <label class="search-field grow">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+              <span class="sr-only">Filter local projects</span>
+              <input type="search" id="local-search" placeholder="Filter by name or summary…">
+            </label>
+            <label class="sort-field small">
+              <span class="label-strong">Sort</span>
+              <select class="field" id="local-sort">
+                <option value="updated">Recently updated</option>
+                <option value="name">Name A–Z</option>
+                <option value="kind">Type</option>
+              </select>
+            </label>
           </div>
 
-          <div class="row between line-above" id="local-batch-bar">
-            <span class="small muted" id="local-selection-banner">Select projects to batch clear history takes (only keeps the take in use).</span>
+          <div class="select-hint" id="local-select-hint">
+            <span>Tick projects to push them or clear their history takes.</span>
+            <button type="button" class="btn compact" id="local-select-all">Select shown</button>
+          </div>
+          <div class="selection-bar" id="local-selection-bar" role="region" aria-label="Selection actions" hidden>
+            <div class="selection-count">
+              <span class="selection-badge mono" id="local-selection-count">0</span>
+              <span>selected</span>
+              <button type="button" class="link-btn" id="local-clear-selection">Clear</button>
+            </div>
             <div class="row tight">
-              <button type="button" class="btn compact" id="local-select-all">Select visible</button>
-              <button type="button" class="btn compact" id="local-clear-selection" hidden>Clear selection</button>
-              <button type="button" class="btn compact warn" id="local-batch-clear-btn" disabled>Clear history takes</button>
+              <button type="button" class="btn compact on-ink" id="local-batch-clear-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 8 8-6 6H7z"></path><path d="M14 21h7"></path></svg>
+                <span id="local-batch-clear-label">Clear history takes</span>
+              </button>
+              <button type="button" class="btn compact on-ink solid" id="local-push-btn" hidden>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                <span id="local-push-label">Push</span>
+              </button>
+              <span class="small selection-note" id="local-push-hint">Connect a Tailscale workshop to push</span>
             </div>
           </div>
 
-          <div class="project-item warn" id="local-batch-confirm" role="alert" hidden>
-            <div class="row between">
-              <span class="small" id="local-batch-confirm-text"></span>
-              <div class="row tight">
-                <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
-                <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear history takes</button>
-              </div>
+          <div class="callout warn row between" id="local-batch-confirm" role="alert" hidden>
+            <span class="small" id="local-batch-confirm-text"></span>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="local-batch-confirm-cancel">Cancel</button>
+              <button type="button" class="btn compact solid-warn" id="local-batch-confirm-go">Clear takes</button>
             </div>
           </div>
 
           <div class="stack-4" id="local-clear-results" hidden></div>
 
-          <div class="project-list" id="local-projects-list"></div>
+          <ul class="prow-list" id="local-projects-list" aria-label="Local projects"></ul>
           <div class="empty-box muted" id="local-projects-empty" hidden>No saved projects match this filter.</div>
+          <div class="list-foot small muted">
+            <span class="mono" id="local-shown-count"></span>
+            <span>Times use this server's clock</span>
+          </div>
         </div>
       </section>
 
-      <!-- Right: Project transfer -->
-      <section class="panel aside-col">
-        <div class="panel-head-col">
-          <h2>Project transfer</h2>
-        </div>
-        <div id="session-load" role="status"></div>
-
-        <div id="tailscale-projects" class="stack-8" hidden>
-          <label class="stack small muted">
-            <span class="label-strong">Tailscale Workshop</span>
-            <span class="row tight">
-              <select id="tailscale-peer" class="field grow" disabled></select>
-              <button type="button" class="btn" id="tailscale-refresh">Discover</button>
-            </span>
-          </label>
-          <p id="tailscale-status" class="small muted" role="status"></p>
-        </div>
-
-        <form id="remote-load-form" class="stack-8">
-          <label class="stack small muted">
-            <span class="label-strong">Remote Studio or Workshop URL</span>
-            <span class="row tight">
-              <input type="url" class="field mono grow" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
-              <button type="submit" class="btn" id="remote-load-btn">Load projects</button>
-            </span>
-          </label>
-        </form>
-
-        <details class="disclosure" id="remote-auth">
-          <summary>Authentication (optional)</summary>
-          <div class="disclosure-body auth-grid">
-            <label class="stack small muted">
-              <span>Modal-Key</span>
-              <input type="text" class="field mono" id="modal-key" autocomplete="off">
-            </label>
-            <label class="stack small muted">
-              <span>Modal-Secret</span>
-              <input type="password" class="field mono" id="modal-secret" autocomplete="off">
-            </label>
+      <aside class="aside-col transfer-rail" aria-label="Project transfer">
+        <section class="panel" id="transfer-panel">
+          <div class="row between">
+            <h2>Transfer</h2>
+            <span class="small muted label-strong" id="transfer-conn-label">Not connected</span>
           </div>
-        </details>
+          <div id="session-load" role="status"></div>
 
-        <div class="empty-box" id="remote-idle">
-          <strong>Not connected yet</strong>
-          <p class="small muted">Enter a Studio or Workshop URL above and click Load projects to inspect transferable projects.</p>
-        </div>
-
-        <div id="remote-loaded" class="stack-10" hidden>
-          <div class="seg wrap" role="group" aria-label="Transfer direction" id="transfer-direction" hidden>
-            <button type="button" id="transfer-pull" aria-pressed="true">Import to this server</button>
-            <button type="button" id="transfer-push" aria-pressed="false">Push to Workshop</button>
-          </div>
-          <div class="stack-10" id="remote-pull-selection">
-            <div class="callout soft row between">
-              <strong class="small ink" id="remote-server-banner"></strong>
-              <div class="row tight">
-                <button type="button" class="btn compact" id="remote-select-all">Select all</button>
-                <button type="button" class="btn compact" id="remote-clear">Clear</button>
+          <!-- Not connected: choose a destination -->
+          <div id="transfer-connect" class="stack-10">
+            <div id="tailscale-projects" class="stack-8" hidden>
+              <div class="row between">
+                <span class="eyebrow">Workshops on your tailnet</span>
+                <button type="button" class="btn compact" id="tailscale-refresh">Discover again</button>
               </div>
+              <div class="peer-list" role="radiogroup" aria-label="Tailscale workshop" id="tailscale-peers"></div>
+              <p id="tailscale-status" class="small muted" role="status"></p>
             </div>
 
-            <div class="seg wrap" role="group" aria-label="Remote project type" id="remote-kind-filters" hidden></div>
+            <div class="divider-label" id="url-divider" hidden><span>or a Studio / Workshop URL</span></div>
 
-            <div class="remote-groups" id="remote-projects-list"></div>
-            <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
+            <form id="remote-load-form" class="url-form">
+              <label class="grow">
+                <span class="sr-only">Remote Studio or Workshop URL</span>
+                <input type="url" class="field mono full" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
+              </label>
+              <button type="submit" class="btn" id="remote-load-btn">Connect</button>
+            </form>
+
+            <div class="callout fail small" id="remote-error" role="alert" hidden></div>
+
+            <details class="disclosure" id="remote-auth">
+              <summary>Authentication · optional</summary>
+              <div class="disclosure-body auth-grid">
+                <label class="stack small muted">
+                  <span>Modal-Key</span>
+                  <input type="text" class="field mono" id="modal-key" autocomplete="off">
+                </label>
+                <label class="stack small muted">
+                  <span>Modal-Secret</span>
+                  <input type="password" class="field mono" id="modal-secret" autocomplete="off">
+                </label>
+              </div>
+            </details>
+            <p class="small muted">Import works with any Studio or Workshop URL. Pushing needs a Tailscale workshop.</p>
           </div>
+
+          <!-- Connected -->
+          <div id="transfer-connected" class="stack-10" hidden>
+            <div class="conn-card">
+              <span class="conn-icon" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
+              </span>
+              <div class="conn-text">
+                <strong class="mono" id="conn-name"></strong>
+                <span class="small" id="conn-sub"></span>
+              </div>
+              <button type="button" class="btn compact" id="remote-disconnect">Change</button>
+            </div>
+
+            <div class="dir-cards" role="group" aria-label="Transfer direction" id="transfer-direction" hidden>
+              <button type="button" class="dir-card" id="transfer-pull" aria-pressed="true">
+                <span class="dir-title">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="m19 12-7 7-7-7"></path></svg>
+                  Import here
+                </span>
+                <span class="small muted" id="transfer-pull-sub"></span>
+              </button>
+              <button type="button" class="dir-card" id="transfer-push" aria-pressed="false">
+                <span class="dir-title">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                  Push there
+                </span>
+                <span class="small muted" id="transfer-push-sub"></span>
+              </button>
+            </div>
+
+            <div id="transfer-pull-summary" class="stack-10">
+              <dl class="stat-pair">
+                <div><dt>New to this server</dt><dd class="mono" id="pull-new-count">0</dd></div>
+                <div><dt>Already here</dt><dd class="mono" id="pull-exist-count">0</dd></div>
+              </dl>
+              <button type="button" class="btn primary full" id="open-import">
+                <span id="open-import-label">Choose projects to import</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+              </button>
+            </div>
+
+            <div id="transfer-push-summary" class="stack-10" hidden>
+              <div class="push-selection" id="push-selection">
+                <span class="small muted label-strong">From your selection</span>
+                <ul class="push-list" id="push-selection-list"></ul>
+              </div>
+              <div class="empty-box muted small" id="push-empty">Tick projects in the list, or use a row's ⋯ menu → Push.</div>
+              <button type="button" class="btn primary full" id="open-push">
+                <span id="open-push-label">Review push</span>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel transfer-last" id="transfer-last" aria-label="Latest transfer" hidden>
+          <div class="transfer-last-row">
+            <span class="transfer-last-dot" aria-hidden="true"></span>
+            <div class="grow stack-4">
+              <strong class="small-title" id="transfer-last-title"></strong>
+              <span class="small muted" id="transfer-last-sub"></span>
+            </div>
+            <button type="button" class="btn compact" id="transfer-last-open">Details</button>
+          </div>
+          <div class="bar-track" id="transfer-last-bar" aria-hidden="true" hidden><div class="bar-fill" id="transfer-last-fill"></div></div>
+        </section>
+      </aside>
+    </div>
+
+    <!-- VIEW: pick & review a transfer -->
+    <div id="projects-review" class="stack-16" hidden>
+      <div class="view-head">
+        <div class="row tight">
+          <button type="button" class="icon-btn bordered" id="review-back" aria-label="Back to projects">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+          </button>
+          <div class="panel-head-col">
+            <span class="small muted label-strong">Projects · Transfer</span>
+            <h2 class="view-title" id="review-heading" tabindex="-1"></h2>
+          </div>
+        </div>
+        <div class="route" aria-label="Transfer route">
+          <div class="route-card">
+            <span class="eyebrow">From</span>
+            <span class="stack-0"><strong class="mono" id="route-from-name"></strong><span class="small muted" id="route-from-sub"></span></span>
+          </div>
+          <button type="button" class="swap-btn" id="route-swap" aria-label="Swap direction" title="Swap direction">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h14"></path><path d="m14 4 4 4-4 4"></path><path d="M20 16H6"></path><path d="m10 12-4 4 4 4"></path></svg>
+          </button>
+          <div class="route-card is-dest">
+            <span class="eyebrow ink">To</span>
+            <span class="stack-0"><strong class="mono" id="route-to-name"></strong><span class="small muted" id="route-to-sub"></span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="split">
+        <section class="panel main-col" aria-labelledby="review-pick-title">
+          <div class="panel-head">
+            <div class="panel-head-col">
+              <h3 class="panel-title" id="review-pick-title"></h3>
+              <p class="small muted" id="review-pick-sub"></p>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="remote-select-all">Select shown</button>
+              <button type="button" class="btn compact" id="remote-clear">Clear</button>
+            </div>
+          </div>
+          <div class="filter-bar">
+            <div class="seg wrap" role="group" aria-label="Show" id="review-show"></div>
+            <label class="search-field grow">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+              <span class="sr-only">Filter transferable projects</span>
+              <input type="search" id="review-search" placeholder="Filter by name…">
+            </label>
+          </div>
+          <div class="remote-groups" id="remote-projects-list"></div>
+          <div class="empty-box muted" id="remote-projects-empty" hidden>No transferable projects found on this server.</div>
+        </section>
+
+        <aside class="panel aside-col review-panel" aria-label="Review transfer">
+          <div class="row between">
+            <h3 class="panel-title">Review</h3>
+            <span class="mono small muted" id="review-selected-count">0 selected</span>
+          </div>
+
+          <div class="outcome">
+            <div class="outcome-row">
+              <span class="outcome-num mono ink" id="review-new-count">0</span>
+              <span class="stack-0"><strong class="small-title" id="review-new-label">New</strong><span class="small muted">Transferred in full</span></span>
+            </div>
+            <div class="outcome-row" id="review-exist-row">
+              <span class="outcome-num mono" id="review-exist-count">0</span>
+              <span class="stack-0"><strong class="small-title" id="review-exist-label">Already there</strong><span class="small muted" id="review-exist-outcome"></span></span>
+            </div>
+          </div>
+
+          <fieldset class="plain-fieldset">
+            <legend class="small label-strong" id="conflict-legend">If a project already exists at the destination</legend>
+            <div class="stack-8" role="radiogroup" aria-labelledby="conflict-legend" id="remote-conflict"></div>
+          </fieldset>
+
+          <fieldset class="plain-fieldset" id="remote-storyboard-takes-wrap" hidden>
+            <legend class="small label-strong" id="storyboard-takes-legend">Storyboard takes</legend>
+            <div class="seg wrap takes-seg" role="group" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
+            <p class="small muted" id="storyboard-takes-note"></p>
+          </fieldset>
 
           <div class="stack-8 line-above">
-            <div class="stack-8" id="remote-storyboard-takes-wrap" hidden>
-              <span class="small muted label-strong">Storyboard takes</span>
-              <div class="seg wrap" role="group" aria-label="Storyboard takes" id="remote-storyboard-takes"></div>
-              <div class="callout soft small" id="storyboard-takes-note" hidden></div>
-            </div>
-            <span class="small muted label-strong">If a project already exists at the destination</span>
-            <div class="seg wrap" role="group" aria-label="Conflict policy" id="remote-conflict"></div>
-            <div class="callout warn" id="overwrite-warning" role="alert" hidden>
-              Incremental sync: only changed or new files are downloaded; unchanged local clips, stems, cast, takes, and results are reused in place.
-            </div>
             <p class="small muted" id="transfer-destination"></p>
-            <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select projects to import</button>
-            <button type="button" class="btn primary full" id="remote-push-btn" hidden disabled>Select local projects to push</button>
+            <button type="button" class="btn primary full" id="remote-import-btn" disabled>Select at least one project</button>
+            <button type="button" class="btn primary full" id="remote-push-btn" hidden disabled>Select at least one project</button>
+            <p class="small muted center">Runs on the server in the background, so you can leave this page.</p>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- VIEW: transfer progress & results -->
+    <div id="projects-run" class="stack-16" hidden>
+      <div class="view-head">
+        <div class="row tight">
+          <button type="button" class="icon-btn bordered" id="run-back" aria-label="Back to projects">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5"></path><path d="m11 18-6-6 6-6"></path></svg>
+          </button>
+          <div class="panel-head-col">
+            <span class="small muted label-strong">Projects · Transfer</span>
+            <h2 class="view-title" id="run-heading" tabindex="-1">Transfer</h2>
           </div>
         </div>
-        <div id="remote-progress" class="transfer-card" role="status" aria-live="polite" hidden></div>
-        <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
-      </section>
+        <div class="row tight">
+          <button type="button" class="btn primary" id="run-retry" hidden>Retry failed</button>
+          <button type="button" class="btn" id="run-new" hidden>New transfer</button>
+        </div>
+      </div>
+      <div class="split">
+        <section class="main-col stack-10" aria-label="Transfer status">
+          <div id="remote-progress" class="transfer-card" role="status" aria-live="polite" hidden></div>
+          <div id="remote-results" class="callout soft stack-4 small" role="status" hidden></div>
+        </section>
+        <aside class="panel aside-col" aria-label="Transfer settings">
+          <h3 class="panel-title">This transfer</h3>
+          <dl class="run-settings" id="run-settings"></dl>
+          <p class="callout soft small">Runs on the server. Leave this page or switch tabs — progress is still here when you come back, and the Projects tab shows it too.</p>
+        </aside>
+      </div>
     </div>
   </section>
 

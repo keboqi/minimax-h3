@@ -95,13 +95,17 @@ def check_system_page(browser):
     expect(rename).to_have_value("A draft name")
     rename.press("Escape")
 
-    page.get_by_role("button", name="Push to Workshop").click()
+    page.get_by_role("button", name="Push there").click()
+    page.get_by_role("checkbox", name="Select Local board").check()
+    page.get_by_role("button", name="Review push of 1 project").click()
+    page.get_by_role("checkbox", name="Select Local board").uncheck()
     expect(page.get_by_role("group", name="Storyboard takes")).to_be_hidden()
     page.get_by_role("checkbox", name="Select Local board").check()
     expect(page.locator("#transfer-destination")).to_contain_text("Test Workshop")
     page.get_by_role("button", name="Without takes").click()
     page.get_by_role("button", name="Push 1 project").click()
-    page.get_by_role("button", name="Import to this server").click()
+    page.get_by_role("button", name="New transfer").click()
+    page.get_by_role("button", name="Swap direction").click()
     expect(page.locator("#remote-projects-list")).to_contain_text("Local board")
     assert pushed[0]["storyboard_takes"] == "none"
     assert pushed[0]["direction"] == "push"

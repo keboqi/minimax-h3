@@ -1,0 +1,500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>System · Projects — manage &amp; connect</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&amp;family=IBM+Plex+Mono:wght@500;600&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #065f51; text-decoration: none; }
+a:hover { color: #087f6c; text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: 0.5; }
+:focus-visible { outline: 2px solid #087f6c; outline-offset: 2px; }
+.mono { font-family: "IBM Plex Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+</style>
+</helmet>
+<div style="min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; font-size: 15px; line-height: 1.45">
+
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px clamp(16px, 3vw, 40px); background: {{t.surface}}; border-bottom: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px">
+      <span aria-hidden="true" style="display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: #087f6c; color: #ffffff; font-size: 13px">PS</span>
+      <span>Prism Studio</span>
+    </div>
+    <span style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 13px; font-weight: 600">
+      <span aria-hidden="true" style="width: 7px; height: 7px; border-radius: 50%; background: {{t.accent}}"></span>GPU ready · RTX 4090
+    </span>
+  </header>
+
+  <main style="max-width: 1360px; margin: 0 auto; padding: 22px clamp(16px, 3vw, 40px) 48px; display: flex; flex-direction: column; gap: 16px">
+
+    <div style="display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px">
+      <h1 style="margin: 0; font-size: 26px; font-weight: 700; letter-spacing: -0.01em">System</h1>
+      <div role="tablist" aria-label="System sections" style="display: inline-flex; flex-wrap: wrap; padding: 3px; gap: 3px; border-radius: 10px; background: {{t.surface}}; border: 1px solid {{t.line}}">
+        <button type="button" role="tab" aria-selected="false" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-weight: 600">Runtime &amp; Serving</button>
+        <button type="button" role="tab" aria-selected="true" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; font-weight: 700; display: inline-flex; align-items: center; gap: 6px">Projects <span class="mono" style="font-size: 12px; padding: 0 6px; border-radius: 999px; background: {{t.surface}}">{{allCount}}</span></button>
+        <button type="button" role="tab" aria-selected="false" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-weight: 600">Models &amp; Engines</button>
+        <button type="button" role="tab" aria-selected="false" style="min-height: 36px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: {{t.muted}}; font-weight: 600">Maintenance</button>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start">
+
+      <!-- LEFT: local projects -->
+      <section aria-label="Local projects" style="flex: 999 1 620px; min-width: 0; display: flex; flex-direction: column; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 16px 18px 12px">
+          <div style="display: flex; flex-direction: column; gap: 2px">
+            <h2 style="margin: 0; font-size: 18px; font-weight: 700">Projects on this server</h2>
+            <p style="margin: 0; font-size: 13px; color: {{t.muted}}">Soundstage, Storyboard, Dubbing and Remake projects saved here. Select some to push or clear their history takes.</p>
+          </div>
+          <button type="button" aria-label="Refresh project list" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.muted}}">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-15.5-6.2L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 15.5 6.2L21 16"></path><path d="M16 16h5v5"></path></svg>
+          </button>
+        </div>
+
+        <!-- Filter toolbar -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 18px 12px">
+          <div role="group" aria-label="Project type" style="display: inline-flex; flex-wrap: wrap; gap: 4px">
+            <sc-for list="{{kinds}}" as="k" hint-placeholder-count="5">
+              <button type="button" aria-pressed="{{k.pressed}}" onClick="{{k.pick}}" style="min-height: 34px; padding: 0 11px; border-radius: 999px; border: 1px solid {{k.border}}; background: {{k.bg}}; color: {{k.color}}; font-size: 13.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px">{{k.label}} <span class="mono" style="font-size: 11.5px; opacity: 0.8">{{k.count}}</span></button>
+            </sc-for>
+          </div>
+          <label style="flex: 1 1 200px; min-width: 160px; display: flex; align-items: center; gap: 8px; min-height: 38px; padding: 0 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.bg}}">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="{{t.muted}}" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+            <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Filter projects</span>
+            <input type="search" value="{{query}}" onInput="{{onSearch}}" placeholder="Filter by name or summary…" style="flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 14px">
+          </label>
+          <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: {{t.muted}}; font-weight: 600">
+            Sort
+            <select onChange="{{onSort}}" style="min-height: 38px; padding: 0 10px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 14px; color: {{t.text}}">
+              <option value="updated">Recently updated</option>
+              <option value="name">Name A–Z</option>
+              <option value="kind">Type</option>
+            </select>
+          </label>
+        </div>
+
+        <!-- Selection / batch bar -->
+        <sc-if value="{{hasSelection}}" hint-placeholder-val="{{ true }}">
+          <div role="region" aria-label="Selection actions" style="margin: 0 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px 8px 14px; border-radius: 12px; background: {{t.ink}}; color: {{t.accentInk}}">
+            <div style="display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px">
+              <span class="mono" style="display: grid; place-items: center; min-width: 26px; height: 26px; padding: 0 6px; border-radius: 999px; background: {{t.accentInk}}; color: {{t.ink}}; font-size: 12.5px">{{selectedCount}}</span>
+              selected
+              <button type="button" onClick="{{clearSelection}}" style="min-height: 32px; padding: 0 8px; border: 0; background: transparent; color: {{t.accentInk}}; font-size: 13px; font-weight: 600; text-decoration: underline; opacity: 0.85">Clear</button>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 6px">
+              <button type="button" onClick="{{askBatchClear}}" style="min-height: 38px; padding: 0 12px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.35); background: transparent; color: {{t.accentInk}}; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 7px">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 8 8-6 6H7z"></path><path d="M14 21h7"></path></svg>
+                Clear history takes
+              </button>
+              <sc-if value="{{canPush}}" hint-placeholder-val="{{ true }}">
+                <a href="Transfer.dc.html" style="min-height: 38px; padding: 0 14px; border-radius: 9px; background: {{t.accentInk}}; color: {{t.ink}}; font-weight: 700; font-size: 14px; display: inline-flex; align-items: center; gap: 7px; text-decoration: none">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                  Push {{selectedCount}} to workshop-4090
+                </a>
+              </sc-if>
+              <sc-if value="{{cannotPush}}" hint-placeholder-val="{{ false }}">
+                <span style="min-height: 38px; padding: 0 12px; display: inline-flex; align-items: center; font-size: 13px; opacity: 0.85">Connect a Tailscale workshop to push</span>
+              </sc-if>
+            </div>
+          </div>
+        </sc-if>
+        <sc-if value="{{noSelection}}" hint-placeholder-val="{{ false }}">
+          <div style="margin: 0 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px 6px 14px; border-radius: 12px; border: 1px dashed {{t.dash}}; color: {{t.muted}}; font-size: 13.5px">
+            <span>Tick projects to push them or clear their history takes.</span>
+            <button type="button" onClick="{{selectVisible}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px; font-weight: 600">Select {{visibleCount}} shown</button>
+          </div>
+        </sc-if>
+
+        <sc-if value="{{confirmBatch}}" hint-placeholder-val="{{ false }}">
+          <div role="alert" style="margin: 8px 12px 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: {{t.warn}}; border: 1px solid {{t.warnLine}}; color: {{t.warnInk}}; font-size: 14px">
+            <span><strong>Clear history takes in {{selectedCount}} projects?</strong> Takes in use and published Media outputs are kept; alternate takes and version history are deleted.</span>
+            <div style="display: flex; gap: 6px">
+              <button type="button" onClick="{{cancelBatch}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.warnLine}}; background: transparent; color: {{t.warnInk}}; font-weight: 600">Cancel</button>
+              <button type="button" onClick="{{doBatchClear}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 0; background: {{t.warnInk}}; color: {{t.warn}}; font-weight: 700">Clear takes</button>
+            </div>
+          </div>
+        </sc-if>
+
+        <!-- Project rows -->
+        <ul aria-label="Projects" style="list-style: none; margin: 10px 0 0; padding: 0 12px 12px; display: flex; flex-direction: column; gap: 4px">
+          <sc-for list="{{rows}}" as="p" hint-placeholder-count="8">
+            <li style="position: relative; border-radius: 12px; border: 1px solid {{p.border}}; background: {{p.bg}}">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 10px 10px 10px 12px">
+                <input type="checkbox" checked="{{p.checked}}" onChange="{{p.toggle}}" aria-label="Select {{p.name}}" style="width: 18px; height: 18px; accent-color: #087f6c; margin: 0">
+                <span aria-hidden="true" style="display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: {{p.kindBg}}; color: {{p.kindInk}}; font-size: 12px; font-weight: 700" class="mono">{{p.kindAbbr}}</span>
+                <div style="flex: 1 1 240px; min-width: 0; display: flex; flex-direction: column; gap: 1px">
+                  <sc-if value="{{p.isRenaming}}" hint-placeholder-val="{{ false }}">
+                    <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center">
+                      <label style="flex: 1 1 200px; display: flex">
+                        <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">New project name</span>
+                        <input type="text" value="{{draft}}" onInput="{{onDraft}}" style="flex: 1; min-width: 0; min-height: 36px; padding: 0 10px; border-radius: 8px; border: 2px solid {{t.accent}}; background: {{t.surface}}; font-size: 15px; font-weight: 600">
+                      </label>
+                      <button type="button" onClick="{{saveRename}}" style="min-height: 36px; padding: 0 12px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700; font-size: 13.5px">Save</button>
+                      <button type="button" onClick="{{cancelRename}}" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-weight: 600; font-size: 13.5px">Cancel</button>
+                    </div>
+                  </sc-if>
+                  <sc-if value="{{p.notRenaming}}" hint-placeholder-val="{{ true }}">
+                    <div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px">
+                      <strong style="font-size: 15px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%">{{p.name}}</strong>
+                      <span style="font-size: 12.5px; color: {{t.muted}}; font-weight: 600">{{p.kindLabel}}</span>
+                    </div>
+                  </sc-if>
+                  <span style="font-size: 13px; color: {{t.muted}}">{{p.summary}}</span>
+                </div>
+                <div style="display: flex; align-items: center; gap: 12px; flex: 0 0 auto">
+                  <sc-if value="{{p.showRemote}}" hint-placeholder-val="{{ false }}">
+                    <span title="A project with this id or name exists on workshop-4090" style="display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; border: 1px solid {{t.line}}; font-size: 12px; font-weight: 600; color: {{t.muted}}">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+                      On workshop
+                    </span>
+                  </sc-if>
+                  <span class="mono" style="font-size: 12.5px; color: {{t.muted}}; min-width: 74px; text-align: right">{{p.updated}}</span>
+                </div>
+                <div style="display: flex; gap: 2px; flex: 0 0 auto">
+                  <button type="button" onClick="{{p.startRename}}" aria-label="Rename {{p.name}}" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 9px; border: 0; background: transparent; color: {{t.muted}}">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"></path></svg>
+                  </button>
+                  <button type="button" onClick="{{p.toggleMenu}}" aria-label="More actions for {{p.name}}" aria-expanded="{{p.menuOpen}}" aria-haspopup="menu" style="width: 40px; height: 40px; display: grid; place-items: center; border-radius: 9px; border: 1px solid {{p.menuBorder}}; background: {{p.menuBg}}; color: {{t.muted}}">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"></circle><circle cx="12" cy="12" r="1.8"></circle><circle cx="19" cy="12" r="1.8"></circle></svg>
+                  </button>
+                </div>
+              </div>
+
+              <sc-if value="{{p.menuOpen}}" hint-placeholder-val="{{ false }}">
+                <div role="menu" aria-label="Actions for {{p.name}}" style="position: absolute; z-index: 5; right: 10px; top: 54px; width: 260px; padding: 6px; border-radius: 12px; background: {{t.surface}}; border: 1px solid {{t.line}}; box-shadow: 0 12px 32px rgba(16, 40, 34, 0.18); display: flex; flex-direction: column; gap: 2px">
+                  <button type="button" role="menuitem" onClick="{{p.pushOne}}" style="min-height: 40px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                    Push to workshop-4090…
+                  </button>
+                  <button type="button" role="menuitem" onClick="{{p.askClear}}" style="min-height: 40px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4-4 10-10 8 8-6 6H7z"></path><path d="M14 21h7"></path></svg>
+                    Clear history takes…
+                  </button>
+                  <div aria-hidden="true" style="height: 1px; margin: 4px 6px; background: {{t.line}}"></div>
+                  <button type="button" role="menuitem" onClick="{{p.askDelete}}" style="min-height: 40px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; text-align: left; display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; color: {{t.failInk}}">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4h8v2"></path><path d="M6 6l1 14h10l1-14"></path></svg>
+                    Remove project…
+                  </button>
+                </div>
+              </sc-if>
+
+              <sc-if value="{{p.confirmingClear}}" hint-placeholder-val="{{ false }}">
+                <div role="alert" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 10px 10px; padding: 10px 12px; border-radius: 10px; background: {{t.warn}}; color: {{t.warnInk}}; font-size: 13.5px">
+                  <span>Keep only the takes in use and published Media outputs for <strong>{{p.name}}</strong>?</span>
+                  <div style="display: flex; gap: 6px">
+                    <button type="button" onClick="{{cancelConfirm}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.warnLine}}; background: transparent; color: {{t.warnInk}}; font-weight: 600">Cancel</button>
+                    <button type="button" onClick="{{p.doClear}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 0; background: {{t.warnInk}}; color: {{t.warn}}; font-weight: 700">Clear takes</button>
+                  </div>
+                </div>
+              </sc-if>
+
+              <sc-if value="{{p.confirmingDelete}}" hint-placeholder-val="{{ false }}">
+                <div role="alert" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 0 10px 10px; padding: 10px 12px; border-radius: 10px; background: {{t.fail}}; color: {{t.failInk}}; font-size: 13.5px">
+                  <span><strong>Remove {{p.name}} permanently?</strong> Clips, cast, takes and results on this server are deleted. This can't be undone.</span>
+                  <div style="display: flex; gap: 6px">
+                    <button type="button" onClick="{{cancelConfirm}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid {{t.failLine}}; background: transparent; color: {{t.failInk}}; font-weight: 600">Keep</button>
+                    <button type="button" onClick="{{p.doDelete}}" style="min-height: 36px; padding: 0 12px; border-radius: 9px; border: 0; background: {{t.failInk}}; color: {{t.fail}}; font-weight: 700">Remove permanently</button>
+                  </div>
+                </div>
+              </sc-if>
+            </li>
+          </sc-for>
+        </ul>
+        <sc-if value="{{isEmpty}}" hint-placeholder-val="{{ false }}">
+          <div style="margin: 0 12px 12px; padding: 28px; text-align: center; border-radius: 12px; border: 1px dashed {{t.dash}}; color: {{t.muted}}; font-size: 14px">No projects match this filter.</div>
+        </sc-if>
+        <div style="display: flex; justify-content: space-between; gap: 8px; padding: 10px 18px 14px; border-top: 1px solid {{t.line}}; font-size: 12.5px; color: {{t.muted}}">
+          <span class="mono">Showing {{visibleCount}} of {{allCount}}</span>
+          <span>Updated times are this server's clock</span>
+        </div>
+      </section>
+
+      <!-- RIGHT: transfer rail -->
+      <aside aria-label="Project transfer" style="flex: 1 1 360px; max-width: 100%; display: flex; flex-direction: column; gap: 12px">
+
+        <section style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 12px">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+            <h2 style="margin: 0; font-size: 18px; font-weight: 700">Transfer</h2>
+            <span style="font-size: 12.5px; color: {{t.muted}}; font-weight: 600">{{connLabel}}</span>
+          </div>
+
+          <!-- IDLE / ERROR: choose a destination -->
+          <sc-if value="{{isDisconnected}}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 12px">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+                <span style="font-size: 13px; font-weight: 700; color: {{t.muted}}; text-transform: uppercase; letter-spacing: 0.04em">Workshops on your tailnet</span>
+                <button type="button" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px; font-weight: 600">Discover again</button>
+              </div>
+              <div role="radiogroup" aria-label="Tailscale workshop" style="display: flex; flex-direction: column; gap: 6px">
+                <sc-for list="{{peers}}" as="peer" hint-placeholder-count="3">
+                  <button type="button" role="radio" aria-checked="false" disabled="{{peer.offline}}" onClick="{{peer.pick}}" style="min-height: 52px; padding: 8px 12px; border-radius: 11px; border: 1px solid {{t.line}}; background: {{t.bg}}; text-align: left; display: flex; align-items: center; gap: 10px">
+                    <span aria-hidden="true" style="width: 9px; height: 9px; border-radius: 50%; background: {{peer.dot}}; flex: 0 0 auto"></span>
+                    <span style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+                      <strong class="mono" style="font-size: 13.5px">{{peer.name}}</strong>
+                      <span style="font-size: 12.5px; color: {{t.muted}}">{{peer.meta}}</span>
+                    </span>
+                    <span style="font-size: 13px; font-weight: 700; color: {{t.ink}}">{{peer.cta}}</span>
+                  </button>
+                </sc-for>
+              </div>
+
+              <div style="display: flex; align-items: center; gap: 10px; color: {{t.muted}}; font-size: 12.5px; font-weight: 600"><span style="flex: 1; height: 1px; background: {{t.line}}"></span>or a Studio / Workshop URL<span style="flex: 1; height: 1px; background: {{t.line}}"></span></div>
+
+              <div style="display: flex; flex-wrap: wrap; gap: 6px">
+                <label style="flex: 1 1 200px; display: flex">
+                  <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">Remote Studio or Workshop URL</span>
+                  <input type="url" class="mono" value="https://prism-workshop.modal.run" style="flex: 1; min-width: 0; min-height: 40px; padding: 0 10px; border-radius: 10px; border: 1px solid {{urlBorder}}; background: {{t.surface}}; font-size: 13px">
+                </label>
+                <button type="button" onClick="{{connectUrl}}" style="min-height: 40px; padding: 0 14px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-weight: 700; font-size: 14px">Connect</button>
+              </div>
+
+              <sc-if value="{{isError}}" hint-placeholder-val="{{ false }}">
+                <div role="alert" style="padding: 10px 12px; border-radius: 10px; background: {{t.fail}}; border: 1px solid {{t.failLine}}; color: {{t.failInk}}; font-size: 13.5px; display: flex; flex-direction: column; gap: 4px">
+                  <strong>The server answered 401 Unauthorized.</strong>
+                  <span>Modal endpoints need a Modal-Key and Modal-Secret. Add them below, then connect again.</span>
+                </div>
+              </sc-if>
+
+              <details open="{{isError}}" style="border-radius: 10px; border: 1px solid {{t.line}}; padding: 0 12px">
+                <summary style="min-height: 40px; display: flex; align-items: center; font-size: 13.5px; font-weight: 600; cursor: pointer">Authentication · optional</summary>
+                <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-bottom: 12px">
+                  <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600">Modal-Key<input type="text" class="mono" style="min-height: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px"></label>
+                  <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: {{t.muted}}; font-weight: 600">Modal-Secret<input type="password" class="mono" style="min-height: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 13px"></label>
+                </div>
+              </details>
+              <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}">Import works with any Studio or Workshop URL. Pushing needs a Tailscale workshop.</p>
+            </div>
+          </sc-if>
+
+          <!-- CONNECTED -->
+          <sc-if value="{{isConnected}}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-direction: column; gap: 12px">
+              <div style="display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px; background: {{t.soft}}">
+                <span aria-hidden="true" style="display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; background: {{t.surface}}; color: {{t.ink}}">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="2"></rect><rect x="4" y="13" width="16" height="7" rx="2"></rect><path d="M7 7.5h2M7 16.5h2"></path></svg>
+                </span>
+                <div style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+                  <strong class="mono" style="font-size: 14px; color: {{t.ink}}">workshop-4090</strong>
+                  <span style="font-size: 12.5px; color: {{t.ink}}">Prism Workshop · Tailscale direct · 8 projects</span>
+                </div>
+                <button type="button" onClick="{{disconnect}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.dash}}; background: {{t.surface}}; font-size: 13px; font-weight: 600">Change</button>
+              </div>
+
+              <div role="group" aria-label="Transfer direction" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px">
+                <button type="button" aria-pressed="{{isPull}}" onClick="{{setPull}}" style="min-height: 64px; padding: 8px 12px; border-radius: 11px; border: 2px solid {{pullBorder}}; background: {{pullBg}}; text-align: left; display: flex; flex-direction: column; gap: 2px">
+                  <span style="display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"></path><path d="m19 12-7 7-7-7"></path></svg>
+                    Import here
+                  </span>
+                  <span style="font-size: 12.5px; color: {{t.muted}}">workshop-4090 → this server</span>
+                </button>
+                <button type="button" aria-pressed="{{isPush}}" onClick="{{setPush}}" style="min-height: 64px; padding: 8px 12px; border-radius: 11px; border: 2px solid {{pushBorder}}; background: {{pushBg}}; text-align: left; display: flex; flex-direction: column; gap: 2px">
+                  <span style="display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
+                    Push there
+                  </span>
+                  <span style="font-size: 12.5px; color: {{t.muted}}">this server → workshop-4090</span>
+                </button>
+              </div>
+
+              <sc-if value="{{isPull}}" hint-placeholder-val="{{ true }}">
+                <div style="display: flex; flex-direction: column; gap: 10px">
+                  <dl style="margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px">
+                    <div style="padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.line}}"><dt style="font-size: 12px; color: {{t.muted}}; font-weight: 600">New to this server</dt><dd class="mono" style="margin: 0; font-size: 20px; font-weight: 600">5</dd></div>
+                    <div style="padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.line}}"><dt style="font-size: 12px; color: {{t.muted}}; font-weight: 600">Already here</dt><dd class="mono" style="margin: 0; font-size: 20px; font-weight: 600">3</dd></div>
+                  </dl>
+                  <a href="Transfer.dc.html" style="min-height: 44px; border-radius: 10px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700; font-size: 15px; display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none">
+                    Choose projects to import
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+                  </a>
+                </div>
+              </sc-if>
+
+              <sc-if value="{{isPush}}" hint-placeholder-val="{{ false }}">
+                <div style="display: flex; flex-direction: column; gap: 10px">
+                  <sc-if value="{{hasSelection}}" hint-placeholder-val="{{ true }}">
+                    <div style="display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.line}}">
+                      <span style="font-size: 12.5px; color: {{t.muted}}; font-weight: 600">From your selection</span>
+                      <sc-for list="{{selectedRows}}" as="s" hint-placeholder-count="3">
+                        <div style="display: flex; align-items: center; gap: 8px; font-size: 14px">
+                          <span class="mono" style="font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 6px; background: {{s.kindBg}}; color: {{s.kindInk}}">{{s.kindAbbr}}</span>
+                          <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600">{{s.name}}</span>
+                          <button type="button" onClick="{{s.toggle}}" aria-label="Remove {{s.name}} from selection" style="width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 8px; background: transparent; color: {{t.muted}}">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"></path></svg>
+                          </button>
+                        </div>
+                      </sc-for>
+                    </div>
+                    <a href="Transfer.dc.html" style="min-height: 44px; border-radius: 10px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700; font-size: 15px; display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none">
+                      Review push of {{selectedCount}}
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+                    </a>
+                  </sc-if>
+                  <sc-if value="{{noSelection}}" hint-placeholder-val="{{ false }}">
+                    <div style="padding: 16px; border-radius: 10px; border: 1px dashed {{t.dash}}; color: {{t.muted}}; font-size: 13.5px; text-align: center">Tick projects in the list, or use a row's ⋯ menu → Push.</div>
+                  </sc-if>
+                </div>
+              </sc-if>
+            </div>
+          </sc-if>
+        </section>
+
+        <section aria-label="Last transfer" style="background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px; padding: 14px 16px; display: flex; align-items: center; gap: 12px">
+          <span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: {{t.warnLine}}; flex: 0 0 auto"></span>
+          <div style="flex: 1; min-width: 0; display: flex; flex-direction: column">
+            <strong style="font-size: 14px">Last import · 3 of 4 transferred</strong>
+            <span style="font-size: 12.5px; color: {{t.muted}}">1 failed · from workshop-4090 · 12 min ago</span>
+          </div>
+          <a href="Progress.dc.html" style="font-size: 13.5px; font-weight: 700">Details</a>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <sc-if value="{{hasToast}}" hint-placeholder-val="{{ false }}">
+    <div role="status" style="position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; padding: 10px 10px 10px 16px; border-radius: 12px; background: {{t.text}}; color: {{t.bg}}; font-size: 14px; box-shadow: 0 10px 30px rgba(0,0,0,0.25)">
+      <span>{{toast}}</span>
+      <button type="button" onClick="{{dismissToast}}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 0; background: transparent; color: {{t.bg}}; font-weight: 700; text-decoration: underline">Dismiss</button>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"dark":{"editor":"boolean","default":false},"connection":{"editor":"enum","options":["connected","idle","error"],"default":"connected"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      kind: 'all', query: '', sort: 'updated',
+      selected: ['sb-rooftop', 'ss-harbor', 'db-trailer'],
+      renaming: null, draft: '', menu: null,
+      confirmDelete: null, confirmClear: null, confirmBatch: false,
+      conn: null, direction: 'pull', removed: [], names: {}, toast: ''
+    };
+  }
+  renderVals() {
+    const dark = this.props.dark ?? false;
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#20362f', line: '#34463e', dash: '#4b6b5e', text: '#e9f1ed', muted: '#a9bdb3',
+      accent: '#66d8bb', accentInk: '#0b2a23', soft: '#1f3d35', ink: '#8ee6cf', sel: '#1d332d',
+      warn: '#4a3a14', warnInk: '#fde7b0', warnLine: '#8d6c26', fail: '#4a1d1d', failInk: '#fecaca', failLine: '#7a3434'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#edf4f1', line: '#dbe3df', dash: '#b7ccc2', text: '#202e2b', muted: '#596963',
+      accent: '#087f6c', accentInk: '#ffffff', soft: '#e3f1ec', ink: '#065f51', sel: '#eef7f3',
+      warn: '#fbf1dc', warnInk: '#7a4f00', warnLine: '#d6b46b', fail: '#fdeaea', failInk: '#9b1c1c', failLine: '#e6c9c9'
+    };
+    const kindStyle = dark ? {
+      storyboard: ['#22324a', '#bcd3ff'], soundstage: ['#3a2a44', '#e7c8ff'], dubbing: ['#41301c', '#ffd8a8'], remake: ['#1f3a3a', '#a8eee6']
+    } : {
+      storyboard: ['#e6eefc', '#1f4b99'], soundstage: ['#f1e8f8', '#6a2c91'], dubbing: ['#fbeedd', '#8a4b08'], remake: ['#e2f4f2', '#0f5f58']
+    };
+    const S = this.state;
+    const set = (patch) => this.setState(patch);
+    const conn = S.conn ?? (this.props.connection ?? 'connected');
+    const KL = { storyboard: 'Storyboard', soundstage: 'Soundstage', dubbing: 'Dubbing', remake: 'Remake' };
+    const AB = { storyboard: 'SB', soundstage: 'SS', dubbing: 'DB', remake: 'RM' };
+    const all = [
+      { id: 'sb-rooftop', kind: 'storyboard', name: 'Rooftop Chase', summary: '12 scenes · 37 takes', updated: '2 h ago', rank: 1, remote: true },
+      { id: 'ss-harbor', kind: 'soundstage', name: 'Harbor Night Radio Play', summary: 'Draft · 42 lines', updated: '5 h ago', rank: 2, remote: false },
+      { id: 'db-trailer', kind: 'dubbing', name: 'Launch Trailer JP', summary: '86 lines · English → Japanese', updated: 'Yesterday', rank: 3, remote: true },
+      { id: 'rm-cafe', kind: 'remake', name: 'Café Opening Remake', summary: '8 windows · 5 done', updated: 'Yesterday', rank: 4, remote: false },
+      { id: 'sb-desert', kind: 'storyboard', name: 'Desert Signal', summary: '6 scenes · 11 takes', updated: '2 d ago', rank: 5, remote: false },
+      { id: 'ss-kids', kind: 'soundstage', name: 'Bedtime Stories Ep. 3', summary: 'Mixed · 28 lines', updated: '3 d ago', rank: 6, remote: true },
+      { id: 'db-podcast', kind: 'dubbing', name: 'Podcast Ep. 12 ES', summary: '140 lines · English → Spanish', updated: '5 d ago', rank: 7, remote: false },
+      { id: 'sb-lab', kind: 'storyboard', name: 'Lab Incident Teaser', summary: '9 scenes · 54 takes', updated: '1 w ago', rank: 8, remote: false },
+      { id: 'rm-mv', kind: 'remake', name: 'Music Video Restyle', summary: '14 windows · 14 done', updated: '2 w ago', rank: 9, remote: false },
+      { id: 'ss-ads', kind: 'soundstage', name: 'Retail Ad Pack', summary: 'Final · 16 lines', updated: '3 w ago', rank: 10, remote: false }
+    ].filter((p) => !S.removed.includes(p.id)).map((p) => ({ ...p, name: S.names[p.id] ?? p.name }));
+
+    const counts = { all: all.length };
+    all.forEach((p) => { counts[p.kind] = (counts[p.kind] || 0) + 1; });
+    const kinds = [['all', 'All'], ['soundstage', 'Soundstage'], ['storyboard', 'Storyboard'], ['dubbing', 'Dubbing'], ['remake', 'Remake']].map(([k, label]) => {
+      const on = S.kind === k;
+      return { label, count: counts[k] || 0, pressed: on ? 'true' : 'false', bg: on ? t.soft : t.surface, color: on ? t.ink : t.text, border: on ? t.accent : t.line, pick: () => set({ kind: k }) };
+    });
+
+    const q = S.query.trim().toLowerCase();
+    let visible = all.filter((p) => (S.kind === 'all' || p.kind === S.kind) && (!q || (p.name + ' ' + p.summary).toLowerCase().includes(q)));
+    if (S.sort === 'name') visible = visible.slice().sort((a, b) => a.name.localeCompare(b.name));
+    else if (S.sort === 'kind') visible = visible.slice().sort((a, b) => a.kind.localeCompare(b.kind) || a.rank - b.rank);
+    else visible = visible.slice().sort((a, b) => a.rank - b.rank);
+
+    const selected = S.selected.filter((id) => all.some((p) => p.id === id));
+    const toggleId = (id) => set({ selected: selected.includes(id) ? selected.filter((x) => x !== id) : selected.concat(id), confirmBatch: false });
+    const decorate = (p) => {
+      const checked = selected.includes(p.id);
+      const ks = kindStyle[p.kind];
+      const menuOpen = S.menu === p.id;
+      return {
+        ...p,
+        kindLabel: KL[p.kind], kindAbbr: AB[p.kind], kindBg: ks[0], kindInk: ks[1],
+        checked,
+        bg: S.confirmDelete === p.id ? t.fail : (checked ? t.sel : t.surface),
+        border: S.confirmDelete === p.id ? t.failLine : (checked ? t.dash : 'transparent'),
+        isRenaming: S.renaming === p.id, notRenaming: S.renaming !== p.id,
+        showRemote: p.remote && conn === 'connected',
+        menuOpen, menuBg: menuOpen ? t.raised : 'transparent', menuBorder: menuOpen ? t.line : 'transparent',
+        confirmingClear: S.confirmClear === p.id, confirmingDelete: S.confirmDelete === p.id,
+        toggle: () => toggleId(p.id),
+        startRename: () => set({ renaming: p.id, draft: p.name, menu: null, confirmDelete: null, confirmClear: null }),
+        toggleMenu: () => set({ menu: menuOpen ? null : p.id, renaming: null }),
+        pushOne: () => set({ selected: [p.id], direction: 'push', conn: 'connected', menu: null }),
+        askClear: () => set({ confirmClear: p.id, confirmDelete: null, menu: null }),
+        askDelete: () => set({ confirmDelete: p.id, confirmClear: null, menu: null }),
+        doClear: () => set({ confirmClear: null, toast: 'Cleared history takes in “' + p.name + '” · takes in use kept' }),
+        doDelete: () => set({ confirmDelete: null, removed: S.removed.concat(p.id), selected: selected.filter((x) => x !== p.id), toast: 'Removed “' + p.name + '”' })
+      };
+    };
+    const rows = visible.map(decorate);
+    const selectedRows = all.filter((p) => selected.includes(p.id)).map(decorate);
+    const isPull = S.direction === 'pull';
+
+    return {
+      t,
+      kinds, rows, selectedRows,
+      allCount: all.length, visibleCount: visible.length, isEmpty: visible.length === 0,
+      query: S.query, draft: S.draft,
+      selectedCount: selected.length, hasSelection: selected.length > 0, noSelection: selected.length === 0,
+      canPush: conn === 'connected', cannotPush: conn !== 'connected',
+      confirmBatch: S.confirmBatch,
+      isConnected: conn === 'connected', isDisconnected: conn !== 'connected', isError: conn === 'error',
+      urlBorder: conn === 'error' ? t.failInk : t.line,
+      connLabel: conn === 'connected' ? 'Connected' : (conn === 'error' ? 'Not connected' : 'Pick a destination'),
+      isPull, isPush: !isPull,
+      pullBorder: isPull ? t.accent : t.line, pullBg: isPull ? t.soft : t.surface,
+      pushBorder: !isPull ? t.accent : t.line, pushBg: !isPull ? t.soft : t.surface,
+      peers: [
+        { name: 'workshop-4090', meta: 'Direct · 100.84.12.7 · 8 projects', dot: t.accent, cta: 'Connect', offline: false, pick: () => set({ conn: 'connected' }) },
+        { name: 'colab-a100', meta: 'Relayed via DERP · transfers are slower', dot: t.warnLine, cta: 'Connect', offline: false, pick: () => set({ conn: 'connected' }) },
+        { name: 'studio-laptop', meta: 'Offline · last seen 3 d ago', dot: t.dash, cta: '', offline: true, pick: () => {} }
+      ],
+      hasToast: Boolean(S.toast), toast: S.toast,
+      onSearch: (e) => set({ query: e.target.value }),
+      onSort: (e) => set({ sort: e.target.value }),
+      onDraft: (e) => set({ draft: e.target.value }),
+      saveRename: () => set({ names: { ...S.names, [S.renaming]: S.draft.trim() || S.draft }, renaming: null, toast: 'Renamed to “' + S.draft.trim() + '”' }),
+      cancelRename: () => set({ renaming: null }),
+      cancelConfirm: () => set({ confirmClear: null, confirmDelete: null }),
+      clearSelection: () => set({ selected: [], confirmBatch: false }),
+      selectVisible: () => set({ selected: visible.map((p) => p.id) }),
+      askBatchClear: () => set({ confirmBatch: true }),
+      cancelBatch: () => set({ confirmBatch: false }),
+      doBatchClear: () => set({ confirmBatch: false, toast: 'Cleared history takes in ' + selected.length + ' projects' }),
+      setPull: () => set({ direction: 'pull' }),
+      setPush: () => set({ direction: 'push' }),
+      disconnect: () => set({ conn: 'idle' }),
+      connectUrl: () => set({ conn: 'error' }),
+      dismissToast: () => set({ toast: '' })
+    };
+  }
+}
+</script>
+</body>
+</html>
