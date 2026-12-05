@@ -111,7 +111,8 @@ const bind = (root) => {
   const render = () => {
     const time = voice.currentTime, mode = subtitles.value;
     if (!dragging) seek.value = String(time);
-    clock.textContent = `${fmt(time)} / ${fmt(duration || voice.duration)}`;
+    const nextClock = `${fmt(time)} / ${fmt(duration || voice.duration)}`;
+    if (clock.textContent !== nextClock) clock.textContent = nextClock;
     const active = cues.filter((cue) => shown(cue, mode === "off" ? "both" : mode));
     for (const cue of cues) {
       const isActive = active.includes(cue);
@@ -207,6 +208,7 @@ const setup = () => {
     }
   }
   for (const root of element.querySelectorAll(".h3-dub-player")) {
+    if (!root.isConnected) continue;
     const previous = players.get(root);
     // Gradio can patch a repaired player's children while retaining its root and
     // data-bound attribute. Rebind to the new media/cues instead of keeping stale nodes.
@@ -215,8 +217,18 @@ const setup = () => {
         || previous.fullscreen !== root.querySelector("[data-fullscreen]")) bind(root);
   }
 };
-new MutationObserver(setup).observe(element, { childList: true, subtree: true,
+const observer = new MutationObserver(setup);
+observer.observe(element, { childList: true, subtree: true,
   attributes: true, attributeFilter: ["data-revision"] });
+element.__h3SyncPlayers = setup;
+element.__h3TeardownPlayers = () => {
+  observer.disconnect();
+  for (const [root, player] of [...players]) {
+    player.controller.abort();
+    player.media.forEach((media) => media.pause());
+    players.delete(root);
+  }
+};
 setup();
 """
 

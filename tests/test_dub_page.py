@@ -1108,6 +1108,58 @@ class StudioPageTests(PageTests):
         self.assertEqual(del_res.status_code, 200, del_res.text)
         self.assertNotIn("Pilot Final", del_res.json()["projects"])
 
+    def test_table_edits_and_clears_drama3_enhanced_text(self):
+        created = self.session([
+            {
+                "start": 0.0,
+                "end": 3.0,
+                "speaker": "speaker1",
+                "source": "Are you sure?",
+                "translation": "Are you sure?",
+                "drama3_text": "Are you [whispering] sure?",
+                "breeze_text": "(whispers) Are you sure?",
+                "breeze_instructions": "Softly",
+            },
+        ], target_language="English")
+
+        # Editing Drama 3 enhanced via Table 8th column updates drama3_text and keeps Breeze fields.
+        res = self.client.put(f"{API}/lines", json={
+            "session": created.id,
+            "rows": [[1, "0:00.0", "0:03.0", "speaker1", "Are you sure?", "Are you sure?", True, "Are you [urgent] sure?"]],
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        line = res.json()["session"]["board"]["lines"][0]
+        self.assertEqual(line["drama3_text"], "Are you [urgent] sure?")
+        self.assertEqual(line["breeze_text"], "(whispers) Are you sure?")
+        self.assertEqual(line["breeze_instructions"], "Softly")
+
+        # Clearing the 8th column removes drama3_text.
+        cleared = self.client.put(f"{API}/lines", json={
+            "session": created.id,
+            "rows": [[1, "0:00.0", "0:03.0", "speaker1", "Are you sure?", "Are you sure?", True, ""]],
+        })
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertEqual(cleared.json()["session"]["board"]["lines"][0]["drama3_text"], "")
+
+        # Editing drama3_text via inspector PATCH /line saves it without altering plain translation.
+        key = {"index": 0, "start": 0.0, "speaker": "speaker1", "source": "Are you sure?"}
+        patched = self.client.patch(f"{API}/line", json={
+            "session": created.id, "key": key, "start": "0:00.0", "end": "0:03.0",
+            "speaker": "speaker1", "original": "Are you sure?", "translation": "Are you sure?",
+            "dub": True, "drama3_text": "Are you [soft, hesitant] sure?",
+        })
+        self.assertEqual(patched.status_code, 200, patched.text)
+        patched_line = patched.json()["session"]["board"]["lines"][0]
+        self.assertEqual(patched_line["translation"], "Are you sure?")
+        self.assertEqual(patched_line["drama3_text"], "Are you [soft, hesitant] sure?")
+
+    def test_player_script_skips_detached_roots_and_exposes_lifecycle_hooks(self):
+        script = self.client.get("/dubbing/player.js").text
+        self.assertIn("if (!root.isConnected) continue;", script)
+        self.assertIn("if (clock.textContent !== nextClock) clock.textContent = nextClock;", script)
+        self.assertIn("element.__h3SyncPlayers = setup;", script)
+        self.assertIn("element.__h3TeardownPlayers =", script)
+
 
 if __name__ == "__main__":
     unittest.main()

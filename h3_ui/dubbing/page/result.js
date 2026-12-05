@@ -328,6 +328,7 @@ export async function afterResult(app) {
     if (!bindPlayers) bindPlayers = (await import("./player.js")).bindPlayers;
     if (!slot.isConnected) return;
     pauseResultPlayer();
+    mounted.node?.__h3TeardownPlayers?.();
     const node = document.createElement("div");
     node.className = "player-host";
     node.innerHTML = key;
@@ -346,6 +347,7 @@ export async function afterResult(app) {
     bindPlayers(node);
   } else {
     slot.append(mounted.node);
+    mounted.node.__h3SyncPlayers?.();
   }
   applyView(app);
   filterCues(app);

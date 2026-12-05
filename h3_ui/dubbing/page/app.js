@@ -266,6 +266,10 @@ export function render() {
   if (app.screen !== "source" && !app.session) app.screen = "source";
   if (app.screen !== "result") pauseResultPlayer();
   const editorSnap = app.screen === "review" ? captureFocusedEditor(screen) : null;
+  for (const media of screen.querySelectorAll("audio, video")) {
+    if (media.closest(".player-host")) continue;
+    try { media.pause(); } catch (_) { /* ignore */ }
+  }
   screen.innerHTML = renderers[app.screen](app);
   screen.dataset.screen = app.screen;
   if (editorSnap) restoreFocusedEditor(screen, editorSnap);

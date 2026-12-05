@@ -333,6 +333,7 @@ function board(app) {
 
 function table(app) {
   const same = app.session.same;
+  const showDrama3 = app.session.board.lines.some((line) => line.drama3_text);
   return `
     <section class="card board" aria-label="Every line as a table">
       <div class="card-head"><h2>Edit as a table</h2>
@@ -342,7 +343,7 @@ function table(app) {
         <button type="button" class="btn btn-small" data-action="table-close">Back to the board</button></div>
       <div class="table-wrap"><table class="lines-table">
         <thead><tr><th>#</th><th>Start</th><th>End</th><th>Speaker</th><th>${same ? "What was said" : "Original"}</th>
-          <th>${same ? "New text" : "Translation"}</th><th>Dub</th></tr></thead>
+          <th>${same ? "New text" : "Translation"}</th>${showDrama3 ? "<th>Drama 3 enhanced</th>" : ""}<th>Dub</th></tr></thead>
         <tbody>${app.session.board.lines.map((line, index) => `
           <tr data-row="${index}">
             <td class="mono">${index + 1}</td>
@@ -351,6 +352,7 @@ function table(app) {
             <td><input data-cell="3" value="${esc(line.speakerId)}" aria-label="Speaker of line ${index + 1}"></td>
             <td><textarea data-cell="4" rows="2" aria-label="Original of line ${index + 1}">${esc(line.source)}</textarea></td>
             <td><textarea data-cell="5" rows="2" aria-label="New text of line ${index + 1}">${esc(line.translation)}</textarea></td>
+            ${showDrama3 ? `<td><textarea data-cell="7" rows="2" placeholder="Uses plain translation when empty" aria-label="Drama 3 enhanced of line ${index + 1}">${esc(line.drama3_text || "")}</textarea></td>` : ""}
             <td><input type="checkbox" data-cell="6" ${line.dub ? "checked" : ""} aria-label="Dub line ${index + 1}"></td>
           </tr>`).join("")}
           ${(app.newRows || []).map((row, n) => `
@@ -361,6 +363,7 @@ function table(app) {
             <td><input data-cell="3" value="${esc(row[3])}" aria-label="Speaker"></td>
             <td><textarea data-cell="4" rows="2" aria-label="Original">${esc(row[4])}</textarea></td>
             <td><textarea data-cell="5" rows="2" aria-label="New text">${esc(row[5])}</textarea></td>
+            ${showDrama3 ? `<td><textarea data-cell="7" rows="2" placeholder="Uses plain translation when empty" aria-label="Drama 3 enhanced">${esc(row[7] || "")}</textarea></td>` : ""}
             <td><input type="checkbox" data-cell="6" ${row[6] ? "checked" : ""} aria-label="Dub"></td>
           </tr>`).join("")}
         </tbody></table></div>
@@ -452,6 +455,16 @@ function inspector(app) {
           <label class="field">${same ? "What was said" : "Original"}<textarea data-line-field="original" rows="2">${esc(line.source)}</textarea></label>
           <label class="field"><span>${same ? "New text" : "Translation"} <span class="muted small">· plain text for subtitles &amp; word timing</span></span><textarea data-line-field="translation" rows="3"
             placeholder="${same ? "Same as what was said" : "Not translated yet"}">${esc(line.translation)}</textarea></label>
+          ${line.drama3_text ? `
+          <div class="field">
+            <div class="row align-center">
+              <label for="inspector-drama3-inline" class="small-label grow"><strong>Drama 3 enhanced</strong> · spoken script with cues &amp; tags</label>
+              <button type="button" class="linkish small" data-action="inspector-tab" data-tab="enhance">Tags…</button>
+              <button type="button" class="linkish small" data-action="clear-enhance" data-field="drama3">Clear</button>
+            </div>
+            <textarea id="inspector-drama3-inline" data-line-field="drama3_text" rows="2"
+              placeholder="Optional — uses plain translation when empty">${esc(line.drama3_text)}</textarea>
+          </div>` : ""}
           ${same && line.edited && line.translation ? '<button type="button" class="linkish small" data-action="revert">Revert to what was said</button>' : ""}
           ${fit(line)}
           <div class="grid-2">
@@ -738,8 +751,11 @@ function tableRows(app) {
   const rows = [];
   for (const tr of document.querySelectorAll(".lines-table tbody tr")) {
     const cell = (n) => tr.querySelector(`[data-cell="${n}"]`);
-    rows.push([tr.dataset.row !== undefined ? Number(tr.dataset.row) + 1 : null, cell(1).value, cell(2).value,
-      cell(3).value, cell(4).value, cell(5).value, cell(6).checked]);
+    const row = [tr.dataset.row !== undefined ? Number(tr.dataset.row) + 1 : null, cell(1).value, cell(2).value,
+      cell(3).value, cell(4).value, cell(5).value, cell(6).checked];
+    const drama3Cell = cell(7);
+    if (drama3Cell) row.push(drama3Cell.value);
+    rows.push(row);
   }
   return rows;
 }
@@ -768,23 +784,37 @@ function saveTable(app) {
 
 function mountReviewEnhancements(app) {
   const kit = window.H3AudioKit;
+  const langHint = (app.session?.target_language || "").toLowerCase().includes("chinese") ? "zh" : "en";
   const d3Bar = document.querySelector('[data-tagbar="drama3"]');
   const d3Text = document.getElementById("inspector-drama3");
   if (d3Bar && d3Text && kit?.renderDrama3TagBar) {
-    kit.renderDrama3TagBar(d3Bar, d3Text, () => {
+    const commitDrama3 = () => {
       dirtyInputEl = d3Text;
       editVersion++;
       saveLine(app, {drama3_text: d3Text.value});
+    };
+    kit.renderDrama3TagBar(d3Bar, {
+      onInsert: (token) => {
+        kit.insertAtCursor(d3Text, token, langHint);
+        commitDrama3();
+      },
+      onWrap: (tag) => {
+        kit.wrapAtCursor(d3Text, tag);
+        commitDrama3();
+      },
     });
   }
   const bzBar = document.querySelector('[data-tagbar="breeze"]');
   const bzText = document.getElementById("inspector-breeze-text");
   if (bzBar && bzText && kit?.renderBreezeTagBar) {
-    const langHint = (app.session?.target_language || "").toLowerCase().includes("chinese") ? "zh" : "en";
-    kit.renderBreezeTagBar(bzBar, bzText, () => langHint, () => {
-      dirtyInputEl = bzText;
-      editVersion++;
-      saveLine(app, {breeze_text: bzText.value});
+    kit.renderBreezeTagBar(bzBar, {
+      language: langHint,
+      onInsert: (token) => {
+        kit.insertAtCursor(bzText, token, langHint);
+        dirtyInputEl = bzText;
+        editVersion++;
+        saveLine(app, {breeze_text: bzText.value});
+      },
     });
   }
   const vid = document.querySelector("[data-review-video]");
@@ -1110,7 +1140,8 @@ export function bindReview(app) {
       saveLine(app, {[field]: event.target.value});
       await saveQueue;
       stepVisibleFocus(app, 1);
-      document.querySelector('[data-line-field="translation"]')?.focus();
+      (document.querySelector(`[data-line-field="${field}"]`)
+        || document.querySelector('[data-line-field="translation"]'))?.focus();
       return;
     }
     if (event.key === "Enter" && (field === "start" || field === "end")) {

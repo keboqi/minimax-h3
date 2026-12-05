@@ -575,14 +575,17 @@ class DubbingHandlers:
             current = self._session(session_id)
             if current is None:
                 return gr.skip(), "Analyze a source first; edits apply to an analyzed session."
-            parsed_pairs: list[tuple[int | None, dict]] = []
+            parsed_pairs: list[tuple[int | None, dict, str | None]] = []
             for row in rows:
                 seg = segment_tools.row_segment(row)
                 if seg is not None:
                     orig_num = row[0] if row and isinstance(row[0], int) and not isinstance(row[0], bool) else None
-                    parsed_pairs.append((orig_num - 1 if orig_num and orig_num >= 1 else None, seg))
+                    raw_d3 = str(row[7] or "") if isinstance(row, (list, tuple)) and len(row) > 7 else None
+                    parsed_pairs.append((orig_num - 1 if orig_num and orig_num >= 1 else None, seg, raw_d3))
 
             def mutate(latest: sessions.Session) -> None:
+                from h3_app.dubbing import enhance as dub_enhance
+
                 prev_segs = latest.segments
                 existing_by_sig = {
                     (round(float(seg["start"]), 3), seg["speaker"], seg["source"], seg["translation"]): {
@@ -591,7 +594,7 @@ class DubbingHandlers:
                     for seg in prev_segs
                 }
                 next_lines = []
-                for prev_idx, base_seg in parsed_pairs:
+                for prev_idx, base_seg, raw_d3 in parsed_pairs:
                     item = dict(base_seg)
                     sig = (round(float(item["start"]), 3), item["speaker"], item["source"], item["translation"])
                     enh = existing_by_sig.get(sig)
@@ -601,6 +604,12 @@ class DubbingHandlers:
                             enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if old.get(k)}
                     if enh:
                         item.update(enh)
+                    if raw_d3 is not None:
+                        cleaned_d3 = dub_enhance.clean_drama3_text(raw_d3, plain_fallback=item["translation"])
+                        if cleaned_d3:
+                            item["drama3_text"] = cleaned_d3
+                        else:
+                            item.pop("drama3_text", None)
                     next_lines.append(item)
                 pipeline.apply_same_language_rule(latest, next_lines)
                 latest.segments = next_lines
