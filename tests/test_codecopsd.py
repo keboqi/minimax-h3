@@ -160,6 +160,21 @@ class CodecOpsdDefaultsAndPolicyTests(unittest.TestCase):
         self.assertIn("CodecOPSD", rendered)
         self.assertIn("On · default · VLM drop on (BF16)", rendered)
 
+    def test_audio_only_keeps_the_selected_attention_and_cache(self):
+        values = {
+            "mode": "Reference media", "ref_audio_1": "voice.wav",
+            "attention_mode": "Sol-Attn", "cache_mode": "FirstBlockCache", "latent_upscale": False,
+        }
+        plan = app.H3.resolve_request_settings(values)
+        self.assertFalse(plan.effective.codecopsd)
+        self.assertEqual(plan.effective.sampling.attention_mode, "Sol-Attn")
+        self.assertEqual(plan.effective.cache_mode, "FirstBlockCache")
+        for slot in ("ref_image_9", "ref_video_3"):
+            plan = app.H3.resolve_request_settings({**values, slot: "reference"})
+            self.assertTrue(plan.effective.codecopsd)
+            self.assertEqual(plan.effective.sampling.attention_mode, "SLA")
+            self.assertEqual(plan.effective.cache_mode, "Off")
+
     def test_qwen35_9b_disables_codecopsd_with_adjustment(self):
         plan = resolve_settings(
             GenerationRequest(

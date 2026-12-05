@@ -225,6 +225,7 @@ class ResolutionContext:
     # The boundary reads image metadata using the existing aspect-ratio policy.
     start_dimensions: tuple[int, int] | None = None
     memory_profile: str = "unknown"
+    has_visual_references: bool = True
 
 
 @dataclass(frozen=True)
@@ -529,7 +530,7 @@ def resolve_settings(
     codecopsd_pruning = str(request.codecopsd_pruning).strip().lower()
     codecopsd_drop_rate = request.codecopsd_drop_rate
     codecopsd_vlm_drop = bool(request.codecopsd_vlm_drop)
-    if request.mode != "Reference media" or fmt == "Image":
+    if request.mode != "Reference media" or fmt == "Image" or not context.has_visual_references:
         codecopsd = False
         inactive.update({"codecopsd", "codecopsd_pruning", "codecopsd_drop_rate", "codecopsd_vlm_drop"})
     elif codecopsd and str(sampling.text_encoder).startswith("Qwen3.5 9B"):

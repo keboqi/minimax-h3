@@ -278,7 +278,14 @@ class H3Handlers:
                 edit_size=request.sampling.image_edit_size,
             )
         return resolve_settings(
-            request, ResolutionContext(dimensions, self.services.runtime_config().memory_profile)
+            request, ResolutionContext(
+                dimensions, self.services.runtime_config().memory_profile,
+                has_visual_references=any(
+                    values.get(f"ref_{kind}_{index}")
+                    for kind, count in (("image", MAX_REFERENCE_IMAGES), ("video", MAX_REFERENCE_VIDEOS))
+                    for index in range(1, count + 1)
+                ),
+            )
         )
 
     def describe_settings(self, values: dict) -> str:

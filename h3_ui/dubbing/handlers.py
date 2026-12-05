@@ -602,6 +602,8 @@ class DubbingHandlers:
                         old = prev_segs[prev_idx]
                         if old.get("translation") == item["translation"]:
                             enh = {k: old[k] for k in ("drama3_text", "breeze_text", "breeze_instructions") if old.get(k)}
+                        elif raw_d3 == old.get("drama3_text"):
+                            raw_d3 = None
                     if enh:
                         item.update(enh)
                     if raw_d3 is not None:

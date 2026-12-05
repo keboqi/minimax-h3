@@ -1153,6 +1153,14 @@ class StudioPageTests(PageTests):
         self.assertEqual(patched_line["translation"], "Are you sure?")
         self.assertEqual(patched_line["drama3_text"], "Are you [soft, hesitant] sure?")
 
+        row = [1, "0:00.0", "0:03.0", "speaker1", "Are you sure?", "I am sure.", True,
+               patched_line["drama3_text"]]
+        changed = self.client.put(f"{API}/lines", json={"session": created.id, "rows": [row]})
+        self.assertEqual(changed.json()["session"]["board"]["lines"][0]["drama3_text"], "")
+        row[5], row[7] = "Yes.", "[urgent] Yes."
+        changed = self.client.put(f"{API}/lines", json={"session": created.id, "rows": [row]})
+        self.assertIn("Yes.", changed.json()["session"]["board"]["lines"][0]["drama3_text"])
+
     def test_player_script_skips_detached_roots_and_exposes_lifecycle_hooks(self):
         script = self.client.get("/dubbing/player.js").text
         self.assertIn("if (!root.isConnected) continue;", script)

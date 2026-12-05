@@ -431,6 +431,44 @@ class DubbingBrowserTests(PageTests):
             expect(picker).to_have_value("Japanese")
             browser.close()
 
+    def test_selection_survives_delayed_timestamp_reorder(self):
+        session = self.session([
+            {"start": 1, "end": 5, "speaker": "speaker1", "source": "First", "translation": "One"},
+            {"start": 2, "end": 3, "speaker": "speaker1", "source": "Second", "translation": "Two"},
+        ])
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("H3_BROWSER_CHANNEL"))
+            page = browser.new_page()
+            page.route("http://dubbing.test/**", self.serve)
+            state = {"screen": "review", "sessionId": session.id}
+            page.add_init_script(f"localStorage.setItem('h3-dubbing-page', {json.dumps(json.dumps(state))})")
+            page.goto("http://dubbing.test/dubbing/")
+            page.evaluate("""async () => {
+                const {api} = await import("./api.js");
+                const patch = api.patch;
+                api.patch = async (...args) => {
+                    const data = await patch(...args);
+                    await new Promise(resolve => window.releaseEdit = resolve);
+                    api.patch = patch;
+                    return data;
+                };
+            }""")
+            start = page.locator('[data-line-field="start"]')
+            start.fill("0:04.000")
+            start.press("Alt+ArrowDown")
+            translation = page.locator('[data-line-field="translation"]')
+            expect(translation).to_have_value("Two")
+            translation.fill("Updated second")
+            page.wait_for_function("typeof window.releaseEdit === 'function'")
+            page.evaluate("window.releaseEdit()")
+            expect(page.locator("[data-inspector]")).to_have_attribute("data-inspector", "0")
+            with page.expect_response(lambda res: res.request.method == "PATCH"):
+                translation.press("Tab")
+            lines = self.client.get("/dubbing/api/session", params={"id": session.id}).json()["session"]["board"]["lines"]
+            self.assertEqual([(line["source"], line["translation"]) for line in lines],
+                             [("Second", "Updated second"), ("First", "One")])
+            browser.close()
+
     def test_delayed_edits_and_fast_completion(self):
         session = self.session([{"start": 1.234, "end": 2.345, "speaker": "speaker1",
                                  "source": "Hello", "translation": "Bonjour"}])

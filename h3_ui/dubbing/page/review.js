@@ -678,13 +678,23 @@ function saveLine(app, fields) {
     // A preceding save can change the source, speaker or position used to identify this line.
     const saved = savedInspectorLines.get(box) || initial;
     const {line} = saved;
-    const key = keyOf(line, saved.index);
+    const matches = candidate => candidate && candidate.s === line.s &&
+      candidate.source === line.source && candidate.speakerId === line.speakerId;
+    const lines = app.session.board.lines;
+    const matchedIndex = matches(lines[saved.index]) ? saved.index : lines.findIndex(matches);
+    const key = keyOf(line, matchedIndex < 0 ? saved.index : matchedIndex);
     const data = await api.patch("line", {session, key, start: line.s, end: line.e, speaker: line.speakerId,
       original: line.source, translation: line.translation, dub: line.dub, ...fields});
     savedInspectorLines.set(box, {index: data.focus, line: data.session.board.lines[data.focus]});
     if (app.sessionId !== session) return;
-    const stillOnEditedLine = box.isConnected && app.focus === index;
-    app.setSession(data.session, {focus: stillOnEditedLine ? data.focus : app.focus});
+    // Saving changes one line and can move it across the selected line in time order.
+    let focus = app.focus;
+    if (focus === key.index) focus = data.focus;
+    else if (key.index < focus && focus <= data.focus) focus--;
+    else if (data.focus <= focus && focus < key.index) focus++;
+    app.setSession(data.session, {focus});
+    const inspector = document.querySelector("[data-inspector]");
+    if (inspector) inspector.dataset.inspector = String(focus);
     if (!canRedraw()) return;
     if (pointerDownOnScreen || (dirtyInputEl && dirtyInputEl.isConnected)) {
       deferredSaveRender = true;
@@ -787,7 +797,9 @@ function tableRows(app) {
     const row = [tr.dataset.row !== undefined ? Number(tr.dataset.row) + 1 : null, cell(1).value, cell(2).value,
       cell(3).value, cell(4).value, cell(5).value, cell(6).checked];
     const drama3Cell = cell(7);
-    if (drama3Cell) row.push(drama3Cell.value);
+    if (drama3Cell && (tr.dataset.new !== undefined || drama3Cell.value !== drama3Cell.defaultValue)) {
+      row.push(drama3Cell.value);
+    }
     rows.push(row);
   }
   return rows;
