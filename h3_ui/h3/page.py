@@ -787,6 +787,9 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                 status = _update_value(update[7])[1] if len(update) > 7 else None
                 if isinstance(status, str) and status:
                     run.status = status
+                    if re.match(r"^(?:Video \d+/\d+ · )?Error:\s*", status):
+                        headline = status.splitlines()[0].strip()
+                        run.error = headline if not run.error else f"{run.error}\n{headline}"
                 run.revision += 1
             finished = [run.results[index] for index in sorted(run.results) if index < count]
             captured_context = pages.capture_result_context(state)

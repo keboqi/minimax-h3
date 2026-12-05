@@ -82,7 +82,9 @@ def make_services(**overrides) -> MediaServices:
 
 class ReCaVSRTests(unittest.TestCase):
     def test_h3_default_finishing_uses_recavsr_at_four_times_the_source_size(self):
-        services = make_services()
+        import h3_ui.application as app
+
+        services = make_services(build_upscale_graph=app.build_upscale_graph)
         finishing = SimpleNamespace(
             face_refine=False, postprocess=UI_DEFAULTS["postprocess"], upscale_resolution="unused",
             upscale_force_offload=False, seedvr2_model="unused", ltx25_model="unused",
@@ -91,13 +93,14 @@ class ReCaVSRTests(unittest.TestCase):
             SimpleNamespace(finishing=finishing, media=SimpleNamespace(prompt="Scene")),
             SimpleNamespace(models=None, actual_seed=11, resolved_width=640, resolved_height=360),
             SimpleNamespace(media=services, models=services, workflows=services, execution=services),
-            Path("source.mp4"), "client", 0.0, Mock(), Mock(),
+            Path("source.mp4"), "client-nonce", 0.0, Mock(), Mock(),
         )
         updates = list(run)
         services.ensure_model_keys.assert_called_once_with(RECAVSR_MODEL_KEYS)
         services.ensure_ltx25_upscale_models.assert_not_called()
         graph = services.submit_prompt.call_args.args[0]
         self.assertEqual(node(graph, "ReCaVSRUpscale")[1]["scale"], 4.0)
+        self.assertIn("client-nonce", node(graph, "SaveVideo")[1]["filename_prefix"])
         self.assertTrue(any("2560×1440" in update.status for update in updates))
 
     def test_large_h3_resolutions_adjust_recavsr_4x_to_2x_and_reject_oversized_before_sampling(self):

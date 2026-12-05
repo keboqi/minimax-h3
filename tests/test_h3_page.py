@@ -36,7 +36,7 @@ class H3PageTests(unittest.TestCase):
         self.generated = []
         self.enhanced = []
         runtime = SimpleNamespace(memory_profile="unknown", output_dir=self.root / "out", outputs_dir=self.root / "out")
-        handlers = H3Handlers(H3Services(runtime_config=lambda: runtime, generate=self.generate, download_url=None))
+        handlers = H3Handlers(H3Services(runtime_config=lambda: runtime, generate=lambda **values: self.generate(**values), download_url=None))
         previous = JOBS.callbacks.get("h3")
         JOBS.callbacks["h3"] = owned_generation(
             handlers.generate_for_ui, "h3", ("batch_count", *GENERATION_FIELDS, "preset"), metadata_output=True)
@@ -430,6 +430,25 @@ class H3PageTests(unittest.TestCase):
         install_h3_page(app, H3PageServices(**{**self.services.__dict__, "followers": (remake,)}))
         self.assertEqual(remake.settings.get(owner, {})["text_encoder"], "INT8 ConvRot")
         self.assertEqual(remake.settings.get("stranger", {}), {})
+
+    def test_caught_postprocess_error_surfaces_on_run_error(self):
+        def failing_postprocess(**values):
+            target = self.root / "out" / "fallback.mp4"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"video")
+            yield None, "Post-processing: ReCaVSR 4x"
+            yield str(target), "Error: postprocess exploded. The completed H3 video is still available.\n\nTiming"
+
+        self.generate = failing_postprocess
+        self.ok(self.client.post(f"{API}/prompt", json={"prompt": "A cat walking."}))
+        self.ok(self.client.post(f"{API}/generate"))
+        finished = self.finished("generate")
+        run = finished["runs"]["generate"]
+        self.assertEqual(
+            run["error"],
+            "Error: postprocess exploded. The completed H3 video is still available.",
+        )
+        self.assertEqual(len(finished["state"]["results"]["videos"]), 1)
 
 
 if __name__ == "__main__":

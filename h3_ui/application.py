@@ -501,6 +501,8 @@ def build_upscale_graph(
     target_height: int | None = None,
     fps: float = 24.0,
     refinement=None,
+    output_stamp: str | None = None,
+    output_nonce: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     if option == H3_REFINEMENT:
         refinement = {**(refinement or {}), "_attention_backend": SERVER_ATTENTION_BACKEND}
@@ -518,8 +520,8 @@ def build_upscale_graph(
         target_height=target_height,
         fps=fps,
         refinement=refinement,
-        output_stamp=str(int(time.time())),
-        output_nonce=uuid.uuid4().hex[:8],
+        output_stamp=output_stamp if output_stamp is not None else str(int(time.time())),
+        output_nonce=output_nonce if output_nonce is not None else uuid.uuid4().hex[:8],
     )
 
 

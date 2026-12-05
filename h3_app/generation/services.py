@@ -60,6 +60,8 @@ class BuildUpscaleGraph(Protocol):
         target_width: int | None = ...,
         target_height: int | None = ...,
         fps: float = ...,
+        output_stamp: str | None = ...,
+        output_nonce: str | None = ...,
     ) -> tuple[dict[str, Any], int]: ...
 
 
