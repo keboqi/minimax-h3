@@ -1,21 +1,14 @@
 """Keep Workshop shot plans in the shared project and bind them to generated speech."""
 
-import hashlib
 from pathlib import Path
 
-from h3_app.drama3.results import result_settings
+from h3_app.drama3.results import planning_audio, result_settings
 from h3_app.drama3.visual_timing import (adapt_plan, anchor_plan, bind_plan, mix_cues,
                                         preview_settings, same_dialogue, script_cues)
 from h3_app.errors import H3Error
 from . import visuals
 from .page_cast import cast_voices, speakers_payload
 from .page_store import editing, project_lock
-
-
-def planning_audio(name, output_dir):
-    """Stable mix path used for plans and stills before a project has speech."""
-    digest = hashlib.sha256(name.encode()).hexdigest()
-    return Path(output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
 
 
 def project_cast(data, runtime=None):

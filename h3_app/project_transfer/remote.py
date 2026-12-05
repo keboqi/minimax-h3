@@ -17,12 +17,11 @@ import httpx
 
 import h3_app.project_transfer as _pkg
 from h3_app.errors import H3Error
+from h3_app.formatting import format_bytes, plural
 
 from .archive import (
     _LocalOverwriteState,
     _MissingReusedFileError,
-    _format_bytes,
-    _plural,
     _register_imported_media_batch,
     _transfer_result,
 )
@@ -329,14 +328,14 @@ class _TransferProgressTracker:
             ratio = (monotonic_done / total_bytes) if total_bytes > 0 else unknown_progress
             target = base_progress + span_progress * min(1.0, max(0.0, ratio))
             detail = (
-                f"{_format_bytes(monotonic_done)} / {_format_bytes(total_bytes)}"
+                f"{format_bytes(monotonic_done)} / {format_bytes(total_bytes)}"
                 if total_bytes > 0
-                else _format_bytes(monotonic_done)
+                else format_bytes(monotonic_done)
             )
             elapsed = now - self._byte_started_at[idx]
             if elapsed >= 0.35 and monotonic_done >= (64 << 10):
                 rate = monotonic_done / elapsed
-                detail = f"{detail} · {_format_bytes(int(rate))}/s"
+                detail = f"{detail} · {format_bytes(int(rate))}/s"
             it["state"] = "active"
             it["phase"] = phase
             it["detail"] = detail
@@ -436,7 +435,7 @@ def _upload_archive_parts(
             if on_bytes is not None:
                 on_bytes(reported, size)
             else:
-                progress(f"Uploading {display} · {_format_bytes(reported)} of {_format_bytes(size)}")
+                progress(f"Uploading {display} · {format_bytes(reported)} of {format_bytes(size)}")
 
     def send_part(first: int, end_excl: int) -> None:
         part_len = end_excl - first
@@ -738,7 +737,7 @@ def push_remote_projects(
                     idx,
                     phase="Ready to upload",
                     progress=0.05,
-                    detail=_format_bytes(archive_size) if archive_size > 0 else "",
+                    detail=format_bytes(archive_size) if archive_size > 0 else "",
                     force=True,
                 )
             return _PreparedPush(
@@ -794,7 +793,7 @@ def push_remote_projects(
                     total_bytes=total_bytes,
                     base_progress=0.0,
                     span_progress=1.0,
-                    single_desc=f"Uploading {display} · {_format_bytes(sent_bytes)} of {_format_bytes(total_bytes)}",
+                    single_desc=f"Uploading {display} · {format_bytes(sent_bytes)} of {format_bytes(total_bytes)}",
                 )
 
             def on_saving() -> None:
@@ -849,7 +848,7 @@ def push_remote_projects(
                             0,
                             phase="Uploading",
                             progress=0.05,
-                            detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
+                            detail=f"0 B / {format_bytes(size)}" if size > 0 else "",
                             single_desc=f"Uploading {display} to Workshop…",
                             force=True,
                         )
@@ -933,7 +932,7 @@ def push_remote_projects(
                                     idx,
                                     phase="Uploading",
                                     progress=0.05,
-                                    detail=f"0 B / {_format_bytes(size)}" if size > 0 else "",
+                                    detail=f"0 B / {format_bytes(size)}" if size > 0 else "",
                                     single_desc=f"Uploading {display} to Workshop…",
                                     force=True,
                                 )
@@ -1632,9 +1631,9 @@ def import_remote_projects(
                         reused_bytes = int(meta.get("total_bytes", ls.content_bytes) or 0)
                         remote_disp = str(meta.get("name") or remote_name or ls.local_name)
                         if total_files > 0:
-                            detail = f"{_plural(total_files, 'file')} unchanged"
+                            detail = f"{plural(total_files, 'file')} unchanged"
                             if reused_bytes >= (64 << 10):
-                                detail += f" · {_format_bytes(reused_bytes)} kept"
+                                detail += f" · {format_bytes(reused_bytes)} kept"
                             up_msg = f'{label} "{ls.local_name}" is already up to date ({detail}).'
                         else:
                             up_msg = f'{label} "{ls.local_name}" is already up to date.'

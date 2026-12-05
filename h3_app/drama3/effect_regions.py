@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from h3_app.drama3 import voice_looks
+from h3_app.drama3.effect_cache import manifest_candidates
 from h3_app.drama3.effect_enhancement import revision
 from h3_models import MODEL_SPECS
 
@@ -103,30 +104,9 @@ def _load_manifest(path: Path) -> list | None:
     return None
 
 
-def _manifest_sort_key(path: Path) -> tuple[int, str]:
-    try:
-        return (path.stat().st_mtime_ns, path.name)
-    except OSError:
-        return (-1, path.name)
-
-
 def read_regions(folder, image, labels):
-    exact = manifest_path(folder, image, labels)
-    if (regions := _load_manifest(exact)) is not None:
-        return regions
-    mask_dir = Path(folder) / MASK_FOLDER
-    if not mask_dir.is_dir():
-        return None
-    pattern = re.compile(rf"{re.escape(str(image))}\.[0-9a-f]{{16}}\.json")
-    try:
-        candidates = [
-            entry
-            for entry in mask_dir.iterdir()
-            if entry != exact and pattern.fullmatch(entry.name) and entry.is_file()
-        ]
-    except OSError:
-        return None
-    for candidate in sorted(candidates, key=_manifest_sort_key, reverse=True):
-        if (regions := _load_manifest(candidate)) is not None:
+    preferred = manifest_path(folder, image, labels)
+    for path in manifest_candidates(Path(folder) / MASK_FOLDER, image, preferred, ".json"):
+        if (regions := _load_manifest(path)) is not None:
             return regions
     return None

@@ -33,7 +33,7 @@ from h3_app.audio.breeze_script import (
     resolve_translate_model,
 )
 from h3_app.audio.tts import ENGINE_BREEZE_TTS2, ENGINE_DRAMA3
-from h3_app.drama3.results import result_settings
+from h3_app.drama3.results import clips_dir, planning_audio, result_settings
 from h3_app.errors import H3Error
 from h3_app.project_transfer import clear_local_project_history_takes
 from h3_app.take_cleanup import register_project_busy_check
@@ -55,7 +55,7 @@ from .page_video import boot_payload as video_boot_payload, install_video_routes
 from .result_view import clean_line
 from .page_adapter import generation_values, project_clip, SpeechProgress
 from .page_batch import Batches
-from .project_visuals import can_reuse_script, carry_project_stills, planning_audio, planning_mix
+from .project_visuals import can_reuse_script, carry_project_stills, planning_mix
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {name: "application/javascript" for name in ("app.js", "workspace.js", "saves.js", "transport.js",
@@ -227,7 +227,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         return None
 
     runs = Runs(busy="This project is already speaking.", lock=admission_lock, blocked=speak_blocked, shared=True)
-    clips = Path(output_dir) / "h3" / ".soundstage" / "clips"
+    clips = clips_dir(output_dir)
     generate_music = owned_generation(music.generate_music3, "music") if gpu and music is not None else None
 
     def clip(value) -> str | None:

@@ -6,22 +6,19 @@ the media library never lists them and the browser cannot fetch them directly.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import re
 import shutil
 import threading
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from h3_app.audio.preset_files import (
+    AUDIO_SUFFIXES, MAX_NAME_LENGTH, MAX_PRESETS, list_presets, normalize_preset_name, preset_folder, write_preset,
+)
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
-AUDIO_SUFFIXES = frozenset({".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aac", ".opus", ".webm"})
-MAX_NAME_LENGTH = 64
-MAX_PRESETS = 200
 _LOCK = threading.Lock()
 
 
@@ -45,19 +42,11 @@ def speakers_root(runtime: RuntimeConfig) -> Path:
 
 
 def normalize_name(name: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(name or "")).strip()
-    if not cleaned:
-        raise H3Error("Name the speaker before saving it.")
-    if len(cleaned) > MAX_NAME_LENGTH or any(ord(char) < 32 for char in cleaned):
-        raise H3Error(f"Speaker names are 1–{MAX_NAME_LENGTH} printable characters.")
-    return cleaned
+    return normalize_preset_name(name, "speaker")
 
 
 def _folder(root: Path, name: str) -> Path:
-    # Case-insensitive identity keeps "Alice" and "alice" from becoming two presets.
-    digest = hashlib.sha256(name.casefold().encode("utf-8")).hexdigest()[:16]
-    slug = re.sub(r"[^a-z0-9]+", "-", name.casefold()).strip("-")[:32] or "speaker"
-    return root / f"{slug}-{digest}"
+    return preset_folder(root, name, "speaker")
 
 
 def _read(folder: Path) -> SpeakerPreset | None:
@@ -74,11 +63,7 @@ def _read(folder: Path) -> SpeakerPreset | None:
 
 def list_speakers(runtime: RuntimeConfig, group="Global") -> list[SpeakerPreset]:
     root = group_root(runtime, group)
-    if not root.is_dir():
-        return []
-    # Dot folders are in-progress saves or replaced presets awaiting removal.
-    presets = (_read(folder) for folder in root.iterdir() if folder.is_dir() and not folder.name.startswith("."))
-    return sorted((preset for preset in presets if preset), key=lambda preset: preset.name.casefold())
+    return list_presets(root, _read)
 
 
 def speaker_names(runtime: RuntimeConfig) -> list[str | tuple[str, str]]:
@@ -113,28 +98,10 @@ def save_speaker(name: str, audio: str | Path, transcript: str, runtime: Runtime
     with _LOCK:
         if not folder.is_dir() and len(list_speakers(runtime, group)) >= MAX_PRESETS:
             raise H3Error(f"Delete a saved speaker first; at most {MAX_PRESETS} are kept.")
-        staging = root / f".saving-{folder.name}-{time.time_ns()}"
-        staging.mkdir(parents=True)
-        try:
-            shutil.copyfile(source, staging / f"voice{suffix}")
-            (staging / "speaker.json").write_text(json.dumps(
-                {"name": name, "group": group, "audio": f"voice{suffix}", "transcript": transcript,
-                 "description": str(description or "").strip(), "saved": time.time()},
-                ensure_ascii=False, indent=2,
-            ), encoding="utf-8")
-            # Move the old preset aside instead of deleting it, so a failed rename can restore it.
-            backup = root / f".replacing-{folder.name}-{time.time_ns()}"
-            if folder.exists():
-                folder.rename(backup)
-            try:
-                staging.rename(folder)
-            except OSError:
-                if backup.exists():
-                    backup.rename(folder)
-                raise
-            shutil.rmtree(backup, ignore_errors=True)
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
+        write_preset(
+            folder, source, f"voice{suffix}", "speaker.json",
+            {"name": name, "group": group, "transcript": transcript, "description": str(description or "").strip()},
+        )
     return _read(folder)
 
 

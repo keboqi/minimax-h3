@@ -6,6 +6,7 @@ Imports no audio code, so the GPU-free Library Console can read results too.
 from __future__ import annotations
 
 from pathlib import Path
+import glob
 import hashlib
 
 from h3_app.provenance import read_snapshot
@@ -43,3 +44,38 @@ def lossless_master_for(result: str | Path | None) -> Path | None:
         return None
     candidate = lossless_master_path(result)
     return candidate if candidate.is_file() else None
+
+
+def planning_audio(name: str, output_dir: str | Path) -> Path:
+    """Stable mix path used for plans and stills before a project has speech."""
+    digest = hashlib.sha256(name.encode()).hexdigest()
+    return Path(output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
+
+
+def clips_dir(output_dir: str | Path) -> Path:
+    return Path(output_dir) / "h3" / ".soundstage" / "clips"
+
+
+def resolve_result(result: str | Path | None, output_dir: str | Path) -> Path | None:
+    """Locate a saved mix, including results moved between Studio and Workshop."""
+    if not result:
+        return None
+    path = Path(result)
+    if path.is_file():
+        return path
+    for subdir in ("drama3", "h3"):
+        candidate = Path(output_dir) / subdir / path.name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def latest_illustrated_video(audio_path: Path) -> Path | None:
+    videos: list[tuple[int, Path]] = []
+    for candidate in audio_path.parent.glob(f"{glob.escape(audio_path.stem)}_illustrated_*.mp4"):
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                videos.append((candidate.stat().st_mtime_ns, candidate))
+        except OSError:
+            continue
+    return max(videos, key=lambda item: item[0])[1] if videos else None

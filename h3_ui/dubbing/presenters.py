@@ -15,6 +15,7 @@ import time
 
 from h3_app.dubbing import pipeline, review_checks, session as sessions
 from h3_app.dubbing.segments import DEFAULT_SPEAKER
+from h3_app.formatting import plural
 
 # Speakers take name colors in order of first line; the ninth reuses the first.
 TONES = 8
@@ -37,10 +38,6 @@ def speaker_label(speaker: str) -> str:
     return f"Speaker {found.group(1)}" if found else str(speaker or DEFAULT_SPEAKER)
 
 
-def _plural(count: int, word: str) -> str:
-    return f"{count} {word}{'' if count == 1 else 's'}"
-
-
 # ---------------------------------------------------------------------------
 # Review lines
 # ---------------------------------------------------------------------------
@@ -60,13 +57,13 @@ def summary_html(session: sessions.Session, long: set[int] | None = None) -> str
     ready = sum(bool(s["translation"]) and s.get("dub", True) for s in lines)
     untranslated = sum(not s["translation"] for s in lines)
     target = escape(session.data.get("target_language") or "the target language")
-    parts = [_plural(len(lines), "line"), _plural(len({s["speaker"] for s in lines}), "speaker"),
+    parts = [plural(len(lines), "line"), plural(len({s["speaker"] for s in lines}), "speaker"),
              f"<strong>{ready} ready</strong> to dub into {target}"]
     if untranslated:
         parts.append(f"{untranslated} untranslated")
     issues = translation_flags(session)
     if issues:
-        parts.append(f"{_plural(len(issues), 'translation')} {'needs' if len(issues) == 1 else 'need'} review")
+        parts.append(f"{plural(len(issues), 'translation')} {'needs' if len(issues) == 1 else 'need'} review")
     failed = pipeline.take_problems(session)
     if failed:
         parts.append(f"{len(failed)} with a failed take")
@@ -339,7 +336,7 @@ def recent_value(runtime, limit: int = 30) -> dict:
         target = data.get("target_language") or "untranslated"
         speakers = len({line.get("speaker") for line in lines})
         found.append({"id": data["id"], "name": escape(data.get("name") or "Untitled"),
-                      "detail": escape(f"{target} · {_plural(len(lines), 'line')} · {_plural(speakers, 'speaker')}"),
+                      "detail": escape(f"{target} · {plural(len(lines), 'line')} · {plural(speakers, 'speaker')}"),
                       "when": escape(when)})
     return {"sessions": found, "chosen": None}
 
@@ -363,7 +360,7 @@ def speakers_value(session: sessions.Session, voices: list[tuple[str, str]], *, 
         if entry["voice"] and entry["voice"] not in voice_ids:
             voice_ids.add(entry["voice"])
             choices.append((f"{entry['voice']} (no longer saved)", entry["voice"]))
-        detail = _plural(count, "line") + (f" · {described[speaker]}" if described.get(speaker) else "")
+        detail = plural(count, "line") + (f" · {described[speaker]}" if described.get(speaker) else "")
         label = speaker_label(speaker)
         cards.append({"k": number, "label": display(label), "detail": display(detail), "tone": number % TONES,
                       "initials": display("".join(part[0] for part in label.split()[:2]).upper() or "S"),
@@ -394,7 +391,7 @@ def readiness_html(session: sessions.Session | None) -> str:
                     'Edit them or translate again before dubbing.</p>')
     if failed:
         numbers = line_numbers(failed)
-        warning += (f'<p class="h3-dub-readiness-warning"><strong>{_plural(len(failed), "line")} with a failed '
+        warning += (f'<p class="h3-dub-readiness-warning"><strong>{plural(len(failed), "line")} with a failed '
                     f"take</strong><span>{'Lines' if len(failed) > 1 else 'Line'} {numbers}: generation failed "
                     "or its take failed an audio check. Use Preview on "
                     f"{'them' if len(failed) > 1 else 'it'} in Review lines, or enter {numbers} under Fresh "
@@ -402,7 +399,7 @@ def readiness_html(session: sessions.Session | None) -> str:
     rushed = sorted(pipeline.timing_problems(session))
     if rushed:
         numbers = line_numbers(rushed)
-        warning += (f'<p class="h3-dub-readiness-warning"><strong>{_plural(len(rushed), "line")} too long in '
+        warning += (f'<p class="h3-dub-readiness-warning"><strong>{plural(len(rushed), "line")} too long in '
                     f"the last dub</strong><span>{'Lines' if len(rushed) > 1 else 'Line'} {numbers} did not "
                     "fit even after Smart timing used the silence around "
                     f"{'them' if len(rushed) > 1 else 'it'} and sped up to Maximum speed-up. Shorten "
@@ -411,7 +408,7 @@ def readiness_html(session: sessions.Session | None) -> str:
     long = pipeline.long_lines(lines)
     if long:
         numbers = ", ".join(str(index + 1) for index in long[:12]) + (", …" if len(long) > 12 else "")
-        warning += (f'<p class="h3-dub-readiness-warning"><strong>{_plural(len(long), "line")} may sound rushed</strong>'
+        warning += (f'<p class="h3-dub-readiness-warning"><strong>{plural(len(long), "line")} may sound rushed</strong>'
                    f"<span>{'Lines' if len(long) > 1 else 'Line'} {numbers} "
                    f"{'look' if len(long) > 1 else 'looks'} too long for the time. Shorten "
                    f"{'them' if len(long) > 1 else 'it'} in Review lines, or use Natural pace.</span></p>")

@@ -182,198 +182,12 @@ class H3View:
         return {name: getattr(self, name) for name in self.__dataclass_fields__}
 
     def unpack(self) -> tuple[Any, ...]:
-        return tuple((getattr(self, name) for name in H3_COMPONENT_ORDER))
+        return tuple(getattr(self, name) for name in H3_COMPONENT_ORDER)
 
 
-H3_COMPONENT_ORDER = (
-    "attention_mode",
-    "audio_output",
-    "auto_megapixels",
-    "image_edit_size",
-    "batch_count",
-    "cache_mode",
-    "draft_resolution",
-    "duration",
-    "easycache_end",
-    "easycache_start",
-    "easycache_threshold",
-    "easycache_verbose",
-    "enhance_prompt_button",
-    "enhance_prompt_status",
-    "fast_resolution",
-    "fbcache_end",
-    "fbcache_max_hits",
-    "fbcache_preset",
-    "fbcache_start",
-    "fbcache_temporal_guard",
-    "fbcache_threshold",
-    "first",
-    "frame_group",
-    "gemini_api_key",
-    "gemini_prompt_model",
-    "gemini_prompt_writer_group",
-    "generation_force_offload",
-    "generation_ltx25_note",
-    "generation_mode",
-    "generation_postprocess",
-    "generation_postprocess_settings",
-    "generation_readiness",
-    "generation_seedvr2_model",
-    "generation_upscale_resolution",
-    "height",
-    "help_text",
-    "image_frames",
-    "image_output",
-    "image_output_group",
-    "image_vae",
-    "input_upscale_downloads",
-    "input_upscale_force_offload",
-    "input_upscale_frame_height",
-    "input_upscale_frame_preset",
-    "input_upscale_frame_width",
-    "input_upscale_model",
-    "input_upscale_run",
-    "input_upscale_seed",
-    "input_upscale_slots",
-    "input_upscale_status",
-    "face_refine",
-    "face_refine_settings",
-    "face_refine_strength",
-    "large_resolution",
-    "last",
-    "latent_upscale",
-    "latent_upscale_method",
-    "latent_upscale_refine_lora",
-    "latent_upscale_refine_steps",
-    "latent_upscale_settings",
-    "latent_upscaler_model",
-    "openai_api_key",
-    "openai_model",
-    "openai_base_url",
-    "openai_prompt_writer_group",
-    "local_prompt_base_model",
-    "local_prompt_greedy",
-    "local_prompt_max_tokens",
-    "local_prompt_seed",
-    "local_prompt_temperature",
-    "local_prompt_top_p",
-    "local_prompt_writer_group",
-    "mode",
-    "model_profile",
-    "output",
-    "output_2",
-    "output_3",
-    "output_4",
-    "preset",
-    "prompt",
-    "prompt_writer_backend",
-    "fl2va_audio_1",
-    "fl2va_audio_2",
-    "fl2va_audio_3",
-    "ref_audio_1",
-    "ref_audio_2",
-    "ref_audio_3",
-    "ref_image_1",
-    "ref_image_2",
-    "ref_image_3",
-    "ref_image_4",
-    "ref_image_5",
-    "ref_image_6",
-    "ref_image_7",
-    "ref_image_8",
-    "ref_image_9",
-    "ref_size",
-    "ref_video_1",
-    "ref_video_2",
-    "ref_video_3",
-    "reference_group",
-    "refresh",
-    "resolution_info",
-    "result_format",
-    "semantic_bridge",
-    "semantic_bridge_alpha",
-    "reuse_unchanged_inputs",
-    "run",
-    "scheduler",
-    "seed",
-    "settings_overview",
-    "sla_preset",
-    "sol_dense_steps",
-    "sol_exact_mode",
-    "sol_sink_tokens",
-    "sol_step_off",
-    "sol_tau",
-    "sol_thresh_type",
-    "stage_model_offload",
-    "status",
-    "steps",
-    "stop",
-    "text_encoder",
-    "encoder_small_input",
-    "turbo_variant",
-    "trt_vae_compile",
-    "use_int8_vae",
-    "use_lynnreal_vae",
-    "use_sol_vae",
-    "video_encoder",
-    "lightvae_decoder",
-    "use_trt_vae",
-    "width",
-)
-
-
-def build_h3_view(
-    generation_view: gr.Row,
-    defaults: Mapping[str, Any],
-    services: H3ViewServices,
-    *,
-    advanced_root=None,
-) -> H3View:
-    (
-        model_section,
-        prompt_section,
-        references_section,
-        input_upscale_section,
-        preset,
-        restore_preset,
-        settings_overview,
-        results_section,
-        output_section,
-        performance_controls,
-        finishing_controls,
-        finishing_section,
-    ) = _build_workspace_h3(
-        generation_view,
-        defaults,
-        services,
-        advanced_root=advanced_root,
-    )
-    results_section.run.h3_canvas = output_section.canvas_controls
-    from ..canvas_controls import bind_image_canvas_preview
-
-    bind_image_canvas_preview(
-        output_section,
-        references_section.first,
-        model_section.result_format,
-        model_section.mode,
-    )
-    # Each control keeps its section field's name; the recipe controls live here.
-    controls = {
-        "preset": preset,
-        "restore_preset": restore_preset,
-        "settings_overview": settings_overview,
-        "finishing_section": finishing_section,
-    }
-    for section in (
-        model_section, prompt_section, references_section, input_upscale_section,
-        results_section, output_section, performance_controls, finishing_controls,
-    ):
-        for field in fields(section):
-            name = field.name
-            if name in controls:
-                raise ValueError(f"H3 sections define {name!r} twice.")
-            controls[name] = getattr(section, name)
-    return H3View(**{field.name: controls[field.name] for field in fields(H3View)})
+# Positional callers use the original controls, beginning with attention_mode.
+_h3_fields = tuple(field.name for field in fields(H3View))
+H3_COMPONENT_ORDER = _h3_fields[_h3_fields.index("attention_mode"):]
 
 
 def panel_heading(step: str, title: str, detail: str = "") -> str:
@@ -478,7 +292,13 @@ def _build_fine_tune(root) -> FineTune:
     return FineTune(tabs, model, sampling, bridge, size, writer, speed, memory, finish, inputs)
 
 
-def _build_workspace_h3(generation_view, defaults, services, *, advanced_root=None):
+def build_h3_view(
+    generation_view: gr.Row,
+    defaults: Mapping[str, Any],
+    services: H3ViewServices,
+    *,
+    advanced_root=None,
+) -> H3View:
     if advanced_root is None:
         raise ValueError("Workspace composition requires an advanced settings root.")
     fine = _build_fine_tune(advanced_root)
@@ -586,17 +406,29 @@ def _build_workspace_h3(generation_view, defaults, services, *, advanced_root=No
     finishing_controls = build_finishing_section(defaults, services, fine.finish)
     with fine.inputs:
         input_upscale_section = build_input_upscale_section(services)
-    return (
-        model_section,
-        prompt_section,
-        references_section,
-        input_upscale_section,
-        preset,
-        restore_preset,
-        settings_overview,
-        results_section,
+    results_section.run.h3_canvas = output_section.canvas_controls
+    from ..canvas_controls import bind_image_canvas_preview
+
+    bind_image_canvas_preview(
         output_section,
-        performance_controls,
-        finishing_controls,
-        fine.finish,
+        references_section.first,
+        model_section.result_format,
+        model_section.mode,
     )
+    # Each control keeps its section field's name; the recipe controls live here.
+    controls = {
+        "preset": preset,
+        "restore_preset": restore_preset,
+        "settings_overview": settings_overview,
+        "finishing_section": fine.finish,
+    }
+    for section in (
+        model_section, prompt_section, references_section, input_upscale_section,
+        results_section, output_section, performance_controls, finishing_controls,
+    ):
+        for field in fields(section):
+            name = field.name
+            if name in controls:
+                raise ValueError(f"H3 sections define {name!r} twice.")
+            controls[name] = getattr(section, name)
+    return H3View(**{field.name: controls[field.name] for field in fields(H3View)})

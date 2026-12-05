@@ -14,6 +14,7 @@ from typing import Any, Sequence
 import uuid
 
 from h3_app.errors import H3Error
+from h3_app.formatting import plural
 from h3_app.provenance import snapshot_path
 
 from .archive import (
@@ -22,7 +23,6 @@ from .archive import (
     _StagingTransaction,
     _contained_path,
     _is_media_already_cataloged,
-    _plural,
     _register_imported_media_batch,
     _schedule_obsolete_deletes,
     _transfer_result,
@@ -823,7 +823,7 @@ def _import_storyboard(
         elif takes_mode == "none":
             notes.append("without takes")
         if preserved_takes_count > 0:
-            notes.append(f"kept {_plural(preserved_takes_count, 'local take')}")
+            notes.append(f"kept {plural(preserved_takes_count, 'local take')}")
         message = _append_result_notes(str(base_res["message"]), notes)
 
     return _transfer_result(

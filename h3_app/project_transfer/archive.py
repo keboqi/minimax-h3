@@ -21,6 +21,7 @@ import uuid
 import zipfile
 
 from h3_app.errors import H3Error
+from h3_app.formatting import format_bytes, plural
 from h3_app.provenance import snapshot_path
 from h3_models import write_json_atomic
 
@@ -51,16 +52,6 @@ class _MissingReusedFileError(H3Error):
 
 def _is_sha256_hex(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and bool(_SHA256_RE.fullmatch(value))
-
-
-def _format_bytes(num_bytes: int) -> str:
-    if num_bytes >= (1 << 30):
-        return f"{num_bytes / (1 << 30):.2f} GB"
-    if num_bytes >= (1 << 20):
-        return f"{num_bytes / (1 << 20):.1f} MB"
-    if num_bytes >= (1 << 10):
-        return f"{num_bytes / (1 << 10):.0f} KB"
-    return f"{num_bytes} B"
 
 
 class _FileDigestCache:
@@ -187,10 +178,6 @@ def _unique_name(base: str, existing: set[str], *, style: str = "paren") -> str:
         candidate = f"{base} (imported {index})"
         index += 1
     return candidate
-
-
-def _plural(count: int, word: str) -> str:
-    return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
 
 def _is_transient_fs_name(name: str) -> bool:
@@ -1043,17 +1030,17 @@ def _transfer_result(
             message = f'{label} "{target_name}" is already up to date.'
         elif status == "overwritten" and (reused_count > 0 or (src is not None and src.is_delta and removed_count > 0)):
             if transferred_count > 0:
-                detail = f"synced {_plural(transferred_count, 'changed file')}"
+                detail = f"synced {plural(transferred_count, 'changed file')}"
                 if reused_count > 0:
-                    detail += f", reused {_plural(reused_count, 'unchanged file')}"
+                    detail += f", reused {plural(reused_count, 'unchanged file')}"
             elif reused_count > 0:
-                detail = f"metadata updated, reused {_plural(reused_count, 'unchanged file')}"
+                detail = f"metadata updated, reused {plural(reused_count, 'unchanged file')}"
             else:
                 detail = "metadata updated"
             if removed_count > 0:
                 detail += f", removed {removed_count}"
             if reused_bytes >= (64 << 10):
-                detail += f" · saved {_format_bytes(reused_bytes)}"
+                detail += f" · saved {format_bytes(reused_bytes)}"
             message = f'Overwritten {label} "{target_name}" ({detail}).'
         else:
             message = f'{status.capitalize()} {label} "{target_name}".'

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import glob
 import hashlib
 import json
 import os
@@ -12,7 +11,9 @@ import shutil
 import stat as stat_mod
 from typing import Any, Callable
 
+from h3_app.drama3.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
+from h3_app.formatting import plural
 from h3_app.provenance import snapshot_path
 from h3_models import write_json_atomic
 
@@ -20,14 +21,13 @@ from .archive import (
     _DIGEST_CACHE,
     _LocalOverwriteState,
     _iter_scandir_files,
-    _plural,
 )
 from .constants import (
     PROJECT_KINDS,
     _DUBBING_PLAYER_SKIP_DIRS,
     _DUBBING_SESSION_SKIP_DIRS,
     _DUBBING_SESSION_SKIP_FILES,
-    _PROJECT_TRANSFER_LOCK,
+    PROJECT_TRANSFER_LOCK,
     _STORYBOARD_LIST_MEDIA_KEYS,
     _STORYBOARD_SINGLE_MEDIA_KEYS,
     _STORYBOARD_TAKE_PATH_KEYS,
@@ -35,26 +35,6 @@ from .constants import (
     serialize_project_transfer,
 )
 from .soundstage import _update_stills_record_file, _update_stills_source
-
-def _soundstage_clips_dir(runtime) -> Path:
-    return Path(runtime.output_dir) / "h3" / ".soundstage" / "clips"
-
-
-def _soundstage_plan_audio(runtime, project_name: str) -> Path:
-    digest = hashlib.sha256(project_name.encode()).hexdigest()
-    return Path(runtime.output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
-
-
-def _latest_soundstage_video(audio_path: Path) -> Path | None:
-    videos: list[tuple[int, Path]] = []
-    for candidate in audio_path.parent.glob(f"{glob.escape(audio_path.stem)}_illustrated_*.mp4"):
-        try:
-            if candidate.is_file() and not candidate.is_symlink():
-                videos.append((candidate.stat().st_mtime_ns, candidate))
-        except OSError:
-            continue
-    return max(videos, key=lambda item: item[0])[1] if videos else None
-
 
 def _list_soundstage(store, *, db=None) -> list[dict[str, Any]]:
     if store is None:
@@ -84,7 +64,7 @@ def _list_soundstage(store, *, db=None) -> list[dict[str, Any]]:
                 "id": str(row["name"]),
                 "name": str(row["name"]),
                 "updated": float(row["updated"] or 0),
-                "summary": f"{state} · {_plural(lines, 'line')}",
+                "summary": f"{state} · {plural(lines, 'line')}",
             }
         )
     return items
@@ -112,7 +92,7 @@ def _list_storyboard(store, *, db=None) -> list[dict[str, Any]]:
             "id": str(row["id"]),
             "name": str(row["name"]),
             "updated": float(row["updated"] or 0),
-            "summary": f"{_plural(int(row['scenes'] or 0), 'scene')} · {_plural(int(row['takes'] or 0), 'take')}",
+            "summary": f"{plural(int(row['scenes'] or 0), 'scene')} · {plural(int(row['takes'] or 0), 'take')}",
         }
         for row in rows
     ]
@@ -128,7 +108,7 @@ def _list_dubbing(runtime) -> list[dict[str, Any]]:
         tgt = entry["target_language"]
         if segments:
             lang = f"{src} → {tgt}" if src and tgt else tgt or src
-            summary = f"{_plural(segments, 'line')} · {lang}" if lang else _plural(segments, "line")
+            summary = f"{plural(segments, 'line')} · {lang}" if lang else plural(segments, "line")
         else:
             summary = "Source only"
         name = str(entry["name"])
@@ -159,7 +139,7 @@ def _list_remake(runtime) -> list[dict[str, Any]]:
                 "id": key,
                 "name": name,
                 "updated": float(project.get("updated") or 0),
-                "summary": f"{_plural(len(windows), 'window')} · {done} done",
+                "summary": f"{plural(len(windows), 'window')} · {done} done",
             }
         )
     return items
@@ -226,23 +206,10 @@ def project_export_stamp(
         from h3_app.drama3 import visuals
 
         result = row["result"]
-        result_path = Path(result) if result else None
-        if result_path is not None and not result_path.is_file():
-            output_dir = Path(runtime.output_dir)
-            result_path = next(
-                (
-                    candidate
-                    for candidate in (
-                        output_dir / "drama3" / result_path.name,
-                        output_dir / "h3" / result_path.name,
-                    )
-                    if candidate.is_file()
-                ),
-                None,
-            )
+        result_path = resolve_result(result, runtime.output_dir)
         if result_path is not None:
             stills = visuals.stills_dir(result_path, runtime.output_dir)
-            latest_vid = _latest_soundstage_video(result_path)
+            latest_vid = latest_illustrated_video(result_path)
             parts = [
                 str(row["updated"]),
                 str(result_path),
@@ -253,7 +220,7 @@ def project_export_stamp(
                 _stat_stamp(latest_vid),
             ]
         else:
-            plan_audio = _soundstage_plan_audio(runtime, project_id)
+            plan_audio = planning_audio(project_id, runtime.output_dir)
             stills = visuals.stills_dir(plan_audio, runtime.output_dir)
             parts = [
                 str(row["updated"]),
@@ -331,7 +298,7 @@ def rename_local_project(
     if not cleaned:
         raise H3Error("Enter a project name.")
 
-    with _PROJECT_TRANSFER_LOCK:
+    with PROJECT_TRANSFER_LOCK:
         if kind == "soundstage":
             if store is None:
                 raise H3Error("Workspace store is unavailable.")
@@ -342,8 +309,8 @@ def rename_local_project(
             if cleaned != project_id:
                 from h3_app.drama3 import visuals
 
-                old_plan_audio = _soundstage_plan_audio(runtime, project_id)
-                new_plan_audio = _soundstage_plan_audio(runtime, cleaned)
+                old_plan_audio = planning_audio(project_id, runtime.output_dir)
+                new_plan_audio = planning_audio(cleaned, runtime.output_dir)
                 old_plan = visuals.plan_path(old_plan_audio)
                 new_plan = visuals.plan_path(new_plan_audio)
                 if old_plan.is_file():
@@ -430,7 +397,7 @@ def delete_local_project(
     if kind not in PROJECT_KINDS:
         raise H3Error(f"Unsupported project kind: {kind!r}")
 
-    with _PROJECT_TRANSFER_LOCK:
+    with PROJECT_TRANSFER_LOCK:
         if kind == "soundstage":
             if store is None:
                 raise H3Error("Workspace store is unavailable.")
@@ -440,7 +407,7 @@ def delete_local_project(
                 raise H3Error(str(exc)) from exc
             from h3_app.drama3 import visuals
 
-            plan_audio = _soundstage_plan_audio(runtime, project_id)
+            plan_audio = planning_audio(project_id, runtime.output_dir)
             visuals.plan_path(plan_audio).unlink(missing_ok=True)
             shutil.rmtree(visuals.stills_dir(plan_audio, runtime.output_dir), ignore_errors=True)
             outcome = {
@@ -507,7 +474,7 @@ def _build_local_lookup(
     remake_by_key: dict[str, tuple[str, str | None]] = {}
     remake_by_alias: dict[str, tuple[str, str | None]] = {}
 
-    with _PROJECT_TRANSFER_LOCK:
+    with PROJECT_TRANSFER_LOCK:
         if store is not None and ("soundstage" in kinds or "storyboard" in kinds):
             with store.connect() as db:
                 if "soundstage" in kinds:
@@ -567,7 +534,7 @@ def find_existing_local_project(
     runtime,
     match_named_by_remote_name: bool = False,
 ) -> tuple[str, str] | None:
-    """Locate an existing local project's ``(local_id, local_name)`` while holding ``_PROJECT_TRANSFER_LOCK``."""
+    """Locate an existing local project's ``(local_id, local_name)`` while holding ``PROJECT_TRANSFER_LOCK``."""
     if kind == "soundstage":
         if store is None:
             return None
@@ -626,7 +593,7 @@ def inspect_local_project_for_delta(
     takes_mode = normalize_storyboard_takes(storyboard_takes)
 
     extra_candidates: list[tuple[Path, int, int]] = []
-    with _PROJECT_TRANSFER_LOCK:
+    with PROJECT_TRANSFER_LOCK:
         found = find_existing_local_project(
             kind,
             project_id,

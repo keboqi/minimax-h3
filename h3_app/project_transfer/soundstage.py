@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 import uuid
 
+from h3_app.drama3.results import clips_dir as soundstage_clips_dir
+from h3_app.drama3.results import latest_illustrated_video, planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.provenance import read_snapshot, snapshot_path
 from h3_models import write_json_atomic
@@ -33,30 +35,6 @@ from .archive import (
     _update_snapshot_file,
     _validate_arc_entry_name,
 )
-
-
-def _soundstage_clips_dir(runtime) -> Path:
-    return Path(runtime.output_dir) / "h3" / ".soundstage" / "clips"
-
-
-def _soundstage_plan_audio(runtime, project_name: str) -> Path:
-    import hashlib
-
-    digest = hashlib.sha256(project_name.encode()).hexdigest()
-    return Path(runtime.output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
-
-
-def _latest_soundstage_video(audio_path: Path) -> Path | None:
-    import glob
-
-    videos: list[tuple[int, Path]] = []
-    for candidate in audio_path.parent.glob(f"{glob.escape(audio_path.stem)}_illustrated_*.mp4"):
-        try:
-            if candidate.is_file() and not candidate.is_symlink():
-                videos.append((candidate.stat().st_mtime_ns, candidate))
-        except OSError:
-            continue
-    return max(videos, key=lambda item: item[0])[1] if videos else None
 
 
 def _update_stills_record_file(stills_record: Path, source_name: str) -> None:
@@ -137,7 +115,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         raise H3Error(f'Soundstage project "{project_id}" no longer exists.') from exc
 
     payload = copy.deepcopy(raw_payload)
-    clips_dir = _soundstage_clips_dir(runtime)
+    clips_dir = soundstage_clips_dir(runtime.output_dir)
     clip_map: dict[Path, str] = {}
     used_clip_names: set[str] = set()
 
@@ -214,20 +192,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
 
     result_name: str | None = None
     illustrated_video_name: str | None = None
-    result_path = Path(result) if result else None
-    if result_path is not None and not result_path.is_file():
-        output_dir = Path(runtime.output_dir)
-        result_path = next(
-            (
-                candidate
-                for candidate in (
-                    output_dir / "drama3" / result_path.name,
-                    output_dir / "h3" / result_path.name,
-                )
-                if candidate.is_file()
-            ),
-            None,
-        )
+    result_path = resolve_result(result, runtime.output_dir)
     if result_path is not None:
         result_name = result_path.name
         plan_out.add_file(result_path, f"result/{result_name}")
@@ -235,7 +200,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
         plan_out.add_file(snap, f"result/{snap.name}")
         plan = visuals.plan_path(result_path)
         plan_out.add_file(plan, f"result/{plan.name}")
-        latest_video = _latest_soundstage_video(result_path)
+        latest_video = latest_illustrated_video(result_path)
         if latest_video is not None:
             illustrated_video_name = latest_video.name
             plan_out.add_file(latest_video, f"result/{illustrated_video_name}")
@@ -258,7 +223,7 @@ def _export_soundstage(plan_out: _ExportPlan, project_id: str, *, store, runtime
             if take_key and re.fullmatch(r"[A-Za-z0-9_-]+", str(take_key)):
                 plan_out.add_file(takes_dir / f"{take_key}.wav", f"takes/{take_key}.wav")
     else:
-        plan_audio = _soundstage_plan_audio(runtime, project_id)
+        plan_audio = planning_audio(project_id, runtime.output_dir)
         plan_out.add_file(visuals.plan_path(plan_audio), "plan/visual_plan.json")
         plan_out.add_dir(visuals.stills_dir(plan_audio, runtime.output_dir), "plan_stills")
 
@@ -412,7 +377,7 @@ def _import_soundstage(
 
     with _StagingTransaction() as tx:
         output_dir = Path(runtime.output_dir)
-        clips_dir = _contained_path(output_dir, _soundstage_clips_dir(runtime))
+        clips_dir = _contained_path(output_dir, soundstage_clips_dir(runtime.output_dir))
         _stage_soundstage_clips(tx, src, clips_dir, payload, conflict=conflict)
         if result_name and src.has_entry(f"result/{result_name}"):
             h3_dir = _contained_path(output_dir, output_dir / "h3")
@@ -509,7 +474,7 @@ def _import_soundstage(
                     )
 
             if status == "overwritten":
-                draft_plan_audio = _soundstage_plan_audio(runtime, target_name)
+                draft_plan_audio = planning_audio(target_name, runtime.output_dir)
                 draft_plan_file = visuals.plan_path(draft_plan_audio)
                 if draft_plan_file.is_file():
                     tx.stage_delete_file(draft_plan_file)
@@ -517,7 +482,7 @@ def _import_soundstage(
                 if draft_stills_dir.is_dir():
                     _schedule_obsolete_deletes(tx, draft_stills_dir, set(), remove_root_if_empty=True)
         else:
-            plan_audio = _soundstage_plan_audio(runtime, target_name)
+            plan_audio = planning_audio(target_name, runtime.output_dir)
             draft_plan_path = visuals.plan_path(plan_audio)
             if src.has_entry("plan/visual_plan.json"):
                 src.stage_entry(tx, "plan/visual_plan.json", draft_plan_path, allow_in_place=False)

@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from weakref import WeakKeyDictionary
 
+from h3_app.drama3.results import planning_audio, resolve_result
 from h3_app.errors import H3Error
+from h3_app.formatting import format_bytes, plural
 
 PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake")
 KIND_LABELS = {
@@ -80,20 +82,6 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
             raise H3Error("Wait for the current Dubbing operation to finish before clearing history takes.")
 
 
-def _format_bytes(num_bytes: int) -> str:
-    if num_bytes >= (1 << 30):
-        return f"{num_bytes / (1 << 30):.2f} GB"
-    if num_bytes >= (1 << 20):
-        return f"{num_bytes / (1 << 20):.1f} MB"
-    if num_bytes >= (1 << 10):
-        return f"{num_bytes / (1 << 10):.0f} KB"
-    return f"{num_bytes} B"
-
-
-def _plural(count: int, word: str) -> str:
-    return f"{count} {word}" if count == 1 else f"{count} {word}s"
-
-
 def _unlink_tracked(path: Path) -> tuple[int, int]:
     """Delete a regular non-symlink file and return ``(removed_count, freed_bytes)``."""
     try:
@@ -126,29 +114,6 @@ def _clear_directory_files(directory: Path, *, remove_root: bool = False) -> tup
         except OSError:
             continue
     return removed_files, freed_bytes
-
-
-def _soundstage_plan_audio(runtime, project_name: str) -> Path:
-    digest = hashlib.sha256(project_name.encode()).hexdigest()
-    return Path(runtime.output_dir) / ".soundstage" / "plans" / f"{digest}.wav"
-
-
-def _resolve_soundstage_result(result: Any, runtime) -> Path | None:
-    result_path = Path(result) if result else None
-    if result_path is not None and not result_path.is_file():
-        output_dir = Path(runtime.output_dir)
-        result_path = next(
-            (
-                candidate
-                for candidate in (
-                    output_dir / "drama3" / result_path.name,
-                    output_dir / "h3" / result_path.name,
-                )
-                if candidate.is_file()
-            ),
-            None,
-        )
-    return result_path
 
 
 def _take_mark_tuple(entry: Mapping[str, Any]) -> tuple[float, str, str] | None:
@@ -389,7 +354,7 @@ def _active_drama3_take_keys(
         with store.connect() as db:
             rows = db.execute("SELECT result FROM soundstage_projects WHERE result IS NOT NULL").fetchall()
         for row in rows:
-            res_path = _resolve_soundstage_result(row["result"], runtime)
+            res_path = resolve_result(row["result"], runtime.output_dir)
             if res_path is None:
                 continue
             for chunk in result_settings(res_path).get("chunks") or ():
@@ -570,7 +535,7 @@ def _prune_soundstage_music_mixes(store, runtime) -> tuple[int, int]:
             "SELECT payload, result FROM soundstage_projects WHERE result IS NOT NULL"
         ).fetchall()
     for row in all_rows:
-        res_p = _resolve_soundstage_result(row["result"], runtime)
+        res_p = resolve_result(row["result"], runtime.output_dir)
         if res_p is None:
             continue
         try:
@@ -626,7 +591,7 @@ def _clear_soundstage_history_takes(
     except ValueError as exc:
         raise H3Error(f'Soundstage project "{project_id}" no longer exists.') from exc
 
-    result_path = _resolve_soundstage_result(result, runtime)
+    result_path = resolve_result(result, runtime.output_dir)
     kept_takes = 0
     if result_path is not None:
         kept_takes = sum(
@@ -643,7 +608,7 @@ def _clear_soundstage_history_takes(
         else (0, 0, 0)
     )
     stills_files, stills_bytes = _prune_soundstage_stills(
-        payload, result_path, _soundstage_plan_audio(runtime, project_id), Path(runtime.output_dir),
+        payload, result_path, planning_audio(project_id, runtime.output_dir), Path(runtime.output_dir),
     )
     mix_files, mix_bytes = (
         _prune_soundstage_music_mixes(store, runtime)
@@ -714,6 +679,15 @@ def _clear_dubbing_history_takes(
     }
 
 
+def _cleared_summary(removed_takes: int, removed_files: int, freed_bytes: int) -> str:
+    freed = f"{format_bytes(freed_bytes)} freed"
+    if removed_takes > 0:
+        return f"Cleared {plural(removed_takes, 'history take')} ({plural(removed_files, 'file')}, {freed})"
+    if removed_files > 0:
+        return f"Cleared {plural(removed_files, 'stale take file')} ({freed})"
+    return ""
+
+
 def format_clear_takes_message(
     kind: str,
     name: str,
@@ -725,19 +699,10 @@ def format_clear_takes_message(
 ) -> str:
     """Format a user-facing summary for one project's history take cleanup."""
     label = KIND_LABELS.get(kind, kind.title())
-    if removed_takes > 0:
-        return (
-            f'Cleared {_plural(removed_takes, "history take")} '
-            f'({_plural(removed_files, "file")}, {_format_bytes(freed_bytes)} freed) '
-            f'from {label} "{name}"; kept {_plural(kept_takes, "take")} in use.'
-        )
-    if removed_files > 0:
-        return (
-            f'Cleared {_plural(removed_files, "stale take file")} '
-            f'({_format_bytes(freed_bytes)} freed) '
-            f'from {label} "{name}"; kept {_plural(kept_takes, "take")} in use.'
-        )
-    return f'{label} "{name}" has no history takes to clear ({_plural(kept_takes, "take")} in use).'
+    summary = _cleared_summary(removed_takes, removed_files, freed_bytes)
+    if summary:
+        return f'{summary} from {label} "{name}"; kept {plural(kept_takes, "take")} in use.'
+    return f'{label} "{name}" has no history takes to clear ({plural(kept_takes, "take")} in use).'
 
 
 def build_clear_takes_outcome(
@@ -933,27 +898,18 @@ def clear_local_projects_history_takes(
             on_changed()
 
         processed = len(deduped)
-        if total_removed_takes > 0:
-            headline = (
-                f"Cleared {_plural(total_removed_takes, 'history take')} "
-                f"({_plural(total_removed_files, 'file')}, {_format_bytes(total_freed_bytes)} freed) "
-                f"across {cleared_projects} of {_plural(processed, 'selected project')}."
-            )
-        elif total_removed_files > 0:
-            headline = (
-                f"Cleared {_plural(total_removed_files, 'stale take file')} "
-                f"({_format_bytes(total_freed_bytes)} freed) "
-                f"across {cleared_projects} of {_plural(processed, 'selected project')}."
-            )
+        summary = _cleared_summary(total_removed_takes, total_removed_files, total_freed_bytes)
+        if summary:
+            headline = f"{summary} across {cleared_projects} of {plural(processed, 'selected project')}."
         elif failed_projects == processed:
-            headline = f"Could not clear history takes for {_plural(processed, 'selected project')}."
+            headline = f"Could not clear history takes for {plural(processed, 'selected project')}."
         else:
             headline = (
-                f"No history takes to clear across {_plural(processed - failed_projects, 'selected project')} "
-                f"({_plural(total_kept, 'take')} in use)."
+                f"No history takes to clear across {plural(processed - failed_projects, 'selected project')} "
+                f"({plural(total_kept, 'take')} in use)."
             )
         if failed_projects > 0 and failed_projects < processed:
-            headline += f" {_plural(failed_projects, 'project')} failed."
+            headline += f" {plural(failed_projects, 'project')} failed."
 
         return {
             "processed": processed,

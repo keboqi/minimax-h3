@@ -2,6 +2,15 @@
 
 from __future__ import annotations
 
+from h3_app.drama3.results import planning_audio
+from h3_app.take_cleanup import (
+    build_clear_takes_outcome,
+    clear_local_project_history_takes,
+    clear_local_projects_history_takes,
+    format_clear_takes_message,
+    parse_clear_takes_request,
+)
+
 from .archive import format_import_summary_headline
 from .catalog import (
     delete_local_project,
@@ -22,13 +31,8 @@ from .constants import (
     _ARCHIVE_FIRST_RANGE_BYTES,
     _PARALLEL_UPLOAD_MIN_BYTES,
     build_auth_headers,
-    build_clear_takes_outcome,
-    clear_local_project_history_takes,
-    clear_local_projects_history_takes,
-    format_clear_takes_message,
     normalize_server_url,
     normalize_storyboard_takes,
-    parse_clear_takes_request,
     serialize_project_transfer,
 )
 from .remote import (
@@ -44,7 +48,11 @@ from .service import (
     export_project_delta_archive,
     import_project_archive,
 )
-from .soundstage import _soundstage_plan_audio
+
+
+def _soundstage_plan_audio(runtime, project_name):
+    return planning_audio(project_name, runtime.output_dir)
+
 
 __all__ = [
     "CONFLICT_MODES",

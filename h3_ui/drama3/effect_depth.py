@@ -6,7 +6,6 @@ from functools import lru_cache
 import json
 import logging
 from pathlib import Path
-import re
 from shutil import copyfile
 import statistics
 from tempfile import TemporaryDirectory
@@ -15,6 +14,7 @@ from uuid import uuid4
 
 from PIL import Image
 
+from h3_app.drama3.effect_cache import manifest_candidates
 from h3_app.drama3.effect_enhancement import revision
 from h3_app.errors import H3Error
 from h3_app.graph import Graph
@@ -89,13 +89,6 @@ def _load_depth(json_path: Path) -> dict | None:
     return {"png": png_name, "meta": meta}
 
 
-def _sort_key(path: Path) -> tuple[int, str]:
-    try:
-        return (path.stat().st_mtime_ns, path.name)
-    except OSError:
-        return (-1, path.name)
-
-
 def read_depth(
     folder: Path | str,
     image: str,
@@ -104,24 +97,8 @@ def read_depth(
     exact: bool = False,
 ) -> dict | None:
     _, exact_json = artifact_paths(folder, image, depth_model)
-    if (loaded := _load_depth(exact_json)) is not None:
-        return loaded
-    if exact:
-        return None
-    depth_dir = Path(folder) / DEPTH_FOLDER
-    if not depth_dir.is_dir():
-        return None
-    pattern = re.compile(rf"{re.escape(str(image))}\.[0-9a-f]{{16}}\.depth\.json")
-    try:
-        candidates = [
-            entry
-            for entry in depth_dir.iterdir()
-            if entry != exact_json and pattern.fullmatch(entry.name) and entry.is_file()
-        ]
-    except OSError:
-        return None
-    for candidate in sorted(candidates, key=_sort_key, reverse=True):
-        if (loaded := _load_depth(candidate)) is not None:
+    for path in manifest_candidates(Path(folder) / DEPTH_FOLDER, image, exact_json, ".depth.json", exact=exact):
+        if (loaded := _load_depth(path)) is not None:
             return loaded
     return None
 
@@ -141,12 +118,9 @@ def effective_meta(meta: dict | None, style_preset: str | None = None) -> dict |
     if style_preset in FLAT_DEPTH_STYLES:
         out["depth_strength"] = 0.0
         out["parallax_scale"] = 0.0
-    elif style_preset in STYLIZED_DEPTH_STYLES:
-        out["depth_strength"] = round(min(1.0, max(0.0, auto_strength)), 3)
-        out["parallax_scale"] = 0.65
     else:
         out["depth_strength"] = round(min(1.0, max(0.0, auto_strength)), 3)
-        out["parallax_scale"] = 1.0
+        out["parallax_scale"] = 0.65 if style_preset in STYLIZED_DEPTH_STYLES else 1.0
     try:
         subject_z = float(out.get("subject_z") or 0.0)
         rack_z = float(out.get("rack_start_z") or 0.0)

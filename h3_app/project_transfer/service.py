@@ -21,7 +21,7 @@ from .constants import (
     PROJECT_KINDS,
     TRANSFER_SCHEMA_VERSION,
     _MAX_METADATA_BYTES,
-    _PROJECT_TRANSFER_LOCK,
+    PROJECT_TRANSFER_LOCK,
     normalize_storyboard_takes,
 )
 from .dubbing import _export_dubbing, _import_dubbing
@@ -44,7 +44,7 @@ def build_project_export_plan(
     takes_mode = normalize_storyboard_takes(storyboard_takes)
     plan = _ExportPlan(kind, project_id)
     plan.storyboard_takes = takes_mode if kind == "storyboard" else "all"
-    with _PROJECT_TRANSFER_LOCK:
+    with PROJECT_TRANSFER_LOCK:
         if kind == "soundstage":
             if store is None:
                 raise H3Error("Workspace store is unavailable.")
@@ -122,7 +122,7 @@ def import_project_archive(
     archive_path = Path(archive_path)
     if not archive_path.is_file():
         raise H3Error("Project archive file was not found.")
-    with _PROJECT_TRANSFER_LOCK, zipfile.ZipFile(archive_path, "r") as archive:
+    with PROJECT_TRANSFER_LOCK, zipfile.ZipFile(archive_path, "r") as archive:
         _validate_archive(archive)
         try:
             if archive.getinfo("manifest.json").file_size > _MAX_METADATA_BYTES:

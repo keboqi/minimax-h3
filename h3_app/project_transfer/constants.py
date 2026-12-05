@@ -11,11 +11,6 @@ from h3_app.take_cleanup import (
     KIND_LABELS,
     PROJECT_KINDS,
     PROJECT_TRANSFER_LOCK,
-    build_clear_takes_outcome,
-    clear_local_project_history_takes,
-    clear_local_projects_history_takes,
-    format_clear_takes_message,
-    parse_clear_takes_request,
 )
 
 TRANSFER_SCHEMA_VERSION = 1
@@ -60,7 +55,6 @@ _MAX_PARALLEL_UPLOADS = 8
 _EXTRACT_WORKERS = 4
 _MEDIA_PREPARE_WORKERS = 4
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504})
-_PROJECT_TRANSFER_LOCK = PROJECT_TRANSFER_LOCK
 _PRECOMPRESSED_SUFFIXES = frozenset(
     {
         ".mp4",
@@ -157,6 +151,6 @@ def build_auth_headers(modal_key: str = "", modal_secret: str = "") -> dict[str,
 def serialize_project_transfer(func):
     @wraps(func)
     def locked(*args, **kwargs):
-        with _PROJECT_TRANSFER_LOCK:
+        with PROJECT_TRANSFER_LOCK:
             return func(*args, **kwargs)
     return locked
