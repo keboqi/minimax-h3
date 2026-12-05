@@ -588,7 +588,7 @@ def install_dubbing_page(
         prompt = gradio_errors(lambda: handlers.source_prompt(
             body.get("target_language"), bool(body.get("translate", True)), body.get("notes"),
             body.get("style") or pipeline.DEFAULT_STYLE, bool(body.get("shorten_lines", False)),
-            bool(body.get("readings", False)), bool(body.get("drama3_tags", False))))
+            bool(body.get("readings", False)), bool(body.get("drama3_tags", True))))
         return {"prompt": prompt}
 
     @app.post(f"{API}/lines-prompt", include_in_schema=False)

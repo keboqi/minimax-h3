@@ -143,8 +143,8 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
                   bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
                   str(body.get("moss_model") or "")]
-        if body.get("drama3_tags"):
-            values.append(True)
+        if "drama3_tags" in body:
+            values.append(bool(body["drama3_tags"]))
         read_frame = reader(3, session_index=0)
 
         def read_analysis(run, update):
@@ -229,12 +229,13 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         inputs = [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
                   float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
-        if body.get("tts_engine") or body.get("fallback_failed_takes") or body.get("fill_empty_with_original"):
+        fill_gaps = bool(body.get("fill_empty_with_original", True))
+        if body.get("tts_engine") or body.get("fallback_failed_takes") or not fill_gaps:
             inputs.append(str(body.get("tts_engine") or "drama3"))
-        if body.get("fallback_failed_takes") or body.get("fill_empty_with_original"):
+        if body.get("fallback_failed_takes") or not fill_gaps:
             inputs.append(bool(body.get("fallback_failed_takes", False)))
-        if body.get("fill_empty_with_original"):
-            inputs.append(True)
+        if not fill_gaps:
+            inputs.append(False)
         return inputs
 
     @app.post(f"{API}/dub", include_in_schema=False)

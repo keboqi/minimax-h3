@@ -264,7 +264,7 @@ def source_card(path, *, probe=None) -> str:
 
 def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcription: str, translate: bool,
                translator: str, target_language: str, cloud_only: bool = False,
-               drama3_tags: bool = False) -> list[tuple[str, str, str]]:
+               drama3_tags: bool = True) -> list[tuple[str, str, str]]:
     """The analysis steps as ``(key, title, detail)``; Workshop leaves the GPU's steps to Studio."""
     steps = []
     if separate:

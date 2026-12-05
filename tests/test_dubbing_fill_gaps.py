@@ -67,6 +67,30 @@ class EmptyVocalIntervalsTests(unittest.TestCase):
     def test_zero_duration_returns_empty(self):
         self.assertEqual(empty_vocal_intervals([], {}, 0.0), [])
 
+    def test_defaults_and_gemini_prompt_rules(self):
+        from h3_app.dubbing import gemini as dub_gemini
+
+        self.assertTrue(pipeline.AnalyzeRequest("clip.mp4").drama3_tags)
+        self.assertTrue(pipeline.DubRequest("a" * 32).fill_empty_with_original)
+
+        plain_prompt = dub_gemini.transcribe_prompt(
+            target_language="English", translate=True, ignore_non_speech=True, drama3_tags=False
+        )
+        self.assertIn("Omit standalone pure non-speech vocalizations", plain_prompt)
+        self.assertIn("empty gaps between lines", plain_prompt)
+        self.assertNotIn("drama3_text", plain_prompt)
+
+        tagged_prompt = dub_gemini.transcribe_prompt(
+            target_language="English", translate=True, ignore_non_speech=True, drama3_tags=True
+        )
+        self.assertIn("Omit standalone pure non-speech vocalizations", tagged_prompt)
+        self.assertIn("Keep a continuous spoken turn as one segment", tagged_prompt)
+        self.assertIn("Performance guidance:", tagged_prompt)
+        self.assertIn("NEVER open a line with a [cue] or <tag>", tagged_prompt)
+        self.assertIn("NEVER end a line with a delivery cue", tagged_prompt)
+        self.assertIn("[chuckles]", tagged_prompt)
+        self.assertIn("<whisper>", tagged_prompt)
+
 
 class SpeechTrackGapFillTests(unittest.TestCase):
     def test_fill_empty_with_original_preserves_laugh_without_doubling_kept_or_leaking_voiced(self):

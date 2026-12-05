@@ -217,7 +217,7 @@ class DubbingHandlers:
                                                      translator, target_language))
 
     def _plan_steps(self, separate, separator_model, reuse, transcription, translate, translator, target_language,
-                    *, drama3_tags=False):
+                    *, drama3_tags=True):
         return presenters.plan_steps(
             separate=bool(separate), separator_model=str(separator_model or ""), reuse=bool(reuse),
             transcription=str(transcription or pipeline.PIPELINE_LOCAL), translate=bool(translate),
@@ -728,7 +728,7 @@ class DubbingHandlers:
                        target_language, translate, translator, aligner, merge_gap, gemini_model, api_key, notes,
                        reuse=True, refine_timestamps=True, translation_context=False, project=None,
                        manual_reply="", style=pipeline.DEFAULT_STYLE, rewrite=False, shorten_lines=False,
-                       readings=False, moss_backend="", moss_model="", drama3_tags=False):
+                       readings=False, moss_backend="", moss_model="", drama3_tags=True):
         """Outputs: session id, board, table rows, status, plan. The plan marks the step running."""
         chosen = source or library
         steps = self._plan_steps(separate, separator_model, reuse, transcription, translate, translator,
@@ -832,7 +832,7 @@ class DubbingHandlers:
     # -- Chat models, by hand -------------------------------------------------
 
     def source_prompt(self, target_language, translate, notes, style=pipeline.DEFAULT_STYLE, shorten_lines=False,
-                      readings=False, drama3_tags=False):
+                      readings=False, drama3_tags=True):
         """The prompt to send a chat model with audio or video."""
         target = str(target_language or "").strip()
         if translate and not target:
@@ -900,7 +900,7 @@ class DubbingHandlers:
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
                      background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3",
-                     fallback_failed_takes=False, fill_empty_with_original=False):
+                     fallback_failed_takes=False, fill_empty_with_original=True):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
         return pipeline.DubRequest(
@@ -963,7 +963,7 @@ class DubbingHandlers:
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
                      keep_original, regenerate, word_timing=True, tts_engine="drama3", fallback_failed_takes=False,
-                     fill_empty_with_original=False):
+                     fill_empty_with_original=True):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,
                "Generating dub…", None,

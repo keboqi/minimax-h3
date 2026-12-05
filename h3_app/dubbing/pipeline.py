@@ -201,7 +201,7 @@ class AnalyzeRequest:
     readings: bool = False
     moss_backend: str = ""
     moss_model: str = ""
-    drama3_tags: bool = False
+    drama3_tags: bool = True
 
 
 @dataclass(frozen=True)
@@ -222,7 +222,7 @@ class DubRequest:
     # When True, lines whose takes fail checks keep their original voice instead of aborting the dub.
     fallback_failed_takes: bool = False
     # When True (and vocals are separated), fill empty gaps between lines with the original vocal stem.
-    fill_empty_with_original: bool = False
+    fill_empty_with_original: bool = True
 
 
 @dataclass

@@ -2753,11 +2753,14 @@ class SpeechEnhancementTests(Workspace):
         self.assertIn("drama3_text", tagged_prompt)
         self.assertIn('Keep "translated_text" in plain spoken words', tagged_prompt)
 
-        # Cache key distinguishes drama3_tags=True while keeping drama3_tags=False unchanged
-        req_plain = pipeline.AnalyzeRequest("clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro")
-        req_tagged = pipeline.AnalyzeRequest(
-            "clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro", drama3_tags=True
+        # Cache key distinguishes drama3_tags=True (now default) from drama3_tags=False
+        req_plain = pipeline.AnalyzeRequest(
+            "clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro", drama3_tags=False
         )
+        req_tagged = pipeline.AnalyzeRequest(
+            "clip.mp4", pipeline=pipeline.PIPELINE_GEMINI, gemini_model="gemini-2.5-pro"
+        )
+        self.assertTrue(req_tagged.drama3_tags)
         self.assertNotEqual(pipeline._transcript_key(req_plain), pipeline._transcript_key(req_tagged))
         self.assertNotIn("drama3_tags", json.loads(pipeline._transcript_key(req_plain)))
 

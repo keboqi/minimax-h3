@@ -11,7 +11,7 @@ from h3_app.llm import gemini
 
 from . import segments as segment_tools
 
-TRANSCRIBE_PROMPT_REVISION = 2
+TRANSCRIBE_PROMPT_REVISION = 3
 TRANSCRIBE_PROMPT = (
     "You are a professional interpreter and diarization analyst. Transcribe every line of speech in this "
     "{media}{translate_clause} {non_speech}"
@@ -51,8 +51,12 @@ VISUAL_SPEAKER_PROMPT = (
     'Omit "face_center" for both of those cases. For an audio-only attachment, omit "visual_speaker" entirely. '
     'Use the soundtrack to time the speech and never round line times to the sampled video frames.'
 )
-NON_SPEECH = ("Ignore laughter, shouts, singing, crowd noise and background voices that are not clear "
-              "dialogue. ")
+NON_SPEECH = (
+    "Omit standalone pure non-speech vocalizations (laughter, crying, screaming, gasping, sighing, coughing, "
+    "shouts, singing, crowd noise, and background voices with no clear spoken words): never create a segment "
+    "for them (such as \"Haha\", \"Hehe\", \"哈哈\", or \"[laughs]\") and never extend neighboring segment "
+    "timestamps across them, so they stay cleanly in the empty gaps between lines. "
+)
 TRANSLATE_PROMPT = (
     "Translate each line of this {source}video dialogue into spoken {target} that a voice actor can "
     "dub.{style} {timing} Keep names and numbers.{notes}{shorten}{readings} Return only a JSON array with exactly "
@@ -86,22 +90,41 @@ READINGS = (
 READINGS_TRANSCRIBE = " In translated_text written in Chinese, " + READINGS.format() + " Never mark source_text."
 READINGS_LINES = " When the {kind} is in Chinese, " + READINGS
 NON_SPEECH_WITH_TAGS = (
-    "Ignore crowd noise, singing and background voices that are not clear dialogue, while noting "
-    "each active speaker's own laughs, sighs, gasps or breaths inside their segment's drama3_text. "
+    "Omit standalone pure non-speech vocalizations (isolated laughter, crying, screaming, gasping, sighing, "
+    "coughing, singing, crowd noise, and background voices with no clear spoken words): never create a "
+    "segment for them (such as \"Haha\", \"哈哈\", or \"[laughs]\" alone) and never extend neighboring segment "
+    "timestamps across them, so they stay cleanly in the empty gaps between lines. Keep a continuous spoken "
+    "turn as one segment rather than splitting it around a brief laugh or breath, and note the active "
+    "speaker's inline laughs, chuckles, sighs, gasps, or breaths inside that segment's drama3_text. "
 )
 DRAMA3_TAGS_RULES = (
-    ' Keep "{plain_field}" in plain spoken words without bracket cues or XML tags. Also include '
-    '"drama3_text" in each segment: the exact same spoken words (and any brace pronunciation notes) as '
-    '"{plain_field}", enriched for Fish Audio Drama 3 using the speaker\'s emotion, delivery and vocal '
-    'reactions heard in the audio. Use only supported Drama 3 controls: (1) delivery cues in brackets '
-    '(2-5 plain English words such as [softly, hesitant], [warm and reassuring], [urgent, speaking quickly], '
-    '[turning sharp, accusing]) placed AFTER the opening word or phrase (or first two CJK characters), '
-    'never opening or ending a line, at most 1 per sentence and 2 per line, and never pause cues like '
-    '[pause] or [beat]; (2) audible vocal events where heard in the audio (only [laughs], [laughing], '
-    '[small laugh], [chuckles], [sighs], [shaky breath], [gasps], [coughs], [clears throat], [sniffs], '
-    '[scoffs], [groans], [exhales], [inhales]); and (3) scoped prosody tags wrapping 1-4 key words only, '
-    'never opening a line or wrapping the whole line, never nested (only <whisper>, <soft>, <emphasis>, '
-    '<stress>, <forceful>, <fast>, <slow>). Calm, neutral lines may leave "drama3_text" plain.'
+    ' Keep "{plain_field}" in plain spoken words without bracket cues, XML tags, or stage annotations. '
+    'Also include "drama3_text" in each segment: the exact same spoken words (and any brace pronunciation '
+    'notes) verbatim and in order as "{plain_field}", enriched for Fish Audio Drama 3 from the speaker\'s '
+    'heard emotion, intention, subtext, addressee, pacing, and vocal reactions in the audio. '
+    'Performance guidance: actively direct lines carrying emotion, intention, subtext, or a turn in the '
+    'scene (use contrast and follow the heard emotional arc; calm, neutral lines may stay plain). Write '
+    'delivery cues like briefing a voice actor—what the speaker feels plus what they are doing with the '
+    'line or whom it is aimed at (e.g. [warm and reassuring], [urgent, speaking quickly], [turning sharp, '
+    'accusing], [to the child, gently], [pleading, close to tears], [with heavy, deflated sadness], '
+    '[icy calm], [trying to sound casual]) rather than repeating bare generic emotion words. Never describe '
+    'stable voice identity (age, gender, timbre) in cues—voice identity comes from the reference clip. '
+    'Convert heard inline vocal reactions into supported audible events; never write parenthesized or '
+    'asterisk stage notes like (sighs), （笑）, or *laughs* because Drama 3 reads them aloud. '
+    'Strict Drama 3 format and placement rules (Drama 3 skips words or goes silent on bad placement): '
+    '(1) NEVER open a line with a [cue] or <tag>—place the first cue AFTER the opening word or phrase '
+    '(or first two CJK characters), and never put a cue or space between a word and its {{note}}. '
+    '(2) NEVER end a line with a delivery cue (delivery cues shape only the words after them); ONLY an '
+    'audible event such as [laughs], [chuckles], [sighs], or [shaky breath] may close a line. '
+    '(3) At most 1 cue per sentence and 2 per line. Pace with punctuation (commas, periods, em dash) and '
+    '<slow>/<fast>, NEVER with [pause], [beat], [silence], [hesitates], ellipses ("..." or "…"), or '
+    '<#seconds#> pause tags. '
+    '(4) Supported Drama 3 vocabulary ONLY: delivery cues (2-5 plain English words in brackets); audible '
+    'events where the sound occurs (exact spellings only: [laughs], [laughing], [small laugh], [chuckles], '
+    '[sighs], [shaky breath], [gasps], [coughs], [clears throat], [sniffs], [scoffs], [groans], [exhales], '
+    '[inhales]); and scoped prosody tags wrapping 1-4 key words only, never opening a line, never wrapping '
+    'the whole line, and never nested (only <whisper>, <soft>, <emphasis>, <stress>, <forceful>, <fast>, '
+    '<slow>). Never invent other XML tags or speaker effect tags.'
 )
 
 

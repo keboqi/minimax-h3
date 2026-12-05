@@ -280,7 +280,7 @@ def plan_steps(handlers: DubbingHandlers, body: dict) -> list[dict]:
     steps = handlers._plan_steps(bool(body.get("separate", True)), body.get("separator_model") or DEFAULT_SEPARATOR,
                                  bool(body.get("reuse", True)), body.get("pipeline") or pipeline.PIPELINE_LOCAL,
                                  translate and not same, body.get("translator") or pipeline.TRANSLATOR_HYMT, target,
-                                 drama3_tags=bool(body.get("drama3_tags", False)))
+                                 drama3_tags=bool(body.get("drama3_tags", True)))
     if same:
         rewriter = "Gemini" if body.get("translator") == pipeline.TRANSLATOR_GEMINI else "Hy-MT2 (experimental)"
         steps.append((presenters.TRANSLATION,
