@@ -70,18 +70,59 @@ class SetupReuseTests(unittest.TestCase):
         with patch.object(setup, "_setup_inputs", return_value={"changed": "pin"}):
             self.assertFalse(setup.setup_is_current(self.install))
 
-    def test_gpu_reassignment_invalidates_setup_in_both_directions(self):
-        transitions = (
+    def test_gpu_reassignment_invalidates_across_flavors_and_reuses_within_datacenter(self):
+        invalidating = (
             ("default", "a100"), ("a100", "default"),
-            ("default", "h100"), ("h100", "h200"),
-            ("h200", "b200"), ("b200", "b300"), ("b300", "default"),
+            ("default", "h100"), ("b300", "default"),
         )
-        for source, target in transitions:
+        for source, target in invalidating:
             with patch.dict(os.environ, H3_GPU_PROFILE=source):
                 setup.record_setup_state(self.install)
                 self.assertTrue(setup.setup_is_current(self.install))
             with patch.dict(os.environ, H3_GPU_PROFILE=target):
-                self.assertFalse(setup.setup_is_current(self.install))
+                self.assertFalse(setup.setup_is_current(self.install), (source, target))
+
+        reusable = (
+            ("h100", "h200"), ("h200", "b200"), ("b200", "b300"), ("b300", "a100"),
+        )
+        for source, target in reusable:
+            with patch.dict(os.environ, H3_GPU_PROFILE=source):
+                setup.record_setup_state(self.install)
+                self.assertTrue(setup.setup_is_current(self.install))
+            with patch.dict(os.environ, H3_GPU_PROFILE=target):
+                self.assertTrue(setup.setup_is_current(self.install), (source, target))
+
+    def test_datacenter_setup_defers_tensorrt_unless_requested(self):
+        arguments = ["setup_h3.py", "--install-dir", str(self.install), "--refresh", "--skip-cjk-font"]
+        for profile, override, expect_trt in (
+            ("default", None, True),
+            ("h100", None, False),
+            ("b200", None, False),
+            ("b300", None, False),
+            ("b300", "1", True),
+        ):
+            env = {"H3_GPU_PROFILE": profile}
+            if override is not None:
+                env["H3_INSTALL_TENSORRT"] = override
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(sys, "argv", arguments),
+                patch.object(setup, "ensure_root_entrypoints"),
+                patch.object(setup, "install_environment"),
+                patch.object(setup, "numpy_stack_matches", return_value=True),
+                patch.object(setup, "torch_stack_matches", return_value=True),
+                patch.object(setup, "ensure_sageattention"),
+                patch.object(setup, "sync_external_nodes"),
+                patch.object(setup, "ensure_tensorrt") as ensure_trt,
+                patch.object(setup, "install_bundled_nodes"),
+                patch.object(setup, "sync_model_inventory"),
+                patch.object(setup, "record_setup_state"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                if override is None:
+                    os.environ.pop("H3_INSTALL_TENSORRT", None)
+                setup.main()
+            self.assertEqual(ensure_trt.called, expect_trt, (profile, override))
 
     def test_missing_bundled_node_or_frontend_invalidates_record(self):
         with patch.object(setup, "comfy_frontend_package_is_ready", return_value=False):

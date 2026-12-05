@@ -228,11 +228,13 @@ def assemble_lip_sync_video(
     raw_fmt = "yuv420p" if (width % 2 == 0 and height % 2 == 0) else "rgb24"
     frame_bytes = (width * height * 3 // 2) if raw_fmt == "yuv420p" else (width * height * 3)
 
+    from h3_app.media_tools import libx264_preset
+
     encoder = "h264_nvenc" if _ls.has_encoder("h264_nvenc") else "libx264"
     video_args = (
         ["-c:v", encoder, "-preset", "p5", "-cq", "19"]
         if encoder == "h264_nvenc"
-        else ["-c:v", encoder, "-preset", "medium", "-crf", "18"]
+        else ["-c:v", encoder, "-preset", libx264_preset(), "-crf", "18"]
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     pending = destination.with_suffix(destination.suffix + ".partial")

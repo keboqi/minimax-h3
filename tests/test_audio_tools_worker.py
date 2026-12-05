@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import io
 import json
+import os
 import sys
 import tempfile
 import types
@@ -175,8 +176,32 @@ class WorkerTests(unittest.TestCase):
 
     def test_broken_flash_attention_falls_back_to_sdpa(self):
         worker = worker_module.Worker(self.root)
-        with patch.dict(sys.modules, {"flash_attn": None}), patch("builtins.print"):
+        with patch.dict(os.environ, {}, clear=False), patch.dict(sys.modules, {"flash_attn": None}), patch("builtins.print"):
+            os.environ.pop("H3_GPU_PROFILE", None)
             self.assertFalse(worker.flash_attention())
+
+    def test_datacenter_profiles_use_sdpa_and_kernel_probe_failures_fall_back(self):
+        for profile in ("h100", "h200", "b200", "b300"):
+            worker = worker_module.Worker(self.root)
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), patch("builtins.print"):
+                self.assertFalse(worker.flash_attention(), profile)
+
+        broken_fa = types.ModuleType("flash_attn")
+        broken_fa.flash_attn_func = Mock(side_effect=RuntimeError("no kernel image is available"))
+        fake_torch = SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+            bfloat16="bf16",
+            float16="fp16",
+            inference_mode=nullcontext,
+            device=lambda name: name,
+            empty=lambda shape, device, dtype: (shape, device, dtype),
+        )
+        worker = worker_module.Worker(self.root)
+        with patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=False), patch.dict(
+            sys.modules, {"flash_attn": broken_fa, "torch": fake_torch}
+        ), patch("builtins.print"):
+            self.assertFalse(worker.flash_attention())
+            broken_fa.flash_attn_func.assert_called_once()
 
     def test_serve_answers_each_request_and_survives_a_failure(self):
         worker = Mock()

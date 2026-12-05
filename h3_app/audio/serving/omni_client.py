@@ -17,11 +17,12 @@ from typing import Any, Callable
 import requests
 from requests.adapters import HTTPAdapter
 
-from h3_app.drama3.serving.server import SpeechRequestError
+from h3_app.drama3.serving.server import CUDA_CACHE_MAXSIZE_BYTES, SpeechRequestError
 from h3_app.errors import H3Error
+from h3_app.gpu_runtime import persist_caches
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, is_cpu_only
 from h3_requirements import (
     BREEZE_OMNI_READY_MARKER,
     BREEZE_TTS2_HF_REPO,
@@ -244,8 +245,23 @@ class OmniBreezeServer:
                 cmd.append("--enable-sleep-mode")
 
             env = worker_env.worker_env()
-            env["HF_HUB_OFFLINE"] = "1"
-            env["TRANSFORMERS_OFFLINE"] = "1"
+            profile = gpu_profile()
+            cache_dir = self.data_dir / "cache"
+            if profile != "default":
+                cache_dir = cache_dir / profile
+            for sub in ("triton", "torchinductor", "cuda", "flashinfer", "vllm", "xdg"):
+                (cache_dir / sub).mkdir(parents=True, exist_ok=True)
+            env.update(
+                HF_HUB_OFFLINE="1",
+                TRANSFORMERS_OFFLINE="1",
+                TRITON_CACHE_DIR=str(cache_dir / "triton"),
+                TORCHINDUCTOR_CACHE_DIR=str(cache_dir / "torchinductor"),
+                CUDA_CACHE_PATH=str(cache_dir / "cuda"),
+                CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
+                FLASHINFER_WORKSPACE_BASE=str(cache_dir / "flashinfer"),
+                VLLM_CACHE_ROOT=str(cache_dir / "vllm"),
+                XDG_CACHE_HOME=str(cache_dir / "xdg"),
+            )
             if self.settings.sleep_mode == "auto":
                 env["VLLM_SERVER_DEV_MODE"] = "1"
 
@@ -270,6 +286,7 @@ class OmniBreezeServer:
                         raise H3Error(f"vLLM-Omni Breeze-TTS-2 exited during startup:\n{tail}")
                     if self.healthy():
                         print(f"[breeze-serving] vLLM-Omni Breeze-TTS-2 ready on :{self.settings.omni_port}", flush=True)
+                        persist_caches()
                         return
                     time.sleep(1.0)
             except BaseException:

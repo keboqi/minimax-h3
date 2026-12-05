@@ -26,7 +26,7 @@ from requests.adapters import HTTPAdapter
 from h3_requirements import DRAMA3_HF_REPO, DRAMA3_HF_REVISION, DRAMA3_INT4_HF_REPO, DRAMA3_INT4_HF_REVISION
 
 from h3_app.errors import H3Error
-from h3_gpu import default_drama3_checkpoint, is_a100
+from h3_gpu import default_drama3_checkpoint, gpu_profile, is_a100
 
 from . import checkpoint, environment
 
@@ -58,6 +58,10 @@ CHECKPOINTS = {
 # state (about 64 MiB per request), CUDA graphs and decode buffers. Each start logs
 # the pools it allowed, and any cap on running requests, in its startup breakdown.
 ENGINE_HEADROOM_GIB = 12.0
+# Fixed GiB budget for the vocoder stage: matches 0.08 of RTX PRO 6000 (7.65 GiB)
+# without over-reserving 14–23 GiB on 180–288 GiB B200/B300 GPUs.
+CODEC_HEADROOM_GIB = 7.65
+CUDA_CACHE_MAXSIZE_BYTES = "2147483648"
 # Without nvidia-smi, assume the RTX PRO 6000's 95.6 GiB.
 FALLBACK_GPU_GIB = 95.6
 # Image jobs leave a loaded server awake when the rest of the GPU still gives them
@@ -113,7 +117,8 @@ class ServerSettings:
     # The engine's share of total GPU memory; None sizes it to the checkpoint's
     # weights plus ENGINE_HEADROOM_GIB. Sleep and Modal snapshots copy all of it.
     engine_memory: float | None = None
-    codec_memory: float = 0.08
+    # Vocoder's share of total GPU memory; None sizes it to CODEC_HEADROOM_GIB (capped at 0.08).
+    codec_memory: float | None = None
     max_seqs: int = 32
     start_timeout: float = 1800.0
     request_timeout: float = 900.0
@@ -136,6 +141,7 @@ class ServerSettings:
 
         env = os.environ
         engine_memory = env.get("H3_DRAMA3_SGLANG_ENGINE_MEMORY")
+        codec_memory = env.get("H3_DRAMA3_SGLANG_CODEC_MEMORY")
         persisted_checkpoint = has_persisted_sglang_checkpoint()
         checkpoint_name = (
             persisted_checkpoint
@@ -151,7 +157,7 @@ class ServerSettings:
             port=int(env.get("H3_DRAMA3_SGLANG_PORT", "8096")),
             checkpoint=checkpoint_name,
             engine_memory=float(engine_memory) if engine_memory else None,
-            codec_memory=float(env.get("H3_DRAMA3_SGLANG_CODEC_MEMORY", "0.08")),
+            codec_memory=float(codec_memory) if codec_memory else None,
             max_seqs=int(env.get("H3_DRAMA3_SGLANG_MAX_SEQS", "32")),
             sleep_mode=env.get("H3_DRAMA3_SGLANG_SLEEP", "auto").lower(),
             image_room_gib=float(env.get("H3_DRAMA3_IMAGE_ROOM_GIB", "48")),
@@ -174,9 +180,16 @@ class ServerSettings:
         total_gib = total_mib / 1024 if total_mib else FALLBACK_GPU_GIB
         return round(min(0.9, (self.pin.weights_gib + ENGINE_HEADROOM_GIB) / total_gib), 3)
 
+    def codec_fraction(self, total_mib: float | None) -> float:
+        """The vocoder's share of a GPU with ``total_mib`` (None when unknown)."""
+        if self.codec_memory is not None:
+            return self.codec_memory
+        total_gib = total_mib / 1024 if total_mib else FALLBACK_GPU_GIB
+        return round(min(0.08, max(0.02, CODEC_HEADROOM_GIB / total_gib)), 3)
+
     def footprint_mib(self, total_mib: float) -> float:
         """GPU memory the engine and codec reserve on a GPU with ``total_mib``."""
-        return (self.engine_fraction(total_mib) + self.codec_memory) * total_mib
+        return (self.engine_fraction(total_mib) + self.codec_fraction(total_mib)) * total_mib
 
     @property
     def model_dir(self) -> Path:
@@ -351,7 +364,11 @@ class SglangOmniServer:
         # Every compile and JIT cache lives with the persistent data, so a later
         # start reuses torch.compile output, Triton/Inductor kernels and
         # FlashInfer's JIT modules instead of rebuilding them (minutes each).
+        # Datacenter profiles isolate their caches by profile on shared disks.
+        profile = gpu_profile()
         cache = self.settings.runtime_dir / "cache"
+        if profile != "default":
+            cache = cache / profile
         env = environment.install_env(self.settings.venv)
         startup_timeout = os.getenv("SGLANG_OMNI_STARTUP_TIMEOUT", "").strip()
         if not startup_timeout:
@@ -362,6 +379,7 @@ class SglangOmniServer:
             TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
             TRITON_CACHE_DIR=str(cache / "triton"),
             CUDA_CACHE_PATH=str(cache / "cuda"),
+            CUDA_CACHE_MAXSIZE=os.getenv("CUDA_CACHE_MAXSIZE", CUDA_CACHE_MAXSIZE_BYTES),
             FLASHINFER_WORKSPACE_BASE=str(cache / "flashinfer"),
             XDG_CACHE_HOME=str(cache / "xdg"),
         )
@@ -689,7 +707,7 @@ class SglangOmniServer:
             str(environment.executable(settings.venv, "sgl-omni")), "serve",
             "--model-path", str(settings.model_dir), "--host", "127.0.0.1", "--port", str(settings.port),
             "--tts_engine.gpu_memory_fraction", str(settings.engine_fraction(memory and memory[1])),
-            "--vocoder.gpu_memory_fraction", str(settings.codec_memory),
+            "--vocoder.gpu_memory_fraction", str(settings.codec_fraction(memory and memory[1])),
             "--tts_engine.factory.max_running_requests", str(settings.max_seqs),
             # Upstream's defaults: prefill batches up to 2048 tokens and first frames
             # of up to 16 requests replay as CUDA graphs. A100 defaults prefill to

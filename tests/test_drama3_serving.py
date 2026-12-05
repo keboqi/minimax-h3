@@ -377,12 +377,28 @@ class ServerTests(unittest.TestCase):
                 release.assert_called_once()
 
     def test_compile_and_jit_caches_live_with_the_persistent_data(self):
-        env = server.SglangOmniServer(self.settings).server_env()
+        with patch.dict("os.environ", {"H3_GPU_PROFILE": "default"}, clear=False):
+            env = server.SglangOmniServer(self.settings).server_env()
         cache = self.settings.runtime_dir / "cache"
         for key, folder in (("FLASHINFER_WORKSPACE_BASE", "flashinfer"), ("XDG_CACHE_HOME", "xdg"),
                             ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"), ("TRITON_CACHE_DIR", "triton"),
                             ("CUDA_CACHE_PATH", "cuda")):
             self.assertEqual(env[key], str(cache / folder))
+        self.assertEqual(env["CUDA_CACHE_MAXSIZE"], server.CUDA_CACHE_MAXSIZE_BYTES)
+
+        with patch.dict("os.environ", {"H3_GPU_PROFILE": "b300"}, clear=False):
+            b300_env = server.SglangOmniServer(self.settings).server_env()
+        b300_cache = cache / "b300"
+        self.assertEqual(b300_env["TRITON_CACHE_DIR"], str(b300_cache / "triton"))
+        self.assertEqual(b300_env["CUDA_CACHE_PATH"], str(b300_cache / "cuda"))
+
+    def test_vocoder_fraction_scales_down_on_high_vram_datacenter_gpus(self):
+        self.assertEqual(self.settings.codec_fraction(97887), 0.08)   # RTX PRO 6000 (95.6 GiB)
+        self.assertEqual(self.settings.codec_fraction(81559), 0.08)   # H100 (79.6 GiB)
+        self.assertEqual(self.settings.codec_fraction(143771), 0.054) # H200 (140.4 GiB)
+        self.assertEqual(self.settings.codec_fraction(183359), 0.043) # B200 (179.1 GiB)
+        self.assertEqual(self.settings.codec_fraction(294912), 0.027) # B300 (288.0 GiB)
+        self.assertEqual(self.settings_for(codec_memory=0.1).codec_fraction(294912), 0.1)
     def test_volume_commit_runs_only_on_modal(self):
         with patch.dict("os.environ", {}, clear=True), patch.object(server.threading, "Thread") as thread:
             server.persist_caches()

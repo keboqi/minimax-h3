@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
+
+from h3_gpu import DATACENTER_PROFILES, gpu_profile
 
 from h3_app.catalog import COMFY_UPSCALE_OPTIONS
 from h3_app.config import RuntimeConfig
@@ -344,9 +347,28 @@ def probe_video_color(source: str | Path) -> dict[str, Any]:
         return {}
 
 
+_ENCODER_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def clear_encoder_cache() -> None:
+    """Clear cached FFmpeg encoder probes (primarily for tests)."""
+    _ENCODER_CACHE.clear()
+
+
+def libx264_preset(default: str = "fast") -> str:
+    """Resolve the CPU libx264 preset, matching H3SaveVideoNVENC's H3_LIBX264_PRESET."""
+    return os.environ.get("H3_LIBX264_PRESET", default).strip() or default
+
+
 def has_encoder(name: str) -> bool:
     # A listed NVENC codec can still fail to open on GPUs without encoder
-    # hardware (such as H200), or when the container lacks driver access.
+    # hardware (such as H100/H200/B200/B300), or when the container lacks driver access.
+    profile = gpu_profile()
+    if name.lower().endswith("_nvenc") and profile in DATACENTER_PROFILES:
+        return False
+    cache_key = (name, profile)
+    if cache_key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[cache_key]
     try:
         proc = run_media_process(
             [
@@ -358,7 +380,9 @@ def has_encoder(name: str) -> bool:
         )
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return False
-    return proc.returncode == 0
+    available = proc.returncode == 0
+    _ENCODER_CACHE[cache_key] = available
+    return available
 
 
 def postprocess_video(source: Path, option: str, *, runtime: RuntimeConfig) -> Path:
@@ -382,7 +406,7 @@ def postprocess_video(source: Path, option: str, *, runtime: RuntimeConfig) -> P
     if encoder == "h264_nvenc":
         cmd += ["-c:v", encoder, "-preset", "p5", "-cq", "19"]
     else:
-        cmd += ["-c:v", encoder, "-preset", "medium", "-crf", "18"]
+        cmd += ["-c:v", encoder, "-preset", libx264_preset(), "-crf", "18"]
     cmd += [*BT709_VUI_ARGS, "-c:a", "aac", "-b:a", "192k", "-f", "mp4", str(pending)]
     try:
         try:

@@ -188,7 +188,12 @@ class StandaloneRuntimeTests(unittest.TestCase):
         launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")
         self.assertIn("ensure_python_headers()", launcher)
         self.assertIn("Python.h", launcher)
-        self.assertIn('export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$INSTALL_DIR/.cache/triton}"', launcher)
+        self.assertIn("APT_UPDATED=0", launcher)
+        self.assertIn('H3_CACHE_BASE="$INSTALL_DIR/.cache/$H3_GPU_PROFILE"', launcher)
+        self.assertIn('export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$H3_CACHE_BASE/triton}"', launcher)
+        self.assertIn('export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$H3_CACHE_BASE/torchinductor}"', launcher)
+        self.assertIn('export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-$H3_CACHE_BASE/cuda}"', launcher)
+        self.assertIn('export CUDA_CACHE_MAXSIZE="${CUDA_CACHE_MAXSIZE:-2147483648}"', launcher)
         self.assertIn('export TRITON_DEFAULT_FP_FUSION="${TRITON_DEFAULT_FP_FUSION:-1}"', launcher)
         self.assertLess(
             launcher.index('[[ "$APP" == "workshop" ]] && run_workshop'),

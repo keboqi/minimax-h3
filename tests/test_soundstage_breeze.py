@@ -776,5 +776,56 @@ class SoundstagePageBreezeApiTests(unittest.TestCase):
         self.assertEqual(kwargs["writer_config"], {"gemini_api_key": "sess-key"})
 
 
+class BreezeOmniCacheEnvTests(unittest.TestCase):
+    def test_vllm_omni_sets_profile_scoped_persistent_compile_caches(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = _runtime(root)
+            fake_python = root / "breeze-venv" / "bin" / "python"
+            fake_python.parent.mkdir(parents=True)
+            fake_python.write_text("", encoding="utf-8")
+            weights_dir = root / "weights"
+            weights_dir.mkdir()
+            settings = BreezeServingSettings(backend=BACKEND_VLLM_OMNI, omni_url="", omni_port=8099)
+            server = OmniBreezeServer(runtime, settings)
+
+            launched_envs: list[dict[str, str]] = []
+
+            def fake_popen(_cmd, **kwargs):
+                launched_envs.append(dict(kwargs["env"]))
+                proc = Mock()
+                proc.poll.return_value = None
+                return proc
+
+            for profile, expected_sub in (("default", ()), ("b200", ("b200",))):
+                launched_envs.clear()
+                server.process = None
+                with (
+                    patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False),
+                    patch("h3_app.audio.serving.omni_client.worker_env.prepare_venv", return_value=fake_python),
+                    patch.object(server, "_ensure_local_weights", return_value=weights_dir),
+                    patch("h3_app.audio.serving.omni_client.subprocess.Popen", side_effect=fake_popen),
+                    patch.object(server, "healthy", return_value=True),
+                    patch("h3_app.audio.serving.omni_client.persist_caches") as persist,
+                ):
+                    server.ensure_ready(lambda: None, evict=False)
+                persist.assert_called_once()
+                self.assertEqual(len(launched_envs), 1)
+                env = launched_envs[0]
+                expected_base = server.data_dir / "cache"
+                for part in expected_sub:
+                    expected_base = expected_base / part
+                for key, folder in (
+                    ("TRITON_CACHE_DIR", "triton"),
+                    ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+                    ("CUDA_CACHE_PATH", "cuda"),
+                    ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+                    ("VLLM_CACHE_ROOT", "vllm"),
+                    ("XDG_CACHE_HOME", "xdg"),
+                ):
+                    self.assertEqual(env[key], str(expected_base / folder), (profile, key))
+                self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "2147483648")
+
+
 if __name__ == "__main__":
     unittest.main()

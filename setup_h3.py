@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import http.client
 from importlib import metadata
@@ -14,12 +14,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from h3_gpu import gpu_profile, uses_pytorch_attention
+from h3_gpu import DATACENTER_PROFILES, gpu_profile, uses_pytorch_attention
 
 from h3_sources import (
     COMFY_REPO,
@@ -112,6 +113,13 @@ BUNDLED_NODE_PACKAGES = ("H3LightVAE", "H3Remake")
 
 _UV_CMD: list[str] | None = None
 _SETUP_REPOSITORIES: dict[str, dict] = {}
+_SETUP_REPOS_LOCK = threading.Lock()
+
+
+def _setup_gpu_flavor(profile: str | None = None) -> str:
+    """Installation flavor that affects installed packages ('default' vs 'datacenter')."""
+    resolved = gpu_profile() if profile is None else str(profile).strip().lower()
+    return "datacenter" if resolved in DATACENTER_PROFILES else "default"
 
 
 def _environment_fingerprint() -> list:
@@ -176,8 +184,9 @@ def setup_is_current(install_dir: Path) -> bool:
     if not isinstance(state, dict):
         return False
     try:
+        recorded_flavor = state.get("gpu_flavor") or _setup_gpu_flavor(state.get("gpu_profile", "default"))
         if (state.get("inputs") != _setup_inputs()
-                or state.get("gpu_profile", "default") != gpu_profile()
+                or recorded_flavor != _setup_gpu_flavor()
                 or state.get("python") != sys.executable
                 or state.get("environment") != [list(item) for item in _environment_fingerprint()]
                 or not isinstance(state.get("repositories"), dict)
@@ -201,11 +210,14 @@ def setup_is_current(install_dir: Path) -> bool:
 
 
 def record_setup_state(install_dir: Path) -> None:
+    with _SETUP_REPOS_LOCK:
+        repos_snapshot = list(_SETUP_REPOSITORIES.items())
     repositories = {name: _repository_state(Path(name), tuple(repo["required_paths"]))
-                    for name, repo in _SETUP_REPOSITORIES.items()}
+                    for name, repo in repos_snapshot}
     write_json_atomic(install_dir / ".setup-state.json", {
         "inputs": _setup_inputs(), "python": sys.executable,
         "gpu_profile": gpu_profile(),
+        "gpu_flavor": _setup_gpu_flavor(),
         "environment": _environment_fingerprint(), "repositories": repositories,
         "bundled_node": hashlib.sha256((install_dir / "ComfyUI" / "custom_nodes" /
                                        "H3Acceleration" / "__init__.py").read_bytes()).hexdigest(),
@@ -376,7 +388,8 @@ def sync_git_repo(
     clean_untracked: bool = True,
 ) -> None:
     """Synchronize a repo and repair incomplete mounted worktrees."""
-    _SETUP_REPOSITORIES[str(dest)] = {"required_paths": required_paths}
+    with _SETUP_REPOS_LOCK:
+        _SETUP_REPOSITORIES[str(dest)] = {"required_paths": required_paths}
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     fetch_ref = ref or "HEAD"
@@ -770,8 +783,10 @@ def ensure_sageattention(install_dir: Path) -> bool:
 def install_environment(comfy: Path) -> None:
     ensure_uv()
     uv_pip("setuptools<82", "wheel")
-    install_pinned_torch_stack()
-    install_pinned_numpy_stack()
+    if not torch_stack_matches():
+        install_pinned_torch_stack()
+    if not numpy_stack_matches():
+        install_pinned_numpy_stack()
 
     sync_git_repo(
         COMFY_REPO,
@@ -839,7 +854,8 @@ def install_environment(comfy: Path) -> None:
             f"Torch remains {current_torch_version()} after ABI repair; expected "
             f"{TORCH_VERSION}+cu130"
         )
-    install_pinned_numpy_stack()
+    if not numpy_stack_matches():
+        install_pinned_numpy_stack()
 
 
 def install_custom_node_requirements(
@@ -883,198 +899,163 @@ def install_custom_node_requirements(
             constraint_path.unlink(missing_ok=True)
 
 
+def _install_batched_custom_node_requirements(
+    requirement_files: list[Path],
+    *extra: str,
+    extra_constraints: tuple[str, ...] = (),
+) -> None:
+    """Install all --no-deps custom-node extras in one uv invocation."""
+    collected: list[str] = []
+    for requirements in requirement_files:
+        if not requirements.is_file():
+            continue
+        filtered, skipped = filter_pinned_requirements(
+            requirements.read_text(encoding="utf-8").splitlines()
+        )
+        for package, requirement in skipped:
+            print(
+                f"[h3-setup] Keeping pinned {package}; "
+                f"skipping {requirements.parent.name} entry: {requirement}",
+                flush=True,
+            )
+        for line in filtered:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                collected.append(stripped)
+    if not collected and not extra:
+        return
+
+    requirement_path: Path | None = None
+    constraint_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", suffix=".txt", delete=False
+        ) as handle:
+            handle.write("\n".join(collected) + ("\n" if collected else ""))
+            requirement_path = Path(handle.name)
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", suffix=".txt", delete=False
+        ) as handle:
+            handle.write("\n".join((*INSTALL_CONSTRAINTS, *extra_constraints)) + "\n")
+            constraint_path = Path(handle.name)
+        args: list[str] = []
+        if collected:
+            args += ["-r", str(requirement_path)]
+        args += [*extra, "--constraint", str(constraint_path)]
+        uv_pip(*args, no_deps=True)
+    finally:
+        if requirement_path is not None:
+            requirement_path.unlink(missing_ok=True)
+        if constraint_path is not None:
+            constraint_path.unlink(missing_ok=True)
+
+
 def sync_external_nodes(
     comfy: Path,
     *,
     install_requirements: bool,
 ) -> None:
-    # ComfyUI-Drama3 now only provides the Qwen3-ASR transcription nodes; speech runs on
-    # SGLang-Omni. It and base T8 conditioning use only ComfyUI dependencies.
-    sync_git_repo(
-        DRAMA3_REPO, comfy / "custom_nodes" / "ComfyUI-Drama3",
-        ref=DRAMA3_REF, required_paths=(
-            "__init__.py", "nodes.py", "drama3/model.py",
-            "drama3/fish/line_head.safetensors",
-        ),
-    )
-    sync_git_repo(
-        H3_AUDIO_T8_REPO,
-        comfy / "custom_nodes" / "minimax-h3-audio-T8",
-        ref=H3_AUDIO_T8_REF,
-        required_paths=(
-            "__init__.py", "h3_t8/nodes.py", "h3_t8/conditioning.py",
-            "h3_t8/core.py",
-        ),
-    )
+    kandinsky_vsr_checkout = comfy.parent / "kandinsky-video-sr-src"
+    sol = comfy / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
+    sla = comfy / "custom_nodes" / "ComfyUI-PlagueKind-Nodes"
+    veda = comfy / "custom_nodes" / "Veda-on-ComfyUI"
+    spectrum = comfy / "custom_nodes" / "ComfyUI-Spectrum-MiniMax-H3"
+    spectrum_qwen = comfy / "custom_nodes" / "ComfyUI-Spectrum-Qwen-Proper"
+    trt_vae = comfy / "custom_nodes" / "ComfyUI-H3VAE_TRT"
+    larry_turbo = comfy / "custom_nodes" / "ComfyUI-MiniMax-H3-Turbo"
 
-    # Breeze-TTS-2 native ComfyUI nodes (uses ComfyUI's existing torch/transformers/safetensors/soundfile stack).
-    sync_git_repo(
-        BREEZE_TTS2_COMFY_REPO,
-        comfy / "custom_nodes" / "ComfyUI-Breeze-TTS-2",
-        ref=BREEZE_TTS2_COMFY_REF,
-        required_paths=("__init__.py", "nodes.py", "loader.py", "runtime.py"),
+    official_nodes = (
+        (LTXVIDEO_REPO, LTXVIDEO_REF, "ComfyUI-LTXVideo",
+         ("__init__.py", "example_workflows/2.5/LTX-2.5_T2A_Single_Stage_Distilled.json")),
+        (QWEN35_H3_REPO, QWEN35_H3_REF, "ComfyUI-Qwen3.5-H3", ("__init__.py",)),
+        (KJNODES_REPO, KJNODES_REF, "ComfyUI-KJNodes", ("__init__.py",)),
+        (CONTROLNET_AUX_REPO, CONTROLNET_AUX_REF, "comfyui_controlnet_aux", ("__init__.py",)),
+        (VIDEO_DEPTH_REPO, VIDEO_DEPTH_REF, "ComfyUI-Video-Depth-Anything", ("__init__.py",)),
     )
+    installed = {
+        directory_name: comfy / "custom_nodes" / directory_name
+        for _, _, directory_name, _ in official_nodes
+    }
 
-    # ReCaVSR native ComfyUI streaming VSR; triton and opencv are already installed.
-    sync_git_repo(
-        RECAVSR_REPO,
-        comfy / "custom_nodes" / "ComfyUI-ReCaVSR",
-        ref=RECAVSR_REF,
-        required_paths=("__init__.py", "nodes.py"),
-    )
-
-    # Nemotron-Labs-Image-30B-A3B native ComfyUI nodes (no extra pip dependencies).
-    sync_git_repo(
-        NEMOTRON_IMAGE_REPO,
-        comfy / "custom_nodes" / "ComfyUI-Nemotron-Image",
-        ref=NEMOTRON_IMAGE_REF,
-        required_paths=("__init__.py", "nodes.py"),
-    )
+    # Sync all external git repositories in parallel to cut fresh cloud-instance setup time.
+    repo_specs: list[tuple[str, Path, str | None, tuple[str, ...]]] = [
+        # ComfyUI-Drama3 provides Qwen3-ASR transcription and ComfyUI Drama 3 speech nodes.
+        (DRAMA3_REPO, comfy / "custom_nodes" / "ComfyUI-Drama3", DRAMA3_REF, (
+            "__init__.py", "nodes.py", "drama3/model.py", "drama3/fish/line_head.safetensors",
+        )),
+        (H3_AUDIO_T8_REPO, comfy / "custom_nodes" / "minimax-h3-audio-T8", H3_AUDIO_T8_REF, (
+            "__init__.py", "h3_t8/nodes.py", "h3_t8/conditioning.py", "h3_t8/core.py",
+        )),
+        (BREEZE_TTS2_COMFY_REPO, comfy / "custom_nodes" / "ComfyUI-Breeze-TTS-2", BREEZE_TTS2_COMFY_REF, (
+            "__init__.py", "nodes.py", "loader.py", "runtime.py",
+        )),
+        (RECAVSR_REPO, comfy / "custom_nodes" / "ComfyUI-ReCaVSR", RECAVSR_REF, ("__init__.py", "nodes.py")),
+        (NEMOTRON_IMAGE_REPO, comfy / "custom_nodes" / "ComfyUI-Nemotron-Image", NEMOTRON_IMAGE_REF,
+         ("__init__.py", "nodes.py")),
+        (KANDINSKY_VSR_REPO, kandinsky_vsr_checkout, KANDINSKY_VSR_REF,
+         ("comfyui/__init__.py", "comfyui/kandinsky6_vsr/nodes.py")),
+        (SOL_REPO, sol, SOL_REF, ("__init__.py",)),
+        (SLA_REPO, sla, SLA_REF, ("__init__.py", "ComfyUI-H3-SLA-Attention/sla_node.py")),
+        (VEDA_REPO, veda, VEDA_REF, ("__init__.py", "veda_comfy/nodes.py")),
+        # FaceRefine requirements stay uninstalled on purpose; ultralytics is pinned with app packages.
+        (FACE_REFINE_REPO, comfy / "custom_nodes" / "ComfyUI-H3-FaceRefine", FACE_REFINE_REF,
+         ("__init__.py", "nodes.py")),
+        (SPECTRUM_REPO, spectrum, SPECTRUM_REF, ("__init__.py",)),
+        (SPECTRUM_QWEN_REPO, spectrum_qwen, SPECTRUM_QWEN_REF, ("__init__.py", "nodes.py")),
+        (SPECTRUM_MOSS_REPO, comfy / "custom_nodes" / "ComfyUI-Spectrum-MOSS", SPECTRUM_MOSS_REF,
+         ("__init__.py", "nodes.py")),
+        (TRT_VAE_NODE_REPO, trt_vae, TRT_VAE_NODE_REF, ("__init__.py", "minimax_trt_node.py")),
+        (LARRY_TURBO_REPO, larry_turbo, LARRY_TURBO_REF, ("__init__.py",)),
+        *((repo, installed[name], ref, reqs) for repo, ref, name, reqs in official_nodes),
+    ]
+    with ThreadPoolExecutor(max_workers=min(8, len(repo_specs))) as pool:
+        futures = [
+            pool.submit(sync_git_repo, url, dest, ref=ref, required_paths=required_paths)
+            for url, dest, ref, required_paths in repo_specs
+        ]
+        for future in as_completed(futures):
+            future.result()
 
     # Kandinsky 6.0 Video SR standalone ComfyUI pack lives under comfyui/.
-    kandinsky_vsr_checkout = comfy.parent / "kandinsky-video-sr-src"
-    sync_git_repo(
-        KANDINSKY_VSR_REPO,
-        kandinsky_vsr_checkout,
-        ref=KANDINSKY_VSR_REF,
-        required_paths=("comfyui/__init__.py", "comfyui/kandinsky6_vsr/nodes.py"),
-    )
     kandinsky_vsr_node = comfy / "custom_nodes" / "kandinsky6-sr"
     if kandinsky_vsr_node.exists():
         shutil.rmtree(kandinsky_vsr_node)
     shutil.copytree(kandinsky_vsr_checkout / "comfyui", kandinsky_vsr_node)
-    if install_requirements and (kandinsky_vsr_node / "requirements.txt").is_file():
-        install_custom_node_requirements(kandinsky_vsr_node / "requirements.txt")
 
-    sol = comfy / "custom_nodes" / "ComfyUI_sol-attn_Blackwell"
-    sync_git_repo(
-        SOL_REPO,
-        sol,
-        ref=SOL_REF,
-        required_paths=("__init__.py",),
-    )
-    if install_requirements and (sol / "requirements.txt").is_file():
-        install_custom_node_requirements(sol / "requirements.txt")
-
-    sla = comfy / "custom_nodes" / "ComfyUI-PlagueKind-Nodes"
-    sync_git_repo(
-        SLA_REPO,
-        sla,
-        ref=SLA_REF,
-        required_paths=(
-            "__init__.py",
-            "ComfyUI-H3-SLA-Attention/sla_node.py",
-        ),
-    )
-    if install_requirements and (sla / "requirements.txt").is_file():
-        install_custom_node_requirements(sla / "requirements.txt")
-
-    veda = comfy / "custom_nodes" / "Veda-on-ComfyUI"
-    sync_git_repo(
-        VEDA_REPO, veda, ref=VEDA_REF,
-        required_paths=("__init__.py", "veda_comfy/nodes.py"),
-    )
-    if install_requirements:
-        install_custom_node_requirements(veda / "requirements.txt")
-
-    # Its requirements stay uninstalled on purpose: largest-face tracking never reaches
-    # insightface or scenedetect, and ultralytics is pinned with the app packages.
-    sync_git_repo(
-        FACE_REFINE_REPO, comfy / "custom_nodes" / "ComfyUI-H3-FaceRefine", ref=FACE_REFINE_REF,
-        required_paths=("__init__.py", "nodes.py"),
-    )
-
-    spectrum = comfy / "custom_nodes" / "ComfyUI-Spectrum-MiniMax-H3"
-    sync_git_repo(
-        SPECTRUM_REPO,
-        spectrum,
-        ref=SPECTRUM_REF,
-        required_paths=("__init__.py",),
-    )
-    if install_requirements and (spectrum / "requirements.txt").is_file():
-        install_custom_node_requirements(spectrum / "requirements.txt")
-
-    spectrum_qwen = comfy / "custom_nodes" / "ComfyUI-Spectrum-Qwen-Proper"
-    sync_git_repo(
-        SPECTRUM_QWEN_REPO,
-        spectrum_qwen,
-        ref=SPECTRUM_QWEN_REF,
-        required_paths=("__init__.py", "nodes.py"),
-    )
     patch_qwen_spectrum_node(spectrum_qwen)
-    if install_requirements and (spectrum_qwen / "requirements.txt").is_file():
-        install_custom_node_requirements(spectrum_qwen / "requirements.txt")
-
-    sync_git_repo(
-        SPECTRUM_MOSS_REPO, comfy / "custom_nodes" / "ComfyUI-Spectrum-MOSS",
-        ref=SPECTRUM_MOSS_REF, required_paths=("__init__.py", "nodes.py"),
-    )
-
-    trt_vae = comfy / "custom_nodes" / "ComfyUI-H3VAE_TRT"
-    sync_git_repo(
-        TRT_VAE_NODE_REPO,
-        trt_vae,
-        ref=TRT_VAE_NODE_REF,
-        required_paths=("__init__.py", "minimax_trt_node.py"),
-    )
     patch_trt_vae_node(trt_vae)
-    if install_requirements and (trt_vae / "requirements.txt").is_file():
-        install_custom_node_requirements(trt_vae / "requirements.txt")
-
-    larry_turbo = comfy / "custom_nodes" / "ComfyUI-MiniMax-H3-Turbo"
-    sync_git_repo(
-        LARRY_TURBO_REPO,
-        larry_turbo,
-        ref=LARRY_TURBO_REF,
-        required_paths=("__init__.py",),
-    )
     patch_larry_turbo_node(larry_turbo)
-    if install_requirements and (larry_turbo / "requirements.txt").is_file():
-        install_custom_node_requirements(larry_turbo / "requirements.txt")
 
-    official_nodes = (
-        (LTXVIDEO_REPO, LTXVIDEO_REF, "ComfyUI-LTXVideo"),
-        (QWEN35_H3_REPO, QWEN35_H3_REF, "ComfyUI-Qwen3.5-H3"),
-        (KJNODES_REPO, KJNODES_REF, "ComfyUI-KJNodes"),
-        (CONTROLNET_AUX_REPO, CONTROLNET_AUX_REF, "comfyui_controlnet_aux"),
-        (VIDEO_DEPTH_REPO, VIDEO_DEPTH_REF, "ComfyUI-Video-Depth-Anything"),
-    )
-    installed: dict[str, Path] = {}
-    for repo, ref, directory_name in official_nodes:
-        destination = comfy / "custom_nodes" / directory_name
-        required_paths = ("__init__.py",)
-        if directory_name == "ComfyUI-LTXVideo":
-            required_paths += (
-                "example_workflows/2.5/LTX-2.5_T2A_Single_Stage_Distilled.json",
-            )
-        sync_git_repo(
-            repo,
-            destination,
-            ref=ref,
-            required_paths=required_paths,
-        )
-        installed[directory_name] = destination
-        requirements = destination / "requirements.txt"
-        if requirements.is_file():
-            if directory_name == "comfyui_controlnet_aux":
-                if install_requirements:
-                    install_controlnet_aux_requirements(requirements)
-            elif directory_name == "ComfyUI-LTXVideo":
-                install_custom_node_requirements(requirements, *LTX_HDR_REQUIREMENTS)
-            else:
-                install_custom_node_requirements(requirements)
-    ensure_controlnet_aux_runtime_dependencies(
-        installed["comfyui_controlnet_aux"] / "requirements.txt"
-    )
-    # --no-deps deliberately protects the pinned CUDA/Torch stack, so install
-    # the one dependency expressed only through transformers' `timm` extra.
-    uv_pip(TIMM_REQUIREMENT, no_deps=True)
-    uv_pip(f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}", no_deps=True)
-    # Keep Kornia on the version checked with the current LTXVideo source.
-    uv_pip(
+    controlnet_reqs = installed["comfyui_controlnet_aux"] / "requirements.txt"
+    if install_requirements and controlnet_reqs.is_file():
+        install_controlnet_aux_requirements(controlnet_reqs)
+    ensure_controlnet_aux_runtime_dependencies(controlnet_reqs)
+
+    batched_requirement_files: list[Path] = []
+    if install_requirements:
+        batched_requirement_files.extend([
+            kandinsky_vsr_node / "requirements.txt",
+            sol / "requirements.txt",
+            sla / "requirements.txt",
+            veda / "requirements.txt",
+            spectrum / "requirements.txt",
+            spectrum_qwen / "requirements.txt",
+            trt_vae / "requirements.txt",
+            larry_turbo / "requirements.txt",
+        ])
+    for directory_name in ("ComfyUI-LTXVideo", "ComfyUI-Qwen3.5-H3", "ComfyUI-KJNodes", "ComfyUI-Video-Depth-Anything"):
+        batched_requirement_files.append(installed[directory_name] / "requirements.txt")
+
+    # --no-deps protects the pinned CUDA/Torch stack; batch all node extras and pins in one uv call.
+    _install_batched_custom_node_requirements(
+        batched_requirement_files,
+        *LTX_HDR_REQUIREMENTS,
+        TIMM_REQUIREMENT,
+        f"git+{DEPTH_PRO2_REPO}@{DEPTH_PRO2_REF}",
         f"kornia=={KORNIA_VERSION}",
         f"kornia-rs=={KORNIA_RS_VERSION}",
-        no_deps=True,
+        HUGGINGFACE_HUB_REQUIREMENT,
+        extra_constraints=(f"kornia=={KORNIA_VERSION}", f"kornia-rs=={KORNIA_RS_VERSION}"),
     )
 
     workflow_source = installed["ComfyUI-LTXVideo"] / "example_workflows" / "2.5"
@@ -1496,12 +1477,18 @@ def main() -> None:
         comfy,
         install_requirements=True,
     )
-    uv_pip(HUGGINGFACE_HUB_REQUIREMENT, no_deps=True)
     if not torch_stack_matches():
         install_pinned_torch_stack()
     if not numpy_stack_matches():
         install_pinned_numpy_stack()
-    ensure_tensorrt()
+    if not uses_pytorch_attention() or os.environ.get("H3_INSTALL_TENSORRT") == "1":
+        ensure_tensorrt()
+    else:
+        print(
+            f"[h3-setup] {gpu_profile().upper()}: deferring optional TensorRT install until TRT VAE is requested "
+            "(set H3_INSTALL_TENSORRT=1 to preinstall)",
+            flush=True,
+        )
     install_bundled_nodes(comfy)
     sync_model_inventory(install_dir, comfy)
     record_setup_state(install_dir)

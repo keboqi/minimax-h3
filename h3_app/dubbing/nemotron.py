@@ -316,7 +316,7 @@ class NemotronServer(SglangOmniServer):
             VLLM_MAX_AUDIO_CLIP_FILESIZE_MB="180",
             VLLM_USE_V2_MODEL_RUNNER="0",  # the V2 runner drops CTC word timestamps
             VLLM_DISABLED_KERNELS="FlashInferFP8ScaledMMLinearKernel",
-            VLLM_CACHE_ROOT=str(self.settings.runtime_dir / "cache" / "vllm"),
+            VLLM_CACHE_ROOT=str(Path(env["TRITON_CACHE_DIR"]).parent / "vllm"),
         )
         # FlashInfer compiles its quantized attention with CUDA 13's nvcc.
         if "/usr/local/cuda/bin" not in env.get("PATH", ""):

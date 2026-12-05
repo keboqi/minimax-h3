@@ -79,9 +79,14 @@ if [[ -f "$SCRIPT_DIR/h3_runtime.py" ]]; then
 fi
 
 # Resolve before setup and the early model downloader import their defaults.
-H3_GPU_PROFILE="default"
 if [[ "$APP" == studio ]]; then
-  H3_GPU_PROFILE="$("$PYTHON_BIN" "$SCRIPT_DIR/h3_gpu.py")"
+  if [[ -z "${H3_GPU_PROFILE:-}" || "${H3_GPU_PROFILE,,}" == "auto" ]]; then
+    H3_GPU_PROFILE="$("$PYTHON_BIN" "$SCRIPT_DIR/h3_gpu.py")"
+  else
+    H3_GPU_PROFILE="${H3_GPU_PROFILE,,}"
+  fi
+else
+  H3_GPU_PROFILE="default"
 fi
 export H3_GPU_PROFILE
 
@@ -110,6 +115,7 @@ COMFY_PID=""
 GRADIO_PID=""
 PREPARE_PIDS=()
 STATS_PID=""
+APT_UPDATED=0
 
 log() {
   printf '[h3-run] %s\n' "$*"
@@ -136,7 +142,10 @@ ensure_ffmpeg() {
   fi
 
   log "FFmpeg is missing; installing the ffmpeg system package"
-  "${apt_command[@]}" update
+  if (( ! APT_UPDATED )); then
+    "${apt_command[@]}" update
+    APT_UPDATED=1
+  fi
   "${apt_command[@]}" install -y ffmpeg
 
   command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg installation did not provide ffmpeg"
@@ -191,7 +200,15 @@ PY
     packages+=(gcc)
   fi
   log "Triton build prerequisites missing (${packages[*]}); installing via apt-get"
-  if ! "${apt_command[@]}" update || ! "${apt_command[@]}" install -y "${packages[@]}"; then
+  local apt_ok=1
+  if (( ! APT_UPDATED )); then
+    if "${apt_command[@]}" update; then
+      APT_UPDATED=1
+    else
+      apt_ok=0
+    fi
+  fi
+  if (( ! apt_ok )) || ! "${apt_command[@]}" install -y "${packages[@]}"; then
     if (( need_headers )) && [[ "$dev_pkg" != "python3-dev" ]]; then
       log "Retrying Python header installation with python3-dev"
       packages=(python3-dev)
@@ -278,61 +295,29 @@ report_sglang_sleep() {
 environment_is_current() {
   [[ -d "$COMFY_DIR/.git" ]] || return 1
 
-  local installed_ref expected_ref installed_kitchen installed_wsproto
-  local expected_kitchen expected_frontend expected_wsproto
+  local installed_ref
   installed_ref="$(git -C "$COMFY_DIR" rev-parse HEAD 2>/dev/null)" || return 1
-  read -r expected_ref expected_kitchen expected_frontend expected_wsproto < <(
-    "$PYTHON_BIN" - "$SCRIPT_DIR" <<'PY'
+  "$PYTHON_BIN" - "$SCRIPT_DIR" "$installed_ref" <<'PY' >/dev/null || return 1
 import sys
+from importlib.metadata import PackageNotFoundError, version
 
 sys.path.insert(0, sys.argv[1])
+installed_ref = sys.argv[2]
 from h3_requirements import (
-    COMFY_FRONTEND_VERSION,
     COMFY_KITCHEN_VERSION,
     COMFY_REF,
+    GRADIO_VERSION,
     WSPROTO_VERSION,
+    comfy_frontend_package_is_ready,
 )
 
-print(
-    COMFY_REF,
-    COMFY_KITCHEN_VERSION,
-    COMFY_FRONTEND_VERSION,
-    WSPROTO_VERSION,
-)
-PY
-  ) || return 1
-  installed_kitchen="$(
-    "$PYTHON_BIN" - <<'PY'
-from importlib.metadata import PackageNotFoundError, version
-
-try:
-    print(version("comfy-kitchen"))
-except PackageNotFoundError:
+if installed_ref != COMFY_REF:
     raise SystemExit(1)
-PY
-  )" || return 1
-  installed_wsproto="$(
-    "$PYTHON_BIN" - <<'PY'
-from importlib.metadata import PackageNotFoundError, version
-
 try:
-    print(version("wsproto"))
-except PackageNotFoundError:
-    raise SystemExit(1)
-PY
-  )" || return 1
-
-  [[ "$installed_ref" == "$expected_ref" ]] || return 1
-  [[ "$installed_kitchen" == "$expected_kitchen" ]] || return 1
-  [[ "$installed_wsproto" == "$expected_wsproto" ]] || return 1
-  "$PYTHON_BIN" - "$SCRIPT_DIR" <<'PY' >/dev/null || return 1
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from importlib.metadata import PackageNotFoundError, version
-from h3_requirements import GRADIO_VERSION, comfy_frontend_package_is_ready
-
-try:
+    if version("comfy-kitchen") != COMFY_KITCHEN_VERSION:
+        raise SystemExit(1)
+    if version("wsproto") != WSPROTO_VERSION:
+        raise SystemExit(1)
     if version("gradio") != GRADIO_VERSION:
         raise SystemExit(1)
 except PackageNotFoundError:
@@ -650,10 +635,17 @@ free_port "$GRADIO_SERVER_PORT"
 
 log "Setup finished after ${SECONDS}s; starting ComfyUI at $COMFY_URL"
 log "Memory profile: $COMFYUI_MEMORY_MODE"
-export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$INSTALL_DIR/.cache/triton}"
-export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$INSTALL_DIR/.cache/torchinductor}"
+if [[ "$H3_GPU_PROFILE" != default ]]; then
+  H3_CACHE_BASE="$INSTALL_DIR/.cache/$H3_GPU_PROFILE"
+else
+  H3_CACHE_BASE="$INSTALL_DIR/.cache"
+fi
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$H3_CACHE_BASE/triton}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$H3_CACHE_BASE/torchinductor}"
+export CUDA_CACHE_PATH="${CUDA_CACHE_PATH:-$H3_CACHE_BASE/cuda}"
+export CUDA_CACHE_MAXSIZE="${CUDA_CACHE_MAXSIZE:-2147483648}"
 export TRITON_DEFAULT_FP_FUSION="${TRITON_DEFAULT_FP_FUSION:-1}"
-mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$CUDA_CACHE_PATH"
 (
   cd "$COMFY_DIR"
   # ComfyUI-H3-FaceRefine's face picker routes read any path a request names. Prism never

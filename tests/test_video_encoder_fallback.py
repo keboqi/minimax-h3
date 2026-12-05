@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from h3_app.errors import H3Error
-from h3_app.media_tools import has_encoder, probe_video_metadata
+from h3_app.media_tools import clear_encoder_cache, has_encoder, libx264_preset, probe_video_metadata
 from h3_app.remake.media import extract_frame as remake_extract_frame
 from h3_app.storyboard.clip import probe as storyboard_clip_probe
 
@@ -97,27 +97,58 @@ class EncoderSelectionTests(unittest.TestCase):
 
     def test_ffmpeg_probe_requires_successful_encode(self):
         for returncode in (0, 1):
-            with self.subTest(returncode=returncode), patch(
+            clear_encoder_cache()
+            with self.subTest(returncode=returncode), patch.dict(os.environ, {}, clear=False), patch(
                 "h3_app.media_tools.run_media_process",
                 return_value=subprocess.CompletedProcess([], returncode, "h264_nvenc", "unsupported device"),
             ) as run:
+                os.environ.pop("H3_GPU_PROFILE", None)
                 self.assertEqual(has_encoder("h264_nvenc"), returncode == 0)
+                # Second call reuses the cached probe result without spawning ffmpeg again.
+                self.assertEqual(has_encoder("h264_nvenc"), returncode == 0)
+                run.assert_called_once()
                 command = run.call_args.args[0]
                 self.assertIn("lavfi", command)
                 self.assertEqual(command[command.index("-c:v") + 1], "h264_nvenc")
                 self.assertEqual(run.call_args.kwargs["timeout"], 15)
 
+    def test_ffmpeg_nvenc_probe_skipped_on_datacenter_profiles_and_preset_defaults_fast(self):
+        for profile in ("h100", "h200", "b200", "b300"):
+            clear_encoder_cache()
+            with patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), patch(
+                "h3_app.media_tools.run_media_process"
+            ) as run:
+                self.assertFalse(has_encoder("h264_nvenc"))
+                run.assert_not_called()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("H3_LIBX264_PRESET", None)
+            self.assertEqual(libx264_preset(), "fast")
+        with patch.dict(os.environ, {"H3_LIBX264_PRESET": "veryfast"}, clear=False):
+            self.assertEqual(libx264_preset(), "veryfast")
+
     def test_encoder_probe_timeout_falls_back_but_cancellation_propagates(self):
-        with patch("h3_app.media_tools.run_media_process", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)):
+        clear_encoder_cache()
+        with patch.dict(os.environ, {}, clear=False), patch(
+            "h3_app.media_tools.run_media_process", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)
+        ):
+            os.environ.pop("H3_GPU_PROFILE", None)
             self.assertFalse(has_encoder("h264_nvenc"))
-        with patch("h3_app.media_tools.run_media_process", side_effect=RuntimeError("cancelled")):
+        clear_encoder_cache()
+        with patch.dict(os.environ, {}, clear=False), patch(
+            "h3_app.media_tools.run_media_process", side_effect=RuntimeError("cancelled")
+        ):
+            os.environ.pop("H3_GPU_PROFILE", None)
             with self.assertRaisesRegex(RuntimeError, "cancelled"):
                 has_encoder("h264_nvenc")
 
     def test_missing_ffmpeg_or_ffprobe_raises_h3_error_and_encoder_probe_falls_back(self):
+        clear_encoder_cache()
         missing_ffmpeg = FileNotFoundError(2, "No such file or directory", "ffmpeg")
         missing_ffprobe = FileNotFoundError(2, "No such file or directory", "ffprobe")
-        with patch("h3_app.media_tools.run_media_process", side_effect=missing_ffmpeg):
+        with patch.dict(os.environ, {}, clear=False), patch(
+            "h3_app.media_tools.run_media_process", side_effect=missing_ffmpeg
+        ):
+            os.environ.pop("H3_GPU_PROFILE", None)
             self.assertFalse(has_encoder("h264_nvenc"))
         with patch("h3_app.media_tools.run_media_process", side_effect=missing_ffprobe):
             with self.assertRaisesRegex(H3Error, "FFprobe"):

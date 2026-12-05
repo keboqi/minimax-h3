@@ -194,6 +194,24 @@ def trt_vae_decoder_paths(
     return onnx_path, engine_path, vae_dir / TRT_VAE_ENGINE_MARKER
 
 
+def _ensure_tensorrt_runtime() -> None:
+    """Install the CUDA 13 TensorRT builder lazily when a datacenter setup deferred it."""
+    import shutil
+    import subprocess
+    from h3_requirements import TENSORRT_PACKAGE
+
+    uv = shutil.which("uv")
+    command = (
+        [uv, "pip", "install", "--python", sys.executable, "--upgrade", TENSORRT_PACKAGE]
+        if uv
+        else [sys.executable, "-m", "pip", "install", "--upgrade", TENSORRT_PACKAGE]
+    )
+    result = subprocess.run(command, text=True, capture_output=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-400:]
+        raise H3Error(f"Could not install TensorRT ({TENSORRT_PACKAGE}) on demand: {detail}")
+
+
 def _load_trt_vae_compiler(node_path: Path, *, runtime: RuntimeConfig) -> Any:
     """Import the installed compiler afresh so setup patches take effect."""
     import importlib.util
@@ -594,6 +612,10 @@ def _build_trt_video_vae_engine(
             )
 
         module = _load_trt_vae_compiler(node_path, runtime=runtime)
+        if not module.HAS_TRT:
+            progress(0.05, desc="Installing TensorRT CUDA 13 runtime")
+            _ensure_tensorrt_runtime()
+            module = _load_trt_vae_compiler(node_path, runtime=runtime)
         if not module.HAS_TRT:
             raise H3Error(
                 "TensorRT is not installed. Re-run setup_h3.py to install the "

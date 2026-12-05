@@ -14,6 +14,7 @@ inside functions.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import traceback
@@ -123,13 +124,32 @@ class Worker:
         torch = self.torch()
         return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
+    _DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
+
     def flash_attention(self) -> bool:
         if self._flash is None:
+            profile = os.environ.get("H3_GPU_PROFILE", "").strip().lower()
+            if profile in self._DATACENTER_PROFILES:
+                # Hopper/Blackwell datacenter GPUs use PyTorch SDPA (cuDNN fused attention),
+                # which is faster and avoids FA2 2.8.3 kernel mismatches on SM100/SM103.
+                print(
+                    f"[audio-tools] {profile.upper()}: using PyTorch SDPA (cuDNN) instead of FlashAttention 2",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self._flash = False
+                return self._flash
             try:
                 import flash_attn  # noqa: F401  (loads the CUDA extension)
 
+                if hasattr(flash_attn, "flash_attn_func"):
+                    torch = self.torch()
+                    if hasattr(torch, "empty") and hasattr(torch, "device"):
+                        with torch.inference_mode():
+                            q = torch.empty((1, 16, 4, 64), device=torch.device("cuda:0"), dtype=self.dtype())
+                            flash_attn.flash_attn_func(q, q, q)
                 self._flash = True
-            except Exception as exc:  # a broken wheel must not block generation
+            except Exception as exc:  # a broken wheel or unsupported SM must not block generation
                 print(f"[audio-tools] FlashAttention unavailable, using SDPA: {exc}", file=sys.stderr, flush=True)
                 self._flash = False
         return self._flash
