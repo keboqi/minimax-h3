@@ -386,7 +386,7 @@ def install_dubbing_page(
             raise H3Error(problem)
         board = value(answer[board_index])
         focus = board.get("focus") if isinstance(board, dict) else None
-        return session_answer(request, session_id, focus=focus, status=status)
+        return session_answer(request, session_id, include_player=False, focus=focus, status=status)
 
     @app.patch(f"{API}/line", include_in_schema=False)
     @guarded
@@ -502,7 +502,7 @@ def install_dubbing_page(
         if problem:
             raise H3Error(problem)
         unfinished = [row for row in rows if row and row[0] is None and segment_tools.row_segment(row) is None]
-        return session_answer(request, session_id, status=_plain(status), unfinished=unfinished)
+        return session_answer(request, session_id, include_player=False, status=_plain(status), unfinished=unfinished)
 
     @app.post(f"{API}/speaker", include_in_schema=False)
     @guarded

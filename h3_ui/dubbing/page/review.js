@@ -422,7 +422,7 @@ function inspector(app) {
       </div>
       ${isVideo && app.videoOpen ? `
         <div class="review-video-box" style="border:0;border-radius:0;border-bottom:1px solid var(--line-soft)">
-          <video data-review-video preload="metadata" playsinline muted src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></video>
+          <div class="review-video-slot" data-review-video-slot data-src="${esc(videoSrc)}" data-start="${line.s}" data-end="${line.e}"></div>
           <div class="review-video-bar">
             <span class="mono small muted">${clock(line.s)} – ${clock(line.e)}</span>
             <span class="spacer"></span>
@@ -570,6 +570,9 @@ function keyOf(line, index) {
 let saveQueue = Promise.resolve();
 let editVersion = 0;
 let dirtyInputEl = null;
+let pointerDownOnScreen = false;
+let deferredSaveRender = false;
+let mountedReviewVideo = {src: "", node: null, start: 0, end: 0};
 let lastPickedIndex = null;
 let lastSplitSelection = {field: null, pos: null};
 const undoStack = [];
@@ -625,7 +628,7 @@ function enqueueSave(save) {
   return saveQueue;
 }
 
-async function flushPendingReviewEdits(app) {
+function queueDirtyReviewEdit(app) {
   if (dirtyInputEl && dirtyInputEl.isConnected) {
     const el = dirtyInputEl;
     dirtyInputEl = null;
@@ -635,7 +638,29 @@ async function flushPendingReviewEdits(app) {
       saveTable(app);
     }
   }
+}
+
+async function flushPendingReviewEdits(app) {
+  queueDirtyReviewEdit(app);
   await saveQueue;
+}
+
+function applyOptimisticLineFields(line, fields) {
+  if (!line || !fields) return;
+  if ("original" in fields) line.source = String(fields.original ?? "").trim();
+  if ("translation" in fields) {
+    const next = String(fields.translation ?? "").trim();
+    const changed = next !== line.translation;
+    line.translation = next;
+    if (changed && !("drama3_text" in fields) && !("breeze_text" in fields) && !("breeze_instructions" in fields)) {
+      line.drama3_text = "";
+      line.breeze_text = "";
+      line.breeze_instructions = "";
+    }
+  }
+  if ("drama3_text" in fields) line.drama3_text = String(fields.drama3_text ?? "").trim();
+  if ("breeze_text" in fields) line.breeze_text = String(fields.breeze_text ?? "").trim();
+  if ("breeze_instructions" in fields) line.breeze_instructions = String(fields.breeze_instructions ?? "").trim();
 }
 
 function saveLine(app, fields) {
@@ -643,8 +668,11 @@ function saveLine(app, fields) {
   if (!box) return;
   const index = Number(box.dataset.inspector);
   const session = app.session.id;
-  const initial = {line: app.session.board.lines[index], index};
+  const currentLine = app.session.board.lines[index];
+  if (!currentLine) return;
+  const initial = {line: {...currentLine}, index};
   pushUndo(app);
+  applyOptimisticLineFields(currentLine, fields);
   dirtyInputEl = null;
   enqueueSave(async (canRedraw) => {
     // A preceding save can change the source, speaker or position used to identify this line.
@@ -655,14 +683,19 @@ function saveLine(app, fields) {
       original: line.source, translation: line.translation, dub: line.dub, ...fields});
     savedInspectorLines.set(box, {index: data.focus, line: data.session.board.lines[data.focus]});
     if (app.sessionId !== session) return;
-    app.setSession(data.session, {focus: box.isConnected ? data.focus : undefined});
+    const stillOnEditedLine = box.isConnected && app.focus === index;
+    app.setSession(data.session, {focus: stillOnEditedLine ? data.focus : app.focus});
     if (!canRedraw()) return;
+    if (pointerDownOnScreen || (dirtyInputEl && dirtyInputEl.isConnected)) {
+      deferredSaveRender = true;
+      return;
+    }
     const next = document.activeElement?.dataset?.lineField;
     const caret = document.activeElement?.selectionStart;
     app.render();
     const field = next && document.querySelector(`[data-line-field="${next}"]`);
     if (field) {
-      field.focus();
+      field.focus({preventScroll: true});
       if (typeof caret === "number") field.setSelectionRange(caret, caret);
     }
   });
@@ -817,10 +850,35 @@ function mountReviewEnhancements(app) {
       },
     });
   }
-  const vid = document.querySelector("[data-review-video]");
-  if (vid) {
-    const startSec = Number(vid.dataset.start) || 0;
-    const endSec = Number(vid.dataset.end) || 0;
+  const videoSlot = document.querySelector("[data-review-video-slot]");
+  if (videoSlot) {
+    const src = videoSlot.dataset.src || "";
+    const startSec = Number(videoSlot.dataset.start) || 0;
+    const endSec = Number(videoSlot.dataset.end) || 0;
+    if (mountedReviewVideo.src !== src || !mountedReviewVideo.node) {
+      if (mountedReviewVideo.node) {
+        try { mountedReviewVideo.node.pause(); } catch (_) { /* ignore */ }
+      }
+      const vid = document.createElement("video");
+      vid.setAttribute("data-review-video", "");
+      vid.preload = "metadata";
+      vid.playsInline = true;
+      vid.muted = true;
+      vid.src = src;
+      vid.addEventListener("timeupdate", () => {
+        if (!vid.paused && mountedReviewVideo.end > mountedReviewVideo.start && vid.currentTime >= mountedReviewVideo.end) {
+          vid.pause();
+        }
+      });
+      mountedReviewVideo = {src, node: vid, start: startSec, end: endSec};
+    } else {
+      mountedReviewVideo.start = startSec;
+      mountedReviewVideo.end = endSec;
+    }
+    const vid = mountedReviewVideo.node;
+    vid.dataset.start = String(startSec);
+    vid.dataset.end = String(endSec);
+    videoSlot.replaceChildren(vid);
     const seek = () => {
       if (Math.abs(vid.currentTime - startSec) > 0.15) {
         try { vid.currentTime = startSec; } catch (_) { /* ignore */ }
@@ -828,9 +886,8 @@ function mountReviewEnhancements(app) {
     };
     if (vid.readyState >= 1) seek();
     else vid.addEventListener("loadedmetadata", seek, {once: true});
-    vid.addEventListener("timeupdate", () => {
-      if (!vid.paused && endSec > startSec && vid.currentTime >= endSec) vid.pause();
-    });
+  } else if (mountedReviewVideo.node) {
+    try { mountedReviewVideo.node.pause(); } catch (_) { /* ignore */ }
   }
   if (app.autoPlayPreview) {
     app.autoPlayPreview = false;
@@ -850,8 +907,29 @@ export function bindReview(app) {
     redoStack.length = 0;
     dirtyInputEl = null;
     lastPickedIndex = null;
+    if (mountedReviewVideo.node) {
+      try { mountedReviewVideo.node.pause(); } catch (_) { /* ignore */ }
+    }
+    mountedReviewVideo = {src: "", node: null, start: 0, end: 0};
   };
   const screen = document.getElementById("screen");
+  screen.addEventListener("pointerdown", () => {
+    if (app.screen === "review") pointerDownOnScreen = true;
+  });
+  const releasePointer = () => {
+    if (!pointerDownOnScreen) return;
+    pointerDownOnScreen = false;
+    if (deferredSaveRender && app.screen === "review" && !(dirtyInputEl && dirtyInputEl.isConnected)) {
+      deferredSaveRender = false;
+      setTimeout(() => {
+        if (app.screen === "review" && !pointerDownOnScreen && !(dirtyInputEl && dirtyInputEl.isConnected)) {
+          app.render();
+        }
+      }, 0);
+    }
+  };
+  window.addEventListener("pointerup", releasePointer);
+  window.addEventListener("pointercancel", releasePointer);
   screen.addEventListener("focusin", (event) => {
     if (app.screen !== "review") return;
     const field = event.target.dataset?.lineField;
@@ -884,7 +962,8 @@ export function bindReview(app) {
     const action = target.dataset.action;
     const index = Number(target.dataset.line);
     if (action === "focus") {
-      await flushPendingReviewEdits(app);
+      queueDirtyReviewEdit(app);
+      deferredSaveRender = false;
       app.focus = index;
       const fromTimeline = target.classList.contains("block");
       if (fromTimeline && !visible(app, app.session.board.lines[index], index)) app.filter = "all";
@@ -900,7 +979,8 @@ export function bindReview(app) {
       app.timelineCollapsed = !app.timelineCollapsed;
       app.render();
     } else if (action === "inspector-tab") {
-      await flushPendingReviewEdits(app);
+      queueDirtyReviewEdit(app);
+      deferredSaveRender = false;
       app.inspectorTab = target.dataset.tab === "enhance" ? "enhance" : "edit";
       app.render();
     } else if (action === "toggle-video") {
@@ -999,7 +1079,8 @@ export function bindReview(app) {
     } else if (action === "dub") {
       edit(app, "line/dub", {line: index, dub: target.getAttribute("aria-checked") !== "true"});
     } else if (action === "step") {
-      await flushPendingReviewEdits(app);
+      queueDirtyReviewEdit(app);
+      deferredSaveRender = false;
       stepVisibleFocus(app, Number(target.dataset.step));
     } else if (action === "revert") {
       saveLine(app, {translation: app.session.board.lines[app.focus].source});
@@ -1119,7 +1200,8 @@ export function bindReview(app) {
     if (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const activeField = event.target.dataset?.lineField;
-      await flushPendingReviewEdits(app);
+      queueDirtyReviewEdit(app);
+      deferredSaveRender = false;
       stepVisibleFocus(app, event.key === "ArrowDown" ? 1 : -1);
       if (activeField) document.querySelector(`[data-line-field="${activeField}"]`)?.focus();
       return;
@@ -1138,7 +1220,7 @@ export function bindReview(app) {
     if (isMod && event.key === "Enter" && field) {
       event.preventDefault();
       saveLine(app, {[field]: event.target.value});
-      await saveQueue;
+      deferredSaveRender = false;
       stepVisibleFocus(app, 1);
       (document.querySelector(`[data-line-field="${field}"]`)
         || document.querySelector('[data-line-field="translation"]'))?.focus();
