@@ -900,7 +900,7 @@ class DubbingHandlers:
 
     def _dub_request(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume=100,
                      background_volume=100, keep_original=True, regenerate="", word_timing=True, tts_engine="drama3",
-                     fallback_failed_takes=False):
+                     fallback_failed_takes=False, fill_empty_with_original=False):
         session = sessions.load(self._runtime(), session_id)
         fresh = tuple(segment_tools.parse_line_numbers(regenerate, len(session.segments)))
         return pipeline.DubRequest(
@@ -908,7 +908,8 @@ class DubbingHandlers:
             max_speed=float(max_speed), speech_volume=float(speech_volume),
             background_volume=float(background_volume), keep_original_track=bool(keep_original),
             regenerate=fresh, word_timing=bool(word_timing), tts_engine=str(tts_engine or "drama3"),
-            fallback_failed_takes=bool(fallback_failed_takes))
+            fallback_failed_takes=bool(fallback_failed_takes),
+            fill_empty_with_original=bool(fill_empty_with_original))
 
     def _preview(self, session_id, line_numbers, voice_mode, preset, timing, max_speed, parallel, *, fresh: bool,
                  tts_engine="drama3"):
@@ -961,7 +962,8 @@ class DubbingHandlers:
                                  fresh=True, tts_engine=tts_engine)
 
     def generate_dub(self, session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume, background_volume,
-                     keep_original, regenerate, word_timing=True, tts_engine="drama3", fallback_failed_takes=False):
+                     keep_original, regenerate, word_timing=True, tts_engine="drama3", fallback_failed_takes=False,
+                     fill_empty_with_original=False):
         """Outputs: player, files, status, and a frozen export source for this result."""
         yield (gr.update(value="", visible=False), gr.update(value=None, visible=False), None, None,
                "Generating dub…", None,
@@ -969,7 +971,8 @@ class DubbingHandlers:
         try:
             request = self._dub_request(session_id, voice_mode, preset, timing, max_speed, parallel, speech_volume,
                                    background_volume, keep_original, regenerate, word_timing, tts_engine=tts_engine,
-                                   fallback_failed_takes=fallback_failed_takes)
+                                   fallback_failed_takes=fallback_failed_takes,
+                                   fill_empty_with_original=fill_empty_with_original)
             for update in self._gpu(lambda **kw: pipeline.dub(request, **kw)):
                 if isinstance(update, pipeline.Dub):
                     video = str(update.video) if update.video else None
@@ -993,6 +996,17 @@ class DubbingHandlers:
         try:
             for update in self._gpu(lambda **kw: pipeline.align_dub_words(session_id, **kw)):
                 if isinstance(update, pipeline.WordAlignment):
+                    yield panel_update(dub_html(update.player, scope="dub")), update.message
+                else:
+                    yield gr.skip(), update
+        except Exception as exc:
+            yield gr.skip(), self._failed(exc)
+
+    def remix_gaps(self, session_id, fill_empty_with_original):
+        """Toggle filling empty gaps with original vocals on CPU (works in both Studio and Workshop)."""
+        try:
+            for update in pipeline.remix_dub_gaps(session_id, bool(fill_empty_with_original), runtime=self._runtime()):
+                if isinstance(update, pipeline.Dub):
                     yield panel_update(dub_html(update.player, scope="dub")), update.message
                 else:
                     yield gr.skip(), update

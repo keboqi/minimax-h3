@@ -27,6 +27,7 @@ from .page_payloads import (
     EXPORT,
     FAMILIES,
     LINES,
+    REMIX,
     SOURCE_KEY,
     STUDIO_ONLY,
     WORDS,
@@ -228,9 +229,11 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         inputs = [session_id, *dub_settings(body), float(body.get("speech_volume", 100)),
                   float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
-        if body.get("tts_engine") or body.get("fallback_failed_takes"):
+        if body.get("tts_engine") or body.get("fallback_failed_takes") or body.get("fill_empty_with_original"):
             inputs.append(str(body.get("tts_engine") or "drama3"))
-        if body.get("fallback_failed_takes"):
+        if body.get("fallback_failed_takes") or body.get("fill_empty_with_original"):
+            inputs.append(bool(body.get("fallback_failed_takes", False)))
+        if body.get("fill_empty_with_original"):
             inputs.append(True)
         return inputs
 
@@ -254,6 +257,15 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
         load(session_id)
         return start(request, WORDS, session_id, "words", handlers.align_words, [session_id], reader(1),
                      session_id=session_id)
+
+    @app.post(f"{API}/remix-gaps", include_in_schema=False)
+    @guarded
+    def remix_gaps(request: Request, body: dict = Body(...)):
+        session_id = str(body.get("session") or "")
+        load(session_id)
+        enabled = bool(body.get("fill_empty_with_original", False))
+        return start(request, REMIX, session_id, "remix", handlers.remix_gaps, [session_id, enabled],
+                     reader(1), job=False, session_id=session_id)
 
 
     ctx.start = start

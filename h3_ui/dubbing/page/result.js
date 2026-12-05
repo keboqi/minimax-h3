@@ -9,7 +9,11 @@ let bindPlayers = null;
 const playerRequests = new WeakMap();
 function chips(result) {
   const s = result.settings || {};
-  const list = [s.timing, s.preset, s.voice_mode, s.word_timing ? "Word timing" : null].filter(Boolean);
+  const list = [
+    s.timing, s.preset, s.voice_mode,
+    s.word_timing ? "Word timing" : null,
+    result.fill_empty_with_original ? "Original gaps kept" : null,
+  ].filter(Boolean);
   return list.map((item) => `<span class="chip chip-quiet">${esc(item)}</span>`).join("");
 }
 
@@ -42,6 +46,13 @@ function controls(app, result) {
       <div class="control"><span class="field-label">Music</span>${result.separated
         ? `<div class="seg" role="group" aria-label="Background music">${button("music", "on", "On")}${button("music", "off", "Off")}</div>`
         : '<span class="muted small">Part of the mix (needs vocal separation)</span>'}</div>
+      ${result.can_fill_gaps ? `
+        <div class="control"><span class="field-label">Original gaps</span><div class="seg" role="group" aria-label="Fill empty gaps with original vocals">
+          <button type="button" data-action="fill-gaps" data-value="off" data-busy="remix" aria-pressed="${!result.fill_empty_with_original}"
+            title="Keep empty gaps between lines silent on the vocal track">Off</button>
+          <button type="button" data-action="fill-gaps" data-value="on" data-busy="remix" aria-pressed="${!!result.fill_empty_with_original}"
+            title="Fill empty gaps between lines with original vocals (laughs, sighs, reactions) on CPU">On</button>
+        </div></div>` : ""}
       <div class="control"><span class="field-label">Subtitles</span><div class="seg" role="group" aria-label="Subtitles">
         ${button("subtitles", "translation", same ? "New text" : esc(app.session.target_language || "Translation"))}
         ${button("subtitles", "source", same ? "What was said" : esc(app.session.spoken || "Original"))}
@@ -220,6 +231,7 @@ export function renderResult(app) {
         </div>` : ""}
       <section class="card result-player" aria-label="Player">
         ${standaloneLipSyncUrl(result) ? "" : controls(app, result)}
+        <div class="run-status" data-run="remix" style="margin:8px 16px" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
         <div class="player-slot" id="player-slot"></div>
       </section>
       <div class="output-primary-grid">
@@ -384,6 +396,7 @@ export function bindResult(app) {
         background_volume: s.background_volume, keep_original: s.keep_original,
         regenerate: failedNums, word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
         fallback_failed_takes: true,
+        fill_empty_with_original: !!s.fill_empty_with_original,
       });
     } else if (action === "retry-failed") {
       app.filter = "failed";
@@ -394,6 +407,11 @@ export function bindResult(app) {
       session: session.id, subtitles: exportChoice(app), picture: playerVideo(app),
     });
     else if (action === "align") app.startRun("align", {session: session.id});
+    else if (action === "fill-gaps") {
+      const enabled = target.dataset.value === "on";
+      if (Boolean(session.result?.fill_empty_with_original) === enabled) return;
+      app.startRun("remix-gaps", {session: session.id, fill_empty_with_original: enabled});
+    }
     else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: target.dataset.kind, session: session.id})).message);

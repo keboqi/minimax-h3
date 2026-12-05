@@ -266,6 +266,47 @@ def kept_original(lines: list[dict], voiced: set[int]) -> list[tuple[float, floa
     return [(start, end, speakers) for start, end, speakers in merged]
 
 
+def empty_vocal_intervals(
+    lines: list[dict],
+    spoken: dict[int, tuple[float, float]],
+    duration: float,
+    *,
+    min_gap: float = 0.04,
+) -> list[tuple[float, float]]:
+    """Empty stretches in ``[0, duration]`` outside every line's original span and every voiced take's
+    placed span, so non-speech original vocals (laughs, sighs, reactions) can fill silent gaps without
+    overlapping dubbed speech or doubling kept-original lines."""
+    if duration <= 0:
+        return []
+    occupied: list[tuple[float, float]] = []
+    for line in lines:
+        start = max(0.0, float(line["start"]))
+        end = min(duration, float(line["end"]))
+        if end > start:
+            occupied.append((start, end))
+    for start_raw, end_raw in spoken.values():
+        start = max(0.0, float(start_raw))
+        end = min(duration, float(end_raw))
+        if end > start:
+            occupied.append((start, end))
+    occupied.sort()
+    merged: list[list[float]] = []
+    for start, end in occupied:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for start, end in merged:
+        if start - cursor >= min_gap:
+            gaps.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor >= min_gap:
+        gaps.append((cursor, duration))
+    return gaps
+
+
 def subtitle_lines(lines: list[dict], spoken: dict[int, tuple[float, float]]) -> list[dict]:
     """Translated subtitles timed to the dub: each starts with its dubbed line and stays up while
     it is still being spoken, but never past the start of the next line after it, except the last.

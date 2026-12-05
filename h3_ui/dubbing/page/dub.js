@@ -144,6 +144,8 @@ function settings(app) {
             <span>Word-by-word subtitles <span class="muted small">· to add it to a finished dub, turn it on and dub again</span></span></label>
           <label class="check"><input type="checkbox" data-setting="fallback_failed_takes" ${s.fallback_failed_takes ? "checked" : ""}>
             <span>Keep original voice if a take fails <span class="muted small">· finishes the dub as Incomplete instead of stopping</span></span></label>
+          <label class="check"><input type="checkbox" data-setting="fill_empty_with_original" ${s.fill_empty_with_original ? "checked" : ""}>
+            <span>Fill empty gaps with original vocals <span class="muted small">· keeps laughs, sighs, and non-speech sounds between lines (can be toggled anytime on Result)</span></span></label>
         </div>
       </div>
       <details class="sec">
@@ -187,7 +189,7 @@ function readiness(app) {
         <div class="recap small">
           <span><strong>${esc(s.voice_mode)}</strong> · ${esc(s.preset)} delivery</span>
           <span>${esc(timing?.label || "")}${timing?.key !== matchKey(app) ? ` · up to ${Number(s.max_speed).toFixed(2)}×` : ""} · mix ${s.speech_volume}% / ${s.background_volume}%</span>
-          <span>${s.keep_original ? "Original audio kept as a second track" : "No original track"} · word subtitles ${s.word_timing ? "on" : "off"}</span>
+          <span>${s.keep_original ? "Original audio kept as a second track" : "No original track"} · word subtitles ${s.word_timing ? "on" : "off"}${s.fill_empty_with_original ? " · original gaps kept" : ""}</span>
         </div>
         ${app.boot.gpu ? `
           <div class="run-status" data-run="dub" hidden><span class="spinner" aria-hidden="true"></span><span data-run-status role="status"></span></div>
@@ -287,7 +289,8 @@ export function bindDub(app) {
         max_speed: s.max_speed, parallel: s.parallel, speech_volume: s.speech_volume,
         background_volume: s.background_volume, keep_original: s.keep_original, regenerate: s.regenerate,
         word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
-        fallback_failed_takes: !!s.fallback_failed_takes});
+        fallback_failed_takes: !!s.fallback_failed_takes,
+        fill_empty_with_original: !!s.fill_empty_with_original});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "dub", session: app.session.id})).message);

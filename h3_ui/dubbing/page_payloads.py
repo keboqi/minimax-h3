@@ -41,8 +41,8 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
-                "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand", "shorten_lines", "readings",
-                "drama3_tags", "enhance_target")
+                "fill_empty_with_original", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
+                "shorten_lines", "readings", "drama3_tags", "enhance_target")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
@@ -56,13 +56,14 @@ TIMINGS = (
     (pipeline.TIMING_MATCH, "Match the original", "Starts and ends with each line. Best for lip-sync."),
     (pipeline.TIMING_NATURAL, "Natural pace", "Keeps each take's own pace; long takes may overlap."),
 )
-ANALYZE, LINES, DUB, WORDS, EXPORT, AUTO = "analyze", "lines", "dub", "words", "export", "auto"
+ANALYZE, LINES, DUB, WORDS, EXPORT, AUTO, REMIX = "analyze", "lines", "dub", "words", "export", "auto", "remix"
 LIP_SYNC, LIP_SYNC_DETECT = "lip-sync", "lip-sync-detect"
 FAMILIES = {ANALYZE: FAMILY_ANALYZE, LINES: FAMILY_LINES, DUB: FAMILY_DUB, WORDS: FAMILY_WORDS,
             LIP_SYNC: "dubbing_lip_sync", LIP_SYNC_DETECT: "dubbing_lip_sync_detect"}
 BUSY = {ANALYZE: "An analysis is already running.", LINES: "A line action is already running.",
         DUB: "This session is already dubbing.", WORDS: "Words are already being aligned.",
         EXPORT: "An export is already running.", AUTO: "Auto mode is already running.",
+        REMIX: "This dub is already being remixed.",
         LIP_SYNC: "This project is already running lip sync.",
         LIP_SYNC_DETECT: "Face and speaker detection is already running."}
 # Analysis has no session until it finishes: one runs per browser at a time.
@@ -244,14 +245,31 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
     snapshot = read_snapshot(result.audio or result.video or result.lip_sync) or {}
     settings = snapshot.get("settings") or {}
     latest_file = Path(output) if Path(output).is_file() else result.lip_sync
+    folder = player_folder(output)
+    vocals = session.path("vocals")
+    backing = session.path("backing")
+    separated = getattr(player, "music", None) is not None
+    can_fill_gaps = bool(
+        separated
+        and player is not None
+        and (folder / "alignment.json").is_file()
+        and (folder / "alignment.npz").is_file()
+        and vocals is not None and vocals.is_file()
+        and backing is not None and backing.is_file()
+    )
+    fill_empty = bool(settings.get("fill_empty_with_original", getattr(player, "fill_empty_with_original", False)))
     return {"html": html, "files": files, "label": getattr(player, "target_language", "") or "",
             "when": time.strftime("%b %d, %H:%M", time.localtime(latest_file.stat().st_mtime)) if latest_file else "",
-            "duration": getattr(player, "duration", 0.0), "separated": getattr(player, "music", None) is not None,
+            "duration": getattr(player, "duration", 0.0), "separated": separated,
             "word_timing": bool(getattr(player, "word_timing", False)), "cues": cues, "timed": timed,
             "failed": failed, "export": bool(result.video and result.translated_subtitles),
             "lip_sync": _lip_sync_payload(sid, output, result.video, result.lip_sync),
             "has_video_player": bool(player and player.video),
-            "settings": {key: settings.get(key) for key in ("timing", "preset", "voice_mode", "word_timing")}}
+            "fill_empty_with_original": fill_empty,
+            "can_fill_gaps": can_fill_gaps,
+            "settings": {key: settings.get(key) for key in (
+                "timing", "preset", "voice_mode", "word_timing", "fill_empty_with_original",
+            )}}
 
 
 def plan_steps(handlers: DubbingHandlers, body: dict) -> list[dict]:

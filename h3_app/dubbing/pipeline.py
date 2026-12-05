@@ -54,7 +54,7 @@ from . import (
 )
 from .alignment import open_alignment
 from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav as _write_wav
-from .results import DUB_FAMILY, PLAYER_DIR, Player, load_player, player_folder, prune_players as _prune_players, save_player
+from .results import DUB_FAMILY, PLAYER_DIR, Player, load_player, load_result, player_folder, prune_players as _prune_players, save_player
 from .segments import TARGET_LANGUAGES as TARGET_LANGUAGES
 from .text import (
     DEFAULT_REWRITE_STYLE as DEFAULT_REWRITE_STYLE,
@@ -76,6 +76,7 @@ from .text import (
     dub_label,
     dub_language,
     dub_subtitles,
+    empty_vocal_intervals,
     kept_original,
     length_advice,
     long_lines as long_lines,
@@ -220,6 +221,8 @@ class DubRequest:
     tts_engine: str = "drama3"
     # When True, lines whose takes fail checks keep their original voice instead of aborting the dub.
     fallback_failed_takes: bool = False
+    # When True (and vocals are separated), fill empty gaps between lines with the original vocal stem.
+    fill_empty_with_original: bool = False
 
 
 @dataclass
@@ -1340,6 +1343,44 @@ def preview_line(request: DubRequest, index: int, *, runtime, free_gpu, hf_token
     yield LinePreview(RATE, fitted, " ".join(filter(None, (" · ".join(details) + ".", reference_note))))
 
 
+def _apply_original_vocals(
+    track: np.ndarray,
+    vocals: Path,
+    lines: list[dict],
+    voiced: set[int],
+    spoken: dict[int, tuple[float, float]],
+    source_duration: float,
+    gains: dict[str, float],
+    *,
+    fill_empty_with_original: bool = False,
+) -> None:
+    """Restore original vocals for unvoiced lines and, when requested, empty gaps between lines."""
+    from h3_app.audio.pcm import apply_edge_fade
+
+    # Unticked or untranslated lines keep their original voice, as do lines the TTS engine could
+    # not voice. Apply a 10 ms micro-fade at raw slice boundaries so vocal cuts never click.
+    for first, last, speakers in kept_original(lines, voiced):
+        start = int(round(first * RATE))
+        original = apply_edge_fade(read_slice(vocals, first, last), RATE, 0.010)
+        # Overlapping speakers share these samples: only a single speaker's volume can apply.
+        if len(speakers) == 1 and next(iter(speakers)) in gains:
+            original *= np.float32(gains[next(iter(speakers))])
+        end = min(len(track), start + len(original))
+        track[start:end] += original[: end - start]
+    if fill_empty_with_original:
+        for first, last in empty_vocal_intervals(lines, spoken, source_duration):
+            start = int(round(first * RATE))
+            gap = apply_edge_fade(
+                read_slice(vocals, first, last),
+                RATE,
+                0.010,
+                head=first > 0.0,
+                tail=last < source_duration,
+            )
+            end = min(len(track), start + len(gap))
+            track[start:end] += gap[: end - start]
+
+
 def _speech_track(session: sessions.Session, planned: list[_Line], request: DubRequest,
                   duration: float, clips: dict[int, np.ndarray] | None = None,
                   *, lines: list[dict] | None = None,
@@ -1390,18 +1431,16 @@ def _speech_track(session: sessions.Session, planned: list[_Line], request: DubR
         notes.append(f"the dub runs {(len(track) - source_length) / RATE:.1f}s past the end of the source")
     voiced = set(spoken)
     if session.path("vocals") is not None:
-        from h3_app.audio.pcm import apply_edge_fade
-
-        # Unticked or untranslated lines keep their original voice, as do lines the TTS engine could
-        # not voice. Apply a 10 ms micro-fade at raw slice boundaries so vocal cuts never click.
-        for first, last, speakers in kept_original(lines, voiced):
-            start = int(round(first * RATE))
-            original = apply_edge_fade(read_slice(session.path("vocals"), first, last), RATE, 0.010)
-            # Overlapping speakers share these samples: only a single speaker's volume can apply.
-            if len(speakers) == 1 and next(iter(speakers)) in gains:
-                original *= np.float32(gains[next(iter(speakers))])
-            end = min(len(track), start + len(original))
-            track[start:end] += original[: end - start]
+        _apply_original_vocals(
+            track,
+            session.path("vocals"),
+            lines,
+            voiced,
+            spoken,
+            duration,
+            gains,
+            fill_empty_with_original=bool(request.fill_empty_with_original),
+        )
     return track, notes, spoken
 
 
@@ -1610,7 +1649,8 @@ def _player(session: sessions.Session, speech: Path, folder: Path, *, separated:
             background_gain: float, video: Path | None, mixed: Path, lines: list[dict],
             spoken: dict[int, tuple[float, float]], duration: float, language: str,
             words: dict[int, dict[str, list[dict]]] | None = None,
-            problems: dict[int, str] | None = None) -> Player:
+            problems: dict[int, str] | None = None,
+            fill_empty_with_original: bool = False) -> Player:
     """The dub's voice, the original voice and the background as separate tracks for the result player.
 
     Without separation the background still holds the original voices, so the player
@@ -1659,7 +1699,8 @@ def _player(session: sessions.Session, speech: Path, folder: Path, *, separated:
              "translation_words": (words or {}).get(index, {}).get("translation", [])}
             for index, line in enumerate(lines) if line["source"] or line["translation"]]
     return Player(video, dub_track, original, music, duration, cues, language,
-                  session.data.get("source_language", ""), word_timing=words is not None)
+                  session.data.get("source_language", ""), word_timing=words is not None,
+                  fill_empty_with_original=bool(fill_empty_with_original and separated))
 
 
 def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[str | Dub]:
@@ -1799,6 +1840,7 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         "background_volume": request.background_volume, "lines": len(lines), "dubbed_lines": len(planned),
         "sped_up_lines": sum(line.speed > 1.01 for line in planned), "session": session.id,
         "word_timing": bool(request.word_timing),
+        "fill_empty_with_original": bool(request.fill_empty_with_original and separated),
         "tts_engine": resolved_tts,
         "drama3_backend": backend,
         "drama3_model": model,
@@ -1846,7 +1888,8 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
     player = _player(session, speech, output_dir / PLAYER_DIR / stem, separated=separated, speech_gain=speech_gain,
                      background_gain=background_gain, video=video_out, mixed=audio_out, lines=lines,
                      spoken=spoken, duration=duration + overrun, language=label, words=words,
-                     problems={line.index: line.note for line in kept})
+                     problems={line.index: line.note for line in kept},
+                     fill_empty_with_original=bool(request.fill_empty_with_original and separated))
     # Freeze the exact fitted clips and dialogue for alignment without regenerating
     # voices or applying any edits made after this dub.
     folder = output_dir / PLAYER_DIR / stem
@@ -1977,3 +2020,156 @@ def align_dub_words(session_id: str, *, runtime, free_gpu, hf_token=None) -> Ite
                 "Missing tracks still use plain subtitles. Generating the dub again is not required to apply a successful repair.")
     save_player(player_folder(output), player)
     yield WordAlignment(player, message)
+
+
+def _remux_video_audio(video: Path, mix: Path, *, timeout: float) -> Path:
+    """Replace the primary audio track of a dubbed MP4 on CPU while copying video, extra audio, and subtitles."""
+    return _ffmpeg(
+        [
+            "-i", str(video),
+            "-i", str(mix),
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-map", "0:a:1?",
+            "-map", "0:s?",
+            "-map_metadata:s:a:0", "0:s:a:0",
+            "-c:v", "copy",
+            "-c:a", "copy",
+            "-c:a:0", "aac",
+            "-b:a:0", "192k",
+            "-c:s", "copy",
+            "-disposition:a:0", "default",
+            "-movflags", "+faststart",
+        ],
+        video,
+        timeout=timeout,
+        action="Updating the dubbed video audio",
+    )
+
+
+def _update_snapshot_fill_gaps(path: Path | None, enabled: bool) -> None:
+    if path is None or not path.is_file():
+        return
+    snapshot = read_snapshot(path)
+    if not isinstance(snapshot, dict):
+        return
+    settings = dict(snapshot.get("settings") or {})
+    settings["fill_empty_with_original"] = bool(enabled)
+    write_snapshot(path, {**snapshot, "settings": settings})
+
+
+def remix_dub_gaps(session_id: str, fill_empty_with_original: bool, *, runtime) -> Iterator[str | Dub]:
+    """Toggle filling empty timeline gaps with original vocals on a completed dub, on CPU without GPU."""
+    enabled = bool(fill_empty_with_original)
+    session = sessions.load(runtime, session_id)
+    output = Path(session.data.get("last_output") or "")
+    output_dir = (runtime.outputs_dir / "dubbing").resolve()
+    if output.resolve().parent != output_dir or not output.is_file():
+        raise H3Error("Generate a dub first; its output files must still exist.")
+    result = load_result(output)
+    player = load_player(output)
+    if result is None or player is None:
+        raise H3Error("This dub's result player is missing. Generate the dub again first.")
+    try:
+        with open_alignment(output) as (saved, archive):
+            clips = {int(index): np.asarray(archive[index], dtype=np.float32) for index in archive.files}
+    except (OSError, ValueError, KeyError) as exc:
+        raise H3Error("This dub has no saved line audio to remix. Generate the dub again first.") from exc
+
+    files = saved.get("files") or {}
+    vocals = (session.root / files["vocals"]) if files.get("vocals") else session.path("vocals")
+    backing = (session.root / files["backing"]) if files.get("backing") else session.path("backing")
+    if vocals is None or not vocals.is_file() or backing is None or not backing.is_file():
+        raise H3Error("Separated vocals and background are required to fill empty gaps; "
+                      "this dub already keeps the original audio between lines.")
+
+    snapshot = read_snapshot(result.audio or result.video or result.lip_sync) or {}
+    settings = snapshot.get("settings") or {}
+    speech_gain = max(0.0, float(settings.get("speech_volume", 100.0))) / 100.0
+    background_gain = max(0.0, float(settings.get("background_volume", 100.0))) / 100.0
+    saved_speakers = settings.get("speakers") if isinstance(settings.get("speakers"), dict) else speaker_settings(session)
+    gains = {
+        speaker: float(entry.get("volume", 100.0)) / 100.0
+        for speaker, entry in saved_speakers.items()
+        if isinstance(entry, dict) and float(entry.get("volume", 100.0)) != 100.0
+    }
+
+    lines = saved["lines"]
+    spoken = {int(index): (float(bounds[0]), float(bounds[1])) for index, bounds in saved["spoken"].items()}
+    source_duration = (
+        float(session.data.get("duration") or 0.0)
+        or float(probe_audio_seconds(vocals) or 0.0)
+        or float(player.duration or 0.0)
+    )
+    source_length = int(round(source_duration * RATE))
+    placed = [
+        (index, int(round(spoken[index][0] * RATE)), clips[index])
+        for index in sorted(clips)
+        if index in spoken
+    ]
+
+    yield ("Filling empty timeline gaps with original vocals…" if enabled
+           else "Removing original vocals from empty timeline gaps…")
+    track = np.zeros(max([source_length] + [start + len(fitted) for _, start, fitted in placed]), dtype=np.float32)
+    for _index, start, fitted in placed:
+        track[start:start + len(fitted)] += fitted
+    _apply_original_vocals(
+        track,
+        vocals,
+        lines,
+        set(spoken),
+        spoken,
+        source_duration,
+        gains,
+        fill_empty_with_original=enabled,
+    )
+
+    tag = uuid.uuid4().hex[:8]
+    speech = session.root / f"speech.remix.{tag}.wav"
+    mix = session.root / f"mix.remix.{tag}.wav"
+    timeout = getattr(runtime, "generation_timeout", 3600)
+    folder = player_folder(output)
+    try:
+        _write_wav(track, RATE, speech)
+        del track
+        yield "Remixing the dubbed track on CPU…"
+        graph = (
+            f"[1:a]volume={speech_gain:.3f},aformat=channel_layouts=stereo[sp];"
+            f"[0:a]volume={background_gain:.3f},aformat=channel_layouts=stereo[bg];"
+            "[bg][sp]amix=inputs=2:normalize=0:duration=longest,"
+            "alimiter=limit=0.841:level=0:latency=1[out]"
+        )
+        _ffmpeg(
+            ["-i", str(backing), "-i", str(speech), "-filter_complex", graph, "-map", "[out]",
+             "-ar", str(RATE), "-c:a", "pcm_s16le"],
+            mix,
+            action="Remixing the dub",
+        )
+        _ffmpeg(
+            ["-i", str(speech), "-af", f"volume={speech_gain:.3f}", *PLAYER_MP3],
+            folder / "dub.mp3",
+            action="Updating the result player",
+        )
+        if result.audio is not None and result.audio.is_file():
+            _ffmpeg(["-i", str(mix), *OUTPUT_MP3], result.audio, action="Updating the dubbed audio")
+            _update_snapshot_fill_gaps(result.audio, enabled)
+        if result.video is not None and result.video.is_file():
+            yield "Updating the dubbed video…"
+            _remux_video_audio(result.video, mix, timeout=timeout)
+            _update_snapshot_fill_gaps(result.video, enabled)
+        if result.lip_sync is not None and result.lip_sync.is_file():
+            yield "Updating the lip-sync video…"
+            _remux_video_audio(result.lip_sync, mix, timeout=timeout)
+            _update_snapshot_fill_gaps(result.lip_sync, enabled)
+    finally:
+        for work_file in (speech, mix):
+            work_file.unlink(missing_ok=True)
+
+    player.fill_empty_with_original = enabled
+    save_player(folder, player)
+    message = (
+        "Filled empty gaps with original vocals (remixed on CPU)."
+        if enabled else
+        "Removed original vocals from empty gaps (remixed on CPU)."
+    )
+    yield Dub(session, result.audio or output, result.video, list(result.subtitles), message, player)

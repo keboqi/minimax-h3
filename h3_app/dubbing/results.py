@@ -36,6 +36,7 @@ class Player:
     target_language: str = ""
     source_language: str = ""
     word_timing: bool = False
+    fill_empty_with_original: bool = False
 
 
 TRACKS = ("video", "dub", "original", "music")
