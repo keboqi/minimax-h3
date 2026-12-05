@@ -445,7 +445,8 @@ class StudioPageTests(PageTests):
     def test_overlap_reference_mode_follows_the_session_transcriber(self):
         rows = [{"start": 0, "end": 3, "speaker": "speaker1", "source": "Hello there."}]
         for transcriber, supported in ((pipeline.PIPELINE_NEMOTRON, True), (pipeline.PIPELINE_GEMINI, True),
-                                       (pipeline.PIPELINE_MANUAL, True), (pipeline.PIPELINE_MOSS, False)):
+                                       (pipeline.PIPELINE_MAI, True), (pipeline.PIPELINE_MANUAL, True),
+                                       (pipeline.PIPELINE_MOSS, False)):
             with self.subTest(transcriber=transcriber):
                 created = self.session(rows, pipeline=transcriber, transcript={"segments": rows})
                 saved = self.client.get(f"{API}/session", params={"id": created.id}).json()["session"]

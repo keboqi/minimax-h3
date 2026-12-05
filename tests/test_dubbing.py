@@ -1722,7 +1722,7 @@ class ReviewFixTests(Workspace):
 
     def test_speaker_settings_are_offered_only_for_sessions_with_speakers(self):
         local = self.session_with_vocals([{"start": 0.0, "end": 1.0, "source": "a", "translation": "A"}])
-        with self.assertRaisesRegex(H3Error, "transcribed with MOSS, Nemotron or Gemini"):
+        with self.assertRaisesRegex(H3Error, "transcribed with MOSS, Nemotron, MAI Transcribe 2.5 or Gemini"):
             pipeline.set_speaker(self.runtime, local.id, "speaker1", voice="", volume=50)
         local.data["speaker_settings"] = {"speaker1": {"voice": "", "volume": 50}}
         self.assertEqual(pipeline.speaker_settings(local), {})

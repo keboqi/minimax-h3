@@ -15,7 +15,17 @@ from fastapi.responses import Response
 
 from h3_app.audio.pcm import encode_wav
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS
-from h3_app.dubbing import moss, nemotron, pipeline, projects, review_checks, segments as segment_tools, session as sessions, shares
+from h3_app.dubbing import (
+    mai_transcribe,
+    moss,
+    nemotron,
+    pipeline,
+    projects,
+    review_checks,
+    segments as segment_tools,
+    session as sessions,
+    shares,
+)
 from h3_app.errors import H3Error
 
 from ..job_bindings import owned_generation
@@ -256,6 +266,8 @@ def install_dubbing_page(
                           if (gpu or key in pipeline.CLOUD_PIPELINES)
                           and (key != pipeline.PIPELINE_NEMOTRON or nemotron.supported())],
             "moss_pipeline": pipeline.PIPELINE_MOSS,
+            "mai_pipeline": pipeline.PIPELINE_MAI,
+            "mai_configured": mai_transcribe.available(),
             "moss_backends": [{"key": key, "label": "Python" if key == moss.BACKEND_PYTHON else "SGLang-Omni"}
                               for key in moss.backends()],
             "moss_models": [{"key": key, "label": model.label} for key, model in moss.MODELS.items()],

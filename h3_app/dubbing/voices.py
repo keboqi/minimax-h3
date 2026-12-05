@@ -12,10 +12,11 @@ PIPELINE_LOCAL = "Local: Qwen3-ASR + aligner + Hy-MT"
 PIPELINE_MOSS = "Local: MOSS Transcribe + Diarize + Hy-MT"
 PIPELINE_NEMOTRON = "Local: Nemotron Transcribe + Hy-MT"
 PIPELINE_GEMINI = "Gemini (cloud)"
+PIPELINE_MAI = "MAI Transcribe 2.5 (cloud)"
 PIPELINE_MANUAL = "Chat model (paste its reply)"
-PIPELINES = (PIPELINE_LOCAL, PIPELINE_MOSS, PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MANUAL)
-SPEAKER_PIPELINES = frozenset({PIPELINE_MOSS, PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MANUAL})
-OVERLAP_PIPELINES = frozenset({PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MANUAL})
+PIPELINES = (PIPELINE_LOCAL, PIPELINE_MOSS, PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MAI, PIPELINE_MANUAL)
+SPEAKER_PIPELINES = frozenset({PIPELINE_MOSS, PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MAI, PIPELINE_MANUAL})
+OVERLAP_PIPELINES = frozenset({PIPELINE_NEMOTRON, PIPELINE_GEMINI, PIPELINE_MAI, PIPELINE_MANUAL})
 
 VOICE_LINE = "Each line's own voice"
 VOICE_NEAREST = "Nearest clean voice"
@@ -157,7 +158,7 @@ def nearest_clean(lines: list[dict], index: int, clean: set[int]) -> int | None:
 
 
 def speaker_settings_available(session: sessions.Session) -> bool:
-    """Per-speaker settings need real speakers, which only MOSS, Nemotron and Gemini tell apart."""
+    """Per-speaker settings need real speakers, which MOSS, Nemotron, MAI Transcribe and Gemini tell apart."""
     return session.data.get("pipeline") in SPEAKER_PIPELINES
 
 
@@ -190,8 +191,8 @@ def set_speaker(runtime, session_id: str, speaker: str, *, voice: str, volume: f
 
     session = sessions.load(runtime, session_id)
     if not speaker_settings_available(session):
-        raise H3Error("Per-speaker voices need a session transcribed with MOSS, Nemotron or Gemini, which tell "
-                      "speakers apart.")
+        raise H3Error("Per-speaker voices need a session transcribed with MOSS, Nemotron, MAI Transcribe 2.5 "
+                      "or Gemini, which tell speakers apart.")
     speaker, voice = str(speaker or "").strip(), str(voice or ORIGINAL_VOICE)
     if speaker not in session_speakers(session):
         raise H3Error("Choose one of this session's speakers.")

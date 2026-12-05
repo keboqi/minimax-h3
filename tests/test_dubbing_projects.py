@@ -92,7 +92,10 @@ class DubbingProjectTests(unittest.TestCase):
         workshop = client(cpu.h3_routes)
         boot = workshop.get("/dubbing/api/boot").json()
         self.assertFalse(boot["gpu"])
-        self.assertEqual([p["key"] for p in boot["pipelines"]], [pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MANUAL])
+        self.assertEqual(
+            [p["key"] for p in boot["pipelines"]],
+            [pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MAI, pipeline.PIPELINE_MANUAL],
+        )
         self.assertFalse(any(fn.concurrency_id == "h3-gpu" for fn in cpu.fns.values()))
         uploaded = workshop.post("/dubbing/api/upload", files={"file": ("interview.wav", b"uploaded media")}).json()
         settings = {"target_language": "French", "notes": "Keep names", "max_speed": 1.3, "timing": "Natural pace",

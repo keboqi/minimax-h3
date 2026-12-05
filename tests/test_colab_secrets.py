@@ -21,6 +21,8 @@ class ColabSecretsTests(unittest.TestCase):
         "GPT_IMAGE_API_FAILBACK_URL",
         "GPT_IMAGE_API_KEY",
         "GPT_IMAGE_API_FAILBACK_KEY",
+        "maispeech_api_key",
+        "tailscale_client",
     )
 
     def setUp(self):
@@ -44,12 +46,14 @@ class ColabSecretsTests(unittest.TestCase):
         return output.getvalue()
 
     def test_secrets_are_loaded_without_printing_values(self):
-        values = {name: f"private-value-{index}" for index, name in enumerate(self.names)}
+        all_names = (*self.names, "H3_TAILSCALE_WORKSHOP_TAG")
+        values = {name: f"private-value-{index}" for index, name in enumerate(all_names)}
         self.get.side_effect = lambda name: f"  {values[name]}  "
         with patch.dict(os.environ, {}, clear=True):
             output = self.run_cell()
-            self.assertEqual(dict(os.environ), values)
-        self.assertEqual([call.args[0] for call in self.get.call_args_list], list(self.names))
+            expected = {name.upper(): value for name, value in values.items()} if os.name == "nt" else values
+            self.assertEqual(dict(os.environ), expected)
+        self.assertEqual([call.args[0] for call in self.get.call_args_list], list(all_names))
         for value in values.values():
             self.assertNotIn(value, output)
 
@@ -66,13 +70,14 @@ class ColabSecretsTests(unittest.TestCase):
                 self.assertNotIn("stale-private-value", output)
 
     def test_optional_missing_secrets_do_not_block_available_token(self):
-        self.get.side_effect = ["hf-private-value", None, "", "  ", "", None, "  ", ""]
+        self.get.side_effect = ["hf-private-value", None, "", "  ", "", None, "  ", "", "", ""]
         with patch.dict(os.environ, {}, clear=True):
             output = self.run_cell()
             self.assertEqual(dict(os.environ), {"HF_TOKEN": "hf-private-value"})
         self.assertIn("Hugging Face token configured", output)
         self.assertIn("official OpenAI API is used", output)
         self.assertIn("GPT Image primary endpoint not configured", output)
+        self.assertIn("MAI Speech API key not configured", output)
 
     def test_no_credential_form_fields_or_saved_output(self):
         self.assertNotIn("@param", self.source)

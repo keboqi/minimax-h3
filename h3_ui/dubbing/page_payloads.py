@@ -48,6 +48,7 @@ TRANSCRIPTIONS = (
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
     (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
     (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),
+    (pipeline.PIPELINE_MAI, "MAI Transcribe 2.5", "Azure cloud. Speakers & word timing. Up to 2 hours."),
     (pipeline.PIPELINE_MANUAL, "Gemini by hand", "Paste a chat model's reply. No key."),
 )
 TIMINGS = (

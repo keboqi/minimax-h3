@@ -61,6 +61,7 @@ UNKNOWN_SPEAKER = "?"
 SENTENCE_END = re.compile(r"[.?!。？！…]['\"”’)]*$")
 SPEAKER_TAG = re.compile(r"(\d+)")
 CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯豈-﫿]")
+CJK_PUNCT = "，。？！；：、（）【】《》“”‘’"
 
 
 @dataclass(frozen=True)
@@ -457,10 +458,14 @@ def speaker_of(tag) -> str | None:
 
 
 def join_words(words: list[str]) -> str:
-    """Words as text: spaced, except between CJK characters and before closing punctuation."""
+    """Words as text: spaced, except between CJK characters, after CJK punctuation before CJK, and before closing punctuation."""
     text = ""
     for word in words:
-        if text and not (CJK.search(text[-1]) and CJK.search(word[0])) and word[0] not in ",.?!;:%)]}，。？！；：、":
+        if not word:
+            continue
+        if (text
+                and not ((CJK.search(text[-1]) or text[-1] in CJK_PUNCT) and CJK.search(word[0]))
+                and word[0] not in ",.?!;:%)]}，。？！；：、"):
             text += " "
         text += word
     return text

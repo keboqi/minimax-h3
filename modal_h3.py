@@ -1080,7 +1080,7 @@ def service_env() -> dict[str, str]:
             "XDG_CACHE_HOME": "/tmp/cache",
         }
     )
-    for name in GPT_IMAGE_SECRET_ENVS:
+    for name in (*GPT_IMAGE_SECRET_ENVS, "MAISPEECH_API_KEY", "maispeech_api_key", "MAISPEECH_ENDPOINT", "maispeech_endpoint"):
         value = os.getenv(name, "").strip()
         if value:
             env[name] = value

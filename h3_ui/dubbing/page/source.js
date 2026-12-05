@@ -200,6 +200,7 @@ function pipelineBadge(p) {
   const key = String(p.key || "").toLowerCase();
   const label = String(p.label || "").toLowerCase();
   if (label.includes("by hand") || key.includes("manual")) return "NO KEY · JSON";
+  if (label.includes("mai") || key.includes("mai")) return "AZURE · CLOUD";
   if (p.cloud || label.includes("gemini")) return "CLOUD · ALL-IN-1";
   if (label.includes("nemotron") || key.includes("nemotron")) return "NVFP4 · OVERLAP";
   if (label.includes("moss") || key.includes("moss")) return "LOCAL · MULTI";
@@ -256,6 +257,12 @@ function transcription(app) {
             <option value="${esc(b.key)}" ${b.key === selectedMossBackend(app) ? "selected" : ""}>${esc(b.label)}</option>`).join("")}</select>
           <span class="muted small">Python runs one recording at a time without starting a server. Use it for short clips.</span>
         </label>` : ""}
+      ${pipe === app.boot.mai_pipeline ? `
+        <div class="sub">
+          <p class="muted small" style="margin:0">${app.boot.mai_configured
+            ? "Azure MAI-Transcribe-2.5 (East US) is configured with <code>maispeech_api_key</code>. Separates speakers and returns word-level timestamps."
+            : "Requires <code>maispeech_api_key</code> (or <code>MAISPEECH_API_KEY</code>) in <code>.env</code>, Colab Secrets, or Modal secrets."}</p>
+        </div>` : ""}
       ${manual ? `
         <div class="sub stack-12">
           <strong>Run it yourself in a chat model</strong>

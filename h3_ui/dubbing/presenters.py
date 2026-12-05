@@ -278,11 +278,13 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
               pipeline.PIPELINE_MOSS: "MOSS, telling speakers apart, on this server",
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
+              pipeline.PIPELINE_MAI: "MAI Transcribe 2.5 on Azure, with speakers and word timing",
               pipeline.PIPELINE_MANUAL: "From the pasted reply"}.get(transcription, transcription)
-    if drama3_tags and transcription in pipeline.CLOUD_PIPELINES and (
+    gemini_transcribe = transcription in {pipeline.PIPELINE_GEMINI, pipeline.PIPELINE_MANUAL}
+    if drama3_tags and gemini_transcribe and (
             translate or target_language == pipeline.SAME_LANGUAGE):
         detail += " · Drama 3 audio tags"
-    steps.append((TRANSCRIPTION, "Transcribe" + (" and translate" if transcription in pipeline.CLOUD_PIPELINES
+    steps.append((TRANSCRIPTION, "Transcribe" + (" and translate" if gemini_transcribe
                                                  and translate else ""), detail))
     if translate and transcription != pipeline.PIPELINE_MANUAL:
         target = target_language or "the chosen language"

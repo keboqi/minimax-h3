@@ -41,7 +41,17 @@ from h3_app.jobs import JobCancelled, check_cancelled
 from h3_app.media_tools import probe_audio_seconds, run_media_process
 from h3_app.provenance import read_snapshot, write_snapshot
 
-from . import gemini, moss, nemotron, refinement, segments as segment_tools, session as sessions, tools, tools_worker
+from . import (
+    gemini,
+    mai_transcribe,
+    moss,
+    nemotron,
+    refinement,
+    segments as segment_tools,
+    session as sessions,
+    tools,
+    tools_worker,
+)
 from .alignment import open_alignment
 from .pcm import FITTED_AUDIO_RATE as RATE, read_slice, write_wav as _write_wav
 from .results import DUB_FAMILY, PLAYER_DIR, Player, load_player, player_folder, prune_players as _prune_players, save_player
@@ -101,6 +111,7 @@ from .voices import (
     ORIGINAL_VOICE,
     PIPELINE_GEMINI as PIPELINE_GEMINI,
     PIPELINE_LOCAL as PIPELINE_LOCAL,
+    PIPELINE_MAI as PIPELINE_MAI,
     PIPELINE_MANUAL as PIPELINE_MANUAL,
     PIPELINE_MOSS as PIPELINE_MOSS,
     PIPELINE_NEMOTRON as PIPELINE_NEMOTRON,
@@ -124,7 +135,7 @@ from .voices import (
     speaker_settings_available as speaker_settings_available,
 )
 # Transcriptions that need no GPU on this server, so Workshop can run them.
-CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_MANUAL})
+CLOUD_PIPELINES = frozenset({PIPELINE_GEMINI, PIPELINE_MAI, PIPELINE_MANUAL})
 TRANSLATOR_HYMT = "Hy-MT 1.8B (local)"
 TRANSLATOR_GEMINI = "Gemini"
 TRANSLATORS = (TRANSLATOR_HYMT, TRANSLATOR_GEMINI)
@@ -378,9 +389,9 @@ def _open_source(request: AnalyzeRequest, *, manual: dict | None = None, runtime
     return session, earlier, reused
 
 
-def _speech_mp3(session: sessions.Session) -> Path:
+def _speech_mp3(session: sessions.Session, *, action: str = "Preparing audio for Gemini") -> Path:
     return _ffmpeg(["-i", str(session.speech_audio), "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k"],
-                   session.root / "speech.mp3", action="Preparing audio for Gemini")
+                   session.root / "speech.mp3", action=action)
 
 
 def prepare_speech(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[str | Path]:
@@ -415,7 +426,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
     if request.pipeline not in PIPELINES:
         raise H3Error(f"Unknown transcription pipeline: {request.pipeline}")
     if request.cloud_only and request.pipeline not in CLOUD_PIPELINES:
-        raise H3Error("Workshop analyzes with Gemini or a pasted reply; open this project in Studio for the others.")
+        raise H3Error("Workshop analyzes with Gemini, MAI Transcribe 2.5, or a pasted reply; "
+                      "open this project in Studio for the others.")
     target_language = str(request.target_language or "").strip()
     same = target_language == SAME_LANGUAGE
     if request.translate and not target_language:
@@ -424,6 +436,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         raise H3Error("Enable Qwen3 word timing before refining it with Align.")
     if request.pipeline == PIPELINE_NEMOTRON:
         nemotron.require_supported()
+    if request.pipeline == PIPELINE_MAI:
+        mai_transcribe.api_key()
     key = _transcript_key(request)
     manual = manual_transcript(request.manual_reply) if request.pipeline == PIPELINE_MANUAL else None
     session, earlier, reused = yield from _open_source(request, manual=manual, runtime=runtime, free_gpu=free_gpu,
@@ -463,6 +477,17 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
     elif request.pipeline == PIPELINE_MANUAL:
         yield "Reading the pasted reply"
         transcript = manual
+    elif request.pipeline == PIPELINE_MAI:
+        duration = float(session.data.get("duration") or 0.0)
+        upload = _speech_mp3(session, action="Preparing audio for MAI Transcribe 2.5")
+        transcript = yield from blocking(
+            "Finding speakers and word timings with MAI Transcribe 2.5",
+            lambda _report: mai_transcribe.transcribe(
+                upload,
+                duration=duration,
+                source_language=_language(request.source_language),
+            ),
+        )
     elif request.pipeline == PIPELINE_GEMINI:
         upload = _speech_mp3(session)
         transcript = yield from blocking(
@@ -554,6 +579,13 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             settings["backend"] = backend
     elif request.pipeline == PIPELINE_NEMOTRON:
         settings.update(model=nemotron.MODEL_REPO)
+    elif request.pipeline == PIPELINE_MAI:
+        settings.update(
+            model=mai_transcribe.MODEL,
+            language=_language(request.source_language),
+            diarization=True,
+            timestamps="word",
+        )
     elif request.pipeline == PIPELINE_GEMINI:
         # Gemini translates as it transcribes, except when the language stays the same.
         translating = request.translate and str(request.target_language or "").strip() != SAME_LANGUAGE
@@ -918,7 +950,7 @@ def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token):
         return _plan(session, indices, voice_mode, runtime), ""
     if not overlap_references_available(session):
         return (_plan(session, indices, default_voice_mode(session.data.get("pipeline")), runtime),
-                "Overlap references require a speaker transcript from Nemotron, Gemini, or a pasted reply.")
+                "Overlap references require a speaker transcript from Nemotron, MAI Transcribe 2.5, Gemini, or a pasted reply.")
     from . import overlap
 
     lines = session.segments

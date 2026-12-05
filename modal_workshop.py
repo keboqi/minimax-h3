@@ -167,6 +167,12 @@ def cpu_studio_env() -> dict[str, str]:
             "H3_CPU_ONLY": "1",
         }
     )
+    for name in ("MAISPEECH_API_KEY", "maispeech_api_key", "MAISPEECH_ENDPOINT", "maispeech_endpoint"):
+        value = os.getenv(name, "").strip()
+        if value:
+            env[name] = value
+        else:
+            env.pop(name, None)
     return env
 
 
