@@ -63,7 +63,7 @@ def validate_layer_resolution(value: Any) -> int:
     if value is None or value == "":
         return DEFAULT_LAYER_RESOLUTION
     try:
-        if isinstance(value, bool):
+        if type(value) not in (int, str):
             raise ValueError
         resolution = int(value)
     except (TypeError, ValueError) as exc:
@@ -96,7 +96,7 @@ def validate_layer_boxes(boxes: Any) -> list[dict[str, Any]]:
             if any(isinstance(c, bool) for c in coords):
                 raise ValueError
             x1, y1, x2, y2 = (int(round(float(c))) for c in coords)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise H3Error(f"Bounding box {index} coordinates must be numbers from 0 to 999.") from exc
         if not (0 <= x1 < x2 <= 999 and 0 <= y1 < y2 <= 999):
             raise H3Error(f"Bounding box {index} must have valid 0–999 xyxy coordinates.")
@@ -155,7 +155,7 @@ def parse_planned_layers(reply: str) -> tuple[int, str]:
     if len(lines) < MIN_LAYERS:
         raise H3Error("Gemini did not return a valid multi-layer plan. Try again or write the plan manually.")
     if len(lines) > MAX_LAYERS:
-        lines = lines[:MAX_LAYERS]
+        raise H3Error(f"Gemini returned more than {MAX_LAYERS} layers. Try again with fewer layers.")
     return len(lines), "\n".join(lines)
 
 
@@ -177,6 +177,7 @@ def plan_layers_with_gemini(
         raise H3Error(f"Choose a whole number of layers from {MIN_LAYERS} to {MAX_LAYERS}.")
 
     system_prompt = _RIGGING_PLAN_SYSTEM if mode == "rigging" else _GENERAL_PLAN_SYSTEM
+    system_prompt += f"\nProduce at most {MAX_LAYERS} layers including the background."
     if mode == "rigging":
         user_text = (
             f"Create a 2D character-rigging decomposition plan for this image with about {count} layers "

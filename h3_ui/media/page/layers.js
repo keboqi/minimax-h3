@@ -26,26 +26,19 @@
     const renderBoxes = () => {
       const overlay = $("decompose-bbox-overlay");
       overlay.replaceChildren();
-      boxes.forEach((entry, index) => {
-        const [x1, y1, x2, y2] = entry.box;
-        const rect = h("div", {
-          className: "bbox-rect",
-          style: {
-            left: `${x1 / 10}%`, top: `${y1 / 10}%`,
-            width: `${(x2 - x1) / 10}%`, height: `${(y2 - y1) / 10}%`,
-          },
-        }, h("span", {className: "bbox-tag"}, String(index + 1)));
+      const drawBox = ([x1, y1, x2, y2], className, label) => {
+        const rect = h("div", {className}, label);
+        Object.assign(rect.style, {
+          left: `${100 * x1 / 999}%`, top: `${100 * y1 / 999}%`,
+          width: `${100 * (x2 - x1) / 999}%`, height: `${100 * (y2 - y1) / 999}%`,
+        });
         overlay.append(rect);
+      };
+      boxes.forEach((entry, index) => {
+        drawBox(entry.box, "bbox-rect", h("span", {className: "bbox-tag"}, String(index + 1)));
       });
       if (dragState?.draft) {
-        const [x1, y1, x2, y2] = dragState.draft;
-        overlay.append(h("div", {
-          className: "bbox-rect draft",
-          style: {
-            left: `${x1 / 10}%`, top: `${y1 / 10}%`,
-            width: `${(x2 - x1) / 10}%`, height: `${(y2 - y1) / 10}%`,
-          },
-        }));
+        drawBox(dragState.draft, "bbox-rect draft");
       }
       $("bbox-count").textContent = String(boxes.length);
       $("bbox-clear").disabled = boxes.length === 0;

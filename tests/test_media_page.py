@@ -20,6 +20,7 @@ from PIL import Image
 import h3_models as models
 from h3_app import catalog
 from h3_app.catalog import LAYER_DECOMPOSITION, LAYER_STAGING
+from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
 from h3_app.layered_images import create_layer_project
 from h3_app.workflows.ming_layers import build_ming_layers_graph
@@ -493,6 +494,8 @@ class MediaPageTests(unittest.TestCase):
         count, plan = parse_planned_layers("Layer 1: Front Hair. Bangs\nLayer 2: Head. Base\nLayer 3: Background. White")
         self.assertEqual(count, 3)
         self.assertIn("Layer 1: Front Hair. Bangs", plan)
+        with self.assertRaisesRegex(H3Error, "more than 35 layers"):
+            parse_planned_layers("\n".join(f"Layer {index}: Part" for index in range(1, 37)))
 
         source = self.indexed("Image", "character.png")
         with patch(
