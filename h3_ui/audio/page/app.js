@@ -7,13 +7,20 @@
   const songApi = createClient("/song/api");
 
   const MODE_OPTIONS = [
-    ["Text to speech", "tts"],
-    ["Voice Design", "voice_design"],
-    ["Song & Music", "music"],
-    ["Sound Effects", "sfx"],
+    ["Speech", "tts"],
+    ["Voices", "voice_design"],
+    ["Music", "music"],
+    ["Sound FX", "sfx"],
     ["Transcribe", "transcribe"],
-    ["Word Align", "align"],
+    ["Align words", "align"],
   ];
+
+  // Where the single primary action docks: the foot of each tool's composer.
+  const PRIMARY_SLOTS = {
+    tts: "tts", voice_design: "voice-design", music: "music", sfx: "sfx",
+    transcribe: "analyze", align: "analyze",
+  };
+  const ANALYZE_STEPS = [["1 · Transcribe", "transcribe"], ["2 · Align words", "align"]];
 
   const PRIMARY_LABELS = {
     tts: "Synthesize",
@@ -31,23 +38,23 @@
     ],
     voice_design: [
       "No voice auditions yet",
-      "Describe the voice persona on the left and press Audition Voices to compare candidates.",
+      "Describe the voice and press Audition Voices. Candidates appear above to compare.",
     ],
     music: [
       "No song or music takes yet",
-      "Describe a song or instrumental mood on the left, write lyrics or keep it instrumental, then press Generate Music.",
+      "Describe a song or instrumental mood, write lyrics or keep it instrumental, then press Generate Music.",
     ],
     sfx: [
       "No sound takes yet",
-      "Describe the foley cue or ambient bed on the left and press Generate SFX.",
+      "Describe the foley cue or ambient bed and press Generate SFX.",
     ],
     transcribe: [
       "Ready to transcribe",
-      "Choose an audio or video clip on the left and press Transcribe to label speakers and timestamps.",
+      "Choose an audio or video clip and press Transcribe to label speakers and timestamps.",
     ],
     align: [
       "Ready for word alignment",
-      "Choose an audio clip on the left, paste or edit the transcript below, and press Align Words.",
+      "Choose an audio clip, paste or edit the transcript, and press Align Words.",
     ],
   };
 
@@ -98,6 +105,7 @@
   const songDraftFields = {description: "sm-description", lyrics: "sm-lyrics", abc: "sm-abc"};
 
   let activeMode = "tts";
+  let lastAnalyzeMode = "transcribe";
   let ttsSourceTab = "saved";
   let ttsVoiceGroupFilter = "All";
   let lastLibrarySyncAt = 0;
@@ -890,6 +898,7 @@
     $("song-run-banner").hidden = !run?.active;
     $("song-run-status").textContent = run?.active ? "Song & Music · " + (run.status || "Working…") : "";
     $("btn-interrupt-song").hidden = !songRuns.generate?.active;
+    $("rail-badge-music").hidden = !run?.active;
   };
 
   const pollSongRuns = async () => {
@@ -1136,7 +1145,16 @@
       });
     },
   });
-  // Mode Switching (Single 6-Pill Header, Zero Iframes) -----------------------
+  // Mode Switching (grouped tool rail, zero iframes) --------------------------
+  const navModeFor = (mode) => (mode === "transcribe" || mode === "align" ? "analyze" : mode);
+  const renderModeRail = () => {
+    const current = navModeFor(activeMode);
+    document.querySelectorAll("[data-nav-mode]").forEach((btn) => {
+      const on = btn.getAttribute("data-nav-mode") === current;
+      if (on) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+    });
+  };
   const switchMode = (mode, pushHash = true) => {
     const previousMode = activeMode;
     if (previousMode === "transcribe" || previousMode === "align") {
@@ -1145,18 +1163,17 @@
     const normalizedMode = mode === "song" ? "music" : mode;
     activeMode = MODE_OPTIONS.some(([, id]) => id === normalizedMode) ? normalizedMode : "tts";
     if (pushHash) history.replaceState(null, "", `#${activeMode}`);
-    seg($("mode-strip"), MODE_OPTIONS, activeMode, (picked) => switchMode(picked));
+    const isAnalyze = activeMode === "transcribe" || activeMode === "align";
+    if (isAnalyze) lastAnalyzeMode = activeMode;
+    renderModeRail();
+    if (isAnalyze) seg($("an-step-seg"), ANALYZE_STEPS, activeMode, (picked) => switchMode(picked));
 
     $("btn-primary-label").textContent = PRIMARY_LABELS[activeMode] || "Run";
-    const actionLocation = activeMode === "tts" ? "tts"
-      : activeMode === "voice_design" ? "voice-design" : "default";
     const primary = $("btn-primary");
-    const primaryTarget = $(`primary-${actionLocation}`);
+    const primaryTarget = $(`primary-${PRIMARY_SLOTS[activeMode] || "tts"}`);
     if (primary.parentElement !== primaryTarget) {
       primaryTarget.append(primary);
     }
-
-    const isAnalyze = activeMode === "transcribe" || activeMode === "align";
 
     document.querySelectorAll(".mode-panel").forEach((el) => {
       const m = el.getAttribute("data-mode");
@@ -2150,6 +2167,16 @@
       renderSessionTakes();
     });
     $("btn-primary").addEventListener("click", runPrimary);
+    document.querySelectorAll("[data-nav-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.getAttribute("data-nav-mode");
+        if (target === "analyze") {
+          if (navModeFor(activeMode) !== "analyze") switchMode(lastAnalyzeMode);
+          return;
+        }
+        if (target !== activeMode) switchMode(target);
+      });
+    });
     $("btn-interrupt-song").addEventListener("click", guard(async () => {
       const run = songRuns.generate;
       if (!run?.active) return;

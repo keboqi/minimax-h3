@@ -10,16 +10,14 @@
 <body>
 <div id="audio-studio" class="studio-shell">
 
-  <!-- Single Unified Studio Command Bar (Shared across all 6 modes; zero nested iframes) -->
-  <header class="topbar" aria-label="Audio Studio command bar">
+  <!-- Top bar: identity, engine runtime (one shared header, zero nested iframes) -->
+  <header class="topbar" aria-label="Audio Studio">
     <div class="brand">
       <span class="brand-badge" aria-hidden="true">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
       </span>
-      <h1>Audio</h1>
+      <h1>Audio Studio</h1>
     </div>
-
-    <nav class="mode-strip" role="group" aria-label="Audio modes" id="mode-strip"></nav>
 
     <div class="actions">
       <button type="button" class="runtime-pill" id="btn-runtime-pill" aria-expanded="false" aria-controls="runtime-popover">
@@ -27,24 +25,14 @@
         <span id="runtime-pill-label">Ready</span>
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
       </button>
-
-
-      <div id="primary-default">
-        <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
-          <span id="btn-primary-label">Synthesize</span>
-          <kbd aria-hidden="true">Ctrl ↵</kbd>
-        </button>
-      </div>
     </div>
   </header>
 
-  <!-- Collapsible Header Runtime & Memory Popover Bar -->
+  <!-- Engine runtime popover (serving, weights, idle policy) -->
   <section id="runtime-popover" class="runtime-popover" aria-label="Engine runtime and memory settings" hidden>
     <div class="row wrap gap-md">
       <strong class="small" id="runtime-popover-title">Engine runtime</strong>
 
-      <!-- Breeze-TTS-2 runtime controls -->
       <div class="row wrap gap-md" id="runtime-breeze-controls">
         <div class="seg" id="breeze-backend-seg" role="group" aria-label="Breeze-TTS-2 serving mode"></div>
         <label class="inline-field" id="breeze-comfy-weights-wrap">
@@ -63,7 +51,6 @@
         <span class="badge warn" id="breeze-license-badge">Research / Non-Commercial weights</span>
       </div>
 
-      <!-- Drama 3 runtime controls -->
       <div class="row wrap gap-md" id="runtime-drama3-controls" hidden>
         <div class="seg" id="drama3-backend-seg" role="group" aria-label="Drama 3 serving mode"></div>
         <label class="inline-field">
@@ -76,7 +63,6 @@
         </label>
       </div>
 
-      <!-- Qwen3-TTS & other modes runtime summary -->
       <div class="row wrap gap-md" id="runtime-info-controls" hidden>
         <span class="badge soft" id="runtime-info-badge">Resident Worker</span>
         <span class="small muted" id="runtime-info-desc"></span>
@@ -88,129 +74,220 @@
     </div>
   </section>
 
-  <!-- Active Background Run Status Banner -->
-  <div>
-    <div id="audio-runs"></div>
-    <div id="song-run-banner" class="status-banner row between wrap gap-sm" hidden>
-      <span id="song-run-status" role="status"></span>
-      <button type="button" class="btn compact" id="btn-interrupt-song" hidden>Cancel song generation</button>
-    </div>
-  </div>
-
-  <!-- Main Two-Column Unified Studio Workarea -->
+  <!-- Studio: rail · composer · results -->
   <main id="studio-workarea" class="workarea">
 
     <!-- =================================================================== -->
-    <!-- LEFT INSPECTOR RAIL: Progressive Creator-First Controls             -->
+    <!-- RAIL: tools grouped by intent, plus background runs                 -->
     <!-- =================================================================== -->
-    <aside class="inspector" id="inspector-rail" aria-label="Mode controls">
+    <nav class="rail" id="mode-rail" aria-label="Audio tools">
+      <div class="rail-group">
+        <span class="rail-label">Create</span>
+        <button type="button" class="rail-item" data-nav-mode="tts">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>
+          <span class="rail-text">Speech</span>
+        </button>
+        <button type="button" class="rail-item" data-nav-mode="voice_design">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0"></path><path d="M18 8v6"></path><path d="M21 10v2"></path></svg>
+          <span class="rail-text">Voices</span>
+        </button>
+        <button type="button" class="rail-item" data-nav-mode="music">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+          <span class="rail-text">Music</span>
+          <span class="rail-badge" id="rail-badge-music" hidden>Running</span>
+        </button>
+        <button type="button" class="rail-item" data-nav-mode="sfx">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3l3-7 4 14 3-7h5"></path></svg>
+          <span class="rail-text">Sound FX</span>
+        </button>
+      </div>
+      <div class="rail-group">
+        <span class="rail-label">Understand</span>
+        <button type="button" class="rail-item" data-nav-mode="analyze">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"></path><path d="M4 12h10"></path><path d="M4 18h7"></path><path d="M17 15l2 2 3-4"></path></svg>
+          <span class="rail-text">Transcript</span>
+        </button>
+      </div>
+      <div class="rail-group">
+        <span class="rail-label">Reuse</span>
+        <button type="button" class="rail-item" id="btn-open-library-hub">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5"></path><path d="M9 19V5"></path><path d="M14 19l-2-14"></path><path d="M20 19l-4-13"></path></svg>
+          <span class="rail-text">Voice &amp; Sound Library</span>
+        </button>
+      </div>
 
-      <!-- 1. TTS INSPECTOR -->
-      <div class="stack mode-panel" data-mode="tts">
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Model</span>
+      <!-- Background runs live in the rail instead of page-wide banners -->
+      <section class="rail-runs" aria-label="Running jobs">
+        <span class="rail-label">Running</span>
+        <div id="audio-runs" class="stack tight"></div>
+        <div id="song-run-banner" class="status-banner stack tight" hidden>
+          <span id="song-run-status" role="status"></span>
+          <button type="button" class="btn compact" id="btn-interrupt-song" hidden>Cancel song generation</button>
+        </div>
+      </section>
+    </nav>
+
+    <!-- =================================================================== -->
+    <!-- COMPOSER: every input for the active tool, primary action at foot   -->
+    <!-- =================================================================== -->
+    <section class="composer-column" id="inspector-rail" aria-label="Composer">
+
+      <!-- 1. SPEECH -->
+      <article class="card composer mode-panel" data-mode="tts">
+        <header class="composer-head">
+          <div class="composer-title">
+            <h2>Speech</h2>
             <span class="small muted" id="tts-engine-tagline">EN &amp; ZH · Expressive</span>
           </div>
-          <div class="seg three" id="tts-engine-seg" role="group" aria-label="Speech model"></div>
+          <div class="seg three model-seg" id="tts-engine-seg" role="group" aria-label="Speech model"></div>
+        </header>
+
+        <div class="composer-body">
           <p class="small muted" id="tts-engine-summary"></p>
-        </section>
 
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Who speaks</span>
-            <button type="button" class="link-btn" id="btn-jump-design">+ Design a voice</button>
-          </div>
-          <div class="seg three" id="tts-source-seg" role="group" aria-label="Voice source"></div>
-
-          <!-- Sub-panel: Saved Voice (Shared with Soundstage Voice Library) -->
-          <div id="tts-source-saved" class="stack tight">
-            <div class="slot-card">
-              <div class="row between gap-sm" id="tts-voice-group-row" hidden>
-                <span class="small muted">Library group</span>
-                <select id="tts-voice-group" class="field compact-select" aria-label="Voice library group"></select>
+          <!-- Voice -->
+          <section class="composer-section" aria-labelledby="tts-voice-h">
+            <div class="row between wrap gap-sm">
+              <h3 class="section-title" id="tts-voice-h">Voice</h3>
+              <div class="row gap-sm wrap">
+                <div class="seg compact-seg" id="tts-source-seg" role="group" aria-label="Voice source"></div>
+                <button type="button" class="link-btn" id="btn-jump-design">+ Design a voice</button>
               </div>
-              <div class="row between gap-sm voice-select-row">
-                <select id="tts-voice-select" class="field grow" aria-label="Saved voice"></select>
-                <button type="button" class="btn compact" id="btn-open-voice-modal">Browse</button>
-              </div>
-              <p id="tts-voice-meta" class="small muted" hidden></p>
-              <audio id="tts-voice-preview" controls preload="none" class="mini-audio" hidden></audio>
-              <span class="small muted">Shared with Soundstage Voice Library</span>
             </div>
-          </div>
 
-          <!-- Sub-panel: Clone Audio Clip (Media & Upload picker, no raw path clutter) -->
-          <div id="tts-source-clone" class="stack tight" hidden>
-            <div class="drop-slot" id="tts-clone-drop">
-              <div class="row between">
-                <div class="clip-meta">
-                  <strong id="tts-ref-label">No reference clip chosen</strong>
-                  <span class="small muted" id="tts-ref-hint">Drop or choose a clean 4–15s vocal sample</span>
+            <div id="tts-source-saved" class="stack tight">
+              <div class="slot-card">
+                <div class="row between gap-sm" id="tts-voice-group-row" hidden>
+                  <span class="small muted">Library group</span>
+                  <select id="tts-voice-group" class="field compact-select" aria-label="Voice library group"></select>
                 </div>
-                <button type="button" class="btn quiet compact" id="btn-clear-tts-ref" hidden>Clear</button>
+                <div class="row between gap-sm voice-select-row">
+                  <select id="tts-voice-select" class="field grow" aria-label="Saved voice"></select>
+                  <button type="button" class="btn compact" id="btn-open-voice-modal">Browse</button>
+                </div>
+                <p id="tts-voice-meta" class="small muted" hidden></p>
+                <audio id="tts-voice-preview" controls preload="none" class="mini-audio" hidden></audio>
+                <span class="small muted">Shared with Soundstage Voice Library</span>
               </div>
-              <div class="grid-three">
-                <label class="btn compact upload-label">
-                  Upload clip
-                  <input type="file" id="tts-ref-upload" accept="audio/*,video/*" hidden>
-                </label>
-                <button type="button" class="btn compact" id="btn-tts-ref-media">From Media</button>
-                <button type="button" class="btn compact" id="btn-tts-ref-stage">Stage take</button>
+            </div>
+
+            <div id="tts-source-clone" class="stack tight" hidden>
+              <div class="drop-slot" id="tts-clone-drop">
+                <div class="row between">
+                  <div class="clip-meta">
+                    <strong id="tts-ref-label">No reference clip chosen</strong>
+                    <span class="small muted" id="tts-ref-hint">Drop or choose a clean 4–15s vocal sample</span>
+                  </div>
+                  <button type="button" class="btn quiet compact" id="btn-clear-tts-ref" hidden>Clear</button>
+                </div>
+                <div class="grid-three">
+                  <label class="btn compact upload-label">
+                    Upload clip
+                    <input type="file" id="tts-ref-upload" accept="audio/*,video/*" hidden>
+                  </label>
+                  <button type="button" class="btn compact" id="btn-tts-ref-media">From Media</button>
+                  <button type="button" class="btn compact" id="btn-tts-ref-stage">From a take</button>
+                </div>
+                <input type="hidden" id="tts-ref-path">
               </div>
-              <input type="hidden" id="tts-ref-path">
+              <label class="stack tight">
+                <div class="row between">
+                  <span class="small muted">Words spoken in clip (optional)</span>
+                  <span class="small ink">Blank = auto-transcribe</span>
+                </div>
+                <input type="text" id="tts-ref-transcript" class="field" placeholder="Exact spoken words in the clip…">
+              </label>
+              <button type="button" class="btn soft-btn compact" id="btn-save-clone-voice" hidden>Save clip to Voice Library</button>
+            </div>
+
+            <div id="tts-source-preset" class="stack tight" hidden>
+              <p class="small muted inline-tip" id="tts-preset-desc">Designs a voice from your direction below, or uses a clear default voice if blank.</p>
+            </div>
+
+            <div id="tts-source-qwen" class="slot-card" hidden>
+              <div class="row between gap-sm">
+                <strong class="small">Prompt-driven Voice Design</strong>
+                <span class="badge soft">No ref clip</span>
+              </div>
+              <p class="small muted">Qwen3-TTS 1.7B generates the speaker directly from your voice description below. To clone a saved voice or audio clip, switch to Breeze-TTS-2 or Drama 3.</p>
+            </div>
+          </section>
+
+          <!-- Script -->
+          <section class="composer-section" aria-labelledby="tts-script-h">
+            <div class="row between wrap gap-sm">
+              <div class="row gap-sm wrap">
+                <h3 class="section-title" id="tts-script-h"><label for="tts-text">Script</label></h3>
+                <span class="small muted" id="tts-script-subtitle">Single passage with inline Breeze vocal cues</span>
+              </div>
+              <div class="row gap-xs wrap">
+                <button type="button" class="btn compact" id="btn-undo-adapt" hidden>Undo adaptation</button>
+                <button type="button" class="btn soft-btn compact" id="btn-adapt-drama3">Adapt Drama 3 cues</button>
+              </div>
+            </div>
+
+            <details id="tts-writer-settings" class="stack">
+              <summary>Adaptation writer settings</summary>
+              <div id="tts-writer-fields" class="stack"></div>
+            </details>
+
+            <div id="tts-adapt-banner" class="suggestion-banner" role="region" aria-label="Suggested cue adaptation" hidden>
+              <div class="row between wrap">
+                <strong class="small ink">Suggested Breeze-TTS-2 adaptation (direction separated from vocal cues)</strong>
+                <div class="row gap-xs">
+                  <button type="button" class="btn primary compact" id="btn-accept-adapt">Accept suggestion</button>
+                  <button type="button" class="btn compact" id="btn-keep-adapt">Keep original</button>
+                </div>
+              </div>
+              <div class="grid-two">
+                <div class="preview-box">
+                  <span class="eyebrow-mini">Voice direction</span>
+                  <p class="small" id="adapt-preview-dir"></p>
+                </div>
+                <div class="preview-box">
+                  <span class="eyebrow-mini">Script &amp; cues</span>
+                  <p class="small mono" id="adapt-preview-text"></p>
+                </div>
+              </div>
+            </div>
+
+            <p id="tts-qwen-script-tip" class="inline-tip small muted" hidden>
+              Qwen3-TTS speaks plain words without <code>[cues]</code> or <code>&lt;tags&gt;</code> (up to 1,000 characters). Shape timbre, emotion, and pacing in the voice description below.
+            </p>
+
+            <textarea id="tts-text" class="field script-box hero-box" aria-describedby="tts-script-subtitle tts-script-stats" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
+            <div id="tts-tagbar"></div>
+            <p class="small muted" id="tts-script-hint">Select a cue to insert it at the cursor.</p>
+          </section>
+
+          <!-- Direction & language -->
+          <section class="composer-section" aria-labelledby="tts-direction-h">
+            <div class="row between wrap gap-sm">
+              <h3 class="section-title" id="tts-direction-h">Direction &amp; language</h3>
+              <div class="row gap-sm">
+                <div class="seg compact-seg" id="tts-lang-seg" role="group" aria-label="Speech language"></div>
+                <select id="tts-lang-select" class="field compact-select" aria-label="Qwen3-TTS language" hidden></select>
+                <span class="badge soft" id="tts-lang-auto-badge" hidden>Auto-detect</span>
+              </div>
             </div>
             <label class="stack tight">
               <div class="row between">
-                <span class="small muted">Words spoken in clip (optional)</span>
-                <span class="small ink">Blank = auto-transcribe</span>
+                <span class="small strong" id="tts-direction-label">Voice direction</span>
+                <span class="small muted" id="tts-direction-note">Optional · matches English</span>
               </div>
-              <input type="text" id="tts-ref-transcript" class="field" placeholder="Exact spoken words in the clip…">
+              <textarea id="tts-instructions" class="field" rows="2" placeholder="e.g. Speak with quiet urgency and restrained tension, slowing before the final clause."></textarea>
             </label>
-            <button type="button" class="btn soft-btn compact" id="btn-save-clone-voice" hidden>Save clip to Voice Library</button>
-          </div>
+            <div class="chip-row" id="tts-tone-starters"></div>
+          </section>
 
-          <!-- Sub-panel: Neutral Preset / Auto Voice -->
-          <div id="tts-source-preset" class="stack tight" hidden>
-            <p class="small muted" id="tts-preset-desc">Designs a voice from your direction below, or uses a clear default voice if blank.</p>
-          </div>
-
-          <!-- Sub-panel: Qwen3-TTS Prompt-Driven VoiceDesign -->
-          <div id="tts-source-qwen" class="slot-card" hidden>
-            <div class="row between gap-sm">
-              <strong class="small">Prompt-driven Voice Design</strong>
-              <span class="badge soft">No ref clip</span>
-            </div>
-            <p class="small muted">Qwen3-TTS 1.7B generates the speaker directly from your voice description below. To clone a saved voice or audio clip, switch to Breeze-TTS-2 or Drama 3.</p>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="row between gap-sm">
-            <span class="eyebrow">Delivery &amp; Language</span>
-            <div class="seg compact-seg" id="tts-lang-seg" role="group" aria-label="Speech language"></div>
-            <select id="tts-lang-select" class="field compact-select" aria-label="Qwen3-TTS language" hidden></select>
-            <span class="badge soft" id="tts-lang-auto-badge" hidden>Auto-detect</span>
-          </div>
-
-          <label class="stack tight">
-            <div class="row between">
-              <span class="small strong" id="tts-direction-label">Voice direction</span>
-              <span class="small muted" id="tts-direction-note">Optional · matches English</span>
-            </div>
-            <textarea id="tts-instructions" class="field" rows="2" placeholder="e.g. Speak with quiet urgency and restrained tension, slowing before the final clause."></textarea>
-          </label>
-
-          <div class="chip-row" id="tts-tone-starters"></div>
-
-          <div class="top-rule stack tight">
+          <!-- Advanced (collapsed) -->
+          <section class="composer-section top-rule">
             <button type="button" class="disclosure-btn" id="btn-tts-finetune" aria-expanded="false">
-              <span>Fine-tune &amp; word sync</span>
+              <span>Advanced &amp; word sync</span>
               <span class="mono small muted" id="tts-finetune-summary">2.5 · Auto seed · Sync on</span>
             </button>
 
             <div id="tts-finetune-body" class="stack" hidden>
-              <!-- Breeze-TTS-2 sampling -->
               <div id="tts-breeze-params" class="grid-three">
                 <label class="stack tight">
                   <span class="small muted">Guidance (1–10)</span>
@@ -226,7 +303,6 @@
                 </label>
               </div>
 
-              <!-- Drama 3 sampling -->
               <div id="tts-drama3-params" class="stack tight" hidden>
                 <div class="seg three compact-seg" id="tts-drama3-preset-seg" role="group" aria-label="Drama 3 sampling preset"></div>
                 <div class="grid-three">
@@ -250,7 +326,6 @@
                 <p class="small muted" id="tts-drama3-sglang-seed-note">SGLang-Omni generates a fresh take each run (seed is ComfyUI-only).</p>
               </div>
 
-              <!-- Qwen3-TTS note -->
               <p class="small muted" id="tts-qwen-params-note" hidden>Qwen3-TTS 1.7B uses built-in VoiceDesign sampling defaults.</p>
 
               <label class="check-row">
@@ -258,32 +333,50 @@
                 <input type="checkbox" id="tts-align-check" checked>
               </label>
             </div>
+          </section>
+        </div>
+
+        <footer class="composer-actions">
+          <span class="small muted" id="tts-script-stats">0 characters</span>
+          <div class="row gap-sm wrap action-group">
+            <button type="button" class="link-btn" id="btn-tts-soundstage" data-open-task="TTS">Several speakers? Soundstage →</button>
+            <div id="primary-tts" class="primary-slot">
+              <button type="button" class="btn primary h3-primary-action" id="btn-primary" title="Ctrl / Cmd + Enter">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+                <span id="btn-primary-label">Synthesize</span>
+                <kbd aria-hidden="true">Ctrl ↵</kbd>
+              </button>
+            </div>
           </div>
-        </section>
-      </div>
+        </footer>
+      </article>
 
-      <!-- 2. VOICE DESIGN INSPECTOR -->
-      <div class="stack mode-panel" data-mode="voice_design" hidden>
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Model</span>
-            <span class="small muted">Saved voices work across Studio</span>
+      <!-- 2. VOICES -->
+      <article class="card composer mode-panel" data-mode="voice_design" hidden>
+        <header class="composer-head">
+          <div class="composer-title">
+            <h2>Voices</h2>
+            <span class="small muted">Make a voice once, use it across Studio</span>
           </div>
-          <div class="seg three" id="vd-engine-seg" role="group" aria-label="Voice Design model"></div>
+          <div class="seg three model-seg" id="vd-engine-seg" role="group" aria-label="Voice Design model"></div>
+        </header>
 
-          <label class="stack tight top-rule">
-            <span class="small strong">Describe timbre, age, accent &amp; cadence</span>
-            <textarea id="vd-description" class="field" rows="4" placeholder="Late-30s bilingual radio host, grounded warm baritone, crisp studio diction, calm steady rhythm."></textarea>
-          </label>
+        <div class="composer-body">
+          <section class="composer-section">
+            <h3 class="section-title"><label for="vd-description">Describe the voice</label></h3>
+            <textarea id="vd-description" class="field hero-box" rows="4" placeholder="Late-30s bilingual radio host, grounded warm baritone, crisp studio diction, calm steady rhythm."></textarea>
+            <div class="chip-row" id="vd-trait-chips"></div>
+          </section>
 
-          <div class="chip-row" id="vd-trait-chips"></div>
-
-          <label class="stack tight">
-            <span class="small strong">Audition line</span>
+          <section class="composer-section">
+            <div class="row between">
+              <h3 class="section-title"><label for="vd-preview-text">Audition line</label></h3>
+              <span class="small muted">What each candidate says</span>
+            </div>
             <textarea id="vd-preview-text" class="field" rows="3" placeholder="Welcome back to Night Signal. Tonight we trace how undersea cables connect every ocean basin."></textarea>
-          </label>
+          </section>
 
-          <div class="grid-two">
+          <section class="composer-section grid-two">
             <label class="stack tight">
               <span class="small muted">Candidates</span>
               <select id="vd-count" class="field">
@@ -299,36 +392,42 @@
               </select>
               <datalist id="vd-group-list"></datalist>
             </label>
-          </div>
-          <div class="compose-actions" id="primary-voice-design"></div>
-        </section>
-      </div>
+          </section>
+        </div>
 
-      <!-- 3. NATIVE SONG & MUSIC INSPECTOR (Shared with /song/api, zero nested iframe) -->
-      <div class="stack mode-panel" id="song-music-inspector" data-mode="music" hidden>
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Model</span>
+        <footer class="composer-actions">
+          <span class="small muted">Candidates appear on the right · keep the one you like</span>
+          <div id="primary-voice-design" class="primary-slot"></div>
+        </footer>
+      </article>
+
+      <!-- 3. MUSIC (native /song/api + Stable Audio 3, zero nested iframe) -->
+      <article class="card composer mode-panel" id="song-music-inspector" data-mode="music" hidden>
+        <header class="composer-head">
+          <div class="composer-title">
+            <h2>Music</h2>
             <span class="small muted" id="sm-model-range">Up to 3 min</span>
           </div>
-          <div class="seg three" id="sm-engine-seg" role="group" aria-label="Music model"></div>
+          <div class="seg model-seg" id="sm-engine-seg" role="group" aria-label="Music model"></div>
+        </header>
+
+        <div class="composer-body">
           <p class="small muted" id="sm-engine-desc"></p>
-        </section>
 
-        <section class="card">
-          <div class="row between">
-            <label class="small strong" for="sm-description" id="sm-desc-label">Song or music idea</label>
-            <button type="button" class="link-btn" id="btn-sm-clear">Clear</button>
-          </div>
-          <textarea id="sm-description" class="field" rows="4" placeholder="Describe the mood, instruments, pace, and vocal feel (or instrumental underscore)…"></textarea>
-          <details class="starter-details">
-            <summary>Try a starter idea</summary>
-            <div class="stack tight" id="sm-starters"></div>
-          </details>
+          <section class="composer-section">
+            <div class="row between">
+              <h3 class="section-title"><label for="sm-description" id="sm-desc-label">Song or music idea</label></h3>
+              <button type="button" class="link-btn" id="btn-sm-clear">Clear</button>
+            </div>
+            <textarea id="sm-description" class="field hero-box" rows="3" placeholder="Describe the mood, instruments, pace, and vocal feel (or instrumental underscore)…"></textarea>
+            <details class="starter-details">
+              <summary>Try a starter idea</summary>
+              <div class="stack tight" id="sm-starters"></div>
+            </details>
+          </section>
 
-          <!-- Song & arrangement controls (Music 3 & YuE2) -->
           <div id="sm-song-controls" class="stack">
-            <div class="grid-two">
+            <section class="composer-section shape-grid" aria-label="Shape">
               <label class="stack tight">
                 <span class="small muted">Who sings</span>
                 <select id="sm-vocals" class="field"></select>
@@ -337,17 +436,13 @@
                 <span class="small muted">Lyric language</span>
                 <select id="sm-language" class="field"></select>
               </label>
-            </div>
-            <label class="stack tight" id="sm-use-wrap">
-              <span class="small muted">Made for</span>
-              <select id="sm-use" class="field"></select>
-            </label>
-            <div class="row gap-sm" id="sm-writer-btns">
-              <button type="button" class="btn soft-btn grow" id="btn-sm-write">Write the song</button>
-              <button type="button" class="btn" id="btn-sm-write-gen">Write &amp; generate</button>
-            </div>
+              <label class="stack tight" id="sm-use-wrap">
+                <span class="small muted">Made for</span>
+                <select id="sm-use" class="field"></select>
+              </label>
+            </section>
 
-            <div id="sm-refs-box" class="stack tight top-rule">
+            <div id="sm-refs-box" class="composer-section stack tight">
               <div class="row between">
                 <span class="small strong">Mood images <span class="muted">(optional · up to 3)</span></span>
               </div>
@@ -362,89 +457,90 @@
             </div>
           </div>
 
-          <!-- Maximum Length Presets -->
-          <div class="stack tight top-rule">
+          <section class="composer-section">
             <div class="row between">
-              <label class="small muted" for="sm-duration">Maximum length (seconds)</label>
-              <input type="number" id="sm-duration" class="field mono compact-num" min="5" max="900" value="90">
+              <label class="section-title" for="sm-duration">Length</label>
+              <span class="row gap-xs"><input type="number" id="sm-duration" class="field mono compact-num" min="5" max="900" value="90"><span class="small muted">sec max</span></span>
             </div>
             <div class="seg four" id="sm-duration-presets" role="group" aria-label="Length presets"></div>
-          </div>
+          </section>
 
-          <!-- Dialogue Ducking Picker (Collapsible inside unified Song & Music mode) -->
-          <div class="top-rule stack tight">
-            <button type="button" class="disclosure-btn" id="btn-sm-duck-toggle" aria-expanded="false" aria-controls="sm-duck-box">
-              <span>Duck beneath dialogue</span>
-              <span class="badge soft" id="duck-depth-badge">Auto -6 dB</span>
-            </button>
-
-            <div id="sm-duck-box" class="drop-slot" hidden>
-              <span class="small muted">Preview or mix an instrumental underscore beneath any speech take:</span>
-
-              <div class="slot-subcard">
-                <div class="row between gap-sm">
-                  <div class="clip-meta">
-                    <span class="eyebrow-mini">Dialogue clip</span>
-                    <strong class="small" id="duck-speech-label">Choose a speech take…</strong>
-                  </div>
-                  <div class="row gap-xs">
-                    <button type="button" class="btn compact" id="btn-duck-pick-speech">Choose</button>
-                    <label class="btn compact upload-label">
-                      Upload
-                      <input type="file" id="duck-speech-upload" accept="audio/*,video/*" hidden>
-                    </label>
-                  </div>
-                </div>
-                <input type="hidden" id="duck-speech-path">
+          <!-- Lyrics & structure -->
+          <section class="composer-section top-rule" id="song-music-stage" aria-labelledby="sm-draft-h">
+            <div class="row between wrap">
+              <div class="row gap-sm wrap">
+                <h3 class="section-title" id="sm-draft-h">Lyrics &amp; structure</h3>
+                <span class="small muted" id="sm-readiness-note"></span>
               </div>
-
-              <div class="slot-subcard">
-                <div class="row between gap-sm">
-                  <div class="clip-meta">
-                    <span class="eyebrow-mini">Music cue</span>
-                    <strong class="small" id="duck-music-label">Active music take (or choose clip)</strong>
-                  </div>
-                  <div class="row gap-xs">
-                    <button type="button" class="btn compact" id="btn-duck-pick-music">Choose</button>
-                    <label class="btn compact upload-label">
-                      Upload
-                      <input type="file" id="duck-music-upload" accept="audio/*,video/*" hidden>
-                    </label>
-                  </div>
+              <div class="row gap-xs wrap">
+                <button type="button" class="btn compact" id="btn-sm-undo" hidden>Undo suggestion</button>
+                <div class="seg compact-seg" id="sm-draft-tabs" role="group" aria-label="Draft view">
+                  <button type="button" id="tab-sm-lyrics" aria-pressed="true">Lyrics &amp; Cues</button>
+                  <button type="button" id="tab-sm-score" aria-pressed="false" hidden>ABC Score</button>
                 </div>
-                <input type="hidden" id="duck-music-path">
-              </div>
-
-              <div class="row between gap-sm">
-                <div class="seg compact-seg grow" id="duck-depth-seg" role="group" aria-label="Ducking depth"></div>
-                <button type="button" class="btn primary compact" id="btn-duck-mix">Mix Ducked Stem</button>
               </div>
             </div>
+
+            <div class="row gap-sm wrap" id="sm-writer-btns">
+              <button type="button" class="btn soft-btn" id="btn-sm-write">Write the song</button>
+              <button type="button" class="btn" id="btn-sm-write-gen">Write &amp; generate</button>
+            </div>
+
+            <div id="sm-suggestion-banner" class="suggestion-banner" hidden>
+              <div class="row between wrap">
+                <strong class="small ink">Suggested song draft</strong>
+                <div class="row gap-xs">
+                  <button type="button" class="btn primary compact" id="btn-sm-accept">Accept suggestion</button>
+                  <button type="button" class="btn compact" id="btn-sm-keep">Keep original</button>
+                </div>
+              </div>
+              <pre id="sm-suggestion-preview" class="suggestion-pre"></pre>
+            </div>
+
+            <div id="sm-song-check" class="song-check-box" hidden></div>
+
+            <div id="sm-lyrics-pane" class="stack">
+              <div class="row between wrap">
+                <div class="chip-row structure-strip" id="sm-structure-pills" aria-label="Song structure"></div>
+                <div class="chip-row" id="sm-section-inserts"></div>
+              </div>
+              <textarea id="sm-lyrics" class="field script-box mono-box" rows="8" aria-label="Lyrics" placeholder="[Verse]&#10;Write or generate lyrics, or add [Instrumental] cues for underscore…"></textarea>
+            </div>
+
+            <div id="sm-score-pane" class="stack" hidden>
+              <textarea id="sm-abc" class="field script-box mono" rows="8" aria-label="ABC score" placeholder="X:1&#10;T:Untitled&#10;M:4/4&#10;K:C"></textarea>
+            </div>
+          </section>
+        </div>
+
+        <footer class="composer-actions">
+          <span class="small muted">Generation keeps running while you use other tools</span>
+          <div id="primary-music" class="primary-slot"></div>
+        </footer>
+      </article>
+
+      <!-- 4. SOUND FX -->
+      <article class="card composer mode-panel" data-mode="sfx" hidden>
+        <header class="composer-head">
+          <div class="composer-title">
+            <h2>Sound FX</h2>
+            <span class="small muted">Foley, one-shots and ambient beds</span>
           </div>
-        </section>
-      </div>
+          <span class="badge soft">Stable Audio 3 · 1–47s stereo</span>
+        </header>
 
-      <!-- 4. SOUND EFFECTS INSPECTOR -->
-      <div class="stack mode-panel" data-mode="sfx" hidden>
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Sound Effects</span>
-            <span class="badge soft">1–47s Stereo</span>
-          </div>
+        <div class="composer-body">
+          <section class="composer-section">
+            <h3 class="section-title"><label for="sfx-description">Describe the sound</label></h3>
+            <textarea id="sfx-description" class="field hero-box" rows="4" placeholder="Heavy coastal rain pattering on a tin roof, distant low harbor foghorn, crisp close-mic droplets, no music, no speech."></textarea>
+            <div class="chip-row" id="sfx-starters"></div>
+          </section>
 
-          <label class="stack tight">
-            <span class="small strong">Describe the sound or ambience</span>
-            <textarea id="sfx-description" class="field" rows="4" placeholder="Heavy coastal rain pattering on a tin roof, distant low harbor foghorn, crisp close-mic droplets, no music, no speech."></textarea>
-          </label>
-
-          <div class="chip-row" id="sfx-starters"></div>
-
-          <div class="stack tight">
-            <span class="small muted">Made for</span>
-            <div class="seg two" id="sfx-role-seg" role="group" aria-label="Sound role"></div>
-          </div>
-
-          <div class="grid-two">
+          <section class="composer-section shape-grid" aria-label="Shape">
+            <div class="stack tight">
+              <span class="small muted">Made for</span>
+              <div class="seg two" id="sfx-role-seg" role="group" aria-label="Sound role"></div>
+            </div>
             <label class="stack tight">
               <span class="small muted">Length (1–47s)</span>
               <input type="number" id="sfx-duration" class="field mono" min="1" max="47" value="8">
@@ -457,245 +553,208 @@
                 <option value="4">4 variations</option>
               </select>
             </label>
-          </div>
+          </section>
           <div class="seg four" id="sfx-len-presets" role="group" aria-label="SFX length presets"></div>
-        </section>
-      </div>
+        </div>
 
-      <!-- 5. SHARED SOURCE CLIP + TRANSCRIBE / WORD ALIGN INSPECTOR -->
-      <div class="stack mode-panel" id="analyze-inspector" data-mode="analyze" hidden>
-        <!-- Shared Source Clip Card (Carries seamlessly between Transcribe & Word Align) -->
-        <section class="card">
-          <div class="row between">
-            <span class="eyebrow">Source Clip</span>
-            <span class="small muted">Audio or video</span>
+        <footer class="composer-actions">
+          <span class="small muted">Variations appear on the right · save the keepers</span>
+          <div id="primary-sfx" class="primary-slot"></div>
+        </footer>
+      </article>
+
+      <!-- 5. TRANSCRIPT (Transcribe → Align, one shared source clip) -->
+      <article class="card composer mode-panel" id="analyze-inspector" data-mode="analyze" hidden>
+        <header class="composer-head">
+          <div class="composer-title">
+            <h2>Transcript</h2>
+            <span class="small muted">Words, speakers and frame-accurate timings</span>
           </div>
+          <div class="seg model-seg" id="an-step-seg" role="group" aria-label="Transcript step"></div>
+        </header>
 
-          <div class="drop-slot" id="an-source-drop">
-            <div class="row between">
-              <div class="clip-meta">
-                <strong id="an-source-label">No clip selected</strong>
-                <span class="small muted" id="an-source-hint">Upload, pick from Media, or use your active stage take</span>
+        <div class="composer-body">
+          <section class="composer-section" aria-label="Source clip">
+            <div class="drop-slot" id="an-source-drop">
+              <div class="row between">
+                <div class="clip-meta">
+                  <strong id="an-source-label">No clip selected</strong>
+                  <span class="small muted" id="an-source-hint">Upload, pick from Media, or use your active stage take</span>
+                </div>
+                <button type="button" class="btn quiet compact" id="btn-an-clear" hidden>Clear</button>
               </div>
-              <button type="button" class="btn quiet compact" id="btn-an-clear" hidden>Clear</button>
+              <div class="grid-three">
+                <label class="btn compact upload-label">
+                  Upload file
+                  <input type="file" id="an-upload" accept="audio/*,video/*" hidden>
+                </label>
+                <button type="button" class="btn compact" id="btn-an-media">From Media</button>
+                <button type="button" class="btn compact" id="btn-an-stage">From a take</button>
+              </div>
             </div>
-            <div class="grid-three">
-              <label class="btn compact upload-label">
-                Upload file
-                <input type="file" id="an-upload" accept="audio/*,video/*" hidden>
-              </label>
-              <button type="button" class="btn compact" id="btn-an-media">From Media</button>
-              <button type="button" class="btn compact" id="btn-an-stage">Stage take</button>
+
+            <div class="stack tight" id="an-stems-box">
+              <span class="small muted">Isolate vocals before analysis</span>
+              <div class="seg two-grid" id="tr-stems-seg" role="group" aria-label="Vocal isolation"></div>
             </div>
-          </div>
+          </section>
 
-          <div class="stack tight" id="an-stems-box">
-            <span class="small muted">Isolate vocals before analysis</span>
-            <div class="seg two-grid" id="tr-stems-seg" role="group" aria-label="Vocal isolation"></div>
-          </div>
-        </section>
-
-        <!-- Transcribe-only controls -->
-        <section class="card" id="tr-settings-card">
-          <span class="eyebrow">Transcription Model</span>
-          <div class="stack tight" id="tr-engine-cards" role="group" aria-label="Transcription model"></div>
-
-          <label class="stack tight">
-            <span class="small muted">Spoken language</span>
-            <select id="tr-language" class="field">
-              <option value="">Auto-detect</option>
-              <option value="English">English</option>
-              <option value="Chinese">Chinese</option>
-              <option value="Japanese">Japanese</option>
-              <option value="Spanish">Spanish</option>
-              <option value="French">French</option>
-              <option value="German">German</option>
-              <option value="Korean">Korean</option>
-            </select>
-          </label>
-
-          <label class="check-row">
-            <span>Include word-level timestamps</span>
-            <input type="checkbox" id="tr-align-words" checked>
-          </label>
-        </section>
-
-        <!-- Word Align-only Timing Inspector -->
-        <section class="card" id="al-settings-card" hidden>
-          <div class="row between">
-            <span class="eyebrow">Word Timing Inspector</span>
-            <span class="small ink">24 fps frame grid</span>
-          </div>
-
-          <div class="slot-card" id="al-word-inspector">
-            <div class="row between">
-              <strong class="small" id="al-active-word">Click any aligned word to nudge</strong>
-              <span class="badge soft mono" id="al-active-frame">24 fps</span>
-            </div>
+          <section class="composer-section" id="tr-settings-card">
+            <h3 class="section-title">Transcription model</h3>
+            <div class="engine-cards" id="tr-engine-cards" role="group" aria-label="Transcription model"></div>
             <div class="grid-two">
-              <div class="stack tight">
-                <span class="small muted">Start</span>
-                <div class="row gap-xs">
-                  <input type="text" id="al-word-start" class="field mono compact-field-num" readonly placeholder="0.00s">
-                  <button type="button" class="btn compact mono" id="btn-nudge-start-minus" disabled>-20ms</button>
-                  <button type="button" class="btn compact mono" id="btn-nudge-start-plus" disabled>+20ms</button>
-                </div>
+              <label class="stack tight">
+                <span class="small muted">Spoken language</span>
+                <select id="tr-language" class="field">
+                  <option value="">Auto-detect</option>
+                  <option value="English">English</option>
+                  <option value="Chinese">Chinese</option>
+                  <option value="Japanese">Japanese</option>
+                  <option value="Spanish">Spanish</option>
+                  <option value="French">French</option>
+                  <option value="German">German</option>
+                  <option value="Korean">Korean</option>
+                </select>
+              </label>
+              <label class="check-row">
+                <span>Word-level timestamps</span>
+                <input type="checkbox" id="tr-align-words" checked>
+              </label>
+            </div>
+          </section>
+
+          <section class="composer-section top-rule" aria-labelledby="an-stage-heading">
+            <div class="row between wrap">
+              <div>
+                <h3 class="section-title" id="an-stage-heading">Speaker Turns &amp; Transcript</h3>
+                <span class="small muted" id="an-stage-sub">Click any word pill to inspect timing, or save a clean speaker turn as a voice</span>
               </div>
-              <div class="stack tight">
-                <span class="small muted">End</span>
-                <div class="row gap-xs">
-                  <input type="text" id="al-word-end" class="field mono compact-field-num" readonly placeholder="0.00s">
-                  <button type="button" class="btn compact mono" id="btn-nudge-end-minus" disabled>-20ms</button>
-                  <button type="button" class="btn compact mono" id="btn-nudge-end-plus" disabled>+20ms</button>
-                </div>
+              <div class="row gap-xs wrap">
+                <div class="seg compact-seg" id="an-view-seg" role="group" aria-label="Transcript view"></div>
+                <button type="button" class="btn soft-btn compact" id="btn-send-to-align">Align these words →</button>
               </div>
             </div>
-          </div>
+            <div id="an-turns-view" class="stack"></div>
+            <div id="an-text-view" hidden>
+              <textarea id="an-transcript-box" class="field script-box" rows="8" aria-label="Transcript text" placeholder="Transcribed speech or reference lines to align against the clip…"></textarea>
+            </div>
+          </section>
+        </div>
 
-          <label class="check-row">
-            <span>Refine phoneme edges for lip-sync</span>
-            <input type="checkbox" id="al-refine">
-          </label>
-        </section>
-
-        <!-- Shared Export & Handoff Card -->
-        <section class="card">
-          <span class="eyebrow">Subtitles &amp; Handoff</span>
-          <div class="grid-three">
-            <button type="button" class="btn compact" id="btn-export-srt" disabled>SRT</button>
-            <button type="button" class="btn compact" id="btn-export-vtt" disabled>WebVTT</button>
-            <button type="button" class="btn compact" id="btn-export-json" disabled>Word JSON</button>
-          </div>
-          <div class="grid-two">
-            <button type="button" class="btn soft-btn compact" data-open-task="Dub">Open in Dubbing</button>
-            <button type="button" class="btn soft-btn compact" data-open-task="Storyboard">Storyboard</button>
-          </div>
-        </section>
-      </div>
-
-    </aside>
+        <footer class="composer-actions">
+          <span class="small muted">Transcribe first, then align words for frame-accurate timing</span>
+          <div id="primary-analyze" class="primary-slot"></div>
+        </footer>
+      </article>
+    </section>
 
     <!-- =================================================================== -->
-    <!-- RIGHT MAIN STAGE: Unified Stage + Session Takes + Mode Workspace    -->
+    <!-- RESULTS: tool outputs, player, takes and hand-off                   -->
     <!-- =================================================================== -->
-    <section class="stage-column" aria-label="Audio stage and editor">
+    <aside class="outputs-column" aria-label="Results">
 
-      <!-- MODE WORKSPACE 1: TTS Script & Categorized Cue Composer -->
-      <div class="card mode-stage speech-composer" data-stage="tts">
-        <div class="row between wrap">
-          <div class="row gap-sm wrap">
-            <h2><label for="tts-text">Speech script</label></h2>
-            <span class="small muted" id="tts-script-subtitle">Single passage with inline Breeze vocal cues</span>
-          </div>
-          <div class="row gap-xs wrap">
-            <button type="button" class="btn compact" id="btn-undo-adapt" hidden>Undo adaptation</button>
-            <button type="button" class="btn soft-btn compact" id="btn-adapt-drama3">Adapt Drama 3 cues</button>
-            <button type="button" class="btn compact" id="btn-tts-soundstage" data-open-task="TTS">Multi-speaker Soundstage →</button>
-          </div>
-        </div>
-
-        <!-- Non-Destructive Drama 3 Cue Adaptation Preview Banner -->
-        <details id="tts-writer-settings" class="stack">
-          <summary>Adaptation writer settings</summary>
-          <div id="tts-writer-fields" class="stack"></div>
-        </details>
-
-        <div id="tts-adapt-banner" class="suggestion-banner" role="region" aria-label="Suggested cue adaptation" hidden>
-          <div class="row between wrap">
-            <strong class="small ink">Suggested Breeze-TTS-2 adaptation (direction separated from vocal cues)</strong>
-            <div class="row gap-xs">
-              <button type="button" class="btn primary compact" id="btn-accept-adapt">Accept suggestion</button>
-              <button type="button" class="btn compact" id="btn-keep-adapt">Keep original</button>
-            </div>
-          </div>
-          <div class="grid-two">
-            <div class="preview-box">
-              <span class="eyebrow-mini">Voice direction</span>
-              <p class="small" id="adapt-preview-dir"></p>
-            </div>
-            <div class="preview-box">
-              <span class="eyebrow-mini">Script &amp; cues</span>
-              <p class="small mono" id="adapt-preview-text"></p>
-            </div>
-          </div>
-        </div>
-
-        <p id="tts-qwen-script-tip" class="inline-tip small muted" hidden>
-          Qwen3-TTS speaks plain words without <code>[cues]</code> or <code>&lt;tags&gt;</code> (up to 1,000 characters). Shape timbre, emotion, and pacing in Voice description on the left.
-        </p>
-
-        <textarea id="tts-text" class="field script-box" aria-describedby="tts-script-subtitle tts-script-stats" rows="6" placeholder="We thought the signal faded in nineteen ninety-eight. (sighs) Yet every winter solstice, channel four wakes up."></textarea>
-        <div id="tts-tagbar"></div>
-        <p class="small muted" id="tts-script-hint">Select a cue to insert it at the cursor.</p>
-
-        <div class="row between wrap compose-actions">
-          <span class="small muted" id="tts-script-stats">0 characters</span>
-          <div id="primary-tts"></div>
-        </div>
-      </div>
-
-      <!-- MODE WORKSPACE 2: Voice Design Candidates & Saved Voices -->
-      <div class="card mode-stage" data-stage="voice_design" hidden>
+      <!-- Voices: candidates and saved voices -->
+      <section class="card mode-stage" data-stage="voice_design" hidden>
         <div class="row between wrap">
           <div>
-            <h2>Audition candidates</h2>
-            <span class="small muted">Compare generated voices and save your favorite to the Voice Library</span>
+            <h2>Candidates</h2>
+            <span class="small muted">Same line, different voices · save your favorite</span>
           </div>
-          <button type="button" class="btn compact" id="btn-vd-manage-voices">Browse Voice Library</button>
+          <button type="button" class="btn compact" id="btn-vd-manage-voices">Voice Library</button>
         </div>
         <div id="vd-candidates" class="cards-grid"></div>
-
         <div class="top-rule stack">
           <div class="row between">
-            <strong>Saved Voices</strong>
+            <strong>Saved voices</strong>
             <span class="small muted" id="voices-count-label"></span>
           </div>
           <div id="saved-voices-grid" class="cards-grid"></div>
         </div>
-      </div>
+      </section>
 
-      <!-- UNIFIED STAGE & SESSION TAKES CARD -->
-      <div class="card stage-card">
+      <!-- Sound FX: variations and saved sounds -->
+      <section class="card mode-stage" data-stage="sfx" hidden>
+        <div class="row between wrap">
+          <div>
+            <h2>Variations</h2>
+            <span class="small muted">Audition and save reusable beds or foley</span>
+          </div>
+          <button type="button" class="btn compact" id="btn-sfx-open-library">Sound Library</button>
+        </div>
+        <div id="sfx-results" class="cards-grid"></div>
+        <div class="top-rule stack">
+          <div class="row between">
+            <strong>Saved sounds &amp; ambience</strong>
+            <span class="small muted" id="sounds-count-label"></span>
+          </div>
+          <div id="saved-sounds-grid" class="cards-grid"></div>
+        </div>
+      </section>
+
+      <!-- Transcript: word timing + export -->
+      <section class="card mode-stage" id="al-settings-card" data-stage="analyze" hidden>
+        <div class="row between">
+          <h2>Word timing</h2>
+          <span class="badge soft mono">24 fps grid</span>
+        </div>
+        <div class="slot-card" id="al-word-inspector">
+          <div class="row between">
+            <strong class="small" id="al-active-word">Click any aligned word to nudge</strong>
+            <span class="badge soft mono" id="al-active-frame">24 fps</span>
+          </div>
+          <div class="grid-two">
+            <div class="stack tight">
+              <span class="small muted">Start</span>
+              <input type="text" id="al-word-start" class="field mono" readonly placeholder="0.00s" aria-label="Word start">
+              <div class="row gap-xs">
+                <button type="button" class="btn compact mono grow" id="btn-nudge-start-minus" disabled>-20ms</button>
+                <button type="button" class="btn compact mono grow" id="btn-nudge-start-plus" disabled>+20ms</button>
+              </div>
+            </div>
+            <div class="stack tight">
+              <span class="small muted">End</span>
+              <input type="text" id="al-word-end" class="field mono" readonly placeholder="0.00s" aria-label="Word end">
+              <div class="row gap-xs">
+                <button type="button" class="btn compact mono grow" id="btn-nudge-end-minus" disabled>-20ms</button>
+                <button type="button" class="btn compact mono grow" id="btn-nudge-end-plus" disabled>+20ms</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <label class="check-row">
+          <span>Refine phoneme edges for lip-sync</span>
+          <input type="checkbox" id="al-refine">
+        </label>
+      </section>
+
+      <section class="card mode-stage" data-stage="analyze" hidden>
+        <h2>Export &amp; hand off</h2>
+        <div class="grid-three">
+          <button type="button" class="btn" id="btn-export-srt" disabled>SRT</button>
+          <button type="button" class="btn" id="btn-export-vtt" disabled>WebVTT</button>
+          <button type="button" class="btn" id="btn-export-json" disabled>Word JSON</button>
+        </div>
+        <div class="grid-two">
+          <button type="button" class="btn soft-btn" data-open-task="Dub">Open in Dubbing</button>
+          <button type="button" class="btn soft-btn" data-open-task="Storyboard">Open in Storyboard</button>
+        </div>
+      </section>
+
+      <!-- Player + takes (persistent across every tool) -->
+      <section class="card stage-card" aria-labelledby="stage-heading">
         <div class="row between wrap">
           <div class="row gap-sm wrap">
-            <h2 id="stage-heading">Your takes</h2>
+            <h2 id="stage-heading">Takes</h2>
             <span class="small muted" id="stage-summary">No takes in this session yet</span>
           </div>
-
-          <div class="row gap-sm wrap" id="stage-actions" hidden>
-            <!-- Stem Solo Bar when Transcribe produces isolated vocals/background -->
-            <div class="seg compact-seg" id="stem-solo-seg" role="group" aria-label="Audition stem" hidden></div>
-
-            <button type="button" class="btn compact" id="btn-stage-to-align">Word Align</button>
-            <button type="button" class="btn compact" id="btn-stage-to-music">Add Underscore</button>
-            <button type="button" class="btn soft-btn compact" id="btn-use-in-toggle" aria-expanded="false" aria-controls="use-in-tray">
-              <span>Use in</span>
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
-            </button>
-          </div>
         </div>
 
-        <!-- Collapsible 'Use in ▾' Handoff Tray -->
-        <div id="use-in-tray" class="handoff-tray" hidden>
-          <span class="small muted">Open or reuse in another workspace:</span>
-          <div class="row gap-xs wrap">
-            <button type="button" class="btn compact" data-open-task="TTS">Soundstage</button>
-            <button type="button" class="btn compact" data-open-task="Dub">Dubbing</button>
-            <button type="button" class="btn compact" data-open-task="Storyboard">Storyboard</button>
-            <button type="button" class="btn compact" data-open-task="Remake">Remake</button>
-            <button type="button" class="btn compact" data-open-video="MiniMax H3">H3 Video</button>
-            <button type="button" class="btn compact" id="btn-open-library-hub">Voice &amp; Sound Library</button>
-          </div>
-        </div>
-
-        <!-- Calm Empty State -->
         <div id="stage-empty" class="h3-ak-stage-empty">
           <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#66d8bb" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
           <strong id="stage-empty-title">No speech takes yet</strong>
           <span id="stage-empty-sub">Choose a voice, enter a script, then select Synthesize. Your takes will appear here.</span>
         </div>
 
-        <!-- Playback, A/B comparison, and word sync -->
         <div id="stage-loaded" class="h3-ak-stage" hidden>
           <div class="row between wrap">
             <div class="row gap-sm">
@@ -704,104 +763,87 @@
             </div>
             <div class="seg dark-seg" id="ab-slot-seg" role="group" aria-label="Compare takes A and B" hidden></div>
           </div>
-
           <audio id="stage-audio" controls preload="metadata" style="width:100%"></audio>
           <div id="stage-word-sync" class="h3-ak-words"></div>
         </div>
 
-        <!-- Session Takes Strip -->
+        <div class="row gap-sm wrap stage-actions" id="stage-actions" hidden>
+          <div class="seg compact-seg" id="stem-solo-seg" role="group" aria-label="Audition stem" hidden></div>
+          <button type="button" class="btn compact" id="btn-stage-to-align">Align words</button>
+          <button type="button" class="btn compact" id="btn-stage-to-music">Add underscore</button>
+          <button type="button" class="btn soft-btn compact" id="btn-use-in-toggle" aria-expanded="false" aria-controls="use-in-tray">
+            <span>Send to</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>
+          </button>
+        </div>
+
+        <div id="use-in-tray" class="handoff-tray" hidden>
+          <span class="small muted">Open or reuse in another workspace:</span>
+          <div class="row gap-xs wrap">
+            <button type="button" class="btn compact" data-open-task="TTS">Soundstage</button>
+            <button type="button" class="btn compact" data-open-task="Dub">Dubbing</button>
+            <button type="button" class="btn compact" data-open-task="Storyboard">Storyboard</button>
+            <button type="button" class="btn compact" data-open-task="Remake">Remake</button>
+            <button type="button" class="btn compact" data-open-video="MiniMax H3">H3 Video</button>
+          </div>
+        </div>
+
         <div id="session-takes-wrap" class="stack tight" hidden>
-          <div class="cards-grid compact-takes-grid" id="session-takes-grid"></div>
+          <div class="take-list" id="session-takes-grid"></div>
           <button type="button" class="btn compact" id="btn-all-takes" aria-controls="session-takes-grid" aria-expanded="false" hidden></button>
         </div>
-      </div>
+      </section>
 
-      <!-- MODE WORKSPACE 3: Native Song & Music Draft + Structure Editor -->
-      <div class="card mode-stage" id="song-music-stage" data-stage="music" hidden>
-        <div class="row between wrap">
-          <div class="row gap-sm">
-            <h2>Draft &amp; Structure</h2>
-            <span class="small muted" id="sm-readiness-note"></span>
-          </div>
-          <div class="row gap-xs">
-            <button type="button" class="btn compact" id="btn-sm-undo" hidden>Undo suggestion</button>
-            <div class="seg compact-seg" id="sm-draft-tabs" role="group" aria-label="Draft view">
-              <button type="button" id="tab-sm-lyrics" aria-pressed="true">Lyrics &amp; Cues</button>
-              <button type="button" id="tab-sm-score" aria-pressed="false" hidden>ABC Score</button>
+      <!-- Music: mix & duck beneath dialogue -->
+      <section class="card mode-stage" data-stage="music" hidden>
+        <button type="button" class="disclosure-btn" id="btn-sm-duck-toggle" aria-expanded="false" aria-controls="sm-duck-box">
+          <span class="section-title">Mix &amp; duck under dialogue</span>
+          <span class="badge soft" id="duck-depth-badge">Auto -6 dB</span>
+        </button>
+
+        <div id="sm-duck-box" class="stack" hidden>
+          <span class="small muted">Lay an instrumental beneath a speech take; it dips while people talk.</span>
+
+          <div class="slot-subcard">
+            <div class="row between gap-sm">
+              <div class="clip-meta">
+                <span class="eyebrow-mini">Dialogue</span>
+                <strong class="small" id="duck-speech-label">Choose a speech take…</strong>
+              </div>
+              <div class="row gap-xs">
+                <button type="button" class="btn compact" id="btn-duck-pick-speech">Choose</button>
+                <label class="btn compact upload-label">
+                  Upload
+                  <input type="file" id="duck-speech-upload" accept="audio/*,video/*" hidden>
+                </label>
+              </div>
             </div>
+            <input type="hidden" id="duck-speech-path">
           </div>
-        </div>
 
-        <!-- Writer Suggestion Banner (/song/api/write) -->
-        <div id="sm-suggestion-banner" class="suggestion-banner" hidden>
-          <div class="row between wrap">
-            <strong class="small ink">Suggested song draft</strong>
-            <div class="row gap-xs">
-              <button type="button" class="btn primary compact" id="btn-sm-accept">Accept suggestion</button>
-              <button type="button" class="btn compact" id="btn-sm-keep">Keep original</button>
+          <div class="slot-subcard">
+            <div class="row between gap-sm">
+              <div class="clip-meta">
+                <span class="eyebrow-mini">Under it</span>
+                <strong class="small" id="duck-music-label">Active music take (or choose clip)</strong>
+              </div>
+              <div class="row gap-xs">
+                <button type="button" class="btn compact" id="btn-duck-pick-music">Choose</button>
+                <label class="btn compact upload-label">
+                  Upload
+                  <input type="file" id="duck-music-upload" accept="audio/*,video/*" hidden>
+                </label>
+              </div>
             </div>
+            <input type="hidden" id="duck-music-path">
           </div>
-          <pre id="sm-suggestion-preview" class="suggestion-pre"></pre>
+
+          <span class="small muted">How far the music dips</span>
+          <div class="seg compact-seg" id="duck-depth-seg" role="group" aria-label="Ducking depth"></div>
+          <button type="button" class="btn primary" id="btn-duck-mix">Mix ducked stem</button>
         </div>
-
-        <div id="sm-song-check" class="song-check-box" hidden></div>
-
-        <div id="sm-lyrics-pane" class="stack">
-          <div class="row between wrap">
-            <div class="chip-row" id="sm-structure-pills"></div>
-            <div class="chip-row" id="sm-section-inserts"></div>
-          </div>
-          <textarea id="sm-lyrics" class="field script-box" rows="8" placeholder="[Verse]&#10;Write or generate lyrics, or add [Instrumental] cues for underscore…"></textarea>
-        </div>
-
-        <div id="sm-score-pane" class="stack" hidden>
-          <textarea id="sm-abc" class="field script-box mono" rows="8" placeholder="X:1&#10;T:Untitled&#10;M:4/4&#10;K:C"></textarea>
-        </div>
-      </div>
-
-      <!-- MODE WORKSPACE 4: Sound Effects Variations & Saved Sounds -->
-      <div class="card mode-stage" data-stage="sfx" hidden>
-        <div class="row between wrap">
-          <div>
-            <h2>Generated variations</h2>
-            <span class="small muted">Audition variations and save reusable ambient beds or foley cues</span>
-          </div>
-          <button type="button" class="btn compact" id="btn-sfx-open-library">Browse Sound Library</button>
-        </div>
-        <div id="sfx-results" class="cards-grid"></div>
-
-        <div class="top-rule stack">
-          <div class="row between">
-            <strong>Saved Sounds &amp; Ambience</strong>
-            <span class="small muted" id="sounds-count-label"></span>
-          </div>
-          <div id="saved-sounds-grid" class="cards-grid"></div>
-        </div>
-      </div>
-
-      <!-- MODE WORKSPACE 5: Unified Transcribe & Word Align Editor -->
-      <div class="card mode-stage" id="analyze-stage" data-stage="analyze" hidden>
-        <div class="row between wrap">
-          <div>
-            <h2 id="an-stage-heading">Speaker Turns &amp; Transcript</h2>
-            <span class="small muted" id="an-stage-sub">Click any word pill to inspect timing, or save a clean speaker turn as a voice</span>
-          </div>
-          <div class="row gap-xs wrap">
-            <div class="seg compact-seg" id="an-view-seg" role="group" aria-label="Transcript view"></div>
-            <button type="button" class="btn soft-btn compact" id="btn-send-to-align">Open in Word Align →</button>
-          </div>
-        </div>
-
-        <!-- Speaker Turns & Word Pills View -->
-        <div id="an-turns-view" class="stack"></div>
-
-        <!-- Editable Plain Text View -->
-        <div id="an-text-view" hidden>
-          <textarea id="an-transcript-box" class="field script-box" rows="8" placeholder="Transcribed speech or reference lines to align against the clip…"></textarea>
-        </div>
-      </div>
-
-    </section>
+      </section>
+    </aside>
   </main>
 </div>
 

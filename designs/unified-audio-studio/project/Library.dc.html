@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Audio Studio — Library and Mix</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: #065547; text-decoration: none; }
+a:hover { color: #076e5d; }
+:focus-visible { outline: 2px solid #076e5d; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 14px; line-height: 1.45;">
+
+  <header aria-label="Audio Studio" style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; align-items: center; gap: 10px;">
+      <span aria-hidden="true" style="width: 32px; height: 32px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center;">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"></path><path d="M8 7v10"></path><path d="M4 10v4"></path><path d="M16 6v12"></path><path d="M20 9v6"></path></svg>
+      </span>
+      <strong style="font-size: 16px; letter-spacing: -0.01em;">Audio Studio</strong>
+    </div>
+    <span aria-hidden="true" style="width: 1px; height: 22px; background: {{t.line}};"></span>
+    <span style="font-weight: 600;">Night Signal · Ep. 4</span>
+    <div style="flex: 1 1 auto;"></div>
+    <button type="button" onClick="{{showEngines}}" style="display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 999px; background: {{t.surface}}; font-size: 13px; font-weight: 600;">
+      <span aria-hidden="true" style="width: 8px; height: 8px; border-radius: 999px; background: {{t.accent}};"></span>3 engines warm
+    </button>
+  </header>
+
+  <div style="display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; padding: 16px 20px 24px; width: 100%; max-width: 1680px; margin: 0 auto;">
+
+    <nav aria-label="Audio tools" style="flex: 1 1 200px; max-width: 224px; min-width: min(200px, 100%); display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="padding: 0 10px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: {{t.muted}};">Create</span>
+        <a href="Main.dc.html" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; color: {{t.text}}; font-weight: 600;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0"></path><path d="M12 18v3"></path></svg>
+          <span style="flex: 1;">Speech</span><span style="font-size: 12px; color: {{t.muted}}; font-family: 'IBM Plex Mono', monospace;">6</span>
+        </a>
+        <a href="Voices.dc.html" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; color: {{t.text}}; font-weight: 600;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0"></path><path d="M18 8v6"></path><path d="M21 10v2"></path></svg>
+          <span style="flex: 1;">Voices</span><span style="font-size: 12px; color: {{t.muted}}; font-family: 'IBM Plex Mono', monospace;">2</span>
+        </a>
+        <a href="MusicAndSFX.dc.html" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; color: {{t.text}}; font-weight: 600;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+          <span style="flex: 1;">Music</span><span style="padding: 1px 7px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 11.5px; font-weight: 700;">62%</span>
+        </a>
+        <a href="MusicAndSFX.dc.html" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; color: {{t.text}}; font-weight: 600;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h3l3-7 4 14 3-7h5"></path></svg>
+          <span style="flex: 1;">Sound FX</span><span style="font-size: 12px; color: {{t.muted}}; font-family: 'IBM Plex Mono', monospace;">4</span>
+        </a>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="padding: 0 10px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: {{t.muted}};">Understand</span>
+        <a href="TranscribeAndAlign.dc.html" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; color: {{t.text}}; font-weight: 600;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"></path><path d="M4 12h10"></path><path d="M4 18h7"></path><path d="M17 15l2 2 3-4"></path></svg>
+          <span style="flex: 1;">Transcript</span>
+        </a>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 4px;">
+        <span style="padding: 0 10px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: {{t.muted}};">Reuse</span>
+        <a href="Library.dc.html" aria-current="page" style="display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 10px; border-radius: 9px; background: {{t.soft}}; color: {{t.ink}}; font-weight: 700;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5"></path><path d="M9 19V5"></path><path d="M14 19l-2-14"></path><path d="M20 19l-4-13"></path></svg>
+          <span style="flex: 1;">Library</span><span style="font-size: 12px; font-family: 'IBM Plex Mono', monospace;">38</span>
+        </a>
+      </div>
+    </nav>
+
+    <!-- ============ LIBRARY ============ -->
+    <main style="flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; background: {{t.surface}}; border: 1px solid {{t.line}}; border-radius: 14px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-bottom: 1px solid {{t.line}};">
+        <div style="display: flex; flex-direction: column;">
+          <h1 style="margin: 0; font-size: 20px; letter-spacing: -0.01em;">Library</h1>
+          <span style="font-size: 13px; color: {{t.muted}};">Shared with Soundstage, Dubbing and Storyboard</span>
+        </div>
+        <div role="tablist" aria-label="Library sections" style="display: inline-flex; gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.raised}};">
+          <sc-for list="{{tabs}}" as="tb" hint-placeholder-count="3">
+            <button type="button" role="tab" onClick="{{tb.pick}}" aria-selected="{{tb.pressed}}" style="min-height: 34px; padding: 0 14px; border: 0; border-radius: 6px; background: {{tb.bg}}; color: {{tb.color}}; box-shadow: {{tb.shadow}}; font-size: 13px; font-weight: 700;">{{tb.label}} <span style="font-family: 'IBM Plex Mono', monospace; font-weight: 500;">{{tb.count}}</span></button>
+          </sc-for>
+        </div>
+      </div>
+
+      <sc-if value="{{isAssets}}" hint-placeholder-val="{{true}}">
+        <div style="display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 20px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+            <label style="flex: 1 1 240px; display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border: 1px solid {{t.line}}; border-radius: 9px; background: {{t.bg}};">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+              <input type="search" placeholder="{{searchHint}}" aria-label="Search library" style="flex: 1; min-width: 0; border: 0; background: transparent; color: {{t.text}}; outline: none;">
+            </label>
+            <sc-for list="{{groups}}" as="g" hint-placeholder-count="4">
+              <button type="button" onClick="{{g.pick}}" aria-pressed="{{g.pressed}}" style="min-height: 34px; padding: 0 12px; border: 1px solid {{g.border}}; border-radius: 999px; background: {{g.bg}}; color: {{g.color}}; font-size: 13px; font-weight: 600;">{{g.label}}</button>
+            </sc-for>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px;">
+            <sc-for list="{{items}}" as="it" hint-placeholder-count="6">
+              <article style="display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1.5px solid {{it.border}}; border-radius: 12px; background: {{t.surface}};">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                  <span aria-hidden="true" style="width: 40px; height: 40px; flex: none; border-radius: {{it.radius}}; background: {{it.avBg}}; color: {{it.avInk}}; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px;">{{it.initials}}</span>
+                  <div style="flex: 1; min-width: 0; display: flex; flex-direction: column;">
+                    <strong style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{it.name}}</strong>
+                    <span style="font-size: 12px; color: {{t.muted}};">{{it.meta}}</span>
+                  </div>
+                  <button type="button" aria-label="Preview {{it.name}}" style="width: 36px; height: 36px; flex: none; border: 1px solid {{t.line}}; border-radius: 999px; background: {{t.surface}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center;">
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"></path></svg>
+                  </button>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 4px;">
+                  <sc-for list="{{it.tags}}" as="tg" hint-placeholder-count="2">
+                    <span style="padding: 1px 8px; border-radius: 999px; background: {{t.raised}}; color: {{t.muted}}; font-size: 11.5px; font-weight: 600;">{{tg}}</span>
+                  </sc-for>
+                </div>
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" onClick="{{it.use}}" style="flex: 1; min-height: 36px; border: 0; border-radius: 8px; background: {{it.useBg}}; color: {{it.useInk}}; font-size: 13px; font-weight: 700;">{{it.useLabel}}</button>
+                  <button type="button" aria-label="More for {{it.name}}" style="width: 36px; min-height: 36px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.surface}}; color: {{t.muted}}; font-weight: 700;">···</button>
+                </div>
+              </article>
+            </sc-for>
+          </div>
+        </div>
+      </sc-if>
+
+      <!-- Engines: every serving knob in one place -->
+      <sc-if value="{{isEngines}}" hint-placeholder-val="{{false}}">
+        <div style="display: flex; flex-direction: column; gap: 10px; padding: 16px 20px 20px;">
+          <p style="margin: 0; font-size: 13px; color: {{t.muted}};">Warm engines answer in seconds. Sleeping ones wake in about 20 s. Stop any you are not using to free GPU memory.</p>
+          <div style="overflow-x: auto; border: 1px solid {{t.line}}; border-radius: 12px;">
+            <table style="width: 100%; min-width: 640px; border-collapse: collapse; font-size: 13.5px;">
+              <thead>
+                <tr style="background: {{t.raised}}; text-align: left;">
+                  <th scope="col" style="padding: 10px 12px;">Engine</th>
+                  <th scope="col" style="padding: 10px 12px;">Used by</th>
+                  <th scope="col" style="padding: 10px 12px;">Serving</th>
+                  <th scope="col" style="padding: 10px 12px;">Memory</th>
+                  <th scope="col" style="padding: 10px 12px;">State</th>
+                </tr>
+              </thead>
+              <tbody>
+                <sc-for list="{{engines}}" as="e" hint-placeholder-count="6">
+                  <tr style="border-top: 1px solid {{t.line}};">
+                    <th scope="row" style="padding: 10px 12px; text-align: left;">{{e.name}}</th>
+                    <td style="padding: 10px 12px; color: {{t.muted}};">{{e.used}}</td>
+                    <td style="padding: 10px 12px;"><select aria-label="Serving for {{e.name}}" style="min-height: 34px; padding: 0 6px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.bg}}; color: {{t.text}};"><option>{{e.serving}}</option><option>ComfyUI</option></select></td>
+                    <td style="padding: 10px 12px; font-family: 'IBM Plex Mono', monospace;">{{e.mem}}</td>
+                    <td style="padding: 10px 12px;"><button type="button" onClick="{{e.toggle}}" style="min-height: 32px; padding: 0 10px; border: 1px solid {{e.border}}; border-radius: 999px; background: {{e.bg}}; color: {{e.ink}}; font-size: 12.5px; font-weight: 700;">{{e.state}}</button></td>
+                  </tr>
+                </sc-for>
+              </tbody>
+            </table>
+          </div>
+          <span style="align-self: flex-start; padding: 3px 10px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warnInk}}; font-size: 12px; font-weight: 600;">Breeze-TTS-2 weights are research / non-commercial</span>
+        </div>
+      </sc-if>
+    </main>
+
+    <!-- ============ RIGHT: Mix & duck ============ -->
+    <aside aria-labelledby="mix-h" style="flex: 1 1 340px; max-width: 420px; min-width: min(320px, 100%); display: flex; flex-direction: column; gap: 12px;">
+      <section style="display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid {{t.line}}; border-radius: 14px; background: {{t.surface}};">
+        <div style="display: flex; flex-direction: column;">
+          <h2 id="mix-h" style="margin: 0; font-size: 15px;">Mix &amp; duck</h2>
+          <span style="font-size: 12.5px; color: {{t.muted}};">Lay music or a bed under dialogue; it dips while people talk</span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <span style="font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: {{t.muted}};">Dialogue</span>
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}};">
+            <span aria-hidden="true" style="width: 34px; height: 34px; border-radius: 999px; background: {{t.spk1Bg}}; color: {{t.spk1Ink}}; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px;">MA</span>
+            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column;"><strong style="font-size: 13.5px;">Speech · Take 6</strong><span style="font-size: 12px; color: {{t.muted}};">Mara · 14.2 s</span></div>
+            <button type="button" style="min-height: 34px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; font-size: 12.5px; font-weight: 600;">Change</button>
+          </div>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <span style="font-size: 11.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: {{t.muted}};">Under it</span>
+          <div style="display: flex; align-items: center; gap: 10px; padding: 10px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.bg}};">
+            <span aria-hidden="true" style="width: 34px; height: 34px; border-radius: 8px; background: {{t.soft}}; color: {{t.ink}}; display: inline-flex; align-items: center; justify-content: center;">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+            </span>
+            <div style="flex: 1; min-width: 0; display: flex; flex-direction: column;"><strong style="font-size: 13.5px;">Night Drive · instrumental</strong><span style="font-size: 12px; color: {{t.muted}};">Music 3 · 1:28</span></div>
+            <button type="button" style="min-height: 34px; padding: 0 10px; border: 1px solid {{t.line}}; border-radius: 7px; background: {{t.surface}}; font-size: 12.5px; font-weight: 600;">Change</button>
+          </div>
+        </div>
+
+        <!-- Two-lane preview shows the dip -->
+        <div aria-hidden="true" style="display: flex; flex-direction: column; gap: 4px; padding: 10px; border-radius: 10px; background: {{t.bg}};">
+          <div style="display: flex; align-items: center; gap: 2px; height: 26px;">
+            <sc-for list="{{dlg}}" as="d" hint-placeholder-count="48">
+              <span style="flex: 1; height: {{d}}px; border-radius: 2px; background: {{t.spk1Ink}};"></span>
+            </sc-for>
+          </div>
+          <div style="display: flex; align-items: center; gap: 2px; height: 26px;">
+            <sc-for list="{{mus}}" as="m" hint-placeholder-count="48">
+              <span style="flex: 1; height: {{m}}px; border-radius: 2px; background: {{t.accent}};"></span>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <span style="font-size: 12.5px; color: {{t.muted}};">How far the music dips</span>
+          <div role="group" aria-label="Duck depth" style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 3px; border: 1px solid {{t.line}}; border-radius: 8px; background: {{t.raised}};">
+            <sc-for list="{{depths}}" as="dp" hint-placeholder-count="4">
+              <button type="button" onClick="{{dp.pick}}" aria-pressed="{{dp.pressed}}" style="min-height: 34px; border: 0; border-radius: 6px; background: {{dp.bg}}; color: {{dp.color}}; box-shadow: {{dp.shadow}}; font-size: 12.5px; font-weight: 700;">{{dp.label}}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="display: flex; gap: 8px;">
+          <button type="button" style="flex: 1; min-height: 44px; border: 1px solid {{t.line}}; border-radius: 10px; background: {{t.surface}}; font-weight: 700;">Preview</button>
+          <button type="button" onClick="{{mix}}" style="flex: 2; min-height: 44px; border: 0; border-radius: 10px; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">Mix to new take</button>
+        </div>
+        <sc-if value="{{mixed}}" hint-placeholder-val="{{false}}">
+          <div role="status" style="display: flex; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; background: {{t.soft}}; color: {{t.ink}}; font-weight: 600;">
+            <span>Take 7 · ducked mix added</span><a href="Main.dc.html" style="color: {{t.ink}};">Open →</a>
+          </div>
+        </sc-if>
+      </section>
+    </aside>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { tab: 'voices', group: 'all', depth: 'auto', mixed: false, inUse: 'v1', engines: { breeze: 'Warm', drama3: 'Sleeping', qwen: 'Stopped', music: 'Busy', stable: 'Warm', asr: 'Warm' } };
+  }
+  renderVals() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    const t = dark ? {
+      bg: '#111b18', surface: '#192522', raised: '#20332d', line: '#31453e', dash: '#4a6b5f', text: '#eaf2ee', muted: '#a8bfb5',
+      accent: '#66d8bb', accentInk: '#07241d', soft: '#1c3a32', ink: '#8ee6cf', warnBg: '#3d2f11', warnInk: '#fde7b0',
+      spk1Bg: '#17324d', spk1Ink: '#9ec9ff', spk2Bg: '#233c1b', spk2Ink: '#c2f075'
+    } : {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#eaf1ee', line: '#d6e1dc', dash: '#a2bbb0', text: '#182421', muted: '#4a5c56',
+      accent: '#076e5d', accentInk: '#ffffff', soft: '#dff0ea', ink: '#065547', warnBg: '#fbf1dc', warnInk: '#6e4700',
+      spk1Bg: '#e6effa', spk1Ink: '#154985', spk2Bg: '#e7f4e4', spk2Ink: '#1d5e2a'
+    };
+    const s = this.state;
+    const seg = (on) => ({ bg: on ? t.surface : 'transparent', color: on ? t.text : t.muted, shadow: on ? '0 1px 2px rgba(0,0,0,0.12)' : 'none', pressed: on ? 'true' : 'false' });
+    const VOICES = [
+      ['v1', 'Mara — warm radio host', 'Designed · Breeze', ['Night Signal cast', 'EN/ZH'], 'cast'],
+      ['v2', 'Night host', 'Designed today', ['Night Signal cast'], 'cast'],
+      ['v3', 'Old lighthouse keeper', 'Cloned from clip', ['Narrators'], 'narr'],
+      ['v4', 'Caller #3', 'From transcript turn', ['Night Signal cast'], 'cast'],
+      ['v5', 'Documentary narrator', 'Designed · Qwen3', ['Narrators', '11 langs'], 'narr'],
+      ['v6', 'Teen protagonist', 'Soundstage cast', ['Blackthorn'], 'other']
+    ];
+    const SOUNDS = [
+      ['s1', 'Rain on tin roof', 'Bed · 8 s loop', ['Ambience'], 'amb'],
+      ['s2', 'Radio static burst', 'One-shot · 1.2 s', ['Foley'], 'fol'],
+      ['s3', 'Night Drive · instrumental', 'Music · 1:28', ['Underscore'], 'mus'],
+      ['s4', 'Harbor foghorn', 'One-shot · 4 s', ['Foley'], 'fol'],
+      ['s5', 'Small office room tone', 'Bed · 30 s loop', ['Ambience'], 'amb']
+    ];
+    const isVoices = s.tab === 'voices';
+    const src = isVoices ? VOICES : SOUNDS;
+    const GROUPS = isVoices ? [['all', 'All'], ['cast', 'Night Signal cast'], ['narr', 'Narrators'], ['other', 'Other']] : [['all', 'All'], ['amb', 'Ambience'], ['fol', 'Foley'], ['mus', 'Underscore']];
+    const group = GROUPS.find((g) => g[0] === s.group) ? s.group : 'all';
+    const pal = [[t.spk1Bg, t.spk1Ink], [t.spk2Bg, t.spk2Ink], [t.soft, t.ink]];
+    const ENG = [['breeze', 'Breeze-TTS-2', 'Speech, Voices', 'SGLang-Omni', '7.5 GB'], ['drama3', 'Drama 3', 'Speech, Soundstage', 'SGLang-Omni', '9.1 GB'], ['qwen', 'Qwen3-TTS 1.7B', 'Speech, Voices', 'Resident worker', '3.4 GB'], ['music', 'Music 3', 'Music', 'Cloud API', '—'], ['stable', 'Stable Audio 3', 'Sound FX, Music', 'ComfyUI', '4.2 GB'], ['asr', 'MOSS Diarize', 'Transcript', 'Resident worker', '2.8 GB']];
+    const stCol = { Warm: [t.soft, t.ink, t.dash], Busy: [t.soft, t.ink, t.accent], Sleeping: [t.raised, t.muted, t.line], Stopped: [t.surface, t.muted, t.line] };
+    const cycle = { Warm: 'Sleeping', Sleeping: 'Stopped', Stopped: 'Warm', Busy: 'Busy' };
+    const depthDb = { light: -3, auto: -6, deep: -12, under: -18 }[s.depth];
+    const dlg = Array.from({ length: 48 }, (_, i) => { const talk = (i > 4 && i < 20) || (i > 27 && i < 43); return talk ? 6 + Math.round(Math.abs(Math.sin(i * 0.9) * 16)) : 2; });
+    const mus = Array.from({ length: 48 }, (_, i) => { const talk = (i > 4 && i < 20) || (i > 27 && i < 43); const base = 10 + Math.round(Math.abs(Math.sin(i * 0.4) * 10)); return talk ? Math.max(3, Math.round(base * Math.pow(10, depthDb / 20))) : base; });
+    return {
+      t,
+      tabs: [['voices', 'Voices', VOICES.length], ['sounds', 'Sounds', SOUNDS.length], ['engines', 'Engines', ENG.length]].map(([id, label, count]) => ({ label, count, ...seg(s.tab === id), pick: () => this.setState({ tab: id, group: 'all' }) })),
+      showEngines: () => this.setState({ tab: 'engines' }),
+      isAssets: s.tab !== 'engines', isEngines: s.tab === 'engines',
+      searchHint: isVoices ? 'Search voices by name, trait or project' : 'Search sounds',
+      groups: GROUPS.map(([id, label]) => ({ label, pressed: group === id ? 'true' : 'false', bg: group === id ? t.soft : t.surface, border: group === id ? t.dash : t.line, color: group === id ? t.ink : t.text, pick: () => this.setState({ group: id }) })),
+      items: src.filter((x) => group === 'all' || x[4] === group).map(([id, name, meta, tags], i) => {
+        const on = s.inUse === id;
+        return { name, meta, tags, initials: name.split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase(),
+          radius: isVoices ? '999px' : '9px', avBg: pal[i % 3][0], avInk: pal[i % 3][1],
+          border: on ? t.accent : t.line, useBg: on ? t.accent : t.soft, useInk: on ? t.accentInk : t.ink,
+          useLabel: on ? (isVoices ? 'In Speech ✓' : 'In mix ✓') : (isVoices ? 'Use in Speech' : 'Use in mix'),
+          use: () => this.setState({ inUse: id }) };
+      }),
+      engines: ENG.map(([id, name, used, serving, mem]) => {
+        const st = s.engines[id]; const c = stCol[st];
+        return { name, used, serving, mem, state: st, bg: c[0], ink: c[1], border: c[2], toggle: () => this.setState({ engines: { ...s.engines, [id]: cycle[st] } }) };
+      }),
+      dlg, mus,
+      depths: [['light', 'Light −3'], ['auto', 'Auto −6'], ['deep', 'Deep −12'], ['under', 'Bed −18']].map(([id, label]) => ({ label, ...seg(s.depth === id), pick: () => this.setState({ depth: id, mixed: false }) })),
+      mix: () => this.setState({ mixed: true }), mixed: s.mixed
+    };
+  }
+}
+</script>
+</body>
+</html>
