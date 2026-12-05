@@ -408,7 +408,7 @@ def _upload_archive_parts(
     init_payload = init_resp.json()
     upload_id = str(init_payload.get("upload_id") or "") if isinstance(init_payload, dict) else ""
     if not upload_id:
-        raise H3Error("Workshop did not return a valid upload session.")
+        raise H3Error("Remote server did not return a valid upload session.")
 
     if parallel_parts:
         part_workers = min(_MAX_PARALLEL_UPLOADS, max(2, (size + IO_CHUNK_BYTES - 1) // IO_CHUNK_BYTES))
@@ -535,7 +535,7 @@ def _complete_multipart_upload(
         completed = True
         result = comp_resp.json()
         if not isinstance(result, dict) or not result.get("message"):
-            raise H3Error("Workshop did not confirm the save.")
+            raise H3Error("Remote server did not confirm the save.")
         return result
     finally:
         if not completed:
@@ -571,7 +571,7 @@ def _upload_archive_multipart(
     if on_saving is not None:
         on_saving()
     else:
-        progress(f"Saving {display} on Workshop…")
+        progress(f"Saving {display} on remote server…")
     return _complete_multipart_upload(
         client, upload_url, base_url, upload_id, upload_params, cancel_check=cancel_check
     )
@@ -579,7 +579,8 @@ def _upload_archive_multipart(
 
 def push_remote_projects(
     base_url: str, selections: Sequence, *, store, runtime, conflict: str,
-    storyboard_takes: str, proxy: str, progress: Callable[[str], None],
+    storyboard_takes: str, proxy: str | None = None, headers: Mapping[str, str] | None = None,
+    progress: Callable[[str], None],
     on_progress_update: Callable[[dict[str, Any]], None] | None = None,
     cancel: TransferCancelToken | None = None,
 ) -> list[dict[str, Any]]:
@@ -602,7 +603,7 @@ def push_remote_projects(
     ordered_results: list[dict[str, Any] | None] = [None] * total_items
     timeout = httpx.Timeout(60, connect=10, read=600)
     limits = httpx.Limits(max_connections=24, max_keepalive_connections=16, keepalive_expiry=30.0)
-    normalized_base = base_url.rstrip("/")
+    normalized_base = normalize_server_url(base_url)
     upload_url = f"{normalized_base}/api/projects/transfer/upload"
     multipart_supported = True
     has_uncommitted_changes = False
@@ -611,9 +612,13 @@ def push_remote_projects(
         if cancel is not None:
             cancel.check(idx)
 
+    client_kwargs = http_client_options(proxy)
+    if headers:
+        client_kwargs["headers"] = dict(headers)
+
     with (
         TemporaryDirectory(prefix="h3-project-push-") as directory,
-        httpx.Client(timeout=timeout, limits=limits, **http_client_options(proxy)) as client,
+        httpx.Client(timeout=timeout, limits=limits, **client_kwargs) as client,
     ):
         tmp_root = Path(directory)
 
@@ -633,7 +638,7 @@ def push_remote_projects(
                 raise _translate_http_error(response, normalized_base)
             parsed = response.json()
             if not isinstance(parsed, dict):
-                raise H3Error("Workshop returned an invalid overwrite target.")
+                raise H3Error("Remote server returned an invalid overwrite target.")
             return parsed
 
         def prepare_item(idx: int) -> _PreparedPush:
@@ -650,8 +655,8 @@ def push_remote_projects(
                     idx,
                     phase="Checking",
                     progress=0.02,
-                    detail="Checking on Workshop…",
-                    single_desc=f"Checking {display} on Workshop…",
+                    detail="Checking remote server…",
+                    single_desc=f"Checking {display} on remote server…",
                     force=True,
                 )
                 # Hash local project while Workshop hashes destination project in parallel.
@@ -667,8 +672,8 @@ def push_remote_projects(
                     idx,
                     phase="Checking",
                     progress=0.02,
-                    detail="Checking on Workshop…",
-                    single_desc=f"Checking {display} on Workshop…",
+                    detail="Checking remote server…",
+                    single_desc=f"Checking {display} on remote server…",
                     force=True,
                 )
                 target = fetch_overwrite_target(kind, project_id, name)
@@ -781,7 +786,7 @@ def push_remote_projects(
                 raise _translate_http_error(response, normalized_base)
             parsed = response.json()
             if not isinstance(parsed, dict) or not parsed.get("message"):
-                raise H3Error("Workshop did not confirm the save.")
+                raise H3Error("Remote server did not confirm the save.")
             return parsed
 
         def make_upload_callbacks(idx: int, display: str) -> tuple[Callable[[int, int], None], Callable[[], None]]:
@@ -801,8 +806,8 @@ def push_remote_projects(
                     idx,
                     phase="Saving",
                     progress=0.99,
-                    detail="Saving on Workshop…",
-                    single_desc=f"Saving {display} on Workshop…",
+                    detail="Saving on remote server…",
+                    single_desc=f"Saving {display} on remote server…",
                     force=True,
                 )
 
@@ -849,7 +854,7 @@ def push_remote_projects(
                             phase="Uploading",
                             progress=0.05,
                             detail=f"0 B / {format_bytes(size)}" if size > 0 else "",
-                            single_desc=f"Uploading {display} to Workshop…",
+                            single_desc=f"Uploading {display}…",
                             force=True,
                         )
                         on_upload_bytes, on_saving = make_upload_callbacks(0, display)
@@ -933,7 +938,7 @@ def push_remote_projects(
                                     phase="Uploading",
                                     progress=0.05,
                                     detail=f"0 B / {format_bytes(size)}" if size > 0 else "",
-                                    single_desc=f"Uploading {display} to Workshop…",
+                                    single_desc=f"Uploading {display}…",
                                     force=True,
                                 )
                                 on_upload_bytes, on_saving = make_upload_callbacks(idx, display)
@@ -979,7 +984,7 @@ def push_remote_projects(
                         drain_completes(keep_at_most=0)
         finally:
             if has_uncommitted_changes:
-                tracker.set_stage(0.97, "Saving pushed projects on Workshop…")
+                tracker.set_stage(0.97, "Saving pushed projects on remote server…")
                 try:
                     commit_resp = client.post(f"{upload_url}/commit")
                     if commit_resp.status_code not in (404, 405) and not commit_resp.is_success:

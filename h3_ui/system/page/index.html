@@ -237,7 +237,7 @@
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"></path><path d="m5 12 7-7 7 7"></path></svg>
                 <span id="local-push-label">Push</span>
               </button>
-              <span class="small selection-note" id="local-push-hint">Connect a Tailscale workshop to push</span>
+              <span class="small selection-note" id="local-push-hint">Connect a server to push</span>
             </div>
           </div>
 
@@ -266,6 +266,10 @@
             <h2>Transfer</h2>
             <span class="small muted label-strong" id="transfer-conn-label">Not connected</span>
           </div>
+          <div class="seg mode-seg" role="group" aria-label="Connection method" id="transfer-mode-seg" hidden>
+            <button type="button" id="transfer-mode-tailscale" data-mode="tailscale" aria-pressed="true">Tailscale</button>
+            <button type="button" id="transfer-mode-url" data-mode="url" aria-pressed="false">URL</button>
+          </div>
           <div id="session-load" role="status"></div>
 
           <!-- Not connected: choose a destination -->
@@ -279,32 +283,32 @@
               <p id="tailscale-status" class="small muted" role="status"></p>
             </div>
 
-            <div class="divider-label" id="url-divider" hidden><span>or a Studio / Workshop URL</span></div>
+            <div id="url-connect-section" class="stack-10">
+              <form id="remote-load-form" class="url-form">
+                <label class="grow">
+                  <span class="sr-only">Remote Studio or Workshop URL</span>
+                  <input type="url" class="field mono full" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
+                </label>
+                <button type="submit" class="btn" id="remote-load-btn">Connect</button>
+              </form>
 
-            <form id="remote-load-form" class="url-form">
-              <label class="grow">
-                <span class="sr-only">Remote Studio or Workshop URL</span>
-                <input type="url" class="field mono full" id="remote-url" placeholder="https://your-server.modal.run or http://host:7860">
-              </label>
-              <button type="submit" class="btn" id="remote-load-btn">Connect</button>
-            </form>
+              <details class="disclosure" id="remote-auth">
+                <summary>Authentication · optional</summary>
+                <div class="disclosure-body auth-grid">
+                  <label class="stack small muted">
+                    <span>Modal-Key</span>
+                    <input type="text" class="field mono" id="modal-key" autocomplete="off">
+                  </label>
+                  <label class="stack small muted">
+                    <span>Modal-Secret</span>
+                    <input type="password" class="field mono" id="modal-secret" autocomplete="off">
+                  </label>
+                </div>
+              </details>
+            </div>
 
             <div class="callout fail small" id="remote-error" role="alert" hidden></div>
-
-            <details class="disclosure" id="remote-auth">
-              <summary>Authentication · optional</summary>
-              <div class="disclosure-body auth-grid">
-                <label class="stack small muted">
-                  <span>Modal-Key</span>
-                  <input type="text" class="field mono" id="modal-key" autocomplete="off">
-                </label>
-                <label class="stack small muted">
-                  <span>Modal-Secret</span>
-                  <input type="password" class="field mono" id="modal-secret" autocomplete="off">
-                </label>
-              </div>
-            </details>
-            <p class="small muted">Import works with any Studio or Workshop URL. Pushing needs a Tailscale workshop.</p>
+            <p class="small muted" id="transfer-connect-hint">Import and push work with any Studio or Workshop URL or Tailscale workshop.</p>
           </div>
 
           <!-- Connected -->
@@ -336,6 +340,7 @@
                 <span class="small muted" id="transfer-push-sub"></span>
               </button>
             </div>
+            <p class="small muted" id="transfer-push-unsupported" hidden>This remote server does not support push yet — update and redeploy it to enable push.</p>
 
             <div id="transfer-pull-summary" class="stack-10">
               <dl class="stat-pair">

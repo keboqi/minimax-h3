@@ -310,8 +310,8 @@ a:hover { text-decoration: underline; }
 
 .tab-panel { display: flex; flex-direction: column; gap: 16px; }
 .split { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }
-.main-col { flex: 999 1 540px; min-width: 0; }
-.aside-col { flex: 1 1 420px; min-width: 0; }
+.main-col { flex: 1.5 1 520px; min-width: 0; }
+.aside-col { flex: 1 1 440px; min-width: 0; }
 
 .panel {
   display: flex;
@@ -995,6 +995,8 @@ a:hover { text-decoration: underline; }
 }
 
 .transfer-rail { display: flex; flex-direction: column; gap: 12px; }
+.mode-seg { display: flex; width: 100%; }
+.mode-seg button { flex: 1 1 0; justify-content: center; }
 .peer-list { display: flex; flex-direction: column; gap: 6px; }
 .peer-card {
   display: flex;

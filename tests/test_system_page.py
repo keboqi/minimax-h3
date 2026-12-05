@@ -532,6 +532,55 @@ class SystemPageTests(unittest.TestCase):
             self.assertEqual([it["phase"] for it in push_run["items"]], ["Pushed", "Up to date"])
             self.assertEqual([it["state"] for it in push_run["items"]], ["done", "up_to_date"])
 
+        # 2b. URL-based push forwards Modal auth headers, omits proxy, and exposes run["url"].
+        with patch("h3_ui.system.page.push_remote_projects", side_effect=fake_push) as mock_url_push:
+            self.ok(self.client.post(f"{API}/projects/import", json={
+                "url": "https://studio.example.modal.run",
+                "direction": "push",
+                "items": [
+                    {"kind": "storyboard", "id": "sb-1", "name": "Film Alpha"},
+                    {"kind": "soundstage", "id": "ss-1", "name": "Stage Beta"},
+                ],
+                "conflict": "overwrite",
+                "modal_key": "key-123",
+                "modal_secret": "sec-456",
+            }))
+            url_push_run = self.wait_run("import")
+            self.assertEqual(url_push_run["direction"], "push")
+            self.assertIsNone(url_push_run["peer_id"])
+            self.assertEqual(url_push_run["url"], "https://studio.example.modal.run")
+            self.assertEqual(mock_url_push.call_args.args[0], "https://studio.example.modal.run")
+            self.assertNotIn("proxy", mock_url_push.call_args.kwargs)
+            self.assertEqual(
+                mock_url_push.call_args.kwargs["headers"],
+                {"Modal-Key": "key-123", "Modal-Secret": "sec-456"},
+            )
+
+        self.refused(
+            self.client.post(f"{API}/projects/import", json={
+                "direction": "push",
+                "items": [{"kind": "storyboard", "id": "sb-1"}],
+            }),
+            "Enter a remote server URL or select a Tailscale Workshop",
+        )
+
+        # 2c. /projects/remote reports push capability accurately for new vs legacy servers.
+        with patch("h3_ui.system.page.fetch_remote_projects", return_value={
+            "app": "Prism Studio",
+            "schema_version": 1,
+            "push": True,
+            "projects": [],
+        }):
+            new_remote = self.ok(self.client.post(f"{API}/projects/remote", json={"url": "https://new.example.com"}))
+            self.assertTrue(new_remote["push"])
+        with patch("h3_ui.system.page.fetch_remote_projects", return_value={
+            "app": "Prism Studio",
+            "schema_version": 1,
+            "projects": [],
+        }):
+            legacy_remote = self.ok(self.client.post(f"{API}/projects/remote", json={"url": "https://old.example.com"}))
+            self.assertFalse(legacy_remote["push"])
+
         # 3. UI assets serve the unified transfer progress card and abort controls
         html = self.client.get("/system/").text
         css = self.client.get("/system/app.css").text

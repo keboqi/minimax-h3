@@ -346,6 +346,7 @@ class SystemRun(Run):
     backend: dict[str, Any] | None = None
     direction: str | None = None
     peer_id: str | None = None
+    url: str | None = None
     progress: float | None = None
     items: list[dict[str, Any]] | None = None
     cancel: TransferCancelToken | None = field(default=None, repr=False, compare=False)
@@ -358,6 +359,7 @@ class SystemRun(Run):
             "backend": self.backend,
             "direction": self.direction,
             "peer_id": self.peer_id,
+            "url": self.url,
             "progress": self.progress,
             "items": items_snapshot,
         }
@@ -533,6 +535,7 @@ class SystemPageState:
         )
         return {
             "app": data.get("app") or "remote server",
+            "push": bool(data.get("push") or data.get("private_workshop") or "schema_version" not in data),
             "projects": projects,
             "counts": counts,
         }
@@ -828,7 +831,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             data = fetch_remote_projects(peer.url, proxy=proxy, timeout=8)
             if data.get("private_workshop") is not True:
                 raise H3Error("This Tailscale peer is not serving private Workshop project transfers.")
-            return data
+            return {**data, "push": True}
         return pages.remote_projects(
             str(body.get("url") or ""),
             str(body.get("modal_key") or ""),
@@ -858,11 +861,13 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         if not isinstance(body, dict):
             raise H3Error("Invalid import request.")
         owner = _owner(request)
-        url = str(body.get("url") or "")
+        url = str(body.get("url") or "").strip()
         peer_id = str(body.get("peer_id") or "")
         direction = str(body.get("direction") or "pull")
-        if direction not in {"pull", "push"} or (direction == "push" and not peer_id):
-            raise H3Error("Select a Tailscale Workshop to push projects.")
+        if direction not in {"pull", "push"}:
+            raise H3Error(f"Unsupported transfer direction: {direction!r}")
+        if not peer_id and not url:
+            raise H3Error("Enter a remote server URL or select a Tailscale Workshop.")
         raw_items = body.get("items")
         if not isinstance(raw_items, list) or not raw_items:
             raise H3Error("Select at least one project to import.")
@@ -921,8 +926,8 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 results = push_remote_projects(
                     target, selections, store=pages.services.store, runtime=pages.services.runtime_config(),
                     conflict=conflict, storyboard_takes=storyboard_takes,
-                    proxy=transport["proxy"], progress=lambda status: on_progress(None, status),
-                    on_progress_update=on_progress_update, cancel=cancel_token,
+                    headers=headers, progress=lambda status: on_progress(None, status),
+                    on_progress_update=on_progress_update, cancel=cancel_token, **transport,
                 )
             else:
                 results = import_remote_projects(
@@ -957,7 +962,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         )
         return start(SystemRun(
             owner, IMPORT, IMPORT, status=initial_status,
-            direction=direction, peer_id=peer_id or None,
+            direction=direction, peer_id=peer_id or None, url=None if peer_id else url,
             progress=0.0, items=initial_items, cancel=cancel_token,
         ), work)
 

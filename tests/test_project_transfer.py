@@ -97,10 +97,11 @@ def test_private_workshop_push_and_export(tmp_path: Path, monkeypatch):
     install_project_transfer_routes(public_app, store=dst_store, runtime_config=lambda: dst_runtime)
 
     with TestClient(private_app) as private, TestClient(public_app) as public:
-        assert public.put("/api/projects/transfer/upload").status_code == 404
-        assert public.get("/api/projects/transfer/upload/overwrite").status_code == 404
+        assert public.get("/api/projects/transfer/list").json()["push"] is True
+        assert "private_workshop" not in public.get("/api/projects/transfer/list").json()
         assert private.post("/api/projects/transfer/import", json={}).status_code == 404
         assert private.get("/api/projects/transfer/list").json()["private_workshop"] is True
+        assert private.get("/api/projects/transfer/list").json()["push"] is True
         client_type = httpx.Client
         uploads = []
         change_target = False
@@ -158,6 +159,37 @@ def test_private_workshop_push_and_export(tmp_path: Path, monkeypatch):
         legacy = True
         assert push("overwrite")["status"] == "overwritten"
         assert uploads[-1] >= audio.stat().st_size
+
+        # URL-based push (without proxy, with Modal auth headers) works against the public app too.
+        seen_auth: list[tuple[str | None, str | None]] = []
+
+        def forward_public(request):
+            seen_auth.append((request.headers.get("modal-key"), request.headers.get("modal-secret")))
+            response = public.request(
+                request.method, request.url.raw_path.decode(), headers=request.headers, content=request.content,
+            )
+            return httpx.Response(response.status_code, json=response.json())
+
+        monkeypatch.setattr(
+            remote.httpx,
+            "Client",
+            lambda **kwargs: client_type(
+                headers=kwargs.get("headers"),
+                transport=httpx.MockTransport(forward_public),
+            ),
+        )
+        url_result, = remote.push_remote_projects(
+            "https://studio.example.modal.run/system/",
+            [("soundstage", project_id)],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="overwrite",
+            storyboard_takes="all",
+            headers={"Modal-Key": "mk-test", "Modal-Secret": "ms-test"},
+            progress=lambda _: None,
+        )
+        assert url_result["status"] == "up_to_date"
+        assert seen_auth and all(pair == ("mk-test", "ms-test") for pair in seen_auth)
 
 def test_tailscale_discovery_requires_online_tagged_tailnet_addresses(monkeypatch):
     from h3_app.project_transfer.tailscale import DEFAULT_TAG, Peer, Tailscale

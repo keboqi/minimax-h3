@@ -71,11 +71,14 @@
     remoteServerApp: "",
     remoteApp: "",
     remoteLoadedUrl: "",
+    remoteCanPush: false,
     remoteError: "",
     remoteProjects: [],
     remoteSelected: new Set(),
     tailscalePeers: [],
     tailscaleStatus: "",
+    transferMode: "url",
+    transferModeChosen: false,
     lastTransfer: null,
     confirmAbortAll: false,
     transferDirection: "pull",
@@ -416,7 +419,7 @@
   };
   const localProjects = () => app.projects?.projects || [];
   const isConnected = () => Boolean(app.remoteLoadedUrl);
-  const canPush = () => Boolean(app.tailscalePeer && app.remoteLoadedUrl);
+  const canPush = () => Boolean(app.remoteLoadedUrl && (app.tailscalePeer || app.remoteCanPush));
   const transferBusy = () => Boolean(app.remoteLoading || app.startingRuns.has("import") || app.runs.import?.active);
   const peerById = (id) => (app.tailscalePeers || []).find((peer) => peer.id === id) || null;
   const peerLink = (peer) => {
@@ -486,6 +489,9 @@
     $("local-push-btn").disabled = !count || transferBusy();
     $("local-push-label").textContent = `Push ${count} to ${remoteName()}`;
     $("local-push-hint").hidden = pushable;
+    $("local-push-hint").textContent = isConnected()
+      ? "Connected server does not support push yet"
+      : "Connect a server to push";
 
     const confirmBox = $("local-batch-confirm");
     confirmBox.hidden = !app.confirmBatchClear || count === 0;
@@ -699,9 +705,9 @@
 
   // Projects: transfer rail ------------------------------------------------------
   const renderPeers = () => {
-    $("tailscale-projects").hidden = !app.tailscaleEnabled;
-    $("url-divider").hidden = !app.tailscaleEnabled;
-    if (!app.tailscaleEnabled) return;
+    const showTailscale = Boolean(app.tailscaleEnabled && app.transferMode === "tailscale");
+    $("tailscale-projects").hidden = !showTailscale;
+    if (!showTailscale) return;
     const peers = app.tailscalePeers || [];
     const busy = transferBusy();
     $("tailscale-refresh").disabled = Boolean(app.tailscaleDiscovering) || busy;
@@ -734,13 +740,25 @@
   const renderTransferPanel = () => {
     const connected = isConnected();
     const busy = transferBusy();
+    const mode = app.tailscaleEnabled ? app.transferMode : "url";
+    $("transfer-mode-seg").hidden = !app.tailscaleEnabled;
+    if (app.tailscaleEnabled) {
+      $("transfer-mode-tailscale").setAttribute("aria-pressed", String(mode === "tailscale"));
+      $("transfer-mode-url").setAttribute("aria-pressed", String(mode === "url"));
+      $("transfer-mode-tailscale").disabled = busy;
+      $("transfer-mode-url").disabled = busy;
+    }
     $("transfer-connect").hidden = connected;
     $("transfer-connected").hidden = !connected;
     $("transfer-conn-label").textContent = app.remoteLoading ? "Connecting…" : (connected ? "Connected" : "Not connected");
+    $("url-connect-section").hidden = mode !== "url";
     $("remote-load-btn").disabled = busy;
     $("remote-load-btn").textContent = app.remoteLoading && !app.connectingPeer ? "Connecting…" : "Connect";
     $("remote-error").hidden = !app.remoteError;
     $("remote-error").textContent = app.remoteError || "";
+    $("transfer-connect-hint").textContent = mode === "tailscale"
+      ? "Connect to a Workshop on your tailnet to import or push projects."
+      : "Import and push work with any Studio or Workshop URL. Add Modal-Key / Modal-Secret if required.";
     renderPeers();
     if (!connected) return;
 
@@ -748,8 +766,10 @@
     $("conn-sub").textContent = [remoteSub(), plural(app.remoteProjects.length, "project")].filter(Boolean).join(" · ");
     $("remote-disconnect").disabled = busy;
 
-    const pushing = app.transferDirection === "push";
-    $("transfer-direction").hidden = !app.tailscalePeer;
+    const pushable = canPush();
+    const pushing = pushable && app.transferDirection === "push";
+    $("transfer-direction").hidden = !pushable;
+    $("transfer-push-unsupported").hidden = pushable;
     $("transfer-pull").setAttribute("aria-pressed", String(!pushing));
     $("transfer-push").setAttribute("aria-pressed", String(pushing));
     $("transfer-pull").disabled = busy;
@@ -811,7 +831,7 @@
     $("route-from-sub").textContent = from.sub;
     $("route-to-name").textContent = to.name;
     $("route-to-sub").textContent = to.sub;
-    $("route-swap").hidden = !app.tailscalePeer;
+    $("route-swap").hidden = !canPush();
     $("route-swap").disabled = transferBusy();
     $("review-pick-title").textContent = pushing ? "Projects on this server" : `Projects on ${name}`;
     $("review-pick-sub").textContent = `Grouped by type. Badges compare each project with ${destLabel}.`;
@@ -970,7 +990,7 @@
 
   const openReview = (direction = app.transferDirection) => {
     if (!isConnected()) return;
-    app.transferDirection = direction === "push" && app.tailscalePeer ? "push" : "pull";
+    app.transferDirection = direction === "push" && canPush() ? "push" : "pull";
     app.reviewShow = "all";
     app.reviewQuery = "";
     $("review-search").value = "";
@@ -1416,6 +1436,9 @@
       const data = await post("/projects/remote", payload);
       app.tailscalePeer = peer;
       app.remoteLoadedUrl = peer || payload.url;
+      app.remoteCanPush = Boolean(peer || data.push !== false);
+      app.transferMode = peer ? "tailscale" : "url";
+      app.transferModeChosen = true;
       app.remoteApp = data.app || "";
       app.remoteServerApp = peer ? (peerById(peer)?.name || data.app || "Workshop") : (data.app || "remote server");
       app.remoteProjects = data.projects || [];
@@ -1442,6 +1465,7 @@
     if (transferBusy()) return;
     app.tailscalePeer = null;
     app.remoteLoadedUrl = "";
+    app.remoteCanPush = false;
     app.remoteServerApp = "";
     app.remoteApp = "";
     app.remoteProjects = [];
@@ -1453,7 +1477,28 @@
     queueFit();
   };
 
-  const discoverWorkshop = async () => {
+  const switchTransferMode = (mode) => {
+    if (transferBusy() || (mode !== "tailscale" && mode !== "url")) return;
+    if (mode === "tailscale" && !app.tailscaleEnabled) return;
+    const changingMode = app.transferMode !== mode;
+    app.transferMode = mode;
+    app.transferModeChosen = true;
+    app.remoteError = "";
+    const connectedWrongMode = isConnected() && (mode === "url" ? Boolean(app.tailscalePeer) : !app.tailscalePeer);
+    if (connectedWrongMode) {
+      disconnectRemote();
+    } else if (changingMode) {
+      renderTransferPanel();
+      queueFit();
+    }
+    if (mode === "tailscale" && app.tailscaleEnabled && !app.tailscaleDiscovered) {
+      discoverWorkshop({autoConnect: false});
+    } else if (mode === "url" && !isConnected()) {
+      $("remote-url").focus();
+    }
+  };
+
+  const discoverWorkshop = async ({autoConnect = true} = {}) => {
     app.tailscaleDiscovered = true;
     app.tailscaleDiscovering = true;
     app.tailscaleStatus = "Looking for workshops on Tailscale…";
@@ -1462,7 +1507,7 @@
       const {peers} = await request("GET", "/projects/tailscale");
       app.tailscalePeers = peers || [];
       app.tailscaleStatus = app.tailscalePeers.length ? "" : "No tagged workshop is online.";
-      if (app.tailscalePeers.length === 1 && !app.remoteLoadedUrl) {
+      if (autoConnect && app.transferMode === "tailscale" && app.tailscalePeers.length === 1 && !app.remoteLoadedUrl) {
         app.tailscaleDiscovering = false;
         await loadTransferProjects({peer_id: app.tailscalePeers[0].id}, app.tailscalePeers[0].id);
       }
@@ -1496,16 +1541,19 @@
   const startReviewedTransfer = guard(async () => {
     const pushing = app.transferDirection === "push";
     const picked = pushing ? selectedLocalProjects() : selectedRemoteProjects();
-    if (!picked.length || (pushing && !app.tailscalePeer)) return;
+    if (!picked.length || (pushing && !canPush())) return;
     const items = picked.map((p) => ({kind: p.kind, id: p.id, name: p.name || ""}));
-    const payload = pushing
+    const payload = app.tailscalePeer
       ? {
-        peer_id: app.tailscalePeer, direction: "push", items,
-        conflict: app.conflict, storyboard_takes: app.storyboardTakes,
+        peer_id: app.tailscalePeer,
+        direction: pushing ? "push" : "pull",
+        items,
+        conflict: app.conflict,
+        storyboard_takes: app.storyboardTakes,
       }
       : {
-        url: app.tailscalePeer ? "" : app.remoteLoadedUrl,
-        peer_id: app.tailscalePeer,
+        url: app.remoteLoadedUrl,
+        direction: pushing ? "push" : "pull",
         items,
         conflict: app.conflict,
         storyboard_takes: app.storyboardTakes,
@@ -1612,10 +1660,23 @@
     toast(data.outcome?.message || "Project removed.");
   });
 
-  const refreshTransferDestination = guard(async (peerId) => {
-    if (!peerId || app.tailscalePeer !== peerId || app.remoteLoading) return;
-    const data = await post("/projects/remote", {peer_id: peerId});
-    if (app.tailscalePeer !== peerId || app.remoteLoading) return;
+  const refreshTransferDestination = guard(async (peerId, targetUrl) => {
+    if (app.remoteLoading) return;
+    let payload = null;
+    if (peerId && app.tailscalePeer === peerId) {
+      payload = {peer_id: peerId};
+    } else if (targetUrl && !app.tailscalePeer && app.remoteLoadedUrl === targetUrl) {
+      payload = {
+        url: targetUrl,
+        modal_key: $("modal-key").value,
+        modal_secret: $("modal-secret").value,
+      };
+    } else {
+      return;
+    }
+    const data = await post("/projects/remote", payload);
+    if (peerId ? app.tailscalePeer !== peerId : (app.tailscalePeer || app.remoteLoadedUrl !== targetUrl)) return;
+    if (app.remoteLoading) return;
     app.remoteProjects = data.projects || [];
     const keys = new Set(app.remoteProjects.map(projectKey));
     app.remoteSelected = new Set([...app.remoteSelected].filter((key) => keys.has(key)));
@@ -1651,7 +1712,7 @@
       if (run.error) continue;
       if (kind === "unload") reloadSection("backend");
       if (kind === "import") {
-        if (run.direction === "push") refreshTransferDestination(run.peer_id);
+        if (run.direction === "push") refreshTransferDestination(run.peer_id, run.url);
         else reloadSection("projects");
       }
     }
@@ -1727,6 +1788,11 @@
     session: ["transfer discovery and operation status", "/session", (data, before) => {
       takeRuns(data.runs, before);
       app.tailscaleEnabled = Boolean(data.tailscale_projects);
+      if (app.tailscaleEnabled && !app.transferModeChosen && !isConnected()) {
+        app.transferMode = "tailscale";
+      } else if (!app.tailscaleEnabled) {
+        app.transferMode = "url";
+      }
       renderTransferPanel();
       if (app.tab === "projects" && app.tailscaleEnabled && !app.tailscaleDiscovered) discoverWorkshop();
     }],
@@ -1913,8 +1979,10 @@
       });
     }));
 
-    $("tailscale-refresh").addEventListener("click", discoverWorkshop);
+    $("tailscale-refresh").addEventListener("click", () => discoverWorkshop({autoConnect: false}));
     $("remote-disconnect").addEventListener("click", disconnectRemote);
+    $("transfer-mode-tailscale").addEventListener("click", () => switchTransferMode("tailscale"));
+    $("transfer-mode-url").addEventListener("click", () => switchTransferMode("url"));
 
     for (const direction of ["pull", "push"]) {
       $(`transfer-${direction}`).addEventListener("click", () => {
@@ -1933,7 +2001,7 @@
     $("run-retry").addEventListener("click", retryFailedTransfer);
 
     $("route-swap").addEventListener("click", () => {
-      if (!app.tailscalePeer) return;
+      if (!canPush()) return;
       app.transferDirection = app.transferDirection === "push" ? "pull" : "push";
       app.reviewShow = "all";
       renderReview();

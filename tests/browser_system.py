@@ -55,10 +55,18 @@ def check_system_page(browser):
                 runs["unload"] = run("new-unload", "Unloaded", revision=1, backend={"mode": "workshop"})
         if path == "projects/remote":
             peer_reads += 1
+            body = route.request.post_data_json or {}
+            if body.get("url"):
+                return route.fulfill(json={"app": "Remote Studio", "push": True, "projects": [local_board] if len(pushed) > 1 else []})
             return route.fulfill(json={"projects": [local_board] if pushed else []})
         if path == "projects/import":
-            pushed.append(route.request.post_data_json)
-            runs["import"] = run("push", "Finished", direction="push", peer_id="test-peer", message="Sent projects.")
+            body = route.request.post_data_json or {}
+            pushed.append(body)
+            runs["import"] = run(
+                f"push-{len(pushed)}", "Finished",
+                direction="push", peer_id=body.get("peer_id"), url=body.get("url"),
+                message="Sent projects.",
+            )
         if path in {"run", "session", "scan", "unload", "projects/import"}:
             return route.fulfill(json={"runs": runs, "tailscale_projects": True})
         payloads = {
@@ -110,6 +118,35 @@ def check_system_page(browser):
     assert pushed[0]["storyboard_takes"] == "none"
     assert pushed[0]["direction"] == "push"
     assert peer_reads == 2
+
+    # Switch from Tailscale to URL mode, connect to a URL, and push via URL.
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.get_by_role("button", name="Back to projects").click()
+    main_box = page.locator("#projects-manage .main-col").bounding_box()
+    aside_box = page.locator("#projects-manage .aside-col").bounding_box()
+    assert main_box and aside_box and aside_box["width"] >= 540, (main_box, aside_box)
+
+    page.get_by_role("button", name="URL", exact=True).click()
+    expect(page.locator("#remote-url")).to_be_visible()
+    page.locator("#remote-url").fill("https://remote.studio.test")
+    page.get_by_role("button", name="Connect", exact=True).click()
+    expect(page.locator("#conn-name")).to_have_text("Remote Studio")
+    page.get_by_role("button", name="Push there").click()
+    page.get_by_role("button", name="Review push of 1 project").click()
+    expect(page.locator("#transfer-destination")).to_contain_text("Remote Studio")
+    page.get_by_role("button", name="Push 1 project").click()
+    page.get_by_role("button", name="New transfer").click()
+    page.get_by_role("button", name="Swap direction").click()
+    expect(page.locator("#remote-projects-list")).to_contain_text("Local board")
+    assert pushed[1]["url"] == "https://remote.studio.test"
+    assert pushed[1]["direction"] == "push"
+    assert not pushed[1].get("peer_id")
+    assert peer_reads == 4
+
+    # Switch back to Tailscale mode easily.
+    page.get_by_role("button", name="Back to projects").click()
+    page.get_by_role("button", name="Tailscale", exact=True).click()
+    expect(page.locator("#tailscale-peers")).to_be_visible()
 
     page.get_by_role("tab", name="Models & Engines").click()
     expect(page.locator("#models-load")).to_contain_text("Inventory unavailable")
