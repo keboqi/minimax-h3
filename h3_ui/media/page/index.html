@@ -527,23 +527,56 @@
   <div class="sheet-body layers-workspace decompose-workspace">
     <section class="layer-preview">
       <div class="layer-bar"><h3 id="decompose-preview-title">Source image</h3><span class="small muted" id="decompose-size"></span></div>
-      <div class="layer-stage"><img id="decompose-source" alt=""></div>
+      <div class="layer-stage">
+        <div class="decompose-stage-wrap" id="decompose-stage-wrap">
+          <img id="decompose-source" alt="" draggable="false">
+          <div class="bbox-overlay" id="decompose-bbox-overlay" hidden aria-label="Draw bounding boxes on the image"></div>
+        </div>
+      </div>
       <div class="layer-caption small muted name" id="decompose-name"></div>
     </section>
     <form class="layer-card stack" id="decompose-form">
-      <div><h3>Decomposition settings</h3><p class="small muted">Ming-Image 0.1 Design-Layer</p></div>
-      <div class="row layer-count-row">
+      <div><h3>Decomposition settings</h3><p class="small muted">Ming-Image 0.2 Design-Layer</p></div>
+      <div class="row layer-mode-row">
+        <span class="grow">Mode</span>
+        <div class="seg" id="layer-mode-seg" role="group" aria-label="Decomposition mode">
+          <button type="button" data-layer-mode="general" aria-pressed="true">Design</button>
+          <button type="button" data-layer-mode="rigging" aria-pressed="false">Rigging</button>
+          <button type="button" data-layer-mode="bbox" aria-pressed="false">Boxes</button>
+        </div>
+      </div>
+      <div class="row layer-count-row" id="layer-count-row">
         <label class="grow" for="layer-count">Number of layers</label>
         <div class="layer-count">
           <button type="button" class="btn icon" id="layer-fewer" aria-label="Fewer layers">−</button>
-          <input class="field" type="number" id="layer-count" min="2" max="9" step="1" value="4" required>
+          <input class="field" type="number" id="layer-count" min="2" max="35" step="1" value="4" required>
           <button type="button" class="btn icon" id="layer-more" aria-label="More layers">+</button>
         </div>
       </div>
-      <label class="stack">Layer plan (optional)
-        <textarea class="field" id="layer-plan" rows="4" maxlength="4000" placeholder="Title and labels&#10;Foreground illustration&#10;Background"></textarea>
-        <span class="small muted">Describe each layer on its own line, from front to back.</span>
-      </label>
+      <div class="row layer-res-row">
+        <span class="grow">Working resolution</span>
+        <div class="seg" id="layer-res-seg" role="group" aria-label="Working resolution">
+          <button type="button" data-layer-res="1024" aria-pressed="true">1024</button>
+          <button type="button" data-layer-res="512" aria-pressed="false">512</button>
+        </div>
+      </div>
+      <p class="small muted" id="layer-res-hint" hidden>Tip: 512 uses less VRAM for 15–35 layer decompositions.</p>
+      <div class="stack" id="layer-plan-section">
+        <div class="row" id="layer-plan-head">
+          <label class="grow" for="layer-plan">Layer plan (optional)</label>
+          <button type="button" class="btn small" id="layer-auto-plan">Auto-plan</button>
+        </div>
+        <textarea class="field" id="layer-plan" rows="5" maxlength="8000" placeholder="Layer 1: Title and labels&#10;Layer 2: Foreground subject&#10;Layer 3: Background"></textarea>
+        <span class="small muted" id="layer-plan-help">Describe each layer front to back, or click Auto-plan to draft it with Gemini.</span>
+      </div>
+      <div class="stack" id="layer-bbox-section" hidden>
+        <div class="row">
+          <span class="grow">Drawn boxes (<span id="bbox-count">0</span> + background)</span>
+          <button type="button" class="btn small" id="bbox-clear" disabled>Clear</button>
+        </div>
+        <span class="small muted">Click and drag on the preview image to mark foreground elements (normalized 0–999 xyxy).</span>
+        <div id="bbox-list" class="stack tight"></div>
+      </div>
       <p class="note-box small">Ming estimates what’s behind overlapping elements. You can inspect those areas in the layer editor.</p>
       <details class="line-above">
         <summary>Seed and memory</summary>

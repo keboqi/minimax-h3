@@ -448,13 +448,62 @@ class MediaPageTests(unittest.TestCase):
     def test_layer_decomposition_uses_the_image_queue_and_preserves_the_plan(self):
         source = self.indexed("Image", "poster.png")
         values = {"mode": "Image", "path": str(source), "method": LAYER_DECOMPOSITION}
-        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_count": 10}), "2 to 9")
+        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_count": 36}), "2 to 35")
         self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_count": 2.5}), "whole number")
         self.ok(self.client.post(f"{API}/enhance", json={**values, "layer_count": 2, "layer_plan": "Title\nBackground"}))
         run = self.wait("enhance")
         self.assertIsNone(run["error"], run)
-        self.assertEqual(json.loads(self.enhanced[0]["ltx25_prompt"]), {"count": 2, "plan": "Title\nBackground"})
+        self.assertEqual(
+            json.loads(self.enhanced[0]["ltx25_prompt"]),
+            {"count": 2, "plan": "Title\nBackground", "resolution": 1024, "mode": "general"},
+        )
         self.assertEqual(self.enhanced[0]["option"], LAYER_DECOMPOSITION)
+
+    def test_layer_decomposition_supports_512_resolution_and_bbox_mode(self):
+        from h3_app.workflows.ming_layers import layer_prompt
+
+        source = self.indexed("Image", "scene.png")
+        values = {"mode": "Image", "path": str(source), "method": LAYER_DECOMPOSITION}
+        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_resolution": 768}), "512 or 1024")
+        self.refused(self.client.post(f"{API}/enhance", json={**values, "layer_mode": "bbox", "layer_boxes": []}), "at least one")
+        self.refused(
+            self.client.post(f"{API}/enhance", json={**values, "layer_mode": "bbox", "layer_boxes": [{"box": [500, 10, 400, 200]}]}),
+            "0–999 xyxy",
+        )
+        boxes = [{"box": [100, 120, 450, 680], "label": "cat figurine"}, {"box": [500, 200, 900, 820], "label": ""}]
+        self.ok(self.client.post(f"{API}/enhance", json={
+            **values, "layer_mode": "bbox", "layer_resolution": 512, "layer_boxes": boxes,
+        }))
+        run = self.wait("enhance")
+        self.assertIsNone(run["error"], run)
+        payload = json.loads(self.enhanced[-1]["ltx25_prompt"])
+        self.assertEqual(payload["count"], 3)
+        self.assertEqual(payload["resolution"], 512)
+        self.assertEqual(payload["mode"], "bbox")
+        self.assertEqual(payload["boxes"], boxes)
+        rendered = layer_prompt(payload["count"], "", mode="bbox", boxes=boxes)
+        self.assertIn("Number of layers: 3", rendered)
+        self.assertIn("[100, 120, 450, 680]", rendered)
+        self.assertIn("; target: cat figurine.", rendered)
+        self.assertIn("Layer 3: The remaining background.", rendered)
+
+    def test_layer_auto_plan_endpoint_and_parser(self):
+        from h3_app.workflows.ming_layers import parse_planned_layers
+
+        count, plan = parse_planned_layers("Layer 1: Front Hair. Bangs\nLayer 2: Head. Base\nLayer 3: Background. White")
+        self.assertEqual(count, 3)
+        self.assertIn("Layer 1: Front Hair. Bangs", plan)
+
+        source = self.indexed("Image", "character.png")
+        with patch(
+            "h3_ui.media.enhance_routes.plan_layers_with_gemini",
+            return_value={"count": 5, "plan": "Layer 1: Hair\nLayer 5: Background", "mode": "rigging", "model": "gemini-3.5-flash-lite"},
+        ) as planner:
+            reply = self.ok(self.client.post(f"{API}/layers/plan", json={"path": str(source), "layer_mode": "rigging"}))
+        self.assertEqual(reply["count"], 5)
+        self.assertEqual(reply["mode"], "rigging")
+        planner.assert_called_once()
+        self.assertEqual(planner.call_args.kwargs["mode"], "rigging")
 
     def test_layer_project_reopens_and_exports_edited_stack(self):
         result = self.root / "library" / "Image" / "poster_layers.png"

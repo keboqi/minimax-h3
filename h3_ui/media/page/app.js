@@ -503,7 +503,7 @@
   const renderMethod = () => {
     const method = $("method").value, fields = app.boot.enhance.fields[method] || {};
     $("method-help").textContent = fields.layers
-      ? "Ming-Image 0.1 Design-Layer creates editable transparent layers. Model weights download on first use."
+      ? "Ming-Image 0.2 Design-Layer creates editable transparent layers. Model weights download on first use."
       : fields.svg
         ? "Baidu Unlimited-SVG redraws the selected image into an editable SVG vector file. Model weights download on first use."
         : app.boot.enhance.method_help;

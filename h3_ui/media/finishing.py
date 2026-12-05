@@ -52,10 +52,15 @@ from h3_app.status import progress_status
 from h3_app.unlimited_svg import validate_unlimited_svg_temperature
 from h3_app.workflows.kandinsky_vsr import check_kandinsky_vsr_size, kandinsky_vsr_model_keys
 from h3_app.workflows.ming_layers import (
+    DEFAULT_LAYER_MODE,
+    DEFAULT_LAYER_RESOLUTION,
     LAYER_MODEL,
-    LAYER_MODEL_KEYS,
+    active_layer_model_keys,
     build_ming_layers_graph,
     layer_prompt,
+    validate_layer_boxes,
+    validate_layer_mode,
+    validate_layer_resolution,
 )
 from h3_app.workflows.recavsr import check_recavsr_size, recavsr_model_keys
 from h3_app.workflows.relayvsr import (
@@ -316,11 +321,15 @@ class MediaFinishingMixin:
 
         started = time.monotonic()
         settings = json.loads(settings)
-        count, plan = settings["count"], settings["plan"]
-        prompt = layer_prompt(count, plan)
+        mode = validate_layer_mode(settings.get("mode", DEFAULT_LAYER_MODE))
+        resolution_bucket = validate_layer_resolution(settings.get("resolution", DEFAULT_LAYER_RESOLUTION))
+        boxes = validate_layer_boxes(settings.get("boxes")) if mode == "bbox" else None
+        count = len(boxes) + 1 if boxes is not None else settings["count"]
+        plan = settings.get("plan", "")
+        prompt = layer_prompt(count, plan, mode=mode, boxes=boxes)
         with Image.open(source) as still:
             width, height = ImageOps.exif_transpose(still).size
-        scale = 1024 / max(width, height)
+        scale = resolution_bucket / max(width, height)
         width, height = (max(16, round(value * scale / 16) * 16) for value in (width, height))
         token = f"ming_layers_{uuid.uuid4().hex}"
         seed = int(seed)
@@ -333,7 +342,7 @@ class MediaFinishingMixin:
         if missing:
             raise H3Error(f"{LAYER_MODEL} requires current ComfyUI nodes: {', '.join(sorted(missing))}")
         yield self.gallery_media_progress_result(f"Checking {LAYER_MODEL} weights")
-        self.services.ensure_model_keys(LAYER_MODEL_KEYS)
+        self.services.ensure_model_keys(active_layer_model_keys())
         if force_offload:
             self.services.unload_comfy_models()
         check_cancelled()
@@ -364,7 +373,8 @@ class MediaFinishingMixin:
             create_layer_project(result, frames, (width, height))
             self.services.write_snapshot(result, {
                 "job_id": prompt_id, "family": LAYER_DECOMPOSITION,
-                "settings": {"model": LAYER_MODEL, "layer_count": count, "prompt": prompt,
+                "settings": {"model": LAYER_MODEL, "mode": mode, "layer_count": count,
+                             "resolution_bucket": resolution_bucket, "prompt": prompt,
                              "seed": seed, "target_resolution": f"{width}×{height}"},
             })
         finally:

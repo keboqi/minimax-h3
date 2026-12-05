@@ -44,7 +44,7 @@ MOSS_IMAGE_DMD_REPO = "lodestones/MOSS-Image-SFT-8-steps-dmd"
 MOSS_IMAGE_4STEP_REPO = "akhaliq/MOSS-Image-SFT-4-steps"
 FIBO2_REPO = "Comfy-Org/Fibo-2.0"
 MING_IMAGE_REPO = "Comfy-Org/Ming-Image"
-MING_IMAGE_REVISION = "a9c56d4ca8f91013ed55b698fa43197856769a39"
+MING_IMAGE_REVISION = "6d403d8d73dcad7de33d60c856ceeb1e6a90e591"
 NEMOTRON_IMAGE_REPO = "PedroMarinhoDev/Nemotron-Labs-Image-ComfyUI"
 NEMOTRON_IMAGE_REVISION = "125b2ec3c90ea443664f42d0c9ce49965059e886"
 DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
@@ -394,15 +394,35 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         expected_sha256="568f398909e5333877f8eae6167f97550541b6b568cf130da7b6900083c20cb0",
         revision=MING_IMAGE_REVISION,
     ),
+    "ming_image_layer_bf16": ModelSpec(
+        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.2_design_layer_bf16.safetensors",
+        "Ming-Image 0.2 Design-Layer BF16 · official ComfyUI",
+        expected_sha256="bc34dde58843b8c43e2969b79ce6178a4c21472494a05db6912dfc252b381113",
+        revision=MING_IMAGE_REVISION,
+    ),
     "ming_image_layer_int8": ModelSpec(
-        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.1_design_layer_int8_convrot.safetensors",
-        "Ming-Image 0.1 Design-Layer INT8 ConvRot",
-        expected_sha256="ef3f306c7981ac477f1fc28693144338ea35fb3f17cb0954c570553f53727a92",
+        MING_IMAGE_REPO, "diffusion_models", "diffusion_models/ming_image_0.2_design_layer_int8_convrot.safetensors",
+        "Ming-Image 0.2 Design-Layer INT8 ConvRot · official ComfyUI",
+        expected_sha256="b5fab38660e0350634a199a04f39b019ec5fe0d134b60934a3541bf28dd5b86f",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_layer_text_bf16": ModelSpec(
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.2_ling_mini_2.0_layer_bf16.safetensors",
+        "Ming-Image 0.2 Design-Layer Ling-Mini-2.0 BF16",
+        expected_sha256="8abba0b3525ee78c01cd04c9158f2d0266128ca13e1830d0c4e3f56e7d1c8559",
+        revision=MING_IMAGE_REVISION,
     ),
     "ming_image_layer_text_int8": ModelSpec(
-        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.1_ling_mini_2.0_layer_int8_convrot.safetensors",
-        "Ming-Image 0.1 Design-Layer Ling-Mini-2.0 INT8 ConvRot",
-        expected_sha256="086324b766a04844dc918866e48e40b5cede499d869ac3fa05ceaa87ad7c6850",
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.2_ling_mini_2.0_layer_int8_convrot.safetensors",
+        "Ming-Image 0.2 Design-Layer Ling-Mini-2.0 INT8 ConvRot",
+        expected_sha256="7fa50b3b2eafc0013a0d5eeade692007f841218c751893c0944f9f318253edca",
+        revision=MING_IMAGE_REVISION,
+    ),
+    "ming_image_layer_text_w4a8": ModelSpec(
+        MING_IMAGE_REPO, "text_encoders", "text_encoders/ming_image_0.2_ling_mini_2.0_layer_w4a8.safetensors",
+        "Ming-Image 0.2 Design-Layer Ling-Mini-2.0 W4A8",
+        expected_sha256="9a150919e3066f65d6612a46c501980c7c248e80f1c08859030fec9092e436f6",
+        revision=MING_IMAGE_REVISION,
     ),
     "ming_image_vae": ModelSpec(
         MING_IMAGE_REPO, "vae", "vae/ming_image_vae_bf16.safetensors",
@@ -1438,8 +1458,11 @@ MING_IMAGE_MODEL_KEYS = (
     "ming_image_vae",
 )
 MING_IMAGE_LAYER_MODEL_KEYS = (
+    "ming_image_layer_bf16",
     "ming_image_layer_int8",
+    "ming_image_layer_text_bf16",
     "ming_image_layer_text_int8",
+    "ming_image_layer_text_w4a8",
     "ming_image_vae",
 )
 NEMOTRON_IMAGE_MODEL_INT8 = "INT8 ConvRot (quality)"
@@ -1517,8 +1540,11 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *MOSS_IMAGE_MODEL_KEYS,
     *FIBO2_MODEL_KEYS,
     *MING_IMAGE_MODEL_KEYS,
+    "ming_image_layer_bf16",
     "ming_image_layer_int8",
+    "ming_image_layer_text_bf16",
     "ming_image_layer_text_int8",
+    "ming_image_layer_text_w4a8",
     *NEMOTRON_IMAGE_MODEL_KEYS,
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,

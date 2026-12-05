@@ -43,13 +43,14 @@ PLAYWRIGHT_REQUIREMENT = "playwright==1.62.0"  # Soundstage stage-frame capture.
 TIMM_REQUIREMENT = "timm>=1.0.27,<1.1"
 DEPTH_PRO2_EXTRA_REQUIREMENTS = ("pillow-heif>=0.20", "av>=14.1")
 H3_AUDIO_T8_REPO = "https://github.com/T8mars/comfyui-minimax-h3-audio-T8.git"
-H3_AUDIO_T8_REF = "3a23f333537d9a715aad7ce79af8d9ec891d9ad8"  # v1.104.0 + native Core compatibility
+H3_AUDIO_T8_REF = "2820d285ce2b563008715a4a04b8b000727f3de7"  # v1.108.0: Core 0.45+ FinalLayer grids & AV fixes
 
-# ComfyUI v0.46.0 fixes Dynamic VRAM sampling-schedule restore across models (#16491).
-COMFY_REF = "a277b5bf213e8a44fa34817b7770b54f86ef4cea"
+# ComfyUI v0.47.0 fixes GB300 INT8 linear dispatch (#17973), adds ModelMergeMiniMaxH3 (#17843),
+# and reduces Flux activation memory (#17688).
+COMFY_REF = "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
 # Keep these versions aligned with the tagged ComfyUI requirements.
-COMFY_KITCHEN_VERSION = "0.2.41"
-COMFY_FRONTEND_VERSION = "1.59.6"
+COMFY_KITCHEN_VERSION = "0.2.42"
+COMFY_FRONTEND_VERSION = "1.59.15"
 # Drama 3 speech supports SGLang-Omni or ComfyUI-Drama3; this node pack supplies both
 # Qwen3-ASR transcription nodes and ComfyUI Drama 3 speech generation/codec nodes.
 DRAMA3_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Drama3.git"
@@ -63,11 +64,11 @@ NEMOTRON_IMAGE_REPO = "https://github.com/PedroMarinhoDev/ComfyUI-Nemotron-Image
 NEMOTRON_IMAGE_REF = "8f0d8e2d26814d815adbc1d93a3935e5faf417c7"
 # Kandinsky 6.0 Video SR standalone ComfyUI custom nodes (under comfyui/ subdirectory).
 KANDINSKY_VSR_REPO = "https://github.com/kandinskylab/kandinsky-video-sr.git"
-KANDINSKY_VSR_REF = "2c9f25d32c78ce90795fb6fc59e4aaa6e6d41f09"
+KANDINSKY_VSR_REF = "45594943c2929538392ca3bf6272621b6dc7740c"
 # Kandinsky ImageSR 2.0 requires diffusers>=0.41 and transformers>=5.20, so it runs
 # in its own isolated venv beside ComfyUI.
 KANDINSKY_IMAGESR_REPO = "https://github.com/kandinskylab/kandinsky-image-sr.git"
-KANDINSKY_IMAGESR_REF = "968896e3842cfba27ec459ece48091fb9d698d5c"
+KANDINSKY_IMAGESR_REF = "908daa1a26cf942b1ecb06a0b02cab5776e39bb6"
 KANDINSKY_IMAGESR_READY_MARKER = "h3-kandinsky-imagesr-ready.txt"
 KANDINSKY_IMAGESR_PYTHON = "3.12"
 KANDINSKY_IMAGESR_REQUIREMENTS = (
@@ -902,10 +903,10 @@ def selftest() -> None:
     assert LTX_HDR_REQUIREMENTS == ("colour-science==0.4.6", "openimageio==3.0.12.0")
     assert KERNELS_VERSION == "0.16.0"
     assert TRANSFORMERS_REQUIREMENT == "transformers>=4.57.1,<5.18"
-    assert COMFY_REF == "a277b5bf213e8a44fa34817b7770b54f86ef4cea"
+    assert COMFY_REF == "4ff9e8438fef74e5953a852e9ce22b738f0c837a"
     assert DRAMA3_REF == "cb44d7cbbe80f51611153579df58da69ee9dc01f"
-    assert COMFY_KITCHEN_VERSION == "0.2.41"
-    assert COMFY_FRONTEND_VERSION == "1.59.6"
+    assert COMFY_KITCHEN_VERSION == "0.2.42"
+    assert COMFY_FRONTEND_VERSION == "1.59.15"
     assert WSPROTO_VERSION == "1.2.0"
     assert len(LTX25_WORKFLOW_FILENAMES) == 13
     with tempfile.TemporaryDirectory() as temp:

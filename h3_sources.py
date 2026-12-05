@@ -3,9 +3,9 @@
 COMFY_REPO = "https://github.com/Comfy-Org/ComfyUI.git"
 QWEN35_H3_REPO = "https://github.com/alisson-anjos/ComfyUI-Qwen3.5-H3.git"
 QWEN35_H3_REF = "de9835a31a0c200b6149bb84e84d2df015c2b622"
-CONTROLNET_AUX_REF = "59b1fc411ede8623b2997855b8018f0b3b6cf49f"
+CONTROLNET_AUX_REF = "c2655d2970d810d8a3d71deed204cdf416b66132"
 CONTROLNET_AUX_REPO = "https://github.com/Fannovel16/comfyui_controlnet_aux.git"
-KJNODES_REF = "57105374f47d0fbb49c9c3926fb981702e0a4b5c"
+KJNODES_REF = "e44b59eac99910372ccc14d55f8ac377a254c5c7"
 KJNODES_REPO = "https://github.com/kijai/ComfyUI-KJNodes.git"
 LARRY_TURBO_REF = (
     "4274783a23afcfdbea3b4876cb79effd6c510785"  # v1.2.3+ audio/reference fixes
@@ -15,7 +15,7 @@ LTXVIDEO_REF = "ced6bad92b82f90028e1e1fd5a37527302550fc5"  # HDR via core color/
 LTXVIDEO_REPO = "https://github.com/Lightricks/ComfyUI-LTXVideo.git"
 SAGE_WHEEL_NAME = "sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
 SAGE_WHEEL_URL = "https://huggingface.co/JahJedi/sageattention-flashattn-blackwell-cu130-torch211-cp312/resolve/main/sageattention-2.2.0-cp312-cp312-linux_x86_64.whl"
-SLA_REF = "7eed3bbe6398d4e9d21f67729b80dc4c33e16159"  # v1.6.9
+SLA_REF = "f30339eb697c5d82ff227eac209bda0538122520"  # v1.6.10
 SLA_REPO = "https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes.git"
 VEDA_REF = "67e4eb5541b648555563144401ebaba832bd73ec"  # v0.3.1
 VEDA_REPO = "https://github.com/veda-sparse/Veda-on-ComfyUI.git"

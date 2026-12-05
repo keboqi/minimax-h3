@@ -513,9 +513,12 @@ and fall back to the built-in rules. Set `H3_GEMMA=0` to turn them off.
 The Modal runtime mounts every model-specific prompt instruction file, including
 the Qwen Image 2.1 and YuE2 writers, without rebuilding the heavy ComfyUI image.
 
-The deployment pins the ComfyUI v0.46.0 release at immutable revision
-`a277b5bf213e8a44fa34817b7770b54f86ef4cea`. It fixes sampling-schedule restore
-across model switches under Dynamic VRAM
+The deployment pins the ComfyUI v0.47.0 release at immutable revision
+`4ff9e8438fef74e5953a852e9ce22b738f0c837a`. It avoids INT8 linear dispatch on GB300
+([Comfy-Org/ComfyUI#17973](https://github.com/Comfy-Org/ComfyUI/pull/17973)), adds
+`ModelMergeMiniMaxH3` ([Comfy-Org/ComfyUI#17843](https://github.com/Comfy-Org/ComfyUI/pull/17843)),
+reduces Flux activation memory ([Comfy-Org/ComfyUI#17688](https://github.com/Comfy-Org/ComfyUI/pull/17688)),
+and retains the Dynamic VRAM sampling-schedule restore fix
 ([Comfy-Org/ComfyUI#16491](https://github.com/Comfy-Org/ComfyUI/pull/16491)).
 The release includes native RelayVSR, adaptive SeedVR2
 VAE slicing ([Comfy-Org/ComfyUI#17508](https://github.com/Comfy-Org/ComfyUI/pull/17508)), including native Sol H3 VAE decoding,
@@ -531,8 +534,8 @@ Pad Image node and an opt-in agent host (off unless `--enable-agent`). It also e
 structured Fibo 2.0 negatives as written instead of cleaning them like captions
 ([Comfy-Org/ComfyUI#17285](https://github.com/Comfy-Org/ComfyUI/pull/17285)), so our
 text-to-image negative applies as intended, and adds aimdo 0.6.0 dynamic-VRAM KV caches for
-Qwen Image 2.1. It requires frontend package 1.59.6, Comfy Kitchen 0.2.41,
-aimdo 0.6.0, workflow templates 0.11.111 and embedded docs 0.5.17.
+Qwen Image 2.1. It requires frontend package 1.59.15, Comfy Kitchen 0.2.42,
+aimdo 0.6.0, workflow templates 0.11.123 and embedded docs 0.5.18.
 Media offers native RelayVSR 2x and 4x enhancement for videos and images,
 ReCaVSR 2x/4x and Kandinsky 6.0 VSR 2x/2.25x/4x for videos, and Kandinsky
 ImageSR 2.0 (1x/2x/4x with Creativity 0–8) for images, with matching models

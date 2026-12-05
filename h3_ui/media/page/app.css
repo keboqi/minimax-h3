@@ -367,6 +367,33 @@ pre { margin: 8px 0 0; padding: 10px; max-height: 240px; overflow: auto; border-
 }
 .decompose-workspace .layer-stage { height: clamp(240px, 52dvh, 560px); }
 .decompose-workspace .layer-stage img { max-height: calc(52dvh - 28px); }
+.decompose-stage-wrap { position: relative; display: inline-block; line-height: 0; max-width: 100%; }
+.bbox-overlay {
+  position: absolute; inset: 0; cursor: crosshair; touch-action: none; user-select: none;
+}
+.bbox-rect {
+  position: absolute; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-sizing: border-box; pointer-events: none;
+}
+.bbox-rect.draft { border-style: dashed; }
+.bbox-tag {
+  position: absolute; top: -1px; left: -1px; padding: 2px 5px; font-size: 11px; font-weight: 700; line-height: 1.1;
+  background: var(--accent); color: #fff; border-bottom-right-radius: 4px;
+}
+#bbox-list { max-height: 170px; overflow: auto; }
+.bbox-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px;
+  padding: 5px 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised);
+}
+.bbox-badge {
+  min-width: 24px; height: 24px; padding: 0 5px; border-radius: 5px; display: inline-grid; place-items: center;
+  background: var(--accent); color: #fff; font-size: 12px; font-weight: 700;
+}
+.bbox-meta { display: grid; gap: 3px; min-width: 0; }
+.bbox-meta input.field { min-height: 30px; padding: 3px 7px; font-size: 12px; }
+.bbox-coords { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
+.bbox-remove { min-height: 30px !important; width: 30px !important; padding: 0; }
+.layers-sheet .btn.small { min-height: 32px; padding: 4px 10px; font-size: 12px; }
 .layer-stage[data-zoom] .layer-stage-inner { width: max-content; min-width: 100%; height: max-content; min-height: 100%; }
 .layer-stage[data-zoom] :is(canvas, img) { max-width: none; max-height: none; }
 .layers-sheet .btn, .layers-sheet .seg button, .layers-sheet input.field { min-height: 44px; }

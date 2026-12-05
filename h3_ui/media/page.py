@@ -15,7 +15,15 @@ import h3_models as models
 from h3_app import catalog
 from h3_app.catalog import IMAGE_EXTENSIONS
 from h3_app.errors import H3Error
-from h3_app.workflows.ming_layers import DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS
+from h3_app.workflows.ming_layers import (
+    DEFAULT_LAYER_MODE,
+    DEFAULT_LAYER_RESOLUTION,
+    DEFAULT_LAYERS,
+    LAYER_MODES,
+    LAYER_RESOLUTIONS,
+    MAX_LAYERS,
+    MIN_LAYERS,
+)
 
 from ..page_fields import plain
 from ..page_routes import install_static_page, owner_of, session_of as build_session
@@ -124,6 +132,10 @@ def install_media_page(app: FastAPI, pages: MediaPageState) -> MediaPageState:
                 "fields": {method: method_fields(method) for method in {*video_methods, *IMAGE_METHODS}},
                 "method_help": METHOD_HELP, "seedvr2_help": SEEDVR2_HELP,
                 "layer_count": {"min": MIN_LAYERS, "max": MAX_LAYERS, "default": DEFAULT_LAYERS},
+                "layer_resolutions": list(LAYER_RESOLUTIONS),
+                "layer_resolution": DEFAULT_LAYER_RESOLUTION,
+                "layer_modes": list(LAYER_MODES),
+                "layer_mode": DEFAULT_LAYER_MODE,
                 "resolutions": list(catalog.UPSCALE_RESOLUTION_PRESETS),
                 "resolution": catalog.DEFAULT_UPSCALE_RESOLUTION,
                 "seedvr2": list(models.SEEDVR2_MODEL_CHOICES),

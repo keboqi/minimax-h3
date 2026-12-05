@@ -4,13 +4,146 @@
 
   globalThis.createMediaLayers = ({API, guard, request, post, query, takeRuns, getItem, onLayerSaved}) => {
     let decomposition = null;
+    let layerMode = "general";
+    let layerResolution = 1024;
+    let boxes = [];
+    let dragState = null;
+
+    const maxBoxes = () => Math.max(1, (Number($("layer-count").max) || 35) - 1);
+
+    const updateResHint = () => {
+      const count = layerMode === "bbox" ? boxes.length + 1 : $("layer-count").valueAsNumber;
+      $("layer-res-hint").hidden = !(layerResolution === 1024 && count >= 13);
+    };
+
     const updateLayerCount = () => {
       const count = $("layer-count");
       $("layer-fewer").disabled = count.valueAsNumber <= Number(count.min);
       $("layer-more").disabled = count.valueAsNumber >= Number(count.max);
+      updateResHint();
     };
+
+    const renderBoxes = () => {
+      const overlay = $("decompose-bbox-overlay");
+      overlay.replaceChildren();
+      boxes.forEach((entry, index) => {
+        const [x1, y1, x2, y2] = entry.box;
+        const rect = h("div", {
+          className: "bbox-rect",
+          style: {
+            left: `${x1 / 10}%`, top: `${y1 / 10}%`,
+            width: `${(x2 - x1) / 10}%`, height: `${(y2 - y1) / 10}%`,
+          },
+        }, h("span", {className: "bbox-tag"}, String(index + 1)));
+        overlay.append(rect);
+      });
+      if (dragState?.draft) {
+        const [x1, y1, x2, y2] = dragState.draft;
+        overlay.append(h("div", {
+          className: "bbox-rect draft",
+          style: {
+            left: `${x1 / 10}%`, top: `${y1 / 10}%`,
+            width: `${(x2 - x1) / 10}%`, height: `${(y2 - y1) / 10}%`,
+          },
+        }));
+      }
+      $("bbox-count").textContent = String(boxes.length);
+      $("bbox-clear").disabled = boxes.length === 0;
+      const list = $("bbox-list");
+      list.replaceChildren(...boxes.map((entry, index) => {
+        const input = h("input", {
+          className: "field", type: "text", maxlength: 200,
+          value: entry.label, placeholder: "Optional target label (e.g. cat figurine)",
+          "aria-label": `Box ${index + 1} label`,
+        });
+        input.addEventListener("input", () => { entry.label = input.value; });
+        const remove = h("button", {
+          type: "button", className: "btn icon bbox-remove", "aria-label": `Remove box ${index + 1}`,
+        }, "×");
+        remove.addEventListener("click", () => {
+          boxes.splice(index, 1);
+          renderBoxes();
+          updateResHint();
+        });
+        return h("div", {className: "bbox-row"},
+          h("span", {className: "bbox-badge"}, String(index + 1)),
+          h("div", {className: "bbox-meta"},
+            h("span", {className: "bbox-coords"}, `[${entry.box.join(", ")}]`),
+            input,
+          ),
+          remove,
+        );
+      }));
+      updateResHint();
+    };
+
+    const setLayerMode = (mode) => {
+      layerMode = mode;
+      for (const btn of $("layer-mode-seg").querySelectorAll("button")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.layerMode === mode));
+      }
+      const isBbox = mode === "bbox";
+      $("layer-count-row").hidden = isBbox;
+      $("layer-plan-section").hidden = isBbox;
+      $("layer-bbox-section").hidden = !isBbox;
+      $("decompose-bbox-overlay").hidden = !isBbox;
+      if (mode === "rigging") {
+        $("layer-plan").placeholder = "Layer 1: Front Hair. ...\nLayer 2: Eyes. ...\nLayer 3: Head (Source Base). ...\nLayer 4: Background. ...";
+        $("layer-plan-help").textContent = "Click Auto-plan to generate a front-to-back 2D character-rigging part plan with Gemini, or edit manually.";
+      } else {
+        $("layer-plan").placeholder = "Layer 1: Title and labels\nLayer 2: Foreground subject\nLayer 3: Background";
+        $("layer-plan-help").textContent = "Describe each layer front to back, or click Auto-plan to draft it with Gemini.";
+      }
+      renderBoxes();
+    };
+
+    const setLayerResolution = (res) => {
+      layerResolution = Number(res) === 512 ? 512 : 1024;
+      for (const btn of $("layer-res-seg").querySelectorAll("button")) {
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.layerRes) === layerResolution));
+      }
+      updateResHint();
+    };
+
+    const pointToNorm = (event) => {
+      const rect = $("decompose-bbox-overlay").getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const x = Math.max(0, Math.min(999, Math.round(((event.clientX - rect.left) / rect.width) * 999)));
+      const y = Math.max(0, Math.min(999, Math.round(((event.clientY - rect.top) / rect.height) * 999)));
+      return {x, y, px: event.clientX - rect.left, py: event.clientY - rect.top};
+    };
+
+    const autoPlanLayers = async () => {
+      if (!decomposition || decomposition.pending || layerMode === "bbox") return;
+      decomposition.pending = true;
+      $("layer-auto-plan").disabled = $("decompose-run").disabled = $("decompose-close").disabled = true;
+      $("decompose-status").textContent = layerMode === "rigging"
+        ? "Planning 2D character-rigging layers with Gemini…"
+        : "Planning graphic-design layers with Gemini…";
+      try {
+        const answer = await post("/layers/plan", {
+          path: decomposition.item.path,
+          layer_mode: layerMode,
+          layer_count: layerMode === "rigging" ? null : $("layer-count").valueAsNumber,
+        });
+        $("layer-plan").value = answer.plan || "";
+        if (answer.count) {
+          $("layer-count").value = String(answer.count);
+          updateLayerCount();
+        }
+        $("decompose-status").textContent = `Drafted ${answer.count} ${layerMode === "rigging" ? "rigging" : "design"} layers. Review or edit, then decompose.`;
+      } catch (error) {
+        $("decompose-status").textContent = error.message;
+      } finally {
+        decomposition.pending = false;
+        $("layer-auto-plan").disabled = $("decompose-run").disabled = $("decompose-close").disabled = false;
+      }
+    };
+
     const openDecomposition = (source, method, item) => {
-      decomposition = {source, method, pending: false};
+      decomposition = {source, method, item, pending: false};
+      boxes = [];
+      dragState = null;
       const count = source.paths?.length;
       $("decompose-preview-title").textContent = count ? "First selected image" : "Source image";
       $("decompose-run").textContent = count ? `Decompose ${count} images` : "Decompose image";
@@ -20,29 +153,43 @@
       $("decompose-source").src = `${API}/file?${query({mode: source.mode, path: item.path})}`;
       $("decompose-status").textContent = count ? "Creates an editable result for each image in Media."
         : "Creates a new editable result in Media.";
+      setLayerMode(layerMode);
+      setLayerResolution(layerResolution);
       updateLayerCount();
       $("decompose-dialog").showModal();
     };
     const startDecomposition = async (event) => {
       event.preventDefault();
       if (!decomposition || decomposition.pending) return;
+      if (layerMode === "bbox" && boxes.length === 0) {
+        $("decompose-status").textContent = "Draw at least one bounding box on the preview image first.";
+        return;
+      }
       const {source, method} = decomposition;
       decomposition.pending = true;
-      $("decompose-run").disabled = $("decompose-close").disabled = true;
+      $("layer-auto-plan").disabled = $("decompose-run").disabled = $("decompose-close").disabled = true;
       $("decompose-status").textContent = "Submitting…";
       try {
-        const answer = await post("/enhance", {
-          ...source, method, layer_count: $("layer-count").valueAsNumber,
-          layer_plan: $("layer-plan").value, seed: $("layer-seed").value || "-1",
+        const body = {
+          ...source, method,
+          layer_mode: layerMode,
+          layer_resolution: layerResolution,
+          layer_count: layerMode === "bbox" ? boxes.length + 1 : $("layer-count").valueAsNumber,
+          layer_plan: layerMode === "bbox" ? "" : $("layer-plan").value,
+          seed: $("layer-seed").value || "-1",
           force_offload: $("layer-offload").checked,
-        });
+        };
+        if (layerMode === "bbox") {
+          body.layer_boxes = boxes.map(({box, label}) => ({box, label}));
+        }
+        const answer = await post("/enhance", body);
         takeRuns(answer.runs);
         $("decompose-dialog").close();
       } catch (error) {
         $("decompose-status").textContent = error.message;
       } finally {
         decomposition.pending = false;
-        $("decompose-run").disabled = $("decompose-close").disabled = false;
+        $("layer-auto-plan").disabled = $("decompose-run").disabled = $("decompose-close").disabled = false;
       }
     };
 
@@ -275,6 +422,53 @@
           updateLayerCount();
         });
       }
+      for (const btn of $("layer-mode-seg").querySelectorAll("button")) {
+        btn.addEventListener("click", () => setLayerMode(btn.dataset.layerMode));
+      }
+      for (const btn of $("layer-res-seg").querySelectorAll("button")) {
+        btn.addEventListener("click", () => setLayerResolution(btn.dataset.layerRes));
+      }
+      $("layer-auto-plan").addEventListener("click", autoPlanLayers);
+      $("bbox-clear").addEventListener("click", () => {
+        boxes = [];
+        renderBoxes();
+      });
+      const overlay = $("decompose-bbox-overlay");
+      overlay.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || layerMode !== "bbox" || boxes.length >= maxBoxes()) return;
+        const pt = pointToNorm(event);
+        if (!pt) return;
+        overlay.setPointerCapture(event.pointerId);
+        dragState = {pointerId: event.pointerId, start: pt, draft: [pt.x, pt.y, pt.x, pt.y]};
+        renderBoxes();
+      });
+      overlay.addEventListener("pointermove", (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        const pt = pointToNorm(event);
+        if (!pt) return;
+        dragState.draft = [
+          Math.min(dragState.start.x, pt.x), Math.min(dragState.start.y, pt.y),
+          Math.max(dragState.start.x, pt.x), Math.max(dragState.start.y, pt.y),
+        ];
+        renderBoxes();
+      });
+      const finishDrag = (event) => {
+        if (!dragState || event.pointerId !== dragState.pointerId) return;
+        const pt = pointToNorm(event);
+        const start = dragState.start;
+        const draft = dragState.draft;
+        dragState = null;
+        if (pt && Math.abs(pt.px - start.px) >= 8 && Math.abs(pt.py - start.py) >= 8
+            && draft[2] > draft[0] && draft[3] > draft[1] && boxes.length < maxBoxes()) {
+          boxes.push({box: draft, label: ""});
+        }
+        renderBoxes();
+      };
+      overlay.addEventListener("pointerup", finishDrag);
+      overlay.addEventListener("pointercancel", () => {
+        dragState = null;
+        renderBoxes();
+      });
       $("decompose-source").addEventListener("load", (event) => {
         const {naturalWidth, naturalHeight} = event.target;
         $("decompose-size").textContent = imageSize(naturalWidth, naturalHeight);
@@ -287,6 +481,8 @@
       $("decompose-dialog").addEventListener("close", () => {
         if ($("decompose-dialog").open) return;
         decomposition = null;
+        dragState = null;
+        boxes = [];
         $("decompose-source").removeAttribute("src");
       });
       $("layers-open").addEventListener("click", openLayers);

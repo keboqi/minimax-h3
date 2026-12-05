@@ -27,7 +27,18 @@ from h3_app.layered_images import (
     save_layer_project,
 )
 from h3_app.unlimited_svg import validate_unlimited_svg_temperature
-from h3_app.workflows.ming_layers import DEFAULT_LAYERS, MAX_LAYERS, MIN_LAYERS, layer_prompt
+from h3_app.workflows.ming_layers import (
+    DEFAULT_LAYER_MODE,
+    DEFAULT_LAYER_RESOLUTION,
+    DEFAULT_LAYERS,
+    MAX_LAYERS,
+    MIN_LAYERS,
+    layer_prompt,
+    plan_layers_with_gemini,
+    validate_layer_boxes,
+    validate_layer_mode,
+    validate_layer_resolution,
+)
 
 from ..job_admission import execute_accepted
 from ..page_fields import plain
@@ -225,12 +236,26 @@ def install_media_work_routes(
             raise H3Error("Seed must be a whole number.") from exc
         prompt_value = str(body.get("prompt") or "")
         if method == LAYER_DECOMPOSITION:
+            layer_mode = validate_layer_mode(body.get("layer_mode", DEFAULT_LAYER_MODE))
+            layer_resolution = validate_layer_resolution(body.get("layer_resolution", DEFAULT_LAYER_RESOLUTION))
             count = body.get("layer_count", DEFAULT_LAYERS)
             plan = body.get("layer_plan", "")
-            layer_prompt(count, plan)
+            boxes = body.get("layer_boxes")
+            if layer_mode == "bbox":
+                boxes = validate_layer_boxes(boxes)
+                count = len(boxes) + 1
+            layer_prompt(count, plan, mode=layer_mode, boxes=boxes)
             if not -1 <= seed < 2**63:
                 raise H3Error("Choose a seed from -1 through 9223372036854775807.")
-            prompt_value = json.dumps({"count": count, "plan": plan})
+            layer_payload: dict[str, Any] = {
+                "count": count,
+                "plan": plan,
+                "resolution": layer_resolution,
+                "mode": layer_mode,
+            }
+            if boxes is not None:
+                layer_payload["boxes"] = boxes
+            prompt_value = json.dumps(layer_payload)
         if method in catalog.KANDINSKY_IMAGESR_OPTIONS:
             try:
                 creativity = int(body.get("creativity", catalog.KANDINSKY_IMAGESR_DEFAULT_CREATIVITY))
@@ -381,6 +406,16 @@ def install_media_work_routes(
                 "Content-Security-Policy": "sandbox",
             },
         )
+
+    @app.post(f"{API}/layers/plan", include_in_schema=False)
+    @guarded
+    def plan_layers(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        source = pages.managed(str(body.get("path") or ""), "Image")
+        mode = validate_layer_mode(body.get("layer_mode", DEFAULT_LAYER_MODE))
+        raw_count = body.get("layer_count")
+        count = None if raw_count in (None, "") else raw_count
+        return plan_layers_with_gemini(source, mode=mode, count=count, owner=owner)
 
     @app.get(f"{API}/run", include_in_schema=False)
     @guarded
