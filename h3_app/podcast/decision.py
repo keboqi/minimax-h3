@@ -127,11 +127,11 @@ CHAPTER_VOICE_LEVELS = (
 )
 
 CHAPTER_ENDING_LEVELS = (
-    "Abrupt cutoff: hard cut right in the middle of a word or unfinished sentence.",
-    "Awkward ending: trails off mid-thought or ends abruptly without completing the idea.",
-    "Passable ending: finishes a clause, though the closing beat feels slightly rushed.",
-    "Clean ending: wraps up the thought cleanly on a natural pause.",
-    "Polished landing: hits the closing beat naturally and resolves into a clean studio pause.",
+    "Abrupt cutoff: hard cut right in the middle of a word, unfinished sentence, or unanswered question.",
+    "Awkward ending: stops suddenly mid-discussion or trails off mid-thought without wrapping up the chapter.",
+    "Passable ending: finishes a complete sentence, though the closing beat feels slightly rushed.",
+    "Clean ending: wraps up the chapter's thought cleanly on a complete statement and natural pause.",
+    "Polished landing: lands the final beat or chapter bridge naturally and resolves into a clean studio pause.",
 )
 
 CHAPTER_OVERALL_LEVELS = (
@@ -158,7 +158,7 @@ _RETAKE_HINTS: dict[str, dict[str, str]] = {
         "audio_artifacts": "Speak clearly and steadily in a clean studio tone without trailing murmurs or long dead air.",
         "dead_air": "Keep brisk, responsive back-and-forth with zero long silences—pick up immediately whenever the other host finishes.",
         "low_beats": "Hit each ordered beat and concrete fact in sequence instead of drifting into generic small talk.",
-        "rough_ending": "Pace the conversation to land cleanly on the final beat with a complete closing sentence.",
+        "rough_ending": "Wrap up cleanly on the final beat with a complete declarative takeaway or bridge—never end on an open question or mid-thought—then pause quietly.",
     },
     "zh": {
         "repetition_loop": "严禁重复刚才说过的观点、例子或附和套话，每次接话必须推进到新的事实或角度。",
@@ -167,7 +167,7 @@ _RETAKE_HINTS: dict[str, dict[str, str]] = {
         "audio_artifacts": "保持清晰稳定的棚内播音状态，吐字清楚，不要出现长时间空白或含糊杂音。",
         "dead_air": "保持紧凑自然的接话节奏，杜绝长时间冷场和空白，对方话音刚落立刻接上推进下一节拍。",
         "low_beats": "紧扣本章节的顺序节拍与具体事实逐条展开，不要偏题闲聊。",
-        "rough_ending": "合理把控语速，平稳落在最后一个节拍上并用完整的一句话自然收尾。",
+        "rough_ending": "平稳落在最后一个节拍上，用一句完整自然的总结或过渡收束本章——不要留开放问题或说到一半停住——说完自然停顿留白。",
     },
 }
 
@@ -341,12 +341,12 @@ def evaluate_script_chapters(
             no="Generic polite agreement or indistinguishable voices.",
         )
         continuity_clause = (
-            "opens the show warmly with an immediate hook"
+            "opens the show warmly with an immediate hook and wraps cleanly on the final beat into Chapter 2"
             if pos == "OPENING"
             else (
-                "continues smoothly and closes with a natural sign-off"
+                "continues smoothly and closes with a complete warm sign-off"
                 if pos == "CLOSING"
-                else "picks up mid-episode WITHOUT re-introducing the show or saying 'welcome back'"
+                else "picks up mid-episode WITHOUT re-introducing the show or saying 'welcome back', and lands on a resolved closing beat"
             )
         )
         questions[f"haru_ready_{sid}"] = decisions.yes_no(
@@ -537,6 +537,7 @@ def local_chapter_qc(
     expected_lang: str = "",
     hit_hard_cap: bool = False,
     dead_air_stall: bool = False,
+    ending_state: str = "",
 ) -> dict[str, Any]:
     """Zero-GPU acoustic & transcript sanity check for a rendered dual-stem chapter."""
     a = np.asarray(stem_a, dtype=np.float32).reshape(-1)
@@ -648,7 +649,16 @@ def local_chapter_qc(
                     defect_keys.append("language_drift")
 
     if hit_hard_cap:
-        flags.append("Hit hard duration cap (possible mid-sentence cutoff)")
+        hard_fail = True
+        flags.append("Hit hard duration cap (mid-sentence cutoff)")
+        defect_keys.append("rough_ending")
+    elif ending_state == "question":
+        hard_fail = True
+        flags.append("Ended abruptly on an unanswered question")
+        defect_keys.append("rough_ending")
+    elif ending_state == "trailing_clause":
+        hard_fail = True
+        flags.append("Ended abruptly mid-sentence")
         defect_keys.append("rough_ending")
 
     return {
@@ -664,6 +674,7 @@ def local_chapter_qc(
             "dead_air_ratio": round(dead_air_ratio, 3),
             "dead_air_stall": bool(dead_air_stall),
             "hit_hard_cap": bool(hit_hard_cap),
+            "ending_state": str(ending_state or ""),
         },
     }
 
@@ -702,6 +713,7 @@ def evaluate_chapter_take(
     transcript: Mapping[str, str] | None = None,
     hit_hard_cap: bool = False,
     dead_air_stall: bool = False,
+    ending_state: str = "",
     preset_a_path: Path | None = None,
     preset_b_path: Path | None = None,
     api_key: str = "",
@@ -736,6 +748,7 @@ def evaluate_chapter_take(
         expected_lang=lang,
         hit_hard_cap=hit_hard_cap,
         dead_air_stall=dead_air_stall,
+        ending_state=ending_state,
     )
 
     key = _require_key(api_key, action="Chapter Decision review") if require_key else decisions.key_or_none(api_key)
@@ -830,7 +843,8 @@ def evaluate_chapter_take(
                 ),
                 "voice_fidelity": decisions.score(voice_q, CHAPTER_VOICE_LEVELS),
                 "ending_clean": decisions.score(
-                    "Does the chapter end cleanly on a complete thought/pause rather than cutting off mid-sentence?",
+                    "Does the chapter end cleanly on a complete closing thought and natural pause "
+                    "(rather than cutting off mid-sentence, stopping abruptly mid-discussion, or ending on an unanswered question)?",
                     CHAPTER_ENDING_LEVELS,
                 ),
                 "overall": decisions.score(
@@ -931,7 +945,12 @@ def evaluate_chapter_take(
         flags.append(f"Missed planned beats ({beats_pct}/100)")
         if "low_beats" not in defect_keys:
             defect_keys.append("low_beats")
-    if ending_pct is not None and ending_pct < 45:
+    if ending_pct is not None and ending_pct <= 25:
+        flags.append(f"Abrupt cutoff / unfinished ending ({ending_pct}/100)")
+        if "rough_ending" not in defect_keys:
+            defect_keys.append("rough_ending")
+        hard_defect = True
+    elif ending_pct is not None and ending_pct < 45:
         flags.append(f"Abrupt ending ({ending_pct}/100)")
         if "rough_ending" not in defect_keys:
             defect_keys.append("rough_ending")
@@ -944,8 +963,11 @@ def evaluate_chapter_take(
         effective_score = min(effective_score, 52)
 
     should_retry = hard_defect or effective_score < DECISION_RETRY_SCORE
-    passed = (not hard_defect) and effective_score >= DECISION_PASS_SCORE and not any(
-        prob >= DEFECT_WARN_THRESHOLD for prob in defects.values()
+    passed = (
+        (not hard_defect)
+        and effective_score >= DECISION_PASS_SCORE
+        and (ending_pct is None or ending_pct >= 45)
+        and not any(prob >= DEFECT_WARN_THRESHOLD for prob in defects.values())
     )
 
     return {
@@ -981,6 +1003,8 @@ def build_retry_plan(
         guidance += 0.10
     elif "repetition_loop" in defect_keys or "dead_air" in defect_keys:
         guidance -= 0.05
+    elif "rough_ending" in defect_keys:
+        guidance += 0.05
     guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)
 
     hint = str(verdict.get("retake_hint") or _compose_retake_hint(lang, defect_keys)).strip()

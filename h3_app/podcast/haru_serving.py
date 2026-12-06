@@ -58,6 +58,7 @@ from .speakers import (
     chain_reference_samples,
     check_language_mismatches,
     compile_scene_cards,
+    compile_wrap_up_cards,
     load_mono_24k,
     resolve_preset_audio,
     rms,
@@ -179,7 +180,13 @@ HARU_VLLM_SMOKE = (
 )
 
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural wrap-up
-HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + 15.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
+GRACE_WRAP_UP_SECONDS = 18.0  # generous wrap-up grace past target_duration_s so closing exchanges aren't chopped
+EARLY_LANDING_RATIO = 0.72  # allow clean stop from 72% onward once the final beat / closing cue has already landed
+CLEAN_CUT_MIN_RATIO = 0.70  # minimum chapter ratio when rolling back to a bookmarked clean sentence boundary
+WRAP_UP_MAX_SECONDS = 14.0  # bounded closing turn length for seamless wrap-up continuation
+WRAP_UP_ANCHOR_SECONDS = 12.0  # faster anchor prefill for seamless closing turn (matches Live Studio hot-pivots)
+WRAP_UP_CROSSFADE_MS = 30
+HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + GRACE_WRAP_UP_SECONDS + 5.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
 OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
 AUDIO_EVENT_TYPES = frozenset({"response.output_audio.delta", "response.audio.delta", "output_audio_frame"})
@@ -1323,6 +1330,165 @@ def _sampling_for_guidance(guidance_scale: float) -> tuple[float, int, float]:
     return temp, 30, 0.92
 
 
+_CLOSING_STRIP_CHARS = " \t\r\n'\"”’」』)）]】》"
+_TRAILING_CLAUSE_RE = re.compile(r"(?:\.{2,}|…|[,，、;；:：—–\-])$")
+_CJK_QUESTION_SUFFIX_RE = re.compile(r"(?:吗|呢|对吧|对不对|是不是|怎么看|为什么|好不好)$")
+_LATIN_TOKEN_RE = re.compile(r"[a-z0-9]{4,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_BEAT_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "they", "them", "what", "when", "where", "have", "been",
+    "will", "just", "like", "about", "into", "your", "more", "very", "some", "also", "then",
+    "than", "here", "there", "yeah", "well", "really", "actually", "going", "think", "right",
+    "because", "could", "would", "should", "their", "these", "those", "which", "being", "other",
+})
+_FINAL_SIGNOFF_RE = re.compile(
+    r"(?:thanks?\s+for\s+listening|thank\s+you\s+for\s+listening|see\s+you\s+next|"
+    r"until\s+next\s+time|that\s+wraps\s+up|that'?s\s+(?:our|the)\s+show|catch\s+you\s+next|"
+    r"\bgoodbye\b|\bbye\s+everyone\b|感谢收听|下期再见|下期见|今天就聊到这|咱们下期|拜拜|"
+    r"また次回|ありがとうございました|다음\s*시간에|들어주셔서\s*감사|"
+    r"gracias\s+por\s+escuchar|hasta\s+la\s+pr[oó]xima|merci\s+d'avoir\s+[eé]cout[eé]|"
+    r"[àa]\s+bient[oô]t|danke\s+f[üu]rs\s+zuh[öo]ren|bis\s+zum\s+n[äa]chsten\s+mal|"
+    r"obrigado\s+por\s+ouvir|at[eé]\s+a\s+pr[oó]xima|спасибо\s+за\s+прослушивание|до\s+новых\s+встреч)",
+    re.IGNORECASE,
+)
+_BRIDGE_WRAP_RE = re.compile(
+    r"(?:next\s+up|that\s+brings\s+us\s+to|which\s+leads\s+(?:us\s+)?(?:into|to)|speaking\s+of|"
+    r"let'?s\s+(?:move\s+on|dive\s+into|talk\s+about)|in\s+the\s+next\s+(?:part|chapter)|"
+    r"接下来|说到这儿|说到这个|顺着这个|这就引出|咱们接着聊|总而言之|归根结底|"
+    r"次は|続いて|では次|다음으로|그래서\s+다음)",
+    re.IGNORECASE,
+)
+
+
+def classify_utterance_ending(text: str) -> str:
+    """Classify the end of a spoken turn: `empty`, `complete`, `question`, `trailing_clause`, or `unpunctuated`."""
+    raw = str(text or "").strip()
+    if not raw:
+        return "empty"
+    stripped = raw.rstrip(_CLOSING_STRIP_CHARS)
+    if not stripped:
+        return "empty"
+    if stripped.endswith(("?", "？")):
+        return "question"
+    if _TRAILING_CLAUSE_RE.search(stripped):
+        return "trailing_clause"
+    if stripped.endswith((".", "!", "。", "！")):
+        return "complete"
+    if _CJK_QUESTION_SUFFIX_RE.search(stripped):
+        return "question"
+    return "unpunctuated"
+
+
+def _is_short_backchannel(text: str) -> bool:
+    """True for brief listener interjections (`mm-hmm.`, `right.`, `对。`, `哈哈`) that shouldn't mask an unfinished turn."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return True
+    cjk_n = sum(len(m.group(0)) for m in _CJK_RUN_RE.finditer(clean))
+    if cjk_n > 0:
+        return cjk_n <= 4
+    words = re.findall(r"[A-Za-z0-9']+", clean)
+    return len(words) <= 2 and len(clean) <= 14
+
+
+def _extract_content_tokens(text: str) -> set[str]:
+    """Extract language-agnostic content tokens (Latin words >= 4 chars + CJK bigrams) for live beat matching."""
+    low = str(text or "").lower()
+    tokens = {tok for tok in _LATIN_TOKEN_RE.findall(low) if tok not in _BEAT_STOPWORDS}
+    for run in _CJK_RUN_RE.findall(low):
+        if len(run) == 1:
+            tokens.add(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.add(run[i : i + 2])
+    return tokens
+
+
+def _final_beat_landed(recent_text: str, final_beat_text: str) -> bool:
+    """Return True when the recent transcript clearly covers the chapter's planned final beat."""
+    beat_tokens = _extract_content_tokens(final_beat_text)
+    if len(beat_tokens) < 2:
+        return False
+    recent_tokens = _extract_content_tokens(recent_text[-700:])
+    if not recent_tokens:
+        return False
+    overlap = len(beat_tokens & recent_tokens)
+    needed = max(2, int(math.ceil(len(beat_tokens) * 0.35)))
+    return overlap >= needed
+
+
+def _has_closing_cue(recent_text: str, *, is_final_chapter: bool, next_chapter_title: str = "") -> bool:
+    """Detect natural closing/sign-off/chapter-bridge phrasing near the end of recent speech."""
+    tail = str(recent_text or "")[-220:]
+    if not tail.strip():
+        return False
+    if _FINAL_SIGNOFF_RE.search(tail):
+        return True
+    if not is_final_chapter:
+        if _BRIDGE_WRAP_RE.search(tail):
+            return True
+        if next_chapter_title:
+            next_tokens = _extract_content_tokens(next_chapter_title)
+            if len(next_tokens) >= 2:
+                tail_tokens = _extract_content_tokens(tail)
+                if len(next_tokens & tail_tokens) >= 2:
+                    return True
+    return False
+
+
+def _conversation_ending_state(
+    buf_a: str,
+    buf_b: str,
+    *,
+    last_active_speaker: str,
+    last_voiced_tick_a: int,
+    last_voiced_tick_b: int,
+    cur_tick: int,
+) -> str:
+    """Determine whether the live two-host exchange is at a clean sentence end, unanswered question, or mid-clause."""
+    sa = classify_utterance_ending(buf_a)
+    sb = classify_utterance_ending(buf_b)
+    if sa == "empty" and sb == "empty":
+        return "empty"
+
+    recent_a = (cur_tick - last_voiced_tick_a) <= 18
+    recent_b = (cur_tick - last_voiced_tick_b) <= 18
+
+    # If both hosts were actively overlapping within ~1.6s and either substantive turn is mid-clause, never cut.
+    if (cur_tick - last_voiced_tick_a) <= 12 and (cur_tick - last_voiced_tick_b) <= 12:
+        if (sa == "trailing_clause" and not _is_short_backchannel(buf_a)) or (
+            sb == "trailing_clause" and not _is_short_backchannel(buf_b)
+        ):
+            return "trailing_clause"
+
+    if last_active_speaker == "host_a" and sa != "empty":
+        # Don't let a tiny backchannel ("mm-hmm.") mask Partner B's unanswered question or mid-clause pause.
+        if _is_short_backchannel(buf_a) and recent_b and sb in {"question", "trailing_clause", "unpunctuated"}:
+            return sb
+        return sa
+    if last_active_speaker == "host_b" and sb != "empty":
+        if _is_short_backchannel(buf_b) and recent_a and sa in {"question", "trailing_clause", "unpunctuated"}:
+            return sa
+        return sb
+    return sa if sa != "empty" else sb
+
+
+def _crossfade_concat(base: np.ndarray, tail: np.ndarray, *, crossfade_ms: int = WRAP_UP_CROSSFADE_MS) -> np.ndarray:
+    """Splice `tail` onto `base` with a smooth cosine crossfade so no click or energy step occurs."""
+    a = np.asarray(base, dtype=np.float32).reshape(-1)
+    b = np.asarray(tail, dtype=np.float32).reshape(-1)
+    if len(a) == 0:
+        return b
+    if len(b) == 0:
+        return a
+    xf = min(len(a), len(b), max(1, int(round(crossfade_ms * SAMPLE_RATE_NATIVE / 1000.0))))
+    if xf <= 1:
+        return np.concatenate([a, b])
+    fade = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, xf, dtype=np.float32)))
+    blended = a[-xf:] * (1.0 - fade) + b[:xf] * fade
+    return np.concatenate([a[:-xf], blended, b[xf:]]).astype(np.float32)
+
+
 def _run_crosswired_websocket_scene(
     config: HaruServerConfig,
     *,
@@ -1333,21 +1499,26 @@ def _run_crosswired_websocket_scene(
     guidance_scale: float,
     target_duration_s: float = DEFAULT_SCENE_DURATION_S,
     max_frames: int | None = None,
+    final_beat_text: str = "",
+    is_final_chapter: bool = False,
+    next_chapter_title: str = "",
     transcript_out: dict[str, str] | None = None,
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
+    """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions with closing-aware boundary detection."""
     eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), float(SCENE_DURATION_RANGE_S[0]), float(SCENE_DURATION_RANGE_S[1]))
     target_frames = int(round(eff_target_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
+    grace_frames = int(round(GRACE_WRAP_UP_SECONDS * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
     if max_frames is None:
-        # Allow up to +10 s graceful wrap-up after target window so neither host is cut mid-sentence.
-        eff_max_frames = min(HARD_MAX_SCENE_FRAMES, target_frames + int(round(10.0 * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)))
+        # Allow generous graceful wrap-up after target window so hosts finish their closing thought cleanly.
+        eff_max_frames = min(HARD_MAX_SCENE_FRAMES, target_frames + grace_frames)
     else:
         eff_max_frames = max(2, int(max_frames))
-    # Let both hosts talk organically for at least 85% of the requested window before wrapping on a natural pause.
+    early_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * EARLY_LANDING_RATIO))))
     min_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * 0.85))))
+    late_grace_frames = min(eff_max_frames, target_frames + int(round(6.0 * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)))
 
     speak_first_a = bool(card_a.get("is_first_speaker", True))
     temp, top_k, top_p = _sampling_for_guidance(guidance_scale)
@@ -1375,6 +1546,12 @@ def _run_crosswired_websocket_scene(
         frames_b: list[np.ndarray] = [last_b]
         a_transcript: list[str] = [tick0.text_a] if tick0.text_a else []
         b_transcript: list[str] = [tick0.text_b] if tick0.text_b else []
+        chrono_tx: list[str] = []
+        if tick0.text_a.strip():
+            chrono_tx.append(tick0.text_a)
+        if tick0.text_b.strip():
+            chrono_tx.append(tick0.text_b)
+
         a_spoke_frames = 1 if (tick0.text_a.strip() or rms(last_a) >= PAD_RMS_THRESHOLD) else 0
         b_spoke_frames = 1 if (tick0.text_b.strip() or rms(last_b) >= PAD_RMS_THRESHOLD) else 0
         mutual_pad_run = 0 if (a_spoke_frames or b_spoke_frames) else 1
@@ -1382,7 +1559,21 @@ def _run_crosswired_websocket_scene(
         total_mutual_pad_frames = mutual_pad_run
         dead_air_stall = False
 
+        # Live turn tracking for sentence-complete / unanswered-question / beat-landing awareness.
+        buf_a = tick0.text_a
+        buf_b = tick0.text_b
+        quiet_a = 0 if a_spoke_frames else 1
+        quiet_b = 0 if b_spoke_frames else 1
+        last_voiced_tick_a = 0 if a_spoke_frames else -100
+        last_voiced_tick_b = 0 if b_spoke_frames else -100
+        last_active_speaker = "host_a" if a_spoke_frames else ("host_b" if b_spoke_frames else ("host_a" if speak_first_a else "host_b"))
+
+        best_clean_cut: dict[str, Any] | None = None
         stopped_naturally = False
+        stop_reason = "hard_cap"
+        trimmed_to_clean = False
+        final_ending_state = "empty"
+
         for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
@@ -1391,17 +1582,46 @@ def _run_crosswired_websocket_scene(
             frames_b.append(step.frame_b)
             last_a, last_b = step.frame_a, step.frame_b
 
-            if step.text_a:
-                a_transcript.append(step.text_a)
-            if step.text_b:
-                b_transcript.append(step.text_b)
-
             speaking_a = bool(step.text_a.strip()) or (not bool(step.msg_a.get("is_pad")) and rms(step.frame_a) >= PAD_RMS_THRESHOLD)
             speaking_b = bool(step.text_b.strip()) or (not bool(step.msg_b.get("is_pad")) and rms(step.frame_b) >= PAD_RMS_THRESHOLD)
+
+            if step.text_a:
+                if quiet_a >= 3 and classify_utterance_ending(buf_a) in {"complete", "question"}:
+                    buf_a = ""
+                buf_a += step.text_a
+                a_transcript.append(step.text_a)
+                if step.text_a.strip():
+                    chrono_tx.append(step.text_a)
+            if step.text_b:
+                if quiet_b >= 3 and classify_utterance_ending(buf_b) in {"complete", "question"}:
+                    buf_b = ""
+                buf_b += step.text_b
+                b_transcript.append(step.text_b)
+                if step.text_b.strip():
+                    chrono_tx.append(step.text_b)
+
             if speaking_a:
                 a_spoke_frames += 1
+                quiet_a = 0
+                last_voiced_tick_a = tick
+            else:
+                quiet_a += 1
             if speaking_b:
                 b_spoke_frames += 1
+                quiet_b = 0
+                last_voiced_tick_b = tick
+            else:
+                quiet_b += 1
+
+            if speaking_a and not speaking_b:
+                last_active_speaker = "host_a"
+            elif speaking_b and not speaking_a:
+                last_active_speaker = "host_b"
+            elif speaking_a and speaking_b:
+                if step.text_a.strip() and not step.text_b.strip():
+                    last_active_speaker = "host_a"
+                elif step.text_b.strip() and not step.text_a.strip():
+                    last_active_speaker = "host_b"
 
             if speaking_a or speaking_b:
                 mutual_pad_run = 0
@@ -1422,12 +1642,22 @@ def _run_crosswired_websocket_scene(
 
             if step.msg_a.get("done") and step.msg_b.get("done"):
                 stopped_naturally = True
+                stop_reason = "model_done"
+                final_ending_state = _conversation_ending_state(
+                    buf_a, buf_b,
+                    last_active_speaker=last_active_speaker,
+                    last_voiced_tick_a=last_voiced_tick_a,
+                    last_voiced_tick_b=last_voiced_tick_b,
+                    cur_tick=tick,
+                )
                 break
+
             # Abort early if both hosts stall into unbroken dead air instead of streaming silent frames to max cap.
             startup_stalled = (a_spoke_frames == 0 and b_spoke_frames == 0 and mutual_pad_run >= DEAD_AIR_STARTUP_ABORT_FRAMES)
             mid_stalled = mutual_pad_run >= DEAD_AIR_MID_ABORT_FRAMES
             if startup_stalled or mid_stalled:
                 dead_air_stall = True
+                stop_reason = "dead_air_stall"
                 gap_s = mutual_pad_run * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
                 print(
                     f"[podcast:haru] Aborting stalled chapter at tick {tick} after {gap_s:.1f}s continuous dead air "
@@ -1435,14 +1665,136 @@ def _run_crosswired_websocket_scene(
                     flush=True,
                 )
                 break
+
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
-            if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+            if not both_exchanged or mutual_pad_run == 0 or tick < early_stop_frames:
+                continue
+
+            has_transcript = bool(a_transcript or b_transcript)
+            ending_state = _conversation_ending_state(
+                buf_a, buf_b,
+                last_active_speaker=last_active_speaker,
+                last_voiced_tick_a=last_voiced_tick_a,
+                last_voiced_tick_b=last_voiced_tick_b,
+                cur_tick=tick,
+            )
+            final_ending_state = ending_state
+            recent_combined = "".join(chrono_tx[-80:])
+            beat_landed = _final_beat_landed(recent_combined, final_beat_text) if final_beat_text else False
+            closing_hit = _has_closing_cue(
+                recent_combined,
+                is_final_chapter=is_final_chapter,
+                next_chapter_title=next_chapter_title,
+            )
+            semantic_done = beat_landed or closing_hit
+
+            # Bookmark every clean completed-sentence pause in the closing zone as a safe rollback point.
+            clean_bookmark_ok = (
+                (has_transcript and ending_state == "complete" and (mutual_pad_run >= 2 or tick >= target_frames))
+                or (not has_transcript and mutual_pad_run >= 3)
+            )
+            if clean_bookmark_ok:
+                base_score = 100 if closing_hit else (70 if beat_landed else 30)
+                gap_bonus = 25 if mutual_pad_run >= 3 else (15 if mutual_pad_run >= 2 else 0)
+                dist_ratio = abs(tick - target_frames) / float(max(1, target_frames))
+                prox_bonus = int(round(max(0.0, 1.0 - dist_ratio * 2.5) * 20.0))
+                cand_score = base_score + gap_bonus + prox_bonus
+                if best_clean_cut is None or cand_score >= best_clean_cut["score"] - 5:
+                    best_clean_cut = {
+                        "cut_frame": tick + 1,
+                        "score": cand_score,
+                        "tx_a_len": len(a_transcript),
+                        "tx_b_len": len(b_transcript),
+                        "semantic_done": semantic_done,
+                        "last_speaker": last_active_speaker,
+                    }
+
+            if has_transcript:
+                if ending_state == "complete":
+                    # 1) Early clean landing: hosts already finished the final beat / closing cue and paused.
+                    if semantic_done and mutual_pad_run >= 4:
+                        stopped_naturally = True
+                        stop_reason = "beat_landed_early" if tick < min_stop_frames else "beat_landed"
+                        break
+                    # 2) Inside target window once final beat / closing cue landed: 400 ms clean pause suffices.
+                    if semantic_done and tick >= min_stop_frames and mutual_pad_run >= 3:
+                        stopped_naturally = True
+                        stop_reason = "beat_landed"
+                        break
+                    # 3) Standard target window: complete sentence + full mutual pause (667 ms).
+                    if tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+                        stopped_naturally = True
+                        stop_reason = "clean_pause"
+                        break
+                    # 4) Past target_duration_s: complete sentence + clear 400 ms pause (3 frames).
+                    if tick >= target_frames and mutual_pad_run >= 3:
+                        stopped_naturally = True
+                        stop_reason = "target_clean_pause"
+                        break
+                    # 5) Late grace window (+6s past target): take any 267 ms (2-frame) completed-sentence pause.
+                    if tick >= late_grace_frames and mutual_pad_run >= 2:
+                        stopped_naturally = True
+                        stop_reason = "grace_clean_pause"
+                        break
+                elif ending_state == "unpunctuated":
+                    # Require a genuinely long pause (~1.07 s) past target before trusting unpunctuated text.
+                    if tick >= target_frames and mutual_pad_run >= 8:
+                        stopped_naturally = True
+                        stop_reason = "unpunctuated_long_pause"
+                        break
+                else:
+                    # Never stop on short pauses after an unanswered question (`?`) or mid-clause (`,`, `—`).
+                    # Only concede if silence drags >= 1.6 s in the late grace window.
+                    if tick >= late_grace_frames and mutual_pad_run >= 12:
+                        stopped_naturally = True
+                        stop_reason = f"conceded_{ending_state}"
+                        break
+            else:
+                # Audio-only fallback when the server emits no transcript deltas.
+                if tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+                    stopped_naturally = True
+                    stop_reason = "acoustic_pause"
+                    break
+                if tick >= target_frames and mutual_pad_run >= max(4, MUTUAL_PAD_FRAMES - 1):
+                    stopped_naturally = True
+                    stop_reason = "acoustic_target_pause"
+                    break
+
+        if not stopped_naturally and not dead_air_stall:
+            final_ending_state = _conversation_ending_state(
+                buf_a, buf_b,
+                last_active_speaker=last_active_speaker,
+                last_voiced_tick_a=last_voiced_tick_a,
+                last_voiced_tick_b=last_voiced_tick_b,
+                cur_tick=len(frames_a) - 1,
+            )
+
+        # Tier 1 safety net: if we hit the grace cap mid-thought, roll back to the best bookmarked clean sentence pause.
+        needs_wrap_up = False
+        if not stopped_naturally and not dead_air_stall and max_frames is None:
+            min_rollback_frame = max(MIN_SCENE_FRAMES, int(round(target_frames * CLEAN_CUT_MIN_RATIO)))
+            if best_clean_cut is not None and best_clean_cut["cut_frame"] >= min_rollback_frame:
+                cut_n = int(best_clean_cut["cut_frame"])
+                frames_a = frames_a[:cut_n]
+                frames_b = frames_b[:cut_n]
+                a_transcript = a_transcript[: int(best_clean_cut["tx_a_len"])]
+                b_transcript = b_transcript[: int(best_clean_cut["tx_b_len"])]
+                last_active_speaker = str(best_clean_cut.get("last_speaker") or last_active_speaker)
+                trimmed_to_clean = True
                 stopped_naturally = True
-                break
-            # After reaching the target window, wrap cleanly on any brief natural pause.
-            if tick >= target_frames and mutual_pad_run >= max(4, MUTUAL_PAD_FRAMES - 1):
-                stopped_naturally = True
-                break
+                final_ending_state = "complete"
+                if best_clean_cut.get("semantic_done"):
+                    stop_reason = "rollback_clean_beat"
+                    needs_wrap_up = False
+                else:
+                    stop_reason = "rollback_clean_sentence"
+                    # They stopped cleanly on a sentence, not a closing beat — request a brief closing turn.
+                    needs_wrap_up = True
+            else:
+                needs_wrap_up = bool(a_spoke_frames >= 4 or b_spoke_frames >= 4)
+        elif stopped_naturally and not dead_air_stall and max_frames is None:
+            if final_ending_state in {"question", "trailing_clause"}:
+                needs_wrap_up = True
 
         full_a = " ".join("".join(a_transcript).split()).strip()
         full_b = " ".join("".join(b_transcript).split()).strip()
@@ -1456,12 +1808,178 @@ def _run_crosswired_websocket_scene(
             meta_out["dead_air_ratio"] = round(total_mutual_pad_frames / float(max(1, len(frames_a))), 3)
             meta_out["a_spoke_frames"] = a_spoke_frames
             meta_out["b_spoke_frames"] = b_spoke_frames
+            meta_out["stop_reason"] = stop_reason
+            meta_out["ending_state"] = final_ending_state
+            meta_out["trimmed_to_clean_boundary"] = trimmed_to_clean
+            meta_out["needs_wrap_up"] = needs_wrap_up
+            meta_out["last_speaker"] = last_active_speaker
         print(
-            f"[podcast:haru] Streamed {len(frames_a)} frames ({len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) | "
+            f"[podcast:haru] Streamed {len(frames_a)} frames ({len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) "
+            f"[{stop_reason} · {final_ending_state}] | "
             f"A({a_spoke_frames}f): {full_a[:120]!r} | B({b_spoke_frames}f): {full_b[:120]!r}",
             flush=True,
         )
         return np.concatenate(frames_a), np.concatenate(frames_b)
+
+
+def _run_seamless_wrap_up(
+    config: HaruServerConfig,
+    *,
+    project: dict[str, Any],
+    scene_index: int,
+    preset_a_path: Path,
+    preset_b_path: Path,
+    raw_a: np.ndarray,
+    raw_b: np.ndarray,
+    tx_buf: dict[str, str],
+    last_speaker: str,
+    guidance_scale: float,
+    language_override: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Append a short, seamless closing turn (crossfaded onto `raw_a`/`raw_b`) when a chapter hits cap mid-thought."""
+    closing_speaker = "host_b" if last_speaker == "host_a" else "host_a"
+    card_a, card_b, _lang = compile_wrap_up_cards(
+        project,
+        scene_index,
+        recent_transcript=tx_buf,
+        closing_speaker=closing_speaker,
+        language_override=language_override,
+    )
+    ref_a_b64 = base64.b64encode(
+        pcm.encode_wav(
+            chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+            SAMPLE_RATE_NATIVE,
+        )
+    ).decode("ascii")
+    ref_b_b64 = base64.b64encode(
+        pcm.encode_wav(
+            chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+            SAMPLE_RATE_NATIVE,
+        )
+    ).decode("ascii")
+
+    max_wrap_frames = max(16, int(round(WRAP_UP_MAX_SECONDS * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)))
+    temp, top_k, top_p = _sampling_for_guidance(guidance_scale)
+    seed_a = random.randint(1, 2_147_483_000)
+    seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
+
+    sid = str((project.get("scenes") or [{}])[scene_index].get("scene_id") or f"sc_{scene_index + 1:02d}")
+    report(f"Landing seamless closing wrap-up for {sid}…")
+    pair, tick0 = HaruDuplexPair.open(
+        config,
+        card_a=card_a,
+        card_b=card_b,
+        ref_a_b64=ref_a_b64,
+        ref_b_b64=ref_b_b64,
+        guidance_scale=min(GUIDANCE_RANGE[1], guidance_scale + 0.05),
+        speak_first_a=(closing_speaker == "host_a"),
+        temperature=min(0.68, temp),
+        top_k=top_k,
+        top_p=top_p,
+        seed_a=seed_a,
+        seed_b=seed_b,
+        timeout=90.0,
+        label_prefix="wrap",
+    )
+    with pair:
+        last_a, last_b = tick0.frame_a, tick0.frame_b
+        w_frames_a: list[np.ndarray] = [last_a]
+        w_frames_b: list[np.ndarray] = [last_b]
+        w_tx_a: list[str] = [tick0.text_a] if tick0.text_a else []
+        w_tx_b: list[str] = [tick0.text_b] if tick0.text_b else []
+        buf_a, buf_b = tick0.text_a, tick0.text_b
+        voiced_a = 1 if (tick0.text_a.strip() or rms(last_a) >= PAD_RMS_THRESHOLD) else 0
+        voiced_b = 1 if (tick0.text_b.strip() or rms(last_b) >= PAD_RMS_THRESHOLD) else 0
+        last_va = 0 if voiced_a else -100
+        last_vb = 0 if voiced_b else -100
+        active_spk = "host_a" if voiced_a else ("host_b" if voiced_b else closing_speaker)
+        pad_run = 0 if (voiced_a or voiced_b) else 1
+        clean_cut: tuple[int, int, int] | None = None
+        ended_cleanly = False
+
+        for tick in range(1, max_wrap_frames):
+            check_cancelled()
+            step = pair.step(last_b, last_a, tick_label=f"wrap {tick}")
+            w_frames_a.append(step.frame_a)
+            w_frames_b.append(step.frame_b)
+            last_a, last_b = step.frame_a, step.frame_b
+
+            sp_a = bool(step.text_a.strip()) or (not bool(step.msg_a.get("is_pad")) and rms(step.frame_a) >= PAD_RMS_THRESHOLD)
+            sp_b = bool(step.text_b.strip()) or (not bool(step.msg_b.get("is_pad")) and rms(step.frame_b) >= PAD_RMS_THRESHOLD)
+            if step.text_a:
+                buf_a += step.text_a
+                w_tx_a.append(step.text_a)
+            if step.text_b:
+                buf_b += step.text_b
+                w_tx_b.append(step.text_b)
+            if sp_a:
+                voiced_a += 1
+                last_va = tick
+            if sp_b:
+                voiced_b += 1
+                last_vb = tick
+            if sp_a and not sp_b:
+                active_spk = "host_a"
+            elif sp_b and not sp_a:
+                active_spk = "host_b"
+
+            if sp_a or sp_b:
+                pad_run = 0
+            else:
+                pad_run += 1
+
+            total_voiced = voiced_a + voiced_b
+            if step.msg_a.get("done") and step.msg_b.get("done"):
+                ended_cleanly = total_voiced >= 6
+                break
+            if pad_run >= 30:  # ~4 s unbroken dead air -> abort wrap-up cleanly
+                break
+
+            w_state = _conversation_ending_state(
+                buf_a, buf_b,
+                last_active_speaker=active_spk,
+                last_voiced_tick_a=last_va,
+                last_voiced_tick_b=last_vb,
+                cur_tick=tick,
+            )
+            has_w_tx = bool(w_tx_a or w_tx_b)
+            if total_voiced >= 10 and pad_run >= 2 and (w_state == "complete" or not has_w_tx):
+                clean_cut = (tick + 1, len(w_tx_a), len(w_tx_b))
+            if total_voiced >= 10 and pad_run >= 3 and (w_state == "complete" or (not has_w_tx and pad_run >= 4)):
+                ended_cleanly = True
+                break
+            if total_voiced >= 10 and pad_run >= 7 and w_state != "question":
+                ended_cleanly = True
+                break
+
+        if not ended_cleanly and clean_cut is not None:
+            cut_n, tx_a_n, tx_b_n = clean_cut
+            w_frames_a = w_frames_a[:cut_n]
+            w_frames_b = w_frames_b[:cut_n]
+            w_tx_a = w_tx_a[:tx_a_n]
+            w_tx_b = w_tx_b[:tx_b_n]
+            ended_cleanly = True
+
+        if not ended_cleanly or (voiced_a + voiced_b) < 6:
+            return raw_a, raw_b, False
+
+        wrap_a = np.concatenate(w_frames_a)
+        wrap_b = np.concatenate(w_frames_b)
+        merged_a = _crossfade_concat(raw_a, wrap_a)
+        merged_b = _crossfade_concat(raw_b, wrap_b)
+        add_a = " ".join("".join(w_tx_a).split()).strip()
+        add_b = " ".join("".join(w_tx_b).split()).strip()
+        if add_a:
+            tx_buf["host_a"] = f"{tx_buf.get('host_a', '').strip()} {add_a}".strip()[:4000]
+        if add_b:
+            tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {add_b}".strip()[:4000]
+        print(
+            f"[podcast:haru] Appended seamless wrap-up ({len(w_frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) "
+            f"for {sid}: A={add_a[:80]!r} | B={add_b[:80]!r}",
+            flush=True,
+        )
+        return merged_a, merged_b, True
 
 
 def render_dual_stem_scene(
@@ -1536,6 +2054,12 @@ def render_dual_stem_scene(
     ref_a_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
     ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
 
+    beats = [b for b in (scene.get("display_script") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
+    final_beat_text = str(beats[-1].get("text") or "").strip() if beats else ""
+    is_final_chapter = scene_index >= len(scenes) - 1
+    next_scene = scenes[scene_index + 1] if not is_final_chapter else None
+    next_chapter_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
+
     def _run_attempt(attempt_tweak: str, attempt_guidance: float, attempt_num: int) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
         card_a, card_b, lang_code = compile_scene_cards(
             project,
@@ -1556,11 +2080,37 @@ def render_dual_stem_scene(
             card_b=card_b,
             guidance_scale=attempt_guidance,
             target_duration_s=eff_duration_s,
+            final_beat_text=final_beat_text,
+            is_final_chapter=is_final_chapter,
+            next_chapter_title=next_chapter_title,
             transcript_out=tx_buf,
             meta_out=meta_buf,
             on_frame_progress=on_frame_progress,
             report=report,
         )
+        if meta_buf.get("needs_wrap_up") and not meta_buf.get("dead_air_stall"):
+            try:
+                raw_a, raw_b, wrapped = _run_seamless_wrap_up(
+                    cfg,
+                    project=project,
+                    scene_index=scene_index,
+                    preset_a_path=preset_a_path,
+                    preset_b_path=preset_b_path,
+                    raw_a=raw_a,
+                    raw_b=raw_b,
+                    tx_buf=tx_buf,
+                    last_speaker=str(meta_buf.get("last_speaker") or "host_a"),
+                    guidance_scale=attempt_guidance,
+                    language_override=language_override,
+                    report=report,
+                )
+                if wrapped:
+                    meta_buf["wrap_up_appended"] = True
+                    meta_buf["hit_hard_cap"] = False
+                    meta_buf["ending_state"] = "complete"
+                    meta_buf["needs_wrap_up"] = False
+            except Exception as exc:
+                print(f"[podcast:haru] Seamless wrap-up skipped for {sid} ({exc})", flush=True)
         st_a, st_b = apply_boundary_pad_and_fade(raw_a, raw_b)
         return st_a, st_b, tx_buf, meta_buf, lang_code
 
@@ -1581,6 +2131,7 @@ def render_dual_stem_scene(
             transcript=captured_tx,
             hit_hard_cap=bool(run_meta.get("hit_hard_cap")),
             dead_air_stall=bool(run_meta.get("dead_air_stall")),
+            ending_state=str(run_meta.get("ending_state") or ""),
             preset_a_path=preset_a_path,
             preset_b_path=preset_b_path,
         )
@@ -1609,6 +2160,7 @@ def render_dual_stem_scene(
                 transcript=cand_tx,
                 hit_hard_cap=bool(cand_meta.get("hit_hard_cap")),
                 dead_air_stall=bool(cand_meta.get("dead_air_stall")),
+                ending_state=str(cand_meta.get("ending_state") or ""),
                 preset_a_path=preset_a_path,
                 preset_b_path=preset_b_path,
             )

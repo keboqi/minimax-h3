@@ -50,15 +50,18 @@ Haru is a spontaneous full-duplex conversational model steered by its `[Situatio
 Therefore, for EVERY chapter in `scenes[]` you MUST emit:
 1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length).
 2. `first_speaker`: `"host_a"` or `"host_b"` — MUST match the speaker of beat 1 in `display_script`.
-3. `display_script`: An ORDERED beat sheet (3–4 beats for 30–45s, 4–6 beats for 60–90s, 6–8 beats for 120s+) that drives the real conversation arc from setup → pushback/evidence → reveal/payoff → handoff/landing:
-   - Each beat has `speaker` (`"host_a"` or `"host_b"`), `cue` (concise 3–8 word delivery/turn intent, e.g., `"Skeptical opener"`, `"Drop 10B MoE reveal"`, `"Playful pushback"`, `"Warm sign-off"`), and `text` (the concrete question, stat, analogy, claim, or punchline that host must land on that beat).
+3. `display_script`: An ORDERED beat sheet (3–4 beats for 30–45s, 4–6 beats for 60–90s, 6–8 beats for 120s+) that drives the real conversation arc from setup → pushback/evidence → reveal/payoff → clean closing landing:
+   - Each beat has `speaker` (`"host_a"` or `"host_b"`), `cue` (concise 3–8 word delivery/turn intent, e.g., `"Skeptical opener"`, `"Drop 10B MoE reveal"`, `"Playful pushback"`, `"Closing takeaway + bridge"`), and `text` (the concrete question, stat, analogy, claim, or punchline that host must land on that beat).
    - Every beat must advance the conversation with a NEW angle, fact, example, or challenge — never filler agreement.
+   - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved closing landing — NEVER an open-ended question or mid-argument cliffhanger:
+     * Opening & middle chapters: end with a complete declarative takeaway or smooth bridge/segue toward the next chapter's topic so the discussion resolves naturally before cutting to the next chapter.
+     * Final chapter: synthesize the episode takeaway and close with a warm, complete sign-off thanking listeners.
 4. `haru_cues`: Concise, concrete `situation_a` and `situation_b` briefs written in the **EXACT SAME LANGUAGE as `display_script`**, with NO technical jargon like "frame 0":
    - Concrete shared facts, numbers, examples, or stories both hosts know so neither host hallucinates vague filler.
    - Each host's distinct stance, reaction cues, and chapter-position continuity:
-     * Chapter 1: brief warm welcome + immediate hook.
-     * Middle chapters: pick up directly from the prior chapter's thread — NEVER re-introduce the podcast or repeat "welcome back".
-     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off.
+     * Chapter 1: brief warm welcome + immediate hook, wrapping cleanly on the final beat into Chapter 2.
+     * Middle chapters: pick up directly from the prior chapter's thread — NEVER re-introduce the podcast or repeat "welcome back" — and wrap cleanly on the final beat with a complete takeaway or segue into the next chapter.
+     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off, then pause quietly.
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {
@@ -89,11 +92,12 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
       "first_speaker": "host_a",
       "display_script": [
         {"speaker": "host_a", "cue": "Warm intro + skeptical hook", "text": "..."},
-        {"speaker": "host_b", "cue": "Chuckle + concrete counter-stat", "text": "..."}
+        {"speaker": "host_b", "cue": "Chuckle + concrete counter-stat", "text": "..."},
+        {"speaker": "host_a", "cue": "Closing takeaway + bridge to Chapter 2", "text": "..."}
       ],
       "haru_cues": {
-        "situation_a": "Concrete shared facts/numbers for this chapter, plus Alex's opening stance, skepticism, and follow-up questions...",
-        "situation_b": "Concrete shared facts/numbers for this chapter, plus Maya's reactive angle, real-world proof, and playful banter..."
+        "situation_a": "Concrete shared facts/numbers for this chapter, plus Alex's opening stance, skepticism, follow-up questions, and how he wraps the chapter cleanly into Chapter 2...",
+        "situation_b": "Concrete shared facts/numbers for this chapter, plus Maya's reactive angle, real-world proof, playful banter, and pausing cleanly after the final beat..."
       }
     }
   ]

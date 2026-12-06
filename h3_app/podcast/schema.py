@@ -357,6 +357,7 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                 {"speaker": "host_b", "cue": "Chuckle + 10B active MoE reveal", "text": "Right—until sparse MoE keeps active parameters at ten billion per frame."},
                 {"speaker": "host_a", "cue": "Curious hardware follow-up", "text": "So you can really fit a 122B full-duplex voice model on a single workstation GPU?"},
                 {"speaker": "host_b", "cue": "Concrete NVFP4 proof (~80 GB on one Blackwell)", "text": "With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead."},
+                {"speaker": "host_a", "cue": "Closing takeaway + bridge to 7.5 Hz dual tracks", "text": "That solves the hardware bottleneck—and next up is how two live sessions actually stay in sync without bleeding into each other."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -366,7 +367,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "the experts into roughly 80 GB so the whole model lives on one 96 GB Blackwell workstation GPU. "
                     "Alex opens the show warmly, welcomes listeners, teases how people panic whenever they hear '122 billion parameters,' "
                     "and asks Maya how something that big can feel snappy in live voice conversation. He digs in with practical follow-up "
-                    "questions about memory bandwidth, quantization quality, and whether it really beats smaller dense models."
+                    "questions about memory bandwidth and single-GPU practicality, then wraps this chapter cleanly with a crisp takeaway "
+                    "bridging into how two live sessions stay in sync."
                 ),
                 "situation_b": (
                     "Alex and Maya are opening episode 14 of their weekly tech podcast. "
@@ -374,8 +376,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "and quantization-aware NVFP4 for the routed experts while keeping attention, linear attention, and the VibeVoice audio codec "
                     "in bfloat16, fitting on a single 96 GB Blackwell GPU without multi-GPU network hops. "
                     "Maya reacts warmly to Alex's intro with a chuckle, breaks down why active parameters and local memory bandwidth matter "
-                    "far more than headline parameter count, shares her excitement about running a 122B model on a single deskside GPU, "
-                    "and banters naturally with Alex as they set up the rest of the episode."
+                    "far more than headline parameter count, shares her excitement about running a 122B model on one deskside card, "
+                    "and lets Alex land the chapter's closing takeaway and bridge smoothly toward 7.5 Hz dual-track streaming before pausing."
                 ),
             },
             "stems": {
@@ -399,6 +401,7 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                 {"speaker": "host_b", "cue": "Energetic pivot into 7.5 Hz architecture", "text": "At 7.5 Hz, every tick is 133 milliseconds—3,200 samples at 24 kHz."},
                 {"speaker": "host_a", "cue": "Clarify cross-wiring + compare to studio mic bleed", "text": "And you cross-wire both sessions on every single tick?"},
                 {"speaker": "host_b", "cue": "Payoff: live overlap with zero-bleed stems", "text": "Frame A feeds session B directly, so laughs and interruptions stay on completely isolated stems."},
+                {"speaker": "host_a", "cue": "Closing takeaway + bridge to character cards", "text": "Clean isolated tracks fix the audio engineering—which leads right into how you actually direct the hosts without making them sound scripted."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -407,14 +410,14 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "clocked at 7.5 Hz (133 ms / 3,200 samples at 24 kHz); Host A's generated frame feeds Host B's listener input "
                     "and Host B's frame feeds Host A's input, while recording two completely isolated mono WAV files with zero bleed. "
                     "Alex listens closely, compares it to fighting microphone bleed in real podcast studios, asks what happens when "
-                    "both hosts laugh or interrupt at the same moment, and appreciates how clean separate stems are for editing."
+                    "both hosts laugh or interrupt at the same moment, and closes the chapter cleanly by bridging into how you direct the hosts."
                 ),
                 "situation_b": (
                     "In chapter 2 of their podcast, Maya enthusiastically explains how cross-wired full-duplex sessions work. "
                     "Background facts: every 133 ms tick (3,200 samples at 24 kHz), session A's output audio is piped into session B's "
                     "input stream and vice versa, so both hosts react live to each other's tone, pauses, and chuckles while saving "
                     "two sample-locked zero-bleed mono WAV stems. Maya kicks off the topic with energy, explains why traditional "
-                    "turn-based TTS sounds stitched together compared to live 7.5 Hz listening, and riffs with Alex on real studio banter."
+                    "turn-based TTS sounds stitched together compared to live 7.5 Hz listening, and lets Alex wrap the chapter cleanly into directing the hosts."
                 ),
             },
             "stems": {
@@ -437,7 +440,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "display_script": [
                 {"speaker": "host_a", "cue": "Surprised realization about teleprompters", "text": "So you don't actually hand the model a word-for-word teleprompter script?"},
                 {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "No—giving each host a persona and clear beat sheet produces way more natural timing and reactions."},
-                {"speaker": "host_a", "cue": "Relatable radio analogy + wrap into production", "text": "It's more like briefing two real hosts with show notes before you hit record."},
+                {"speaker": "host_a", "cue": "Relatable radio show-notes analogy", "text": "It's more like briefing two real hosts with show notes before you hit record."},
+                {"speaker": "host_b", "cue": "Closing takeaway + bridge to retakes and mixing", "text": "Exactly—character cards give you lifelike chemistry, and splitting the episode into modular chapters makes retakes and mixing effortless."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -446,14 +450,14 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "(persona, relationship, backchannel style, and shared scene background) plus a clean voice reference clip, so the two "
                     "hosts improvise natural phrasing, follow-ups, and laughs over a 1-minute segment. "
                     "Alex opens by comparing it to handing real podcast hosts bullet-point show notes instead of a robotic teleprompter, "
-                    "asks Maya where improvisation shines versus where you want tighter guardrails, and shares a funny example of stiff radio reads."
+                    "asks Maya where improvisation shines versus where you want tighter guardrails, and lets Maya wrap the point into modular retakes and mixing."
                 ),
                 "situation_b": (
                     "In chapter 3 of their podcast, Alex asks Maya why full-duplex podcast models work better with character cards and "
                     "background briefs than rigid line-by-line scripts. Background facts: when each host gets a clear persona, shared facts, "
                     "and enough time (45–90 seconds per chapter) to build rhythm, real conversational dynamics—spontaneous backchannels, "
                     "thoughtful pauses, playful pushback—emerge naturally. Maya agrees enthusiastically, explains why ultra-short 10-second "
-                    "clips never give speakers room to breathe, and trades stories with Alex about what makes a podcast feel genuinely human."
+                    "clips never give speakers room to breathe, and wraps up the chapter cleanly by bridging into modular chapter retakes and 3-track mixing."
                 ),
             },
             "stems": {
@@ -476,7 +480,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "display_script": [
                 {"speaker": "host_b", "cue": "Highlight single-chapter retakes", "text": "And if one chapter drifts, you only re-roll that chapter—not the whole episode."},
                 {"speaker": "host_a", "cue": "Appreciate isolated alignment + 3-bus stereo mix", "text": "Plus transcribing each stem separately keeps overlapping subtitles and sound effects locked."},
-                {"speaker": "host_a", "cue": "Warm episode sign-off & tease next week", "text": "That wraps up episode 14—thanks for listening everyone!"},
+                {"speaker": "host_b", "cue": "Synthesize episode takeaway + warm teaser", "text": "Put it all together and a single workstation becomes a full zero-bleed podcast studio."},
+                {"speaker": "host_a", "cue": "Warm complete episode sign-off", "text": "That wraps up episode 14—thanks so much for listening everyone, and we will catch you next week!"},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -485,14 +490,14 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "director tweak if a take drifts, while per-stem forced alignment transcribes Host A and Host B separately so overlapping "
                     "laughs never scramble word timestamps or word-anchored Track 3 sound effects. "
                     "Alex reacts to Maya's recap on post-production, highlights how liberating it is to mix three clean buses (Host A left, "
-                    "Host B right, SFX center), and leads into a warm, friendly sign-off thanking listeners and teasing next week's show."
+                    "Host B right, SFX center), and closes cleanly with a warm sign-off thanking listeners and teasing next week's show before pausing."
                 ),
                 "situation_b": (
                     "Alex and Maya are wrapping up episode 14 in the final chapter. "
                     "Background facts: modular podcast chapters chain each host's shared voice preset anchor with a short tail from the "
                     "previous chapter for seamless vocal continuity, while isolated stems make word-level alignment, subtle SFX placement, "
                     "and stereo mastering effortless. Maya kicks off the wrap-up by sharing her favorite part of the 3-track workflow, "
-                    "banters warmly with Alex about their favorite moment from today's talk, and joins him for a cheerful, natural goodbye."
+                    "sums up the big takeaway, and joins Alex for a cheerful, complete goodbye before letting the episode end in clean silence."
                 ),
             },
             "stems": {
@@ -579,19 +584,21 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                 {"speaker": "host_b", "cue": "笑着接梗吐槽串音崩溃", "text": "哈哈，光是一人笑场把另一人的麦也串进去，后期剪辑师就能当场崩溃。"},
                 {"speaker": "host_a", "cue": "对比传统单句合成的机械感", "text": "而且传统语音合成总像两个人各念各的稿子，完全没有你一句我一句的火花。"},
                 {"speaker": "host_b", "cue": "点出全双工零串音双轨的爽点", "text": "全双工双轨最爽的地方就是一边实时听着对方接话，一边还给你留出两道零串音的干净人声轨。"},
+                {"speaker": "host_a", "cue": "本章收束 + 过渡到省钱算力节奏", "text": "声音自然又好剪这一关算是彻底打通了，接下来咱俩聊聊大家最关心的算力账怎么省着花。"},
             ],
             "haru_cues": {
                 "situation_a": (
                     "林远和苏晚正在录制第18期中文科技与创作对谈播客的开场章节。背景信息：传统线下录双人播客常遇到麦克风串音、"
                     "嘉宾插话盖住主讲人、录完发现某一段节奏不对却很难局部修补；而传统单句语音合成听起来像拼接朗读，缺乏真实对谈的呼吸感。"
                     "新一代全双工播客流程能在两位主播实时互听、自然插话和大笑的同时，分别导出两道完全独立的零串音人声轨道。"
-                    "林远热情自然地开场问候听众，分享自己早年剪双人播客时遇到串音和补录的狼狈经历，顺势把话题抛给苏晚，聊为什么独立双轨对创作者这么解压。"
+                    "林远热情自然地开场问候听众，分享自己早年剪双人播客时遇到串音和补录的狼狈经历，听完苏晚对全双工零串音双轨的拆解后，"
+                    "用一句完整总结自然收束本章，并顺势引出下一章的成本与算力省钱秘籍，说完平稳停顿。"
                 ),
                 "situation_b": (
                     "林远和苏晚正在录制第18期中文播客的开场章节。背景信息：全双工双轨对话以每秒7.5次极低延迟互听，"
                     "两位主播能像坐在一个录音棚里那样自然附和、抢话和笑场，却在磁盘上分别保存完全零串音的独立音轨，后续无论做词级字幕还是局部重录都很从容。"
                     "苏晚听完林远的开场忍不住笑出声，顺着吐槽传统串音和机械拼贴配音的违和感，用通俗有趣的说法拆解全双工双轨为什么既自然又好剪，"
-                    "并和林远轻松互动，引出整期节目的主线。"
+                    "配合林远在最后一个节拍平稳收束本章并自然过渡到算力成本话题。"
                 ),
             },
             "stems": {
@@ -612,10 +619,11 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "text": "很多人一听大模型做播客就觉得烧显卡烧钱，其实最耗时间的环节根本用不着 GPU。"},
-                {"speaker": "host_a", "text": "对，写提纲、改人设、听成品挑毛病、调三轨音量，这些全在 CPU 工作台就能慢慢磨。"},
-                {"speaker": "host_b", "text": "把整集准备妥当再推到 Studio，集中几分钟跑完渲染和词级对齐，完事马上把项目拉回来。"},
-                {"speaker": "host_a", "text": "而且哪一章不满意就只标那一章重录，增量同步不用把整集音频反复传来传去。"},
+                {"speaker": "host_b", "cue": "打破烧显卡误区", "text": "很多人一听大模型做播客就觉得烧显卡烧钱，其实最耗时间的环节根本用不着 GPU。"},
+                {"speaker": "host_a", "cue": "呼应 CPU 工作台备稿与混音", "text": "对，写提纲、改人设、听成品挑毛病、调三轨音量，这些全在 CPU 工作台就能慢慢磨。"},
+                {"speaker": "host_b", "cue": "点出短时 GPU 集中出活", "text": "把整集准备妥当再推到 Studio，集中几分钟跑完渲染和词级对齐，完事马上把项目拉回来。"},
+                {"speaker": "host_a", "cue": "肯定单章重录与增量同步", "text": "而且哪一章不满意就只标那一章重录，增量同步不用把整集音频反复传来传去。"},
+                {"speaker": "host_b", "cue": "本章收束 + 过渡到内容护城河", "text": "备稿在工作台、出活在棚里，成本门槛拉平之后，真正决定节目口碑的还是内容本身。"},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -623,13 +631,13 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                     "修改章节背景提示、试听参考声线、回听成片、微调音效触发毫秒偏移、以及三轨混音导出上——这些全都能在几乎零成本的 CPU Workshop 完成。"
                     "只有在真正需要合成人声、跑 Haru 批量章节渲染、词级对齐和生成音效素材时，才短暂打开 GPU Studio 集中跑完；"
                     "第二轮修片时，也只标记需要重录的那一两章，通过增量同步只传改动文件。林远一边听一边连连点头，拿拍片时的“前期磨剧本、进棚抢时间”作类比，"
-                    "追问这样来回切换流程会不会麻烦，并点赞只重录单章的设计。"
+                    "点赞只重录单章的省心设计，并配合苏晚平稳收束本章、过渡到内容护城河话题。"
                 ),
                 "situation_b": (
                     "进入第二章节，苏晚主动把话题转向创作者最关心的成本与效率问题。背景信息：把准备工作和审片混音留在便宜的 CPU Workshop，"
                     "把高算力的声音渲染、词级对齐和音效生成集中到短时 GPU 爆发里完成；审片时用压缩后的 MP3 试听秒开不卡顿，"
                     "改完某章备注再通过增量传输推回 Studio 只补录标记章节。苏晚兴致勃勃地算了一笔账，吐槽以前开着顶级显卡发呆改文案有多肉疼，"
-                    "并和林远默契接梗，聊这种“备稿在工作台、出活在棚里、精修回工作台”的节奏为什么特别贴合独立创作者。"
+                    "最后在收尾节拍用一句干脆利落的结论总结这套省钱节奏，并自然引出“工具拉平后什么最稀缺”的下一章话题，随后自然停顿。"
                 ),
             },
             "stems": {
@@ -650,22 +658,23 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "技术门槛降下来是好事，但听众耳朵也变刁了，满大街都是四平八稳的“AI味”节目怎么办？"},
-                {"speaker": "host_b", "text": "所以千万别只丢一句话让模型自由发挥，真正好听的播客靠的是具体的事实、真实立场和鲜明反差。"},
-                {"speaker": "host_a", "text": "就像给两位真人主播写详细提纲，留出发挥空间，但核心案例和观点碰撞得扎实。"},
+                {"speaker": "host_a", "cue": "抛出 AI 同质化审美疲劳担忧", "text": "技术门槛降下来是好事，但听众耳朵也变刁了，满大街都是四平八稳的“AI味”节目怎么办？"},
+                {"speaker": "host_b", "cue": "点出真实事实与观点反差才是灵魂", "text": "所以千万别只丢一句话让模型自由发挥，真正好听的播客靠的是具体的事实、真实立场和鲜明反差。"},
+                {"speaker": "host_a", "cue": "类比真人主播提纲与观点碰撞", "text": "就像给两位真人主播写详细提纲，留出发挥空间，但核心案例和观点碰撞得扎实。"},
+                {"speaker": "host_b", "cue": "本章收束 + 过渡到混音收尾", "text": "说到底工具负责解放双手，创作者把心力留给真实故事，最后一步再用三轨混音把质感拉满。"},
             ],
             "haru_cues": {
                 "situation_a": (
                     "进入第三章节，林远把视角从工具效率拉回到内容品质本身。背景信息：当大家都能轻松做出音质过关的节目，真正拉开差距的不再是技术门槛，"
                     "而是选题洞察、具体细节、鲜明的人物视角以及两个人之间的观点张力；给模型写好充实的背景事实和性格反差，远比照本宣科的流水账生动得多。"
                     "林远带着一点文化观察者的敏锐，提出“AI 同质化审美疲劳”的担忧，举例说明自己听播客时最受不了毫无营养的正确废话，"
-                    "并和苏晚探讨创作者该把省下来的时间投入到哪里。"
+                    "并和苏晚达成共识，让苏晚用一句有力总结收束本章并顺势引入最后的混音与收尾。"
                 ),
                 "situation_b": (
                     "进入第三章节，林远抛出“AI 工具普及后内容同质化”的问题。背景信息：再聪明的对话模型，如果没有扎实的背景资料、真实的争议点"
                     "和性格迥异的角色设定，聊两分钟也会变空洞；反之，当创作者把自己的调研笔记、亲身踩坑经历和犀利问题放进章节设定，节目立刻就有灵魂。"
                     "苏晚非常认同林远的判断，半开玩笑地说“模型再会捧哏，也替你经历不了凌晨三点改方案的崩溃”，"
-                    "强调好工具是把创作者从繁琐体力活里解放出来，去专注打磨真正有温度的观点和故事。"
+                    "最后用一句干脆温暖的结论收束本章，并自然桥接到最后一章的三轨混音与节目收尾，说完停顿留白。"
                 ),
             },
             "stems": {
@@ -686,21 +695,21 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "text": "最后一步把两轨人声和第三轨音效对齐混音，再导出双语叠字字幕，一集节目就算大功告成。"},
-                {"speaker": "host_a", "text": "而且左右微调声像之后，戴耳机听真的像咱俩坐在听众对面聊天。"},
-                {"speaker": "host_a", "text": "好啦，这就是第18期深夜声音工作室，欢迎在评论区聊聊你最想做的播客主题，我们下期见！"},
+                {"speaker": "host_b", "cue": "盘点三轨对齐混音与字幕导出", "text": "最后一步把两轨人声和第三轨音效对齐混音，再导出双语叠字字幕，一集节目就算大功告成。"},
+                {"speaker": "host_a", "cue": "形容声像微调后的耳机临场感", "text": "而且左右微调声像之后，戴耳机听真的像咱俩坐在听众对面聊天。"},
+                {"speaker": "host_b", "cue": "预告下期有声剧与跨语种配音", "text": "下期咱们顺便聊聊怎么把这套声音工作流延展到有声剧和多语种配音里，玩法更有意思。"},
+                {"speaker": "host_a", "cue": "温暖完整地向听众道别", "text": "好啦，这就是第18期深夜声音工作室，感谢大家的收听，欢迎在评论区聊聊你最想做的主题，我们下期见！"},
             ],
             "haru_cues": {
                 "situation_a": (
                     "林远和苏晚进入第18期节目的收尾章节。背景信息：完成各章渲染与独立词级对齐后，创作者可以在工作台里把少量精致音效锚定到具体词上，"
                     "用三轨推子微调左右声像（比如主播A偏左20%、主播B偏右20%、音效居中），一键导出立体声母带、分轨 WAV/MP3 和防重叠卡拉OK字幕。"
-                    "林远接过苏晚对混音收尾的总结，笑着形容戴耳机听微调声像后的临场感，感谢听众一路陪伴，"
-                    "鼓励大家动手试试用自己的真实故事做一期短播客，并温暖自然地和苏晚一起跟大家道别。"
+                    "林远接过苏晚对混音收尾的总结，笑着形容戴耳机听微调声像后的临场感，听完苏晚的下期预告后，用完整温暖的告别语感谢听众收听并道晚安，说完自然停顿结束本期节目。"
                 ),
                 "situation_b": (
                     "林远和苏晚来到第18期节目的尾声。背景信息：三轨独立母带加上词级锚定音效和防重叠字幕，既能直接发播客平台，"
                     "也能无缝接进后续视频剪辑或二次创作。苏晚轻快地盘点最后一步三轨混音与字幕导出的爽点，"
-                    "聊起今天节目里自己最喜欢的一段讨论，顺势预告下期想聊有声剧和跨语种配音的幕后玩法，最后元气满满地和林远一起向听众说晚安、下期见。"
+                    "顺势预告下期想聊有声剧和跨语种配音的幕后玩法，最后配合林远一起元气满满地跟听众说再见，随后安静停顿结束节目。"
                 ),
             },
             "stems": {
