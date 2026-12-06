@@ -50,7 +50,17 @@ Haru is a spontaneous full-duplex conversational model steered by its `[Situatio
 Therefore, for EVERY chapter in `scenes[]` you MUST emit:
 1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length).
 2. `first_speaker`: `"host_a"` or `"host_b"` — MUST match the speaker of beat 1 in `display_script`.
-3. `display_script`: An ORDERED beat sheet (3–4 beats for 30–45s, 4–6 beats for 60–90s, 6–8 beats for 120s+) that drives the real conversation arc from setup → pushback/evidence → reveal/payoff → clean closing landing:
+3. `display_script`: An ORDERED, SPARSE beat sheet sized strictly to `target_duration_s` — DO NOT over-pack beats! In live full-duplex audio each beat takes ~15–25 seconds of natural back-and-forth (setup, partner reaction, pushback, breath), so cramming too many beats forces Haru to rush, skip beats, or get cut off before the closing landing:
+   - STRICT BEAT BUDGET BY SCENE DURATION (never exceed the max):
+     * 20–35 s: 2 beats (max 2)
+     * 36–50 s (e.g., 45 s): 2–3 beats (max 3)
+     * 51–75 s (e.g., 60 s): 3–4 beats (max 4)
+     * 76–105 s (e.g., 90 s): 4–5 beats (max 5)
+     * 106–150 s (e.g., 120 s): 5–6 beats (max 6)
+     * 151–210 s (e.g., 180 s): 6–7 beats (max 7)
+     * 211–300 s (e.g., 240–300 s): 7–8 beats (max 8)
+   - NEVER write turn-by-turn micro-dialogue or small backchannels as separate beats — consolidate closely related points into one higher-level beat and put supporting numbers/details into `haru_cues`.
+   - Drive a clear arc from setup → pushback/evidence → reveal/payoff → clean closing landing.
    - Each beat has `speaker` (`"host_a"` or `"host_b"`), `cue` (concise 3–8 word delivery/turn intent, e.g., `"Skeptical opener"`, `"Drop 10B MoE reveal"`, `"Playful pushback"`, `"Closing takeaway + bridge"`), and `text` (the concrete question, stat, analogy, claim, or punchline that host must land on that beat).
    - Every beat must advance the conversation with a NEW angle, fact, example, or challenge — never filler agreement.
    - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved closing landing — NEVER an open-ended question or mid-argument cliffhanger:
@@ -170,6 +180,30 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise H3Error("Could not parse valid JSON from the model reply. Check that the reply contains a JSON object.")
 
 
+def beat_budget_for_duration(duration_s: int) -> tuple[int, int]:
+    """Return the recommended ``(min_beats, max_beats)`` budget for a chapter window in seconds."""
+    dur = max(SCENE_DURATION_RANGE_S[0], min(SCENE_DURATION_RANGE_S[1], int(duration_s or DEFAULT_SCENE_DURATION_S)))
+    if dur <= 35:
+        return (2, 2)
+    if dur <= 50:
+        return (2, 3)
+    if dur <= 75:
+        return (3, 4)
+    if dur <= 105:
+        return (4, 5)
+    if dur <= 150:
+        return (5, 6)
+    if dur <= 210:
+        return (6, 7)
+    return (7, 8)
+
+
+def _format_beat_budget(duration_s: int) -> str:
+    lo, hi = beat_budget_for_duration(duration_s)
+    span = f"{lo}" if lo == hi else f"{lo}–{hi}"
+    return f"{span} beats (STRICT MAX {hi} beats for a {duration_s}s window)"
+
+
 def _parse_target_duration_s(raw: Any, default: int = DEFAULT_SCENE_DURATION_S) -> int:
     text = str(raw or "").strip()
     if not text:
@@ -222,10 +256,13 @@ def build_script_prompt(
             "chapters (`display_script`, `situation_a`, `situation_b`), backchannels, and `preview_text`; "
             "keep `voice_description` in English.\n\n"
         )
+    beat_budget_desc = _format_beat_budget(dur_s)
     mode_label = "FULL DRAFT MANUSCRIPT (organize into full conversational podcast chapters)" if input_mode == "draft" else "TOPIC PROMPT (write an original full-length conversational podcast)"
     user_block = (
         f"Mode: {mode_label}\n"
-        f"Target structure: {count} conversational chapters, ~{dur_s} seconds each (`target_duration_s`: {dur_s}). Give each chapter rich background facts and talking angles so both hosts can talk organically for the full {dur_s}-second window.\n"
+        f"Target structure: {count} conversational chapters, ~{dur_s} seconds each (`target_duration_s`: {dur_s}). "
+        f"Beat budget per chapter: {beat_budget_desc} — leave ~15–25s per beat for natural full-duplex banter and a clean closing landing; "
+        f"do NOT pack extra micro-beats into `display_script` (put supporting facts in `haru_cues`).\n"
         f"Host A (`host_a`): {name_a} — {style_a}{note_a}\n"
         f"Host B (`host_b`): {name_b} — {style_b}{note_b}\n"
         f"{lang_line}"
@@ -396,6 +433,13 @@ def parse_script_reply(
             warnings.append(
                 f"Chapter {idx + 1} ({item.get('title') or f'sc_{idx + 1:02d}'}) only lists beats for one host; "
                 "add contrasting beats for both hosts to avoid a one-sided monologue."
+            )
+        min_beats, max_beats = beat_budget_for_duration(dur_s)
+        if len(lines) > max_beats:
+            rec_range = f"{min_beats}" if min_beats == max_beats else f"{min_beats}–{max_beats}"
+            warnings.append(
+                f"Chapter {idx + 1} ({item.get('title') or f'sc_{idx + 1:02d}'}) has {len(lines)} beats for a {dur_s}s window "
+                f"(recommended {rec_range}, max {max_beats}); merge tightly related beats or lengthen the chapter window so Haru can land the closing beat."
             )
 
         # Synthesize sensible fallback Haru cues if an external LLM only provided display_script.

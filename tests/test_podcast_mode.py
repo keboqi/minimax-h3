@@ -3841,6 +3841,82 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertLess(s256, h256)
         self.assertLess(h256, 262144)
 
+        # 5) Large-VRAM reuse (256K warm serves 32K without restart) vs expansion (32K -> 256K flags restart_needed).
+        prev_srv = haru_serving._HARU_SERVER
+        try:
+            haru_serving._HARU_SERVER = None
+            with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": "b300"}, clear=False), \
+                 mock.patch("h3_app.podcast.haru_serving.gpu_runtime.gpu_memory", return_value=(158 * 1024, 268 * 1024)):
+                cfg_256 = haru_serving.HaruServerConfig(max_model_len=262144)
+                cfg_32 = haru_serving.HaruServerConfig(max_model_len=32768)
+                srv_256 = haru_serving.shared_haru_server(self.runtime, cfg_256)
+                fake_proc = mock.MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.pid = -1
+                srv_256.process = fake_proc
+                with mock.patch.object(srv_256, "healthy", return_value=True), \
+                     mock.patch.object(srv_256, "stop", wraps=srv_256.stop) as stop_spy:
+                    # 256K warm server satisfies a 32K project on B300 without restarting!
+                    reused = haru_serving.shared_haru_server(self.runtime, cfg_32)
+                    self.assertIs(reused, srv_256)
+                    stop_spy.assert_not_called()
+                    vram_32 = haru_serving.vram_lifecycle_status({"serving": {"max_model_len": 32768}}, fresh=True)
+                    self.assertEqual(vram_32["running_context_tokens"], 262144)
+                    self.assertFalse(vram_32["restart_needed"])
+
+                # Conversely, a warm 32K server flags restart_needed when project requests 256K, then restarts.
+                haru_serving._HARU_SERVER = None
+                srv_32 = haru_serving.shared_haru_server(self.runtime, cfg_32)
+                srv_32.process = fake_proc
+                with mock.patch.object(srv_32, "healthy", return_value=True), \
+                     mock.patch.object(srv_32, "stop", return_value=None) as stop_32_spy:
+                    vram_expand = haru_serving.vram_lifecycle_status({"serving": {"max_model_len": 262144}}, fresh=True)
+                    self.assertEqual(vram_expand["running_context_tokens"], 32768)
+                    self.assertEqual(vram_expand["context_tokens"], 262144)
+                    self.assertTrue(vram_expand["restart_needed"])
+                    replaced = haru_serving.shared_haru_server(self.runtime, cfg_256)
+                    self.assertIsNot(replaced, srv_32)
+                    self.assertEqual(replaced.config.max_model_len, 262144)
+                    stop_32_spy.assert_called_once()
+        finally:
+            haru_serving._HARU_SERVER = prev_srv
+
+    def test_planner_prompt_and_parser_enforce_duration_scaled_beat_budget(self) -> None:
+        self.assertEqual(planner.beat_budget_for_duration(30), (2, 2))
+        self.assertEqual(planner.beat_budget_for_duration(45), (2, 3))
+        self.assertEqual(planner.beat_budget_for_duration(60), (3, 4))
+        self.assertEqual(planner.beat_budget_for_duration(90), (4, 5))
+        self.assertEqual(planner.beat_budget_for_duration(120), (5, 6))
+        self.assertEqual(planner.beat_budget_for_duration(180), (6, 7))
+        self.assertEqual(planner.beat_budget_for_duration(240), (7, 8))
+
+        prompt_30 = planner.build_script_prompt("Short tech update", scene_count=2, target_seconds=30)
+        self.assertIn("STRICT MAX 2 beats for a 30s window", prompt_30)
+        prompt_60 = planner.build_script_prompt("Deep dive episode", scene_count=3, target_seconds=60)
+        self.assertIn("STRICT MAX 4 beats for a 60s window", prompt_60)
+        prompt_120 = planner.build_script_prompt("Long chapter discussion", scene_count=2, target_seconds=120)
+        self.assertIn("STRICT MAX 6 beats for a 120s window", prompt_120)
+
+        crowded_reply = json.dumps({
+            "title": "Crowded Episode",
+            "scenes": [{
+                "scene_id": "sc_01",
+                "title": "Too Many Beats",
+                "target_duration_s": 45,
+                "first_speaker": "host_a",
+                "display_script": [
+                    {"speaker": "host_a", "text": "Beat one opener."},
+                    {"speaker": "host_b", "text": "Beat two reaction."},
+                    {"speaker": "host_a", "text": "Beat three follow-up."},
+                    {"speaker": "host_b", "text": "Beat four extra point."},
+                    {"speaker": "host_a", "text": "Beat five closing."},
+                ],
+                "haru_cues": {"situation_a": "Facts A", "situation_b": "Facts B"},
+            }],
+        })
+        parsed = planner.parse_script_reply(crowded_reply)
+        self.assertTrue(any("5 beats for a 45s window" in w and "max 3" in w for w in parsed["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

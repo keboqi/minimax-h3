@@ -1489,11 +1489,17 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 raise HTTPException(status_code=404, detail="Run not found")
             data = _public_run(run, run.storyboard_id)
             is_active_render = run.kind == "render" and run.finished_at is None
+        vram_snap: dict[str, Any] | None = None
         if is_active_render:
             log = haru_serving.active_server_log_tail(10)
             if log:
                 data["log"] = log
-        return {"run": data}
+            try:
+                proj = store().load(run.storyboard_id) if run.storyboard_id else None
+            except Exception:
+                proj = None
+            vram_snap = haru_serving.vram_lifecycle_status(proj)
+        return {"run": data, **({"vram": vram_snap} if vram_snap is not None else {})}
 
     @app.post(f"{API}/runs/{{run_id}}/interrupt", include_in_schema=False)
     @guarded

@@ -372,7 +372,12 @@
     while (!isCancelled()) {
       await new Promise((resolve) => setTimeout(resolve, 900));
       if (isCancelled()) return null;
-      const { run } = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+      const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+      const run = res.run;
+      if (res.vram) {
+        state.vram = res.vram;
+        renderVramPill();
+      }
       state.activeRun = run;
       if (isCancelled()) return null;
       if (run.error) {
@@ -404,6 +409,10 @@
       try {
         const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
         const run = res.run;
+        if (res.vram) {
+          state.vram = res.vram;
+          renderVramPill();
+        }
         const prevActiveScenes = JSON.stringify(state.activeRun?.progress?.active_scenes || []);
         state.activeRun = run;
         const statusText = run.status || "Working…";
@@ -600,19 +609,14 @@
 
   // --- Rendering ---
 
-  function renderTopbarAndStepper() {
-    const sel = $("project-select");
-    sel.replaceChildren(
-      ...state.projects.map((p) =>
-        h("option", { value: p.project_id, selected: state.project?.project_id === p.project_id, text: `${p.title} (${p.scene_count} sc)` }),
-      ),
-    );
-
+  function renderVramPill() {
     const v = state.vram || state.boot?.vram || {};
     const pill = $("vram-pill");
-    const isWarm = v.haru_state === "warm" || v.haru_state === "starting";
+    const haruState = v.haru_state || "evicted";
+    const isStarting = haruState === "starting";
+    const isWarm = haruState === "warm";
     const gpuAvail = hasGpu();
-    pill.classList.toggle("is-warm", isWarm);
+    pill.classList.toggle("is-warm", isWarm || isStarting);
     const vramUsage = v.total_gib ? `${v.used_gib}/${v.total_gib} GiB` : (gpuAvail ? "Ready" : "CPU mode");
     if (!gpuAvail) {
       $("vram-label").textContent = hasRemoteHaru()
@@ -621,13 +625,37 @@
       $("vram-usage-detail").textContent = "CPU Workshop";
       $("vram-haru-state").textContent = hasRemoteHaru() ? `remote (${v.haru_state || "ready"})` : "Studio GPU only";
     } else {
-      $("vram-label").textContent = isWarm
-        ? `${v.backend} · Haru Warm (${vramUsage})`
-        : `${v.backend || "haru_vllm"} · ${v.haru_state || "idle"} (${vramUsage})`;
+      const reqCtxK = Math.round((v.context_tokens || 32768) / 1024);
+      const runCtxK = v.running_context_tokens ? Math.round(v.running_context_tokens / 1024) : null;
+      const needsRestart = Boolean(v.restart_needed);
+      if (isStarting) {
+        $("vram-label").textContent = `${v.backend || "haru_vllm"} · Starting ${runCtxK || reqCtxK}K (${vramUsage})`;
+      } else if (isWarm && needsRestart && runCtxK) {
+        $("vram-label").textContent = `${v.backend} · Haru ${runCtxK}K→${reqCtxK}K (${vramUsage})`;
+      } else if (isWarm) {
+        $("vram-label").textContent = `${v.backend} · Haru Warm (${vramUsage})`;
+      } else {
+        $("vram-label").textContent = `${v.backend || "haru_vllm"} · ${haruState || "idle"} (${vramUsage})`;
+      }
       $("vram-usage-detail").textContent = vramUsage;
-      const ctxK = Math.round((v.context_tokens || 32768) / 1024);
-      $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 86} GiB · ${ctxK}K ctx`;
+      if (needsRestart && runCtxK) {
+        $("vram-haru-state").textContent = `${haruState} (${runCtxK}K live → restarts for ${reqCtxK}K · ~${v.estimated_haru_gib || 86} GiB)`;
+      } else {
+        const shownCtxK = (isWarm || isStarting) && runCtxK ? runCtxK : reqCtxK;
+        $("vram-haru-state").textContent = `${haruState} · ~${v.estimated_haru_gib || 86} GiB · ${shownCtxK}K ctx`;
+      }
     }
+  }
+
+  function renderTopbarAndStepper() {
+    const sel = $("project-select");
+    sel.replaceChildren(
+      ...state.projects.map((p) =>
+        h("option", { value: p.project_id, selected: state.project?.project_id === p.project_id, text: `${p.title} (${p.scene_count} sc)` }),
+      ),
+    );
+
+    renderVramPill();
     const evictBtn = $("btn-evict-haru");
     if (evictBtn) {
       evictBtn.disabled = !canRunHaru();

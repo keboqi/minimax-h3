@@ -14,6 +14,7 @@ from pathlib import Path
 import random
 import re
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -852,28 +853,110 @@ class ManagedHaruServer:
             self.process = None
             self.sleeping = False
             _invalidate_health_cache(self.config.base_url)
-            if proc is not None and proc.poll() is None:
-                try:
-                    if os.name == "posix":
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                    proc.wait(timeout=15)
-                except Exception:
+            if proc is not None:
+                pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
+                if proc.poll() is None:
                     try:
-                        if os.name == "posix":
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        if pgid is not None:
+                            os.killpg(pgid, signal.SIGTERM)
                         else:
-                            proc.kill()
-                        proc.wait(timeout=5)
+                            proc.terminate()
+                        proc.wait(timeout=15)
                     except Exception:
-                        pass
+                        try:
+                            if pgid is not None:
+                                os.killpg(pgid, signal.SIGKILL)
+                            else:
+                                proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                # Wait for vLLM-Omni child Stage-0/Stage-1 workers in the process group to exit
+                # and release CUDA VRAM so a restarted server cannot overlap the old one.
+                if pgid is not None:
+                    _wait_process_group_gone(pgid, grace_s=10.0, kill_wait_s=5.0)
+                if not self.config.endpoint_url:
+                    _wait_local_port_closed(self.config.port, timeout_s=5.0)
             if self._log is not None:
                 try:
                     self._log.close()
                 except OSError:
                     pass
                 self._log = None
+
+
+def _wait_process_group_gone(pgid: int, *, grace_s: float = 10.0, kill_wait_s: float = 5.0) -> None:
+    """Wait for every worker in POSIX process group ``pgid`` to exit, escalating to SIGKILL if stuck."""
+    if os.name != "posix" or pgid <= 0:
+        return
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return
+    kill_deadline = time.monotonic() + max(0.0, float(kill_wait_s))
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except OSError:
+            return
+        time.sleep(0.15)
+
+
+def _wait_local_port_closed(port: int, *, timeout_s: float = 5.0) -> None:
+    """Wait briefly for a local managed port to stop accepting connections after server teardown."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
+                pass
+        except OSError:
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.15)
+
+
+def _server_satisfies_config(
+    srv: ManagedHaruServer | None,
+    config: HaruServerConfig,
+    *,
+    is_active: bool | None = None,
+) -> bool:
+    """True if an existing managed Haru server can serve ``config`` without restarting.
+
+    On large-VRAM GPUs (H200/B200/B300), a warm server with a larger ``max_model_len``
+    already satisfies projects requesting a smaller context window, avoiding unnecessary
+    restarts when switching episodes.
+    """
+    if srv is None:
+        return False
+    if srv.config == config:
+        return True
+    if (
+        srv.config.backend == config.backend == "haru_vllm"
+        and not srv.config.endpoint_url
+        and not config.endpoint_url
+        and srv.config.port == config.port
+        and srv.config.model_path == config.model_path
+        and srv.config.sleep_mode == config.sleep_mode
+        and keep_haru_vram_resident()
+        and srv.config.max_model_len >= config.max_model_len
+    ):
+        active = (srv.running() or srv.healthy(timeout=0.5)) if is_active is None else bool(is_active)
+        if active:
+            return True
+    return False
 
 
 _HARU_SERVER: ManagedHaruServer | None = None
@@ -884,7 +967,7 @@ def shared_haru_server(runtime: RuntimeConfig, config: HaruServerConfig) -> Mana
     global _HARU_SERVER
     JOBS.add_gpu_claim_hook(_release_for_job)
     with _HARU_LOCK:
-        if _HARU_SERVER is None or _HARU_SERVER.config != config:
+        if _HARU_SERVER is None or not _server_satisfies_config(_HARU_SERVER, config):
             if _HARU_SERVER is not None:
                 _HARU_SERVER.stop()
             _HARU_SERVER = ManagedHaruServer(runtime, config)
@@ -1019,13 +1102,19 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         gpu_total_gib=total_gib,
         remote=bool(cfg.endpoint_url),
     )
+    is_live_managed = bool(srv is not None and (managed_running or endpoint_healthy) and not sleeping)
+    running_ctx = srv.config.max_model_len if is_live_managed else None
+    restart_needed = bool(
+        is_live_managed and not _server_satisfies_config(srv, cfg, is_active=True)
+    )
+    active_ctx_for_est = running_ctx if (running_ctx is not None and not restart_needed) else eff_ctx
 
     if cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():
         est_gib = 10.0
     else:
-        kv_bytes = _kv_cache_bytes_for_gpu(total_gib, max_model_len=eff_ctx)
+        kv_bytes = _kv_cache_bytes_for_gpu(total_gib, max_model_len=active_ctx_for_est)
         kv_gib = (kv_bytes / (1024 ** 3)) if kv_bytes is not None else 8.0
         est_gib = round(76.5 + kv_gib + 1.5, 1)
 
@@ -1041,6 +1130,8 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         "estimated_haru_gib": est_gib,
         "gpu_profile": gpu_profile(),
         "context_tokens": eff_ctx,
+        "running_context_tokens": running_ctx,
+        "restart_needed": restart_needed,
         "max_context_tokens": gpu_peak_ctx,
         "cpu_only": is_cpu_only(),
     }
