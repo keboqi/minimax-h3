@@ -22,6 +22,7 @@ from h3_app.errors import H3Error
 from h3_app.gpu_runtime import persist_caches
 from h3_app.jobs import check_cancelled
 from h3_app.workers import env as worker_env
+from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, is_cpu_only
 from h3_requirements import (
     BREEZE_OMNI_READY_MARKER,
@@ -37,6 +38,10 @@ COEXISTING_FAMILIES = frozenset({
     "breeze_tts2", "drama3", "drama3_voice", "drama3_sound", "drama3_prepare",
     "drama3_preload", "dubbing_lines", "dubbing", "audio_tts",
 })
+
+# vLLM-Omni >= 0.34 rejects flat --enable-sleep-mode on multi-stage pipelines
+# like Breeze-TTS-2 (stages 0 and 1 both own enable_sleep_mode); scope it per stage.
+BREEZE_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0, 1))
 
 
 class OmniBreezeServer:
@@ -83,7 +88,11 @@ class OmniBreezeServer:
 
     @property
     def venv_dir(self) -> Path:
-        return Path(os.getenv("H3_BREEZE_OMNI_VENV") or self.runtime.script_dir / "h3" / "breeze-omni-venv")
+        return omni_worker.shared_vllm_omni_venv(
+            self.runtime.script_dir,
+            primary_env="H3_BREEZE_OMNI_VENV",
+            fallback_env="H3_PODCAST_HARU_VENV",
+        )
 
     @property
     def base_url(self) -> str:
@@ -242,7 +251,7 @@ class OmniBreezeServer:
                 ]
             )
             if self.settings.sleep_mode == "auto":
-                cmd.append("--enable-sleep-mode")
+                cmd.extend(["--stage-overrides", BREEZE_SLEEP_STAGE_OVERRIDES])
 
             env = worker_env.worker_env()
             profile = gpu_profile()
@@ -296,13 +305,7 @@ class OmniBreezeServer:
             raise H3Error("Timed out waiting for vLLM-Omni Breeze-TTS-2 to become ready.")
 
     def wake(self) -> bool:
-        try:
-            resp = requests.post(f"{self.base_url}/v1/omni/wakeup", json={"stage_ids": [0, 1]}, timeout=30.0)
-            if resp.status_code == 404:
-                resp = requests.post(f"{self.base_url}/wake_up", timeout=30.0)
-        except requests.RequestException:
-            return False
-        if not 200 <= resp.status_code < 300:
+        if not omni_worker.wake_vllm_omni(self.base_url, stage_ids=(0, 1), timeout=30.0, post=requests.post):
             return False
         self.sleeping = False
         return True
@@ -314,19 +317,15 @@ class OmniBreezeServer:
         if not self.running() or self.sleeping:
             return
         if self.settings.sleep_mode == "auto":
-            try:
-                resp = self._session.post(
-                    f"{self.base_url}/v1/omni/sleep",
-                    json={"stage_ids": [0, 1], "level": 1},
-                    timeout=30.0,
-                )
-                if resp.status_code == 404:
-                    resp = self._session.post(f"{self.base_url}/sleep", params={"level": 1}, timeout=30.0)
-                if resp.status_code < 400:
-                    self.sleeping = True
-                    return
-            except requests.RequestException:
-                pass
+            if omni_worker.sleep_vllm_omni(
+                self.base_url,
+                stage_ids=(0, 1),
+                level=1,
+                timeout=30.0,
+                post=self._session.post,
+            ):
+                self.sleeping = True
+                return
         self.stop()
 
     def stop(self) -> None:

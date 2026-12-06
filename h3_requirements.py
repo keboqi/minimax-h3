@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from collections.abc import Iterable
@@ -137,6 +138,10 @@ DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
 # 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
 DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
 DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
+# Shared vLLM-Omni 0.34 serving stack for Breeze-TTS-2 and Haru full-duplex Podcast Studio.
+VLLM_OMNI_VERSION = "0.34.0"
+HARU_VLLM_REPO = "https://github.com/higurashi-ai/Haru.git"
+HARU_VLLM_REF = "main"
 # Breeze-TTS-2 (BreezeBlue Research & Non-Commercial License): ComfyUI node pack and vLLM-Omni serving.
 BREEZE_TTS2_COMFY_REPO = "https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2.git"
 BREEZE_TTS2_COMFY_REF = "0a7f8db7990439d417f8d04f1629785aa35dd120"
@@ -145,16 +150,16 @@ BREEZE_TTS2_HF_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
 BREEZE_OMNI_READY_MARKER = "h3-breeze-omni-ready.txt"
 BREEZE_OMNI_PYTHON = "3.12"
 BREEZE_OMNI_REQUIREMENTS = (
-    "vllm==0.34.0",
-    "vllm-omni==0.34.0",
+    f"vllm=={VLLM_OMNI_VERSION}",
+    f"vllm-omni=={VLLM_OMNI_VERSION}",
     "hf-xet>=1.1",
-    "soundfile>=0.12.1",
+    "soundfile>=0.13",
     "requests>=2.32",
 )
 BREEZE_OMNI_SMOKE = (
-    "import torch, vllm, vllm_omni, soundfile, hf_xet; "
+    "import torch, vllm, vllm_omni, soundfile, hf_xet, haru, haru_vllm; "
     "from vllm_omni.entrypoints.cli.main import main; "
-    "assert torch.version.cuda, 'Breeze-Omni installed CPU-only Torch'; "
+    "assert torch.version.cuda, 'vLLM-Omni installed CPU-only Torch'; "
     "assert callable(main)"
 )
 WSPROTO_VERSION = "1.2.0"
@@ -820,30 +825,53 @@ def unlimited_svg_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     ]
 
 
-def breeze_omni_fingerprint() -> str:
-    """Fingerprint for the isolated vLLM-Omni Breeze-TTS-2 serving environment."""
+def haru_vllm_ref(haru_ref: str | None = None) -> str:
+    """Resolve the git ref used for `haru-speech` / `haru-speech-vllm` in the shared vLLM-Omni env."""
+    raw = haru_ref if haru_ref is not None else os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF)
+    return str(raw or "").strip() or HARU_VLLM_REF
+
+
+def breeze_omni_requirements(haru_ref: str | None = None) -> tuple[str, ...]:
+    """Full requirement list for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
+    ref = haru_vllm_ref(haru_ref)
+    return (
+        *BREEZE_OMNI_REQUIREMENTS,
+        f"haru-speech @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru",
+        f"haru-speech-vllm @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru_vllm",
+    )
+
+
+def breeze_omni_fingerprint(haru_ref: str | None = None) -> str:
+    """Fingerprint for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
     import hashlib
 
+    reqs = breeze_omni_requirements(haru_ref)
     pins = "|".join((
         BREEZE_OMNI_PYTHON,
         BREEZE_TTS2_HF_REPO,
         BREEZE_TTS2_HF_REVISION,
-        *BREEZE_OMNI_REQUIREMENTS,
+        *reqs,
         TORCH_INDEX,
         BREEZE_OMNI_SMOKE,
     ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
 
 
-def breeze_omni_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the isolated vLLM-Omni Breeze-TTS-2 environment."""
+def breeze_omni_install_commands(
+    venv: str | Path,
+    uv: str | list[str] = "uv",
+    *,
+    haru_ref: str | None = None,
+) -> list[list[str]]:
+    """Install steps for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
+    reqs = breeze_omni_requirements(haru_ref)
     return [
         [*uv, "venv", "--python", BREEZE_OMNI_PYTHON, "--seed", str(base)],
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
-         "--index-strategy", "unsafe-best-match", *BREEZE_OMNI_REQUIREMENTS],
+         "--index-strategy", "unsafe-best-match", *reqs],
         [python, "-c", BREEZE_OMNI_SMOKE],
     ]
 

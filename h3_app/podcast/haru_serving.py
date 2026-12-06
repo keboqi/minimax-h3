@@ -33,6 +33,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
 from h3_app.workers import env as worker_env
+from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import (
     CPU_ONLY_MESSAGE,
     HARU_DEFAULT_CONTEXT_TOKENS,
@@ -44,7 +45,18 @@ from h3_gpu import (
     is_large_vram_gpu,
     normalize_haru_context_tokens,
 )
-from h3_requirements import TORCH_INDEX
+from h3_requirements import (
+    BREEZE_OMNI_PYTHON,
+    BREEZE_OMNI_READY_MARKER,
+    BREEZE_OMNI_SMOKE,
+    HARU_VLLM_REF as _DEFAULT_HARU_VLLM_REF,
+    HARU_VLLM_REPO,
+    TORCH_INDEX,
+    VLLM_OMNI_VERSION,
+    breeze_omni_fingerprint,
+    breeze_omni_install_commands,
+    haru_vllm_ref,
+)
 
 from .schema import (
     DEFAULT_GUIDANCE_SCALE,
@@ -181,15 +193,12 @@ def ensure_haru_checkpoint_local(
             marker.write_text(f"{repo_id}\n", encoding="utf-8")
     return target
 
-HARU_VLLM_PYTHON = "3.12"
-HARU_VLLM_VERSION = "0.32.0"
-HARU_VLLM_REPO = "https://github.com/higurashi-ai/Haru.git"
-HARU_VLLM_REF = os.getenv("H3_PODCAST_HARU_REF", "main")
-HARU_VLLM_READY_MARKER = "h3-haru-vllm-ready.txt"
-HARU_VLLM_SMOKE = (
-    "import torch, vllm, vllm_omni, haru, haru_vllm; "
-    "assert torch.version.cuda, 'haru_vllm installed CPU-only Torch'"
-)
+HARU_VLLM_PYTHON = BREEZE_OMNI_PYTHON
+HARU_VLLM_VERSION = VLLM_OMNI_VERSION
+HARU_VLLM_REF = os.getenv("H3_PODCAST_HARU_REF", _DEFAULT_HARU_VLLM_REF)
+HARU_VLLM_READY_MARKER = BREEZE_OMNI_READY_MARKER
+HARU_VLLM_SMOKE = BREEZE_OMNI_SMOKE
+HARU_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0,))
 
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural wrap-up
 GRACE_WRAP_UP_SECONDS = 18.0  # generous wrap-up grace past target_duration_s so closing exchanges aren't chopped
@@ -232,50 +241,28 @@ def _haru_vllm_env(venv: Path) -> dict[str, str]:
 
 
 def _haru_vllm_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    python = str(venv / "bin" / "python")
-    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
-    ref = os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF).strip() or "main"
-    requirements = (
-        f"vllm=={HARU_VLLM_VERSION}",
-        f"vllm-omni=={HARU_VLLM_VERSION}",
-        "hf-xet>=1.1",
-        "soundfile>=0.13",
-        f"haru-speech @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru",
-        f"haru-speech-vllm @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru_vllm",
-    )
-    return [
-        [*uv_cmd, "venv", "--python", HARU_VLLM_PYTHON, "--seed", str(venv)],
-        [
-            *uv_cmd,
-            "pip",
-            "install",
-            "--python",
-            python,
-            "--extra-index-url",
-            TORCH_INDEX,
-            "--index-strategy",
-            "unsafe-best-match",
-            *requirements,
-        ],
-        [python, "-c", HARU_VLLM_SMOKE],
-    ]
+    ref = haru_vllm_ref(os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF))
+    return breeze_omni_install_commands(venv, uv=uv, haru_ref=ref)
 
 
 def prepare_haru_vllm_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
-    """Ensure the isolated `haru_vllm` venv is installed and ready (used by startup prepare and server launch)."""
+    """Ensure the shared vLLM-Omni 0.34 (`breeze-omni-venv`) environment is installed and ready."""
     return _prepare_haru_vllm_venv(runtime, log_path, report=report)
 
 
 def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None]) -> Path:
-    configured = os.getenv("H3_PODCAST_HARU_VENV", "").strip()
-    venv = Path(configured) if configured else (runtime.script_dir / "h3" / "haru-vllm-venv")
-    ref = os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF).strip() or "main"
+    venv = omni_worker.shared_vllm_omni_venv(
+        runtime.script_dir,
+        primary_env="H3_PODCAST_HARU_VENV",
+        fallback_env="H3_BREEZE_OMNI_VENV",
+    )
+    ref = haru_vllm_ref(os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF))
     worker_env.prepare_venv(
         venv,
         log_path,
         name="haru_vllm",
-        label="vLLM-Omni (haru_vllm)",
-        fingerprint=f"haru-vllm|{HARU_VLLM_PYTHON}|vllm={HARU_VLLM_VERSION}|{HARU_VLLM_REPO}@{ref}|{TORCH_INDEX}",
+        label="vLLM-Omni (Breeze + Haru)",
+        fingerprint=breeze_omni_fingerprint(haru_ref=ref),
         ready_marker=HARU_VLLM_READY_MARKER,
         install_commands=_haru_vllm_install_commands,
         timeout=2400,
@@ -283,6 +270,31 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
         report=report,
     )
     return venv
+
+
+def _haru_model_weight_gib(model_path: str) -> float:
+    """Estimated GPU weight footprint in GiB that Level-1 sleep offloads to CPU RAM."""
+    key = resolve_haru_checkpoint_key(model_path)
+    if key is not None and key in HARU_CHECKPOINTS:
+        return float(HARU_CHECKPOINTS[key][2])
+    low = str(model_path or "").lower()
+    if "4b" in low:
+        return 10.0
+    if "122b" in low and "nvfp4" in low:
+        return 76.5
+    if "122b" in low:
+        return 244.0
+    return 16.0
+
+
+def _can_sleep_in_host_ram(model_path: str) -> bool:
+    """True when available host/container RAM can safely hold Level-1 offloaded Haru weights."""
+    avail_gib = omni_worker.available_host_ram_gib()
+    if avail_gib is None:
+        return True
+    weight_gib = _haru_model_weight_gib(model_path)
+    required_gib = weight_gib + max(8.0, weight_gib * 0.12)
+    return avail_gib >= required_gib
 
 
 def current_gpu_total_gib() -> float | None:
@@ -566,9 +578,10 @@ def _vllm_serve_command(
     port: int,
     *,
     stage_init_timeout: int = HARU_STAGE_INIT_TIMEOUT_S,
+    enable_sleep_mode: bool = False,
 ) -> list[str]:
     timeout = max(300, int(stage_init_timeout))
-    return [
+    cmd = [
         str(vllm_bin),
         "serve",
         str(model_path),
@@ -584,6 +597,9 @@ def _vllm_serve_command(
         "--port",
         str(int(port)),
     ]
+    if enable_sleep_mode:
+        cmd.extend(["--stage-overrides", HARU_SLEEP_STAGE_OVERRIDES])
+    return cmd
 
 
 COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
@@ -647,6 +663,7 @@ class ManagedHaruServer:
         self._log = None
         self._lock = threading.RLock()
         self.sleeping = False
+        self._sleep_enabled = False
 
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
@@ -694,9 +711,16 @@ class ManagedHaruServer:
         if is_cpu_only() and not self.config.endpoint_url:
             raise H3Error(CPU_ONLY_MESSAGE)
 
-        if self.sleeping and self.running():
-            if self.wake(report=report):
-                return
+        if self.sleeping:
+            if self.running() or self.config.endpoint_url:
+                if self.wake(report=report):
+                    return
+                if self.config.endpoint_url:
+                    raise H3Error(f"Could not wake Haru server at {self.config.base_url}.")
+                print("[podcast:haru] Stopping unresponsive sleeping haru_vllm before restart", flush=True)
+                self.stop()
+            else:
+                self.sleeping = False
 
         if self.healthy():
             self.sleeping = False
@@ -719,12 +743,14 @@ class ManagedHaruServer:
                 )
 
             if evict_others:
-                report("Freeing VRAM from ComfyUI, Voice Design, and Drama 3 before loading Haru")
+                report("Freeing VRAM from ComfyUI, Voice Design, Drama 3, and Breeze-TTS-2 before loading Haru")
                 free_gpu()
                 audio_tools.stop()
+                from h3_app.audio.serving import omni_client as breeze_omni
                 from h3_app.drama3.serving import server as drama_server
 
                 drama_server.release_all()
+                breeze_omni.release_breeze_for_job("podcast_haru")
 
             logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
             logs_dir.mkdir(parents=True, exist_ok=True)
@@ -754,6 +780,16 @@ class ManagedHaruServer:
             self.log_path = logs_dir / f"haru-vllm-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
 
+            sleep_enabled = self.config.sleep_mode == "auto" and _can_sleep_in_host_ram(self.config.model_path)
+            if self.config.sleep_mode == "auto" and not sleep_enabled:
+                avail_gib = omni_worker.available_host_ram_gib()
+                need_gib = _haru_model_weight_gib(self.config.model_path)
+                print(
+                    f"[podcast:haru] Disabling vLLM-Omni Level-1 sleep: {avail_gib:.1f} GiB host RAM available, "
+                    f"model needs ~{need_gib:.0f} GiB; will stop server on evict instead.",
+                    flush=True,
+                )
+
             stage_timeout = max(300, int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", str(HARU_STAGE_INIT_TIMEOUT_S)) or HARU_STAGE_INIT_TIMEOUT_S))
             cmd = _vllm_serve_command(
                 vllm_bin,
@@ -761,10 +797,13 @@ class ManagedHaruServer:
                 deploy_yaml,
                 self.config.port,
                 stage_init_timeout=stage_timeout,
+                enable_sleep_mode=sleep_enabled,
             )
 
             env = _haru_vllm_env(venv)
             env["HF_XET_HIGH_PERFORMANCE"] = "1"
+            if sleep_enabled:
+                env["VLLM_SERVER_DEV_MODE"] = "1"
             if Path(resolved_model).is_dir():
                 env["HF_HUB_OFFLINE"] = "1"
             else:
@@ -785,6 +824,7 @@ class ManagedHaruServer:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            self._sleep_enabled = sleep_enabled
 
             started = time.monotonic()
             last_console_report = 0.0
@@ -815,27 +855,44 @@ class ManagedHaruServer:
             raise H3Error(f"Timed out waiting for haru_vllm {model_label} server.\n{self.log_tail(30)}")
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        """Stop managed local `haru_vllm` cleanly to free 100% VRAM (avoids vLLM-Omni 0.32 CuMem sleep/wake crashes).
-
-        Only calls remote `/sleep` endpoints when talking to an external `endpoint_url`.
-        """
+        """Offload Haru weights to host RAM via vLLM-Omni sleep when enabled and RAM allows, else stop cleanly."""
         with self._lock:
+            if self.sleeping:
+                return True
             if self.running() and not self.config.endpoint_url:
+                if (
+                    self.config.sleep_mode == "auto"
+                    and self._sleep_enabled
+                    and _can_sleep_in_host_ram(self.config.model_path)
+                ):
+                    if omni_worker.sleep_vllm_omni(
+                        self.config.base_url,
+                        stage_ids=(0,),
+                        level=1,
+                        timeout=60.0,
+                        post=requests.post,
+                    ):
+                        self.sleeping = True
+                        _invalidate_health_cache(self.config.base_url)
+                        report("Haru weights offloaded to host RAM (vLLM-Omni sleep)")
+                        return True
+                    self._sleep_enabled = False
                 self.stop()
                 _invalidate_health_cache(self.config.base_url)
                 report("Stopped managed haru_vllm server and freed VRAM (weights stay cached on disk)")
                 return True
             if self.config.endpoint_url and self.config.sleep_mode != "off":
-                for endpoint in ("/sleep", "/v1/sleep"):
-                    try:
-                        resp = requests.post(f"{self.config.base_url}{endpoint}", json={"level": 1}, timeout=15.0)
-                        if resp.ok:
-                            self.sleeping = True
-                            _invalidate_health_cache(self.config.base_url)
-                            report("Remote Haru server offloaded to host RAM (sleep mode)")
-                            return True
-                    except requests.RequestException:
-                        continue
+                if omni_worker.sleep_vllm_omni(
+                    self.config.base_url,
+                    stage_ids=(0,),
+                    level=1,
+                    timeout=30.0,
+                    post=requests.post,
+                ):
+                    self.sleeping = True
+                    _invalidate_health_cache(self.config.base_url)
+                    report("Remote Haru server offloaded to host RAM (sleep mode)")
+                    return True
             if self.running():
                 self.stop()
                 report("Stopped managed haru_vllm server and freed VRAM")
@@ -844,15 +901,16 @@ class ManagedHaruServer:
 
     def wake(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         with self._lock:
-            for endpoint in ("/wake_up", "/v1/wake_up"):
-                try:
-                    resp = requests.post(f"{self.config.base_url}{endpoint}", json={}, timeout=30.0)
-                    if resp.ok:
-                        self.sleeping = False
-                        report("Woke Haru server from host RAM")
-                        return True
-                except requests.RequestException:
-                    continue
+            if omni_worker.wake_vllm_omni(
+                self.config.base_url,
+                stage_ids=(0,),
+                timeout=60.0,
+                post=requests.post,
+            ):
+                self.sleeping = False
+                _invalidate_health_cache(self.config.base_url)
+                report("Woke Haru server from host RAM")
+                return True
             return False
 
     def stop(self) -> None:
@@ -860,6 +918,7 @@ class ManagedHaruServer:
             proc = self.process
             self.process = None
             self.sleeping = False
+            self._sleep_enabled = False
             _invalidate_health_cache(self.config.base_url)
             if proc is not None:
                 pgid = proc.pid if (os.name == "posix" and isinstance(proc.pid, int) and proc.pid > 0) else None
@@ -1029,14 +1088,15 @@ def evict_haru_server(
             if _HARU_SERVER.sleep(report=report):
                 return True
     if config is not None and config.endpoint_url and config.sleep_mode != "off":
-        for endpoint in ("/sleep", "/v1/sleep"):
-            try:
-                resp = requests.post(f"{config.base_url}{endpoint}", json={"level": 1}, timeout=10.0)
-                if resp.ok:
-                    report(f"Offloaded remote Haru server ({config.base_url}) to host RAM")
-                    return True
-            except requests.RequestException:
-                continue
+        if omni_worker.sleep_vllm_omni(
+            config.base_url,
+            stage_ids=(0,),
+            level=1,
+            timeout=30.0,
+            post=requests.post,
+        ):
+            report(f"Offloaded remote Haru server ({config.base_url}) to host RAM")
+            return True
     return False
 
 

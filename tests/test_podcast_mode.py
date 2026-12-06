@@ -323,11 +323,11 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("Loading model weights", srv.last_log_line())
         self.assertNotIn("\x1b", srv.log_tail(5))
 
-        # Verify haru_vllm install commands & automatic deploy config selection for both NVFP4 and 4B.
+        # Verify haru_vllm shares the vLLM-Omni 0.34.0 install stack with Breeze-TTS-2 & selects deploy presets.
         cmds = haru_serving._haru_vllm_install_commands(self.root / "venv")
         joined = " ".join(" ".join(c) for c in cmds)
-        self.assertIn("vllm==0.32.0", joined)
-        self.assertIn("vllm-omni==0.32.0", joined)
+        self.assertIn("vllm==0.34.0", joined)
+        self.assertIn("vllm-omni==0.34.0", joined)
         self.assertIn("#subdirectory=haru", joined)
         self.assertIn("#subdirectory=haru_vllm", joined)
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "haru_122b_nvfp4")
@@ -337,6 +337,17 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("--stage-init-timeout", serve_cmd)
         self.assertIn("--init-timeout", serve_cmd)
         self.assertIn("1800", serve_cmd)
+        self.assertNotIn("--stage-overrides", serve_cmd)
+        self.assertNotIn("--enable-sleep-mode", serve_cmd)
+        sleep_cmd = haru_serving._vllm_serve_command(
+            "/venv/bin/vllm", "/models/haru", "/cfg/haru_122b_nvfp4.yaml", 8098, enable_sleep_mode=True
+        )
+        self.assertNotIn("--enable-sleep-mode", sleep_cmd)
+        self.assertIn("--stage-overrides", sleep_cmd)
+        self.assertEqual(
+            json.loads(sleep_cmd[sleep_cmd.index("--stage-overrides") + 1]),
+            {"0": {"enable_sleep_mode": True}},
+        )
 
         # Verify haru_vllm /v1/realtime?duplex=1 cross-wired WebSocket handshake & pcm_f32le streaming protocol.
         import base64
@@ -400,8 +411,10 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertLess(abs(float(a[-1])), 1e-4)
         self.assertLess(abs(float(b[-1])), 1e-4)
 
-        # Managed local haru_vllm sleep() must stop() directly (never hit vLLM-Omni 0.32's broken /sleep endpoint),
-        # and dead Stage-0 replica errors must stop the orphaned server and attach the log tail.
+        # Managed local haru_vllm sleep() uses vLLM-Omni 0.34 /v1/omni/sleep -> /v1/omni/wakeup -> /resume when
+        # sleep is enabled and host RAM fits, and falls back to stop() when RAM is tight or sleep fails.
+        from types import SimpleNamespace
+
         log_file = self.root / "haru-stage0-crash.log"
         log_file.write_text("INFO starting\nCUDA out of memory in stage 0\n", encoding="utf-8")
         srv = haru_serving.ManagedHaruServer(self.runtime, cfg)
@@ -409,18 +422,49 @@ class PodcastCoreTests(unittest.TestCase):
         stopped_calls = {"n": 0}
         srv.running = lambda: True  # type: ignore[method-assign]
         srv.stop = lambda: stopped_calls.__setitem__("n", stopped_calls["n"] + 1)  # type: ignore[method-assign]
+
+        # 1) When sleep was not enabled on launch (_sleep_enabled=False), sleep() stops directly without HTTP calls.
         with mock.patch("h3_app.podcast.haru_serving.requests.post") as mock_post:
             self.assertTrue(srv.sleep())
             mock_post.assert_not_called()
         self.assertEqual(stopped_calls["n"], 1)
 
+        # 2) When sleep is enabled and host RAM fits, sleep() calls /v1/omni/sleep and wake() calls wakeup + /resume.
+        srv._sleep_enabled = True
+        with (
+            mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=True),
+            mock.patch("h3_app.podcast.haru_serving.requests.post", return_value=SimpleNamespace(status_code=200)) as mock_post,
+        ):
+            self.assertTrue(srv.sleep())
+            self.assertTrue(srv.sleeping)
+            self.assertEqual(stopped_calls["n"], 1)
+            self.assertEqual(mock_post.call_args.args[0], f"{cfg.base_url}/v1/omni/sleep")
+            self.assertEqual(mock_post.call_args.kwargs["json"], {"stage_ids": [0], "level": 1})
+
+            mock_post.reset_mock()
+            self.assertTrue(srv.wake())
+            self.assertFalse(srv.sleeping)
+            wake_urls = [c.args[0] for c in mock_post.call_args_list]
+            self.assertEqual(wake_urls, [f"{cfg.base_url}/v1/omni/wakeup", f"{cfg.base_url}/resume"])
+
+        # 3) If /v1/omni/sleep fails, fall back cleanly to stop() and disable future sleep attempts on this instance.
+        with (
+            mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=True),
+            mock.patch("h3_app.podcast.haru_serving.requests.post", return_value=SimpleNamespace(status_code=500)),
+        ):
+            self.assertTrue(srv.sleep())
+            self.assertFalse(srv.sleeping)
+            self.assertFalse(srv._sleep_enabled)
+            self.assertEqual(stopped_calls["n"], 2)
+
+        # 4) Dead Stage-0 replica errors must stop the orphaned server and attach the log tail.
         prev_srv = haru_serving._HARU_SERVER
         try:
             haru_serving._HARU_SERVER = srv
             err_text = haru_serving._format_realtime_error("host_a", "stage 0 has no live replica")
         finally:
             haru_serving._HARU_SERVER = prev_srv
-        self.assertEqual(stopped_calls["n"], 2)
+        self.assertEqual(stopped_calls["n"], 3)
         self.assertIn("Stopped the orphaned haru_vllm frontend", err_text)
         self.assertIn("CUDA out of memory in stage 0", err_text)
 

@@ -82,7 +82,7 @@ UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
-# Breeze-TTS-2 vLLM-Omni serving: isolated vLLM 0.34 / vLLM-Omni environment in the image, logs/media on the volume.
+# Shared vLLM-Omni 0.34 serving (Breeze-TTS-2 + Haru): isolated env in the image, logs/media on the volume.
 BREEZE_OMNI_VENV = ROOT / "breeze-omni-venv"
 BREEZE_OMNI_DATA = DATA / "breeze-serving"
 MODELS = DATA / "models"
@@ -916,7 +916,7 @@ image = image.run_commands(
     f"echo {moss_python_fingerprint()} > {(MOSS_PYTHON_VENV / MOSS_PYTHON_READY_MARKER).as_posix()}",
 )
 
-# Prebuild Breeze-TTS-2's isolated vLLM-Omni environment in its own layer; weights download lazily to the volume.
+# Prebuild the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru) in its own layer; weights download lazily to the volume.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in breeze_omni_install_commands(BREEZE_OMNI_VENV)),
     f"echo {breeze_omni_fingerprint()} > {(BREEZE_OMNI_VENV / BREEZE_OMNI_READY_MARKER).as_posix()}",
@@ -1079,6 +1079,7 @@ def service_env() -> dict[str, str]:
             "H3_BREEZE_OMNI_DATA": BREEZE_OMNI_DATA.as_posix(),
             "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
+            "H3_PODCAST_HARU_VENV": BREEZE_OMNI_VENV.as_posix(),
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,

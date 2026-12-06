@@ -419,6 +419,8 @@ class ModalLifecycleTests(unittest.TestCase):
             else:
                 self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla", profile)
                 self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch", profile)
+            self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/breeze-omni-venv")
+            self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/breeze-omni-venv")
 
 
 if __name__ == "__main__":

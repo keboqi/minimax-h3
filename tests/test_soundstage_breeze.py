@@ -826,6 +826,73 @@ class BreezeOmniCacheEnvTests(unittest.TestCase):
                     self.assertEqual(env[key], str(expected_base / folder), (profile, key))
                 self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "2147483648")
 
+    def test_vllm_omni_scopes_sleep_mode_per_stage_override(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = _runtime(root)
+            fake_python = root / "breeze-venv" / "bin" / "python"
+            fake_python.parent.mkdir(parents=True)
+            fake_python.write_text("", encoding="utf-8")
+            weights_dir = root / "weights"
+            weights_dir.mkdir()
+
+            launched_cmds: list[list[str]] = []
+            launched_envs: list[dict[str, str]] = []
+
+            def fake_popen(cmd, **kwargs):
+                launched_cmds.append(list(cmd))
+                launched_envs.append(dict(kwargs["env"]))
+                proc = Mock()
+                proc.poll.return_value = None
+                return proc
+
+            # sleep_mode="auto" must use --stage-overrides instead of flat --enable-sleep-mode
+            auto_server = OmniBreezeServer(
+                runtime,
+                BreezeServingSettings(backend=BACKEND_VLLM_OMNI, omni_url="", omni_port=8099, sleep_mode="auto"),
+            )
+            with (
+                patch("h3_app.audio.serving.omni_client.worker_env.prepare_venv", return_value=fake_python),
+                patch.object(auto_server, "_ensure_local_weights", return_value=weights_dir),
+                patch("h3_app.audio.serving.omni_client.subprocess.Popen", side_effect=fake_popen),
+                patch.object(auto_server, "healthy", return_value=True),
+                patch("h3_app.audio.serving.omni_client.persist_caches"),
+            ):
+                auto_server.ensure_ready(lambda: None, evict=False)
+            self.assertEqual(len(launched_cmds), 1)
+            auto_cmd = launched_cmds[0]
+            self.assertNotIn("--enable-sleep-mode", auto_cmd)
+            self.assertIn("--stage-overrides", auto_cmd)
+            overrides_idx = auto_cmd.index("--stage-overrides") + 1
+            self.assertEqual(
+                json.loads(auto_cmd[overrides_idx]),
+                {"0": {"enable_sleep_mode": True}, "1": {"enable_sleep_mode": True}},
+            )
+            self.assertEqual(launched_envs[0].get("VLLM_SERVER_DEV_MODE"), "1")
+
+            # sleep_mode="off" must omit both --enable-sleep-mode and --stage-overrides
+            launched_cmds.clear()
+            launched_envs.clear()
+            off_server = OmniBreezeServer(
+                runtime,
+                BreezeServingSettings(backend=BACKEND_VLLM_OMNI, omni_url="", omni_port=8099, sleep_mode="off"),
+            )
+            clean_env = {k: v for k, v in os.environ.items() if k != "VLLM_SERVER_DEV_MODE"}
+            with (
+                patch.dict(os.environ, clean_env, clear=True),
+                patch("h3_app.audio.serving.omni_client.worker_env.prepare_venv", return_value=fake_python),
+                patch.object(off_server, "_ensure_local_weights", return_value=weights_dir),
+                patch("h3_app.audio.serving.omni_client.subprocess.Popen", side_effect=fake_popen),
+                patch.object(off_server, "healthy", return_value=True),
+                patch("h3_app.audio.serving.omni_client.persist_caches"),
+            ):
+                off_server.ensure_ready(lambda: None, evict=False)
+            self.assertEqual(len(launched_cmds), 1)
+            off_cmd = launched_cmds[0]
+            self.assertNotIn("--enable-sleep-mode", off_cmd)
+            self.assertNotIn("--stage-overrides", off_cmd)
+            self.assertNotIn("VLLM_SERVER_DEV_MODE", launched_envs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -188,9 +188,24 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
                                                  SimpleNamespace(status_code=503)]):
             self.assertFalse(server.wake())
             self.assertTrue(server.sleeping)
-        with patch("requests.post", return_value=SimpleNamespace(status_code=200)):
+        with patch("requests.post", return_value=SimpleNamespace(status_code=200)) as post:
             self.assertTrue(server.wake())
             self.assertFalse(server.sleeping)
+            urls = [call.args[0] for call in post.call_args_list]
+            self.assertEqual(urls, [f"{server.base_url}/v1/omni/wakeup", f"{server.base_url}/resume"])
+
+        # Tolerate /resume returning 404 (e.g. external non-dev endpoint), fail on 500.
+        server.sleeping = True
+        with patch("requests.post", side_effect=[SimpleNamespace(status_code=200),
+                                                 SimpleNamespace(status_code=404)]):
+            self.assertTrue(server.wake())
+            self.assertFalse(server.sleeping)
+
+        server.sleeping = True
+        with patch("requests.post", side_effect=[SimpleNamespace(status_code=200),
+                                                 SimpleNamespace(status_code=500)]):
+            self.assertFalse(server.wake())
+            self.assertTrue(server.sleeping)
 
     def test_breeze_provisioning_wired_into_requirements_setup_and_modal(self):
         import h3_requirements
