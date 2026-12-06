@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from fastapi import Body, FastAPI, Request
 
+import h3_models
 from h3_app.capabilities import ENGINES
 from h3_app.drama3.serving.config import (
     BACKEND_CHOICES,
@@ -659,6 +660,7 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "drama3": pages.drama3(),
                 "breeze_tts2": breeze_settings(),
                 "gemini_key": gemini.session_key_status(owner),
+                "hf_token": h3_models.session_hf_token_status(owner),
                 "projects": pages.local_projects(),
                 "models": pages.models_inventory(),
                 "engines": pages.engines(),
@@ -777,6 +779,43 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
         return {
             "gemini_key": gemini.session_key_status(owner),
             "message": "Session Gemini API key cleared.",
+        }
+
+    @app.get(f"{API}/hf-token", include_in_schema=False)
+    @guarded
+    def get_hf_token(request: Request):
+        owner = _owner(request)
+        return {"hf_token": h3_models.session_hf_token_status(owner)}
+
+    @app.post(f"{API}/hf-token", include_in_schema=False)
+    @guarded
+    def save_hf_token(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid Hugging Face token request.")
+        owner = _owner(request)
+        raw = body.get("token") if "token" in body else (body.get("hf_token") if "hf_token" in body else body.get("api_key"))
+        token = str(raw or "").strip()
+        try:
+            h3_models.set_session_hf_token(owner, token)
+        except ValueError as exc:
+            raise H3Error(str(exc)) from exc
+        return {
+            "hf_token": h3_models.session_hf_token_status(owner),
+            "message": (
+                "Session Hugging Face token saved in server memory for this browser session."
+                if token
+                else "Session Hugging Face token cleared."
+            ),
+        }
+
+    @app.delete(f"{API}/hf-token", include_in_schema=False)
+    @guarded
+    def clear_hf_token(request: Request):
+        owner = _owner(request)
+        h3_models.clear_session_hf_token(owner)
+        return {
+            "hf_token": h3_models.session_hf_token_status(owner),
+            "message": "Session Hugging Face token cleared.",
         }
 
     @app.get(f"{API}/projects", include_in_schema=False)

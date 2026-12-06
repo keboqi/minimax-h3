@@ -2882,6 +2882,57 @@ class PodcastRoadmapTests(unittest.TestCase):
             with mock.patch("h3_app.llm.decisions.decide", return_value={"is_loop": {"type": "noul", "noul": 0.89}}):
                 self.assertTrue(podcast_decision.confirm_live_loop([("A", "same"), ("B", "same"), ("A", "same")]))
 
+    def test_large_vram_servers_do_not_auto_evict_haru_vllm_and_hf_token_resolves(self) -> None:
+        from types import SimpleNamespace
+        from h3_ui.podcast.page import PodcastPageServices
+
+        # 1) PodcastPageServices.from_bootstrap falls back to h3_models.resolve_hf_token()
+        fake_app_services = SimpleNamespace(
+            engine_deps=SimpleNamespace(
+                runtime_config=lambda: self.runtime,
+                generation_services=lambda: SimpleNamespace(),
+            ),
+            dubbing_actions=None,
+            interrupt=None,
+        )
+        svc = PodcastPageServices.from_bootstrap(fake_app_services)
+        with mock.patch("h3_models.resolve_hf_token", return_value="hf_resolved_tok"):
+            self.assertEqual(svc.hf_token(), "hf_resolved_tok")
+
+        # 2) Large-VRAM profiles (h200, b200, b300) keep haru_vllm warm on automatic eviction,
+        #    while explicit force=True and smaller profiles still evict.
+        fake_srv = mock.MagicMock()
+        fake_srv.config = haru_serving.HaruServerConfig(backend="haru_vllm")
+        fake_srv.sleep.return_value = True
+
+        for profile in ("h200", "b200", "b300"):
+            fake_srv.sleep.reset_mock()
+            reports: list[str] = []
+            with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), \
+                    mock.patch.object(haru_serving, "_HARU_SERVER", fake_srv):
+                self.assertFalse(haru_serving.evict_haru_server(report=reports.append))
+                fake_srv.sleep.assert_not_called()
+                self.assertTrue(any(profile.upper() in msg for msg in reports))
+                # Explicit manual eviction (force=True) still stops Haru.
+                self.assertTrue(haru_serving.evict_haru_server(force=True))
+                fake_srv.sleep.assert_called_once()
+
+        # Default profile with >= 130 GiB GPU also stays warm; H100 / 96 GiB default evict normally.
+        fake_srv.sleep.reset_mock()
+        with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=False), \
+                mock.patch("h3_app.gpu_runtime.gpu_memory", return_value=(60000.0, 144000.0, "")), \
+                mock.patch.object(haru_serving, "_HARU_SERVER", fake_srv):
+            self.assertFalse(haru_serving.evict_haru_server())
+            fake_srv.sleep.assert_not_called()
+
+        for profile, mem in (("h100", (10000.0, 81920.0, "")), ("default", (10000.0, 98304.0, ""))):
+            fake_srv.sleep.reset_mock()
+            with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), \
+                    mock.patch("h3_app.gpu_runtime.gpu_memory", return_value=mem), \
+                    mock.patch.object(haru_serving, "_HARU_SERVER", fake_srv):
+                self.assertTrue(haru_serving.evict_haru_server())
+                fake_srv.sleep.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

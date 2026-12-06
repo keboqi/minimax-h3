@@ -181,6 +181,29 @@
         <button type="button" class="btn" id="gemini-key-clear" hidden>Clear key</button>
       </form>
     </section>
+
+    <!-- Global Session Hugging Face Token Card -->
+    <section class="panel" aria-label="Session Hugging Face token">
+      <div class="panel-head">
+        <div class="stack-4">
+          <div class="row tight">
+            <h2>Session Hugging Face token</h2>
+            <span class="pill" id="hf-token-pill">Checking…</span>
+          </div>
+          <p class="muted small">Used when downloading gated Hugging Face models (such as Stable Audio 3 Medium, Haru, and official checkpoints) for this browser session. Kept in server memory only — never written to disk or browser storage.</p>
+        </div>
+      </div>
+
+      <div id="hf-load" role="status"></div>
+      <form id="hf-token-form" class="key-form" autocomplete="off" hidden>
+        <label class="grow">
+          <span class="sr-only">Temporary Hugging Face token for this session</span>
+          <input type="password" class="field mono full" id="hf-token-input" placeholder="Paste temporary Hugging Face token (hf_…)…" autocomplete="new-password">
+        </label>
+        <button type="submit" class="btn primary" id="hf-token-save">Save for session</button>
+        <button type="button" class="btn" id="hf-token-clear" hidden>Clear token</button>
+      </form>
+    </section>
   </section>
 
   <!-- TAB 2: Projects & Transfer -->

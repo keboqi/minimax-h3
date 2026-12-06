@@ -32,7 +32,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
 from h3_app.workers import env as worker_env
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, LARGE_VRAM_PROFILES, gpu_profile, is_cpu_only, is_large_vram_gpu
 from h3_requirements import TORCH_INDEX
 
 from .schema import (
@@ -768,12 +768,41 @@ def _release_for_job(family: str) -> None:
         evict_haru_server()
 
 
+LARGE_VRAM_MIN_MIB = 130 * 1024  # H200 (141 GiB), B200 (180 GiB), B300 (288 GiB)
+
+
+def keep_haru_vram_resident() -> bool:
+    """True on large-VRAM servers (H200, B200, B300) where haru_vllm should stay warm."""
+    profile = gpu_profile()
+    if profile in LARGE_VRAM_PROFILES:
+        return True
+    if profile != "default":
+        return False
+    mem = gpu_runtime.gpu_memory()
+    return mem is not None and mem[1] >= LARGE_VRAM_MIN_MIB
+
+
 def evict_haru_server(
     *,
     config: HaruServerConfig | None = None,
     report: Callable[[str], None] = lambda _m: None,
+    force: bool = False,
 ) -> bool:
-    """Sleep or stop Haru to reclaim VRAM for Step 4 Stem ASR + SFX or other GPU tasks."""
+    """Sleep or stop Haru to reclaim VRAM for Step 4 Stem ASR + SFX or other GPU tasks.
+
+    On large-VRAM servers (H200, B200, B300), automatic eviction is skipped for ``haru_vllm``
+    unless ``force=True`` (explicit user eviction / unload).
+    """
+    if not force and keep_haru_vram_resident():
+        with _HARU_LOCK:
+            srv = _HARU_SERVER
+            is_vllm = (srv is not None and srv.config.backend == "haru_vllm") or (
+                config is not None and config.backend == "haru_vllm"
+            )
+        if is_vllm:
+            label = gpu_profile().upper() if is_large_vram_gpu() else "large-VRAM GPU"
+            report(f"Keeping haru_vllm warm in VRAM ({label})")
+            return False
     with _HARU_LOCK:
         if _HARU_SERVER is not None:
             if _HARU_SERVER.sleep(report=report):

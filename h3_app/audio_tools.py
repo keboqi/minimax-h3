@@ -55,7 +55,12 @@ def ensure_weights(model: str, runtime, python: Path, log: Path, *, hf_token: st
     models = models_dir(runtime)
     if layout.weights_ready(model, models):
         return
-    env = {"HF_XET_HIGH_PERFORMANCE": "1", **({"HF_TOKEN": hf_token} if hf_token else {})}
+    token = hf_token
+    if not token:
+        from h3_models import resolve_hf_token
+
+        token = resolve_hf_token()
+    env = {"HF_XET_HIGH_PERFORMANCE": "1", **({"HF_TOKEN": token} if token else {})}
     for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         env[key] = "0"
     worker_env.run_process([str(python), str(WORKER), "download", model, str(models)], log,

@@ -26,9 +26,103 @@ from h3_model_catalog import *  # noqa: F401,F403
 from h3_model_catalog import _build_config, _profile_config  # noqa: F401
 
 
+_HF_SESSION_LOCK = RLock()
+_HF_SESSION_TOKENS: dict[str, str] = {}
+
+
+def _current_session_owner() -> str | None:
+    try:
+        from h3_app.llm.gemini import current_owner
+    except ImportError:
+        return None
+    return current_owner()
+
+
+def mask_hf_token(token: str) -> str:
+    """Return a non-recoverable masked representation for status UI."""
+    cleaned = str(token or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 10:
+        return f"{cleaned[:4]}…{cleaned[-4:]}"
+    return "••••"
+
+
+def set_session_hf_token(owner: str, token: str | None) -> None:
+    """Store an in-memory temporary Hugging Face token for ``owner`` (never written to disk)."""
+    normalized_owner = str(owner or "").strip()
+    if not normalized_owner:
+        raise ValueError("A valid browser session is required to store a session Hugging Face token.")
+    cleaned = str(token or "").strip()
+    with _HF_SESSION_LOCK:
+        if cleaned:
+            _HF_SESSION_TOKENS[normalized_owner] = cleaned
+        else:
+            _HF_SESSION_TOKENS.pop(normalized_owner, None)
+
+
+def clear_session_hf_token(owner: str) -> None:
+    """Remove any in-memory session Hugging Face token for ``owner``."""
+    normalized_owner = str(owner or "").strip()
+    if not normalized_owner:
+        return
+    with _HF_SESSION_LOCK:
+        _HF_SESSION_TOKENS.pop(normalized_owner, None)
+
+
+def session_hf_token(owner: str | None = None) -> str:
+    """Return the in-memory session Hugging Face token for ``owner`` or the current context."""
+    target = str(owner).strip() if owner is not None else (_current_session_owner() or "")
+    if not target:
+        return ""
+    with _HF_SESSION_LOCK:
+        return _HF_SESSION_TOKENS.get(target, "")
+
+
+def _env_hf_token() -> str:
+    return str(os.getenv("HF_TOKEN") or os.getenv("hf_token") or "").strip()
+
+
+def _cli_hf_token() -> str | None:
+    try:
+        from huggingface_hub import get_token
+    except ImportError:
+        return None
+    tok = get_token()
+    return str(tok).strip() or None if tok else None
+
+
+def session_hf_token_status(owner: str | None = None) -> dict[str, Any]:
+    """Non-secret summary of the active Hugging Face token source for ``owner``."""
+    saved = session_hf_token(owner)
+    env_set = bool(_env_hf_token())
+    cli_set = bool(_cli_hf_token()) if not env_set else False
+    if saved:
+        active_source = "session"
+    elif env_set:
+        active_source = "env"
+    elif cli_set:
+        active_source = "cli"
+    else:
+        active_source = "none"
+    return {
+        "session_set": bool(saved),
+        "env_set": env_set,
+        "cli_set": cli_set,
+        "active_source": active_source,
+        "masked": mask_hf_token(saved) if saved else "",
+    }
+
+
 def resolve_hf_token(token: str | None = None) -> str | None:
-    """Resolve an explicit/Modal token, then the active Hugging Face CLI login."""
-    configured = token or os.getenv("HF_TOKEN")
+    """Resolve an explicit token, then the active session token, then HF_TOKEN, then HF CLI login."""
+    explicit = str(token or "").strip()
+    if explicit:
+        return explicit
+    sess = session_hf_token()
+    if sess:
+        return sess
+    configured = _env_hf_token()
     if configured:
         return configured
 

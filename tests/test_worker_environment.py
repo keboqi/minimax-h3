@@ -73,7 +73,14 @@ class WorkerEnvironmentTests(unittest.TestCase):
                 env.run_process([sys.executable, "-c", "print('build failed'); raise SystemExit(2)"],
                     log, timeout=10, label="Tools setup", report=lambda text: None)
             self.assertIn(str(log), str(raised.exception))
+            self.assertIn("build failed", str(raised.exception))
             self.assertIn("build failed", log.read_text())
+
+    def test_worker_env_strips_blank_hf_token(self):
+        with patch.dict(env.os.environ, {"HF_TOKEN": "   "}, clear=False):
+            self.assertNotIn("HF_TOKEN", env.worker_env())
+        with patch.dict(env.os.environ, {"HF_TOKEN": "hf_abc123"}, clear=False):
+            self.assertEqual(env.worker_env()["HF_TOKEN"], "hf_abc123")
 
     def test_cancelling_live_setup_reaps_the_installer(self):
         with TemporaryDirectory() as directory:

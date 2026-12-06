@@ -105,7 +105,15 @@ class AudioPageState(OwnerPageState):
             gen_fn = app_services.engine_deps.generation_services
             gen = gen_fn() if callable(gen_fn) else None
             tok = getattr(gen, "hf_token", None)
-            return tok() if callable(tok) else (str(tok) if tok else None)
+            if callable(tok):
+                resolved = tok()
+                if resolved:
+                    return str(resolved)
+            elif tok:
+                return str(tok)
+            from h3_models import resolve_hf_token
+
+            return resolve_hf_token()
 
         return cls(
             AudioPageServices(

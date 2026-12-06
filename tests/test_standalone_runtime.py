@@ -150,6 +150,7 @@ class StandaloneRuntimeTests(unittest.TestCase):
                     "gemini_api_key=gem-secret",
                     'OPENAI_API_KEY="oa-secret" # inline comment',
                     "export HF_TOKEN='hf_abc123'",
+                    "EMPTY_PLACEHOLDER=",
                     "tailscale_client=tskey-client",
                     "tailscale_persistent=tskey-persistent",
                     "TAILSCALE_PERSISTENT=tskey-persistent-upper",
@@ -159,7 +160,7 @@ class StandaloneRuntimeTests(unittest.TestCase):
             )
             loaded = runtime.load_standalone_dotenv(
                 root,
-                env={"EXISTING_VAR": "from-shell"},
+                env={"EXISTING_VAR": "from-shell", "HF_TOKEN": ""},
             )
             self.assertEqual(
                 loaded,
@@ -170,8 +171,15 @@ class StandaloneRuntimeTests(unittest.TestCase):
                     "TAILSCALE_CLIENT": "tskey-client",
                 },
             )
+            self.assertNotIn("EMPTY_PLACEHOLDER", loaded)
             self.assertNotIn("TAILSCALE_PERSISTENT", loaded)
             self.assertNotIn("tailscale_persistent", loaded)
+
+            target_env = {"EXISTING_VAR": "from-shell", "HF_TOKEN": ""}
+            applied = runtime.apply_standalone_dotenv(root, env=target_env)
+            self.assertEqual(applied["HF_TOKEN"], "hf_abc123")
+            self.assertEqual(target_env["HF_TOKEN"], "hf_abc123")
+            self.assertEqual(target_env["EXISTING_VAR"], "from-shell")
 
     def test_run_h3_loads_dotenv_before_gpu_probe(self):
         launcher = (Path(__file__).resolve().parents[1] / "run_h3.sh").read_text(encoding="utf-8")

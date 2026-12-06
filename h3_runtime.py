@@ -71,9 +71,25 @@ def load_standalone_dotenv(
         normalized = key.upper()
         if normalized in DOTENV_EXCLUDED_KEYS:
             continue
-        if normalized in source or key in source:
+        if str(source.get(normalized) or source.get(key) or "").strip():
             continue
-        entries[normalized] = _strip_dotenv_quotes(value)
+        cleaned = _strip_dotenv_quotes(value)
+        if not cleaned:
+            continue
+        entries[normalized] = cleaned
+    return entries
+
+
+def apply_standalone_dotenv(
+    repo_root: Path,
+    *,
+    env: dict[str, str] | None = None,
+    dotenv_path: Path | None = None,
+) -> dict[str, str]:
+    """Load repo .env entries into ``env`` (default ``os.environ``) for standalone launches."""
+    target = os.environ if env is None else env
+    entries = load_standalone_dotenv(repo_root, env=target, dotenv_path=dotenv_path)
+    target.update(entries)
     return entries
 
 

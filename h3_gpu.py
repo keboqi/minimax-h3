@@ -24,6 +24,7 @@ def is_cpu_only() -> bool:
 
 
 DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
+LARGE_VRAM_PROFILES = frozenset({"h200", "b200", "b300"})
 
 
 def gpu_profile(env: Mapping[str, str] | None = None) -> str:
@@ -41,6 +42,11 @@ def is_b300() -> bool:
     return gpu_profile() == "b300"
 
 
+def is_large_vram_gpu(env: Mapping[str, str] | None = None) -> bool:
+    """True on high-VRAM datacenter GPUs (H200, B200, B300) with ample VRAM headroom."""
+    return gpu_profile(env) in LARGE_VRAM_PROFILES
+
+
 def supports_nvfp4() -> bool:
     return gpu_profile() in {"default", "b200", "b300"}
 
@@ -55,7 +61,7 @@ def default_stage_model_offload() -> bool:
 
 
 def requires_bf16_stage_offload() -> bool:
-    return gpu_profile() not in {"h200", "b200", "b300"}
+    return not is_large_vram_gpu()
 
 
 def default_text_encoder() -> str:

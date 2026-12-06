@@ -74,6 +74,7 @@ def check_system_page(browser):
             "projects/tailscale": {"peers": [{"id": "test-peer", "name": "Test Workshop"}]},
             "engines": {"engines": []},
             "gemini-key": {"gemini_key": {}},
+            "hf-token": {"hf_token": {}},
             "drama3": {"drama3": {}},
             "breeze": {"breeze_tts2": {"backends": [], "comfy_models": []}},
         }

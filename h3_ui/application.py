@@ -1217,6 +1217,10 @@ def selftest() -> None:
 
 
 def main() -> None:
+    if not os.getenv("MODAL_ENVIRONMENT"):
+        from h3_runtime import apply_standalone_dotenv
+
+        apply_standalone_dotenv(SCRIPT_DIR)
     parser = argparse.ArgumentParser()
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args()

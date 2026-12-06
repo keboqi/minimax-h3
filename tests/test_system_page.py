@@ -208,6 +208,7 @@ class SystemPageTests(unittest.TestCase):
         self.assertEqual(self.boot["models"]["total_count"], 3)
         self.assertEqual(self.boot["models"]["present_count"], 1)
         self.assertIn("gemini_key", self.boot)
+        self.assertIn("hf_token", self.boot)
         self.assertEqual(self.ok(self.client.get(f"{API}/backend"))["backend"]["gpu"], "NVIDIA H100 80GB HBM3")
 
     def test_section_endpoints_load_independently_of_a_runtime_failure(self):
@@ -218,6 +219,7 @@ class SystemPageTests(unittest.TestCase):
                 ("drama3", "drama3"),
                 ("breeze", "breeze_tts2"),
                 ("gemini-key", "gemini_key"),
+                ("hf-token", "hf_token"),
                 ("projects", "projects"),
                 ("models", "total_count"),
                 ("engines", "engines"),
@@ -360,6 +362,93 @@ class SystemPageTests(unittest.TestCase):
                 self.assertEqual(hosted_image_endpoint(NANO_BANANA).api_key, "sess-key")
                 self.assertEqual(gemini.api_key("req-key"), "req-key")
                 self.assertEqual(decisions.key_or_none("req-key"), "req-key")
+
+    def test_session_hf_token_is_memory_only_owner_isolated_and_propagated(self):
+        import h3_models
+
+        self.addCleanup(h3_models.clear_session_hf_token, self.owner)
+        page = self.client.get("/system/")
+        self.assertIn('id="hf-token-form"', page.text)
+
+        with patch.dict(os.environ, {"HF_TOKEN": "", "hf_token": ""}, clear=False), \
+                patch("huggingface_hub.get_token", return_value=None):
+            initial = self.ok(self.client.get(f"{API}/hf-token"))["hf_token"]
+            self.assertFalse(initial["session_set"])
+            self.assertEqual(initial["active_source"], "none")
+            self.assertEqual(initial["masked"], "")
+
+            secret_tok = "hf_TestSessionToken9876"
+            saved = self.ok(self.client.post(f"{API}/hf-token", json={"token": secret_tok}))
+            self.assertTrue(saved["hf_token"]["session_set"])
+            self.assertEqual(saved["hf_token"]["active_source"], "session")
+            self.assertEqual(saved["hf_token"]["masked"], "hf_T…9876")
+            self.assertNotIn(secret_tok, str(saved))
+
+            # Never stored in SQLite settings or environment.
+            self.assertIsNone(self.store.get_setting("hf_token"))
+            self.assertEqual(os.environ.get("HF_TOKEN", ""), "")
+            sqlite_bytes = (self.root / "state" / "workspace.sqlite3").read_bytes()
+            self.assertNotIn(secret_tok.encode(), sqlite_bytes)
+
+            # Owner isolation: another browser session must not see Owner A's token.
+            other_client = TestClient(self.app)
+            other_boot = self.ok(other_client.get(f"{API}/boot"))
+            other_owner = self.store.verify_owner(other_client.cookies[COOKIE])
+            self.addCleanup(h3_models.clear_session_hf_token, other_owner)
+            self.assertFalse(other_boot["hf_token"]["session_set"])
+
+            @self.app.get("/test/probe-hf-token")
+            def probe_hf():
+                return {
+                    "resolved": h3_models.resolve_hf_token(),
+                    "explicit": h3_models.resolve_hf_token("hf_explicit_override"),
+                }
+
+            probed = self.ok(self.client.get("/test/probe-hf-token"))
+            self.assertEqual(probed["resolved"], secret_tok)
+            self.assertEqual(probed["explicit"], "hf_explicit_override")
+
+            other_probed = self.ok(other_client.get("/test/probe-hf-token"))
+            self.assertIsNone(other_probed["resolved"])
+
+            # Propagation across workspace_task, Runs.start, and JobCoordinator.run.
+            results = {}
+            with gemini.owner_context(self.owner):
+                t = threading.Thread(target=workspace_task(lambda: results.setdefault("task", h3_models.resolve_hf_token())))
+                t.start()
+                t.join(timeout=5)
+            self.assertEqual(results["task"], secret_tok)
+
+            runs = Runs()
+            run_done = threading.Event()
+            test_run = Run(self.owner, "hf", "test")
+            runs.start(test_run, lambda _r: (results.setdefault("run", h3_models.resolve_hf_token()), run_done.set()))
+            self.assertTrue(run_done.wait(5))
+            self.assertEqual(results["run"], secret_tok)
+
+            coords = JobCoordinator()
+            with coords.run(self.owner, "podcast_sfx", values=["sfx"]) as _job:
+                self.assertEqual(h3_models.resolve_hf_token(), secret_tok)
+
+            cleared = self.ok(self.client.delete(f"{API}/hf-token"))
+            self.assertFalse(cleared["hf_token"]["session_set"])
+            self.assertEqual(h3_models.session_hf_token(self.owner), "")
+
+        # Priority order: explicit > session > HF_TOKEN/hf_token env > CLI login.
+        with patch.dict(os.environ, {"HF_TOKEN": "", "hf_token": "hf_lower_env"}, clear=False), \
+                patch("huggingface_hub.get_token", return_value="hf_cli_tok"):
+            with gemini.owner_context(self.owner):
+                self.assertEqual(h3_models.resolve_hf_token(), "hf_lower_env")
+                self.assertEqual(h3_models.session_hf_token_status(self.owner)["active_source"], "env")
+                h3_models.set_session_hf_token(self.owner, "hf_session_tok")
+                self.assertEqual(h3_models.resolve_hf_token(), "hf_session_tok")
+                self.assertEqual(h3_models.resolve_hf_token("hf_req_tok"), "hf_req_tok")
+
+        with patch.dict(os.environ, {"HF_TOKEN": "", "hf_token": ""}, clear=False), \
+                patch("huggingface_hub.get_token", return_value="hf_cli_tok"):
+            h3_models.clear_session_hf_token(self.owner)
+            self.assertEqual(h3_models.session_hf_token_status(self.owner)["active_source"], "cli")
+            self.assertEqual(h3_models.resolve_hf_token(), "hf_cli_tok")
 
     def test_separated_gemini_key_inputs_removed_from_standalone_pages(self):
         defaults = writer_defaults()

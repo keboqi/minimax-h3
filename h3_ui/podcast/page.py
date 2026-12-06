@@ -778,7 +778,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "status": "Workshop CPU mode — no local Haru server to evict.",
             }
         cfg = haru_serving.HaruServerConfig.from_project(proj) if proj else None
-        evicted = haru_serving.evict_haru_server(config=cfg)
+        evicted = haru_serving.evict_haru_server(config=cfg, force=True)
         return {
             "evicted": evicted,
             "vram": haru_serving.vram_lifecycle_status(proj),
@@ -1086,7 +1086,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             kind="align",
             family="podcast_align",
             values=[id, scene_id or "all"],
-            status="Evicting Haru and aligning isolated stems…",
+            status=(
+                "Aligning isolated stems…"
+                if haru_serving.keep_haru_vram_resident()
+                else "Evicting Haru and aligning isolated stems…"
+            ),
             work_gen=_do,
         )
         return {"run": _public_run(run, id)}

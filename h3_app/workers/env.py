@@ -69,8 +69,26 @@ def python_path(venv: Path) -> Path:
 def worker_env() -> dict[str, str]:
     """This process's environment without the interpreter settings that would leak into a venv."""
     env = {key: value for key, value in os.environ.items() if key not in SCRUBBED_ENV}
+    if not str(env.get("HF_TOKEN") or "").strip():
+        env.pop("HF_TOKEN", None)
     env.update(PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1", HF_HUB_DISABLE_SYMLINKS_WARNING="1")
     return env
+
+
+def _error_summary(log: Path, offset: int) -> str:
+    """Return the last non-empty diagnostic line written to ``log`` after ``offset``."""
+    try:
+        with log.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return ""
+    text = data.decode("utf-8", errors="replace").replace("\r", "\n")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    summary = lines[-1]
+    return summary[-300:] if len(summary) > 300 else summary
 
 
 def popen_flags() -> dict:
@@ -136,6 +154,8 @@ def run_process(command: list[str], log: Path, *, timeout: float, env: dict[str,
 
         if report is not None:
             print(f"[{label}] Output log: {log}", flush=True)
+        stream.flush()
+        start_offset = stream.tell()
         process = None
         try:
             process = subprocess.Popen(command, env={**worker_env(), **(env or {})}, stdin=subprocess.DEVNULL,
@@ -150,7 +170,10 @@ def run_process(command: list[str], log: Path, *, timeout: float, env: dict[str,
             progress(final=True)
             check_cancelled()
             if process.returncode:
-                raise H3Error(f"{label} failed (exit {process.returncode}). See {log}.")
+                stream.flush()
+                detail = _error_summary(log, start_offset).rstrip(".")
+                suffix = f": {detail}" if detail else ""
+                raise H3Error(f"{label} failed (exit {process.returncode}){suffix}. See {log}.")
         finally:
             if process is not None:
                 reap(process)

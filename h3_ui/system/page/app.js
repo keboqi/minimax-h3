@@ -52,6 +52,7 @@
     breeze: null,
     drama3Error: null,
     geminiKey: null,
+    hfToken: null,
     projects: null,
     localKind: "all",
     localQuery: "",
@@ -368,6 +369,26 @@
       gPill.textContent = "Not configured";
     }
     $("gemini-key-clear").hidden = !gk.session_set;
+  };
+
+  const renderHfToken = () => {
+    const hf = app.hfToken;
+    $("hf-token-form").hidden = false;
+    const pill = $("hf-token-pill");
+    if (hf.session_set) {
+      pill.className = "pill";
+      pill.textContent = `Session token active · ${hf.masked}`;
+    } else if (hf.env_set) {
+      pill.className = "pill muted-pill";
+      pill.textContent = "Using server HF_TOKEN";
+    } else if (hf.cli_set) {
+      pill.className = "pill muted-pill";
+      pill.textContent = "Using Hugging Face CLI login";
+    } else {
+      pill.className = "pill warn";
+      pill.textContent = "Not configured";
+    }
+    $("hf-token-clear").hidden = !hf.session_set;
   };
 
   // Projects: helpers ------------------------------------------------------------
@@ -1773,6 +1794,10 @@
       app.geminiKey = data.gemini_key;
       renderGemini();
     }],
+    hf: ["Hugging Face token status", "/hf-token", (data) => {
+      app.hfToken = data.hf_token;
+      renderHfToken();
+    }],
     projects: ["local projects", "/projects", (data) => {
       app.projects = data;
       renderLocalProjects();
@@ -1907,6 +1932,25 @@
       $("gemini-key-input").value = "";
       app.geminiKey = data.gemini_key;
       renderGemini();
+      toast(data.message);
+    }));
+
+    $("hf-token-form").addEventListener("submit", guard(async (event) => {
+      event.preventDefault();
+      const input = $("hf-token-input");
+      const raw = input.value.trim();
+      const data = await post("/hf-token", {token: raw});
+      input.value = "";
+      app.hfToken = data.hf_token;
+      renderHfToken();
+      toast(data.message);
+    }));
+
+    $("hf-token-clear").addEventListener("click", guard(async () => {
+      const data = await request("DELETE", "/hf-token");
+      $("hf-token-input").value = "";
+      app.hfToken = data.hf_token;
+      renderHfToken();
       toast(data.message);
     }));
 
@@ -2101,7 +2145,7 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      for (const key of ["backend", "gemini", "projects", "session"]) loadSection(key);
+      for (const key of ["backend", "gemini", "hf", "projects", "session"]) loadSection(key);
     });
 
     bind();
