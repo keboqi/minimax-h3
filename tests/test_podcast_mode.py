@@ -248,6 +248,10 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "haru_122b_nvfp4")
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-4B"), "haru")
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview"), "haru_122b")
+        serve_cmd = haru_serving._vllm_serve_command("/venv/bin/vllm", "/models/haru", "/cfg/haru_122b_nvfp4.yaml", 8098)
+        self.assertIn("--stage-init-timeout", serve_cmd)
+        self.assertIn("--init-timeout", serve_cmd)
+        self.assertIn("1800", serve_cmd)
 
         # Verify haru_vllm /v1/realtime?duplex=1 cross-wired WebSocket handshake & pcm_f32le streaming protocol.
         import base64

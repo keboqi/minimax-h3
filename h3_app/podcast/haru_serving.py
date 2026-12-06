@@ -46,6 +46,7 @@ from .speakers import build_scene_reference_chain, compile_render_card, resolve_
 
 HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
+HARU_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", "1800") or "1800")
 HARU_4B_MIB = int(10.0 * 1024)
 HARU_NVFP4_MIB = int(76.5 * 1024)
 HARU_GGUF_MIB = int(18.0 * 1024)
@@ -155,6 +156,79 @@ def _resolve_deploy_config_path(venv: Path, model_path: str) -> Path:
     if not path.is_file():
         raise H3Error(f"haru_vllm deploy config not found at {path}")
     return path
+
+
+def _ensure_haru_checkpoint(
+    venv: Path,
+    model_path: str,
+    log_path: Path,
+    *,
+    hf_token: str | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> str:
+    """Pre-download a Hub checkpoint before `vllm serve` so downloads never trip `stage_init_timeout`."""
+    if Path(model_path).is_dir():
+        return str(Path(model_path).resolve())
+    python = str(venv / "bin" / "python")
+    with tempfile.NamedTemporaryFile(prefix="haru-snap-", suffix=".txt", delete=False) as tf:
+        out_marker = Path(tf.name)
+    try:
+        env = _haru_vllm_env(venv)
+        env["HF_XET_HIGH_PERFORMANCE"] = "1"
+        env["HF_HUB_OFFLINE"] = "0"
+        env["TRANSFORMERS_OFFLINE"] = "0"
+        if hf_token:
+            env["HF_TOKEN"] = hf_token
+        script = (
+            "from pathlib import Path; "
+            "from huggingface_hub import snapshot_download; "
+            f"p = snapshot_download(repo_id={model_path!r}); "
+            f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
+            "print('Snapshot ready:', p, flush=True)"
+        )
+        label = model_path.rsplit("/", 1)[-1] or "Haru"
+        report(f"Downloading / verifying {label} checkpoint from Hugging Face…")
+        worker_env.run_process(
+            [python, "-c", script],
+            log_path,
+            timeout=3600,
+            env=env,
+            label=f"Haru download ({label})",
+            report=report,
+        )
+        resolved = out_marker.read_text(encoding="utf-8").strip()
+        if resolved and Path(resolved).is_dir():
+            return resolved
+        return model_path
+    finally:
+        out_marker.unlink(missing_ok=True)
+
+
+def _vllm_serve_command(
+    vllm_bin: str | Path,
+    model_path: str,
+    deploy_yaml: str | Path,
+    port: int,
+    *,
+    stage_init_timeout: int = HARU_STAGE_INIT_TIMEOUT_S,
+) -> list[str]:
+    timeout = max(300, int(stage_init_timeout))
+    return [
+        str(vllm_bin),
+        "serve",
+        str(model_path),
+        "--omni",
+        "--deploy-config",
+        str(deploy_yaml),
+        "--stage-init-timeout",
+        str(timeout),
+        "--init-timeout",
+        str(timeout),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(int(port)),
+    ]
 
 
 COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
@@ -301,26 +375,30 @@ class ManagedHaruServer:
                 raise H3Error(f"vLLM CLI not found at {vllm_bin}.")
 
             deploy_yaml = _resolve_deploy_config_path(venv, self.config.model_path)
+            download_log = logs_dir / f"haru-download-{time.strftime('%Y%m%d-%H%M%S')}.log"
+            resolved_model = _ensure_haru_checkpoint(
+                venv,
+                self.config.model_path,
+                download_log,
+                hf_token=hf_token,
+                report=report,
+            )
 
             self.log_path = logs_dir / f"haru-vllm-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
 
-            cmd = [
-                str(vllm_bin),
-                "serve",
-                self.config.model_path,
-                "--omni",
-                "--deploy-config",
-                str(deploy_yaml),
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.config.port),
-            ]
+            stage_timeout = max(300, int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", str(HARU_STAGE_INIT_TIMEOUT_S)) or HARU_STAGE_INIT_TIMEOUT_S))
+            cmd = _vllm_serve_command(
+                vllm_bin,
+                resolved_model,
+                deploy_yaml,
+                self.config.port,
+                stage_init_timeout=stage_timeout,
+            )
 
             env = _haru_vllm_env(venv)
             env["HF_XET_HIGH_PERFORMANCE"] = "1"
-            if Path(self.config.model_path).is_dir():
+            if Path(resolved_model).is_dir():
                 env["HF_HUB_OFFLINE"] = "1"
             else:
                 env["HF_HUB_OFFLINE"] = "0"
@@ -343,7 +421,7 @@ class ManagedHaruServer:
 
             started = time.monotonic()
             last_console_report = 0.0
-            deadline = started + 900.0
+            deadline = started + max(stage_timeout + 120.0, 1800.0)
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
