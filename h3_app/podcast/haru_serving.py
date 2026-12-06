@@ -309,6 +309,10 @@ def _ensure_haru_checkpoint(
     if persistent is not None and (persistent / HARU_COMPLETE_MARKER).is_file():
         report(f"Using cached Haru checkpoint at {persistent}")
         return str(persistent.resolve())
+    # Only redirect downloads to `local_dir` when `H3_PODCAST_HARU_MODELS` is explicitly
+    # configured (e.g. Modal where `HF_HOME=/tmp/hf` is ephemeral). On regular hosts, keep
+    # using the standard HF Hub cache so existing cached checkpoints are never re-downloaded.
+    use_persistent_dir = bool(os.getenv("H3_PODCAST_HARU_MODELS", "").strip()) and persistent is not None
     python = str(venv / "bin" / "python")
     with tempfile.NamedTemporaryFile(prefix="haru-snap-", suffix=".txt", delete=False) as tf:
         out_marker = Path(tf.name)
@@ -319,7 +323,7 @@ def _ensure_haru_checkpoint(
         env["TRANSFORMERS_OFFLINE"] = "0"
         if hf_token:
             env["HF_TOKEN"] = hf_token
-        if persistent is not None:
+        if use_persistent_dir and persistent is not None:
             persistent.mkdir(parents=True, exist_ok=True)
             marker_file = persistent / HARU_COMPLETE_MARKER
             script = (

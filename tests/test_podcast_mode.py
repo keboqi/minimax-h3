@@ -1783,6 +1783,45 @@ class PodcastFastApiTests(unittest.TestCase):
                 time.sleep(0.02)
         self.assertEqual(aligned_indices, [1, 2, 3])
 
+    def test_haru_checkpoint_preserves_hf_cache_unless_persistent_env_or_complete_marker(self) -> None:
+        models_root = self.root / "models"
+        venv = self.root / "venv"
+        log_path = self.root / "dl.log"
+        repo = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
+        seen_scripts: list[str] = []
+
+        def fake_run(cmd, *_args, **_kwargs):
+            seen_scripts.append(cmd[2])
+
+        # 1) Without H3_PODCAST_HARU_MODELS, keeps standard HF Hub cache (no local_dir re-download).
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
+            os.environ.pop("H3_PODCAST_HARU_MODELS", None)
+            haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
+        self.assertEqual(len(seen_scripts), 1)
+        self.assertNotIn("local_dir=", seen_scripts[0])
+
+        # 2) With H3_PODCAST_HARU_MODELS (Modal), downloads to persistent local_dir.
+        seen_scripts.clear()
+        modal_haru = self.root / "modal_models" / "haru_serving"
+        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_MODELS": str(modal_haru)}), \
+                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
+            haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
+        self.assertEqual(len(seen_scripts), 1)
+        self.assertIn("local_dir=", seen_scripts[0])
+
+        # 3) If Workshop already downloaded into models/haru_serving/<name>/.h3-complete, returns immediately.
+        seen_scripts.clear()
+        ready_dir = models_root / "haru_serving" / "haru_122b_nvfp4"
+        ready_dir.mkdir(parents=True, exist_ok=True)
+        (ready_dir / haru_serving.HARU_COMPLETE_MARKER).write_text(repo + "\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch("h3_app.podcast.haru_serving.worker_env.run_process", side_effect=fake_run):
+            os.environ.pop("H3_PODCAST_HARU_MODELS", None)
+            resolved = haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
+        self.assertEqual(resolved, str(ready_dir.resolve()))
+        self.assertEqual(seen_scripts, [])
+
 
 if __name__ == "__main__":
     unittest.main()
