@@ -426,6 +426,114 @@ class PodcastFastApiTests(unittest.TestCase):
         deduped = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": dup_reply}).json()
         self.assertEqual([s["scene_id"] for s in deduped["project"]["scenes"]], ["sc_01", "sc_02"])
 
+    def test_podcast_frontend_assets_and_browser_copy_prompt_and_gemini_models(self) -> None:
+        import re
+
+        # Verify common.js and app.js load cleanly, export/import H3PageCommon, and match every DOM ID.
+        common_resp = self.client.get("/page-common/common.js")
+        self.assertEqual(common_resp.status_code, 200)
+        self.assertIn("H3PageCommon", common_resp.text)
+        app_js = self.client.get("/podcast/app.js")
+        self.assertEqual(app_js.status_code, 200)
+        self.assertIn("window.H3PageCommon", app_js.text)
+        self.assertNotIn("window.H3Common", app_js.text)
+        html_text = self.client.get("/podcast/").text
+        html_ids = set(re.findall(r'id="([^"]+)"', html_text))
+        js_ids = set(re.findall(r'\$\("([^"]+)"\)', app_js.text))
+        self.assertEqual(sorted(js_ids - html_ids), [], "app.js references missing HTML element IDs")
+
+        try:
+            from playwright.sync_api import sync_playwright
+            import threading
+            import uvicorn
+        except ImportError:
+            return
+
+        def _launch_browser(pw):
+            for opts in ({}, {"channel": "msedge"}, {"channel": "chrome"}):
+                try:
+                    return pw.chromium.launch(**opts)
+                except Exception:
+                    continue
+            return None
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        while not server.started:
+            pass
+        port = server.servers[0].sockets[0].getsockname()[1]
+        errors: list[str] = []
+        try:
+            with sync_playwright() as p:
+                browser = _launch_browser(p)
+                if browser is None:
+                    return
+                ctx = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
+                page = ctx.new_page()
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(f"http://127.0.0.1:{port}/podcast/", wait_until="networkidle")
+                page.wait_for_function("document.querySelectorAll('#writer-gemini-model option').length > 0")
+                models = page.eval_on_selector_all("#writer-gemini-model option", "els => els.map(e => e.value)")
+                self.assertGreaterEqual(len(models), 1)
+
+                # Verify global dark/light setting sync via localStorage & ?__theme.
+                page.goto(f"http://127.0.0.1:{port}/podcast/?__theme=dark", wait_until="networkidle")
+                self.assertEqual(page.evaluate("document.documentElement.dataset.theme"), "dark")
+                page.goto(f"http://127.0.0.1:{port}/podcast/?__theme=light", wait_until="networkidle")
+                self.assertEqual(page.evaluate("document.documentElement.dataset.theme"), "light")
+
+                # Switch to Copy prompt & Parse tab, copy prompt, and parse pasted JSON reply.
+                page.click("#tab-writer-paste")
+                self.assertTrue(page.is_visible("#panel-writer-paste"))
+                self.assertFalse(page.is_visible("#panel-writer-built"))
+
+                page.click("#btn-copy-script-prompt")
+                page.wait_for_function("!document.getElementById('toast').hidden")
+                self.assertIn("copied", (page.text_content("#toast") or "").lower())
+
+                reply = json.dumps({
+                    "title": "Browser Parsed Episode",
+                    "scenes": [{
+                        "scene_id": "sc_01",
+                        "title": "Parsed Scene One",
+                        "first_speaker": "host_b",
+                        "display_script": [
+                            {"speaker": "host_b", "text": "Testing copy prompt and parse!"},
+                            {"speaker": "host_a", "text": "Works cleanly."},
+                        ],
+                        "haru_cues": {
+                            "situation_a": "Listen and confirm.",
+                            "situation_b": "Open excitedly.",
+                        },
+                    }],
+                })
+                page.fill("#script-paste-reply", reply)
+                page.click("#btn-parse-script-reply")
+                page.wait_for_function("document.getElementById('episode-title').value === 'Browser Parsed Episode'")
+
+                # Verify all 5 pipeline screens + Step 4 SFX Copy Prompt tab render with zero JS errors.
+                for step in ("speakers", "render", "align", "mix", "script"):
+                    page.click(f".step[data-step='{step}']")
+                    self.assertTrue(page.is_visible(f"#screen-{step}"))
+                page.click(".step[data-step='align']")
+                page.click("#tab-sfx-llm")
+                self.assertTrue(page.is_visible("#panel-sfx-llm"))
+                page.click("#btn-copy-sfx-prompt")
+                page.wait_for_function("document.getElementById('toast').textContent.toLowerCase().includes('sfx')")
+                browser.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=3)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

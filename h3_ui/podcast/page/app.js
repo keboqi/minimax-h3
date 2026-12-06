@@ -1,29 +1,51 @@
 "use strict";
 
 (() => {
-  const { $, h, createToast, createClient } = window.H3Common;
+  const { $, h, createToast, createClient } = window.H3PageCommon;
   const api = createClient("/podcast/api");
   const { toast, guard } = createToast();
 
-  // Sync light/dark theme cleanly with Prism Studio's top-bar toggle.
+  // Sync light/dark theme cleanly with Prism Studio's global setting (parent shell, localStorage, OS preference).
   const syncTheme = () => {
+    let dark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     try {
-      const parentDark = window.parent && window.parent !== window
-        && window.parent.document.body.classList.contains("dark");
-      const saved = localStorage.getItem("h3_studio_theme") === "dark";
-      const dark = window.parent !== window ? parentDark : saved;
-      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      const params = new URLSearchParams(window.location.search);
+      const qTheme = params.get("__theme");
+      if (qTheme === "dark" || qTheme === "light") {
+        dark = qTheme === "dark";
+      } else {
+        const saved = localStorage.getItem("h3_studio_theme");
+        if (saved === "dark" || saved === "light") dark = saved === "dark";
+      }
+      const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
+      if (parentDoc) {
+        const isDark = parentDoc.documentElement?.classList.contains("dark")
+          || parentDoc.body?.classList.contains("dark")
+          || parentDoc.documentElement?.dataset.theme === "dark";
+        const isLight = parentDoc.documentElement?.classList.contains("light")
+          || parentDoc.body?.classList.contains("light")
+          || parentDoc.documentElement?.dataset.theme === "light";
+        if (isDark) dark = true;
+        else if (isLight) dark = false;
+        else if (parentDoc.body) dark = parentDoc.body.classList.contains("dark");
+      }
     } catch {
       /* cross-origin frame fallback */
     }
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document.documentElement.classList.toggle("dark", dark);
   };
   syncTheme();
+  window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", syncTheme);
+  window.addEventListener("storage", (e) => {
+    if (!e.key || e.key === "h3_studio_theme") syncTheme();
+  });
   try {
-    if (window.parent && window.parent !== window) {
-      new MutationObserver(syncTheme).observe(window.parent.document.body, {
-        attributes: true,
-        attributeFilter: ["class"],
-      });
+    const parentDoc = window.parent && window.parent !== window ? window.parent.document : null;
+    if (parentDoc && typeof MutationObserver !== "undefined") {
+      const obs = new MutationObserver(syncTheme);
+      if (parentDoc.documentElement) obs.observe(parentDoc.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+      if (parentDoc.body) obs.observe(parentDoc.body, { attributes: true, attributeFilter: ["class", "data-theme"] });
     }
   } catch { /* ignore */ }
 
