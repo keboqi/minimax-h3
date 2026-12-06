@@ -44,6 +44,8 @@ window.H3PodcastLive = (() => {
       gainB: null,
       nextTime: 0,
       firstSpeaker: "host_a",
+      firstSpeakerExplicit: false,
+      beats: [],
       seededProjectId: "",
       lastSpeakerEl: { a: null, b: null },
       lastBubbleSpeaker: "",
@@ -55,8 +57,32 @@ window.H3PodcastLive = (() => {
 
     const getScenarioById = (id) => (liveSim.scenarios || []).find((s) => s.scenario_id === id) || null;
 
-    function currentDirectionPayload() {
-      return {
+    function normalizeBeatsList(raw) {
+      if (!Array.isArray(raw)) return [];
+      const out = [];
+      for (const b of raw) {
+        if (!b || typeof b !== "object") continue;
+        const spk = String(b.speaker || "host_a").trim().toLowerCase() === "host_b" ? "host_b" : "host_a";
+        const cue = String(b.cue || b.intent || "").trim();
+        const text = String(b.text || "").trim();
+        out.push({ speaker: spk, cue, text });
+        if (out.length >= 16) break;
+      }
+      return out;
+    }
+
+    function currentBeatsPayload() {
+      return (liveSim.beats || [])
+        .map((b) => ({
+          speaker: b.speaker === "host_b" ? "host_b" : "host_a",
+          cue: String(b.cue || "").trim(),
+          text: String(b.text || "").trim(),
+        }))
+        .filter((b) => b.text || b.cue);
+    }
+
+    function currentDirectionPayload({ includeExplicitFirst = false } = {}) {
+      const payload = {
         topic: $("live-topic").value.trim(),
         background: $("live-background").value.trim(),
         persona_a: $("live-persona-a").value.trim(),
@@ -65,7 +91,12 @@ window.H3PodcastLive = (() => {
         language: $("live-language")?.value || "",
         first_speaker: liveSim.firstSpeaker,
         guidance_scale: Number($("live-cfg").value || 1.7),
+        beats: currentBeatsPayload(),
       };
+      if (includeExplicitFirst) {
+        payload.first_speaker_explicit = Boolean(liveSim.firstSpeakerExplicit);
+      }
+      return payload;
     }
 
     function sendLivePivot(toastMsg = "", { warnIfIdle = false } = {}) {
@@ -73,9 +104,117 @@ window.H3PodcastLive = (() => {
         if (warnIfIdle) toast("Go Live first before applying a runtime pivot.", true);
         return false;
       }
-      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentDirectionPayload() }));
+      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentDirectionPayload({ includeExplicitFirst: true }) }));
+      liveSim.firstSpeakerExplicit = false;
       if (toastMsg) toast(toastMsg);
       return true;
+    }
+
+    function renderLiveBeatsUI() {
+      const listEl = $("live-beats-list");
+      const countEl = $("live-beats-count");
+      const clearBtn = $("btn-live-beats-clear");
+      if (!listEl) return;
+      const state = getState();
+      const nameA = state.project?.speakers?.host_a?.name || "Host A";
+      const nameB = state.project?.speakers?.host_b?.name || "Host B";
+      const beats = liveSim.beats || [];
+      const activeCount = beats.filter((b) => String(b.text || b.cue || "").trim()).length;
+      if (countEl) countEl.textContent = `${activeCount} ${activeCount === 1 ? "beat" : "beats"}`;
+      if (clearBtn) clearBtn.hidden = beats.length === 0;
+      if (!beats.length) {
+        listEl.replaceChildren(
+          h("p", {
+            class: "small muted live-beats-empty",
+            text: "Optional: queue ordered speaker beats (who says what next + delivery cue), then click Apply Live Pivot so hosts react right on cue.",
+          }),
+        );
+        return;
+      }
+      listEl.replaceChildren(...beats.map((beat, idx) => {
+        const sel = h("select", {
+          "aria-label": `Live beat ${idx + 1} speaker`,
+          onchange: (e) => {
+            liveSim.beats[idx].speaker = e.target.value === "host_b" ? "host_b" : "host_a";
+            renderLiveBeatsUI();
+          },
+        },
+          h("option", { value: "host_a", selected: beat.speaker !== "host_b", text: `Host A · ${nameA}` }),
+          h("option", { value: "host_b", selected: beat.speaker === "host_b", text: `Host B · ${nameB}` }),
+        );
+        const cueInput = h("input", {
+          type: "text",
+          class: "beat-cue-input",
+          value: beat.cue || "",
+          placeholder: "Delivery cue (e.g. skeptical pivot, playful challenge, reveal stat)…",
+          "aria-label": `Live beat ${idx + 1} delivery cue`,
+          oninput: (e) => {
+            liveSim.beats[idx].cue = e.target.value;
+            if (countEl) {
+              const n = liveSim.beats.filter((b) => String(b.text || b.cue || "").trim()).length;
+              countEl.textContent = `${n} ${n === 1 ? "beat" : "beats"}`;
+            }
+          },
+        });
+        const textInput = h("textarea", {
+          rows: 2,
+          value: beat.text || "",
+          placeholder: "What this host should react to, ask, or bring up next…",
+          "aria-label": `Live beat ${idx + 1} guidance`,
+          oninput: (e) => {
+            liveSim.beats[idx].text = e.target.value;
+            if (countEl) {
+              const n = liveSim.beats.filter((b) => String(b.text || b.cue || "").trim()).length;
+              countEl.textContent = `${n} ${n === 1 ? "beat" : "beats"}`;
+            }
+          },
+        });
+        const upBtn = h("button", {
+          type: "button",
+          class: "btn btn-xs",
+          text: "↑",
+          title: "Move beat up",
+          disabled: idx === 0,
+          onclick: () => {
+            const [moved] = liveSim.beats.splice(idx, 1);
+            liveSim.beats.splice(idx - 1, 0, moved);
+            renderLiveBeatsUI();
+          },
+        });
+        const downBtn = h("button", {
+          type: "button",
+          class: "btn btn-xs",
+          text: "↓",
+          title: "Move beat down",
+          disabled: idx === beats.length - 1,
+          onclick: () => {
+            const [moved] = liveSim.beats.splice(idx, 1);
+            liveSim.beats.splice(idx + 1, 0, moved);
+            renderLiveBeatsUI();
+          },
+        });
+        const delBtn = h("button", {
+          type: "button",
+          class: "btn btn-xs danger-btn",
+          text: "×",
+          "aria-label": `Remove live beat ${idx + 1}`,
+          onclick: () => {
+            liveSim.beats.splice(idx, 1);
+            renderLiveBeatsUI();
+          },
+        });
+        return h("div", { class: `turn-card live-beat-card ${beat.speaker === "host_b" ? "is-b" : "is-a"}` },
+          h("div", { class: "row-between wrap-gap" },
+            h("div", { class: "row-gap-sm" },
+              h("span", { class: "beat-num mono", text: String(idx + 1) }),
+              sel,
+            ),
+            h("div", { class: "row-gap-sm" }, upBtn, downBtn, delBtn),
+          ),
+          cueInput,
+          textInput,
+        );
+      }));
     }
 
     function applyScenarioToConsole(sc) {
@@ -87,6 +226,7 @@ window.H3PodcastLive = (() => {
       $("live-persona-a").value = sc.persona_a || "";
       $("live-persona-b").value = sc.persona_b || "";
       $("live-twist").value = sc.twist || "";
+      liveSim.beats = normalizeBeatsList(sc.beats);
       const liveLangSel = $("live-language");
       if (liveLangSel) {
         if (!liveLangSel.options.length) {
@@ -95,6 +235,7 @@ window.H3PodcastLive = (() => {
         liveLangSel.value = sc.language || "";
       }
       liveSim.firstSpeaker = sc.first_speaker || "host_a";
+      liveSim.firstSpeakerExplicit = false;
       const cfg = Number(sc.guidance_scale || 1.7);
       $("live-cfg").value = String(cfg);
       $("live-cfg-val").textContent = cfg.toFixed(2);
@@ -501,6 +642,8 @@ window.H3PodcastLive = (() => {
         liveLangSel.value = (state.project.language && state.project.language !== "auto") ? state.project.language : "";
       }
       liveSim.firstSpeaker = sc?.first_speaker || "host_a";
+      liveSim.firstSpeakerExplicit = false;
+      liveSim.beats = normalizeBeatsList(sc?.display_script || []);
     }
 
     function render() {
@@ -524,6 +667,7 @@ window.H3PodcastLive = (() => {
         b.textContent = `${isA ? nameA : nameB} leads`;
         b.setAttribute("aria-pressed", String(b.dataset.first === liveSim.firstSpeaker));
       });
+      renderLiveBeatsUI();
       renderScenariosUI();
       updateButtons();
     }
@@ -565,6 +709,7 @@ window.H3PodcastLive = (() => {
       stopMixer(true);
       teardownMp3Player();
       liveSim.nextTime = 0;
+      liveSim.firstSpeakerExplicit = false;
       liveSim.lastBubbleSpeaker = "";
       liveSim.lastSpeakerEl = { a: null, b: null };
       liveSim.transport = supportsMp3Mse() ? "ws_mp3" : "http_mp3";
@@ -645,10 +790,19 @@ window.H3PodcastLive = (() => {
           if (msg.text_b) appendTranscript("host_b", msg.text_b);
         } else if (msg.type === "pivoting") {
           const langTag = msg.language ? `[${String(msg.language).toUpperCase()}] ` : "";
-          appendMarker(`⚡ Pivoting live ${langTag}→ ${msg.twist || msg.topic || "updated direction"}…`);
+          const changeTags = Array.isArray(msg.changes) && msg.changes.length
+            ? ` (${msg.changes.map((c) => c.replace("persona_a", "persona A").replace("persona_b", "persona B")).join(", ")})`
+            : "";
+          const beatTag = msg.beat_count ? ` · ${msg.beat_count} ${msg.beat_count === 1 ? "beat" : "beats"}` : "";
+          appendMarker(`⚡ Continuing & pivoting ${langTag}${changeTags}${beatTag} → ${msg.twist || msg.topic || "updated direction"}…`);
         } else if (msg.type === "pivoted") {
           const langTag = msg.language ? ` [${String(msg.language).toUpperCase()}]` : "";
-          appendMarker(`✓ Live pivot active${langTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+          const beatTag = msg.beat_count ? ` · ${msg.beat_count} guided ${msg.beat_count === 1 ? "beat" : "beats"}` : "";
+          if (msg.first_speaker === "host_a" || msg.first_speaker === "host_b") {
+            liveSim.firstSpeaker = msg.first_speaker;
+            render();
+          }
+          appendMarker(`✓ Live pivot active${langTag}${beatTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
         } else if (msg.type === "rollover") {
           appendMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
         } else if (msg.type === "anti_loop") {
@@ -809,8 +963,38 @@ window.H3PodcastLive = (() => {
       document.querySelectorAll("#live-first-seg button").forEach((b) => {
         b.addEventListener("click", () => {
           liveSim.firstSpeaker = b.dataset.first;
+          if (liveSim.active) liveSim.firstSpeakerExplicit = true;
           render();
         });
+      });
+
+      $("btn-live-beat-add")?.addEventListener("click", () => {
+        if ((liveSim.beats || []).length >= 16) {
+          toast("Maximum 16 live guided beats.", true);
+          return;
+        }
+        const prev = liveSim.beats[liveSim.beats.length - 1];
+        const nextSpeaker = prev ? (prev.speaker === "host_a" ? "host_b" : "host_a") : liveSim.firstSpeaker;
+        liveSim.beats.push({ speaker: nextSpeaker, cue: "", text: "" });
+        renderLiveBeatsUI();
+      });
+
+      $("btn-live-beats-import")?.addEventListener("click", () => {
+        const sc = getActiveScene();
+        const imported = normalizeBeatsList(sc?.display_script || []);
+        if (!imported.length) {
+          toast("Current Step 1 chapter has no beats to import.", true);
+          return;
+        }
+        liveSim.beats = imported;
+        renderLiveBeatsUI();
+        toast(`Loaded ${imported.length} guided beats from ${sc.title || sc.scene_id}.`);
+      });
+
+      $("btn-live-beats-clear")?.addEventListener("click", () => {
+        liveSim.beats = [];
+        renderLiveBeatsUI();
+        toast("Cleared live guided beats.");
       });
 
       $("live-cfg").addEventListener("input", (e) => {

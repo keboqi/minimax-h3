@@ -3233,5 +3233,198 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(sc1_final["aligned_stems_sig"], tl3[sid1]["stems_sig"])
 
 
+    def test_live_pivot_pause_continuity_beats_persona_and_background(self) -> None:
+        import base64
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        wav_bytes = _tone_wav_bytes(4.0, rate=24000)
+        for role, name in (("host_a", "Alex"), ("host_b", "Maya")):
+            up = self.client.post(
+                "/podcast/api/project/speakers/upload",
+                data={"id": pid, "role": role, "name": name, "group": "Podcast"},
+                files={"file": (f"{name.lower()}.wav", wav_bytes, "audio/wav")},
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+        proj = self.client.get(f"/podcast/api/project?id={pid}").json()["project"]
+
+        ts = np.arange(schema.FRAME_SAMPLES, dtype=np.float32) / 24000.0
+        voiced_b64 = base64.b64encode(((0.22 * np.sin(2.0 * np.pi * 440.0 * ts)) * 32767.0).astype("<i2").tobytes()).decode("ascii")
+        silent_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
+
+        # 1) "On Next Pause" pivot must wait for a genuine pause (NOT chop mid-sentence),
+        #    build a mid-conversation segue anchored to the last spoken line, hand the mic to
+        #    the responding host / Beat #1 speaker, and propagate beats + persona + background!
+        opened_sessions: list[dict] = []
+
+        class _PauseAwareWS:
+            def __init__(self, idx: int) -> None:
+                self.is_a = (idx % 2 == 0)
+                self.q: list[dict] = []
+                self.step = 0
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    opened_sessions.append(msg["session"])
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.step += 1
+                    # Host A speaks continuously ticks 1..4 finishing a sentence on tick 4, then pauses on tick 5.
+                    if self.is_a and self.step == 1:
+                        self.q.append({"type": "response.output_audio_transcript.delta", "delta": "Honestly debugging at 3 AM "})
+                        self.q.append({"type": "response.output_audio.delta", "delta": voiced_b64})
+                    elif self.is_a and self.step in (2, 3):
+                        self.q.append({"type": "response.output_audio_transcript.delta", "delta": "teaches architecture "})
+                        self.q.append({"type": "response.output_audio.delta", "delta": voiced_b64})
+                    elif self.is_a and self.step == 4:
+                        self.q.append({"type": "response.output_audio_transcript.delta", "delta": "better than any textbook."})
+                        self.q.append({"type": "response.output_audio.delta", "delta": voiced_b64})
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": silent_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        counter = {"n": 0}
+
+        def _open_ws(*_a, **_k):
+            idx = counter["n"]
+            counter["n"] += 1
+            return _PauseAwareWS(idx)
+
+        events: list[dict] = []
+        pivoted_requested = {"done": False}
+        runner = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(
+                topic="Will AI replace software engineers?",
+                background="Initial background on coding agents.",
+                persona_a="Bold optimist founder.",
+                persona_b="Skeptical principal engineer.",
+                language="en",
+                first_speaker="host_a",
+            ),
+            on_event=events.append,
+            audio_mode="pcm16",
+            anti_loop=False,
+        )
+
+        orig_on_event = runner.on_event
+
+        def _hook_event(ev: dict) -> None:
+            orig_on_event(ev)
+            if ev.get("type") == "frame" and ev.get("tick") == 1 and not pivoted_requested["done"]:
+                pivoted_requested["done"] = True
+                # Queue a non-immediate "On Next Pause" pivot while Host A is still mid-sentence!
+                runner.request_pivot(
+                    {
+                        "topic": "Junior developer mentorship in the AI era",
+                        "background": "New 2026 survey: entry-level hiring fell 25% while senior demand surged.",
+                        "persona_a": "Reflective founder who suddenly cares deeply about mentoring juniors.",
+                        "persona_b": "Warm, empathetic staff engineer sharing practical mentorship stories.",
+                        "first_speaker": "host_a",
+                        "first_speaker_explicit": False,
+                        "beats": [
+                            {
+                                "speaker": "host_b",
+                                "cue": "empathetic segue",
+                                "text": "Wait, if AI writes all the boilerplate, how do junior devs get those 3 AM lessons?",
+                            },
+                            {
+                                "speaker": "host_a",
+                                "cue": "concrete proposal",
+                                "text": "Pair juniors on reviewing AI-generated architectures instead of syntax.",
+                            },
+                        ],
+                    },
+                    immediate=False,
+                )
+
+        runner.on_event = _hook_event
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_ws):
+            runner.run(pace_realtime=False, max_ticks=9, pivot_max_wait_ticks=20)
+
+        pivoting_ev = next((e for e in events if e.get("type") == "pivoting"), None)
+        pivoted_ev = next((e for e in events if e.get("type") == "pivoted"), None)
+        self.assertIsNotNone(pivoting_ev)
+        self.assertIsNotNone(pivoted_ev)
+        # Must NOT have chopped Host A at tick 2 or 3 — should wait until the sentence boundary pause on tick 4->5!
+        self.assertGreaterEqual(pivoted_ev["tick"], 5)
+        self.assertEqual(pivoted_ev["first_speaker"], "host_b")
+        self.assertEqual(pivoted_ev["beat_count"], 2)
+        for key in ("topic", "background", "persona_a", "persona_b", "beats"):
+            self.assertIn(key, pivoted_ev["changes"])
+
+        self.assertEqual(len(opened_sessions), 4)
+        pivot_a, pivot_b = opened_sessions[2], opened_sessions[3]
+        # Beat #1 belongs to host_b -> host_b leads the pivot while host_a pauses and reacts!
+        self.assertFalse(pivot_a["extra_body"]["speak_first"])
+        self.assertTrue(pivot_b["extra_body"]["speak_first"])
+        # Both prompts anchor directly to the finished sentence, build a segue, and forbid restarting.
+        for sess in (pivot_a, pivot_b):
+            inst = sess["instructions"]
+            self.assertIn("MID-CONVERSATION CONTINUATION", inst)
+            self.assertIn("better than any textbook.", inst)
+            self.assertIn("Will AI replace software engineers?", inst)
+            self.assertIn("Junior developer mentorship in the AI era", inst)
+            self.assertIn("Newly updated live background & facts", inst)
+            self.assertIn("entry-level hiring fell 25%", inst)
+            self.assertNotIn("FINAL BEAT · WRAP UP", inst)
+        # Host B gets [YOU · empathetic segue] for Beat 1 and YOUR IMMEDIATE NEXT LINE; Host A gets updated persona A!
+        self.assertIn("[YOU · empathetic segue]", pivot_b["instructions"])
+        self.assertIn("[Alex · concrete proposal]", pivot_b["instructions"])
+        self.assertIn("YOUR IMMEDIATE NEXT LINE", pivot_b["instructions"])
+        self.assertIn("Warm, empathetic staff engineer", pivot_b["instructions"])
+        self.assertIn("[Maya · empathetic segue]", pivot_a["instructions"])
+        self.assertIn("[YOU · concrete proposal]", pivot_a["instructions"])
+        self.assertIn("YOUR IMMEDIATE NEXT TURN", pivot_a["instructions"])
+        self.assertIn("Reflective founder who suddenly cares deeply", pivot_a["instructions"])
+
+        # 2) Cross-script persona update (English persona edit during a Chinese live show) must NOT be dropped!
+        runner._active_lang = "zh"
+        zh_prev = live.LiveDirection(topic="AI 编程", language="zh", persona_a="温和主持人", persona_b="冷静工程师")
+        zh_next = live.LiveDirection(
+            topic="AI 编程",
+            language="zh",
+            persona_a="Suddenly sarcastic and skeptical about hype",
+            persona_b="冷静工程师",
+            first_speaker="host_a",
+        )
+        zh_card_a, _zh_card_b, zh_lang = runner._compile_pair_cards(
+            zh_next,
+            include_recent=True,
+            prev_direction=zh_prev,
+        )
+        self.assertEqual(zh_lang, "zh")
+        self.assertIn("Suddenly sarcastic and skeptical about hype", zh_card_a["instructions"])
+
+        # 3) LiveScenarioStore persists guided beats cleanly via REST API!
+        sc_res = self.client.post(
+            "/podcast/api/live/scenarios",
+            json={
+                "name": "Guided Live Beats Scenario",
+                "language": "en",
+                "topic": "Live AI Show",
+                "background": "Testing guided live beats persistence.",
+                "persona_a": "Curious host",
+                "persona_b": "Witty analyst",
+                "beats": [
+                    {"speaker": "host_a", "cue": "hook", "text": "Open with the live benchmark twist."},
+                    {"speaker": "host_b", "cue": "counter", "text": "Challenge the benchmark methodology."},
+                ],
+            },
+        )
+        self.assertEqual(sc_res.status_code, 200, sc_res.text)
+        saved_scn = sc_res.json()["scenario"]
+        self.assertEqual(len(saved_scn["beats"]), 2)
+        self.assertEqual(saved_scn["beats"][0]["cue"], "hook")
+        self.assertEqual(saved_scn["beats"][1]["speaker"], "host_b")
+
+
 if __name__ == "__main__":
     unittest.main()

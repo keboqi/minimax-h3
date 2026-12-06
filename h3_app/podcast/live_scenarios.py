@@ -117,6 +117,25 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
 )
 
 
+def _normalize_scenario_beats(raw: Any) -> list[dict[str, str]]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        spk_raw = str(item.get("speaker") or "host_a").strip().lower()
+        spk = "host_b" if spk_raw in {"host_b", "b", "speaker_b"} else "host_a"
+        cue = " ".join(str(item.get("cue") or item.get("intent") or "").split()).strip()[:160]
+        text = " ".join(str(item.get("text") or "").split()).strip()[:500]
+        if not text and not cue:
+            continue
+        out.append({"speaker": spk, "cue": cue, "text": text or cue})
+        if len(out) >= 16:
+            break
+    return out
+
+
 def normalize_live_scenario(raw: dict[str, Any], *, fallback_id: str | None = None) -> dict[str, Any]:
     raw_id = str(raw.get("scenario_id") or fallback_id or f"scn_{uuid.uuid4().hex[:8]}").strip()
     scenario_id = raw_id if _SCENARIO_ID_RE.match(raw_id) else f"scn_{uuid.uuid4().hex[:8]}"
@@ -141,6 +160,7 @@ def normalize_live_scenario(raw: dict[str, Any], *, fallback_id: str | None = No
         "persona_a": str(raw.get("persona_a") or "").strip()[:1500],
         "persona_b": str(raw.get("persona_b") or "").strip()[:1500],
         "twist": str(raw.get("twist") or "").strip()[:500],
+        "beats": _normalize_scenario_beats(raw.get("beats")),
         "first_speaker": first,
         "guidance_scale": cfg,
         "builtin": bool(raw.get("builtin", False)),

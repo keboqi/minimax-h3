@@ -1260,6 +1260,22 @@
                   </label>
                 </div>
 
+                <!-- Priority 4: Guided Speaker Beats (Live Cue Sheet) -->
+                <div class="live-beats-box stack-xs">
+                  <div class="row-between wrap-gap">
+                    <div class="row-gap-sm">
+                      <span class="label">Guided Speaker Beats</span>
+                      <span class="chip mono" id="live-beats-count">0 beats</span>
+                    </div>
+                    <div class="row-gap-sm">
+                      <button type="button" class="btn btn-xs" id="btn-live-beat-add">+ Add Beat</button>
+                      <button type="button" class="btn btn-xs" id="btn-live-beats-import" title="Load ordered beats from the active Step 1 chapter">From Chapter</button>
+                      <button type="button" class="btn btn-xs" id="btn-live-beats-clear" hidden>Clear</button>
+                    </div>
+                  </div>
+                  <div id="live-beats-list" class="live-beats-list"></div>
+                </div>
+
                 <div class="row-between wrap-gap live-controls-bar">
                   <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
                     <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
@@ -1277,7 +1293,7 @@
                 <div class="row-gap">
                   <button type="button" class="btn btn-primary btn-block" id="btn-live-pivot" disabled>Apply Live Pivot (On Next Pause)</button>
                 </div>
-                <p class="small muted">While live, edit any field above and click <strong>Apply Live Pivot</strong> — both sessions hot-swap seamlessly with their recent 3.5 s vocal tail + conversation memory and react in real time.</p>
+                <p class="small muted">While live, update topic, background, host personas, twist, or guided beats above and click <strong>Apply Live Pivot</strong> — hosts finish their current thought, transition smoothly without restarting, and react right on cue.</p>
               </div>
             </aside>
           </div>

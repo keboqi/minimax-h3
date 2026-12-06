@@ -754,6 +754,15 @@ textarea { resize: vertical; line-height: 1.5; }
 .twist-eyebrow { color: var(--accent-text); }
 .twist-box input { background: var(--surface); }
 .twist-pill { border-radius: 999px; }
+.live-beats-box {
+  padding: 10px 11px; border-radius: 11px; background: var(--raised); border: 1px solid var(--line-soft);
+}
+.live-beats-list {
+  display: flex; flex-direction: column; gap: 7px; max-height: 240px; overflow-y: auto; padding-right: 2px;
+}
+.live-beats-empty { margin: 2px 0 0; }
+.live-beat-card { padding: 8px 9px; gap: 6px; }
+.live-beat-card textarea { font-size: 12.5px; }
 .live-controls-bar { padding-top: 8px; border-top: 1px solid var(--line-soft); }
 
 .live-scenario-list {
