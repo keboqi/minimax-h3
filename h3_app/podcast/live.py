@@ -1,0 +1,785 @@
+"""Real-time two-speaker Haru Conversation Simulator with live runtime persona/topic hot-pivoting."""
+
+from __future__ import annotations
+
+import base64
+from collections import deque
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+import numpy as np
+
+from h3_app.audio import pcm
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+
+from . import haru_serving
+from .schema import (
+    ANCHOR_SECONDS,
+    DEFAULT_GUIDANCE_SCALE,
+    FADE_MS,
+    FRAME_SAMPLES,
+    GUIDANCE_RANGE,
+    PREV_TAIL_SECONDS,
+    PodcastStore,
+    SAMPLE_RATE_NATIVE,
+    normalize_scene,
+    resolve_project_file,
+)
+from .speakers import (
+    compile_render_card,
+    detect_language_code,
+    resolve_preset_audio,
+)
+
+LIVE_CROSSFADE_MS = 30
+LIVE_MAX_DURATION_S = 1800  # 30-minute safety cap per continuous live session
+LIVE_RING_FRAMES = 45  # ~6.0 s rolling audio ring for hot-pivot vocal continuity
+LIVE_TRANSCRIPT_HISTORY = 12  # recent utterance fragments injected on hot-pivot
+LIVE_FRAME_PERIOD_S = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)  # 0.13333 s (7.5 Hz)
+LIVE_MP3_BITRATE_KBPS = 96
+
+
+def _float_to_pcm16_b64(frame: np.ndarray) -> str:
+    clipped = np.clip(np.asarray(frame, dtype=np.float32).reshape(-1), -1.0, 1.0)
+    raw = (clipped * 32767.0).astype("<i2").tobytes()
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _equal_power_pan(pan: float) -> tuple[float, float]:
+    """Return `(left_gain, right_gain)` for a pan position in `[-1.0, 1.0]`."""
+    clamped = max(-1.0, min(1.0, float(pan)))
+    theta = (clamped + 1.0) * (math.pi / 4.0)
+    return math.cos(theta), math.sin(theta)
+
+
+class LiveMp3Encoder:
+    """Persistent low-latency FFmpeg (`libmp3lame`) pipe encoding stereo 24 kHz PCM16 into continuous MP3 frames."""
+
+    def __init__(
+        self,
+        *,
+        sample_rate: int = SAMPLE_RATE_NATIVE,
+        bitrate_kbps: int = LIVE_MP3_BITRATE_KBPS,
+        on_chunk: Callable[[bytes], None],
+    ) -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise FileNotFoundError("ffmpeg executable not found on PATH.")
+        self.sample_rate = int(sample_rate)
+        self.bitrate_kbps = max(48, min(192, int(bitrate_kbps)))
+        self._on_chunk = on_chunk
+        self._closed = False
+        self._lock = threading.Lock()
+        self._proc = subprocess.Popen(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-fflags",
+                "+nobuffer",
+                "-f",
+                "s16le",
+                "-ar",
+                str(self.sample_rate),
+                "-ac",
+                "2",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{self.bitrate_kbps}k",
+                "-reservoir",
+                "0",
+                "-write_xing",
+                "0",
+                "-id3v2_version",
+                "0",
+                "-flush_packets",
+                "1",
+                "-avioflags",
+                "direct",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        self._reader = threading.Thread(target=self._read_loop, name="podcast-live-mp3", daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        stdout = self._proc.stdout
+        if stdout is None:
+            return
+        try:
+            while True:
+                data = stdout.read(2048)
+                if not data:
+                    break
+                self._on_chunk(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                stdout.close()
+            except Exception:
+                pass
+
+    def write_stereo_float(self, left: np.ndarray, right: np.ndarray) -> None:
+        with self._lock:
+            if self._closed or self._proc.stdin is None:
+                return
+            l_arr = np.asarray(left, dtype=np.float32).reshape(-1)
+            r_arr = np.asarray(right, dtype=np.float32).reshape(-1)
+            n = max(len(l_arr), len(r_arr))
+            if n == 0:
+                return
+            if len(l_arr) < n:
+                l_arr = np.pad(l_arr, (0, n - len(l_arr)))
+            if len(r_arr) < n:
+                r_arr = np.pad(r_arr, (0, n - len(r_arr)))
+            stereo = np.empty((n, 2), dtype=np.float32)
+            stereo[:, 0] = np.clip(l_arr, -1.0, 1.0)
+            stereo[:, 1] = np.clip(r_arr, -1.0, 1.0)
+            pcm16 = (stereo * 32767.0).astype("<i2").tobytes()
+            try:
+                self._proc.stdin.write(pcm16)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                self._closed = True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            stdin = self._proc.stdin
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+        try:
+            self._proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait(timeout=1.0)
+        self._reader.join(timeout=2.0)
+
+
+def _build_live_ref_b64(
+    preset_wav: Path,
+    tail_frames: list[np.ndarray],
+    *,
+    anchor_seconds: float = ANCHOR_SECONDS,
+    tail_seconds: float = PREV_TAIL_SECONDS,
+) -> str:
+    """Build `[<=20 s Shared Preset Anchor] + [<=3.5 s live voiced tail]` as base64 PCM16 WAV for seamless hot-pivots."""
+    raw_anchor, sr = pcm.decode_wav(preset_wav.read_bytes(), keep_channels=False)
+    if sr != SAMPLE_RATE_NATIVE:
+        raw_anchor = pcm.resample_audio(raw_anchor, sr, SAMPLE_RATE_NATIVE)
+    anchor = np.asarray(raw_anchor, dtype=np.float32).reshape(-1)
+    max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
+    if len(anchor) > max_anchor:
+        anchor = anchor[:max_anchor]
+
+    parts = [anchor]
+    if tail_frames:
+        recent = np.concatenate(tail_frames)
+        # Only splice recent audio if it carries clear speech so silence never degrades voice conditioning.
+        if len(recent) >= SAMPLE_RATE_NATIVE and float(np.sqrt(np.mean(recent ** 2))) >= haru_serving.PAD_RMS_THRESHOLD:
+            tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
+            tail = recent[-tail_len:] if len(recent) > tail_len else recent
+            gap = np.zeros(int(0.02 * SAMPLE_RATE_NATIVE), dtype=np.float32)
+            parts.extend([gap, tail])
+
+    chained = np.concatenate(parts) if len(parts) > 1 else parts[0]
+    with tempfile.TemporaryDirectory(prefix="podcast-live-ref-") as tmp:
+        out_wav = pcm.write_wav(chained, SAMPLE_RATE_NATIVE, Path(tmp) / "ref.wav")
+        return base64.b64encode(out_wav.read_bytes()).decode("ascii")
+
+
+@dataclass
+class LiveDirection:
+    topic: str = ""
+    background: str = ""
+    persona_a: str = ""
+    persona_b: str = ""
+    twist: str = ""
+    first_speaker: str = "host_a"  # "host_a" | "host_b"
+    guidance_scale: float = DEFAULT_GUIDANCE_SCALE
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], fallback: "LiveDirection | None" = None) -> "LiveDirection":
+        base = fallback or cls()
+        first = str(data.get("first_speaker") or base.first_speaker).strip().lower()
+        if first not in {"host_a", "host_b"}:
+            first = base.first_speaker
+        raw_cfg = data.get("guidance_scale")
+        cfg = float(raw_cfg) if raw_cfg is not None else base.guidance_scale
+        cfg = max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], cfg))
+        return cls(
+            topic=str(data.get("topic") if "topic" in data else base.topic).strip(),
+            background=str(data.get("background") if "background" in data else base.background).strip(),
+            persona_a=str(data.get("persona_a") if "persona_a" in data else base.persona_a).strip(),
+            persona_b=str(data.get("persona_b") if "persona_b" in data else base.persona_b).strip(),
+            twist=str(data.get("twist") if "twist" in data else "").strip(),
+            first_speaker=first,
+            guidance_scale=round(cfg, 2),
+        )
+
+
+@dataclass
+class LiveTakeRecord:
+    project_id: str
+    title: str
+    direction: LiveDirection
+    frames_a: list[np.ndarray] = field(default_factory=list)
+    frames_b: list[np.ndarray] = field(default_factory=list)
+    transcript_log: list[dict[str, Any]] = field(default_factory=list)
+    pivots: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def duration_seconds(self) -> float:
+        return len(self.frames_a) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+
+
+class LiveSimulatorRunner:
+    """Runs two cross-wired `haru_vllm` sessions in real time with seamless runtime hot-pivoting."""
+
+    def __init__(
+        self,
+        project: dict[str, Any],
+        runtime: RuntimeConfig,
+        initial: LiveDirection,
+        *,
+        on_event: Callable[[dict[str, Any]], None],
+        on_audio_chunk: Callable[[bytes], None] | None = None,
+        audio_mode: str = "mp3",
+        bitrate_kbps: int = LIVE_MP3_BITRATE_KBPS,
+        vol_a: float = 1.0,
+        vol_b: float = 1.0,
+        mute_a: bool = False,
+        mute_b: bool = False,
+    ) -> None:
+        self.project = project
+        self.runtime = runtime
+        self.direction = initial
+        self.on_event = on_event
+        self.on_audio_chunk = on_audio_chunk
+        self.session_id = uuid.uuid4().hex[:12]
+        self.requested_audio_mode = "pcm16" if str(audio_mode).lower() == "pcm16" else "mp3"
+        self.bitrate_kbps = max(48, min(192, int(bitrate_kbps)))
+
+        self.config = haru_serving.HaruServerConfig.from_project(project)
+        self.host_a_cfg = dict(project["speakers"]["host_a"])
+        self.host_b_cfg = dict(project["speakers"]["host_b"])
+        self.preset_a_path = resolve_preset_audio(self.host_a_cfg.get("preset_id") or "", runtime)
+        self.preset_b_path = resolve_preset_audio(self.host_b_cfg.get("preset_id") or "", runtime)
+
+        self.pan_a = float(self.host_a_cfg.get("pan", -0.2))
+        self.pan_b = float(self.host_b_cfg.get("pan", 0.2))
+        self._mix_lock = threading.Lock()
+        self.vol_a = max(0.0, min(2.0, float(vol_a)))
+        self.vol_b = max(0.0, min(2.0, float(vol_b)))
+        self.mute_a = bool(mute_a)
+        self.mute_b = bool(mute_b)
+
+        self._sub_lock = threading.Lock()
+        self._mp3_subs: set[queue.Queue[bytes | None]] = set()
+        self._mp3_eof = False
+
+        self.stop_event = threading.Event()
+        self.pivot_queue: queue.Queue[tuple[LiveDirection, bool]] = queue.Queue()
+        self.ring_a: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
+        self.ring_b: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
+        self.recent_utterances: deque[tuple[str, str]] = deque(maxlen=LIVE_TRANSCRIPT_HISTORY)
+        self._buf_a = ""
+        self._buf_b = ""
+
+        self.record = LiveTakeRecord(
+            project_id=project["project_id"],
+            title=initial.topic or project.get("title") or "Live Conversation",
+            direction=initial,
+        )
+        self._lock = threading.Lock()
+        self._ws_a = None
+        self._ws_b = None
+
+    def update_mix(
+        self,
+        *,
+        vol_a: float | None = None,
+        vol_b: float | None = None,
+        mute_a: bool | None = None,
+        mute_b: bool | None = None,
+    ) -> None:
+        with self._mix_lock:
+            if vol_a is not None:
+                self.vol_a = max(0.0, min(2.0, float(vol_a)))
+            if vol_b is not None:
+                self.vol_b = max(0.0, min(2.0, float(vol_b)))
+            if mute_a is not None:
+                self.mute_a = bool(mute_a)
+            if mute_b is not None:
+                self.mute_b = bool(mute_b)
+
+    def _mix_stereo(self, out_a: np.ndarray, out_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        with self._mix_lock:
+            ga = 0.0 if self.mute_a else self.vol_a
+            gb = 0.0 if self.mute_b else self.vol_b
+        la, ra = _equal_power_pan(self.pan_a)
+        lb, rb = _equal_power_pan(self.pan_b)
+        n = max(len(out_a), len(out_b))
+        a = out_a if len(out_a) == n else np.pad(out_a, (0, n - len(out_a)))
+        b = out_b if len(out_b) == n else np.pad(out_b, (0, n - len(out_b)))
+        left = np.clip(a * (ga * la) + b * (gb * lb), -1.0, 1.0)
+        right = np.clip(a * (ga * ra) + b * (gb * rb), -1.0, 1.0)
+        return left, right
+
+    def subscribe_mp3(self) -> queue.Queue[bytes | None]:
+        q: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        with self._sub_lock:
+            if self._mp3_eof:
+                q.put_nowait(None)
+            else:
+                self._mp3_subs.add(q)
+        return q
+
+    def unsubscribe_mp3(self, q: queue.Queue[bytes | None]) -> None:
+        with self._sub_lock:
+            self._mp3_subs.discard(q)
+
+    def _broadcast_mp3(self, chunk: bytes | None) -> None:
+        if chunk is not None and self.on_audio_chunk is not None:
+            try:
+                self.on_audio_chunk(chunk)
+            except Exception:
+                pass
+        with self._sub_lock:
+            if chunk is None:
+                self._mp3_eof = True
+            subs = list(self._mp3_subs)
+        for q in subs:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                q.put_nowait(chunk)
+            except queue.Full:
+                pass
+
+    def request_pivot(self, patch: dict[str, Any], *, immediate: bool = False) -> None:
+        with self._lock:
+            next_dir = LiveDirection.from_dict(patch, fallback=self.direction)
+        self.pivot_queue.put((next_dir, bool(immediate)))
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def _flush_utterances(self) -> None:
+        name_a = self.host_a_cfg.get("name") or "Alex"
+        name_b = self.host_b_cfg.get("name") or "Maya"
+        if self._buf_a.strip():
+            self.recent_utterances.append((name_a, self._buf_a.strip()[-200:]))
+            self._buf_a = ""
+        if self._buf_b.strip():
+            self.recent_utterances.append((name_b, self._buf_b.strip()[-200:]))
+            self._buf_b = ""
+
+    def _recent_context_block(self, lang: str) -> str:
+        self._flush_utterances()
+        if not self.recent_utterances:
+            return ""
+        lines = [f"{who}: {txt}" for who, txt in list(self.recent_utterances)[-6:]]
+        joined = " / ".join(lines)
+        if lang == "zh":
+            return f"刚才你们刚刚聊到：{joined}。请顺着刚才的话题自然衔接并回应最新变化。"
+        return f"Just moments ago in this conversation: {joined}. React naturally from where you just left off."
+
+    def _compile_pair_cards(self, direction: LiveDirection, *, include_recent: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        probe = f"{direction.topic}\n{direction.background}\n{direction.twist}\n{direction.persona_a}\n{direction.persona_b}"
+        lang = detect_language_code(probe)
+
+        cfg_a = {**self.host_a_cfg}
+        cfg_b = {**self.host_b_cfg}
+        if direction.persona_a:
+            cfg_a["speaking_style"] = direction.persona_a
+        if direction.persona_b:
+            cfg_b["speaking_style"] = direction.persona_b
+
+        name_a = cfg_a.get("name") or "Alex"
+        name_b = cfg_b.get("name") or "Maya"
+
+        recent_block = self._recent_context_block(lang) if include_recent else ""
+        sit_parts: list[str] = []
+        if direction.topic:
+            sit_parts.append(f"当前主题：{direction.topic}" if lang == "zh" else f"Topic: {direction.topic}")
+        if direction.background:
+            sit_parts.append(f"背景信息：{direction.background}" if lang == "zh" else f"Background: {direction.background}")
+        if recent_block:
+            sit_parts.append(recent_block)
+        if direction.twist:
+            sit_parts.append(
+                f"刚刚发生的新变化/导演提示：{direction.twist}"
+                if lang == "zh"
+                else f"New development right now: {direction.twist}"
+            )
+        shared_situation = "\n".join(sit_parts).strip()
+
+        card_a = compile_render_card(
+            cfg_a,
+            partner_name=name_b,
+            situation=shared_situation,
+            is_first_speaker=(direction.first_speaker == "host_a"),
+            language=lang,
+        )
+        card_b = compile_render_card(
+            cfg_b,
+            partner_name=name_a,
+            situation=shared_situation,
+            is_first_speaker=(direction.first_speaker == "host_b"),
+            language=lang,
+        )
+        return card_a, card_b
+
+    def _close_pair(self) -> None:
+        for sock in (self._ws_a, self._ws_b):
+            if sock is not None:
+                try:
+                    sock.send(json.dumps({"type": "session.close"}))
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        self._ws_a = None
+        self._ws_b = None
+
+    def _open_pair(
+        self,
+        direction: LiveDirection,
+        *,
+        is_pivot: bool,
+    ) -> tuple[np.ndarray, np.ndarray, str, str]:
+        """Open (or hot-swap) two cross-wired `haru_vllm` sessions and return frame 0 audio + text."""
+        card_a, card_b = self._compile_pair_cards(direction, include_recent=is_pivot)
+        ref_a_b64 = _build_live_ref_b64(self.preset_a_path, list(self.ring_a) if is_pivot else [])
+        ref_b_b64 = _build_live_ref_b64(self.preset_b_path, list(self.ring_b) if is_pivot else [])
+
+        self._close_pair()
+        ws_a = haru_serving._open_duplex_ws(self.config, timeout=90.0)
+        try:
+            ws_b = haru_serving._open_duplex_ws(self.config, timeout=90.0)
+        except Exception:
+            ws_a.close()
+            raise
+        self._ws_a, self._ws_b = ws_a, ws_b
+
+        speak_first_a = direction.first_speaker == "host_a"
+        speak_first_b = not speak_first_a
+        ws_a.send(json.dumps(haru_serving._vllm_session_update_payload(
+            card_a, ref_a_b64, guidance_scale=direction.guidance_scale, speak_first=speak_first_a,
+        )))
+        ws_b.send(json.dumps(haru_serving._vllm_session_update_payload(
+            card_b, ref_b_b64, guidance_scale=direction.guidance_scale, speak_first=speak_first_b,
+        )))
+        haru_serving._ws_read_until(ws_a, {"session.created", "session.updated"}, label="live_host_a")
+        haru_serving._ws_read_until(ws_b, {"session.created", "session.updated"}, label="live_host_b")
+
+        audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
+        silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+        ws_a.send(haru_serving._vllm_append_payload(silence))
+        ws_b.send(haru_serving._vllm_append_payload(silence))
+        msg_a0, txt_a0 = haru_serving._ws_read_audio_tick(ws_a, audio_types, label="live_a frame 0")
+        msg_b0, txt_b0 = haru_serving._ws_read_audio_tick(ws_b, audio_types, label="live_b frame 0")
+        out_a = haru_serving._pcm16_b64_to_float(str(msg_a0.get("delta") or msg_a0.get("audio") or ""))
+        out_b = haru_serving._pcm16_b64_to_float(str(msg_b0.get("delta") or msg_b0.get("audio") or ""))
+        return out_a, out_b, txt_a0, txt_b0
+
+    @staticmethod
+    def _apply_crossfade(prev_frame: np.ndarray | None, next_frame: np.ndarray) -> np.ndarray:
+        if prev_frame is None or len(prev_frame) == 0:
+            return next_frame
+        n = min(len(prev_frame), len(next_frame), int(round(LIVE_CROSSFADE_MS * SAMPLE_RATE_NATIVE / 1000.0)))
+        if n <= 1:
+            return next_frame
+        out = next_frame.copy()
+        fade = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, n, dtype=np.float32)))
+        out[:n] = prev_frame[-n:] * (1.0 - fade) + next_frame[:n] * fade
+        return out
+
+    def run(self, *, pace_realtime: bool = True, max_ticks: int | None = None) -> LiveTakeRecord:
+        """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
+        audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
+        cap_ticks = max_ticks if max_ticks is not None else int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
+        encoder: LiveMp3Encoder | None = None
+        actual_format = "pcm16"
+        if self.requested_audio_mode == "mp3":
+            try:
+                encoder = LiveMp3Encoder(
+                    sample_rate=SAMPLE_RATE_NATIVE,
+                    bitrate_kbps=self.bitrate_kbps,
+                    on_chunk=self._broadcast_mp3,
+                )
+                actual_format = "mp3"
+            except Exception as exc:
+                print(f"[podcast:live] FFmpeg MP3 encoder unavailable, falling back to PCM16: {exc}", flush=True)
+                encoder = None
+                actual_format = "pcm16"
+
+        def _emit_frame(tick_idx: int, elapsed: float, fa: np.ndarray, fb: np.ndarray, ta: str, tb: str, ra: float, rb: float) -> None:
+            ev: dict[str, Any] = {
+                "type": "frame",
+                "tick": tick_idx,
+                "elapsed_s": elapsed,
+                "text_a": ta,
+                "text_b": tb,
+                "rms_a": round(ra, 4),
+                "rms_b": round(rb, 4),
+            }
+            if encoder is not None:
+                left, right = self._mix_stereo(fa, fb)
+                encoder.write_stereo_float(left, right)
+            else:
+                ev["audio_a"] = _float_to_pcm16_b64(fa)
+                ev["audio_b"] = _float_to_pcm16_b64(fb)
+            self.on_event(ev)
+
+        try:
+            self.on_event({"type": "status", "status": "Connecting live dual Haru sessions…"})
+            last_a, last_b, txt_a, txt_b = self._open_pair(self.direction, is_pivot=False)
+            self.on_event({
+                "type": "ready",
+                "session_id": self.session_id,
+                "host_a": self.host_a_cfg.get("name") or "Alex",
+                "host_b": self.host_b_cfg.get("name") or "Maya",
+                "sample_rate": SAMPLE_RATE_NATIVE,
+                "frame_samples": FRAME_SAMPLES,
+                "audio_format": actual_format,
+                "bitrate_kbps": self.bitrate_kbps if actual_format == "mp3" else 0,
+                "stream_url": (
+                    f"/podcast/api/live/stream.mp3?id={self.project['project_id']}&sid={self.session_id}"
+                    if actual_format == "mp3"
+                    else ""
+                ),
+            })
+
+            pending_pivot: tuple[LiveDirection, bool, int] | None = None
+            tick = 0
+            next_wall = time.monotonic()
+
+            while not self.stop_event.is_set() and tick < cap_ticks:
+                if tick > 0:
+                    assert self._ws_a is not None and self._ws_b is not None
+                    self._ws_a.send(haru_serving._vllm_append_payload(last_b))
+                    self._ws_b.send(haru_serving._vllm_append_payload(last_a))
+                    msg_a, txt_a = haru_serving._ws_read_audio_tick(self._ws_a, audio_types, label=f"live_a {tick}")
+                    msg_b, txt_b = haru_serving._ws_read_audio_tick(self._ws_b, audio_types, label=f"live_b {tick}")
+                    out_a = haru_serving._pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
+                    out_b = haru_serving._pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+                else:
+                    out_a, out_b = last_a, last_b
+
+                rms_a = float(np.sqrt(np.mean(out_a ** 2)))
+                rms_b = float(np.sqrt(np.mean(out_b ** 2)))
+                if txt_a:
+                    self._buf_a += txt_a
+                elif rms_a < haru_serving.PAD_RMS_THRESHOLD and self._buf_a.strip():
+                    self._flush_utterances()
+                if txt_b:
+                    self._buf_b += txt_b
+                elif rms_b < haru_serving.PAD_RMS_THRESHOLD and self._buf_b.strip():
+                    self._flush_utterances()
+
+                self.ring_a.append(out_a)
+                self.ring_b.append(out_b)
+                self.record.frames_a.append(out_a)
+                self.record.frames_b.append(out_b)
+                elapsed_s = round((tick + 1) * LIVE_FRAME_PERIOD_S, 2)
+                if txt_a or txt_b:
+                    self.record.transcript_log.append({
+                        "tick": tick,
+                        "elapsed_s": elapsed_s,
+                        "text_a": txt_a,
+                        "text_b": txt_b,
+                    })
+
+                _emit_frame(tick, elapsed_s, out_a, out_b, txt_a, txt_b, rms_a, rms_b)
+
+                last_a, last_b = out_a, out_b
+                tick += 1
+
+                # Drain any queued runtime direction update (keep latest if user clicked multiple times).
+                while not self.pivot_queue.empty():
+                    try:
+                        cand_dir, imm = self.pivot_queue.get_nowait()
+                        pending_pivot = (cand_dir, imm, tick)
+                    except queue.Empty:
+                        break
+
+                if pending_pivot is not None:
+                    cand_dir, imm, requested_at = pending_pivot
+                    both_quiet = (
+                        not txt_a.strip()
+                        and not txt_b.strip()
+                        and rms_a < haru_serving.PAD_RMS_THRESHOLD
+                        and rms_b < haru_serving.PAD_RMS_THRESHOLD
+                    )
+                    waited_ticks = tick - requested_at
+                    # Pivot on the next brief natural pause, or after at most ~1.3 s (10 ticks), or immediately.
+                    if imm or both_quiet or waited_ticks >= 10:
+                        pending_pivot = None
+                        with self._lock:
+                            self.direction = cand_dir
+                        self.on_event({
+                            "type": "pivoting",
+                            "elapsed_s": elapsed_s,
+                            "topic": cand_dir.topic,
+                            "twist": cand_dir.twist,
+                        })
+                        new_a, new_b, p_txt_a, p_txt_b = self._open_pair(cand_dir, is_pivot=True)
+                        new_a = self._apply_crossfade(last_a, new_a)
+                        new_b = self._apply_crossfade(last_b, new_b)
+                        pivot_meta = {
+                            "tick": tick,
+                            "elapsed_s": elapsed_s,
+                            "topic": cand_dir.topic,
+                            "background": cand_dir.background,
+                            "twist": cand_dir.twist,
+                            "first_speaker": cand_dir.first_speaker,
+                        }
+                        self.record.pivots.append(pivot_meta)
+                        self.on_event({"type": "pivoted", **pivot_meta})
+
+                        # Emit the seamless hot-swapped frame immediately.
+                        self.ring_a.append(new_a)
+                        self.ring_b.append(new_b)
+                        self.record.frames_a.append(new_a)
+                        self.record.frames_b.append(new_b)
+                        last_a, last_b = new_a, new_b
+                        _emit_frame(
+                            tick,
+                            round((tick + 1) * LIVE_FRAME_PERIOD_S, 2),
+                            new_a,
+                            new_b,
+                            p_txt_a,
+                            p_txt_b,
+                            float(np.sqrt(np.mean(new_a ** 2))),
+                            float(np.sqrt(np.mean(new_b ** 2))),
+                        )
+                        tick += 1
+                        next_wall = time.monotonic()
+                        continue
+
+                if pace_realtime:
+                    next_wall += LIVE_FRAME_PERIOD_S
+                    delay = next_wall - time.monotonic()
+                    if delay > 0:
+                        self.stop_event.wait(delay)
+                    elif delay < -1.0:
+                        next_wall = time.monotonic()
+
+            return self.record
+        finally:
+            self._close_pair()
+            if encoder is not None:
+                encoder.close()
+            self._broadcast_mp3(None)
+
+
+def save_live_take_to_project(
+    store: PodcastStore,
+    project_id: str,
+    record: LiveTakeRecord,
+    *,
+    chapter_title: str = "",
+) -> dict[str, Any]:
+    """Persist a recorded Live Simulator conversation as a new dual-stem chapter in `podcast_project.json`."""
+    if not record.frames_a or not record.frames_b:
+        raise H3Error("No live audio frames were recorded yet.")
+
+    raw_a = np.concatenate(record.frames_a)
+    raw_b = np.concatenate(record.frames_b)
+    stem_a, stem_b = haru_serving.apply_boundary_pad_and_fade(raw_a, raw_b, fade_ms=FADE_MS)
+    pdir = store.project_dir(project_id)
+
+    added_scene_id = ""
+
+    def mutate(proj: dict[str, Any]) -> None:
+        nonlocal added_scene_id
+        existing_ids = {sc["scene_id"] for sc in proj.get("scenes") or []}
+        idx = len(proj.get("scenes") or []) + 1
+        while f"sc_{idx:02d}" in existing_ids:
+            idx += 1
+        sid = f"sc_{idx:02d}"
+        added_scene_id = sid
+
+        title = " ".join(str(chapter_title or record.direction.topic or f"Live Session {idx}").split())[:120]
+        sit_parts = [p for p in (record.direction.topic, record.direction.background, record.direction.twist) if p]
+        situation = "\n".join(sit_parts) or "Live improvised podcast conversation."
+        dur_s = max(20, min(300, int(round(len(stem_a) / float(SAMPLE_RATE_NATIVE)))))
+
+        # Build concise outline summary from live transcript deltas if available.
+        a_text = "".join(item.get("text_a") or "" for item in record.transcript_log).strip()
+        b_text = "".join(item.get("text_b") or "" for item in record.transcript_log).strip()
+        outline: list[dict[str, str]] = []
+        if a_text:
+            outline.append({"speaker": "host_a", "text": a_text[:300]})
+        if b_text:
+            outline.append({"speaker": "host_b", "text": b_text[:300]})
+
+        scene = normalize_scene(
+            {
+                "scene_id": sid,
+                "order": len(proj.get("scenes") or []),
+                "title": title,
+                "target_duration_s": dur_s,
+                "duration_samples": int(len(stem_a)),
+                "first_speaker": record.direction.first_speaker,
+                "guidance_scale": record.direction.guidance_scale,
+                "display_script": outline,
+                "haru_cues": {
+                    "situation_a": situation,
+                    "situation_b": situation,
+                },
+            },
+            len(proj.get("scenes") or []),
+        )
+        pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, scene["stems"]["host_a_wav"]))
+        pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, scene["stems"]["host_b_wav"]))
+        proj.setdefault("scenes", []).append(scene)
+
+    updated = store.edit(project_id, mutate)
+    return {
+        "scene_id": added_scene_id,
+        "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 2),
+        "project": updated,
+    }

@@ -158,6 +158,11 @@
       <span class="step-num mono">5</span>
       <span class="step-meta"><strong>Mix &amp; Export</strong><span class="step-sub mono" id="step-sub-mix">3-bus · 32 kHz</span></span>
     </button>
+    <span class="step-line" aria-hidden="true"></span>
+    <button type="button" class="step step-live" data-step="live">
+      <span class="step-num live-dot-num" id="step-live-dot" aria-hidden="true">●</span>
+      <span class="step-meta"><strong>Live Studio</strong><span class="step-sub mono" id="step-sub-live">Real-time sim</span></span>
+    </button>
     <span class="topbar-spacer"></span>
     <span class="mono small muted stepper-note">vLLM-Omni (haru_vllm) · Haru 7.5 Hz · 3-Track Isolated</span>
   </nav>
@@ -170,7 +175,7 @@
         <div class="card-section">
           <div class="row-between">
             <span class="eyebrow">Episode Pacing</span>
-            <span class="chip chip-ok">10–15 s · H3-Ready</span>
+            <span class="chip chip-ok">Full-Length Chapters</span>
           </div>
           <div class="stats-3">
             <div class="stat-box"><strong class="mono" id="stat-duration">0:00</strong><span>Est. length</span></div>
@@ -731,6 +736,127 @@
               <p class="small muted">Included in the zip bundle under <span class="mono">scenes/scene_XX/</span> for external DAW editing or chapter-level remixing.</p>
             </div>
             <a id="btn-download-bundle" class="btn btn-primary btn-block" href="#" download>Download Production Bundle (.zip)</a>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </main>
+
+  <!-- ================= LIVE STUDIO: REAL-TIME CONVERSATION SIMULATOR ================= -->
+  <main class="screen" id="screen-live" hidden>
+    <div class="stack-md">
+      <div id="live-lang-warning" class="warn-banner" role="status" hidden></div>
+
+      <section class="card card-pad">
+        <div class="row-between wrap-gap">
+          <div>
+            <h2 class="section-title">Live Conversation Simulator (Real-Time Stereo + Runtime Hot-Pivot)</h2>
+            <p class="small muted">Give two personas a topic &amp; background, listen to them improvise live at 7.5 Hz, and change their topic, background, or personas mid-conversation to watch them react in real time.</p>
+          </div>
+          <div class="row-gap wrap-gap">
+            <select id="live-scenario-select" class="btn btn-small" aria-label="Live scenario preset">
+              <option value="project">Current Project Topic &amp; Personas</option>
+              <option value="ai_coders">Tech Debate: Will AI Replace Programmers?</option>
+              <option value="first_contact">Late-Night Sci-Fi: Mysterious Signal from Europa</option>
+              <option value="startup_pitch">Comedy: Absurd Startup Pitch Meeting</option>
+              <option value="zh_ai_creators">中文圆桌：AI 会取代人类创作者吗？</option>
+            </select>
+            <span class="chip mono" id="live-badge">Offline</span>
+            <span class="mono small muted" id="live-clock">0:00.00</span>
+            <button type="button" class="btn btn-primary" id="btn-live-start">● Go Live</button>
+            <button type="button" class="btn danger-btn" id="btn-live-stop" disabled>Stop</button>
+            <button type="button" class="btn" id="btn-live-save" disabled>Save Take as Chapter</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="cols-2-wide">
+        <!-- Left: Live Stereo Audio Monitor + Real-Time Transcript -->
+        <section class="card main-col">
+          <div class="card-head">
+            <strong>Live Broadcast Monitor &amp; Transcript</strong>
+            <span class="mono small muted" id="live-stream-meta">24 kHz Stereo MP3 · 96 kbps</span>
+          </div>
+          <div class="card-body stack-md scroll-y">
+            <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
+            <div class="grid-2">
+              <div class="live-host-box is-a">
+                <div class="row-between">
+                  <strong class="host-a-text" id="live-name-a">Host A</strong>
+                  <button type="button" class="btn btn-xs" id="btn-live-mute-a" aria-pressed="false">Mute</button>
+                </div>
+                <div class="meter-track"><div class="meter-fill is-a" id="live-meter-a"></div></div>
+                <label class="row-between small muted">
+                  <span>Vol (L20%)</span>
+                  <input type="range" id="live-vol-a" min="0" max="1.5" step="0.05" value="1.0">
+                </label>
+              </div>
+              <div class="live-host-box is-b">
+                <div class="row-between">
+                  <strong class="host-b-text" id="live-name-b">Host B</strong>
+                  <button type="button" class="btn btn-xs" id="btn-live-mute-b" aria-pressed="false">Mute</button>
+                </div>
+                <div class="meter-track"><div class="meter-fill is-b" id="live-meter-b"></div></div>
+                <label class="row-between small muted">
+                  <span>Vol (R20%)</span>
+                  <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
+                </label>
+              </div>
+            </div>
+
+            <div class="live-feed" id="live-transcript" aria-live="polite">
+              <p class="small muted">Bind voices for Host A &amp; Host B in Step 2, pick or write a topic &amp; background on the right, then click <strong>● Go Live</strong> to listen in real time.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right: Runtime Director Console (Edit & Hot-Pivot Live!) -->
+        <aside class="card side-wide">
+          <div class="card-head">
+            <strong>Runtime Director Console</strong>
+            <span class="mono small muted">Hot-pivot live</span>
+          </div>
+          <div class="card-body stack-sm scroll-y">
+            <label class="field">
+              <span class="label">Topic</span>
+              <input type="text" id="live-topic" placeholder="What are they discussing right now?">
+            </label>
+            <label class="field">
+              <span class="label">Shared Background Information &amp; Facts</span>
+              <textarea id="live-background" rows="4" placeholder="Facts, context, stakes, or setting both speakers know..."></textarea>
+            </label>
+            <label class="field">
+              <span class="label">Host A Persona (<span id="live-persona-label-a">Alex</span>)</span>
+              <textarea id="live-persona-a" rows="3" placeholder="Personality, attitude, speaking rhythm, biases..."></textarea>
+            </label>
+            <label class="field">
+              <span class="label">Host B Persona (<span id="live-persona-label-b">Maya</span>)</span>
+              <textarea id="live-persona-b" rows="3" placeholder="Personality, attitude, speaking rhythm, humor..."></textarea>
+            </label>
+            <label class="field">
+              <span class="label">Live Producer Twist / Reaction Cue</span>
+              <input type="text" id="live-twist" placeholder="e.g. Suddenly reveal a surprising twist or shift to a new angle...">
+            </label>
+            <div class="row-gap wrap-gap" id="live-twist-chips">
+              <button type="button" class="btn btn-xs" data-twist="Introduce a playful, sharp disagreement and challenge each other's assumptions.">Disagreement</button>
+              <button type="button" class="btn btn-xs" data-twist="Share a hilarious personal anecdote related to this topic.">Funny story</button>
+              <button type="button" class="btn btn-xs" data-twist="Breaking plot twist: reveal a shocking new piece of evidence that flips the debate.">Plot twist!</button>
+              <button type="button" class="btn btn-xs" data-twist="Start wrapping up the discussion with a memorable punchline and warm sign-off.">Wrap up</button>
+            </div>
+            <div class="row-between wrap-gap">
+              <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
+                <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
+                <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
+              </div>
+              <label class="inline-field small">
+                <span>CFG <strong class="mono" id="live-cfg-val">1.7</strong></span>
+                <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:90px">
+              </label>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-primary btn-block" id="btn-live-pivot" disabled>⚡ Apply Live Pivot (On Next Pause)</button>
+            </div>
+            <p class="small muted">While live, edit any field above and click <strong>Apply Live Pivot</strong> — both sessions hot-swap seamlessly with their recent 3.5 s vocal tail + conversation memory and react to your new direction in real time.</p>
           </div>
         </aside>
       </div>

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+import queue as std_queue
 import tempfile
+import threading
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse, Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 
 from h3_app import audio_tools
 from h3_app.audio import preset_files
@@ -19,7 +22,7 @@ from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OP
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.llm.gemini import owner_context
-from h3_app.podcast import haru_serving, planner, post
+from h3_app.podcast import haru_serving, live as podcast_live, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
@@ -81,6 +84,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     runs = Runs(busy="A Podcast job is already running for this project.")
+    live_lock = threading.RLock()
+    live_takes: dict[tuple[str, str], podcast_live.LiveTakeRecord] = {}
+    active_live: dict[str, podcast_live.LiveSimulatorRunner] = {}
+    live_sessions: dict[str, tuple[str, str, podcast_live.LiveSimulatorRunner]] = {}
 
     def _start_run(run: PageRun, work_fn: Callable[[PageRun], None]) -> PageRun:
         def _logged(active_run: PageRun) -> None:
@@ -899,3 +906,271 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         if services.interrupt and family:
             services.interrupt(family)
         return Response(status_code=204)
+
+    # --- Live Conversation Simulator (Real-Time Dual-Host Stream + Runtime Hot-Pivot) ---
+
+    @app.post(f"{API}/live/prepare", include_in_schema=False)
+    @guarded
+    def live_prepare_route(id: str, request: Request):
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj = st.load(id)
+        # Validate both speaker presets before warming up Haru.
+        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", services.runtime())
+        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", services.runtime())
+
+        cfg = haru_serving.HaruServerConfig.from_project(proj)
+        srv = haru_serving.shared_haru_server(services.runtime(), cfg)
+        if srv.healthy(timeout=1.0) and not srv.sleeping:
+            return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
+
+        run = PageRun(owner=owner, storyboard_id=id, kind="render", status="Preparing Haru for Live Simulator…")
+
+        def work(active_run: PageRun) -> None:
+            def _do(*_args):
+                srv.ensure_ready(
+                    services.free_gpu,
+                    hf_token=services.hf_token(),
+                    report=lambda m: setattr(active_run, "status", m),
+                )
+                active_run.message = "Haru server is warm and ready for Live Simulator."
+                active_run.status = "Done."
+                yield active_run.status
+
+            for msg in run_job(active_run, owner, session, "podcast_haru", [id, "live_prepare"], _do):
+                active_run.status = str(msg)
+
+        _start_run(run, work)
+        return {"ready": False, "run": run.public(id)}
+
+    @app.post(f"{API}/live/save", include_in_schema=False)
+    @guarded
+    def live_save_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        with live_lock:
+            rec = live_takes.get((owner, id))
+            if rec is None:
+                raise H3Error("No recorded live session found for this project yet. Go Live first.")
+            snapshot = podcast_live.LiveTakeRecord(
+                project_id=rec.project_id,
+                title=rec.title,
+                direction=rec.direction,
+                frames_a=list(rec.frames_a),
+                frames_b=list(rec.frames_b),
+                transcript_log=list(rec.transcript_log),
+                pivots=list(rec.pivots),
+            )
+        saved = podcast_live.save_live_take_to_project(
+            store(),
+            id,
+            snapshot,
+            chapter_title=str(body.get("title") or "").strip(),
+        )
+        return {
+            **project_payload(owner, id),
+            "projects": store().list_projects(),
+            "saved_scene_id": saved["scene_id"],
+            "status": f"Saved live recording as {saved['scene_id']} ({saved['duration_s']:.1f}s isolated dual stems).",
+        }
+
+    @app.get(f"{API}/live/stream.mp3", include_in_schema=False)
+    async def live_stream_mp3_route(id: str, sid: str, request: Request):
+        owner = owner_of(request)
+        with live_lock:
+            entry = live_sessions.get(sid)
+        if entry is None or entry[0] != owner or entry[1] != id:
+            raise HTTPException(status_code=404, detail="Live MP3 stream not found")
+        runner = entry[2]
+        sub_q = runner.subscribe_mp3()
+
+        async def _iter_mp3():
+            loop = asyncio.get_running_loop()
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        chunk = await loop.run_in_executor(None, lambda: sub_q.get(timeout=0.5))
+                    except std_queue.Empty:
+                        if runner.stop_event.is_set():
+                            break
+                        continue
+                    if chunk is None:
+                        break
+                    yield chunk
+            finally:
+                runner.unsubscribe_mp3(sub_q)
+
+        return StreamingResponse(
+            _iter_mp3(),
+            media_type="audio/mpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.websocket(f"{API}/live/ws")
+    async def live_ws_route(ws: WebSocket, id: str):
+        try:
+            owner = owner_of(ws)
+        except Exception:
+            await ws.close(code=1008, reason="Unauthorized")
+            return
+        await ws.accept()
+        loop = asyncio.get_running_loop()
+        out_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=256)
+        runner: podcast_live.LiveSimulatorRunner | None = None
+        worker_thread: threading.Thread | None = None
+
+        def _enqueue(kind: str, payload: Any) -> None:
+            def _put() -> None:
+                if out_q.full():
+                    # Never drop MP3 audio bytes or control events; only shed stale frame meter JSON if backlogged.
+                    if kind == "json" and isinstance(payload, dict) and payload.get("type") == "frame":
+                        return
+                    try:
+                        out_q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    out_q.put_nowait((kind, payload))
+                except asyncio.QueueFull:
+                    pass
+
+            loop.call_soon_threadsafe(_put)
+
+        def _push(ev: dict[str, Any] | None) -> None:
+            if ev is None:
+                _enqueue("eof", None)
+            else:
+                _enqueue("json", ev)
+
+        def _push_audio(chunk: bytes) -> None:
+            _enqueue("bytes", chunk)
+
+        try:
+            init_msg = await ws.receive_json()
+            if init_msg.get("type") != "start":
+                await ws.send_json({"type": "error", "error": "Expected initial 'start' message."})
+                await ws.close(code=1003)
+                return
+
+            st = store()
+            proj = st.load(id)
+            rt = services.runtime()
+            default_dir = podcast_live.LiveDirection(
+                topic=str(proj.get("topic_or_draft") or proj.get("title") or ""),
+                background="",
+                persona_a=str(proj["speakers"]["host_a"].get("speaking_style") or ""),
+                persona_b=str(proj["speakers"]["host_b"].get("speaking_style") or ""),
+                first_speaker="host_a",
+            )
+            direction = podcast_live.LiveDirection.from_dict(init_msg, fallback=default_dir)
+            pace_rt = bool(init_msg.get("pace_realtime", True))
+            max_ticks = int(init_msg["max_ticks"]) if init_msg.get("max_ticks") is not None else None
+            transport = str(init_msg.get("audio_transport") or "ws_mp3").strip().lower()
+            audio_mode = "pcm16" if transport == "pcm16" else "mp3"
+            bitrate_kbps = int(init_msg.get("bitrate_kbps") or podcast_live.LIVE_MP3_BITRATE_KBPS)
+
+            runner = podcast_live.LiveSimulatorRunner(
+                proj,
+                rt,
+                direction,
+                on_event=_push,
+                on_audio_chunk=_push_audio if transport == "ws_mp3" else None,
+                audio_mode=audio_mode,
+                bitrate_kbps=bitrate_kbps,
+                vol_a=float(init_msg.get("vol_a", 1.0)),
+                vol_b=float(init_msg.get("vol_b", 1.0)),
+                mute_a=bool(init_msg.get("mute_a", False)),
+                mute_b=bool(init_msg.get("mute_b", False)),
+            )
+            with live_lock:
+                # Stop any previous live runner on this server so Haru's 2 session slots stay free.
+                prev = active_live.get("current")
+                if prev is not None:
+                    prev.stop()
+                active_live["current"] = runner
+                live_sessions[runner.session_id] = (owner, id, runner)
+                live_takes[(owner, id)] = runner.record
+
+            def _run_worker() -> None:
+                try:
+                    assert runner is not None
+                    runner.run(pace_realtime=pace_rt, max_ticks=max_ticks)
+                except Exception as exc:
+                    print(f"[podcast:live] ERROR: {exc}", flush=True)
+                    _push({"type": "error", "error": str(exc)})
+                finally:
+                    _push({"type": "ended", "duration_s": round(runner.record.duration_seconds, 2) if runner else 0.0})
+                    _push(None)
+
+            worker_thread = threading.Thread(target=_run_worker, name="podcast-live-sim", daemon=True)
+            worker_thread.start()
+
+            async def _sender() -> None:
+                while True:
+                    kind, payload = await out_q.get()
+                    if kind == "eof":
+                        break
+                    if kind == "bytes":
+                        await ws.send_bytes(payload)
+                    else:
+                        await ws.send_json(payload)
+
+            async def _receiver() -> None:
+                assert runner is not None
+                while True:
+                    msg = await ws.receive_json()
+                    mtype = str(msg.get("type") or "")
+                    if mtype == "pivot":
+                        runner.request_pivot(msg, immediate=bool(msg.get("immediate", False)))
+                    elif mtype == "mix":
+                        runner.update_mix(
+                            vol_a=msg.get("vol_a"),
+                            vol_b=msg.get("vol_b"),
+                            mute_a=msg.get("mute_a"),
+                            mute_b=msg.get("mute_b"),
+                        )
+                    elif mtype == "stop":
+                        runner.stop()
+                        break
+
+            send_task = asyncio.create_task(_sender())
+            recv_task = asyncio.create_task(_receiver())
+            done, pending = await asyncio.wait({send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+            if runner is not None:
+                runner.stop()
+            for task in pending:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, WebSocketDisconnect):
+                    pass
+            for task in done:
+                exc = task.exception() if not task.cancelled() else None
+                if exc is not None and not isinstance(exc, WebSocketDisconnect):
+                    raise exc
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            print(f"[podcast:live_ws] ERROR: {exc}", flush=True)
+            try:
+                await ws.send_json({"type": "error", "error": str(exc)})
+            except Exception:
+                pass
+        finally:
+            if runner is not None:
+                runner.stop()
+                with live_lock:
+                    if active_live.get("current") is runner:
+                        active_live.pop("current", None)
+                    live_sessions.pop(runner.session_id, None)
+            if worker_thread is not None and worker_thread.is_alive():
+                worker_thread.join(timeout=5.0)
+            try:
+                await ws.close()
+            except Exception:
+                pass

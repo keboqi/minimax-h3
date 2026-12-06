@@ -20,7 +20,7 @@ from h3_app.audio.transcribe import TranscriptionResult
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_app.podcast import haru_serving, planner, post, schema, speakers
+from h3_app.podcast import haru_serving, live, planner, post, schema, speakers
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.podcast import PodcastPageServices, install_podcast_page
 
@@ -795,10 +795,14 @@ class PodcastFastApiTests(unittest.TestCase):
                 self.assertIn("A female voice:", page.input_value("#design-spk-desc"))
                 self.assertIn("Voice Design tab", page.input_value("#design-spk-text"))
 
-                # Verify all 5 pipeline screens + Step 4 SFX Copy Prompt tab render with zero JS errors.
-                for step in ("speakers", "render", "align", "mix", "script"):
+                # Verify all 6 screens (Steps 1–5 + Live Studio) + Step 4 SFX Copy Prompt tab render with zero JS errors.
+                for step in ("speakers", "render", "align", "mix", "live", "script"):
                     page.click(f".step[data-step='{step}']")
                     self.assertTrue(page.is_visible(f"#screen-{step}"))
+                page.click(".step[data-step='live']")
+                self.assertIn("MP3", page.text_content("#live-stream-meta") or "")
+                page.select_option("#live-scenario-select", "ai_coders")
+                self.assertIn("software engineers", page.input_value("#live-topic"))
                 page.click(".step[data-step='align']")
                 page.click("#tab-sfx-llm")
                 self.assertTrue(page.is_visible("#panel-sfx-llm"))
@@ -809,6 +813,198 @@ class PodcastFastApiTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3)
         self.assertEqual(errors, [])
+
+    def test_live_simulator_mp3_streaming_hot_pivot_and_save(self) -> None:
+        import base64
+        import shutil
+        import threading
+
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg is not available on PATH")
+
+        # 1) Direct LiveMp3Encoder test: produces valid MP3 frames and compresses well vs raw PCM16.
+        mp3_chunks: list[bytes] = []
+        enc = live.LiveMp3Encoder(sample_rate=24000, bitrate_kbps=96, on_chunk=mp3_chunks.append)
+        ts = np.arange(schema.FRAME_SAMPLES, dtype=np.float32) / 24000.0
+        tone_a = (0.25 * np.sin(2.0 * np.pi * 440.0 * ts)).astype(np.float32)
+        tone_b = (0.25 * np.sin(2.0 * np.pi * 660.0 * ts)).astype(np.float32)
+        raw_pcm_bytes = 0
+        for _ in range(10):
+            enc.write_stereo_float(tone_a, tone_b)
+            raw_pcm_bytes += schema.FRAME_SAMPLES * 2 * 2
+        enc.close()
+        mp3_blob = b"".join(mp3_chunks)
+        self.assertGreater(len(mp3_blob), 1000)
+        self.assertEqual(mp3_blob[0], 0xFF)
+        self.assertEqual(mp3_blob[1] & 0xE0, 0xE0)
+        self.assertLess(len(mp3_blob), raw_pcm_bytes // 5, "96 kbps MP3 should be >5x smaller than stereo PCM16")
+
+        # 2) Create project + bind presets for Host A and Host B.
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        wav_bytes = _tone_wav_bytes(4.0, rate=24000)
+        for role, name in (("host_a", "Alex"), ("host_b", "Maya")):
+            up = self.client.post(
+                "/podcast/api/project/speakers/upload",
+                data={"id": pid, "role": role, "name": name, "group": "Podcast"},
+                files={"file": (f"{name.lower()}.wav", wav_bytes, "audio/wav")},
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+
+        frame_pcm16_b64 = base64.b64encode((tone_a * 32767.0).astype("<i2").tobytes()).decode("ascii")
+        opened_cards: list[str] = []
+
+        class _FakeLiveHaruWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.queue: list[dict] = []
+                self.ticks = 0
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                t = msg.get("type")
+                if t == "session.update":
+                    opened_cards.append(str(msg.get("session", {}).get("instructions") or ""))
+                    self.queue.append({"type": "session.created"})
+                elif t == "input_audio_buffer.append":
+                    self.ticks += 1
+                    word = "Hello " if self.idx % 2 == 0 else "Indeed "
+                    self.queue.append({"type": "response.output_audio_transcript.delta", "delta": word})
+                    self.queue.append({"type": "response.output_audio.delta", "delta": frame_pcm16_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.queue.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        sock_counter = {"n": 0}
+
+        def _fake_open(_cfg, **_kwargs):
+            idx = sock_counter["n"]
+            sock_counter["n"] += 1
+            return _FakeLiveHaruWS(idx)
+
+        # 3) Full WebSocket live session with ws_mp3 binary audio, runtime mix, runtime hot-pivot, and save!
+        json_events: list[dict] = []
+        ws_mp3_bytes = bytearray()
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_fake_open):
+            with self.client.websocket_connect(f"/podcast/api/live/ws?id={pid}") as ws:
+                ws.send_json({
+                    "type": "start",
+                    "audio_transport": "ws_mp3",
+                    "topic": "AI coding agents",
+                    "background": "Two hosts debating autonomous coding tools.",
+                    "persona_a": "Bold optimist founder.",
+                    "persona_b": "Skeptical systems engineer.",
+                    "first_speaker": "host_a",
+                    "pace_realtime": False,
+                    "max_ticks": 10,
+                })
+                pivoted_sent = False
+                while True:
+                    raw_msg = ws.receive()
+                    if raw_msg["type"] == "websocket.close":
+                        break
+                    if raw_msg.get("bytes") is not None:
+                        ws_mp3_bytes.extend(raw_msg["bytes"])
+                    elif raw_msg.get("text") is not None:
+                        ev = json.loads(raw_msg["text"])
+                        json_events.append(ev)
+                        if ev.get("type") == "frame" and ev.get("tick") == 2 and not pivoted_sent:
+                            pivoted_sent = True
+                            ws.send_json({"type": "mix", "vol_a": 0.9, "vol_b": 1.1, "mute_a": False, "mute_b": False})
+                            ws.send_json({
+                                "type": "pivot",
+                                "topic": "Breaking news: AGI just passed the Turing test",
+                                "persona_a": "Suddenly cautious and stunned.",
+                                "twist": "A live news alert interrupts the show!",
+                                "immediate": True,
+                            })
+                        elif ev.get("type") == "ended":
+                            break
+
+        ready_ev = next((e for e in json_events if e.get("type") == "ready"), None)
+        self.assertIsNotNone(ready_ev)
+        self.assertEqual(ready_ev["audio_format"], "mp3")
+        self.assertEqual(ready_ev["bitrate_kbps"], 96)
+        self.assertIn("/podcast/api/live/stream.mp3?id=", ready_ev["stream_url"])
+
+        frame_events = [e for e in json_events if e.get("type") == "frame"]
+        self.assertGreaterEqual(len(frame_events), 8)
+        for fe in frame_events:
+            self.assertNotIn("audio_a", fe, "MP3 mode must not send raw PCM16 base64 blobs in JSON frames")
+            self.assertNotIn("audio_b", fe)
+
+        self.assertGreater(len(ws_mp3_bytes), 500, "Expected binary MP3 audio frames over WebSocket")
+        self.assertEqual(ws_mp3_bytes[0], 0xFF)
+        self.assertEqual(ws_mp3_bytes[1] & 0xE0, 0xE0)
+
+        self.assertTrue(any(e.get("type") == "pivoting" for e in json_events))
+        self.assertTrue(any(e.get("type") == "pivoted" for e in json_events))
+        # Two initial sessions + two hot-swapped sessions with the updated twist/persona.
+        self.assertEqual(len(opened_cards), 4)
+        self.assertIn("live news alert", opened_cards[2].lower())
+        self.assertIn("suddenly cautious", opened_cards[2].lower())
+
+        # 4) Save recorded live take as a new dual-stem lossless WAV chapter!
+        saved = self.client.post(f"/podcast/api/live/save?id={pid}", json={"title": "Live MP3 Take"})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        saved_data = saved.json()
+        sid = saved_data["saved_scene_id"]
+        self.assertEqual(sid, "sc_05")
+        pdir = schema.PodcastStore.for_runtime(self.runtime).project_dir(pid)
+        sc_saved = next(s for s in saved_data["project"]["scenes"] if s["scene_id"] == sid)
+        wav_a = pdir / sc_saved["stems"]["host_a_wav"]
+        wav_b = pdir / sc_saved["stems"]["host_b_wav"]
+        self.assertTrue(wav_a.is_file() and wav_b.is_file())
+        s_a, sr_a = pcm.decode_wav(wav_a.read_bytes())
+        s_b, sr_b = pcm.decode_wav(wav_b.read_bytes())
+        self.assertEqual((sr_a, sr_b), (24000, 24000))
+        self.assertEqual(len(s_a), len(s_b))
+        self.assertGreater(len(s_a), 0)
+
+        # 5) Verify HTTP progressive MP3 stream fallback endpoint (`GET /podcast/api/live/stream.mp3`) yields MP3 bytes.
+        stream_ready = threading.Event()
+        stream_url_box: dict[str, str] = {}
+        http_mp3 = bytearray()
+
+        def _run_http_ws():
+            with self.client.websocket_connect(f"/podcast/api/live/ws?id={pid}") as ws:
+                ws.send_json({
+                    "type": "start",
+                    "audio_transport": "http_mp3",
+                    "topic": "HTTP MP3 stream check",
+                    "pace_realtime": True,
+                    "max_ticks": 12,
+                })
+                while True:
+                    raw_msg = ws.receive()
+                    if raw_msg["type"] == "websocket.close":
+                        break
+                    if raw_msg.get("text"):
+                        ev = json.loads(raw_msg["text"])
+                        if ev.get("type") == "ready":
+                            stream_url_box["url"] = ev["stream_url"]
+                            stream_ready.set()
+                        elif ev.get("type") == "ended":
+                            break
+
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_fake_open):
+            t = threading.Thread(target=_run_http_ws, daemon=True)
+            t.start()
+            self.assertTrue(stream_ready.wait(timeout=5.0))
+            with self.client.stream("GET", stream_url_box["url"]) as resp:
+                self.assertEqual(resp.status_code, 200)
+                self.assertTrue(resp.headers["content-type"].startswith("audio/mpeg"))
+                for chunk in resp.iter_bytes():
+                    http_mp3.extend(chunk)
+                    if len(http_mp3) >= 1024:
+                        break
+            t.join(timeout=5.0)
+        self.assertGreaterEqual(len(http_mp3), 1024)
+        self.assertEqual(http_mp3[0], 0xFF)
+        self.assertEqual(http_mp3[1] & 0xE0, 0xE0)
 
 
 if __name__ == "__main__":

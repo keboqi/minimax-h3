@@ -423,7 +423,7 @@
       if (k === state.step) btn.setAttribute("aria-current", "step");
       else btn.removeAttribute("aria-current");
     });
-    for (const k of ["script", "speakers", "render", "align", "mix"]) {
+    for (const k of ["script", "speakers", "render", "align", "mix", "live"]) {
       $(`screen-${k}`).hidden = state.step !== k;
     }
   }
@@ -524,7 +524,7 @@
   function renderLanguageWarnings() {
     const warnings = state.languageWarnings || [];
     const text = warnings.join(" ");
-    for (const id of ["speakers-lang-warning", "render-lang-warning"]) {
+    for (const id of ["speakers-lang-warning", "render-lang-warning", "live-lang-warning"]) {
       const el = $(id);
       if (!el) continue;
       if (text) {
@@ -938,6 +938,452 @@
     $("btn-download-bundle").href = `/podcast/api/project/export.zip?id=${pid}`;
   }
 
+  // --- Live Conversation Simulator (Real-Time Stereo WebAudio + Runtime Hot-Pivot) ---
+  const LIVE_SCENARIOS = {
+    ai_coders: {
+      topic: "Will AI agents replace software engineers or turn everyone into a 10x systems architect?",
+      background: "Both hosts have watched coding agents go from autocomplete to multi-file autonomous workflows over the past two years. Real engineers still spend huge time debugging architecture, edge cases, and product requirements, yet boilerplate code now writes itself in seconds.",
+      persona_a: "Optimistic, slightly mischievous tech founder who believes traditional hand-typed coding will feel like assembly language within five years. Loves bold predictions and playfully pokes at cautious engineers.",
+      persona_b: "Battle-scarred principal systems engineer who has debugged too many 3 AM production outages to buy pure hype. Sharp, witty, grounded in real failure stories, yet genuinely excited about better tooling.",
+      first_speaker: "host_a",
+    },
+    first_contact: {
+      topic: "Late-night reaction to a mysterious repeating narrowband radio signal detected beneath Europa's ice shell",
+      background: "Two science podcasters are recording an emergency midnight episode right after an observatory leaked a clean mathematical pulse sequence coming from Jupiter's moon Europa. Nobody knows yet whether it is a strange geophysical resonance, a forgotten probe, or something intelligent.",
+      persona_a: "Wonder-struck space enthusiast who immediately jumps to wild sci-fi possibilities, thinks about what humanity should reply, and gets carried away with excitement.",
+      persona_b: "Dry-humored astrophysicist who keeps pulling the conversation back to Occam's razor and natural explanations—even though you can hear she is secretly thrilled too.",
+      first_speaker: "host_a",
+    },
+    startup_pitch: {
+      topic: "An absurdly over-engineered Silicon Valley startup pitch for 'AI-Powered Smart Toast'",
+      background: "Host A is pitching a $40 million Series A round for a Wi-Fi-connected toaster that uses computer vision and cloud subscriptions to brown bread to each user's biometric mood. Host B is a skeptical venture partner trying not to laugh while asking basic business questions.",
+      persona_a: "Hyper-confident startup founder who speaks in grand buzzwords about 'disrupting morning carbs' and treats every ridiculous flaw as a revolutionary feature.",
+      persona_b: "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, and keeps trying to figure out if this is a prank.",
+      first_speaker: "host_a",
+    },
+    zh_ai_creators: {
+      topic: "当大模型能实时聊天、写歌、拍短片，人类创作者真正的护城河还剩什么？",
+      background: "两位中文科技与文化播客主理人正在深夜对谈。最近一年，实时语音、视频和音乐生成模型爆发式进步，独立创作者用一台电脑就能做出过去整个团队的作品，但内容同质化和审美疲劳也越来越明显。",
+      persona_a: "温和而敏锐的文化观察者，语速沉稳，喜欢从电影、播客和真实生活体验出发，关心作品里的‘人味’和情绪共鸣，经常抛出让人停下来思考的反问。",
+      persona_b: "思维跳跃、风趣直接的 AI 产品设计师，语速偏快爱开玩笑，认为工具越强越能释放普通人的脑洞，喜欢用身边的真实案例和冷幽默反驳悲观论调。",
+      first_speaker: "host_a",
+    },
+  };
+
+  const liveSim = {
+    ws: null,
+    active: false,
+    hasTake: false,
+    audioFormat: "mp3",
+    transport: "ws_mp3",
+    mediaSource: null,
+    sourceBuffer: null,
+    objectUrl: "",
+    mp3Queue: [],
+    startedPlayback: false,
+    ctx: null,
+    gainA: null,
+    gainB: null,
+    nextTime: 0,
+    firstSpeaker: "host_a",
+    seededProjectId: "",
+    lastSpeakerEl: { a: null, b: null },
+    lastBubbleSpeaker: "",
+    muteA: false,
+    muteB: false,
+    volA: 1.0,
+    volB: 1.0,
+  };
+
+  function supportsMp3Mse() {
+    return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
+  }
+
+  function tryPlayLiveAudio() {
+    const el = $("live-audio-player");
+    if (!el) return;
+    const p = el.play();
+    if (p && typeof p.catch === "function") {
+      p.catch(() => {
+        el.hidden = false;
+        toast("Autoplay blocked by browser — click Play on the Live audio bar to listen.");
+      });
+    }
+  }
+
+  function teardownLiveMp3Player() {
+    const el = $("live-audio-player");
+    liveSim.mp3Queue = [];
+    liveSim.startedPlayback = false;
+    liveSim.sourceBuffer = null;
+    if (liveSim.mediaSource) {
+      try {
+        if (liveSim.mediaSource.readyState === "open") {
+          liveSim.mediaSource.endOfStream();
+        }
+      } catch { /* ignore */ }
+      liveSim.mediaSource = null;
+    }
+    if (el) {
+      try { el.pause(); } catch { /* ignore */ }
+      el.removeAttribute("src");
+      try { el.load(); } catch { /* ignore */ }
+      el.hidden = true;
+    }
+    if (liveSim.objectUrl) {
+      try { URL.revokeObjectURL(liveSim.objectUrl); } catch { /* ignore */ }
+      liveSim.objectUrl = "";
+    }
+  }
+
+  function pumpLiveMp3Queue() {
+    const sb = liveSim.sourceBuffer;
+    const el = $("live-audio-player");
+    if (!sb || !el || sb.updating) return;
+    if (liveSim.mediaSource?.readyState !== "open") return;
+
+    // Keep MSE buffer bounded on long (up to 30-min) live sessions.
+    if (sb.buffered.length > 0 && el.currentTime > 30 && sb.buffered.start(0) < el.currentTime - 15) {
+      try {
+        sb.remove(0, el.currentTime - 15);
+        return;
+      } catch { /* ignore */ }
+    }
+
+    if (!liveSim.mp3Queue.length) {
+      if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
+        liveSim.startedPlayback = true;
+        tryPlayLiveAudio();
+      }
+      return;
+    }
+
+    // Coalesce queued MP3 frames into one appendBuffer call for minimal overhead.
+    let total = 0;
+    for (const chunk of liveSim.mp3Queue) total += chunk.byteLength;
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of liveSim.mp3Queue) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    liveSim.mp3Queue = [];
+
+    try {
+      sb.appendBuffer(merged);
+    } catch (err) {
+      if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0 && el.currentTime > 5) {
+        liveSim.mp3Queue.unshift(merged);
+        try { sb.remove(0, Math.max(0, el.currentTime - 2)); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function initLiveMp3Mse() {
+    teardownLiveMp3Player();
+    const el = $("live-audio-player");
+    if (!el) return;
+    const ms = new MediaSource();
+    liveSim.mediaSource = ms;
+    liveSim.objectUrl = URL.createObjectURL(ms);
+    el.src = liveSim.objectUrl;
+    ms.addEventListener("sourceopen", () => {
+      if (liveSim.mediaSource !== ms) return;
+      try {
+        const sb = ms.addSourceBuffer("audio/mpeg");
+        liveSim.sourceBuffer = sb;
+        sb.addEventListener("updateend", () => {
+          if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
+            liveSim.startedPlayback = true;
+            tryPlayLiveAudio();
+          }
+          pumpLiveMp3Queue();
+        });
+        pumpLiveMp3Queue();
+      } catch {
+        toast("Unable to initialize MP3 stream buffer.", true);
+      }
+    }, { once: true });
+  }
+
+  function sendLiveMixUpdate() {
+    if (liveSim.gainA) liveSim.gainA.gain.value = liveSim.muteA ? 0 : liveSim.volA;
+    if (liveSim.gainB) liveSim.gainB.gain.value = liveSim.muteB ? 0 : liveSim.volB;
+    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
+      liveSim.ws.send(JSON.stringify({
+        type: "mix",
+        vol_a: liveSim.volA,
+        vol_b: liveSim.volB,
+        mute_a: liveSim.muteA,
+        mute_b: liveSim.muteB,
+      }));
+    }
+  }
+
+  function ensureLiveAudioGraph() {
+    if (!liveSim.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      liveSim.ctx = new AudioCtx({ sampleRate: 24000 });
+      liveSim.gainA = liveSim.ctx.createGain();
+      liveSim.gainB = liveSim.ctx.createGain();
+      const panA = liveSim.ctx.createStereoPanner();
+      const panB = liveSim.ctx.createStereoPanner();
+      panA.pan.value = -0.2;
+      panB.pan.value = 0.2;
+      liveSim.gainA.connect(panA).connect(liveSim.ctx.destination);
+      liveSim.gainB.connect(panB).connect(liveSim.ctx.destination);
+    }
+    if (liveSim.ctx.state === "suspended") {
+      liveSim.ctx.resume().catch(() => {});
+    }
+    liveSim.gainA.gain.value = liveSim.muteA ? 0 : liveSim.volA;
+    liveSim.gainB.gain.value = liveSim.muteB ? 0 : liveSim.volB;
+  }
+
+  function decodePcm16B64(b64) {
+    const bin = atob(b64);
+    const n = Math.floor(bin.length / 2);
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      let lo = bin.charCodeAt(i * 2);
+      let hi = bin.charCodeAt(i * 2 + 1);
+      let s = (hi << 8) | lo;
+      if (s >= 0x8000) s -= 0x10000;
+      out[i] = s / 32768.0;
+    }
+    return out;
+  }
+
+  function scheduleLivePair(b64A, b64B) {
+    ensureLiveAudioGraph();
+    const arrA = decodePcm16B64(b64A);
+    const arrB = decodePcm16B64(b64B);
+    const len = Math.max(arrA.length, arrB.length, 1);
+    const sr = 24000;
+    const bufA = liveSim.ctx.createBuffer(1, len, sr);
+    const bufB = liveSim.ctx.createBuffer(1, len, sr);
+    bufA.getChannelData(0).set(arrA);
+    bufB.getChannelData(0).set(arrB);
+
+    const now = liveSim.ctx.currentTime;
+    // Keep a ~350 ms jitter buffer so hot-pivots glide smoothly without clicks.
+    if (liveSim.nextTime < now + 0.04) {
+      liveSim.nextTime = now + 0.35;
+    }
+    const srcA = liveSim.ctx.createBufferSource();
+    const srcB = liveSim.ctx.createBufferSource();
+    srcA.buffer = bufA;
+    srcB.buffer = bufB;
+    srcA.connect(liveSim.gainA);
+    srcB.connect(liveSim.gainB);
+    srcA.start(liveSim.nextTime);
+    srcB.start(liveSim.nextTime);
+    liveSim.nextTime += len / sr;
+  }
+
+  function appendLiveTranscript(role, delta) {
+    if (!delta) return;
+    const feed = $("live-transcript");
+    if (!feed) return;
+    const isA = role === "host_a";
+    const name = isA ? (state.project?.speakers?.host_a?.name || "Host A") : (state.project?.speakers?.host_b?.name || "Host B");
+    const slotKey = isA ? "a" : "b";
+    if (liveSim.lastBubbleSpeaker === role && liveSim.lastSpeakerEl[slotKey]) {
+      liveSim.lastSpeakerEl[slotKey].textContent += delta;
+    } else {
+      const body = h("span", { text: delta });
+      const bubble = h("div", { class: `live-bubble ${isA ? "is-a" : "is-b"}` },
+        h("strong", { class: `small ${isA ? "host-a-text" : "host-b-text"}`, text: name }),
+        body,
+      );
+      feed.appendChild(bubble);
+      liveSim.lastSpeakerEl[slotKey] = body;
+      liveSim.lastBubbleSpeaker = role;
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function appendLiveMarker(text) {
+    const feed = $("live-transcript");
+    if (!feed) return;
+    liveSim.lastBubbleSpeaker = "";
+    feed.appendChild(h("div", { class: "live-pivot-marker", text }));
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function updateLiveButtons() {
+    const stepBtn = document.querySelector(".step-live");
+    if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
+    $("step-sub-live").textContent = liveSim.active ? "ON AIR" : "Real-time sim";
+    $("btn-live-start").disabled = liveSim.active;
+    $("btn-live-stop").disabled = !liveSim.active;
+    $("btn-live-pivot").disabled = !liveSim.active;
+    $("btn-live-save").disabled = !liveSim.hasTake;
+    const badge = $("live-badge");
+    badge.textContent = liveSim.active ? "● ON AIR" : "Offline";
+    badge.className = `chip mono ${liveSim.active ? "chip-ok" : ""}`;
+  }
+
+  function seedLiveFieldsFromProject(force = false) {
+    if (!state.project) return;
+    if (!force && liveSim.seededProjectId === state.project.project_id) return;
+    liveSim.seededProjectId = state.project.project_id;
+    const spks = state.project.speakers;
+    const sc = activeScene();
+    $("live-topic").value = state.project.title || "";
+    $("live-background").value = sc?.haru_cues?.situation_a || state.project.topic_or_draft || "";
+    $("live-persona-a").value = spks.host_a.speaking_style || "";
+    $("live-persona-b").value = spks.host_b.speaking_style || "";
+    $("live-twist").value = "";
+    liveSim.firstSpeaker = sc?.first_speaker || "host_a";
+  }
+
+  function renderLiveStudio() {
+    if (!state.project) return;
+    renderLanguageWarnings();
+    seedLiveFieldsFromProject(false);
+    const nameA = state.project.speakers.host_a.name || "Host A";
+    const nameB = state.project.speakers.host_b.name || "Host B";
+    $("live-name-a").textContent = `Host A · ${nameA}`;
+    $("live-name-b").textContent = `Host B · ${nameB}`;
+    $("live-persona-label-a").textContent = nameA;
+    $("live-persona-label-b").textContent = nameB;
+    document.querySelectorAll("#live-first-seg button").forEach((b) => {
+      const isA = b.dataset.first === "host_a";
+      b.textContent = `${isA ? nameA : nameB} leads`;
+      b.setAttribute("aria-pressed", String(b.dataset.first === liveSim.firstSpeaker));
+    });
+    updateLiveButtons();
+  }
+
+  function currentLiveDirectionPayload() {
+    return {
+      topic: $("live-topic").value.trim(),
+      background: $("live-background").value.trim(),
+      persona_a: $("live-persona-a").value.trim(),
+      persona_b: $("live-persona-b").value.trim(),
+      twist: $("live-twist").value.trim(),
+      first_speaker: liveSim.firstSpeaker,
+      guidance_scale: Number($("live-cfg").value || 1.7),
+    };
+  }
+
+  function stopLiveSession() {
+    if (liveSim.ws) {
+      try {
+        if (liveSim.ws.readyState === WebSocket.OPEN) {
+          liveSim.ws.send(JSON.stringify({ type: "stop" }));
+        }
+        liveSim.ws.close();
+      } catch { /* ignore */ }
+      liveSim.ws = null;
+    }
+    teardownLiveMp3Player();
+    liveSim.active = false;
+    liveSim.nextTime = 0;
+    $("live-meter-a").style.width = "0%";
+    $("live-meter-b").style.width = "0%";
+    updateLiveButtons();
+  }
+
+  function openLiveWebSocket() {
+    if (!state.project) return;
+    stopMixer(true);
+    teardownLiveMp3Player();
+    liveSim.nextTime = 0;
+    liveSim.lastBubbleSpeaker = "";
+    liveSim.lastSpeakerEl = { a: null, b: null };
+    liveSim.transport = supportsMp3Mse() ? "ws_mp3" : "http_mp3";
+    if (liveSim.transport === "ws_mp3") {
+      initLiveMp3Mse();
+    }
+    $("live-transcript").replaceChildren();
+    appendLiveMarker("Connecting to Haru Live Studio…");
+
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/podcast/api/live/ws?id=${encodeURIComponent(state.project.project_id)}`;
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    liveSim.ws = ws;
+    liveSim.active = true;
+    updateLiveButtons();
+
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        type: "start",
+        audio_transport: liveSim.transport,
+        vol_a: liveSim.volA,
+        vol_b: liveSim.volB,
+        mute_a: liveSim.muteA,
+        mute_b: liveSim.muteB,
+        ...currentLiveDirectionPayload(),
+      }));
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        if (liveSim.audioFormat === "mp3" && liveSim.transport === "ws_mp3") {
+          liveSim.mp3Queue.push(new Uint8Array(ev.data));
+          pumpLiveMp3Queue();
+        }
+        return;
+      }
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "ready") {
+        liveSim.audioFormat = msg.audio_format || "pcm16";
+        if (liveSim.audioFormat === "mp3") {
+          const kbps = msg.bitrate_kbps || 96;
+          $("live-stream-meta").textContent = `24 kHz Stereo MP3 · ${kbps} kbps (${liveSim.transport === "ws_mp3" ? "WS" : "HTTP"})`;
+          if (liveSim.transport === "http_mp3" && msg.stream_url) {
+            const el = $("live-audio-player");
+            if (el) {
+              el.src = msg.stream_url;
+              tryPlayLiveAudio();
+            }
+          }
+        } else {
+          teardownLiveMp3Player();
+          ensureLiveAudioGraph();
+          $("live-stream-meta").textContent = "24 kHz Stereo PCM16 (fallback)";
+        }
+        appendLiveMarker(`● Live started · ${msg.host_a} & ${msg.host_b} on air (${liveSim.audioFormat.toUpperCase()})`);
+      } else if (msg.type === "frame") {
+        liveSim.hasTake = true;
+        $("btn-live-save").disabled = false;
+        if (msg.audio_a && msg.audio_b) {
+          scheduleLivePair(msg.audio_a, msg.audio_b);
+        }
+        $("live-clock").textContent = fmtTime((msg.elapsed_s || 0) * 1000);
+        $("live-meter-a").style.width = `${Math.min(100, Math.round((msg.rms_a || 0) * 650))}%`;
+        $("live-meter-b").style.width = `${Math.min(100, Math.round((msg.rms_b || 0) * 650))}%`;
+        if (msg.text_a) appendLiveTranscript("host_a", msg.text_a);
+        if (msg.text_b) appendLiveTranscript("host_b", msg.text_b);
+      } else if (msg.type === "pivoting") {
+        appendLiveMarker(`⚡ Pivoting live → ${msg.twist || msg.topic || "updated personas & background"}…`);
+      } else if (msg.type === "pivoted") {
+        appendLiveMarker(`✓ Live pivot active at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+      } else if (msg.type === "error") {
+        showRunError(msg.error);
+        toast(String(msg.error).split("\n")[0], true);
+        stopLiveSession();
+      } else if (msg.type === "ended") {
+        appendLiveMarker(`■ Session ended (${msg.duration_s || 0}s recorded)`);
+        stopLiveSession();
+      }
+    };
+    ws.onerror = () => {
+      toast("Live WebSocket error.", true);
+      stopLiveSession();
+    };
+    ws.onclose = () => {
+      if (liveSim.ws === ws) {
+        liveSim.ws = null;
+        liveSim.active = false;
+        teardownLiveMp3Player();
+        updateLiveButtons();
+      }
+    };
+  }
+
   function renderAll() {
     renderTopbarAndStepper();
     if (state.step === "script") renderStep1Script();
@@ -945,6 +1391,7 @@
     if (state.step === "render") renderStep3Render();
     if (state.step === "align") renderStep4Align();
     if (state.step === "mix") renderStep5Mix();
+    if (state.step === "live") renderLiveStudio();
   }
 
   // --- Event Bindings ---
@@ -1517,6 +1964,132 @@
     mixer.loadedKey = "";
     setProjectPayload(res);
     toast(res.status);
+  }));
+
+  // Live Studio Controls
+  $("live-scenario-select").addEventListener("change", (e) => {
+    const key = e.target.value;
+    if (key === "project") {
+      seedLiveFieldsFromProject(true);
+      renderLiveStudio();
+      return;
+    }
+    const sc = LIVE_SCENARIOS[key];
+    if (!sc) return;
+    $("live-topic").value = sc.topic;
+    $("live-background").value = sc.background;
+    $("live-persona-a").value = sc.persona_a;
+    $("live-persona-b").value = sc.persona_b;
+    $("live-twist").value = "";
+    liveSim.firstSpeaker = sc.first_speaker || "host_a";
+    renderLiveStudio();
+    toast("Loaded scenario into Live Director Console.");
+  });
+
+  document.querySelectorAll("#live-first-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      liveSim.firstSpeaker = b.dataset.first;
+      renderLiveStudio();
+    });
+  });
+
+  $("live-cfg").addEventListener("input", (e) => {
+    $("live-cfg-val").textContent = Number(e.target.value).toFixed(2);
+  });
+
+  document.querySelectorAll("#live-twist-chips button").forEach((b) => {
+    b.addEventListener("click", () => {
+      $("live-twist").value = b.dataset.twist || "";
+      if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
+        liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
+        toast("Live twist queued — hosts will react on the next beat!");
+      }
+    });
+  });
+
+  $("live-vol-a").addEventListener("input", (e) => {
+    liveSim.volA = Number(e.target.value);
+    sendLiveMixUpdate();
+  });
+  $("live-vol-b").addEventListener("input", (e) => {
+    liveSim.volB = Number(e.target.value);
+    sendLiveMixUpdate();
+  });
+  $("btn-live-mute-a").addEventListener("click", (e) => {
+    liveSim.muteA = !liveSim.muteA;
+    e.currentTarget.setAttribute("aria-pressed", String(liveSim.muteA));
+    sendLiveMixUpdate();
+  });
+  $("btn-live-mute-b").addEventListener("click", (e) => {
+    liveSim.muteB = !liveSim.muteB;
+    e.currentTarget.setAttribute("aria-pressed", String(liveSim.muteB));
+    sendLiveMixUpdate();
+  });
+
+  $("btn-live-start").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    showRunError("");
+    const prep = await api.post(`/live/prepare?id=${encodeURIComponent(state.project.project_id)}`, {});
+    if (prep.ready) {
+      openLiveWebSocket();
+      return;
+    }
+    if (prep.run?.id) {
+      toast("Warming up Haru server for Live Studio…");
+      clearInterval(state.pollTimer);
+      $("run-pill").hidden = false;
+      showRunProgress("Preparing Haru for Live Studio…");
+      const runId = prep.run.id;
+      state.pollTimer = setInterval(async () => {
+        try {
+          const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+          const run = res.run;
+          $("run-status-text").textContent = run.status || "Preparing…";
+          if (run.active) {
+            showRunProgress(run.status || "Preparing…", run.log || "", "stage · live prepare");
+          } else {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            $("run-pill").hidden = true;
+            showRunProgress("");
+            if (run.error) {
+              showRunError(run.error);
+              toast(run.error.split("\n")[0], true);
+            } else {
+              openLiveWebSocket();
+            }
+          }
+        } catch {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          $("run-pill").hidden = true;
+          showRunProgress("");
+        }
+      }, 900);
+    }
+  }));
+
+  $("btn-live-stop").addEventListener("click", () => {
+    stopLiveSession();
+    toast("Stopped Live Studio session.");
+  });
+
+  $("btn-live-pivot").addEventListener("click", () => {
+    if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) {
+      toast("Go Live first before applying a runtime pivot.", true);
+      return;
+    }
+    liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
+    toast("Live pivot queued — hosts will transition on the next pause!");
+  });
+
+  $("btn-live-save").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/live/save?id=${encodeURIComponent(state.project.project_id)}`, {
+      title: $("live-topic").value.trim(),
+    });
+    setProjectPayload(res);
+    toast(res.status || "Saved live recording as a chapter.");
   }));
 
   // --- Boot ---

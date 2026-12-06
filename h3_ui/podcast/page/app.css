@@ -383,3 +383,35 @@ textarea { resize: vertical; line-height: 1.45; }
   font-size: 12px; line-height: 1.4; padding: 8px 10px; border-radius: 6px;
   background: rgba(0, 0, 0, 0.18);
 }
+
+.live-dot-num { color: var(--muted); font-size: 11px; }
+.step-live.is-live .live-dot-num { color: #ef4444; animation: livePulse 1.2s ease-in-out infinite; }
+@keyframes livePulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+
+.live-host-box {
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-soft);
+  background: var(--raised); display: flex; flex-direction: column; gap: 8px;
+}
+.live-host-box.is-a { border-left: 3px solid #74c0fc; }
+.live-host-box.is-b { border-left: 3px solid #ffa94d; }
+.meter-track { height: 7px; border-radius: 999px; background: var(--line-soft); overflow: hidden; }
+.meter-fill { height: 100%; width: 0%; transition: width 90ms linear; border-radius: 999px; }
+.meter-fill.is-a { background: #4dabf7; }
+.meter-fill.is-b { background: #ff922b; }
+
+.live-feed {
+  display: flex; flex-direction: column; gap: 8px; min-height: 260px; max-height: 460px;
+  overflow-y: auto; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line-soft); background: var(--surface);
+}
+.live-bubble {
+  padding: 8px 11px; border-radius: 9px; font-size: 13px; line-height: 1.45;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.live-bubble.is-a { background: rgba(77, 171, 247, 0.12); border: 1px solid rgba(77, 171, 247, 0.30); }
+.live-bubble.is-b { background: rgba(255, 146, 43, 0.12); border: 1px solid rgba(255, 146, 43, 0.30); }
+.live-pivot-marker {
+  align-self: center; font-size: 11.5px; padding: 4px 10px; border-radius: 999px;
+  background: rgba(92, 214, 184, 0.16); border: 1px solid rgba(92, 214, 184, 0.45);
+  color: var(--text);
+}
