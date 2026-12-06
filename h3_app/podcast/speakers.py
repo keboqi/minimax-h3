@@ -941,6 +941,7 @@ def compile_render_card(
     next_chapter_title: str = "",
     target_duration_s: int | None = None,
     include_turn_opener: bool = True,
+    include_closing: bool = True,
 ) -> dict[str, Any]:
     """Build Haru's official trained character card matching `haru/assets/card_templates.json`.
 
@@ -1014,7 +1015,7 @@ def compile_render_card(
         self_role=self_role,
         self_tag=_tmpl_str(tmpl, "self_tag"),
         partner_name=partner_name,
-        final_beat_tag=_tmpl_str(tmpl, "final_beat_tag"),
+        final_beat_tag=_tmpl_str(tmpl, "final_beat_tag") if include_closing else "",
     )
     if formatted_beats:
         sit_parts.append(_tmpl_str(tmpl, "beats_header") + "\n" + "\n".join(formatted_beats))
@@ -1027,15 +1028,18 @@ def compile_render_card(
         if clean_lines:
             sit_parts.append(tmpl["key_points_prefix"] + " ".join(clean_lines))
 
-    # Explicit chapter closing / bridge instruction so hosts resolve the thought and pause cleanly.
+    # Explicit chapter closing / bridge instruction on the closing leg, or keep-flowing guard on earlier legs.
     if chapter_index is not None and chapter_count is not None and chapter_count > 0:
-        if chapter_index >= chapter_count - 1:
-            closing_line = _tmpl_str(tmpl, "closing_final")
+        if include_closing:
+            if chapter_index >= chapter_count - 1:
+                closing_line = _tmpl_str(tmpl, "closing_final")
+            else:
+                next_clean = str(next_chapter_title or f"Chapter {chapter_index + 2}").strip()
+                closing_line = _tmpl_str(tmpl, "closing_bridge").format(next=next_clean)
+            if closing_line:
+                sit_parts.append(closing_line)
         else:
-            next_clean = str(next_chapter_title or f"Chapter {chapter_index + 2}").strip()
-            closing_line = _tmpl_str(tmpl, "closing_bridge").format(next=next_clean)
-        if closing_line:
-            sit_parts.append(closing_line)
+            sit_parts.append(_KEEP_FLOWING_RULES.get(lang, _KEEP_FLOWING_RULES["en"]))
 
     if director_tweak.strip():
         sit_parts.append(_tmpl_str(tmpl, "director_prefix") + director_tweak.strip())
@@ -1111,6 +1115,97 @@ def _summarize_prev_chapter(prev_scene: dict[str, Any] | None, name_a: str, name
     return ""
 
 
+_KEEP_FLOWING_RULES: dict[str, str] = {
+    "en": (
+        "Mid-chapter pacing: This chapter is still in progress—unpack these points deeply with concrete examples, "
+        "follow-up questions, and playful pushback. Do NOT summarize, sign off, bridge to the next chapter, or pause to end yet."
+    ),
+    "zh": (
+        "中段展开要求：本章还在深入展开中，请结合具体案例、追问和轻松交锋把这几个点聊透——"
+        "千万不要提前总结收尾、不要过渡到下一章、不要向听众道别，也不要停顿留白结束。"
+    ),
+    "ja": (
+        "中盤の進行：このチャプターはまだ続きます。具体例やツッコミで深掘りし、"
+        "まとめ・次のチャプターへの橋渡し・締めの挨拶や沈黙はまだしないでください。"
+    ),
+    "ko": (
+        "중반 진행: 이 챕터는 아직 계속됩니다. 구체적 사례와 질문으로 깊이 대화하고, "
+        "아직 마무리 요약이나 끝인사, 침묵으로 끝내지 마세요."
+    ),
+    "es": (
+        "Ritmo intermedio: Este capítulo sigue en curso—profundicen con ejemplos concretos y réplicas. "
+        "Aún NO resuman, no pasen al siguiente capítulo ni hagan una pausa para cerrar."
+    ),
+    "fr": (
+        "Rythme intermédiaire : Ce chapitre continue—approfondissez avec des exemples concrets et des relances. "
+        "Ne concluez pas encore, ne saluez pas et ne faites pas de pause finale."
+    ),
+    "de": (
+        "Mittelteil-Tempo: Dieses Kapitel läuft noch weiter—vertieft die Punkte mit konkreten Beispielen und Rückfragen. "
+        "Noch NICHT zusammenfassen, verabschieden oder zum Beenden pausieren."
+    ),
+    "pt": (
+        "Ritmo intermediário: Este capítulo ainda está em andamento—aprofundem com exemplos concretos e réplicas. "
+        "Ainda NÃO resumam, não encerrem nem façam pausa final."
+    ),
+    "ru": (
+        "Середина главы: разговор ещё продолжается — разбирайте тезисы глубже с конкретными примерами и вопросами. "
+        "Ещё НЕ подводите итог, не прощайтесь и не делайте паузу для завершения."
+    ),
+}
+
+_MID_CHAPTER_CONTINUATION_PREFIX: dict[str, str] = {
+    "en": (
+        "SEAMLESS MID-CHAPTER CONTINUATION: You are ALREADY in the middle of this chapter—NEVER restart, "
+        "re-introduce the topic, or repeat earlier points. Pick up straight from what was just said: "
+    ),
+    "zh": (
+        "本章中段无缝衔接：你们已经在这一章对谈中段——绝对不要重新开场、不要重复刚才讲过的观点，"
+        "直接紧接下面刚刚说过的那句话自然往下聊："
+    ),
+    "ja": (
+        "チャプター中盤のシームレス継続：すでに会話の途中です。最初からやり直したり同じ話を繰り返さず、"
+        "直前の発言からそのまま続けてください："
+    ),
+    "ko": (
+        "챕터 중반 자연 이어가기: 이미 대화 중간입니다. 처음부터 다시 시작하거나 앞선 내용을 반복하지 말고 "
+        "방금 나온 말에서 바로 이어가세요: "
+    ),
+    "es": (
+        "CONTINUACIÓN SIN CORTES: Ya están en medio de este capítulo—NUNCA reinicien ni repitan lo anterior. "
+        "Sigan directo desde lo último que se dijo: "
+    ),
+    "fr": (
+        "CONTINUITÉ EN COURS DE CHAPITRE : Vous êtes déjà au milieu du chapitre — ne recommencez JAMAIS et ne répétez pas. "
+        "Enchaînez directement après : "
+    ),
+    "de": (
+        "NAHTLOSE FORTSETZUNG IM KAPITEL: Ihr seid bereits mitten im Kapitel—startet NIEMALS neu und wiederholt nichts. "
+        "Knüpft direkt an das zuletzt Gesagte an: "
+    ),
+    "pt": (
+        "CONTINUAÇÃO SEM CORTES: Vocês já estão no meio deste capítulo—NUNCA recomece nem repita o que já foi dito. "
+        "Sigam direto da última fala: "
+    ),
+    "ru": (
+        "ПЛАВНОЕ ПРОДОЛЖЕНИЕ ГЛАВЫ: Вы уже в середине этой главы — НИКОГДА не начинайте заново и не повторяйтесь. "
+        "Продолжайте прямо с последних слов: "
+    ),
+}
+
+_DEEPEN_TOPIC_CUE: dict[str, str] = {
+    "en": "Dig deeper into the current topic with a fresh concrete example, counterpoint, or real-world consequence before moving on.",
+    "zh": "顺着刚才的话题继续深挖一个还没展开的新角度、具体现实案例或尖锐反问，保持自然密集互动。",
+    "ja": "今の話題を新しい具体例や別の視点・鋭い質問でさらに深掘りして会話を広げてください。",
+    "ko": "방금 주제로 아직 다루지 않은 새로운 구체적 사례나 반론, 날카로운 질문으로 대화를 더 깊게 이어가세요.",
+    "es": "Profundicen en el tema actual con un ejemplo concreto nuevo, un contrapunto o una consecuencia práctica.",
+    "fr": "Approfondissez le sujet actuel avec un nouvel exemple concret, un contre-argument ou une conséquence pratique.",
+    "de": "Vertieft das aktuelle Thema mit einem neuen konkreten Beispiel, einem Gegenargument oder einer praktischen Folge.",
+    "pt": "Aprofundem o tema atual com um novo exemplo concreto, um contraponto ou uma consequência prática.",
+    "ru": "Разберите текущую тему глубже с новым конкретным примером, контраргументом или практическим следствием.",
+}
+
+
 def compile_scene_cards(
     project: dict[str, Any],
     scene_index: int,
@@ -1118,6 +1213,8 @@ def compile_scene_cards(
     director_tweak: str | None = None,
     target_duration_s: int | None = None,
     language_override: str | None = None,
+    beats_override: list[dict[str, Any]] | None = None,
+    include_closing: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Compile the exact pair of Haru cards (`card_a`, `card_b`, `lang`) for `project['scenes'][scene_index]`."""
     scenes = project.get("scenes") or []
@@ -1141,7 +1238,7 @@ def compile_scene_cards(
     prev_summary = _summarize_prev_chapter(prev_scene, name_a, name_b) if prev_scene else ""
     next_scene = scenes[scene_index + 1] if scene_index + 1 < len(scenes) else None
     next_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
-    beats = list(scene.get("display_script") or [])
+    beats = list(beats_override) if beats_override is not None else list(scene.get("display_script") or [])
 
     common_kwargs = {
         "director_tweak": eff_tweak,
@@ -1154,6 +1251,7 @@ def compile_scene_cards(
         "prev_chapter_summary": prev_summary,
         "next_chapter_title": next_title,
         "target_duration_s": eff_duration_s,
+        "include_closing": include_closing,
     }
     card_a = compile_render_card(
         host_a_cfg,
@@ -1245,5 +1343,88 @@ def compile_wrap_up_cards(
         language=script_lang,
         self_role="host_b",
         include_turn_opener=False,
+    )
+    return card_a, card_b, script_lang
+
+
+def compile_continuation_cards(
+    project: dict[str, Any],
+    scene_index: int,
+    *,
+    recent_transcript: dict[str, str],
+    remaining_beats: list[dict[str, Any]],
+    target_duration_s: int,
+    is_final_leg: bool,
+    next_speaker: str = "host_a",
+    director_tweak: str | None = None,
+    language_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Compile seamless mid-chapter continuation cards for multi-leg long chapters (e.g. 120–300 s)."""
+    scenes = project.get("scenes") or []
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise H3Error("Scene index out of range.")
+    scene = scenes[scene_index]
+    host_a_cfg = project["speakers"]["host_a"]
+    host_b_cfg = project["speakers"]["host_b"]
+    name_a = host_a_cfg.get("name") or "Alex"
+    name_b = host_b_cfg.get("name") or "Maya"
+
+    cues = scene.get("haru_cues") or {}
+    scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
+    script_lang = resolve_scene_language(project, scene_for_lang)
+    eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
+
+    ta = str(recent_transcript.get("host_a") or "").strip()
+    tb = str(recent_transcript.get("host_b") or "").strip()
+    recent_bits: list[str] = []
+    if ta:
+        recent_bits.append(f"{name_a}: {_tail_clause(ta, 150)}")
+    if tb:
+        recent_bits.append(f"{name_b}: {_tail_clause(tb, 150)}")
+    recent_summary = " / ".join(recent_bits)
+
+    prefix = _MID_CHAPTER_CONTINUATION_PREFIX.get(script_lang, _MID_CHAPTER_CONTINUATION_PREFIX["en"])
+    deepen = _DEEPEN_TOPIC_CUE.get(script_lang, _DEEPEN_TOPIC_CUE["en"])
+    next_scene = scenes[scene_index + 1] if scene_index + 1 < len(scenes) else None
+    next_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
+    lead_role = "host_b" if next_speaker == "host_b" else "host_a"
+
+    def _sit_for(base_sit: str) -> str:
+        parts: list[str] = []
+        if recent_summary:
+            parts.append(prefix + recent_summary)
+        if base_sit.strip():
+            parts.append(base_sit.strip())
+        if not remaining_beats:
+            parts.append(deepen)
+        return "\n".join(parts).strip()
+
+    common_kwargs = {
+        "director_tweak": eff_tweak,
+        "language": script_lang,
+        "beats": list(remaining_beats),
+        "chapter_index": scene_index,
+        "chapter_count": len(scenes),
+        "chapter_title": str(scene.get("title") or scene.get("scene_id") or ""),
+        "next_chapter_title": next_title,
+        "target_duration_s": max(20, int(target_duration_s)),
+        "include_turn_opener": True,
+        "include_closing": is_final_leg,
+    }
+    card_a = compile_render_card(
+        host_a_cfg,
+        partner_name=name_b,
+        situation=_sit_for(str(cues.get("situation_a") or "")),
+        is_first_speaker=(lead_role == "host_a"),
+        self_role="host_a",
+        **common_kwargs,
+    )
+    card_b = compile_render_card(
+        host_b_cfg,
+        partner_name=name_a,
+        situation=_sit_for(str(cues.get("situation_b") or "")),
+        is_first_speaker=(lead_role == "host_b"),
+        self_role="host_b",
+        **common_kwargs,
     )
     return card_a, card_b, script_lang

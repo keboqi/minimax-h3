@@ -3917,6 +3917,119 @@ class PodcastRoadmapTests(unittest.TestCase):
         parsed = planner.parse_script_reply(crowded_reply)
         self.assertTrue(any("5 beats for a 45s window" in w and "max 3" in w for w in parsed["warnings"]))
 
+    def test_long_chapter_multi_leg_planning_early_closing_pause_and_clean_ws_close(self) -> None:
+        sr = schema.SAMPLE_RATE_NATIVE
+        fs = schema.FRAME_SAMPLES
+        voiced_frame = (0.12 * np.sin(2.0 * np.pi * 240.0 * np.arange(fs) / sr)).astype(np.float32)
+        silent_frame = np.zeros(fs, dtype=np.float32)
+
+        # 1) Long chapter leg planner keeps <=95s single-leg and splits 180s into 3 seamless ~60s legs.
+        beats_6 = [{"speaker": "host_a" if i % 2 == 0 else "host_b", "text": f"Beat {i + 1}"} for i in range(6)]
+        legs_60 = haru_serving._plan_chapter_legs(60, beats_6)
+        self.assertEqual(len(legs_60), 1)
+        self.assertEqual(legs_60[0][0], 60)
+
+        legs_180 = haru_serving._plan_chapter_legs(180, beats_6)
+        self.assertEqual(len(legs_180), 3)
+        self.assertEqual(sum(d for d, _ in legs_180), 180)
+        self.assertEqual(legs_180[-1][1][-1]["text"], "Beat 6")
+        self.assertEqual(sum(len(b) for _, b in legs_180), 6)
+
+        # 2) Continuation cards withhold closing rules on middle legs and restore closing on final leg.
+        proj = schema.example_project_payload(language="en")
+        card_a1, _card_b1, _ = speakers.compile_scene_cards(
+            proj, 0, target_duration_s=60, beats_override=beats_6[:2], include_closing=False
+        )
+        self.assertNotIn("FINAL BEAT · WRAP UP", card_a1["instructions"])
+        self.assertIn("Mid-chapter pacing", card_a1["instructions"])
+
+        cont_mid_a, _cont_mid_b, _ = speakers.compile_continuation_cards(
+            proj, 0,
+            recent_transcript={"host_a": "We just unpacked sparse routing.", "host_b": "Right, ten billion active."},
+            remaining_beats=beats_6[2:4],
+            target_duration_s=60,
+            is_final_leg=False,
+            next_speaker="host_b",
+        )
+        self.assertIn("SEAMLESS MID-CHAPTER CONTINUATION", cont_mid_a["instructions"])
+        self.assertNotIn("FINAL BEAT · WRAP UP", cont_mid_a["instructions"])
+
+        cont_end_a, _cont_end_b, _ = speakers.compile_continuation_cards(
+            proj, 0,
+            recent_transcript={"host_a": "That explains the bandwidth math.", "host_b": "Exactly."},
+            remaining_beats=beats_6[4:],
+            target_duration_s=60,
+            is_final_leg=True,
+            next_speaker="host_a",
+        )
+        self.assertIn("FINAL BEAT · WRAP UP", cont_end_a["instructions"])
+
+        # 3) Early completed closing beat pause before early_stop_frames stops cleanly instead of triggering dead_air_stall!
+        class _EarlyClosingPair:
+            def __init__(self) -> None:
+                self.ticks = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def step(self, _feed_a, _feed_b, *, tick_label: str = ""):
+                self.ticks += 1
+                if self.ticks <= 45:
+                    return haru_serving.DuplexTick(voiced_frame, silent_frame, "Sparse routing keeps latency sharp. ", "", {}, {"is_pad": True})
+                if self.ticks <= 85:
+                    return haru_serving.DuplexTick(silent_frame, voiced_frame, "", "That wraps up this chapter, next up is dual tracks. ", {"is_pad": True}, {})
+                return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
+
+        meta_early: dict[str, object] = {}
+        tick0 = haru_serving.DuplexTick(voiced_frame, silent_frame, "Welcome back.", "", {}, {"is_pad": True})
+        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(_EarlyClosingPair(), tick0)):
+            out_a, out_b = haru_serving._run_crosswired_websocket_scene(
+                haru_serving.HaruServerConfig(backend="haru_vllm"),
+                ref_a_b64="",
+                ref_b_b64="",
+                card_a={"instructions": "a", "is_first_speaker": True},
+                card_b={"instructions": "b", "is_first_speaker": False},
+                guidance_scale=1.7,
+                target_duration_s=180,  # early_stop_frames = 972 (~130s), but hosts wrap cleanly at ~11s!
+                final_beat_text="next up is dual tracks",
+                is_final_chapter=False,
+                meta_out=meta_early,
+            )
+        self.assertFalse(meta_early["dead_air_stall"])
+        self.assertEqual(meta_early["stop_reason"], "early_closing_pause")
+        self.assertEqual(meta_early["ending_state"], "complete")
+        self.assertEqual(len(out_a), len(out_b))
+
+        # 4) HaruDuplexPair.close() drains session.closed ack cleanly when socket supports settimeout.
+        class _AckSock:
+            def __init__(self) -> None:
+                self.sent: list[str] = []
+                self.closed = False
+                self.timeout: float | None = None
+                self.recv_calls = 0
+
+            def settimeout(self, t: float) -> None:
+                self.timeout = t
+
+            def send(self, raw: str) -> None:
+                self.sent.append(raw)
+
+            def recv(self) -> str:
+                self.recv_calls += 1
+                return json.dumps({"type": "session.closed"})
+
+            def close(self) -> None:
+                self.closed = True
+
+        sa, sb = _AckSock(), _AckSock()
+        haru_serving.HaruDuplexPair(sa, sb).close()
+        self.assertTrue(sa.closed and sb.closed)
+        self.assertEqual(sa.recv_calls, 1)
+        self.assertEqual(sb.recv_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

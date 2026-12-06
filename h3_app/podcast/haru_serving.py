@@ -68,6 +68,7 @@ from .schema import (
 from .speakers import (
     chain_reference_samples,
     check_language_mismatches,
+    compile_continuation_cards,
     compile_scene_cards,
     compile_wrap_up_cards,
     load_mono_24k,
@@ -197,6 +198,13 @@ CLEAN_CUT_MIN_RATIO = 0.70  # minimum chapter ratio when rolling back to a bookm
 WRAP_UP_MAX_SECONDS = 14.0  # bounded closing turn length for seamless wrap-up continuation
 WRAP_UP_ANCHOR_SECONDS = 12.0  # faster anchor prefill for seamless closing turn (matches Live Studio hot-pivots)
 WRAP_UP_CROSSFADE_MS = 30
+# Long chapters (>95 s, e.g. 120–300 s) are split into ~60–75 s seamless crossfaded legs so Haru
+# never wraps up prematurely at ~50 s or stalls into dead air waiting for a 180 s timer.
+LONG_CHAPTER_LEG_THRESHOLD_S = 95
+LONG_CHAPTER_TARGET_LEG_S = 75.0
+EARLY_CLOSING_PAUSE_FRAMES = 15  # ~2.0 s silence after a completed closing beat -> clean stop instead of 8 s dead-air fail
+NON_FINAL_LEG_PAUSE_FRAMES = 22  # ~2.9 s silence on a non-final leg -> hand off cleanly to the next continuation leg
+
 HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + GRACE_WRAP_UP_SECONDS + 5.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
 OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
@@ -1503,6 +1511,17 @@ class HaruDuplexPair:
                 sock.send(json.dumps({"type": "session.close"}))
             except Exception:
                 pass
+            # Briefly drain any final server frame / session.closed ack so vLLM-Omni doesn't
+            # log "Duplex transport send failed" from an abrupt client socket disconnect.
+            if hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(0.25)
+                    for _ in range(4):
+                        raw = sock.recv()
+                        if not raw or '"session.closed"' in str(raw):
+                            break
+                except Exception:
+                    pass
             try:
                 sock.close()
             except Exception:
@@ -1695,6 +1714,7 @@ def _run_crosswired_websocket_scene(
     final_beat_text: str = "",
     is_final_chapter: bool = False,
     next_chapter_title: str = "",
+    allow_early_closing: bool = True,
     transcript_out: dict[str, str] | None = None,
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
@@ -1845,6 +1865,49 @@ def _run_crosswired_websocket_scene(
                 )
                 break
 
+            both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
+
+            # Prevent false dead-air aborts when hosts land their closing beat early and pause quietly
+            # before early_stop_frames (or when a non-final long-chapter leg naturally pauses).
+            if both_exchanged and tick >= MIN_SCENE_FRAMES and mutual_pad_run >= EARLY_CLOSING_PAUSE_FRAMES:
+                has_early_tx = bool(a_transcript or b_transcript)
+                early_ending = _conversation_ending_state(
+                    buf_a, buf_b,
+                    last_active_speaker=last_active_speaker,
+                    last_voiced_tick_a=last_voiced_tick_a,
+                    last_voiced_tick_b=last_voiced_tick_b,
+                    cur_tick=tick,
+                )
+                early_recent = "".join(chrono_tx[-80:])
+                early_beat_hit = _final_beat_landed(early_recent, final_beat_text) if final_beat_text else False
+                early_closing_hit = _has_closing_cue(
+                    early_recent,
+                    is_final_chapter=is_final_chapter,
+                    next_chapter_title=next_chapter_title,
+                )
+                if allow_early_closing and has_early_tx and early_ending == "complete" and (early_beat_hit or early_closing_hit):
+                    trim_excess = max(0, mutual_pad_run - MUTUAL_PAD_FRAMES)
+                    if trim_excess > 0 and len(frames_a) > trim_excess:
+                        frames_a = frames_a[:-trim_excess]
+                        frames_b = frames_b[:-trim_excess]
+                        total_mutual_pad_frames = max(0, total_mutual_pad_frames - trim_excess)
+                        max_mutual_pad_run = min(max_mutual_pad_run, MUTUAL_PAD_FRAMES)
+                    stopped_naturally = True
+                    stop_reason = "early_closing_pause"
+                    final_ending_state = "complete"
+                    break
+                if (not allow_early_closing) and mutual_pad_run >= NON_FINAL_LEG_PAUSE_FRAMES and early_ending == "complete":
+                    trim_excess = max(0, mutual_pad_run - 2)
+                    if trim_excess > 0 and len(frames_a) > trim_excess:
+                        frames_a = frames_a[:-trim_excess]
+                        frames_b = frames_b[:-trim_excess]
+                        total_mutual_pad_frames = max(0, total_mutual_pad_frames - trim_excess)
+                        max_mutual_pad_run = min(max_mutual_pad_run, 2)
+                    stopped_naturally = True
+                    stop_reason = "leg_early_pause"
+                    final_ending_state = "complete"
+                    break
+
             # Abort early if both hosts stall into unbroken dead air instead of streaming silent frames to max cap.
             startup_stalled = (a_spoke_frames == 0 and b_spoke_frames == 0 and mutual_pad_run >= DEAD_AIR_STARTUP_ABORT_FRAMES)
             mid_stalled = mutual_pad_run >= DEAD_AIR_MID_ABORT_FRAMES
@@ -1859,7 +1922,6 @@ def _run_crosswired_websocket_scene(
                 )
                 break
 
-            both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
             if not both_exchanged or mutual_pad_run == 0 or tick < early_stop_frames:
                 continue
 
@@ -2175,6 +2237,41 @@ def _run_seamless_wrap_up(
         return merged_a, merged_b, True
 
 
+def _plan_chapter_legs(
+    target_duration_s: int,
+    beats: list[dict[str, Any]],
+) -> list[tuple[int, list[dict[str, Any]]]]:
+    """Split long chapters (>95 s) into ~60–75 s seamless legs so Haru fills the full target duration."""
+    dur = max(SCENE_DURATION_RANGE_S[0], min(SCENE_DURATION_RANGE_S[1], int(target_duration_s)))
+    if dur <= LONG_CHAPTER_LEG_THRESHOLD_S:
+        return [(dur, list(beats))]
+    num_legs = max(2, min(4, int(math.ceil(dur / LONG_CHAPTER_TARGET_LEG_S))))
+    base_dur = dur // num_legs
+    rem_dur = dur - base_dur * num_legs
+    leg_durs = [base_dur + (1 if i < rem_dur else 0) for i in range(num_legs)]
+
+    if not beats:
+        return [(d, []) for d in leg_durs]
+
+    # Distribute beats in order across legs, always reserving the final beat for the final leg.
+    if len(beats) == 1:
+        chunks: list[list[dict[str, Any]]] = [[] for _ in range(num_legs)]
+        chunks[-1] = [beats[0]]
+        return list(zip(leg_durs, chunks))
+
+    closing_beat = beats[-1]
+    body_beats = beats[:-1]
+    chunks = [[] for _ in range(num_legs)]
+    for i, beat in enumerate(body_beats):
+        leg_idx = min(num_legs - 1, int(i * num_legs / max(1, len(body_beats))))
+        # Keep the final leg focused on closing when body_beats <= num_legs - 1.
+        if len(body_beats) < num_legs:
+            leg_idx = min(num_legs - 2, i)
+        chunks[leg_idx].append(beat)
+    chunks[-1].append(closing_beat)
+    return list(zip(leg_durs, chunks))
+
+
 def render_dual_stem_scene(
     project: dict[str, Any],
     project_dir: Path,
@@ -2254,15 +2351,29 @@ def render_dual_stem_scene(
     next_chapter_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
 
     def _run_attempt(attempt_tweak: str, attempt_guidance: float, attempt_num: int) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
+        planned_legs = _plan_chapter_legs(eff_duration_s, beats)
+        num_legs = len(planned_legs)
+        leg0_dur, leg0_beats = planned_legs[0]
+        is_multi_leg = num_legs > 1
+
         card_a, card_b, lang_code = compile_scene_cards(
             project,
             scene_index,
             director_tweak=attempt_tweak,
-            target_duration_s=eff_duration_s,
+            target_duration_s=leg0_dur if is_multi_leg else eff_duration_s,
             language_override=language_override,
+            beats_override=leg0_beats if is_multi_leg else None,
+            include_closing=(not is_multi_leg),
         )
         prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
-        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
+        leg_note = f" ({num_legs} seamless legs)" if is_multi_leg else ""
+        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window{leg_note} · cfg {attempt_guidance:.2f}")
+
+        def _leg_progress(offset_s: float) -> Callable[[float, float], None] | None:
+            if on_frame_progress is None:
+                return None
+            return lambda cur_s, _leg_t: on_frame_progress(min(float(eff_duration_s), offset_s + cur_s), float(eff_duration_s))
+
         tx_buf: dict[str, str] = {"host_a": "", "host_b": ""}
         meta_buf: dict[str, Any] = {}
         raw_a, raw_b = _run_crosswired_websocket_scene(
@@ -2272,15 +2383,97 @@ def render_dual_stem_scene(
             card_a=card_a,
             card_b=card_b,
             guidance_scale=attempt_guidance,
-            target_duration_s=eff_duration_s,
-            final_beat_text=final_beat_text,
+            target_duration_s=leg0_dur,
+            final_beat_text="" if is_multi_leg else final_beat_text,
             is_final_chapter=is_final_chapter,
             next_chapter_title=next_chapter_title,
+            allow_early_closing=(not is_multi_leg),
             transcript_out=tx_buf,
             meta_out=meta_buf,
-            on_frame_progress=on_frame_progress,
+            on_frame_progress=_leg_progress(0.0),
             report=report,
         )
+
+        # Seamlessly chain subsequent legs for long chapters (>95 s) so Haru hits the full target window.
+        if is_multi_leg and not meta_buf.get("dead_air_stall"):
+            for leg_idx in range(1, num_legs):
+                elapsed_s = len(raw_a) / float(SAMPLE_RATE_NATIVE)
+                remaining_s = max(20.0, float(eff_duration_s) - elapsed_s)
+                legs_left = num_legs - leg_idx
+                is_last_leg = leg_idx == num_legs - 1
+                leg_target_s = int(round(clamp(remaining_s / float(legs_left), 25.0, 95.0)))
+                _, leg_beats = planned_legs[leg_idx]
+                last_spk = str(meta_buf.get("last_speaker") or "host_a")
+                next_spk = "host_b" if last_spk == "host_a" else "host_a"
+
+                cont_a, cont_b, _ = compile_continuation_cards(
+                    project,
+                    scene_index,
+                    recent_transcript=tx_buf,
+                    remaining_beats=leg_beats,
+                    target_duration_s=leg_target_s,
+                    is_final_leg=is_last_leg,
+                    next_speaker=next_spk,
+                    director_tweak=attempt_tweak,
+                    language_override=language_override,
+                )
+                cont_ref_a = base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+                cont_ref_b = base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+
+                report(
+                    f"{prefix} · seamless leg {leg_idx + 1}/{num_legs} "
+                    f"({elapsed_s:.0f}s / {eff_duration_s}s)…"
+                )
+                leg_tx: dict[str, str] = {"host_a": "", "host_b": ""}
+                leg_meta: dict[str, Any] = {}
+                seg_a, seg_b = _run_crosswired_websocket_scene(
+                    cfg,
+                    ref_a_b64=cont_ref_a,
+                    ref_b_b64=cont_ref_b,
+                    card_a=cont_a,
+                    card_b=cont_b,
+                    guidance_scale=attempt_guidance,
+                    target_duration_s=leg_target_s,
+                    final_beat_text=final_beat_text if is_last_leg else "",
+                    is_final_chapter=is_final_chapter,
+                    next_chapter_title=next_chapter_title,
+                    allow_early_closing=is_last_leg,
+                    transcript_out=leg_tx,
+                    meta_out=leg_meta,
+                    on_frame_progress=_leg_progress(elapsed_s),
+                    report=report,
+                )
+                leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
+                if not (leg_meta.get("dead_air_stall") and leg_voiced < 4):
+                    raw_a = _crossfade_concat(raw_a, seg_a)
+                    raw_b = _crossfade_concat(raw_b, seg_b)
+                if leg_tx.get("host_a"):
+                    tx_buf["host_a"] = f"{tx_buf.get('host_a', '').strip()} {leg_tx['host_a']}".strip()[:4000]
+                if leg_tx.get("host_b"):
+                    tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {leg_tx['host_b']}".strip()[:4000]
+                meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
+                meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
+                meta_buf["max_gap_s"] = max(float(meta_buf.get("max_gap_s") or 0.0), float(leg_meta.get("max_gap_s") or 0.0))
+                meta_buf["a_spoke_frames"] = int(meta_buf.get("a_spoke_frames") or 0) + int(leg_meta.get("a_spoke_frames") or 0)
+                meta_buf["b_spoke_frames"] = int(meta_buf.get("b_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
+                meta_buf["stop_reason"] = leg_meta.get("stop_reason") or meta_buf.get("stop_reason")
+                meta_buf["ending_state"] = leg_meta.get("ending_state") or meta_buf.get("ending_state")
+                meta_buf["needs_wrap_up"] = bool(leg_meta.get("needs_wrap_up")) if is_last_leg else False
+                meta_buf["last_speaker"] = str(leg_meta.get("last_speaker") or last_spk)
+                meta_buf["legs_rendered"] = leg_idx + 1
+                if meta_buf["dead_air_stall"]:
+                    break
+
         if meta_buf.get("needs_wrap_up") and not meta_buf.get("dead_air_stall"):
             try:
                 raw_a, raw_b, wrapped = _run_seamless_wrap_up(
