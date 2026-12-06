@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Podcast Studio — 4 · Align &amp; SFX</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #097261; text-decoration: none; }
+  a:hover { color: #065a4c; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid #097261; outline-offset: 2px;
+  }
+</style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-family: 'Inter', system-ui, sans-serif; font-size: 13.5px; line-height: 1.45;">
+
+  <!-- TIER 1: Slim Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+      <div style="display: inline-flex; align-items: center; gap: 9px;">
+        <span style="width: 30px; height: 30px; border-radius: 8px; background: #0f1715; color: #5cd6b8; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+            <path d="M12 18v4"></path>
+            <path d="M8 22h8"></path>
+          </svg>
+        </span>
+        <span style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em;">Podcast Studio</span>
+      </div>
+
+      <span style="width: 1px; height: 18px; background: {{t.line}};"></span>
+
+      <nav aria-label="Studio workspace mode" style="display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: {{t.lane}}; border: 1px solid {{t.lineSoft}};">
+        <a href="Main.dc.html" aria-current="page" style="display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 11px; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 700; box-shadow: 0 1px 2px rgba(17,29,25,0.08);">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <path d="M7 9h10M7 13h6"></path>
+          </svg>
+          <span>Episode Studio</span>
+        </a>
+        <a href="LiveStudio.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 11px; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: #dc2626; display: inline-block;"></span>
+          <span>Live Studio</span>
+        </a>
+      </nav>
+
+      <span style="width: 1px; height: 18px; background: {{t.line}};"></span>
+
+      <div style="display: inline-flex; align-items: center; gap: 6px;">
+        <label for="ep-select-4" style="position: absolute; width: 1px; height: 1px; overflow: hidden;">Active episode</label>
+        <select id="ep-select-4" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+          <option value="moe">Ep 14 · 122B MoE Architecture</option>
+          <option value="zh">中文示例 · 一个人就是一座声音工作室</option>
+        </select>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}}; padding-left: 2px;">Saved</span>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid {{t.okBorder}}; background: {{t.okBg}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.okDot}};"></span>
+        <span>VRAM 11/96 GB · Haru Evicted</span>
+      </span>
+
+      <a href="MixExport.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">
+        <span>Next: Mix &amp; Export</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12h14M13 6l6 6-6 6"></path>
+        </svg>
+      </a>
+    </div>
+  </header>
+
+  <!-- TIER 2: Slim Horizontal 5-Step Pipeline Bar -->
+  <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 8px 20px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}};">
+    <nav aria-label="Production pipeline" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">1</span>
+        <span>Script</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">4 ch</span>
+      </a>
+      <a href="CastVoices.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">2</span>
+        <span>Cast &amp; Voices</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">2/2</span>
+      </a>
+      <a href="RenderQC.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">3</span>
+        <span>Render &amp; QC</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">4/4</span>
+      </a>
+      <a href="AlignSFX.dc.html" aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; color: {{t.accentText}}; font-size: 12.5px; font-weight: 700;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4</span>
+        <span>Align &amp; SFX</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; opacity: 0.88;">612w · 5 cues</span>
+      </a>
+      <a href="MixExport.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">5</span>
+        <span>Mix &amp; Export</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">32 kHz</span>
+      </a>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <span style="padding: 3px 9px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11.5px; font-weight: 700;">Pre-mix isolated pass: host_a.wav + host_b.wav</span>
+    </div>
+  </div>
+
+  <!-- MAIN WORKSPACE -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 14px; padding: 16px 20px 24px;">
+
+    <!-- Stale Chapter Alignment Banner (Dismissible) -->
+    <sc-if value="{{ showStale }}" hint-placeholder-val="{{ true }}">
+      <div role="status" style="padding: 10px 15px; border-radius: 11px; border: 1px solid {{t.warnBorder}}; background: {{t.warnBg}}; color: {{t.warn}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; font-weight: 600;">
+        <span>Chapter <strong style="font-family: 'JetBrains Mono', monospace;">sc_03</strong> was regenerated in Step 3 and needs word re-alignment before final export.</span>
+        <div style="display: inline-flex; gap: 8px;">
+          <button type="button" onClick="{{ clearStale }}" style="min-height: 28px; padding: 0 12px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700;">Re-align sc_03 Now</button>
+        </div>
+      </div>
+    </sc-if>
+
+    <!-- Decluttered Alignment & SFX Action Strip -->
+    <section aria-label="Alignment and SFX controls" style="padding: 12px 16px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <!-- Chapter Tabs -->
+        <div role="tablist" aria-label="Chapters" style="display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 9px; background: {{t.lane}};">
+          <sc-for list="{{ sceneTabs }}" as="st" hint-placeholder-count="4">
+            <button type="button" role="tab" onClick="{{ st.pick }}" aria-selected="{{ st.active }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{st.bg}}; color: {{st.fg}}; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;">{{ st.label }}</button>
+          </sc-for>
+        </div>
+
+        <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}; padding-left: 4px;">
+          <span>Aligner</span>
+          <select style="padding: 5px 8px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">
+            <option>WhisperX · Forced Align</option>
+            <option>Qwen3-ForcedAligner</option>
+          </select>
+        </label>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <button type="button" style="min-height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Align Missing</button>
+        <button type="button" style="min-height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Recomposite Track 3 (CPU)</button>
+        <button type="button" style="min-height: 32px; padding: 0 14px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">Render All SFX</button>
+      </div>
+    </section>
+
+    <!-- BOTTOM: Clean 2-Pane Word Anchor Timeline + Track 3 SFX Studio -->
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; flex: 1; align-items: stretch;">
+
+      <!-- Left Main Pane: Isolated Word Chips & Track 3 SFX Stem -->
+      <section aria-label="Dual-stem aligned word timeline" style="flex: 999 1 640px; min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; border-bottom: 1px solid {{t.lineSoft}};">
+          <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15px;">Aligned Word Anchors · {{ activeSceneTitle }}</strong>
+          <div style="display: inline-flex; align-items: center; gap: 10px;">
+            <span style="font-size: 12px; color: {{t.muted}};">Click any word chip to pin the selected SFX cue</span>
+            <button type="button" style="min-height: 27px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Re-align Chapter</button>
+          </div>
+        </div>
+
+        <div style="padding: 16px 18px; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+
+          <!-- Stem 1: Host A Words -->
+          <div style="padding: 13px 15px; border-radius: 12px; border: 1.5px solid {{t.hostALine}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.hostA}};"></span>
+                <strong style="color: {{t.hostA}}; font-size: 13px;">Stem 1 · host_a.wav (Alex)</strong>
+              </span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}};">96 words aligned</span>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 7px;">
+              <sc-for list="{{ wordsA }}" as="w" hint-placeholder-count="12">
+                <button type="button" onClick="{{ w.pick }}" aria-pressed="{{ w.picked }}" style="padding: 5px 9px; border-radius: 8px; border: 1.5px solid {{w.border}}; background: {{w.bg}}; color: {{w.fg}}; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; font-size: 12.5px; font-weight: 600;">
+                  <span>{{ w.word }}</span>
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 10px; color: {{w.msFg}};">{{ w.ms }}</span>
+                </button>
+              </sc-for>
+            </div>
+          </div>
+
+          <!-- Stem 2: Host B Words -->
+          <div style="padding: 13px 15px; border-radius: 12px; border: 1.5px solid {{t.hostBLine}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: {{t.hostB}};"></span>
+                <strong style="color: {{t.hostB}}; font-size: 13px;">Stem 2 · host_b.wav (Maya)</strong>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700;">Overlaps preserved</span>
+              </span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}};">84 words aligned</span>
+            </div>
+            <div style="display: flex; flex-wrap: wrap; gap: 7px;">
+              <sc-for list="{{ wordsB }}" as="w" hint-placeholder-count="10">
+                <button type="button" onClick="{{ w.pick }}" aria-pressed="{{ w.picked }}" style="padding: 5px 9px; border-radius: 8px; border: 1.5px solid {{w.border}}; background: {{w.bg}}; color: {{w.fg}}; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; font-size: 12.5px; font-weight: 600;">
+                  <span>{{ w.word }}</span>
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 10px; color: {{w.msFg}};">{{ w.ms }}</span>
+                </button>
+              </sc-for>
+            </div>
+          </div>
+
+          <!-- Track 3: Dark Broadcast Isolated SFX Stem -->
+          <div style="margin-top: auto; padding: 14px 16px; border-radius: 12px; background: #0f1715; border: 1px solid #493818; color: #eaf2ee; display: flex; flex-direction: column; gap: 11px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <span style="display: inline-flex; align-items: center; gap: 7px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: #f4cc7e;"></span>
+                <strong style="color: #f4cc7e; font-size: 13px;">Track 3 · Isolated Scene SFX Stem</strong>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9eb8ad;">sfx.wav</span>
+              </span>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9eb8ad;">Anchored to ({{ activeSceneId }}, {{ pickedWordId }}, {{ offsetStr }})</span>
+            </div>
+
+            <!-- Visual SFX Cue Timeline Strip -->
+            <div style="display: flex; align-items: center; gap: 12px;">
+              <button type="button" onClick="{{ toggleSfxPlay }}" aria-label="Preview Track 3 SFX stem" style="width: 32px; height: 32px; border-radius: 999px; border: 0; background: #f4cc7e; color: #2a1c03; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+              </button>
+              <div style="flex: 1; height: 34px; border-radius: 8px; background: #16221f; border: 1px solid #283a34; position: relative; display: flex; align-items: center; padding: 0 10px; gap: 10px; overflow: hidden;">
+                <span style="padding: 3px 9px; border-radius: 6px; background: rgba(244,204,126,0.22); border: 1px solid #f4cc7e; color: #f4cc7e; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">0:00.0 · sfx_01 Intro Stinger</span>
+                <span style="flex: 1; height: 2px; background: #243831;"></span>
+                <span style="padding: 3px 9px; border-radius: 6px; background: rgba(92,214,184,0.2); border: 1px solid #5cd6b8; color: #5cd6b8; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">0:14.8 · sfx_02 Reveal Accent</span>
+                <span style="flex: 2; height: 2px; background: #243831;"></span>
+                <span style="padding: 3px 9px; border-radius: 6px; background: rgba(244,204,126,0.16); border: 1px solid #8a692b; color: #f4cc7e; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 600;">1:12.4 · sfx_03 Bridge</span>
+              </div>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9eb8ad; flex: none;">{{ sfxPlayLabel }}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Pane (390px): Track 3 SFX Studio -->
+      <aside aria-label="Track 3 SFX cue editor" style="flex: 0 1 390px; min-width: 310px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 16px; border-bottom: 1px solid {{t.lineSoft}};">
+          <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15px;">Track 3 SFX Cues</strong>
+          <button type="button" style="min-height: 27px; padding: 0 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">+ Pin to word</button>
+        </div>
+
+        <div style="padding: 13px 16px; display: flex; flex-direction: column; gap: 12px; flex: 1;">
+          <!-- Tabs -->
+          <div role="tablist" aria-label="SFX planner mode" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-bottom: 1px solid {{t.line}};">
+            <button type="button" role="tab" onClick="{{ setTabCue }}" aria-selected="{{ isCueTab }}" style="min-height: 34px; border: 0; border-bottom: 2px solid {{cueTabLine}}; background: transparent; color: {{cueTabFg}}; font-size: 12.5px; font-weight: 700;">Cue Editor</button>
+            <button type="button" role="tab" onClick="{{ setTabLlm }}" aria-selected="{{ isLlmTab }}" style="min-height: 34px; border: 0; border-bottom: 2px solid {{llmTabLine}}; background: transparent; color: {{llmTabFg}}; font-size: 12.5px; font-weight: 700;">AI Propose / Copy</button>
+          </div>
+
+          <!-- TAB 1: Cue Editor -->
+          <sc-if value="{{ isCueTab }}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-direction: column; gap: 12px;">
+              <!-- Quick Broadcast Presets -->
+              <div style="padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 7px;">
+                <div style="display: flex; align-items: center; justify-content: space-between;">
+                  <span style="font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: {{t.muted}};">Quick Broadcast Presets</span>
+                  <span style="font-family: 'JetBrains Mono', monospace; font-size: 10.5px; color: {{t.muted}};">0 LLM tokens</span>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                  <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">+ Intro Stinger</button>
+                  <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">+ Chapter Bridge</button>
+                  <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">+ Reveal Accent</button>
+                </div>
+              </div>
+
+              <!-- Cue List -->
+              <div style="display: flex; flex-direction: column; gap: 6px;">
+                <sc-for list="{{ cues }}" as="c" hint-placeholder-count="3">
+                  <button type="button" onClick="{{ c.pick }}" aria-pressed="{{ c.selected }}" style="width: 100%; padding: 9px 11px; border-radius: 9px; border: 1.5px solid {{c.border}}; background: {{c.bg}}; display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left;">
+                    <span style="display: flex; flex-direction: column; gap: 1px;">
+                      <strong style="font-size: 12.5px; color: {{t.text}};">{{ c.id }} · {{ c.role }}</strong>
+                      <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">{{ c.anchor }} · {{ c.dur }}s · {{ c.gain }}</span>
+                    </span>
+                    <span style="padding: 2px 7px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 10.5px; font-weight: 700;">Rendered</span>
+                  </button>
+                </sc-for>
+              </div>
+
+              <!-- Active Cue Inspector -->
+              <div style="padding: 12px 13px; border-radius: 11px; border: 1px solid {{t.sfxLine}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                  <span style="display: inline-flex; align-items: center; gap: 6px;">
+                    <strong style="font-family: 'JetBrains Mono', monospace; color: {{t.sfx}};">{{ activeCue.id }}</strong>
+                    <span style="padding: 2px 8px; border-radius: 999px; background: {{t.sfxSoft}}; color: {{t.sfx}}; font-size: 11px; font-weight: 700;">{{ activeCue.role }}</span>
+                  </span>
+                  <span style="padding: 2px 8px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">{{ pickedWordId }} · &ldquo;{{ pickedWordText }}&rdquo;</span>
+                </div>
+
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Stable Audio SFX prompt</span>
+                  <textarea rows="2" style="padding: 7px 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px;">{{ activeCue.prompt }}</textarea>
+                </label>
+
+                <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px;">
+                  <div style="display: flex; flex-direction: column; gap: 4px;">
+                    <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Offset (ms)</span>
+                    <div style="display: flex; align-items: center; gap: 5px;">
+                      <button type="button" onClick="{{ nudgeMinus }}" style="min-height: 30px; padding: 0 7px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">−50</button>
+                      <span style="flex: 1; text-align: center; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 700;">{{ offsetStr }}</span>
+                      <button type="button" onClick="{{ nudgePlus }}" style="min-height: 30px; padding: 0 7px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">+50</button>
+                    </div>
+                  </div>
+                  <label style="display: flex; flex-direction: column; gap: 4px;">
+                    <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Duration (s)</span>
+                    <input type="number" value="{{ activeCue.dur }}" style="padding: 6px 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace;">
+                  </label>
+                </div>
+
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="display: flex; justify-content: space-between; font-size: 11.5px;">
+                    <span style="color: {{t.muted}}; font-weight: 600;">Gain rel. dialogue LUFS</span>
+                    <strong style="font-family: 'JetBrains Mono', monospace;">{{ activeCue.gain }}</strong>
+                  </span>
+                  <input type="range" min="-14" max="-8" step="0.5" value="-10.5" style="width: 100%; accent-color: {{t.accent}};">
+                </label>
+
+                <div style="display: flex; flex-wrap: wrap; gap: 7px; padding-top: 2px;">
+                  <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Render Cue</button>
+                  <button type="button" style="flex: 1; min-height: 30px; padding: 0 12px; border-radius: 7px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700;">Save &amp; Composite</button>
+                </div>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- TAB 2: AI Propose / Copy & Parse -->
+          <sc-if value="{{ isLlmTab }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 11px;">
+              <p style="margin: 0; font-size: 12.5px; color: {{t.muted}}; line-height: 1.5;">Uses compact turn &amp; pause-gap transcripts (~80% fewer tokens) to propose tasteful broadcast cues — intro/outro stingers, chapter bridges, and reveal accents.</p>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                <label style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}};">
+                  <span>Scope</span>
+                  <select style="padding: 5px 9px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px;">
+                    <option>Whole episode</option>
+                    <option>Selected chapter only</option>
+                  </select>
+                </label>
+                <span style="padding: 2px 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">~420 tokens</span>
+              </div>
+              <div style="display: flex; gap: 8px;">
+                <button type="button" style="flex: 1; min-height: 34px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">Propose with LLM</button>
+                <button type="button" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">Copy Prompt</button>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px;">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Pasted SFX JSON reply</span>
+                <textarea rows="5" placeholder="{&quot;sfx_cues&quot;: [{&quot;scene_id&quot;: &quot;sc_02&quot;, &quot;anchor_word_id&quot;: &quot;w_06&quot;, ...}]}" style="padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px;"></textarea>
+              </label>
+              <button type="button" style="min-height: 36px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">Parse &amp; Apply SFX Cues</button>
+            </div>
+          </sc-if>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      sceneIdx: 1,
+      showStale: true,
+      tab: 'cue',
+      pickedWordId: 'w_06',
+      pickedWordText: 'ten',
+      selectedCueIdx: 1,
+      offsetMs: -150,
+      sfxPlaying: false
+    };
+  }
+
+  getTheme() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    if (dark) {
+      return {
+        bg: '#0d1512', surface: '#14201c', raised: '#1a2924', lane: '#21332d',
+        line: '#2b3e37', lineSoft: '#22332d', text: '#edf4f0', muted: '#9db5aa',
+        accent: '#5cd6b8', accentInk: '#08241d', accentSoft: '#17352d', accentBorder: '#2c5c4e', accentText: '#7be4ca',
+        ok: '#8fe0ad', okBg: '#1b3a29', okBorder: '#2c5b41', okDot: '#4cd384',
+        warn: '#fdba74', warnBg: '#432010', warnBorder: '#7a4b20',
+        hostA: '#74c0fc', hostASoft: '#162b3e', hostALine: '#2d5278',
+        hostB: '#ffa94d', hostBSoft: '#3a2312', hostBLine: '#7a4b20',
+        sfx: '#f4cc7e', sfxSoft: '#31240e', sfxLine: '#765418'
+      };
+    }
+    return {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#f6f9f7', lane: '#e8efec',
+      line: '#d5dfda', lineSoft: '#e4ece8', text: '#111d19', muted: '#42544d',
+      accent: '#097261', accentInk: '#ffffff', accentSoft: '#dff2ec', accentBorder: '#9cd6c6', accentText: '#065548',
+      ok: '#176239', okBg: '#e3f4ea', okBorder: '#b7e2c8', okDot: '#23a35a',
+      warn: '#8c400a', warnBg: '#fdecd9', warnBorder: '#efc293',
+      hostA: '#16599c', hostASoft: '#e8f2fc', hostALine: '#b6d2f0',
+      hostB: '#a83b0e', hostBSoft: '#fdf0e7', hostBLine: '#f0c6a8',
+      sfx: '#7c4a03', sfxSoft: '#fdf4e3', sfxLine: '#e8c47a'
+    };
+  }
+
+  renderVals() {
+    const t = this.getTheme();
+    const scenes = [
+      { id: 'sc_01', label: 'sc_01', title: 'sc_01 · Cold Open' },
+      { id: 'sc_02', label: 'sc_02', title: 'sc_02 · Sparse MoE Routing' },
+      { id: 'sc_03', label: this.state.showStale ? 'sc_03 · stale' : 'sc_03', title: 'sc_03 · Full-Duplex 7.5 Hz' },
+      { id: 'sc_04', label: 'sc_04', title: 'sc_04 · Practical Takeaways' }
+    ];
+    const sceneTabs = scenes.map((s, i) => {
+      const active = i === this.state.sceneIdx;
+      return {
+        ...s,
+        active,
+        bg: active ? t.surface : 'transparent',
+        fg: active ? t.text : t.muted,
+        pick: () => this.setState({ sceneIdx: i })
+      };
+    });
+
+    const rawA = [
+      { id: 'w_01', word: 'Picture', ms: '0.4s' },
+      { id: 'w_02', word: 'a', ms: '0.8s' },
+      { id: 'w_03', word: '122-person', ms: '1.0s' },
+      { id: 'w_04', word: 'newsroom', ms: '1.7s' },
+      { id: 'w_05', word: 'where', ms: '2.2s' },
+      { id: 'w_06', word: 'ten', ms: '14.8s', ovl: false },
+      { id: 'w_07', word: 'specialists', ms: '15.1s' },
+      { id: 'w_08', word: 'grab', ms: '15.8s', ovl: true },
+      { id: 'w_09', word: 'the', ms: '16.1s', ovl: true },
+      { id: 'w_10', word: 'mic', ms: '16.3s' },
+      { id: 'w_11', word: 'on', ms: '16.8s' },
+      { id: 'w_12', word: 'each', ms: '17.1s' },
+      { id: 'w_13', word: 'frame.', ms: '17.4s' }
+    ];
+    const rawB = [
+      { id: 'w_20', word: 'Okay', ms: '15.9s', ovl: true },
+      { id: 'w_21', word: 'wait—', ms: '16.2s', ovl: true },
+      { id: 'w_22', word: 'four-bit', ms: '17.9s' },
+      { id: 'w_23', word: 'weights', ms: '18.5s' },
+      { id: 'w_24', word: 'sound', ms: '19.0s' },
+      { id: 'w_25', word: 'great', ms: '19.4s' },
+      { id: 'w_26', word: 'but', ms: '19.9s' },
+      { id: 'w_27', word: 'do', ms: '20.2s' },
+      { id: 'w_28', word: 'you', ms: '20.4s' },
+      { id: 'w_29', word: 'lose', ms: '20.7s' },
+      { id: 'w_30', word: 'the', ms: '21.0s' },
+      { id: 'w_31', word: 'warmth?', ms: '21.3s' }
+    ];
+
+    const mapWord = (w) => {
+      const picked = w.id === this.state.pickedWordId;
+      return {
+        ...w,
+        picked,
+        bg: picked ? t.accent : t.surface,
+        border: picked ? t.accent : (w.ovl ? t.warnBorder : t.line),
+        fg: picked ? t.accentInk : t.text,
+        msFg: picked ? t.accentInk : t.muted,
+        pick: () => this.setState({ pickedWordId: w.id, pickedWordText: w.word })
+      };
+    };
+
+    const rawCues = [
+      { id: 'sfx_01', role: 'Intro Stinger', anchor: 'w_01 · -200 ms', dur: '2.4', gain: '−10.5 dB', prompt: 'Warm minimalist analog synth chime with soft sub swell, clean podcast intro stinger.' },
+      { id: 'sfx_02', role: 'Reveal Accent', anchor: `${this.state.pickedWordId} · ${this.state.offsetMs} ms`, dur: '1.2', gain: '−11.0 dB', prompt: 'Subtle glassy harmonic shimmer, gentle broadcast insight accent, zero harsh transients.' },
+      { id: 'sfx_03', role: 'Chapter Bridge', anchor: 'w_31 · +300 ms', dur: '2.8', gain: '−10.0 dB', prompt: 'Clean muted marimba and soft brush transition chord for podcast chapter bridge.' }
+    ];
+    const cues = rawCues.map((c, i) => {
+      const selected = i === this.state.selectedCueIdx;
+      return {
+        ...c,
+        selected,
+        border: selected ? t.sfxLine : t.lineSoft,
+        bg: selected ? t.sfxSoft : t.raised,
+        pick: () => this.setState({ selectedCueIdx: i })
+      };
+    });
+
+    const isCueTab = this.state.tab === 'cue';
+    const offset = this.state.offsetMs;
+    const offsetStr = offset > 0 ? `+${offset} ms` : `${offset} ms`;
+
+    return {
+      t,
+      sceneTabs,
+      activeSceneId: scenes[this.state.sceneIdx].id,
+      activeSceneTitle: scenes[this.state.sceneIdx].title,
+      showStale: this.state.showStale,
+      wordsA: rawA.map(mapWord),
+      wordsB: rawB.map(mapWord),
+      cues,
+      activeCue: cues[this.state.selectedCueIdx],
+      pickedWordId: this.state.pickedWordId,
+      pickedWordText: this.state.pickedWordText,
+      offsetStr,
+      sfxPlayLabel: this.state.sfxPlaying ? 'Playing' : '0:00 / 1:13',
+      isCueTab, isLlmTab: !isCueTab,
+      cueTabLine: isCueTab ? t.accent : 'transparent', cueTabFg: isCueTab ? t.accentText : t.muted,
+      llmTabLine: !isCueTab ? t.accent : 'transparent', llmTabFg: !isCueTab ? t.accentText : t.muted,
+      clearStale: () => this.setState({ showStale: false }),
+      setTabCue: () => this.setState({ tab: 'cue' }),
+      setTabLlm: () => this.setState({ tab: 'llm' }),
+      nudgeMinus: () => this.setState({ offsetMs: this.state.offsetMs - 50 }),
+      nudgePlus: () => this.setState({ offsetMs: this.state.offsetMs + 50 }),
+      toggleSfxPlay: () => this.setState({ sfxPlaying: !this.state.sfxPlaying })
+    };
+  }
+}
+</script>
+</body>
+</html>

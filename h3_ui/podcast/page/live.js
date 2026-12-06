@@ -918,6 +918,11 @@ window.H3PodcastLive = (() => {
         ["tab-live-llm-paste", "panel-live-llm-paste"],
       ]);
 
+      bindTabs([
+        ["tab-live-topic", "panel-live-topic"],
+        ["tab-live-personas", "panel-live-personas"],
+      ]);
+
       const pidQuery = () => {
         const state = getState();
         return state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";

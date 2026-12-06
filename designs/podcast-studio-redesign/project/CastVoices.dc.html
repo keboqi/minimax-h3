@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Podcast Studio — 2 · Cast &amp; Voices</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: 'Inter', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: #097261; text-decoration: none; }
+  a:hover { color: #065a4c; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid #097261; outline-offset: 2px;
+  }
+</style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-family: 'Inter', system-ui, sans-serif; font-size: 13.5px; line-height: 1.45;">
+
+  <!-- TIER 1: Slim Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+      <div style="display: inline-flex; align-items: center; gap: 9px;">
+        <span style="width: 30px; height: 30px; border-radius: 8px; background: #0f1715; color: #5cd6b8; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+            <path d="M12 18v4"></path>
+            <path d="M8 22h8"></path>
+          </svg>
+        </span>
+        <span style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15.5px; font-weight: 700; letter-spacing: -0.02em;">Podcast Studio</span>
+      </div>
+
+      <span style="width: 1px; height: 18px; background: {{t.line}};"></span>
+
+      <nav aria-label="Studio workspace mode" style="display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 9px; background: {{t.lane}}; border: 1px solid {{t.lineSoft}};">
+        <a href="Main.dc.html" aria-current="page" style="display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 11px; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 700; box-shadow: 0 1px 2px rgba(17,29,25,0.08);">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <path d="M7 9h10M7 13h6"></path>
+          </svg>
+          <span>Episode Studio</span>
+        </a>
+        <a href="LiveStudio.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 11px; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: #dc2626; display: inline-block;"></span>
+          <span>Live Studio</span>
+        </a>
+      </nav>
+
+      <span style="width: 1px; height: 18px; background: {{t.line}};"></span>
+
+      <div style="display: inline-flex; align-items: center; gap: 6px;">
+        <label for="ep-select-2" style="position: absolute; width: 1px; height: 1px; overflow: hidden;">Active episode</label>
+        <select id="ep-select-2" style="min-height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+          <option value="moe">Ep 14 · 122B MoE Architecture</option>
+          <option value="zh">中文示例 · 一个人就是一座声音工作室</option>
+        </select>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}}; padding-left: 2px;">Saved</span>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid {{t.okBorder}}; background: {{t.okBg}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 600;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.okDot}};"></span>
+        <span>VRAM 18/96 GB · Haru 32K</span>
+      </span>
+
+      <a href="RenderQC.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 14px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">
+        <span>Next: Render &amp; QC</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12h14M13 6l6 6-6 6"></path>
+        </svg>
+      </a>
+    </div>
+  </header>
+
+  <!-- TIER 2: Slim Horizontal 5-Step Pipeline Bar -->
+  <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 8px 20px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}};">
+    <nav aria-label="Production pipeline" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: transparent; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">1</span>
+        <span>Script</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">4 ch · 4:15</span>
+      </a>
+      <a href="CastVoices.dc.html" aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; color: {{t.accentText}}; font-size: 12.5px; font-weight: 700;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">2</span>
+        <span>Cast &amp; Voices</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; opacity: 0.88;">2/2 bound</span>
+      </a>
+      <a href="RenderQC.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: transparent; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; background: {{t.okBg}}; border: 1px solid {{t.okBorder}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">3</span>
+        <span>Render &amp; QC</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">4/4 · QC 92</span>
+      </a>
+      <a href="AlignSFX.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: transparent; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4</span>
+        <span>Align &amp; SFX</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">612w · 5 SFX</span>
+      </a>
+      <a href="MixExport.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; border-radius: 8px; background: transparent; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+        <span style="width: 19px; height: 19px; border-radius: 999px; border: 1.5px solid {{t.line}}; color: {{t.muted}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">5</span>
+        <span>Mix &amp; Export</span>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">32 kHz</span>
+      </a>
+    </nav>
+
+    <div style="display: flex; align-items: center; gap: 8px;">
+      <span style="font-size: 12px; color: {{t.muted}};">Click a host slot below to bind or edit its voice</span>
+    </div>
+  </div>
+
+  <!-- MAIN WORKSPACE -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 16px; padding: 16px 20px 24px;">
+
+    <!-- TOP: Dual Host Acoustic Stage Cards -->
+    <section aria-label="Host voice slots" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 16px;">
+
+      <!-- Host A Card -->
+      <div style="padding: 16px 18px; border-radius: 14px; border: 2px solid {{cardABorder}}; background: {{t.surface}}; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+          <button type="button" onClick="{{ selectA }}" style="border: 0; background: transparent; padding: 0; display: inline-flex; align-items: center; gap: 11px; text-align: left;">
+            <span style="width: 38px; height: 38px; border-radius: 10px; background: {{t.hostASoft}}; color: {{t.hostA}}; font-family: 'Space Grotesk', Inter, sans-serif; font-size: 16px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">A</span>
+            <span style="display: flex; flex-direction: column; gap: 2px;">
+              <span style="display: inline-flex; align-items: center; gap: 8px;">
+                <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15.5px; color: {{t.text}};">Host A · Alex</strong>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.hostASoft}}; color: {{t.hostA}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">L20%</span>
+              </span>
+              <span style="font-size: 12px; color: {{t.muted}};">Bound preset: <strong style="color: {{t.text}};">{{ boundA }}</strong></span>
+            </span>
+          </button>
+          <div style="display: inline-flex; align-items: center; gap: 8px;">
+            <span style="padding: 3px 9px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">20s Anchor Ready</span>
+            <button type="button" onClick="{{ selectA }}" aria-pressed="{{ isHostA }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.hostALine}}; background: {{selABtnBg}}; color: {{selABtnFg}}; font-size: 12px; font-weight: 700;">{{ selABtnLabel }}</button>
+          </div>
+        </div>
+
+        <!-- Dark Broadcast Audition Bar -->
+        <div style="padding: 10px 13px; border-radius: 10px; background: #0f1715; border: 1px solid #243831; display: flex; align-items: center; gap: 12px; color: #eaf2ee;">
+          <button type="button" onClick="{{ togglePlayA }}" aria-label="Preview Host A voice" style="width: 32px; height: 32px; border-radius: 999px; border: 0; background: #74c0fc; color: #08241d; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+          </button>
+          <svg viewBox="0 0 360 30" style="flex: 1; height: 30px; min-width: 120px;" role="img" aria-label="Host A voice waveform">
+            <rect x="2" y="11" width="4" height="8" rx="2" fill="#74c0fc" opacity="0.65"></rect>
+            <rect x="10" y="7" width="4" height="16" rx="2" fill="#74c0fc" opacity="0.85"></rect>
+            <rect x="18" y="4" width="4" height="22" rx="2" fill="#74c0fc"></rect>
+            <rect x="26" y="9" width="4" height="12" rx="2" fill="#74c0fc" opacity="0.8"></rect>
+            <rect x="34" y="6" width="4" height="18" rx="2" fill="#74c0fc"></rect>
+            <rect x="42" y="10" width="4" height="10" rx="2" fill="#74c0fc" opacity="0.7"></rect>
+            <rect x="50" y="3" width="4" height="24" rx="2" fill="#74c0fc"></rect>
+            <rect x="58" y="8" width="4" height="14" rx="2" fill="#74c0fc" opacity="0.85"></rect>
+            <rect x="66" y="12" width="4" height="6" rx="2" fill="#74c0fc" opacity="0.5"></rect>
+            <rect x="74" y="6" width="4" height="18" rx="2" fill="#74c0fc"></rect>
+            <rect x="82" y="5" width="4" height="20" rx="2" fill="#74c0fc"></rect>
+            <rect x="90" y="9" width="4" height="12" rx="2" fill="#74c0fc" opacity="0.75"></rect>
+            <rect x="98" y="11" width="4" height="8" rx="2" fill="#74c0fc" opacity="0.6"></rect>
+            <rect x="106" y="4" width="4" height="22" rx="2" fill="#74c0fc"></rect>
+            <rect x="114" y="8" width="4" height="14" rx="2" fill="#74c0fc" opacity="0.85"></rect>
+            <rect x="122" y="6" width="4" height="18" rx="2" fill="#74c0fc"></rect>
+            <rect x="130" y="10" width="4" height="10" rx="2" fill="#2d4c68"></rect>
+            <rect x="138" y="5" width="4" height="20" rx="2" fill="#2d4c68"></rect>
+            <rect x="146" y="8" width="4" height="14" rx="2" fill="#2d4c68"></rect>
+            <rect x="154" y="12" width="4" height="6" rx="2" fill="#2d4c68"></rect>
+            <rect x="162" y="7" width="4" height="16" rx="2" fill="#2d4c68"></rect>
+            <rect x="170" y="4" width="4" height="22" rx="2" fill="#2d4c68"></rect>
+            <rect x="178" y="9" width="4" height="12" rx="2" fill="#2d4c68"></rect>
+            <rect x="186" y="6" width="4" height="18" rx="2" fill="#2d4c68"></rect>
+            <rect x="194" y="11" width="4" height="8" rx="2" fill="#2d4c68"></rect>
+            <rect x="202" y="8" width="4" height="14" rx="2" fill="#2d4c68"></rect>
+            <rect x="210" y="5" width="4" height="20" rx="2" fill="#2d4c68"></rect>
+            <rect x="218" y="9" width="4" height="12" rx="2" fill="#2d4c68"></rect>
+            <rect x="226" y="6" width="4" height="18" rx="2" fill="#2d4c68"></rect>
+            <rect x="234" y="10" width="4" height="10" rx="2" fill="#2d4c68"></rect>
+            <rect x="242" y="4" width="4" height="22" rx="2" fill="#2d4c68"></rect>
+            <rect x="250" y="7" width="4" height="16" rx="2" fill="#2d4c68"></rect>
+            <rect x="258" y="11" width="4" height="8" rx="2" fill="#2d4c68"></rect>
+            <rect x="266" y="8" width="4" height="14" rx="2" fill="#2d4c68"></rect>
+            <rect x="274" y="5" width="4" height="20" rx="2" fill="#2d4c68"></rect>
+            <rect x="282" y="9" width="4" height="12" rx="2" fill="#2d4c68"></rect>
+            <rect x="290" y="12" width="4" height="6" rx="2" fill="#2d4c68"></rect>
+            <rect x="298" y="7" width="4" height="16" rx="2" fill="#2d4c68"></rect>
+            <rect x="306" y="6" width="4" height="18" rx="2" fill="#2d4c68"></rect>
+            <rect x="314" y="10" width="4" height="10" rx="2" fill="#2d4c68"></rect>
+            <rect x="322" y="8" width="4" height="14" rx="2" fill="#2d4c68"></rect>
+            <rect x="330" y="11" width="4" height="8" rx="2" fill="#2d4c68"></rect>
+            <rect x="338" y="9" width="4" height="12" rx="2" fill="#2d4c68"></rect>
+            <rect x="346" y="12" width="4" height="6" rx="2" fill="#2d4c68"></rect>
+          </svg>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9eb8ad; flex: none;">{{ playALabel }} · 18.4s · 24 kHz</span>
+        </div>
+      </div>
+
+      <!-- Host B Card -->
+      <div style="padding: 16px 18px; border-radius: 14px; border: 2px solid {{cardBBorder}}; background: {{t.surface}}; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px;">
+          <button type="button" onClick="{{ selectB }}" style="border: 0; background: transparent; padding: 0; display: inline-flex; align-items: center; gap: 11px; text-align: left;">
+            <span style="width: 38px; height: 38px; border-radius: 10px; background: {{t.hostBSoft}}; color: {{t.hostB}}; font-family: 'Space Grotesk', Inter, sans-serif; font-size: 16px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">B</span>
+            <span style="display: flex; flex-direction: column; gap: 2px;">
+              <span style="display: inline-flex; align-items: center; gap: 8px;">
+                <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15.5px; color: {{t.text}};">Host B · Maya</strong>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.hostBSoft}}; color: {{t.hostB}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">R20%</span>
+              </span>
+              <span style="font-size: 12px; color: {{t.muted}};">Bound preset: <strong style="color: {{t.text}};">{{ boundB }}</strong></span>
+            </span>
+          </button>
+          <div style="display: inline-flex; align-items: center; gap: 8px;">
+            <span style="padding: 3px 9px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">20s Anchor Ready</span>
+            <button type="button" onClick="{{ selectB }}" aria-pressed="{{ isHostB }}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.hostBLine}}; background: {{selBBtnBg}}; color: {{selBBtnFg}}; font-size: 12px; font-weight: 700;">{{ selBBtnLabel }}</button>
+          </div>
+        </div>
+
+        <!-- Dark Broadcast Audition Bar -->
+        <div style="padding: 10px 13px; border-radius: 10px; background: #0f1715; border: 1px solid #243831; display: flex; align-items: center; gap: 12px; color: #eaf2ee;">
+          <button type="button" onClick="{{ togglePlayB }}" aria-label="Preview Host B voice" style="width: 32px; height: 32px; border-radius: 999px; border: 0; background: #ffa94d; color: #261204; display: inline-flex; align-items: center; justify-content: center; flex: none;">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+          </button>
+          <svg viewBox="0 0 360 30" style="flex: 1; height: 30px; min-width: 120px;" role="img" aria-label="Host B voice waveform">
+            <rect x="2" y="10" width="4" height="10" rx="2" fill="#ffa94d" opacity="0.7"></rect>
+            <rect x="10" y="6" width="4" height="18" rx="2" fill="#ffa94d"></rect>
+            <rect x="18" y="8" width="4" height="14" rx="2" fill="#ffa94d" opacity="0.85"></rect>
+            <rect x="26" y="4" width="4" height="22" rx="2" fill="#ffa94d"></rect>
+            <rect x="34" y="9" width="4" height="12" rx="2" fill="#ffa94d" opacity="0.75"></rect>
+            <rect x="42" y="12" width="4" height="6" rx="2" fill="#ffa94d" opacity="0.55"></rect>
+            <rect x="50" y="7" width="4" height="16" rx="2" fill="#ffa94d"></rect>
+            <rect x="58" y="3" width="4" height="24" rx="2" fill="#ffa94d"></rect>
+            <rect x="66" y="8" width="4" height="14" rx="2" fill="#ffa94d" opacity="0.8"></rect>
+            <rect x="74" y="10" width="4" height="10" rx="2" fill="#ffa94d" opacity="0.7"></rect>
+            <rect x="82" y="5" width="4" height="20" rx="2" fill="#6b4423"></rect>
+            <rect x="90" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="98" y="11" width="4" height="8" rx="2" fill="#6b4423"></rect>
+            <rect x="106" y="6" width="4" height="18" rx="2" fill="#6b4423"></rect>
+            <rect x="114" y="4" width="4" height="22" rx="2" fill="#6b4423"></rect>
+            <rect x="122" y="9" width="4" height="12" rx="2" fill="#6b4423"></rect>
+            <rect x="130" y="7" width="4" height="16" rx="2" fill="#6b4423"></rect>
+            <rect x="138" y="11" width="4" height="8" rx="2" fill="#6b4423"></rect>
+            <rect x="146" y="5" width="4" height="20" rx="2" fill="#6b4423"></rect>
+            <rect x="154" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="162" y="6" width="4" height="18" rx="2" fill="#6b4423"></rect>
+            <rect x="170" y="10" width="4" height="10" rx="2" fill="#6b4423"></rect>
+            <rect x="178" y="4" width="4" height="22" rx="2" fill="#6b4423"></rect>
+            <rect x="186" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="194" y="12" width="4" height="6" rx="2" fill="#6b4423"></rect>
+            <rect x="202" y="7" width="4" height="16" rx="2" fill="#6b4423"></rect>
+            <rect x="210" y="5" width="4" height="20" rx="2" fill="#6b4423"></rect>
+            <rect x="218" y="9" width="4" height="12" rx="2" fill="#6b4423"></rect>
+            <rect x="226" y="6" width="4" height="18" rx="2" fill="#6b4423"></rect>
+            <rect x="234" y="11" width="4" height="8" rx="2" fill="#6b4423"></rect>
+            <rect x="242" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="250" y="4" width="4" height="22" rx="2" fill="#6b4423"></rect>
+            <rect x="258" y="9" width="4" height="12" rx="2" fill="#6b4423"></rect>
+            <rect x="266" y="6" width="4" height="18" rx="2" fill="#6b4423"></rect>
+            <rect x="274" y="10" width="4" height="10" rx="2" fill="#6b4423"></rect>
+            <rect x="282" y="7" width="4" height="16" rx="2" fill="#6b4423"></rect>
+            <rect x="290" y="5" width="4" height="20" rx="2" fill="#6b4423"></rect>
+            <rect x="298" y="9" width="4" height="12" rx="2" fill="#6b4423"></rect>
+            <rect x="306" y="12" width="4" height="6" rx="2" fill="#6b4423"></rect>
+            <rect x="314" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="322" y="6" width="4" height="18" rx="2" fill="#6b4423"></rect>
+            <rect x="330" y="10" width="4" height="10" rx="2" fill="#6b4423"></rect>
+            <rect x="338" y="8" width="4" height="14" rx="2" fill="#6b4423"></rect>
+            <rect x="346" y="11" width="4" height="8" rx="2" fill="#6b4423"></rect>
+          </svg>
+          <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9eb8ad; flex: none;">{{ playBLabel }} · 16.2s · 24 kHz</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- BOTTOM: Clean 2-Pane Voice Binding & Persona Editor -->
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; flex: 1; align-items: stretch;">
+
+      <!-- Left Main Pane: 3 Unified Voice Input Paths -->
+      <section aria-label="Voice binding workspace" style="flex: 999 1 620px; min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; border-bottom: 1px solid {{t.lineSoft}};">
+          <div style="display: inline-flex; align-items: center; gap: 8px;">
+            <span style="width: 9px; height: 9px; border-radius: 999px; background: {{activeHostColor}};"></span>
+            <h2 style="margin: 0; font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15px; font-weight: 700;">Bind Voice for {{ activeHostTitle }}</h2>
+          </div>
+
+          <div role="group" aria-label="Voice input path" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}};">
+            <button type="button" onClick="{{ setPathPreset }}" aria-pressed="{{ isPreset }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{pPresetBg}}; color: {{pPresetFg}}; font-size: 12px; font-weight: 700;">Shared Presets</button>
+            <button type="button" onClick="{{ setPathUpload }}" aria-pressed="{{ isUpload }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{pUploadBg}}; color: {{pUploadFg}}; font-size: 12px; font-weight: 700;">Upload Clip</button>
+            <button type="button" onClick="{{ setPathDesign }}" aria-pressed="{{ isDesign }}" style="min-height: 28px; padding: 0 11px; border: 0; border-radius: 7px; background: {{pDesignBg}}; color: {{pDesignFg}}; font-size: 12px; font-weight: 700;">Voice Design</button>
+          </div>
+        </div>
+
+        <div style="padding: 16px 18px; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+
+          <!-- PATH 1: Shared Presets -->
+          <sc-if value="{{ isPreset }}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-direction: column; gap: 14px;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+                <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+                  <sc-for list="{{ filterChips }}" as="fc" hint-placeholder-count="4">
+                    <button type="button" onClick="{{ fc.pick }}" aria-pressed="{{ fc.active }}" style="min-height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid {{fc.border}}; background: {{fc.bg}}; color: {{fc.fg}}; font-size: 12px; font-weight: 600;">{{ fc.label }}</button>
+                  </sc-for>
+                </div>
+                <span style="font-size: 12px; color: {{t.muted}};">Shared across Drama 3 · Soundstage · Podcast</span>
+              </div>
+
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 12px;">
+                <sc-for list="{{ visiblePresets }}" as="p" hint-placeholder-count="6">
+                  <div style="padding: 13px 14px; border-radius: 12px; border: 1.5px solid {{p.border}}; background: {{p.bg}}; display: flex; flex-direction: column; gap: 9px;">
+                    <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;">
+                      <div>
+                        <div style="font-size: 13.5px; font-weight: 700; color: {{t.text}};">{{ p.name }}</div>
+                        <div style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">{{ p.group }} · {{ p.dur }} · {{ p.lang }}</div>
+                      </div>
+                      <sc-if value="{{ p.hasBadge }}" hint-placeholder-val="{{ false }}">
+                        <span style="padding: 2px 8px; border-radius: 999px; background: {{p.badgeBg}}; color: {{p.badgeFg}}; font-size: 10.5px; font-weight: 700;">{{ p.badgeText }}</span>
+                      </sc-if>
+                    </div>
+                    <div style="font-size: 12px; color: {{t.muted}}; line-height: 1.45;">{{ p.desc }}</div>
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 4px;">
+                      <button type="button" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px;">
+                        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                        <span>Audition</span>
+                      </button>
+                      <button type="button" onClick="{{ p.bind }}" style="min-height: 28px; padding: 0 11px; border-radius: 7px; border: 1px solid {{p.btnBorder}}; background: {{p.btnBg}}; color: {{p.btnFg}}; font-size: 12px; font-weight: 700;">{{ p.btnLabel }}</button>
+                    </div>
+                  </div>
+                </sc-for>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- PATH 2: Upload Clip -->
+          <sc-if value="{{ isUpload }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 12px;">
+              <div style="padding: 18px; border-radius: 12px; border: 1.5px dashed {{t.accentBorder}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 6px;">
+                <strong style="font-size: 14px; color: {{t.text}};">Drop a clean single-speaker reference clip (3 s – 3 min)</strong>
+                <span style="font-size: 12.5px; color: {{t.muted}};">Auto-strips leading/trailing silence, validates single-speaker clarity, and resamples to <strong>24 kHz mono WAV</strong>.</span>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px;">
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Speaker name</span>
+                  <input type="text" placeholder="e.g. Alex" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Preset group</span>
+                  <input type="text" value="Podcast" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+                </label>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px;">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Voice style note (optional)</span>
+                <input type="text" placeholder="Warm studio host, close-mic clarity" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px;">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Transcript (optional — auto-labeled if blank)</span>
+                <input type="text" placeholder="Exact spoken transcript for Drama 3 / Soundstage reuse" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+              </label>
+              <div style="display: flex; justify-content: flex-end; gap: 10px; padding-top: 4px;">
+                <button type="button" style="min-height: 36px; padding: 0 16px; border-radius: 9px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-weight: 700;">Trim, Resample 24 kHz &amp; Bind</button>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- PATH 3: Voice Design -->
+          <sc-if value="{{ isDesign }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 12px;">
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 10px;">
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Speaker name</span>
+                  <input type="text" value="{{ activeHostName }}" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Voice Design engine</span>
+                  <select style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+                    <option>Qwen3-TTS Voice Design</option>
+                    <option>Maya1 Voice Design</option>
+                  </select>
+                </label>
+                <label style="display: flex; flex-direction: column; gap: 4px;">
+                  <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Language</span>
+                  <select style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+                    <option>English</option>
+                    <option>中文</option>
+                  </select>
+                </label>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px;">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Voice description (pre-filled from episode planner)</span>
+                <textarea rows="3" style="padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; line-height: 1.45;">{{ activeVoiceDesc }}</textarea>
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px;">
+                <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Anchor preview speech (10–20 s calm sentences)</span>
+                <textarea rows="3" style="padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; line-height: 1.45;">Welcome back to the studio. Today we are unpacking how sparse 122B full-duplex audio models keep latency razor sharp on a single workstation.</textarea>
+              </label>
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px;">
+                <span style="font-size: 12px; color: {{t.muted}};">Auto-unloads VRAM after caching 24 kHz WAV</span>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+                  <button type="button" style="min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">Synthesize Both Missing</button>
+                  <button type="button" style="min-height: 34px; padding: 0 14px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">Synthesize, Save &amp; Bind</button>
+                </div>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+      </section>
+
+      <!-- Right Pane (390px): Host Persona & Continuity Card -->
+      <aside aria-label="Host persona card" style="flex: 0 1 390px; min-width: 310px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid {{t.lineSoft}};">
+          <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15px;">Persona Card · {{ activeHostTitle }}</strong>
+          <button type="button" style="min-height: 30px; padding: 0 12px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700;">Save Card</button>
+        </div>
+
+        <div style="padding: 15px 16px; display: flex; flex-direction: column; gap: 12px; flex: 1;">
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;">
+            <label style="display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Display name</span>
+              <input type="text" value="{{ activeHostName }}" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-weight: 600;">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Stereo pan</span>
+              <input type="text" value="{{ activePan }}" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-family: 'JetBrains Mono', monospace; font-weight: 600;">
+            </label>
+          </div>
+
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Vocal register</span>
+            <input type="text" value="{{ activeRegister }}" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+          </label>
+
+          <label style="display: flex; flex-direction: column; gap: 4px; flex: 1;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Persona &amp; conversational style ([Your Persona])</span>
+            <textarea rows="6" style="flex: 1; padding: 9px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; line-height: 1.5; resize: vertical;">{{ activePersona }}</textarea>
+          </label>
+
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Natural backchannels</span>
+            <input type="text" value="{{ activeBackchannels }}" style="padding: 7px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+          </label>
+
+          <div style="padding: 11px 13px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; font-size: 12px; color: {{t.muted}}; line-height: 1.45;">
+            <strong style="color: {{t.text}};">20 s Continuity Anchor:</strong> The first 20 s of each bound preset stays locked as the acoustic prefix across every chapter, chained seamlessly with a 3.5 s tail from Chapter k−1.
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      activeHost: 'a',
+      path: 'preset',
+      filter: 'All',
+      boundA: 'Alex · Warm Baritone',
+      boundB: 'Maya · Bright Mezzo',
+      playingA: false,
+      playingB: false
+    };
+  }
+
+  getTheme() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    if (dark) {
+      return {
+        bg: '#0d1512', surface: '#14201c', raised: '#1a2924', lane: '#21332d',
+        line: '#2b3e37', lineSoft: '#22332d', text: '#edf4f0', muted: '#9db5aa',
+        accent: '#5cd6b8', accentInk: '#08241d', accentSoft: '#17352d', accentBorder: '#2c5c4e', accentText: '#7be4ca',
+        ok: '#8fe0ad', okBg: '#1b3a29', okBorder: '#2c5b41', okDot: '#4cd384',
+        hostA: '#74c0fc', hostASoft: '#162b3e', hostALine: '#2d5278',
+        hostB: '#ffa94d', hostBSoft: '#3a2312', hostBLine: '#7a4b20'
+      };
+    }
+    return {
+      bg: '#f2f5f3', surface: '#ffffff', raised: '#f6f9f7', lane: '#e8efec',
+      line: '#d5dfda', lineSoft: '#e4ece8', text: '#111d19', muted: '#42544d',
+      accent: '#097261', accentInk: '#ffffff', accentSoft: '#dff2ec', accentBorder: '#9cd6c6', accentText: '#065548',
+      ok: '#176239', okBg: '#e3f4ea', okBorder: '#b7e2c8', okDot: '#23a35a',
+      hostA: '#16599c', hostASoft: '#e8f2fc', hostALine: '#b6d2f0',
+      hostB: '#a83b0e', hostBSoft: '#fdf0e7', hostBLine: '#f0c6a8'
+    };
+  }
+
+  renderVals() {
+    const t = this.getTheme();
+    const isHostA = this.state.activeHost === 'a';
+    const path = this.state.path;
+    const isPreset = path === 'preset';
+    const isUpload = path === 'upload';
+    const isDesign = path === 'design';
+
+    const groups = ['All', 'Podcast', 'Drama 3', 'Soundstage'];
+    const filterChips = groups.map((g) => {
+      const active = this.state.filter === g;
+      return {
+        label: g,
+        active,
+        bg: active ? t.accentSoft : t.raised,
+        border: active ? t.accentBorder : t.line,
+        fg: active ? t.accentText : t.muted,
+        pick: () => this.setState({ filter: g })
+      };
+    });
+
+    const allPresets = [
+      { name: 'Alex · Warm Baritone', group: 'Podcast', dur: '18.4s', lang: 'EN', desc: 'Grounded close-mic radio host, crisp articulation, calm pacing for deep tech explainers.' },
+      { name: 'Maya · Bright Mezzo', group: 'Podcast', dur: '16.2s', lang: 'EN', desc: 'Lively conversational co-host with expressive rises, quick wit, and crisp studio presence.' },
+      { name: 'Lin · Studio Anchor', group: 'Podcast', dur: '19.0s', lang: 'ZH/EN', desc: 'Bilingual narrator and host, steady resonant timbre suited for long-form analysis.' },
+      { name: 'Devon · Late-Night Radio', group: 'Soundstage', dur: '14.8s', lang: 'EN', desc: 'Relaxed low-mid tone with subtle warmth and natural conversational breath.' },
+      { name: 'Sora · Sharp Analyst', group: 'Drama 3', dur: '15.5s', lang: 'EN', desc: 'Crisp, fast-paced vocal energy ideal for skeptical counterpoints and debate.' },
+      { name: 'Chen · Tech Storyteller', group: 'Drama 3', dur: '17.6s', lang: 'ZH', desc: 'Natural Mandarin podcast host with clean diction and conversational phrasing.' }
+    ];
+
+    const filtered = this.state.filter === 'All' ? allPresets : allPresets.filter((p) => p.group === this.state.filter);
+    const visiblePresets = filtered.map((p) => {
+      const isA = p.name === this.state.boundA;
+      const isB = p.name === this.state.boundB;
+      const isCurrent = (isHostA && isA) || (!isHostA && isB);
+      let hasBadge = false;
+      let badgeText = '';
+      let badgeBg = t.accentSoft;
+      let badgeFg = t.accentText;
+      if (isA) { hasBadge = true; badgeText = 'Host A'; badgeBg = t.hostASoft; badgeFg = t.hostA; }
+      else if (isB) { hasBadge = true; badgeText = 'Host B'; badgeBg = t.hostBSoft; badgeFg = t.hostB; }
+      return {
+        ...p,
+        hasBadge, badgeText, badgeBg, badgeFg,
+        border: isCurrent ? t.accent : t.line,
+        bg: isCurrent ? t.accentSoft : t.raised,
+        btnBg: isCurrent ? t.surface : t.accent,
+        btnBorder: isCurrent ? t.accentBorder : t.accent,
+        btnFg: isCurrent ? t.accentText : t.accentInk,
+        btnLabel: isCurrent ? 'Bound' : (isHostA ? 'Bind to Host A' : 'Bind to Host B'),
+        bind: () => this.setState(isHostA ? { boundA: p.name } : { boundB: p.name })
+      };
+    });
+
+    return {
+      t,
+      isHostA, isHostB: !isHostA,
+      boundA: this.state.boundA,
+      boundB: this.state.boundB,
+      cardABorder: isHostA ? t.hostA : t.line,
+      cardBBorder: !isHostA ? t.hostB : t.line,
+      selABtnBg: isHostA ? t.hostA : t.hostASoft,
+      selABtnFg: isHostA ? '#ffffff' : t.hostA,
+      selABtnLabel: isHostA ? 'Editing A' : 'Select A',
+      selBBtnBg: !isHostA ? t.hostB : t.hostBSoft,
+      selBBtnFg: !isHostA ? '#ffffff' : t.hostB,
+      selBBtnLabel: !isHostA ? 'Editing B' : 'Select B',
+      playALabel: this.state.playingA ? 'Playing' : 'Preview',
+      playBLabel: this.state.playingB ? 'Playing' : 'Preview',
+      activeHostColor: isHostA ? t.hostA : t.hostB,
+      activeHostTitle: isHostA ? 'Host A (Alex)' : 'Host B (Maya)',
+      activeHostName: isHostA ? 'Alex' : 'Maya',
+      activePan: isHostA ? '-0.20 (L20%)' : '+0.20 (R20%)',
+      activeRegister: isHostA ? 'Male · Warm Close-Mic Baritone' : 'Female · Crisp Studio Mezzo-Soprano',
+      activePersona: isHostA
+        ? 'Curious systems architect who translates complex GPU and audio pipelines into vivid everyday analogies. Keeps rhythm brisk, leaves clean pauses for Maya to jump in, and avoids lecturing.'
+        : 'Sharp, playful producer who challenges hype with practical creator questions. Uses quick natural reactions, brings real studio workflow stories, and lands memorable chapter transitions.',
+      activeBackchannels: isHostA ? 'right, exactly, yeah totally, wait hold on' : 'mm-hmm, totally, no way, fair point',
+      activeVoiceDesc: isHostA
+        ? 'A male voice: early thirties, warm close-mic baritone with clean studio acoustics and calm, engaging podcast cadence. Dry speech, zero background noise.'
+        : 'A female voice: late twenties, bright clear mezzo-soprano with crisp consonants and lively conversational rhythm. Dry studio speech, no music or reverb.',
+      isPreset, isUpload, isDesign,
+      pPresetBg: isPreset ? t.surface : 'transparent', pPresetFg: isPreset ? t.text : t.muted,
+      pUploadBg: isUpload ? t.surface : 'transparent', pUploadFg: isUpload ? t.text : t.muted,
+      pDesignBg: isDesign ? t.surface : 'transparent', pDesignFg: isDesign ? t.text : t.muted,
+      filterChips,
+      visiblePresets,
+      selectA: () => this.setState({ activeHost: 'a' }),
+      selectB: () => this.setState({ activeHost: 'b' }),
+      togglePlayA: () => this.setState({ playingA: !this.state.playingA, playingB: false }),
+      togglePlayB: () => this.setState({ playingB: !this.state.playingB, playingA: false }),
+      setPathPreset: () => this.setState({ path: 'preset' }),
+      setPathUpload: () => this.setState({ path: 'upload' }),
+      setPathDesign: () => this.setState({ path: 'design' })
+    };
+  }
+}
+</script>
+</body>
+</html>
