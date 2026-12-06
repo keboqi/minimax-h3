@@ -16,9 +16,10 @@ from typing import Any
 
 from h3_app.contracts import GENERATION_FIELDS
 from h3_app.policy import h3_latent_upscale_dimensions
+from h3_app.settings import H3_MAX_DURATION_SECONDS
 
-# Whole seconds, within the H3 clip limit; a continuing scene's overlap must fit with room to spare.
-SCENE_SECONDS = tuple(range(5, 16))
+# Whole seconds per scene; scenes over 15 s use sequential context windows inside H3.
+SCENE_SECONDS = tuple(range(5, H3_MAX_DURATION_SECONDS + 1))
 OVERLAP_FRAMES = (22, 39, 56)
 DEFAULT_OVERLAP = 39
 MAX_TAKES_PER_RUN = 4

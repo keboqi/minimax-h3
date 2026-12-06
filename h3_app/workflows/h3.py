@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import MISSING, dataclass, fields, replace
 import hashlib
 import inspect
 import json
@@ -25,6 +25,7 @@ from h3_app.catalog import (
     H3_CODECOPSD_LORA_NODE,
     H3_COMBINE_AV_LATENT_NODE,
     H3_CONTINUATION_PREFIX_NODE,
+    H3_CONTEXT_WINDOWS_NODE,
     H3_ENCODE_AV_TAIL_NODE,
     H3_LOAD_AV_LATENT_NODE,
     H3_TAIL_FRAMES,
@@ -70,6 +71,7 @@ from h3_app.remake.model import refine_tail_steps
 from h3_app.model_types import ModelConfig, trt_vae_engine_name
 from h3_app.policy import (
     frame_length,
+    h3_context_window_plan,
     h3_latent_upscale_dimensions,
     image_sampling_length,
     is_builtin_turbo_variant,
@@ -744,6 +746,31 @@ def add_refinement_schedule(
     return refine_sigmas_ref, refinement_sampler
 
 
+def _add_context_windows(
+    graph: Graph,
+    model_ref: list[Any],
+    *,
+    context_length: int,
+    context_overlap: int,
+    fuse_method: str,
+    sequential_steps: int,
+    carry_frames: int,
+) -> list[Any]:
+    return Graph.out(
+        graph.add(
+            H3_CONTEXT_WINDOWS_NODE,
+            model=model_ref,
+            context_length=int(context_length),
+            context_overlap=int(context_overlap),
+            fuse_method=str(fuse_method),
+            freenoise=False,
+            split_conds_to_windows=False,
+            sequential_steps=int(sequential_steps),
+            carry_frames=int(carry_frames),
+        )
+    )
+
+
 def finish_sampling(
     graph: Graph,
     *,
@@ -782,6 +809,7 @@ def finish_sampling(
     manual_sigmas: str | None = None,
     noise_ref: list[Any] | None = None,
     prepare_refinement: Callable[[list[Any]], list[Any]] | None = None,
+    context_windows: dict[str, Any] | None = None,
 ) -> None:
     result_format = normalize_result_format(result_format)
     stage_offload_enabled_ref: list[Any] | None = None
@@ -817,13 +845,24 @@ def finish_sampling(
     if refinement_variant in H3_REGENERATE_MODELS:
         latent_upscale_refine_steps = 3
     noise_ref = noise_ref or Graph.out(graph.add("RandomNoise", noise_seed=int(seed)))
+    stage1_model_ref = model_ref
+    if context_windows is not None:
+        stage1_model_ref = _add_context_windows(
+            graph,
+            model_ref,
+            context_length=context_windows["context_length"],
+            context_overlap=context_windows["context_overlap"],
+            fuse_method=context_windows["fuse_method"],
+            sequential_steps=context_windows["sequential_steps"],
+            carry_frames=context_windows["carry_frames"],
+        )
     refinement_model_ref = (
         h3_refinement_attention_model(
             graph, refinement_model_ref or model_ref,
             refine_steps=latent_upscale_refine_steps, veda_dense_tail=veda_dense_tail,
         )
         if latent_upscale_model_name is not None
-        else model_ref
+        else stage1_model_ref
     )
     if latent_upscale_model_name is not None:
         refinement_guard = graph.add(
@@ -832,6 +871,16 @@ def finish_sampling(
             min_video_volume=1_500_000,
         )
         refinement_model_ref = Graph.out(refinement_guard)
+        if context_windows is not None and context_windows.get("stage2_context_length"):
+            refinement_model_ref = _add_context_windows(
+                graph,
+                refinement_model_ref,
+                context_length=context_windows["stage2_context_length"],
+                context_overlap=context_windows["context_overlap"],
+                fuse_method=context_windows["fuse_method"],
+                sequential_steps=0,
+                carry_frames=context_windows["carry_frames"],
+            )
     guider = graph.add(
         "BasicGuider", model=refinement_model_ref, conditioning=conditioning_ref
     )
@@ -864,7 +913,7 @@ def finish_sampling(
         )
         initial_guider = graph.add(
             "BasicGuider",
-            model=model_ref,
+            model=stage1_model_ref,
             conditioning=initial_conditioning_ref,
         )
         initial_sampled = graph.add(
@@ -1200,6 +1249,25 @@ def _build_h3_graph(
     the media identities for the conditioning cache key.
     """
     o = options
+    result_format = normalize_result_format(o.result_format)
+    target_width = snap32(o.width)
+    target_height = snap32(o.height)
+    active_turbo = (
+        o.turbo_variant
+        if (o.turbo_lora_name or is_builtin_turbo_variant(o.turbo_variant))
+        else None
+    )
+    context_windows = h3_context_window_plan(
+        result_format,
+        target_width,
+        target_height,
+        o.duration,
+        o.steps,
+        latent_upscale=o.latent_upscale_model_name is not None,
+        turbo_variant=active_turbo,
+    )
+    if context_windows is not None and str(o.cache_mode).strip().lower() != "off":
+        o = replace(o, cache_mode="Off")
     graph = Graph()
     model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(
         graph, o, veda_key, use_codecopsd=use_codecopsd,
@@ -1213,7 +1281,6 @@ def _build_h3_graph(
         available_nodes=o.available_nodes,
         has_visual_conditioning=has_visual_conditioning,
     )
-    result_format = normalize_result_format(o.result_format)
     normalized_image_vae = normalize_image_vae(o.image_vae)
     single_frame_images = (
         result_format == "Image" and normalized_image_vae == SINGLE_FRAME_IMAGE_VAE
@@ -1229,8 +1296,6 @@ def _build_h3_graph(
         )
         image_vae_ref = Graph.out(image_loader)
 
-    target_width = snap32(o.width)
-    target_height = snap32(o.height)
     source_width, source_height = target_width, target_height
     if o.latent_upscale_model_name is not None:
         source_width, source_height, target_width, target_height = (
@@ -1349,11 +1414,6 @@ def _build_h3_graph(
             if initial_h3 == target_h3
             else bridge(initial_conditioning)
         )
-    active_turbo = (
-        o.turbo_variant
-        if (o.turbo_lora_name or is_builtin_turbo_variant(o.turbo_variant))
-        else None
-    )
     finish_sampling(
         graph,
         model_ref=model_ref,
@@ -1401,6 +1461,7 @@ def _build_h3_graph(
         continuation_ref=continuation_ref,
         continuation_frames=o.continuation_frames,
         latent_output_prefix=o.latent_output_prefix,
+        context_windows=context_windows,
     )
     return graph.nodes
 
@@ -1707,6 +1768,7 @@ def required_nodes_for(
     smart_stage_offload: bool = False,
     text_encoder_name: str = "",
     use_codecopsd: bool = False,
+    use_context_windows: bool = False,
 ) -> set[str]:
     result_format = normalize_result_format(result_format)
     common = {
@@ -1780,6 +1842,8 @@ def required_nodes_for(
                 H3_CONDITIONING_CACHE_NODE,
                 H3_STAGE_OFFLOAD_POLICY_NODE,
             }
+    if use_context_windows:
+        common.add(H3_CONTEXT_WINDOWS_NODE)
     if "convrot" in model_filename.lower():
         common.add(CHUNK_FEED_FORWARD_NODE)
     if str(cache_mode).strip().lower() == "firstblockcache":

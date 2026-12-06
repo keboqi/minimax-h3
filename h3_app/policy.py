@@ -17,6 +17,13 @@ from h3_app.catalog import (
     DEFAULT_IMAGE_VAE,
     DEFAULT_RESULT_FORMAT,
     DEFAULT_TURBO,
+    H3_CONTEXT_WINDOW_CARRY_FRAMES,
+    H3_CONTEXT_WINDOW_COMPACT_FRAMES,
+    H3_CONTEXT_WINDOW_FUSE_METHOD,
+    H3_CONTEXT_WINDOW_LONG_FRAMES,
+    H3_CONTEXT_WINDOW_OVERLAP_FRAMES,
+    H3_CONTEXT_WINDOW_PIXEL_THRESHOLD,
+    H3_SINGLE_WINDOW_MAX_FRAMES,
     LEGACY_TURBO_VARIANTS,
     H3_LATENT_UPSCALE_STANDARD,
     H3_REGENERATE_MODELS,
@@ -403,6 +410,94 @@ def collect_reference_slots(*groups: Any) -> list[str]:
 
 def video_latent_t(frame_count: int) -> int:
     return 2 if frame_count <= 5 else ((frame_count - 5) // 17) * 5 + 2
+
+
+def h3_uses_context_windows(result_format: str, duration: float) -> bool:
+    """Whether a single H3 run exceeds the native 15 s window and needs sequential context windows."""
+    return (
+        normalize_result_format(result_format) != "Image"
+        and frame_length(duration) > H3_SINGLE_WINDOW_MAX_FRAMES
+    )
+
+
+def h3_context_window_length(width: int, height: int) -> int:
+    """17n+5 window length in pixel frames sized to keep per-window token count bounded."""
+    return (
+        H3_CONTEXT_WINDOW_LONG_FRAMES
+        if int(width) * int(height) <= H3_CONTEXT_WINDOW_PIXEL_THRESHOLD
+        else H3_CONTEXT_WINDOW_COMPACT_FRAMES
+    )
+
+
+def h3_context_window_sequential_steps(steps: int) -> int:
+    """Number of sequential warm-up steps before the joint pyramid-fused finish."""
+    total = int(steps)
+    if total <= 1:
+        return 0
+    if total <= 4:
+        return total - 1
+    if total <= 8:
+        return total - 2
+    return max(1, total - max(2, round(total / 3)))
+
+
+def h3_context_window_count(
+    frames: int,
+    context_length: int,
+    overlap: int = H3_CONTEXT_WINDOW_OVERLAP_FRAMES,
+) -> int:
+    """Exact window count produced by ComfyUI STATIC_STANDARD on H3 video latents."""
+    total_latents = video_latent_t(int(frames))
+    window_latents = video_latent_t(int(context_length))
+    if total_latents <= window_latents:
+        return 1
+    overlap_latents = min(video_latent_t(int(overlap)), window_latents - 5)
+    stride = max(1, window_latents - overlap_latents)
+    return 1 + math.ceil((total_latents - window_latents) / stride)
+
+
+def h3_context_window_plan(
+    result_format: str,
+    width: int,
+    height: int,
+    duration: float,
+    steps: int,
+    *,
+    latent_upscale: bool = False,
+    turbo_variant: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolved sequential context-window plan for >15 s H3 runs, or None for single-window clips."""
+    if not h3_uses_context_windows(result_format, duration):
+        return None
+    frames = frame_length(duration)
+    target_width, target_height = int(width), int(height)
+    if latent_upscale:
+        stage1_width, stage1_height, target_width, target_height = h3_latent_upscale_dimensions(
+            target_width, target_height
+        )
+    else:
+        stage1_width, stage1_height = target_width, target_height
+    stage1_steps = 6 if turbo_variant == PIKA_FLEX else int(steps)
+    sequential_steps = h3_context_window_sequential_steps(stage1_steps)
+    stage1_length = h3_context_window_length(stage1_width, stage1_height)
+    stage2_length = h3_context_window_length(target_width, target_height) if latent_upscale else None
+    overlap = H3_CONTEXT_WINDOW_OVERLAP_FRAMES
+    return {
+        "frames": frames,
+        "context_length": stage1_length,
+        "stage2_context_length": stage2_length,
+        "context_overlap": overlap,
+        "carry_frames": H3_CONTEXT_WINDOW_CARRY_FRAMES,
+        "fuse_method": H3_CONTEXT_WINDOW_FUSE_METHOD,
+        "sequential_steps": sequential_steps,
+        "joint_steps": max(0, stage1_steps - sequential_steps),
+        "stage1_windows": h3_context_window_count(frames, stage1_length, overlap),
+        "stage2_windows": (
+            h3_context_window_count(frames, stage2_length, overlap)
+            if stage2_length is not None
+            else 0
+        ),
+    }
 
 
 def estimate_packed_tokens(

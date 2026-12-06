@@ -290,6 +290,7 @@ def generate(
                 MODEL_SPECS["codecopsd_ref2va_lora"].expected_sha256 if prepared.effective_codecopsd else None
             ),
             sampled_frames=prepared.generation_frames,
+            context_windows=prepared.context_windows,
             use_trt_vae=request.output.use_trt_vae,
             use_int8_vae=request.output.use_int8_vae,
             video_encoder=request.output.video_encoder,
@@ -393,6 +394,18 @@ def generate(
                 f"{prepared.resolved_width}×{prepared.resolved_height} · "
                 f"{refinement_status}"
                 f"{prepared.resolved_latent_upscale_method}."
+            )
+        if prepared.context_windows:
+            cw = prepared.context_windows
+            stage2_note = (
+                f"; Stage 2 joint-only {cw['stage2_context_length']}f windows ({cw['stage2_windows']} windows)"
+                if cw["stage2_context_length"] is not None
+                else ""
+            )
+            queued_status += (
+                f"\n\nLong video context windows: {cw['stage1_windows']} windows of {cw['context_length']}f "
+                f"({cw['context_overlap']}f overlap, {cw['carry_frames']}f carry, {cw['fuse_method']} fuse) · "
+                f"{cw['sequential_steps']} sequential + {cw['joint_steps']} joint steps{stage2_note}."
             )
         if prepared.cache_note:
             queued_status += f"\n\nAcceleration notice: {prepared.cache_note}"

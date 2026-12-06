@@ -18,10 +18,11 @@ only the window itself scrolls.
 **New storyboard** asks for a name, a story and how scenes connect, and previews the
 scenes as you type. Separate scene
 prompts with `---` on its own line. Blank lines inside a scene stay in its prompt; text
-without a separator creates one scene. A scene is 5 to 15 whole seconds long. A
+without a separator creates one scene. A scene is 5 to 60 whole seconds long (scenes over
+15 seconds use ComfyUI's sequential context windows with a joint finish). A
 `---N---` line, such as `---6---`, also sets the length of the scene after it, so the
 first scene can start with one. Scenes without one use **Usual scene length**; a length
-outside 5–15 stops Create and names the scene. *Continue one into the next* makes every later
+outside 5–60 stops Create and names the scene. *Continue one into the next* makes every later
 scene continue; *Every scene starts fresh* makes them separate shots joined by cuts.
 Either can be changed per scene. In Studio, the storyboard copies your current
 **MiniMax H3** settings, as last saved on the MiniMax H3 page,
@@ -154,7 +155,7 @@ A scene can be a video you already have instead of a generated clip, so the scen
 it extend that video. **Add video from Media** at the end of the filmstrip, or **Insert
 video after** above a scene, adds one. Choose the video from the Media library or upload
 one, then set **In** and **Out** (type the seconds, or **Set from player**). By default it
-uses the whole video, and it isn't limited to 5–15 seconds.
+uses the whole video, and it isn't limited to 5–60 seconds.
 
 **Fit to the storyboard** decides how a video of another shape fills the storyboard's
 size. **Resize** (the default) scales the whole frame to it, stretching or squeezing a

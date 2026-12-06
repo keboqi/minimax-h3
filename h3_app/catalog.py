@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from h3_app.settings import (
     BUILTIN_TURBO,
     DEFAULT_PRESET,
+    H3_MAX_DURATION_SECONDS,
+    H3_MIN_DURATION_SECONDS,
+    H3_SINGLE_WINDOW_MAX_SECONDS,
     PRESETS,
     PRESET_MODEL_PROFILES,
     H3_REGENERATE_16, H3_REGENERATE_384,
@@ -492,6 +495,16 @@ STORYBOARD_NODES = frozenset({H3_CONTINUATION_PREFIX_NODE, H3_SAVE_AV_LATENT_NOD
 # Only a scene that continues a video from Media needs it.
 H3_ENCODE_AV_TAIL_NODE = "H3EncodeAVTail"
 H3_TAIL_FRAMES = 73
+
+# ComfyUI native sequential context windows for >15 s single-clip / single-scene H3 runs (#17993).
+H3_CONTEXT_WINDOWS_NODE = "MiniMaxH3ContextWindows"
+H3_SINGLE_WINDOW_MAX_FRAMES = 362  # frame_length(15): 17*21 + 5
+H3_CONTEXT_WINDOW_LONG_FRAMES = 243  # ~10.1 s (17*14 + 5) for <= 768p canvases
+H3_CONTEXT_WINDOW_COMPACT_FRAMES = 124  # ~5.2 s (17*7 + 5) for > 768p canvases / Stage-2 refinement
+H3_CONTEXT_WINDOW_PIXEL_THRESHOLD = 1_100_000
+H3_CONTEXT_WINDOW_OVERLAP_FRAMES = 39  # 17*2 + 5
+H3_CONTEXT_WINDOW_CARRY_FRAMES = 5  # 17*0 + 5 (2 video latents; audio overlap held in full)
+H3_CONTEXT_WINDOW_FUSE_METHOD = "pyramid"
 
 
 H3_SINGLE_FRAME_VAE_LOADER_NODE = "H3SingleFrameVAELoader"

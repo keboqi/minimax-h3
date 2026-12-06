@@ -406,13 +406,28 @@
     saveUi({aspect, tier});
     return change("resolution", {}, {tier, name});
   };
+  const updateDurationDisplay = (raw) => {
+    const seconds = Number(raw);
+    const singleMax = Number(app.boot?.limits?.single_window_max || 15);
+    $("duration-value").textContent = `${seconds.toFixed(1)} s`;
+    const note = $("duration-note");
+    if (note) {
+      note.hidden = !(seconds > singleMax);
+      note.textContent = seconds > singleMax
+        ? `Over ${singleMax} s: sampled with sequential context windows and joint finish (sampling cache acceleration is turned off).`
+        : "";
+    }
+  };
   const renderOutput = () => {
     const busy = false;
     $("preset").replaceChildren(...app.boot.choices.preset.map((name) => h("button", {
       type: "button", "aria-pressed": String(name === v("preset")), text: name, disabled: busy, onclick: () => change("preset", {preset: name}),
     })));
+    const [durLow, durHigh] = app.boot.limits.duration || [2, 60];
+    $("duration").min = String(durLow);
+    $("duration").max = String(durHigh);
     if (document.activeElement !== $("duration")) $("duration").value = v("duration");
-    $("duration-value").textContent = `${Number($("duration").value).toFixed(1)} s`;
+    updateDurationDisplay($("duration").value);
     const [low, high] = app.boot.limits.batch;
     seg($("batch"), Array.from({length: high - low + 1}, (_, index) => low + index), v("batch_count"), (value) => change("batch_count", {batch_count: value}));
     const chosen = sizeChoice();
@@ -750,7 +765,7 @@
       take(answer);
     }));
     $("prompt").addEventListener("blur", guard(savePrompt));
-    $("duration").addEventListener("input", () => { $("duration-value").textContent = `${Number($("duration").value).toFixed(1)} s`; });
+    $("duration").addEventListener("input", () => { updateDurationDisplay($("duration").value); });
     $("duration").addEventListener("change", () => change("duration", {duration: Number($("duration").value)}));
     $("run").addEventListener("click", () => { app.progress = []; app.take = 0; startRun("/generate"); });
     $("stop").addEventListener("click", () => interrupt("generate"));

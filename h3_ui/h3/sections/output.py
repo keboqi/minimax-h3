@@ -3,6 +3,8 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping
+from h3_app.settings import H3_MAX_DURATION_SECONDS, H3_MIN_DURATION_SECONDS
+
 import gradio as gr
 
 from h3_app.catalog import H3_EDIT_SIZE_CAP, H3_EDIT_SIZE_MATCH
@@ -52,7 +54,8 @@ def build_workspace_output(defaults, services, root, *, details_parent=None, det
         gr.Markdown("### Output essentials")
         with gr.Row():
             duration = gr.Slider(
-                2, 15, value=defaults["duration"], step=0.5, label="Seconds"
+                H3_MIN_DURATION_SECONDS, H3_MAX_DURATION_SECONDS,
+                value=defaults["duration"], step=0.5, label="Seconds",
             )
             batch_count = gr.Slider(
                 services.MIN_VIDEO_BATCH_COUNT,

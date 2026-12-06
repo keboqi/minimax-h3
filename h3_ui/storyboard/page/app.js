@@ -2194,7 +2194,11 @@
         h("div", {className: "timing-meter-net"})),
       h("div", {className: "timing-meter-legend mono"},
         h("span", {}, item.flow ? `Overlap: ${Number(overlapSec.toFixed(1))}s (${overlapFrames}f)` : "Fresh shot · No overlap"),
-        h("span", {}, `Net added: +${netSec}s`)));
+        h("span", {}, `Net added: +${netSec}s`)),
+      !imported && item.seconds > 15
+        ? h("p", {className: "small muted", id: "scene-long-note", style: "margin:6px 0 0"},
+          "Over 15 s: sampled with sequential context windows + joint finish (sampling cache acceleration is turned off).")
+        : null);
   };
 
   const scenePanel = () => {
@@ -2340,6 +2344,8 @@
             const val = Number(event.target.value);
             edit("seconds", val);
             $("seconds-label").textContent = `Length: ${val} s`;
+            const summary = $("timing-meter-summary");
+            if (summary) summary.replaceWith(timingMeterSummary(scene()));
           }}),
           timingMeterSummary(item)),
         h("div", {className: "split"},

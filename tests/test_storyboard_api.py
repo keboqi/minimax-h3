@@ -149,8 +149,8 @@ class StoryboardApiTests(unittest.TestCase):
 
     def test_bad_specs_are_refused_before_anything_is_stored(self):
         cases = (
-            (self.spec(scenes=[{"prompt": "x", "seconds": 16}]), "5 to 15 whole seconds"),
-            (self.spec(scenes=[{"prompt": "x", "seconds": 7.5}]), "5 to 15 whole seconds"),
+            (self.spec(scenes=[{"prompt": "x", "seconds": 61}]), "5 to 60 whole seconds"),
+            (self.spec(scenes=[{"prompt": "x", "seconds": 7.5}]), "5 to 60 whole seconds"),
             (self.spec(scenes=[{"prompt": "x", "cast": ["Leo"]}]), "Leo, who is not in the cast"),
             (self.spec(scenes=[{"prompt": "x", "first_image": "missing.png"}]), "missing.png is named"),
             (self.spec(scenes=[{"prompt": "x", "camera": "dolly"}]), "Unknown scene 1 field"),

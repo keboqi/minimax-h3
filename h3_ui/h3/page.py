@@ -278,7 +278,7 @@ class H3PageState(OwnerPageState):
                 "board": storyboard_id, "scene": scene_id, "source": source, "prefix_frames": prefix_frames,
             })
             width, height = size
-            duration = min(15, max(2, round(duration * 2) / 2))
+            duration = min(catalog.H3_MAX_DURATION_SECONDS, max(catalog.H3_MIN_DURATION_SECONDS, round(duration * 2) / 2))
             changes: dict[str, Any] = {
                 "mode": "Reference media", "width": width, "height": height, "duration": duration,
             }
@@ -604,6 +604,8 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
                             "large": list(catalog.LARGE_RESOLUTIONS)},
             "input_presets": {name: size for name, size in catalog.INPUT_IMAGE_FRAME_PRESETS.items()},
             "limits": {"batch": [catalog.MIN_VIDEO_BATCH_COUNT, catalog.MAX_VIDEO_BATCH_COUNT],
+                       "duration": [catalog.H3_MIN_DURATION_SECONDS, catalog.H3_MAX_DURATION_SECONDS],
+                       "single_window_max": catalog.H3_SINGLE_WINDOW_MAX_SECONDS,
                        "face_refine_strength": list(catalog.FACE_REFINE_STRENGTH_RANGE),
                        "codecopsd_drop_rate": list(catalog.CODECOPSD_DROP_RATE_RANGE)},
             "postprocess_kinds": {"ai": sorted(catalog.AI_POSTPROCESS_OPTIONS), "seedvr2": catalog.SEEDVR2_UPSCALE,

@@ -36,7 +36,7 @@ class StoryboardWriterTests(unittest.TestCase):
         call = session.return_value.__enter__.return_value.generate.call_args
         self.assertIn("exactly 2 scenes", call.args[1][0]["text"])
         self.assertIn("usually about 10 seconds", call.args[1][0]["text"])
-        self.assertIn("whole\nnumber of seconds from 5 to 15", call.kwargs["system_prompt"])
+        self.assertIn("whole\nnumber of seconds from 5 to 60", call.kwargs["system_prompt"])
         self.assertIn("flowing continuous sequence", call.args[1][0]["text"])
         guidelines = writer.read_h3_system_prompt(
             self.settings()["runtime"].prompt_system_path,
@@ -78,18 +78,18 @@ class StoryboardWriterTests(unittest.TestCase):
     def test_h3_prompts_preserve_blank_lines_through_rewrite_and_creation(self):
         scene = ("integrated_multimodal_description: [Shot 1] Mei climbs.\n\n"
                  "overall_soundscape: Wind whistles.\n\nnon_diegetic_music: N/A")
-        reply = json.dumps([{"seconds": 4, "prompt": scene}, {"seconds": 20, "prompt": scene}])
+        reply = json.dumps([{"seconds": 4, "prompt": scene}, {"seconds": 90, "prompt": scene}])
         with patch.object(writer.openai_compatible, "complete", return_value=reply):
             result = writer.rewrite_story("Idea", "flow", 5, 2, **self.settings("OpenAI-compatible"))
         # Lengths past the limits become the limits.
-        self.assertEqual(parse_scenes(result), [(scene, 5), (scene, 15)])
+        self.assertEqual(parse_scenes(result), [(scene, 5), (scene, 60)])
         service = SimpleNamespace(create=lambda owner, name, profile, **kwargs: "created")
         handlers = StoryboardHandlers(SimpleNamespace(
             service=lambda: service, request_defaults=request_defaults))
         with patch.object(service, "create", wraps=service.create) as create:
             handlers.create("owner", "Story", result, "flow", 10)
         created = create.call_args.kwargs["scenes"]
-        self.assertEqual([(item["prompt"], item["seconds"]) for item in created], [(scene, 5), (scene, 15)])
+        self.assertEqual([(item["prompt"], item["seconds"]) for item in created], [(scene, 5), (scene, 60)])
 
     def test_only_standalone_separator_lines_split_scenes(self):
         first = "Description with --- in dialogue.\n\nSoundscape."
@@ -107,8 +107,8 @@ class StoryboardWriterTests(unittest.TestCase):
         with patch.object(service, "create", wraps=service.create) as create:
             handlers.create("owner", "Story", text, "flow", 10)
             self.assertEqual([item["seconds"] for item in create.call_args.kwargs["scenes"]], [8, 10, 12, 6])
-            with self.assertRaisesRegex(H3Error, "Scene 2 asks for 20 s"):
-                handlers.create("owner", "Story", "One\n---20---\nTwo", "flow", 10)
+            with self.assertRaisesRegex(H3Error, "Scene 2 asks for 90 s"):
+                handlers.create("owner", "Story", "One\n---90---\nTwo", "flow", 10)
 
     def test_bad_replies_and_empty_input_are_rejected(self):
         for reply in ('[]', '["Only one"]', '["One", ""]', '["One", 2]', 'not JSON', '{"scenes": []}',

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from html import escape
 from h3_app.decoder_intent import VideoDecoder
+from h3_app.policy import h3_context_window_plan
 from h3_app.settings import BUILTIN_TURBO, PIKA_FLEX, ResolvedSettings
 
 LABELS = {
@@ -93,6 +94,17 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
             'Video sampling, decoder, attention and finishing settings do not apply.</p></section>'
         )
     length = f"{output.duration:g} seconds"
+    context_windows = h3_context_window_plan(
+        fmt,
+        output.width,
+        output.height,
+        output.duration,
+        sampling.steps,
+        latent_upscale=finishing.latent_upscale,
+        turbo_variant=sampling.turbo_variant if effective.generation_mode == "Turbo" else None,
+    )
+    if context_windows is not None:
+        length += f" · {context_windows['stage1_windows']} sequential windows"
     dimensions = f"{output.width}×{output.height}"
     voice_count = sum(bool(getattr(effective, f"fl2va_audio_{i}")) for i in range(1, 4))
     if effective.mode == "First / last frame" and voice_count:
@@ -226,6 +238,15 @@ def render_settings(plan: ResolvedSettings, extras: dict | None = None) -> str:
     if sampling.attention_mode in {"SLA", "Veda"}:
         technical += detail(f"{sampling.attention_mode} preset", sampling.sla_preset)
     technical += detail("Acceleration", effective.cache_mode)
+    if context_windows is not None:
+        cw_summary = (
+            f"{context_windows['stage1_windows']} windows · {context_windows['context_length']}f / "
+            f"{context_windows['context_overlap']}f overlap · {context_windows['carry_frames']}f carry · "
+            f"{context_windows['sequential_steps']} sequential + {context_windows['joint_steps']} joint steps"
+        )
+        if context_windows["stage2_context_length"] is not None:
+            cw_summary += f" · Stage 2 joint-only {context_windows['stage2_context_length']}f"
+        technical += detail("Context windows", cw_summary)
     if effective.mode == "Reference media":
         if effective.codecopsd:
             pruning_summary = (

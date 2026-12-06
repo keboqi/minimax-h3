@@ -22,6 +22,10 @@ from h3_models import is_baked_turbo_profile
 from .resources import resolve_decoders
 from .decoder_intent import VideoDecoder
 
+H3_MIN_DURATION_SECONDS = 2
+H3_SINGLE_WINDOW_MAX_SECONDS = 15
+H3_MAX_DURATION_SECONDS = 60
+
 LIGHTX2V_4STEP = "LightX2V / 4-step 768p (FL2V v1.3 · Ref2V v1.0)"
 LIGHTX2V_8STEP = "LightX2V v1.1 / 8-step 768p"
 LARRY = "Larry v4-600 EMA"
@@ -420,6 +424,14 @@ def resolve_settings(
             "Off",
             "Native refinement uses two samplers; acceleration cannot share cache state across them.",
         )
+    if fmt != "Image" and output.duration > H3_SINGLE_WINDOW_MAX_SECONDS and cache != "Off":
+        cache = adjusted(
+            "cache_mode",
+            cache,
+            "Off",
+            f"Long videos over {H3_SINGLE_WINDOW_MAX_SECONDS} seconds use sequential context windows; "
+            "sampling cache acceleration cannot share state across windows.",
+        )
     if not finishing.latent_upscale:
         inactive.update({"latent_upscale_refine_steps", "latent_upscale_refine_lora"})
     elif baked_turbo:
@@ -488,8 +500,10 @@ def resolve_settings(
             if refine_limit == sampling.steps
             else "Refinement steps must be positive and smaller than the selected refinement adapter's schedule."
         )
-    if fmt != "Image" and not 2 <= output.duration <= 15:
-        issues.append("Duration must be between 2 and 15 seconds.")
+    if fmt != "Image" and not H3_MIN_DURATION_SECONDS <= output.duration <= H3_MAX_DURATION_SECONDS:
+        issues.append(
+            f"Duration must be between {H3_MIN_DURATION_SECONDS} and {H3_MAX_DURATION_SECONDS} seconds."
+        )
     if fmt == "Video" and not 1 <= output.batch_count <= 4:
         issues.append("Choose between 1 and 4 videos per batch.")
     bridge = request.semantic_bridge

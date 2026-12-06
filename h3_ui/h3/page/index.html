@@ -149,8 +149,9 @@
         <div class="recipes" role="group" aria-label="Recipe" id="preset"></div>
         <p class="small muted">Sets Fine-tune's sampling, attention, memory, refinement and decoding. Keeps your prompt, media and output size.</p>
         <label class="row setting"><span class="small muted name">Seconds</span>
-          <input type="range" id="duration" min="2" max="15" step="0.5" class="grow">
+          <input type="range" id="duration" min="2" max="60" step="0.5" class="grow">
           <span class="mono small value" id="duration-value"></span></label>
+        <p class="small muted" id="duration-note" hidden></p>
         <div class="row setting"><span class="small muted name">Variations</span>
           <div class="seg" role="group" aria-label="Variations" id="batch"></div>
           <span class="small muted">independent random seeds</span></div>
@@ -172,6 +173,6 @@
 <dialog id="library" class="library" aria-label="Media library"></dialog>
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

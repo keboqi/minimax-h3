@@ -15,6 +15,7 @@ from h3_app.catalog import (
     DEFAULT_SLA_PRESET,
     DEFAULT_TURBO,
     GENERATION_POSTPROCESS_OPTIONS,
+    H3_CONTEXT_WINDOWS_NODE,
     H3_LATENT_UPSCALE_STANDARD,
     H3_REGENERATE_MODELS,
     H3_SEMANTIC_BRIDGE_NODE,
@@ -38,6 +39,7 @@ from h3_app.policy import (
     active_fl2va_voice_references,
     collect_reference_slots,
     frame_length,
+    h3_context_window_plan,
     h3_latent_upscale_dimensions,
     h3_latent_upscaler_settings,
     is_builtin_turbo_variant,
@@ -135,6 +137,7 @@ class PreparedH3:
     turbo_lora_name: str | None
     turbo_strength: float
     voice_refs: list[str]
+    context_windows: dict[str, Any] | None = None
 
 
 def _has_visual_conditioning(request: H3Request) -> bool:
@@ -511,7 +514,8 @@ class _Attention:
 
 
 def _resolve_attention(
-    request, effective, services, *, use_turbo, width, height, duration, use_codecopsd: bool = False,
+    request, effective, services, *, use_turbo, width, height, duration,
+    use_codecopsd: bool = False, use_context_windows: bool = False,
 ) -> _Attention:
     """Attention route (Sol, Sage, SLA, Veda) and cache mode for this run."""
     effective_sol, packed_tokens, sol_reason = services.policy.resolve_sol_policy(
@@ -550,8 +554,34 @@ def _resolve_attention(
             "refinement samplers."
         )
         effective_cache_mode = "Off"
+    if use_context_windows and effective_cache_mode.lower() != "off":
+        cache_note = (
+            f"{effective_cache_mode} was disabled because long videos (>15 s) use "
+            "sequential context windows and cannot share cache state across windows."
+        )
+        effective_cache_mode = "Off"
     return _Attention(effective_sol, packed_tokens, sol_reason, effective_sage, effective_sla, effective_veda,
                       effective_sla_preset, effective_sla_inputs, effective_cache_mode, cache_note)
+
+
+def _check_context_windows_schema(info: dict[str, Any]) -> None:
+    """Confirm the installed MiniMaxH3ContextWindows node exposes PR #17993 sequential sampling."""
+    node_info = info.get(H3_CONTEXT_WINDOWS_NODE)
+    if not isinstance(node_info, dict):
+        return
+    inputs = node_info.get("input")
+    if not isinstance(inputs, dict):
+        return
+    known: set[str] = set()
+    for section in ("required", "optional"):
+        block = inputs.get(section)
+        if isinstance(block, dict):
+            known.update(block)
+    if known and not {"sequential_steps", "carry_frames"}.issubset(known):
+        raise H3Error(
+            "Long videos (>15 s) require ComfyUI with sequential context window sampling "
+            "(Comfy-Org/ComfyUI#17993). Update provisioning and restart ComfyUI."
+        )
 
 
 def _collect_references(request: H3Request) -> tuple[list[str], list[str], list[str]]:
@@ -733,10 +763,24 @@ def prepare_h3(
     yield from _check_backend_extras(
         request, services, available, use_lightvae=use_lightvae, started=started, progress=progress, models=models
     )
+    context_windows = h3_context_window_plan(
+        request.output.result_format,
+        resolved_width,
+        resolved_height,
+        request.output.duration,
+        effective_steps,
+        latent_upscale=bool(request.finishing.latent_upscale),
+        turbo_variant=turbo.selected_turbo if turbo.use_turbo else None,
+    )
+    window_policy_duration = (
+        context_windows["context_length"] / 24.0
+        if context_windows is not None
+        else policy_duration
+    )
     attention = _resolve_attention(
         request, effective, services, use_turbo=turbo.use_turbo,
-        width=resolved_width, height=resolved_height, duration=policy_duration,
-        use_codecopsd=use_codecopsd,
+        width=resolved_width, height=resolved_height, duration=window_policy_duration,
+        use_codecopsd=use_codecopsd, use_context_windows=context_windows is not None,
     )
     missing = (
         required_nodes_for(
@@ -758,6 +802,7 @@ def prepare_h3(
             stage_model_offload=effective_stage_offload,
             smart_stage_offload=smart_stage_offload,
             use_codecopsd=use_codecopsd,
+            use_context_windows=context_windows is not None,
         )
         - available
     )
@@ -768,6 +813,8 @@ def prepare_h3(
         )
     if missing:
         raise H3Error("Missing ComfyUI nodes: " + ", ".join(sorted(missing)))
+    if context_windows is not None:
+        _check_context_windows_schema(info)
 
     if attention.veda:
         progress(0, desc="Preparing Veda predictor")
@@ -839,4 +886,5 @@ def prepare_h3(
         turbo_lora_name=turbo.turbo_lora_name,
         turbo_strength=turbo.turbo_strength,
         voice_refs=voice_refs,
+        context_windows=context_windows,
     )
