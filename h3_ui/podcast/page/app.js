@@ -85,6 +85,8 @@
     exports: {},
     vram: null,
     step: "script",
+    lastEpisodeStep: "script",
+    plannerOpen: true,
     sceneIdx: 0,
     hostSlot: "host_a",
     speakerPath: "preset",
@@ -412,14 +414,50 @@
     const rendered = tl.scenes.filter((s) => s.rendered_stems).length;
     const bound = (state.project?.speakers?.host_a?.preset_id ? 1 : 0) + (state.project?.speakers?.host_b?.preset_id ? 1 : 0);
 
-    $("step-sub-script").textContent = `${scenes.length} sc · ${fmtTime(tl.total_ms || 0)}`;
+    $("step-sub-script").textContent = `${scenes.length} ch · ${fmtTime(tl.total_ms || 0)}`;
     $("step-sub-speakers").textContent = `${bound}/2 bound`;
     $("step-sub-render").textContent = `${rendered}/${scenes.length} stems`;
     $("step-sub-align").textContent = `${tl.words.length}w · ${tl.sfx_cues.length} SFX`;
     $("step-sub-mix").textContent = `${Math.round((state.project?.export_sample_rate || 32000) / 1000)} kHz`;
 
+    const doneMap = {
+      script: scenes.length > 0,
+      speakers: bound === 2,
+      render: scenes.length > 0 && rendered === scenes.length,
+      align: (tl.words || []).length > 0,
+      mix: Boolean(state.exports?.podcast_master_stereo),
+    };
+    const isLiveMode = state.step === "live";
+    $("btn-mode-episode").classList.toggle("is-active", !isLiveMode);
+    $("btn-mode-episode").setAttribute("aria-pressed", String(!isLiveMode));
+    $("btn-mode-live").classList.toggle("is-active", isLiveMode);
+    $("btn-mode-live").setAttribute("aria-pressed", String(isLiveMode));
+    $("pipeline-stepper").classList.toggle("is-live-mode", isLiveMode);
+
+    const plannerBtn = $("btn-toggle-planner");
+    plannerBtn.hidden = state.step !== "script";
+    plannerBtn.setAttribute("aria-pressed", String(state.plannerOpen));
+    $("script-planner-rail").hidden = !state.plannerOpen;
+
+    const nextMap = {
+      script: ["speakers", "Next: Cast & Voices"],
+      speakers: ["render", "Next: Dual-Stem Render"],
+      render: ["align", "Next: Align & SFX"],
+      align: ["mix", "Next: Mix & Export"],
+    };
+    const nextCfg = nextMap[state.step];
+    const nextBtn = $("btn-step-next");
+    if (nextCfg) {
+      nextBtn.hidden = false;
+      nextBtn.dataset.nextStep = nextCfg[0];
+      $("step-next-label").textContent = nextCfg[1];
+    } else {
+      nextBtn.hidden = true;
+    }
+
     document.querySelectorAll(".step").forEach((btn) => {
       const k = btn.dataset.step;
+      btn.classList.toggle("is-done", Boolean(doneMap[k]) && k !== state.step);
       if (k === state.step) btn.setAttribute("aria-current", "step");
       else btn.removeAttribute("aria-current");
     });
@@ -595,17 +633,23 @@
       const active = state.hostSlot === role;
       const hasBrief = Boolean((cfg.voice_description || "").trim() && (cfg.preview_text || "").trim());
       return h("div", { class: `host-card ${isA ? "is-a" : "is-b"} ${active ? "is-active" : ""}` },
-        h("div", { class: "row-between" },
-          h("div", {},
-            h("strong", { class: isA ? "host-a-text" : "host-b-text", text: `${isA ? "Host A" : "Host B"} · ${cfg.name}` }),
-            h("div", {
-              class: "mono small muted",
-              text: preset
-                ? `${preset.name} (${preset.duration_s || "?"}s · 24 kHz ready)`
-                : hasBrief
-                  ? "No preset bound · Voice Design brief ready"
-                  : "No shared preset bound yet",
-            }),
+        h("div", { class: "row-between wrap-gap" },
+          h("div", { class: "row-gap" },
+            h("span", { class: `host-avatar ${isA ? "is-a" : "is-b"}`, text: isA ? "A" : "B", "aria-hidden": "true" }),
+            h("div", {},
+              h("div", { class: "row-gap-sm wrap-gap" },
+                h("strong", { class: isA ? "host-a-text" : "host-b-text", text: `${isA ? "Host A" : "Host B"} · ${cfg.name}` }),
+                preset ? h("span", { class: "chip chip-ok mono", text: "24 kHz Ready" }) : null,
+              ),
+              h("div", {
+                class: "mono small muted",
+                text: preset
+                  ? `${preset.name} (${preset.duration_s || "?"}s)`
+                  : hasBrief
+                    ? "No preset bound · Voice Design brief ready"
+                    : "No shared preset bound yet",
+              }),
+            ),
           ),
           h("div", { class: "row-gap" },
             !preset && hasBrief
@@ -625,14 +669,16 @@
           ),
         ),
         preset
-          ? h("audio", { controls: true, class: "audio-bar", src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}` })
+          ? h("div", { class: "host-stage-bar" },
+            h("audio", { controls: true, class: "audio-bar audio-bar-dark", src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}` }),
+          )
           : h("span", {
             class: "small muted",
             text: hasBrief
               ? "Voice description & preview speech are pre-filled — switch to Voice Design to generate, or pick/upload a preset."
               : "Pick a shared preset, upload a 3 s–3 min clip, or synthesize a voice below.",
           }),
-        h("div", { class: "row-between small muted" },
+        h("div", { class: "row-between small muted wrap-gap" },
           h("span", { class: "mono", text: `Pan ${fmtPan(cfg.pan)} (${cfg.pan})` }),
           h("span", { text: `Backchannels: ${(cfg.backchannels || []).join(", ")}` }),
         ),
@@ -926,6 +972,12 @@
     $("export-rate-badge").textContent = `${Math.round(rate / 1000)} kHz WAV`;
     $("mix-total").textContent = fmtTime(state.timeline?.total_ms || 0);
 
+    const tlScenes = state.timeline?.scenes || [];
+    $("mix-chapter-markers").replaceChildren(...(state.project.scenes || []).map((sc, idx) => {
+      const row = tlScenes[idx] || {};
+      return h("span", { text: `${fmtTime(row.start_ms || 0)} · ${sc.scene_id} ${sc.title.slice(0, 22)}` });
+    }));
+
     document.querySelectorAll("#export-rate-seg button").forEach((b) => {
       b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === rate));
     });
@@ -1110,7 +1162,7 @@
               ? h("button", {
                 type: "button",
                 class: "btn btn-xs",
-                text: "⚡ Pivot",
+                text: "Pivot",
                 onclick: () => {
                   applyLiveScenarioToConsole(sc);
                   if (liveSim.ws?.readyState === WebSocket.OPEN) {
@@ -1382,8 +1434,8 @@
     $("btn-live-pivot").disabled = !liveSim.active;
     $("btn-live-save").disabled = !liveSim.hasTake;
     const badge = $("live-badge");
-    badge.textContent = liveSim.active ? "● ON AIR" : "Offline";
-    badge.className = `chip mono ${liveSim.active ? "chip-ok" : ""}`;
+    badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : "Standby";
+    badge.className = `chip mono ${liveSim.active ? "chip-danger" : ""}`;
   }
 
   function seedLiveFieldsFromProject(force = false) {
@@ -1579,10 +1631,33 @@
 
   document.querySelectorAll(".step").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.step = btn.dataset.step;
+      const nextStep = btn.dataset.step;
+      if (nextStep && nextStep !== "live") state.lastEpisodeStep = nextStep;
+      state.step = nextStep;
       renderAll();
     });
   });
+
+  $("btn-mode-episode").addEventListener("click", () => {
+    state.step = state.lastEpisodeStep || "script";
+    renderAll();
+  });
+
+  $("btn-step-next").addEventListener("click", (e) => {
+    const next = e.currentTarget.dataset.nextStep;
+    if (!next) return;
+    state.lastEpisodeStep = next;
+    state.step = next;
+    renderAll();
+  });
+
+  const togglePlanner = () => {
+    state.plannerOpen = !state.plannerOpen;
+    $("script-planner-rail").hidden = !state.plannerOpen;
+    $("btn-toggle-planner").setAttribute("aria-pressed", String(state.plannerOpen));
+  };
+  $("btn-toggle-planner").addEventListener("click", togglePlanner);
+  $("btn-close-planner").addEventListener("click", togglePlanner);
 
   $("project-select").addEventListener("change", guard(async (e) => {
     stopMixer(true);

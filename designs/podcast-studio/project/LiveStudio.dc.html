@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Podcast Studio — Live Studio · Real-Time Sim</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+<style>
+  body { margin: 0; font-family: 'Inter', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: inherit; text-decoration: none; }
+  a:hover { opacity: 0.92; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="min-height: 100vh; width: 100%; box-sizing: border-box; background: {{t.bg}}; color: {{t.text}}; display: flex; flex-direction: column;">
+
+  <!-- Tier 1: Unified Studio Command Bar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 20px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+      <div style="display: inline-flex; align-items: center; gap: 10px;">
+        <span style="width: 32px; height: 32px; border-radius: 9px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center;">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+            <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+            <path d="M12 18v4"></path>
+            <path d="M8 22h8"></path>
+          </svg>
+        </span>
+        <span style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 16px; font-weight: 700; letter-spacing: -0.02em;">Podcast Studio</span>
+      </div>
+
+      <span style="width: 1px; height: 20px; background: {{t.line}};" aria-hidden="true"></span>
+
+      <!-- Mode Switcher: Live Studio Active -->
+      <nav aria-label="Studio workspace mode" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}; border: 1px solid {{t.lineSoft}};">
+        <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 12px; border-radius: 7px; background: transparent; color: {{t.muted}}; font-size: 12.5px; font-weight: 600;">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M7 9h10M7 13h6"></path></svg>
+          <span>Episode Studio</span>
+        </a>
+        <a href="LiveStudio.dc.html" aria-current="page" style="display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 12px; border-radius: 7px; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 700; box-shadow: 0 1px 2px rgba(20,32,28,0.12);">
+          <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.liveDot}};" aria-hidden="true"></span>
+          <span>Live Studio</span>
+        </a>
+      </nav>
+
+      <span style="width: 1px; height: 20px; background: {{t.line}};" aria-hidden="true"></span>
+
+      <!-- Scenario Picker -->
+      <div style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+        <label for="live-scn-select" style="position: absolute; width: 1px; height: 1px; overflow: hidden;">Live scenario</label>
+        <select id="live-scn-select" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 13px; font-weight: 600;">
+          <option>Current Episode · Ep. 14 MoE Live</option>
+          <option>Two Time-Traveling Chefs</option>
+          <option>Late-Night Cinema Debate</option>
+        </select>
+        <button type="button" onClick="{{onSaveScenario}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Save</button>
+        <button type="button" onClick="{{toggleDrawer}}" aria-expanded="{{drawerOpen}}" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{drawerBtnBorder}}; background: {{drawerBtnBg}}; color: {{drawerBtnColor}}; font-size: 12px; font-weight: 600;">Scenarios &amp; AI</button>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <span style="display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid {{t.warnBorder}}; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 12px; font-weight: 600;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.warn}};" aria-hidden="true"></span>
+        <span style="font-family: 'JetBrains Mono', monospace;">haru_vllm · Live Duplex (78.4/96 GiB)</span>
+      </span>
+    </div>
+  </header>
+
+  <!-- Tier 2: Broadcast On-Air Control Strip -->
+  <section aria-label="Broadcast transport bar" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 20px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}};">
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+      <span style="display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px; background: {{airBg}}; border: 1px solid {{airBorder}}; color: {{airColor}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{airDot}};" aria-hidden="true"></span>
+        <span>{{airLabel}}</span>
+      </span>
+      <strong style="font-family: 'JetBrains Mono', monospace; font-size: 15px; color: {{t.text}};">{{liveClock}}</strong>
+      <span style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: {{t.muted}};">24 kHz Stereo MP3 · 96 kbps · 7.5 Hz</span>
+      <span style="font-size: 12px; color: {{t.muted}};">{{liveNote}}</span>
+    </div>
+
+    <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+      <button type="button" onClick="{{toggleLive}}" style="min-height: 36px; padding: 0 16px; border-radius: 9px; border: 1px solid {{goBorder}}; background: {{goBg}}; color: {{goColor}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; gap: 7px;">
+        <span style="width: 8px; height: 8px; border-radius: 999px; background: currentColor;" aria-hidden="true"></span>
+        <span>{{goLabel}}</span>
+      </button>
+      <button type="button" onClick="{{onSaveTake}}" style="min-height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">Save Take as Chapter</button>
+    </div>
+  </section>
+
+  <!-- Optional Collapsible Scenario Library & AI Generator Drawer -->
+  <sc-if value="{{drawerOpen}}" hint-placeholder-val="{{false}}">
+    <section aria-label="Scenario manager and AI creator" style="margin: 14px 20px 0; padding: 14px 16px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px;">
+      <div style="display: flex; flex-direction: column; gap: 9px;">
+        <div style="display: flex; align-items: center; justify-content: space-between;">
+          <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 14px;">Saved Live Scenarios (3)</strong>
+          <button type="button" onClick="{{toggleDrawer}}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; font-weight: 600;">Close</button>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <div style="padding: 9px 11px; border-radius: 9px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; font-size: 12.5px;"><strong>Ep. 14 · Why 122B MoE Runs Live</strong> — EN · Active</div>
+          <div style="padding: 9px 11px; border-radius: 9px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 12.5px;"><strong>Two Time-Traveling Chefs</strong> — EN · Street food vs Michelin purist</div>
+          <div style="padding: 9px 11px; border-radius: 9px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 12.5px;"><strong>Late-Night Cinema Debate</strong> — EN · Practical VFX vs digital worlds</div>
+        </div>
+      </div>
+      <div style="display: flex; flex-direction: column; gap: 9px;">
+        <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 14px;">Generate New Scenario with LLM</strong>
+        <input type="text" placeholder="Topic premise, e.g. Two orbital mechanics engineers debate lunar habitats" aria-label="Scenario topic premise" style="min-height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}};">
+        <button type="button" onClick="{{onSaveScenario}}" style="min-height: 36px; border-radius: 8px; border: 1px solid {{t.accent}}; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700;">Generate, Save &amp; Load Scenario</button>
+      </div>
+    </section>
+  </sc-if>
+
+  <!-- Main Workspace Split (Even 50/50 Columns) -->
+  <main style="flex: 1; padding: 16px 20px 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(520px, 100%), 1fr)); gap: 14px; align-items: stretch;">
+
+    <!-- Left: On-Air Broadcast Monitor & Live Transcript -->
+    <section aria-label="Live broadcast monitor and transcript" style="min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+      <div style="padding: 12px 17px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 15px;">On-Air Broadcast Monitor &amp; Live Transcript</strong>
+        <span style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px; color: {{t.muted}};">3.5 s vocal tail hot-swap enabled</span>
+      </div>
+
+      <div style="padding: 15px 17px; flex: 1; display: flex; flex-direction: column; gap: 14px;">
+        <!-- Dark Broadcast VU Meter Deck -->
+        <div style="padding: 14px; border-radius: 12px; background: #0b1210; border: 1px solid #243831; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px;">
+          <!-- Host A Live Meter -->
+          <div style="padding: 12px 13px; border-radius: 10px; background: #111c19; border: 1px solid rgba(116, 192, 252, 0.35); display: flex; flex-direction: column; gap: 9px; opacity: {{muteAOp}};">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: #74c0fc;" aria-hidden="true"></span>
+                <strong style="font-size: 13px; color: #74c0fc;">Host A · Alex</strong>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9fb8ad;">L20%</span>
+              </div>
+              <button type="button" onClick="{{toggleMuteA}}" aria-pressed="{{muteA}}" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid #2d443c; background: {{muteABg}}; color: {{muteAColor}}; font-size: 11.5px; font-weight: 600;">{{muteALabel}}</button>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; height: 10px;" aria-hidden="true">
+              <sc-for list="{{vuA}}" as="seg" hint-placeholder-count="16">
+                <span style="border-radius: 2px; background: {{seg.bg}};"></span>
+              </sc-for>
+            </div>
+            <label style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: #9fb8ad;">
+              <span>Monitor gain</span>
+              <input type="range" min="0" max="1.5" step="0.05" value="1.0" style="width: 110px; accent-color: #74c0fc;">
+            </label>
+          </div>
+
+          <!-- Host B Live Meter -->
+          <div style="padding: 12px 13px; border-radius: 10px; background: #111c19; border: 1px solid rgba(255, 169, 77, 0.35); display: flex; flex-direction: column; gap: 9px; opacity: {{muteBOp}};">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="width: 8px; height: 8px; border-radius: 999px; background: #ffa94d;" aria-hidden="true"></span>
+                <strong style="font-size: 13px; color: #ffa94d;">Host B · Maya</strong>
+                <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #9fb8ad;">R20%</span>
+              </div>
+              <button type="button" onClick="{{toggleMuteB}}" aria-pressed="{{muteB}}" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid #2d443c; background: {{muteBBg}}; color: {{muteBColor}}; font-size: 11.5px; font-weight: 600;">{{muteBLabel}}</button>
+            </div>
+            <div style="display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; height: 10px;" aria-hidden="true">
+              <sc-for list="{{vuB}}" as="seg" hint-placeholder-count="16">
+                <span style="border-radius: 2px; background: {{seg.bg}};"></span>
+              </sc-for>
+            </div>
+            <label style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: #9fb8ad;">
+              <span>Monitor gain</span>
+              <input type="range" min="0" max="1.5" step="0.05" value="1.0" style="width: 110px; accent-color: #ffa94d;">
+            </label>
+          </div>
+        </div>
+
+        <!-- Live Scrolling Dialogue Feed -->
+        <div aria-live="polite" style="flex: 1; padding: 14px; border-radius: 12px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px;">
+          <div style="padding: 10px 13px; border-radius: 10px; background: {{t.hostASoft}}; border: 1px solid {{t.hostALine}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 12px; color: {{t.hostA}};">Alex · Host A</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">01:14</span>
+            </div>
+            <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{t.text}};">Okay, pause right there — everyone hears "122 billion parameters" and assumes you need an entire rack just to stay under a second of latency.</p>
+          </div>
+
+          <div style="padding: 10px 13px; border-radius: 10px; background: {{t.hostBSoft}}; border: 1px solid {{t.hostBLine}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 12px; color: {{t.hostB}};">Maya · Host B</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">01:21</span>
+            </div>
+            <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{t.text}};">Haha, totally — and that is the exact trap! Only ten billion parameters fire on each 133 millisecond tick, so memory bandwidth stays completely calm on one card.</p>
+          </div>
+
+          <!-- Pivot Marker -->
+          <div style="align-self: center; padding: 5px 13px; border-radius: 999px; background: {{t.accentSoft}}; border: 1px solid {{t.accentBorder}}; color: {{t.accent}}; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; font-weight: 700;">
+            Live Pivot · {{pivotBanner}}
+          </div>
+
+          <div style="padding: 10px 13px; border-radius: 10px; background: {{t.hostASoft}}; border: 1px solid {{t.hostALine}}; display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <strong style="font-size: 12px; color: {{t.hostA}};">Alex · Host A</strong>
+              <span style="font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{t.muted}};">01:36</span>
+            </div>
+            <p style="margin: 0; font-size: 13px; line-height: 1.5; color: {{t.text}};">Wait — push back on that for a second: what happens to vocal warmth when you quantize routed experts down to NVFP4?</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Runtime Director Console (Hot-Pivot Live) -->
+    <aside aria-label="Runtime director console" style="min-width: 0; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; overflow: hidden;">
+      <div style="padding: 12px 16px; border-bottom: 1px solid {{t.lineSoft}}; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+        <strong style="font-family: 'Space Grotesk', Inter, sans-serif; font-size: 14.5px;">Runtime Director Console</strong>
+        <span style="padding: 2px 8px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700;">Hot-Pivot Live</span>
+      </div>
+
+      <div style="padding: 14px 16px; flex: 1; display: flex; flex-direction: column; gap: 11px;">
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px;">
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Current Topic</span>
+            <input type="text" value="NVFP4 MoE Live Audio Latency" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600;">
+          </label>
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Spoken Language</span>
+            <select style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px;">
+              <option>English (EN)</option>
+              <option>中文 (ZH)</option>
+              <option>日本語 (JA)</option>
+            </select>
+          </label>
+        </div>
+
+        <label style="display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}};">Shared Background Facts &amp; Context</span>
+          <textarea rows="3" style="padding: 8px 10px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; line-height: 1.45; resize: vertical;">Haru-122B activates 8 of 256 MoE experts (~10B active) per 133 ms frame while keeping attention and VibeVoice audio codec in bf16 on a single 96 GB Blackwell card.</textarea>
+        </label>
+
+        <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px;">
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.hostA}};">Host A · Alex Persona</span>
+            <textarea rows="3" style="padding: 8px 9px; border-radius: 8px; border: 1px solid {{t.hostALine}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; line-height: 1.4;">Warm, curious, gently skeptical host who presses for real hardware benchmarks.</textarea>
+          </label>
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.hostB}};">Host B · Maya Persona</span>
+            <textarea rows="3" style="padding: 8px 9px; border-radius: 8px; border: 1px solid {{t.hostBLine}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12px; line-height: 1.4;">Crisp ML systems engineer, quick-witted, playful pushback with live numbers.</textarea>
+          </label>
+        </div>
+
+        <!-- Producer Twist Cue -->
+        <div style="padding: 11px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}; display: flex; flex-direction: column; gap: 8px;">
+          <label style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11.5px; font-weight: 700; color: {{t.text}};">Producer Twist / Live Reaction Cue</span>
+            <input type="text" value="{{twistText}}" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px;">
+          </label>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+            <button type="button" onClick="{{twistDisagree}}" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Disagreement</button>
+            <button type="button" onClick="{{twistStory}}" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Funny story</button>
+            <button type="button" onClick="{{twistPlot}}" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Plot twist</button>
+            <button type="button" onClick="{{twistWrap}}" style="min-height: 28px; padding: 0 9px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600;">Wrap up</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div role="group" aria-label="Lead speaker on pivot" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}};">
+            <button type="button" onClick="{{setLeadA}}" aria-pressed="{{leadIsA}}" style="min-height: 29px; padding: 0 10px; border: 0; border-radius: 6px; background: {{leadABg}}; color: {{leadAColor}}; font-size: 12px; font-weight: 600;">Alex leads</button>
+            <button type="button" onClick="{{setLeadB}}" aria-pressed="{{leadIsB}}" style="min-height: 29px; padding: 0 10px; border: 0; border-radius: 6px; background: {{leadBBg}}; color: {{leadBColor}}; font-size: 12px; font-weight: 600;">Maya leads</button>
+          </div>
+          <label style="display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: {{t.muted}};">
+            <span>CFG <strong style="font-family: 'JetBrains Mono', monospace; color: {{t.text}};">1.70</strong></span>
+            <input type="range" min="1.5" max="1.9" step="0.05" value="1.7" style="width: 82px; accent-color: {{t.accent}};">
+          </label>
+        </div>
+
+        <button type="button" onClick="{{applyPivot}}" style="margin-top: auto; min-height: 40px; border-radius: 10px; border: 1px solid {{t.accent}}; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700;">Apply Live Pivot (On Next Pause)</button>
+      </div>
+    </aside>
+
+  </main>
+</div>
+</x-dc>
+
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","default":"light","options":["light","dark"]},"accent":{"editor":"color","default":"#097261","options":["#097261","#0b6e8a","#2b6cb0","#7c4d12"]},"$preview":{"width":1440,"height":940}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      isLive: true,
+      drawerOpen: false,
+      muteA: false,
+      muteB: false,
+      lead: 'host_a',
+      twistText: 'Challenge quantization warmth on NVFP4 routed experts',
+      pivotBanner: 'Challenge NVFP4 quantization warmth',
+      liveNote: 'Streaming live stereo',
+    };
+  }
+
+  renderVals() {
+    const dark = (this.props.theme ?? 'light') === 'dark';
+    const accentLight = this.props.accent ?? '#097261';
+    const t = dark ? {
+      bg: '#0f1815',
+      surface: '#16221f',
+      raised: '#1c2a26',
+      lane: '#22312c',
+      line: '#2d3f39',
+      lineSoft: '#23332e',
+      text: '#eaf2ee',
+      muted: '#9eb5aa',
+      accent: '#5cd6b8',
+      accentInk: '#0a241d',
+      accentSoft: '#1a3830',
+      accentBorder: '#2c5c4e',
+      ink: '#eaf2ee',
+      inkAccent: '#097261',
+      warn: '#fdba74',
+      warnBg: '#432010',
+      warnBorder: '#7a4b20',
+      danger: '#ffb3cc',
+      dangerBg: '#4a1f2e',
+      dangerBorder: '#843450',
+      liveDot: '#f87171',
+      hostA: '#74c0fc',
+      hostASoft: '#182b3f',
+      hostALine: '#2d5278',
+      hostB: '#ffa94d',
+      hostBSoft: '#3b2412',
+      hostBLine: '#7a4b20',
+    } : {
+      bg: '#f3f6f4',
+      surface: '#ffffff',
+      raised: '#f6f9f7',
+      lane: '#eaeff0',
+      line: '#d6dfdb',
+      lineSoft: '#e6edea',
+      text: '#14201c',
+      muted: '#45554f',
+      accent: accentLight,
+      accentInk: '#ffffff',
+      accentSoft: '#e0f2ec',
+      accentBorder: '#a9ddd0',
+      ink: '#14201c',
+      inkAccent: '#6ee7c8',
+      warn: '#8c400a',
+      warnBg: '#fdecd9',
+      warnBorder: '#efc293',
+      danger: '#9b1d47',
+      dangerBg: '#fce4ec',
+      dangerBorder: '#f0b6c9',
+      liveDot: '#dc2626',
+      hostA: '#1864ab',
+      hostASoft: '#e7f1fb',
+      hostALine: '#b6d2f0',
+      hostB: '#b84414',
+      hostBSoft: '#fdf0e7',
+      hostBLine: '#f0c6a8',
+    };
+
+    const live = this.state.isLive;
+    const vuALevel = live && !this.state.muteA ? 11 : 0;
+    const vuBLevel = live && !this.state.muteB ? 6 : 0;
+
+    const vuA = Array.from({ length: 16 }, (_, i) => ({
+      bg: i < vuALevel ? '#74c0fc' : '#1e302b',
+    }));
+    const vuB = Array.from({ length: 16 }, (_, i) => ({
+      bg: i < vuBLevel ? '#ffa94d' : '#1e302b',
+    }));
+
+    const leadIsA = this.state.lead === 'host_a';
+    const drawerOpen = this.state.drawerOpen;
+
+    return {
+      t,
+      vuA,
+      vuB,
+      drawerOpen,
+      drawerBtnBg: drawerOpen ? t.accentSoft : t.surface,
+      drawerBtnBorder: drawerOpen ? t.accent : t.line,
+      drawerBtnColor: drawerOpen ? t.accent : t.text,
+      airLabel: live ? 'ON AIR · 7.5 Hz' : 'STANDBY',
+      airBg: live ? t.dangerBg : t.lane,
+      airBorder: live ? t.dangerBorder : t.line,
+      airColor: live ? t.danger : t.muted,
+      airDot: live ? t.liveDot : t.muted,
+      liveClock: live ? '01:42.60' : '00:00.00',
+      liveNote: this.state.liveNote,
+      goLabel: live ? 'Stop Broadcast' : 'Go Live',
+      goBg: live ? t.dangerBg : t.accent,
+      goBorder: live ? t.dangerBorder : t.accent,
+      goColor: live ? t.danger : t.accentInk,
+      muteA: this.state.muteA ? 'true' : 'false',
+      muteB: this.state.muteB ? 'true' : 'false',
+      muteAOp: this.state.muteA ? '0.5' : '1',
+      muteBOp: this.state.muteB ? '0.5' : '1',
+      muteABg: this.state.muteA ? '#74c0fc' : '#15241f',
+      muteAColor: this.state.muteA ? '#081b2e' : '#9fb8ad',
+      muteALabel: this.state.muteA ? 'Muted' : 'Mute',
+      muteBBg: this.state.muteB ? '#ffa94d' : '#15241f',
+      muteBColor: this.state.muteB ? '#2b1605' : '#9fb8ad',
+      muteBLabel: this.state.muteB ? 'Muted' : 'Mute',
+      twistText: this.state.twistText,
+      pivotBanner: this.state.pivotBanner,
+      leadIsA: leadIsA ? 'true' : 'false',
+      leadIsB: leadIsA ? 'false' : 'true',
+      leadABg: leadIsA ? t.surface : 'transparent',
+      leadAColor: leadIsA ? t.hostA : t.muted,
+      leadBBg: leadIsA ? 'transparent' : t.surface,
+      leadBColor: leadIsA ? t.muted : t.hostB,
+      toggleLive: () => this.setState({ isLive: !live, liveNote: live ? 'Session paused' : 'Streaming live stereo' }),
+      toggleDrawer: () => this.setState({ drawerOpen: !drawerOpen }),
+      toggleMuteA: () => this.setState({ muteA: !this.state.muteA }),
+      toggleMuteB: () => this.setState({ muteB: !this.state.muteB }),
+      setLeadA: () => this.setState({ lead: 'host_a' }),
+      setLeadB: () => this.setState({ lead: 'host_b' }),
+      twistDisagree: () => this.setState({ twistText: 'Introduce a playful, sharp disagreement challenging each other’s assumptions.' }),
+      twistStory: () => this.setState({ twistText: 'Share a hilarious personal engineering anecdote related to this topic.' }),
+      twistPlot: () => this.setState({ twistText: 'Reveal a surprising benchmark result that flips the debate.' }),
+      twistWrap: () => this.setState({ twistText: 'Wrap up the discussion with a memorable punchline and warm sign-off.' }),
+      applyPivot: () => this.setState({ pivotBanner: this.state.twistText.slice(0, 44), liveNote: 'Live pivot queued on next pause' }),
+      onSaveTake: () => this.setState({ liveNote: 'Saved live take as sc_05 in Episode Studio' }),
+      onSaveScenario: () => this.setState({ liveNote: 'Scenario saved to Live Library' }),
+    };
+  }
+}
+</script>
+</body>
+</html>
