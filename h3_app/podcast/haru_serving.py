@@ -47,22 +47,24 @@ from .schema import (
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
+    clamp,
+    default_serving,
     resolve_project_file,
+    resolve_scene_index,
 )
 from .speakers import (
-    build_scene_reference_chain,
+    chain_reference_samples,
     check_language_mismatches,
     compile_render_card,
-    resolve_scene_language,
+    load_mono_24k,
     resolve_preset_audio,
+    resolve_scene_language,
+    rms,
 )
 
 HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
 HARU_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", "1800") or "1800")
-HARU_4B_MIB = int(10.0 * 1024)
-HARU_NVFP4_MIB = int(76.5 * 1024)
-HARU_GGUF_MIB = int(18.0 * 1024)
 
 HARU_VLLM_PYTHON = "3.12"
 HARU_VLLM_VERSION = "0.32.0"
@@ -75,10 +77,11 @@ HARU_VLLM_SMOKE = (
 )
 
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural wrap-up
-DEFAULT_MAX_SCENE_FRAMES = int(round((DEFAULT_SCENE_DURATION_S + 10.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + 15.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
 OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
+AUDIO_EVENT_TYPES = frozenset({"response.output_audio.delta", "response.audio.delta", "output_audio_frame"})
+_TRANSCRIPT_EVENT_TYPES = frozenset({"response.output_audio_transcript.delta", "response.output_text.delta"})
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STARTUP_POLL_SECONDS = 1.0
 
@@ -312,19 +315,17 @@ class HaruServerConfig:
 
     @classmethod
     def from_project(cls, project: dict[str, Any]) -> "HaruServerConfig":
+        base = default_serving()
         serving = project.get("serving") if isinstance(project.get("serving"), dict) else {}
-        backend = str(serving.get("backend") or os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND)).strip()
+        backend = str(serving.get("backend") or base["backend"]).strip()
         if backend not in SERVING_BACKENDS:
             backend = DEFAULT_SERVING_BACKEND
         return cls(
             backend=backend,
-            endpoint_url=str(serving.get("endpoint_url") or os.getenv("H3_PODCAST_HARU_URL", "")).strip(),
-            port=int(serving.get("port") or os.getenv("H3_PODCAST_HARU_PORT", str(HARU_DEFAULT_PORT))),
-            model_path=str(
-                serving.get("model_path")
-                or os.getenv("H3_PODCAST_HARU_MODEL", HARU_DEFAULT_MODEL)
-            ).strip(),
-            sleep_mode="off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto",
+            endpoint_url=str(serving.get("endpoint_url") or base["endpoint_url"]).strip(),
+            port=int(serving.get("port") or base["port"]),
+            model_path=str(serving.get("model_path") or base["model_path"]).strip(),
+            sleep_mode="off" if str(serving.get("sleep_mode") or base["sleep_mode"]).lower() == "off" else "auto",
         )
 
     @property
@@ -568,7 +569,11 @@ class ManagedHaruServer:
                     proc.wait(timeout=15)
                 except Exception:
                     try:
-                        proc.kill()
+                        if os.name == "posix":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                        proc.wait(timeout=5)
                     except Exception:
                         pass
             if self._log is not None:
@@ -611,7 +616,7 @@ def evict_haru_server(
         if _HARU_SERVER is not None:
             if _HARU_SERVER.sleep(report=report):
                 return True
-    if config is not None and config.endpoint_url:
+    if config is not None and config.endpoint_url and config.sleep_mode != "off":
         for endpoint in ("/sleep", "/v1/sleep"):
             try:
                 resp = requests.post(f"{config.base_url}{endpoint}", json={"level": 1}, timeout=10.0)
@@ -723,9 +728,7 @@ def apply_boundary_pad_and_fade(
     trailing_pad = 0
     for idx in range(frames - 1, -1, -1):
         sl = slice(idx * FRAME_SAMPLES, (idx + 1) * FRAME_SAMPLES)
-        rms_a = float(np.sqrt(np.mean(a[sl] ** 2)))
-        rms_b = float(np.sqrt(np.mean(b[sl] ** 2)))
-        if rms_a < PAD_RMS_THRESHOLD and rms_b < PAD_RMS_THRESHOLD:
+        if rms(a[sl]) < PAD_RMS_THRESHOLD and rms(b[sl]) < PAD_RMS_THRESHOLD:
             trailing_pad += 1
         else:
             break
@@ -818,13 +821,15 @@ def _format_realtime_error(label: str, msg: str) -> str:
     return "\n".join(parts)
 
 
-def _ws_read_until(
+def _ws_read_event(
     ws: websocket.WebSocket,
-    target_types: set[str],
+    target_types: set[str] | frozenset[str],
     *,
     label: str,
-) -> dict[str, Any]:
-    """Read JSON events from a `haru_vllm` `/v1/realtime?duplex=1` socket until one of `target_types` arrives."""
+    collect_transcript: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Read JSON events from a `haru_vllm` realtime socket until one of `target_types` arrives."""
+    transcript_parts: list[str] = []
     for _ in range(128):
         check_cancelled()
         raw = ws.recv()
@@ -838,40 +843,14 @@ def _ws_read_until(
             raise H3Error(_format_realtime_error(label, msg))
         if etype == "session.closed" and "session.closed" not in target_types:
             raise H3Error(f"Haru session closed early ({label}): {event}")
-        if etype in target_types:
-            return event
-    raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
-
-
-def _ws_read_audio_tick(
-    ws: websocket.WebSocket,
-    audio_event_types: set[str],
-    *,
-    label: str,
-) -> tuple[dict[str, Any], str]:
-    """Read one frame's audio delta AND any accompanying transcript deltas from `haru_vllm`."""
-    transcript_parts: list[str] = []
-    for _ in range(128):
-        check_cancelled()
-        raw = ws.recv()
-        if not raw:
-            raise H3Error(f"Haru WebSocket closed unexpectedly ({label}).")
-        event = json.loads(raw)
-        etype = str(event.get("type") or "")
-        if etype == "error":
-            err = event.get("error")
-            msg = err.get("message") if isinstance(err, dict) else str(err or event)
-            raise H3Error(_format_realtime_error(label, msg))
-        if etype == "session.closed":
-            raise H3Error(f"Haru session closed early ({label}): {event}")
-        if etype in {"response.output_audio_transcript.delta", "response.output_text.delta"}:
+        if collect_transcript and etype in _TRANSCRIPT_EVENT_TYPES:
             delta_txt = str(event.get("delta") or "")
             if delta_txt:
                 transcript_parts.append(delta_txt)
             continue
-        if etype in audio_event_types:
+        if etype in target_types:
             return event, "".join(transcript_parts)
-    raise H3Error(f"Timed out waiting for audio frame from Haru ({label}).")
+    raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
 
 
 def _vllm_session_update_payload(
@@ -926,6 +905,126 @@ def _vllm_append_payload(frame: np.ndarray) -> str:
     })
 
 
+@dataclass(frozen=True)
+class DuplexTick:
+    frame_a: np.ndarray
+    frame_b: np.ndarray
+    text_a: str
+    text_b: str
+    msg_a: dict[str, Any]
+    msg_b: dict[str, Any]
+
+
+class HaruDuplexPair:
+    """Paired cross-wired `/v1/realtime?duplex=1` WebSocket sessions shared by batch render and Live Studio."""
+
+    def __init__(self, ws_a: websocket.WebSocket, ws_b: websocket.WebSocket, *, label_prefix: str = "host") -> None:
+        self._ws_a: websocket.WebSocket | None = ws_a
+        self._ws_b: websocket.WebSocket | None = ws_b
+        self._label_prefix = label_prefix
+
+    @classmethod
+    def open(
+        cls,
+        config: HaruServerConfig,
+        *,
+        card_a: dict[str, Any],
+        card_b: dict[str, Any],
+        ref_a_b64: str,
+        ref_b_b64: str,
+        guidance_scale: float,
+        speak_first_a: bool,
+        temperature: float = 0.7,
+        top_k: int = 25,
+        top_p: float = 1.0,
+        seed_a: int | None = None,
+        seed_b: int | None = None,
+        timeout: float = 120.0,
+        label_prefix: str = "host",
+    ) -> tuple["HaruDuplexPair", DuplexTick]:
+        ws_a = _open_duplex_ws(config, timeout=timeout)
+        try:
+            ws_b = _open_duplex_ws(config, timeout=timeout)
+        except Exception:
+            ws_a.close()
+            raise
+
+        pair = cls(ws_a, ws_b, label_prefix=label_prefix)
+        try:
+            ws_a.send(json.dumps(_vllm_session_update_payload(
+                card_a,
+                ref_a_b64,
+                guidance_scale=guidance_scale,
+                speak_first=speak_first_a,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                seed=seed_a,
+            )))
+            ws_b.send(json.dumps(_vllm_session_update_payload(
+                card_b,
+                ref_b_b64,
+                guidance_scale=guidance_scale,
+                speak_first=not speak_first_a,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                seed=seed_b,
+            )))
+            _ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
+            _ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
+
+            silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+            tick0 = pair.step(silence, silence, tick_label="frame 0")
+            return pair, tick0
+        except Exception:
+            pair.close()
+            raise
+
+    def step(self, feed_a: np.ndarray, feed_b: np.ndarray, *, tick_label: str = "tick") -> DuplexTick:
+        if self._ws_a is None or self._ws_b is None:
+            raise H3Error("Haru duplex WebSocket pair is closed.")
+        self._ws_a.send(_vllm_append_payload(feed_a))
+        self._ws_b.send(_vllm_append_payload(feed_b))
+        msg_a, txt_a = _ws_read_event(
+            self._ws_a,
+            AUDIO_EVENT_TYPES,
+            label=f"{self._label_prefix}_a {tick_label}",
+            collect_transcript=True,
+        )
+        msg_b, txt_b = _ws_read_event(
+            self._ws_b,
+            AUDIO_EVENT_TYPES,
+            label=f"{self._label_prefix}_b {tick_label}",
+            collect_transcript=True,
+        )
+        out_a = _pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
+        out_b = _pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+        return DuplexTick(frame_a=out_a, frame_b=out_b, text_a=txt_a, text_b=txt_b, msg_a=msg_a, msg_b=msg_b)
+
+    def close(self) -> None:
+        ws_a, ws_b = self._ws_a, self._ws_b
+        self._ws_a = None
+        self._ws_b = None
+        for sock in (ws_a, ws_b):
+            if sock is None:
+                continue
+            try:
+                sock.send(json.dumps({"type": "session.close"}))
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "HaruDuplexPair":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
 def _run_crosswired_websocket_scene(
     config: HaruServerConfig,
     *,
@@ -939,7 +1038,7 @@ def _run_crosswired_websocket_scene(
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
-    eff_target_s = max(float(SCENE_DURATION_RANGE_S[0]), min(float(SCENE_DURATION_RANGE_S[1]), float(target_duration_s or DEFAULT_SCENE_DURATION_S)))
+    eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), float(SCENE_DURATION_RANGE_S[0]), float(SCENE_DURATION_RANGE_S[1]))
     target_frames = int(round(eff_target_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
     if max_frames is None:
         # Allow up to +10 s graceful wrap-up after target window so neither host is cut mid-sentence.
@@ -949,78 +1048,49 @@ def _run_crosswired_websocket_scene(
     # Let both hosts talk organically for at least 85% of the requested window before wrapping on a natural pause.
     min_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * 0.85))))
 
-    ws_a = _open_duplex_ws(config, timeout=120.0)
-    try:
-        ws_b = _open_duplex_ws(config, timeout=120.0)
-    except Exception:
-        ws_a.close()
-        raise
-
-    audio_event_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
-    try:
-        speak_first_a = bool(card_a.get("is_first_speaker", True))
-        speak_first_b = bool(card_b.get("is_first_speaker", not speak_first_a))
-        if speak_first_a and speak_first_b:
-            speak_first_b = False
-
-        # In haru_vllm, client sends session.update first and waits for session.created.
-        ws_a.send(json.dumps(_vllm_session_update_payload(card_a, ref_a_b64, guidance_scale=guidance_scale, speak_first=speak_first_a)))
-        ws_b.send(json.dumps(_vllm_session_update_payload(card_b, ref_b_b64, guidance_scale=guidance_scale, speak_first=speak_first_b)))
-
-        _ws_read_until(ws_a, {"session.created", "session.updated"}, label="host_a")
-        _ws_read_until(ws_b, {"session.created", "session.updated"}, label="host_b")
-
-        frames_a: list[np.ndarray] = []
-        frames_b: list[np.ndarray] = []
-        silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
-
-        # First append (silence) starts each session: prompt runs and frame 0 comes back.
-        ws_a.send(_vllm_append_payload(silence))
-        ws_b.send(_vllm_append_payload(silence))
-        msg_a0, txt_a0 = _ws_read_audio_tick(ws_a, audio_event_types, label="host_a frame 0")
-        msg_b0, txt_b0 = _ws_read_audio_tick(ws_b, audio_event_types, label="host_b frame 0")
-        last_a = _pcm16_b64_to_float(str(msg_a0.get("delta") or msg_a0.get("audio") or ""))
-        last_b = _pcm16_b64_to_float(str(msg_b0.get("delta") or msg_b0.get("audio") or ""))
-        frames_a.append(last_a)
-        frames_b.append(last_b)
-
-        a_transcript: list[str] = [txt_a0] if txt_a0 else []
-        b_transcript: list[str] = [txt_b0] if txt_b0 else []
-        a_spoke_frames = 1 if (txt_a0.strip() or float(np.sqrt(np.mean(last_a ** 2))) >= PAD_RMS_THRESHOLD) else 0
-        b_spoke_frames = 1 if (txt_b0.strip() or float(np.sqrt(np.mean(last_b ** 2))) >= PAD_RMS_THRESHOLD) else 0
+    speak_first_a = bool(card_a.get("is_first_speaker", True))
+    pair, tick0 = HaruDuplexPair.open(
+        config,
+        card_a=card_a,
+        card_b=card_b,
+        ref_a_b64=ref_a_b64,
+        ref_b_b64=ref_b_b64,
+        guidance_scale=guidance_scale,
+        speak_first_a=speak_first_a,
+        timeout=120.0,
+        label_prefix="host",
+    )
+    with pair:
+        last_a, last_b = tick0.frame_a, tick0.frame_b
+        frames_a: list[np.ndarray] = [last_a]
+        frames_b: list[np.ndarray] = [last_b]
+        a_transcript: list[str] = [tick0.text_a] if tick0.text_a else []
+        b_transcript: list[str] = [tick0.text_b] if tick0.text_b else []
+        a_spoke_frames = 1 if (tick0.text_a.strip() or rms(last_a) >= PAD_RMS_THRESHOLD) else 0
+        b_spoke_frames = 1 if (tick0.text_b.strip() or rms(last_b) >= PAD_RMS_THRESHOLD) else 0
         mutual_pad_run = 0
 
         for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
-            ws_a.send(_vllm_append_payload(last_b))
-            ws_b.send(_vllm_append_payload(last_a))
+            step = pair.step(last_b, last_a, tick_label=f"tick {tick}")
+            frames_a.append(step.frame_a)
+            frames_b.append(step.frame_b)
+            last_a, last_b = step.frame_a, step.frame_b
 
-            msg_a, txt_a = _ws_read_audio_tick(ws_a, audio_event_types, label=f"host_a tick {tick}")
-            msg_b, txt_b = _ws_read_audio_tick(ws_b, audio_event_types, label=f"host_b tick {tick}")
+            if step.text_a:
+                a_transcript.append(step.text_a)
+            if step.text_b:
+                b_transcript.append(step.text_b)
 
-            out_a = _pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
-            out_b = _pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
-            frames_a.append(out_a)
-            frames_b.append(out_b)
-            last_a, last_b = out_a, out_b
-
-            if txt_a:
-                a_transcript.append(txt_a)
-            if txt_b:
-                b_transcript.append(txt_b)
-
-            speaking_a = bool(txt_a.strip()) or (not bool(msg_a.get("is_pad")) and float(np.sqrt(np.mean(out_a ** 2))) >= PAD_RMS_THRESHOLD)
-            speaking_b = bool(txt_b.strip()) or (not bool(msg_b.get("is_pad")) and float(np.sqrt(np.mean(out_b ** 2))) >= PAD_RMS_THRESHOLD)
+            speaking_a = bool(step.text_a.strip()) or (not bool(step.msg_a.get("is_pad")) and rms(step.frame_a) >= PAD_RMS_THRESHOLD)
+            speaking_b = bool(step.text_b.strip()) or (not bool(step.msg_b.get("is_pad")) and rms(step.frame_b) >= PAD_RMS_THRESHOLD)
             if speaking_a:
                 a_spoke_frames += 1
             if speaking_b:
                 b_spoke_frames += 1
 
-            if speaking_a or speaking_b:
-                mutual_pad_run = 0
-            else:
-                mutual_pad_run += 1
+            mutual_pad_run = 0 if (speaking_a or speaking_b) else (mutual_pad_run + 1)
 
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
@@ -1029,7 +1099,7 @@ def _run_crosswired_websocket_scene(
                     f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
                 )
 
-            if msg_a.get("done") and msg_b.get("done"):
+            if step.msg_a.get("done") and step.msg_b.get("done"):
                 break
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
             if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
@@ -1045,61 +1115,7 @@ def _run_crosswired_websocket_scene(
             f"A({a_spoke_frames}f): {summary_a!r} | B({b_spoke_frames}f): {summary_b!r}",
             flush=True,
         )
-
-        for sock in (ws_a, ws_b):
-            try:
-                sock.send(json.dumps({"type": "session.close"}))
-            except Exception:
-                pass
-
         return np.concatenate(frames_a), np.concatenate(frames_b)
-    finally:
-        for sock in (ws_a, ws_b):
-            try:
-                sock.close()
-            except Exception:
-                pass
-
-
-def _try_http_dual_scene(
-    config: HaruServerConfig,
-    *,
-    ref_a_b64: str,
-    ref_b_b64: str,
-    card_a: dict[str, Any],
-    card_b: dict[str, Any],
-    guidance_scale: float,
-    max_frames: int = DEFAULT_MAX_SCENE_FRAMES,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Optional single-request HTTP dual-session bridge when the serving layer exposes `/v1/podcast/render_scene`."""
-    payload = {
-        "model": config.model_path,
-        "sample_rate": SAMPLE_RATE_NATIVE,
-        "frame_samples": FRAME_SAMPLES,
-        "guidance_scale": float(guidance_scale),
-        "max_frames": int(max_frames),
-        "mutual_pad_frames": MUTUAL_PAD_FRAMES,
-        "host_a": {"render_card": card_a, "reference_audio_wav_b64": ref_a_b64},
-        "host_b": {"render_card": card_b, "reference_audio_wav_b64": ref_b_b64},
-    }
-    try:
-        resp = requests.post(f"{config.base_url}/v1/podcast/render_scene", json=payload, timeout=300.0)
-        if resp.status_code == 404:
-            return None
-        if not resp.ok:
-            raise H3Error(f"Haru HTTP render failed (HTTP {resp.status_code}): {resp.text[:400]}")
-        body = resp.json()
-        raw_a = base64.b64decode(body["host_a_wav_b64"])
-        raw_b = base64.b64decode(body["host_b_wav_b64"])
-        arr_a, sr_a = pcm.decode_wav(raw_a, keep_channels=False)
-        arr_b, sr_b = pcm.decode_wav(raw_b, keep_channels=False)
-        if sr_a != SAMPLE_RATE_NATIVE:
-            arr_a = pcm.resample_audio(arr_a, sr_a, SAMPLE_RATE_NATIVE)
-        if sr_b != SAMPLE_RATE_NATIVE:
-            arr_b = pcm.resample_audio(arr_b, sr_b, SAMPLE_RATE_NATIVE)
-        return np.asarray(arr_a, dtype=np.float32), np.asarray(arr_b, dtype=np.float32)
-    except requests.RequestException:
-        return None
 
 
 def render_dual_stem_scene(
@@ -1119,10 +1135,8 @@ def render_dual_stem_scene(
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
-    scenes = project.get("scenes") or []
-    if scene_index < 0 or scene_index >= len(scenes):
-        raise H3Error("Scene index out of range.")
-    scene = scenes[scene_index]
+    scene = resolve_scene_index(project, scene_index)
+    scenes = project["scenes"]
     sid = scene["scene_id"]
 
     cfg = HaruServerConfig.from_project(project)
@@ -1146,17 +1160,17 @@ def render_dual_stem_scene(
         else None
     )
 
-    eff_guidance = float(guidance_scale if guidance_scale is not None else scene.get("guidance_scale", DEFAULT_GUIDANCE_SCALE))
-    eff_guidance = max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], eff_guidance))
+    eff_guidance = clamp(
+        float(guidance_scale if guidance_scale is not None else scene.get("guidance_scale", DEFAULT_GUIDANCE_SCALE)),
+        *GUIDANCE_RANGE,
+    )
     eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
     eff_duration_s = int(
         round(
-            max(
-                SCENE_DURATION_RANGE_S[0],
-                min(
-                    SCENE_DURATION_RANGE_S[1],
-                    float(target_duration_s if target_duration_s is not None else scene.get("target_duration_s", DEFAULT_SCENE_DURATION_S)),
-                ),
+            clamp(
+                float(target_duration_s if target_duration_s is not None else scene.get("target_duration_s", DEFAULT_SCENE_DURATION_S)),
+                float(SCENE_DURATION_RANGE_S[0]),
+                float(SCENE_DURATION_RANGE_S[1]),
             )
         )
     )
@@ -1191,35 +1205,22 @@ def render_dual_stem_scene(
         key_lines=b_lines,
     )
 
-    with tempfile.TemporaryDirectory(prefix=f"podcast-chain-{sid}-") as tmp:
-        ref_a_chain = build_scene_reference_chain(preset_a_path, prev_a, Path(tmp) / "ref_a.wav")
-        ref_b_chain = build_scene_reference_chain(preset_b_path, prev_b, Path(tmp) / "ref_b.wav")
-        ref_a_b64 = base64.b64encode(ref_a_chain.read_bytes()).decode("ascii")
-        ref_b_b64 = base64.b64encode(ref_b_chain.read_bytes()).decode("ascii")
+    prev_a_samples = load_mono_24k(prev_a) if prev_a is not None and prev_a.is_file() else None
+    prev_b_samples = load_mono_24k(prev_b) if prev_b is not None and prev_b.is_file() else None
+    ref_a_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
+    ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
 
-        report(f"Rendering {sid} [{script_lang.upper()}] via {cfg.backend} · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
-        http_pair = _try_http_dual_scene(
-            cfg,
-            ref_a_b64=ref_a_b64,
-            ref_b_b64=ref_b_b64,
-            card_a=card_a,
-            card_b=card_b,
-            guidance_scale=eff_guidance,
-            max_frames=int(round((eff_duration_s + 10.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)),
-        )
-        if http_pair is not None:
-            raw_a, raw_b = http_pair
-        else:
-            raw_a, raw_b = _run_crosswired_websocket_scene(
-                cfg,
-                ref_a_b64=ref_a_b64,
-                ref_b_b64=ref_b_b64,
-                card_a=card_a,
-                card_b=card_b,
-                guidance_scale=eff_guidance,
-                target_duration_s=eff_duration_s,
-                report=report,
-            )
+    report(f"Rendering {sid} [{script_lang.upper()}] via {cfg.backend} · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
+    raw_a, raw_b = _run_crosswired_websocket_scene(
+        cfg,
+        ref_a_b64=ref_a_b64,
+        ref_b_b64=ref_b_b64,
+        card_a=card_a,
+        card_b=card_b,
+        guidance_scale=eff_guidance,
+        target_duration_s=eff_duration_s,
+        report=report,
+    )
 
     stem_a, stem_b = apply_boundary_pad_and_fade(raw_a, raw_b)
     out_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
@@ -1243,6 +1244,9 @@ def render_dual_stem_scene(
         "scene_id": sid,
         "language": script_lang,
         "duration_samples": int(len(stem_a)),
+        "target_duration_s": eff_duration_s,
+        "guidance_scale": round(eff_guidance, 2),
+        "director_tweak": eff_tweak,
         "frames": int(len(stem_a) // FRAME_SAMPLES),
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 3),
         "host_a_wav": str(out_a),

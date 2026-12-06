@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-import queue as std_queue
 import tempfile
-import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import PlainTextResponse, Response
 
 from h3_app import audio_tools
 from h3_app.audio import preset_files
@@ -28,18 +25,29 @@ from h3_app.podcast import speakers as podcast_speakers
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
 from h3_gpu import is_cpu_only
 
-from ..page_routes import PageRun, file_response, found, install_static_page, owner_of, run_job, session_of
+from ..page_routes import (
+    PageRun,
+    file_response,
+    found,
+    install_static_page,
+    interrupt_active_run,
+    owner_of,
+    run_job,
+    session_of,
+)
 from ..page_runs import Runs, guarded
+from .live_routes import LiveSessionManager, install_live_routes
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
     "app.js": "application/javascript",
+    "mixer.js": "application/javascript",
+    "live.js": "application/javascript",
     "app.css": "text/css",
 }
 ROUTE = "/podcast"
 API = f"{ROUTE}/api"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB cap for 3 s–3 min voice reference uploads
-MAX_RETAINED_LIVE_TAKES = 2
 
 
 @dataclass(frozen=True)
@@ -81,17 +89,6 @@ def _script_options(body: dict[str, Any], project: dict[str, Any]) -> dict[str, 
     }
 
 
-def _scenario_options(body: dict[str, Any], host_a: str, host_b: str) -> dict[str, Any]:
-    return {
-        "topic_idea": str(body.get("topic") or body.get("topic_idea") or ""),
-        "persona_hint": str(body.get("persona_hint") or body.get("personas") or ""),
-        "background_hint": str(body.get("background_hint") or body.get("background") or ""),
-        "language": str(body.get("language") or "auto"),
-        "host_a_name": host_a,
-        "host_b_name": host_b,
-    }
-
-
 def _writer_kwargs(body: dict[str, Any]) -> dict[str, Any]:
     w = body.get("writer") if isinstance(body.get("writer"), dict) else {}
     return {
@@ -104,30 +101,112 @@ def _writer_kwargs(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_scene_indices(project: dict[str, Any], scene_id: str | None, *, require_match: bool = False) -> list[int]:
+    scenes = project.get("scenes") or []
+    if scene_id:
+        indices = [idx for idx, sc in enumerate(scenes) if sc["scene_id"] == scene_id]
+        if require_match and not indices:
+            raise H3Error(f'Scene "{scene_id}" was not found.')
+        return indices
+    indices = list(range(len(scenes)))
+    if require_match and not indices:
+        raise H3Error("No matching scenes found.")
+    return indices
+
+
+def _apply_parsed_speakers(proj: dict[str, Any], parsed_speakers: dict[str, dict[str, Any]] | None) -> int:
+    if not parsed_speakers:
+        return 0
+    applied = 0
+    for role in ("host_a", "host_b"):
+        incoming = parsed_speakers.get(role)
+        if not isinstance(incoming, dict):
+            continue
+        target = proj["speakers"][role]
+        has_bound_preset = bool(str(target.get("preset_id") or "").strip())
+        if incoming.get("name") and not has_bound_preset:
+            target["name"] = incoming["name"]
+        for field in ("gender", "speaking_style", "voice_description", "preview_text", "voice_language", "backchannels"):
+            if incoming.get(field):
+                target[field] = incoming[field]
+        applied += 1
+    return applied
+
+
+def _apply_scene_sfx_cues(proj: dict[str, Any], by_scene: dict[str, list[dict[str, Any]]]) -> None:
+    for sc in proj["scenes"]:
+        cues = by_scene.get(sc["scene_id"])
+        if cues is not None:
+            sc["sfx_cues"] = cues
+
+
+def _build_design_targets(proj_snap: dict[str, Any], body: dict[str, Any], role: str) -> list[dict[str, str]]:
+    only_missing = bool(body.get("only_missing", True))
+    if role == "both":
+        roles_to_run = [
+            r
+            for r in ("host_a", "host_b")
+            if not only_missing or not str(proj_snap["speakers"][r].get("preset_id") or "").strip()
+        ] or ["host_a", "host_b"]
+    else:
+        roles_to_run = [role]
+
+    targets: list[dict[str, str]] = []
+    for r in roles_to_run:
+        cfg = proj_snap["speakers"][r]
+        if role == "both":
+            nm = str(cfg.get("name") or "").strip()
+            desc = str(cfg.get("voice_description") or cfg.get("speaking_style") or "").strip()
+            prev = str(cfg.get("preview_text") or "").strip()
+        else:
+            nm = str(body["name"] if "name" in body else cfg.get("name") or "").strip()
+            desc = str(body["description"] if "description" in body else cfg.get("voice_description") or "").strip()
+            prev = str(body["preview_text"] if "preview_text" in body else cfg.get("preview_text") or "").strip()
+        req_lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+        lang = podcast_speakers.voice_design_language_for_text(
+            prev, req_lang, project_language=str(proj_snap.get("language") or "")
+        )
+        if not nm or not desc or not prev:
+            label = "Host A" if r == "host_a" else "Host B"
+            raise H3Error(f"{label} needs a speaker name, voice description, and preview speech before Voice Design.")
+        targets.append({"role": r, "name": nm, "description": desc, "preview_text": prev, "language": lang})
+    return targets
+
+
 def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None:
     """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     runs = Runs(busy="A Podcast job is already running for this project.")
-    live_lock = threading.RLock()
-    live_takes: dict[tuple[str, str], tuple[str, podcast_live.LiveTakeRecord]] = {}
-    active_live: dict[str, podcast_live.LiveSimulatorRunner] = {}
-    live_sessions: dict[str, tuple[str, str, podcast_live.LiveSimulatorRunner]] = {}
-
-    def _start_run(run: PageRun, work_fn: Callable[[PageRun], None]) -> PageRun:
-        def _logged(active_run: PageRun) -> None:
-            try:
-                work_fn(active_run)
-            except Exception as exc:
-                print(f"[podcast:{active_run.kind}] ERROR: {exc}", flush=True)
-                raise
-
-        return runs.start(run, _logged)
+    live_manager = LiveSessionManager()
 
     def store() -> podcast_schema.PodcastStore:
         return podcast_schema.PodcastStore.for_runtime(services.runtime())
 
     def scenario_store() -> podcast_live.LiveScenarioStore:
         return podcast_live.LiveScenarioStore.for_runtime(services.runtime())
+
+    def launch_job(
+        *,
+        owner: str,
+        session: Any,
+        project_id: str,
+        kind: str,
+        family: str,
+        values: list[Any],
+        status: str,
+        work_gen: Callable[[PageRun], Iterator[str]],
+    ) -> PageRun:
+        run = PageRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
+
+        def _work(active_run: PageRun) -> None:
+            try:
+                for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
+                    active_run.status = str(msg)
+            except Exception as exc:
+                print(f"[podcast:{active_run.kind}] ERROR: {exc}", flush=True)
+                raise
+
+        return runs.start(run, _work)
 
     def project_payload(owner: str, project_id: str) -> dict[str, Any]:
         st = store()
@@ -142,13 +221,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
         }
         active = runs.active(owner, project_id)
-        with live_lock:
-            take = live_takes.get((owner, project_id))
-            take_id = take[0] if take and take[1].frames_b else None
         rt = services.runtime()
         return {
             "project": proj,
-            "live_take_id": take_id,
+            "live_take_id": live_manager.take_id_for(owner, project_id),
             "timeline": tl,
             "exports": exports,
             "vram": haru_serving.vram_lifecycle_status(proj),
@@ -164,11 +240,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def boot(request: Request):
         owner_of(request)
         rt = services.runtime()
-        st = store()
-        projects = st.list_projects()
         return {
             "gpu": not is_cpu_only(),
-            "projects": projects,
+            "projects": store().list_projects(),
             "speakers": podcast_speakers.list_shared_presets(rt),
             "speaker_groups": shared_speakers.list_groups(rt),
             "serving_backends": [
@@ -207,8 +281,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         owner = owner_of(request)
         title = str(body.get("title") or "Untitled Podcast").strip()
         is_example = bool(body.get("example", False))
-        proj = store().create(title=title, example=is_example)
-        return {**project_payload(owner, proj["project_id"]), "projects": store().list_projects()}
+        st = store()
+        proj = st.create(title=title, example=is_example)
+        return {**project_payload(owner, proj["project_id"]), "projects": st.list_projects()}
 
     @app.get(f"{API}/project", include_in_schema=False)
     @guarded
@@ -253,14 +328,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def delete_project(id: str, request: Request):
         owner_of(request)
         st = store()
-        with live_lock:
-            st.delete(id)
-            for _, project_id, runner in live_sessions.values():
-                if project_id == id:
-                    runner.stop()
-            for key in list(live_takes):
-                if key[1] == id:
-                    del live_takes[key]
+        live_manager.delete_project_and_cleanup(st, id)
         return {"deleted": id, "projects": st.list_projects()}
 
     # --- Step 1: Script Planner (Built-in LLM + Copy Prompt & Paste/Parse) ---
@@ -276,26 +344,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def script_prompt(id: str, request: Request, body: dict = Body(default={})):
         owner_of(request)
         proj = store().load(id)
-        prompt = planner.build_script_prompt(**_script_options(body, proj))
-        return {"prompt": prompt}
-
-    def _apply_parsed_speakers(proj: dict[str, Any], parsed_speakers: dict[str, dict[str, Any]] | None) -> int:
-        if not parsed_speakers:
-            return 0
-        applied = 0
-        for role in ("host_a", "host_b"):
-            incoming = parsed_speakers.get(role)
-            if not isinstance(incoming, dict):
-                continue
-            target = proj["speakers"][role]
-            has_bound_preset = bool(str(target.get("preset_id") or "").strip())
-            if incoming.get("name") and not has_bound_preset:
-                target["name"] = incoming["name"]
-            for field in ("gender", "speaking_style", "voice_description", "preview_text", "voice_language", "backchannels"):
-                if incoming.get(field):
-                    target[field] = incoming[field]
-            applied += 1
-        return applied
+        return {"prompt": planner.build_script_prompt(**_script_options(body, proj))}
 
     @app.post(f"{API}/project/script/parse", include_in_schema=False)
     @guarded
@@ -418,7 +467,6 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 description=description,
                 group=group,
             )
-        st = store()
 
         def bind(proj: dict[str, Any]) -> None:
             proj["speakers"][role]["preset_id"] = preset.key
@@ -426,7 +474,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             if description.strip():
                 proj["speakers"][role]["speaking_style"] = description.strip()
 
-        st.edit(id, bind)
+        store().edit(id, bind)
         return {
             **project_payload(owner, id),
             "speakers": podcast_speakers.list_shared_presets(services.runtime()),
@@ -456,89 +504,61 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             raise H3Error("Role must be host_a, host_b, or both.")
         engine = str(body.get("engine") or shared_vd.ENGINE_QWEN)
         group = str(body.get("group") or "Podcast")
-        only_missing = bool(body.get("only_missing", True))
-
-        targets: list[dict[str, str]] = []
-        if role == "both":
-            roles_to_run = [r for r in ("host_a", "host_b") if not only_missing or not str(proj_snap["speakers"][r].get("preset_id") or "").strip()]
-            if not roles_to_run:
-                roles_to_run = ["host_a", "host_b"]
-            for r in roles_to_run:
-                cfg = proj_snap["speakers"][r]
-                nm = str(cfg.get("name") or "").strip()
-                desc = str(cfg.get("voice_description") or cfg.get("speaking_style") or "").strip()
-                prev = str(cfg.get("preview_text") or "").strip()
-                req_lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
-                lang = podcast_speakers.voice_design_language_for_text(
-                    prev, req_lang, project_language=str(proj_snap.get("language") or "")
-                )
-                if not nm or not desc or not prev:
-                    label = "Host A" if r == "host_a" else "Host B"
-                    raise H3Error(f"{label} needs a speaker name, voice description, and preview speech before Voice Design.")
-                targets.append({"role": r, "name": nm, "description": desc, "preview_text": prev, "language": lang})
-        else:
-            cfg = proj_snap["speakers"][role]
-            nm = str(body.get("name") if "name" in body else cfg.get("name") or "").strip()
-            desc = str(body.get("description") if "description" in body else cfg.get("voice_description") or "").strip()
-            prev = str(body.get("preview_text") if "preview_text" in body else cfg.get("preview_text") or "").strip()
-            req_lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
-            lang = podcast_speakers.voice_design_language_for_text(
-                prev, req_lang, project_language=str(proj_snap.get("language") or "")
-            )
-            if not nm or not desc or not prev:
-                raise H3Error("Enter a speaker name, voice description, and preview text.")
-            targets.append({"role": role, "name": nm, "description": desc, "preview_text": prev, "language": lang})
-
+        targets = _build_design_targets(proj_snap, body, role)
         label_summary = " + ".join(t["name"] for t in targets)
-        run = PageRun(owner=owner, storyboard_id=id, kind="voice_design", status=f"Synthesizing voice preset ({label_summary})…")
 
-        def work(active_run: PageRun) -> None:
-            def _do(*_args):
-                summaries: list[str] = []
-                try:
-                    for idx, item in enumerate(targets, start=1):
-                        prefix = f"[{idx}/{len(targets)}] " if len(targets) > 1 else ""
-                        active_run.status = f"{prefix}Designing {item['name']}…"
-                        yield active_run.status
-                        preset, prepared = podcast_speakers.design_and_save_preset(
-                            name=item["name"],
-                            description=item["description"],
-                            preview_text=item["preview_text"],
-                            runtime=services.runtime(),
-                            engine=engine,
-                            language=item["language"],
-                            group=group,
-                            free_gpu=services.free_gpu,
-                            hf_token=services.hf_token(),
-                            unload_after=False,
-                            report=lambda m, p=prefix: setattr(active_run, "status", f"{p}{m}"),
-                        )
+        def _do(active_run: PageRun):
+            summaries: list[str] = []
+            try:
+                for idx, item in enumerate(targets, start=1):
+                    prefix = f"[{idx}/{len(targets)}] " if len(targets) > 1 else ""
+                    active_run.status = f"{prefix}Designing {item['name']}…"
+                    yield active_run.status
+                    preset, prepared = podcast_speakers.design_and_save_preset(
+                        name=item["name"],
+                        description=item["description"],
+                        preview_text=item["preview_text"],
+                        runtime=services.runtime(),
+                        engine=engine,
+                        language=item["language"],
+                        group=group,
+                        free_gpu=services.free_gpu,
+                        hf_token=services.hf_token(),
+                        unload_after=False,
+                        report=lambda m, p=prefix: setattr(active_run, "status", f"{p}{m}"),
+                    )
 
-                        def bind_designed(proj: dict[str, Any], target_item=item, saved=preset) -> None:
-                            spk = proj["speakers"][target_item["role"]]
-                            spk["preset_id"] = saved.key
-                            spk["name"] = saved.name
-                            spk["voice_description"] = target_item["description"]
-                            spk["preview_text"] = target_item["preview_text"]
-                            spk["voice_language"] = target_item["language"]
-                            if not spk.get("speaking_style"):
-                                spk["speaking_style"] = target_item["description"][:400]
+                    def bind_designed(proj: dict[str, Any], target_item=item, saved=preset) -> None:
+                        spk = proj["speakers"][target_item["role"]]
+                        spk["preset_id"] = saved.key
+                        spk["name"] = saved.name
+                        spk["voice_description"] = target_item["description"]
+                        spk["preview_text"] = target_item["preview_text"]
+                        spk["voice_language"] = target_item["language"]
+                        if not spk.get("speaking_style"):
+                            spk["speaking_style"] = target_item["description"][:400]
 
-                        st.edit(id, bind_designed)
-                        summaries.append(f"{preset.name} ({prepared.trimmed_seconds:.1f}s)")
-                finally:
-                    audio_tools.stop()
-                active_run.message = (
-                    f"Designed & cached {', '.join(summaries)} @ 24 kHz mono; "
-                    "Voice Design worker unloaded."
-                )
-                active_run.status = "Done."
-                yield active_run.status
+                    st.edit(id, bind_designed)
+                    summaries.append(f"{preset.name} ({prepared.trimmed_seconds:.1f}s)")
+            finally:
+                audio_tools.stop()
+            active_run.message = (
+                f"Designed & cached {', '.join(summaries)} @ 24 kHz mono; "
+                "Voice Design worker unloaded."
+            )
+            active_run.status = "Done."
+            yield active_run.status
 
-            for msg in run_job(active_run, owner, session, "podcast_voice_design", [id, role, label_summary], _do):
-                active_run.status = str(msg)
-
-        _start_run(run, work)
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=id,
+            kind="voice_design",
+            family="podcast_voice_design",
+            values=[id, role, label_summary],
+            status=f"Synthesizing voice preset ({label_summary})…",
+            work_gen=_do,
+        )
         return {"run": run.public(id)}
 
     # --- Step 3: Dual-Stem Haru Render & VRAM Lifecycle ---
@@ -586,74 +606,67 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         if parallel_override is not None:
             parallel_override = max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override))
 
-        if scene_id:
-            indices = [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
-            if not indices:
-                raise H3Error(f'Scene "{scene_id}" was not found.')
-        else:
-            indices = list(range(len(proj["scenes"])))
-
+        indices = _resolve_scene_indices(proj, scene_id, require_match=True)
         eff_par = (
             1
             if len(indices) <= 1 or proj["serving"].get("backend") != "haru_vllm"
             else max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override or int(proj["serving"].get("parallel_scenes") or 2), len(indices)))
         )
         mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"
-        run = PageRun(
+
+        def _do(active_run: PageRun):
+            cur = st.load(id)
+            pdir = st.project_dir(id)
+            yield active_run.status
+
+            def _on_done(idx: int, res: dict[str, Any]) -> None:
+                sid = res["scene_id"]
+                fallback_sc = cur["scenes"][idx]
+
+                def apply_rendered(latest: dict[str, Any]) -> None:
+                    target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
+                    if target is not None:
+                        target["duration_samples"] = res["duration_samples"]
+                        target["target_duration_s"] = res.get("target_duration_s", fallback_sc["target_duration_s"])
+                        target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
+                        target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
+                        if language_override is not None:
+                            target["language"] = language_override
+
+                st.edit(id, apply_rendered)
+                active_run.revision += 1
+
+            haru_serving.render_dual_stem_scenes_batch(
+                cur,
+                pdir,
+                indices,
+                services.runtime(),
+                free_gpu=services.free_gpu,
+                hf_token=services.hf_token(),
+                parallel_scenes=parallel_override,
+                guidance_scale=float(guidance_override) if guidance_override is not None else None,
+                director_tweak=str(tweak_override) if tweak_override is not None else None,
+                target_duration_s=int(duration_override) if duration_override is not None else None,
+                language_override=language_override,
+                on_scene_done=_on_done,
+                report=lambda m: setattr(active_run, "status", m),
+            )
+            active_run.message = (
+                f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
+            )
+            active_run.status = "Done."
+            yield active_run.status
+
+        run = launch_job(
             owner=owner,
-            storyboard_id=id,
+            session=session,
+            project_id=id,
             kind="render",
+            family="podcast_render",
+            values=[id, scene_id or "all"],
             status=f"Preparing Haru dual-stem render ({len(indices)} chapter(s) · {mode_note})…",
+            work_gen=_do,
         )
-
-        def work(active_run: PageRun) -> None:
-            def _do(*_args):
-                cur = st.load(id)
-                pdir = st.project_dir(id)
-                yield active_run.status
-
-                def _on_done(idx: int, res: dict[str, Any]) -> None:
-                    sid = res["scene_id"]
-                    rendered_scene = cur["scenes"][idx]
-
-                    def apply_rendered(latest: dict[str, Any]) -> None:
-                        target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
-                        if target is not None:
-                            target["duration_samples"] = res["duration_samples"]
-                            target["target_duration_s"] = rendered_scene["target_duration_s"]
-                            target["guidance_scale"] = rendered_scene["guidance_scale"]
-                            target["director_tweak"] = rendered_scene["director_tweak"]
-                            if language_override is not None:
-                                target["language"] = language_override
-
-                    st.edit(id, apply_rendered)
-                    active_run.revision += 1
-
-                haru_serving.render_dual_stem_scenes_batch(
-                    cur,
-                    pdir,
-                    indices,
-                    services.runtime(),
-                    free_gpu=services.free_gpu,
-                    hf_token=services.hf_token(),
-                    parallel_scenes=parallel_override,
-                    guidance_scale=float(guidance_override) if guidance_override is not None else None,
-                    director_tweak=str(tweak_override) if tweak_override is not None else None,
-                    target_duration_s=int(duration_override) if duration_override is not None else None,
-                    language_override=language_override,
-                    on_scene_done=_on_done,
-                    report=lambda m: setattr(active_run, "status", m),
-                )
-                active_run.message = (
-                    f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
-                )
-                active_run.status = "Done."
-                yield active_run.status
-
-            for msg in run_job(active_run, owner, session, "podcast_render", [id, scene_id or "all"], _do):
-                active_run.status = str(msg)
-
-        _start_run(run, work)
         return {"run": run.public(id)}
 
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
@@ -668,83 +681,66 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         engine = str(body.get("engine") or audio_transcribe.ASR_QWEN3)
         language = str(body.get("language") or "")
         scene_id = body.get("scene_id")
-        indices = (
-            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
-            if scene_id
-            else list(range(len(proj["scenes"])))
-        )
-        if not indices:
-            raise H3Error("No matching scenes to align.")
+        indices = _resolve_scene_indices(proj, scene_id, require_match=True)
 
-        run = PageRun(
-            owner=owner,
-            storyboard_id=id,
-            kind="align",
-            status="Evicting Haru and aligning isolated stems…",
-        )
-
-        def work(active_run: PageRun) -> None:
-            def _do(*_args):
-                cur = st.load(id)
-                pdir = st.project_dir(id)
-                total_words = 0
-                for step_num, idx in enumerate(indices, start=1):
-                    sid = cur["scenes"][idx]["scene_id"]
-                    active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{len(indices)})…"
-                    yield active_run.status
-                    words = post.align_scene_stems(
-                        cur,
-                        pdir,
-                        idx,
-                        services.runtime(),
-                        engine=engine,
-                        language=language,
-                        free_gpu=services.free_gpu,
-                        hf_token=services.hf_token(),
-                        report=lambda m: setattr(active_run, "status", m),
-                    )
-                    total_words += len(words)
-
-                    def apply_words(latest: dict[str, Any]) -> None:
-                        target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
-                        if target is not None:
-                            target["words"] = words
-
-                    st.edit(id, apply_words)
-                    active_run.revision += 1
-                active_run.message = f"Aligned {total_words} words across {len(indices)} isolated dual-stem scene(s)."
-                active_run.status = "Done."
+        def _do(active_run: PageRun):
+            cur = st.load(id)
+            pdir = st.project_dir(id)
+            total_words = 0
+            for step_num, idx in enumerate(indices, start=1):
+                sid = cur["scenes"][idx]["scene_id"]
+                active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{len(indices)})…"
                 yield active_run.status
+                words = post.align_scene_stems(
+                    cur,
+                    pdir,
+                    idx,
+                    services.runtime(),
+                    engine=engine,
+                    language=language,
+                    free_gpu=services.free_gpu,
+                    hf_token=services.hf_token(),
+                    report=lambda m: setattr(active_run, "status", m),
+                )
+                total_words += len(words)
 
-            for msg in run_job(active_run, owner, session, "podcast_align", [id, scene_id or "all"], _do):
-                active_run.status = str(msg)
+                def apply_words(latest: dict[str, Any], target_sid=sid, aligned_words=words) -> None:
+                    target = next((s for s in latest["scenes"] if s["scene_id"] == target_sid), None)
+                    if target is not None:
+                        target["words"] = aligned_words
 
-        _start_run(run, work)
+                st.edit(id, apply_words)
+                active_run.revision += 1
+            active_run.message = f"Aligned {total_words} words across {len(indices)} isolated dual-stem scene(s)."
+            active_run.status = "Done."
+            yield active_run.status
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=id,
+            kind="align",
+            family="podcast_align",
+            values=[id, scene_id or "all"],
+            status="Evicting Haru and aligning isolated stems…",
+            work_gen=_do,
+        )
         return {"run": run.public(id)}
 
     @app.post(f"{API}/project/sfx/prompt", include_in_schema=False)
     @guarded
     def sfx_prompt_route(id: str, request: Request):
         owner_of(request)
-        proj = store().load(id)
-        return {"prompt": planner.build_sfx_prompt(proj)}
+        return {"prompt": planner.build_sfx_prompt(store().load(id))}
 
     @app.post(f"{API}/project/sfx/parse", include_in_schema=False)
     @guarded
     def sfx_parse_route(id: str, request: Request, body: dict = Body(...)):
         owner = owner_of(request)
         st = store()
-        snap = st.load(id)
-        by_scene = planner.parse_sfx_reply(str(body.get("reply") or ""), snap)
+        by_scene = planner.parse_sfx_reply(str(body.get("reply") or ""), st.load(id))
         added = sum(len(cues) for cues in by_scene.values())
-
-        def apply_cues(proj: dict[str, Any]) -> None:
-            for sc in proj["scenes"]:
-                cues = by_scene.get(sc["scene_id"])
-                if cues is not None:
-                    sc["sfx_cues"] = cues
-
-        st.edit(id, apply_cues)
+        st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, by_scene))
         return {**project_payload(owner, id), "status": f"Parsed {added} scene-relative Track 3 SFX cue(s)."}
 
     @app.post(f"{API}/project/sfx/propose", include_in_schema=False)
@@ -752,17 +748,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def sfx_propose_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         st = store()
-        snap = st.load(id)
         with owner_context(owner):
-            res = planner.propose_sfx_cues(snap, **_writer_kwargs(body))
-
-        def apply_cues(proj: dict[str, Any]) -> None:
-            for sc in proj["scenes"]:
-                cues = res["by_scene"].get(sc["scene_id"])
-                if cues is not None:
-                    sc["sfx_cues"] = cues
-
-        st.edit(id, apply_cues)
+            res = planner.propose_sfx_cues(st.load(id), **_writer_kwargs(body))
+        st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, res["by_scene"]))
         return {**project_payload(owner, id), "status": f"Proposed {res['count']} sparse scene-relative SFX cue(s)."}
 
     @app.post(f"{API}/project/sfx/render", include_in_schema=False)
@@ -774,37 +762,37 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.load(id)
         scene_id = body.get("scene_id")
         cue_id = body.get("cue_id")
-        indices = (
-            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
-            if scene_id
-            else list(range(len(proj["scenes"])))
+        indices = _resolve_scene_indices(proj, scene_id)
+
+        def _do(active_run: PageRun):
+            cur = st.load(id)
+            pdir = st.project_dir(id)
+            for idx in indices:
+                post.render_scene_sfx_cues(
+                    cur,
+                    pdir,
+                    idx,
+                    services.runtime(),
+                    cue_id=str(cue_id) if cue_id else None,
+                    free_gpu=services.free_gpu,
+                    hf_token=services.hf_token(),
+                    report=lambda m: setattr(active_run, "status", m),
+                )
+                active_run.revision += 1
+            active_run.message = "Track 3 SFX stem(s) synthesized and composited."
+            active_run.status = "Done."
+            yield active_run.status
+
+        run = launch_job(
+            owner=owner,
+            session=session,
+            project_id=id,
+            kind="sfx",
+            family="podcast_sfx",
+            values=[id, scene_id or "all"],
+            status="Synthesizing Track 3 SFX cues…",
+            work_gen=_do,
         )
-        run = PageRun(owner=owner, storyboard_id=id, kind="sfx", status="Synthesizing Track 3 SFX cues…")
-
-        def work(active_run: PageRun) -> None:
-            def _do(*_args):
-                cur = st.load(id)
-                pdir = st.project_dir(id)
-                for idx in indices:
-                    post.render_scene_sfx_cues(
-                        cur,
-                        pdir,
-                        idx,
-                        services.runtime(),
-                        cue_id=str(cue_id) if cue_id else None,
-                        free_gpu=services.free_gpu,
-                        hf_token=services.hf_token(),
-                        report=lambda m: setattr(active_run, "status", m),
-                    )
-                    active_run.revision += 1
-                active_run.message = "Track 3 SFX stem(s) synthesized and composited."
-                active_run.status = "Done."
-                yield active_run.status
-
-            for msg in run_job(active_run, owner, session, "podcast_sfx", [id, scene_id or "all"], _do):
-                active_run.status = str(msg)
-
-        _start_run(run, work)
         return {"run": run.public(id)}
 
     @app.post(f"{API}/project/sfx/composite", include_in_schema=False)
@@ -815,13 +803,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         st = store()
         proj = st.load(id)
         pdir = st.project_dir(id)
-        scene_id = body.get("scene_id")
-        indices = (
-            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
-            if scene_id
-            else list(range(len(proj["scenes"])))
-        )
-        for idx in indices:
+        for idx in _resolve_scene_indices(proj, body.get("scene_id")):
             post.composite_scene_sfx(proj, pdir, idx)
         return {**project_payload(owner, id), "status": "Recomposited isolated Track 3 SFX stem (0 GB VRAM)."}
 
@@ -851,7 +833,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.edit(id, apply_mix_settings)
         pdir = st.project_dir(id)
         result = post.build_episode_stems_and_master(proj, pdir)
-        st.save(proj)
+        durations = {sc["scene_id"]: sc["duration_samples"] for sc in proj["scenes"]}
+
+        def sync_durations(latest: dict[str, Any]) -> None:
+            for sc in latest["scenes"]:
+                if sc["scene_id"] in durations:
+                    sc["duration_samples"] = durations[sc["scene_id"]]
+
+        st.edit(id, sync_durations)
         return {
             **project_payload(owner, id),
             "mix": result,
@@ -878,12 +867,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
                 if sc is None:
                     raise HTTPException(status_code=404, detail="Scene not found")
-                if kind == "scene_a":
-                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]), cache="no-store")
-                if kind == "scene_b":
-                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]), cache="no-store")
-                if kind == "scene_sfx":
-                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["sfx_wav"]), cache="no-store")
+                stem_key = {"scene_a": "host_a_wav", "scene_b": "host_b_wav", "scene_sfx": "sfx_wav"}.get(kind)
+                if stem_key:
+                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key]), cache="no-store")
                 if kind == "cue" and cue_id:
                     cue = next((c for c in sc["sfx_cues"] if c["cue_id"] == cue_id), None)
                     if cue:
@@ -962,397 +948,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             run.stop_requested = True
             family = run.family
         if services.interrupt and family:
-            services.interrupt(family)
+            interrupt_active_run(request, run, family, services.interrupt)
         return Response(status_code=204)
 
-    # --- Live Conversation Simulator (Real-Time Dual-Host Stream + Runtime Hot-Pivot) ---
-
-    def _host_names_for_project(project_id: str | None) -> tuple[str, str]:
-        if project_id:
-            try:
-                proj = store().load(project_id)
-                return (
-                    str(proj["speakers"]["host_a"].get("name") or "Alex"),
-                    str(proj["speakers"]["host_b"].get("name") or "Maya"),
-                )
-            except Exception:
-                pass
-        return ("Alex", "Maya")
-
-    @app.get(f"{API}/live/scenarios", include_in_schema=False)
-    @guarded
-    def list_live_scenarios_route(request: Request):
-        owner_of(request)
-        return {"scenarios": scenario_store().list_scenarios()}
-
-    @app.post(f"{API}/live/scenarios", include_in_schema=False)
-    @guarded
-    def create_live_scenario_route(request: Request, body: dict = Body(...)):
-        owner_of(request)
-        scn_store = scenario_store()
-        created = scn_store.create(body)
-        return {
-            "scenario": created,
-            "scenarios": scn_store.list_scenarios(),
-            "status": f'Saved live scenario "{created["name"]}".',
-        }
-
-    @app.patch(f"{API}/live/scenarios/{{scenario_id}}", include_in_schema=False)
-    @guarded
-    def update_live_scenario_route(scenario_id: str, request: Request, body: dict = Body(...)):
-        owner_of(request)
-        scn_store = scenario_store()
-        updated = scn_store.update(scenario_id, body)
-        return {
-            "scenario": updated,
-            "scenarios": scn_store.list_scenarios(),
-            "status": f'Updated live scenario "{updated["name"]}".',
-        }
-
-    @app.delete(f"{API}/live/scenarios/{{scenario_id}}", include_in_schema=False)
-    @guarded
-    def delete_live_scenario_route(scenario_id: str, request: Request):
-        owner_of(request)
-        scn_store = scenario_store()
-        scn_store.delete(scenario_id)
-        return {
-            "deleted": scenario_id,
-            "scenarios": scn_store.list_scenarios(),
-            "status": "Deleted live scenario.",
-        }
-
-    @app.post(f"{API}/live/scenarios/reset", include_in_schema=False)
-    @guarded
-    def reset_live_scenarios_route(request: Request):
-        owner_of(request)
-        restored = scenario_store().reset_defaults()
-        return {
-            "scenarios": restored,
-            "status": "Restored built-in Live Studio scenarios.",
-        }
-
-    @app.post(f"{API}/live/scenarios/prompt", include_in_schema=False)
-    @guarded
-    def live_scenario_prompt_route(request: Request, id: str | None = None, body: dict = Body(...)):
-        owner_of(request)
-        name_a, name_b = _host_names_for_project(id)
-        prompt = planner.build_live_scenario_prompt(**_scenario_options(body, name_a, name_b))
-        return {"prompt": prompt}
-
-    @app.post(f"{API}/live/scenarios/parse", include_in_schema=False)
-    @guarded
-    def live_scenario_parse_route(request: Request, id: str | None = None, body: dict = Body(...)):
-        owner_of(request)
-        name_a, name_b = _host_names_for_project(id)
-        parsed = planner.parse_live_scenario_reply(
-            str(body.get("reply") or ""),
-            fallback_language=str(body.get("language") or "auto"),
-            host_a_name=name_a,
-            host_b_name=name_b,
-        )
-        scn_store = scenario_store()
-        created = scn_store.create(parsed)
-        return {
-            "scenario": created,
-            "scenarios": scn_store.list_scenarios(),
-            "status": f'Parsed & saved live scenario "{created["name"]}".',
-        }
-
-    @app.post(f"{API}/live/scenarios/generate", include_in_schema=False)
-    @guarded
-    def live_scenario_generate_route(request: Request, id: str | None = None, body: dict = Body(...)):
-        owner = owner_of(request)
-        name_a, name_b = _host_names_for_project(id)
-        with owner_context(owner):
-            generated = planner.generate_live_scenario(
-                **_scenario_options(body, name_a, name_b),
-                **_writer_kwargs(body),
-            )
-        scn_store = scenario_store()
-        created = scn_store.create(generated)
-        return {
-            "scenario": created,
-            "scenarios": scn_store.list_scenarios(),
-            "status": f'Generated & saved live scenario "{created["name"]}".',
-        }
-
-    @app.post(f"{API}/live/prepare", include_in_schema=False)
-    @guarded
-    def live_prepare_route(id: str, request: Request):
-        owner = owner_of(request)
-        session = session_of(request)
-        st = store()
-        proj = st.load(id)
-        # Validate both speaker presets before warming up Haru.
-        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", services.runtime())
-        podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"].get("preset_id") or "", services.runtime())
-
-        cfg = haru_serving.HaruServerConfig.from_project(proj)
-        srv = haru_serving.shared_haru_server(services.runtime(), cfg)
-        if srv.healthy(timeout=1.0) and not srv.sleeping:
-            return {"ready": True, "vram": haru_serving.vram_lifecycle_status(proj)}
-
-        run = PageRun(owner=owner, storyboard_id=id, kind="render", status="Preparing Haru for Live Simulator…")
-
-        def work(active_run: PageRun) -> None:
-            def _do(*_args):
-                srv.ensure_ready(
-                    services.free_gpu,
-                    hf_token=services.hf_token(),
-                    report=lambda m: setattr(active_run, "status", m),
-                )
-                active_run.message = "Haru server is warm and ready for Live Simulator."
-                active_run.status = "Done."
-                yield active_run.status
-
-            for msg in run_job(active_run, owner, session, "podcast_haru", [id, "live_prepare"], _do):
-                active_run.status = str(msg)
-
-        _start_run(run, work)
-        return {"ready": False, "run": run.public(id)}
-
-    @app.post(f"{API}/live/save", include_in_schema=False)
-    @guarded
-    def live_save_route(id: str, request: Request, body: dict = Body(default={})):
-        owner = owner_of(request)
-        with live_lock:
-            entry = live_takes.get((owner, id))
-            if entry is None:
-                raise H3Error("No recorded live session found for this project yet. Go Live first.")
-            sid, rec = entry
-            if body.get("session_id") and body["session_id"] != sid:
-                raise H3Error("The selected live take has been replaced. Reload the project.")
-            snapshot = podcast_live.LiveTakeRecord(
-                project_id=rec.project_id,
-                title=rec.title,
-                direction=rec.direction,
-                frames_a=list(rec.frames_a),
-                frames_b=list(rec.frames_b),
-                transcript_log=list(rec.transcript_log),
-                pivots=list(rec.pivots),
-            )
-        saved = podcast_live.save_live_take_to_project(
-            store(),
-            id,
-            snapshot,
-            chapter_title=str(body.get("title") or "").strip(),
-        )
-        with live_lock:
-            if sid not in live_sessions and live_takes.get((owner, id)) is entry:
-                del live_takes[(owner, id)]
-        return {
-            **project_payload(owner, id),
-            "projects": store().list_projects(),
-            "saved_scene_id": saved["scene_id"],
-            "status": f"Saved live recording as {saved['scene_id']} ({saved['duration_s']:.1f}s isolated dual stems).",
-        }
-
-    @app.get(f"{API}/live/stream.mp3", include_in_schema=False)
-    async def live_stream_mp3_route(id: str, sid: str, request: Request):
-        owner = owner_of(request)
-        with live_lock:
-            entry = live_sessions.get(sid)
-        if entry is None or entry[0] != owner or entry[1] != id:
-            raise HTTPException(status_code=404, detail="Live MP3 stream not found")
-        runner = entry[2]
-        sub_q = runner.subscribe_mp3()
-
-        async def _iter_mp3():
-            loop = asyncio.get_running_loop()
-            try:
-                while True:
-                    if await request.is_disconnected():
-                        break
-                    try:
-                        chunk = await loop.run_in_executor(None, lambda: sub_q.get(timeout=0.5))
-                    except std_queue.Empty:
-                        if runner.stop_event.is_set():
-                            break
-                        continue
-                    if chunk is None:
-                        break
-                    yield chunk
-            finally:
-                runner.unsubscribe_mp3(sub_q)
-
-        return StreamingResponse(
-            _iter_mp3(),
-            media_type="audio/mpeg",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    @app.websocket(f"{API}/live/ws")
-    async def live_ws_route(ws: WebSocket, id: str):
-        try:
-            owner = owner_of(ws)
-        except Exception:
-            await ws.close(code=1008, reason="Unauthorized")
-            return
-        await ws.accept()
-        loop = asyncio.get_running_loop()
-        out_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=256)
-        runner: podcast_live.LiveSimulatorRunner | None = None
-        worker_thread: threading.Thread | None = None
-
-        def _enqueue(kind: str, payload: Any) -> None:
-            def _put() -> None:
-                if out_q.full():
-                    # Never drop MP3 audio bytes or control events; only shed stale frame meter JSON if backlogged.
-                    if kind == "json" and isinstance(payload, dict) and payload.get("type") == "frame":
-                        return
-                    try:
-                        out_q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    out_q.put_nowait((kind, payload))
-                except asyncio.QueueFull:
-                    pass
-
-            loop.call_soon_threadsafe(_put)
-
-        def _push(ev: dict[str, Any] | None) -> None:
-            if ev is None:
-                _enqueue("eof", None)
-            else:
-                _enqueue("json", ev)
-
-        def _push_audio(chunk: bytes) -> None:
-            _enqueue("bytes", chunk)
-
-        try:
-            init_msg = await ws.receive_json()
-            if init_msg.get("type") != "start":
-                await ws.send_json({"type": "error", "error": "Expected initial 'start' message."})
-                await ws.close(code=1003)
-                return
-
-            st = store()
-            proj = st.load(id)
-            rt = services.runtime()
-            default_dir = podcast_live.LiveDirection(
-                topic=str(proj.get("topic_or_draft") or proj.get("title") or ""),
-                background="",
-                persona_a=str(proj["speakers"]["host_a"].get("speaking_style") or ""),
-                persona_b=str(proj["speakers"]["host_b"].get("speaking_style") or ""),
-                first_speaker="host_a",
-            )
-            direction = podcast_live.LiveDirection.from_dict(init_msg, fallback=default_dir)
-            pace_rt = bool(init_msg.get("pace_realtime", True))
-            max_ticks = int(init_msg["max_ticks"]) if init_msg.get("max_ticks") is not None else None
-            transport = str(init_msg.get("audio_transport") or "ws_mp3").strip().lower()
-            audio_mode = "pcm16" if transport == "pcm16" else "mp3"
-            bitrate_kbps = int(init_msg.get("bitrate_kbps") or podcast_live.LIVE_MP3_BITRATE_KBPS)
-
-            runner = podcast_live.LiveSimulatorRunner(
-                proj,
-                rt,
-                direction,
-                on_event=_push,
-                on_audio_chunk=_push_audio if transport == "ws_mp3" else None,
-                audio_mode=audio_mode,
-                bitrate_kbps=bitrate_kbps,
-                vol_a=float(init_msg.get("vol_a", 1.0)),
-                vol_b=float(init_msg.get("vol_b", 1.0)),
-                mute_a=bool(init_msg.get("mute_a", False)),
-                mute_b=bool(init_msg.get("mute_b", False)),
-                anti_loop=bool(init_msg.get("anti_loop", True)),
-            )
-            with live_lock:
-                st.load(id)  # Deletion may have completed during runner setup.
-                # Stop any previous live runner on this server so Haru's 2 session slots stay free.
-                prev = active_live.get("current")
-                if prev is not None:
-                    prev.stop()
-                active_live["current"] = runner
-                live_sessions[runner.session_id] = (owner, id, runner)
-                key = (owner, id)
-                live_takes.pop(key, None)
-                if len(live_takes) >= MAX_RETAINED_LIVE_TAKES:
-                    del live_takes[next(iter(live_takes))]
-                live_takes[key] = (runner.session_id, runner.record)
-
-            def _run_worker() -> None:
-                try:
-                    assert runner is not None
-                    runner.run(pace_realtime=pace_rt, max_ticks=max_ticks)
-                except Exception as exc:
-                    print(f"[podcast:live] ERROR: {exc}", flush=True)
-                    _push({"type": "error", "error": str(exc)})
-                finally:
-                    _push({"type": "ended", "duration_s": round(runner.record.duration_seconds, 2) if runner else 0.0})
-                    _push(None)
-
-            worker_thread = threading.Thread(target=_run_worker, name="podcast-live-sim", daemon=True)
-            worker_thread.start()
-
-            async def _sender() -> None:
-                while True:
-                    kind, payload = await out_q.get()
-                    if kind == "eof":
-                        break
-                    if kind == "bytes":
-                        await ws.send_bytes(payload)
-                    else:
-                        await ws.send_json(payload)
-
-            async def _receiver() -> None:
-                assert runner is not None
-                while True:
-                    msg = await ws.receive_json()
-                    mtype = str(msg.get("type") or "")
-                    if mtype == "pivot":
-                        runner.request_pivot(msg, immediate=bool(msg.get("immediate", False)))
-                    elif mtype == "mix":
-                        runner.update_mix(
-                            vol_a=msg.get("vol_a"),
-                            vol_b=msg.get("vol_b"),
-                            mute_a=msg.get("mute_a"),
-                            mute_b=msg.get("mute_b"),
-                        )
-                    elif mtype == "config":
-                        if "anti_loop" in msg:
-                            runner.set_anti_loop(bool(msg["anti_loop"]))
-                    elif mtype == "stop":
-                        runner.stop()
-                        break
-
-            send_task = asyncio.create_task(_sender())
-            recv_task = asyncio.create_task(_receiver())
-            done, pending = await asyncio.wait({send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-            if runner is not None:
-                runner.stop()
-            for task in pending:
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, WebSocketDisconnect):
-                    pass
-            for task in done:
-                exc = task.exception() if not task.cancelled() else None
-                if exc is not None and not isinstance(exc, WebSocketDisconnect):
-                    raise exc
-        except WebSocketDisconnect:
-            pass
-        except Exception as exc:
-            print(f"[podcast:live_ws] ERROR: {exc}", flush=True)
-            try:
-                await ws.send_json({"type": "error", "error": str(exc)})
-            except Exception:
-                pass
-        finally:
-            if runner is not None:
-                runner.stop()
-                with live_lock:
-                    if active_live.get("current") is runner:
-                        active_live.pop("current", None)
-                    live_sessions.pop(runner.session_id, None)
-            if worker_thread is not None and worker_thread.is_alive():
-                worker_thread.join(timeout=5.0)
-            try:
-                await ws.close()
-            except Exception:
-                pass
+    # --- Live Conversation Simulator Routes ---
+    install_live_routes(
+        app,
+        api=API,
+        services=services,
+        store=store,
+        scenario_store=scenario_store,
+        project_payload=project_payload,
+        launch_job=launch_job,
+        live_manager=live_manager,
+        writer_kwargs=_writer_kwargs,
+    )

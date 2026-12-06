@@ -49,6 +49,7 @@ PODCAST_LANGUAGES: tuple[tuple[str, str], ...] = (
     ("ru", "Русский (Russian)"),
 )
 PODCAST_LANGUAGE_CODES: frozenset[str] = frozenset(code for code, _ in PODCAST_LANGUAGES)
+PODCAST_LANGUAGE_LABELS: dict[str, str] = dict(PODCAST_LANGUAGES)
 
 
 def normalize_language_code(raw: Any, *, allow_auto: bool = True, allow_inherit: bool = False) -> str:
@@ -79,18 +80,58 @@ def normalize_language_code(raw: Any, *, allow_auto: bool = True, allow_inherit:
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 _SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _CUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
-_STORE_LOCKS: dict[Path, threading.RLock] = {}
-_STORE_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
 
 
-def _lock_for_root(root: Path) -> threading.RLock:
-    resolved = root.resolve()
-    with _STORE_LOCKS_GUARD:
-        lock = _STORE_LOCKS.get(resolved)
+def path_lock(path: Path) -> threading.RLock:
+    """Return a process-wide reentrant lock keyed by resolved filesystem path."""
+    resolved = Path(path).resolve()
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(resolved)
         if lock is None:
             lock = threading.RLock()
-            _STORE_LOCKS[resolved] = lock
+            _PATH_LOCKS[resolved] = lock
         return lock
+
+
+def atomic_write_json(target: Path, payload: Any) -> None:
+    """Atomically write UTF-8 JSON to `target` via a same-directory temporary file."""
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        tmp_path.replace(target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def next_scene_id(existing_ids: set[str], *, start: int = 1) -> str:
+    """Allocate the next unused `sc_XX` scene identifier."""
+    idx = max(1, int(start))
+    while f"sc_{idx:02d}" in existing_ids:
+        idx += 1
+    return f"sc_{idx:02d}"
+
+
+def resolve_scene_index(project: dict[str, Any], scene_index: int) -> dict[str, Any]:
+    """Return `project['scenes'][scene_index]` or raise `H3Error` if out of range."""
+    scenes = project.get("scenes") or []
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise H3Error("Scene index out of range.")
+    return scenes[scene_index]
 
 
 def resolve_project_file(project_dir: Path, rel_path: str | Path) -> Path:
@@ -117,8 +158,11 @@ def _slug_id(prefix: str = "pod") -> str:
     return f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}"
 
 
-def _clamp(value: float, lo: float, hi: float) -> float:
+def clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, float(value)))
+
+
+_clamp = clamp
 
 
 def default_host(role: str) -> dict[str, Any]:
@@ -546,17 +590,18 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         merged["backchannels"] = bc[:12]
         speakers[role] = merged
 
+    base_serving = default_serving()
     raw_serving = raw.get("serving") if isinstance(raw.get("serving"), dict) else {}
-    serving = {**default_serving(), **raw_serving}
+    serving = {**base_serving, **raw_serving}
     if serving.get("backend") not in SERVING_BACKENDS:
         serving["backend"] = DEFAULT_SERVING_BACKEND
     serving["endpoint_url"] = _validate_endpoint_url(str(serving.get("endpoint_url") or ""))
     serving["port"] = max(1024, min(65535, int(serving.get("port") or 8098)))
-    serving["model_path"] = str(serving.get("model_path") or default_serving()["model_path"]).strip()
+    serving["model_path"] = str(serving.get("model_path") or base_serving["model_path"]).strip()
     serving["sleep_mode"] = "off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto"
     raw_par = serving.get("parallel_scenes")
     try:
-        par_val = int(raw_par) if raw_par is not None else default_serving()["parallel_scenes"]
+        par_val = int(raw_par) if raw_par is not None else base_serving["parallel_scenes"]
     except (TypeError, ValueError):
         par_val = DEFAULT_PARALLEL_SCENES
     serving["parallel_scenes"] = max(1, min(MAX_PARALLEL_SCENES, par_val))
@@ -578,10 +623,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         norm = normalize_scene(sc, idx)
         if norm["scene_id"] in seen_scenes:
             # Ensure unique scene_id so stems never collide on disk.
-            suffix = idx + 1
-            while f"sc_{suffix:02d}" in seen_scenes:
-                suffix += 1
-            norm = normalize_scene({**sc, "scene_id": f"sc_{suffix:02d}"}, idx)
+            norm = normalize_scene({**sc, "scene_id": next_scene_id(seen_scenes, start=idx + 1)}, idx)
         seen_scenes.add(norm["scene_id"])
         scenes.append(norm)
 
@@ -636,24 +678,32 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
         dur_ms = end_ms - start_ms
 
         word_index: dict[str, dict[str, Any]] = {}
-        overlaps: list[tuple[int, int]] = []
-        words_a = [w for w in scene.get("words") or [] if w["speaker"] == "host_a"]
-        words_b = [w for w in scene.get("words") or [] if w["speaker"] == "host_b"]
-        for wa in words_a:
-            for wb in words_b:
-                lo = max(wa["start_ms"], wb["start_ms"])
-                hi = min(wa["end_ms"], wb["end_ms"])
-                if hi > lo + 30:
-                    overlaps.append((lo, hi))
+        sorted_words = sorted(scene.get("words") or [], key=lambda item: (item["start_ms"], item["speaker"]))
+        words_a = [w for w in sorted_words if w["speaker"] == "host_a"]
+        words_b = [w for w in sorted_words if w["speaker"] == "host_b"]
+        overlap_word_ids: set[str] = set()
+        overlap_count = 0
+        ia = ib = 0
+        while ia < len(words_a) and ib < len(words_b):
+            wa, wb = words_a[ia], words_b[ib]
+            lo = max(wa["start_ms"], wb["start_ms"])
+            hi = min(wa["end_ms"], wb["end_ms"])
+            if hi > lo + 30:
+                overlap_count += 1
+                overlap_word_ids.add(wa["id"])
+                overlap_word_ids.add(wb["id"])
+            if wa["end_ms"] <= wb["end_ms"]:
+                ia += 1
+            else:
+                ib += 1
 
-        for w in sorted(scene.get("words") or [], key=lambda item: (item["start_ms"], item["speaker"])):
-            is_ovl = any(min(w["end_ms"], hi) > max(w["start_ms"], lo) + 30 for lo, hi in overlaps)
+        for w in sorted_words:
             entry = {
                 **w,
                 "scene_id": sid,
                 "global_start_ms": start_ms + w["start_ms"],
                 "global_end_ms": start_ms + w["end_ms"],
-                "overlap": is_ovl,
+                "overlap": w["id"] in overlap_word_ids,
             }
             word_index[w["id"]] = entry
             global_words.append(entry)
@@ -690,8 +740,8 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             "estimated": is_estimated,
             "rendered_stems": rendered_a and rendered_b,
             "rendered_sfx": rendered_sfx,
-            "word_count": len(scene.get("words") or []),
-            "overlap_count": len(overlaps),
+            "word_count": len(sorted_words),
+            "overlap_count": overlap_count,
             "sfx_count": len(scene_cues),
         })
         cursor_samples = end_samples
@@ -713,7 +763,7 @@ class PodcastStore:
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        self._lock = _lock_for_root(self.root)
+        self._lock = path_lock(self.root)
 
     @classmethod
     def for_runtime(cls, runtime: RuntimeConfig) -> "PodcastStore":
@@ -775,11 +825,7 @@ class PodcastStore:
             clean = normalize_project(project)
             clean["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             folder = self.project_dir(clean["project_id"])
-            folder.mkdir(parents=True, exist_ok=True)
-            target = folder / "podcast_project.json"
-            tmp = target.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(target)
+            atomic_write_json(folder / "podcast_project.json", clean)
             return clean
 
     def edit(self, project_id: str, mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:

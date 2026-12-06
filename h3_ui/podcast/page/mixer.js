@@ -1,0 +1,222 @@
+"use strict";
+
+// Synchronized 3-Bus WebAudio playback engine and karaoke word highlighter for Podcast Studio Step 5.
+window.H3PodcastMixer = (() => {
+  function createMixer({ $, h, toast, fmtTime, getState }) {
+    const mixer = {
+      ctx: null,
+      buffers: { a: null, b: null, sfx: null },
+      sources: { a: null, b: null, sfx: null },
+      gains: { a: null, b: null, sfx: null },
+      panners: { a: null, b: null, sfx: null },
+      vol: { a: 0.95, b: 0.95, sfx: 1.0 },
+      pan: { a: -0.2, b: 0.2, sfx: 0.0 },
+      mute: { a: false, b: false, sfx: false },
+      solo: { a: false, b: false, sfx: false },
+      playing: false,
+      startCtxTime: 0,
+      offsetSec: 0,
+      durationSec: 0,
+      loadedKey: "",
+      raf: 0,
+      _wordsSource: null,
+      _wordsByRole: { host_a: [], host_b: [] },
+      _lastActiveWord: { host_a: -2, host_b: -2 },
+    };
+
+    function syncFromProject(project) {
+      const { host_a, host_b } = project.speakers;
+      const sfx = project.sfx_bus;
+      mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan };
+      mixer.vol = {
+        a: 10 ** (host_a.volume_db / 20),
+        b: 10 ** (host_b.volume_db / 20),
+        sfx: 10 ** (sfx.gain_db / 20),
+      };
+      mixer.mute = { a: false, b: false, sfx: false };
+      mixer.solo = { a: false, b: false, sfx: false };
+      mixer.loadedKey = "";
+    }
+
+    function invalidateCache() {
+      mixer.loadedKey = "";
+      mixer._wordsSource = null;
+      mixer._lastActiveWord = { host_a: -2, host_b: -2 };
+    }
+
+    function applyBusRouting() {
+      const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
+      for (const k of ["a", "b", "sfx"]) {
+        const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
+        if (mixer.gains[k]) {
+          mixer.gains[k].gain.value = silenced ? 0 : mixer.vol[k];
+        }
+        if (mixer.panners[k]) {
+          mixer.panners[k].pan.value = mixer.pan[k];
+        }
+        const row = $(`bus-row-${k}`);
+        if (row) row.classList.toggle("is-silenced", silenced);
+        document.querySelectorAll(`[data-bus="${k}"][data-ctl="mute"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.mute[k])));
+        document.querySelectorAll(`[data-bus="${k}"][data-ctl="solo"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.solo[k])));
+      }
+    }
+
+    function stop(resetOffset = false) {
+      for (const k of ["a", "b", "sfx"]) {
+        if (mixer.sources[k]) {
+          try { mixer.sources[k].stop(); } catch { /* ended */ }
+          mixer.sources[k].disconnect();
+          mixer.sources[k] = null;
+        }
+      }
+      if (mixer.playing && mixer.ctx) {
+        mixer.offsetSec = Math.min(mixer.durationSec, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
+      }
+      if (resetOffset) mixer.offsetSec = 0;
+      mixer.playing = false;
+      cancelAnimationFrame(mixer.raf);
+      const playBtn = $("btn-mix-play");
+      if (playBtn) playBtn.textContent = "▶";
+    }
+
+    async function ensureBuffers() {
+      const state = getState();
+      if (!state.project) return false;
+      const key = `${state.project.project_id}:${state.project.updated_at}`;
+      if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
+        toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
+        return false;
+      }
+      if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
+      if (!mixer.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        mixer.ctx = new AudioCtx();
+      }
+      const id = encodeURIComponent(state.project.project_id);
+      const loadOne = async (kind) => {
+        const resp = await fetch(`/podcast/api/project/audio/${kind}?id=${id}&t=${Date.now()}`, { credentials: "same-origin" });
+        if (!resp.ok) return null;
+        return mixer.ctx.decodeAudioData(await resp.arrayBuffer());
+      };
+      const [ba, bb, bsfx] = await Promise.all([
+        loadOne("track_1_host_a"),
+        loadOne("track_2_host_b"),
+        loadOne("track_3_sfx"),
+      ]);
+      if (!ba || !bb) {
+        toast("Could not decode episode stems.", true);
+        return false;
+      }
+      mixer.buffers = { a: ba, b: bb, sfx: bsfx };
+      mixer.durationSec = Math.max(ba.duration, bb.duration, bsfx ? bsfx.duration : 0);
+      mixer.loadedKey = key;
+      $("mix-total").textContent = fmtTime(mixer.durationSec * 1000);
+      return true;
+    }
+
+    function _wordsByRole() {
+      const words = getState().timeline?.words || [];
+      if (mixer._wordsSource !== words) {
+        mixer._wordsSource = words;
+        mixer._wordsByRole = {
+          host_a: words.filter((w) => w.speaker === "host_a"),
+          host_b: words.filter((w) => w.speaker === "host_b"),
+        };
+        mixer._lastActiveWord = { host_a: -2, host_b: -2 };
+      }
+      return mixer._wordsByRole;
+    }
+
+    function updateKaraokeAt(sec) {
+      const ms = sec * 1000;
+      $("mix-clock").textContent = fmtTime(ms);
+      if (mixer.durationSec > 0) {
+        $("mix-scrub").value = String(Math.round((sec / mixer.durationSec) * 1000));
+      }
+      const byRole = _wordsByRole();
+      for (const [role, elId] of [["host_a", "k-text-a"], ["host_b", "k-text-b"]]) {
+        const spkWords = byRole[role];
+        const activeIdx = spkWords.findIndex((w) => ms >= w.global_start_ms && ms <= w.global_end_ms + 300);
+        const el = $(elId);
+        if (!el || activeIdx < 0) continue;
+        // Skip DOM rebuild when the exact same word highlight is still active.
+        const nowWord = spkWords[activeIdx];
+        const isExact = ms >= nowWord.global_start_ms && ms <= nowWord.global_end_ms;
+        const cacheKey = isExact ? activeIdx : -(activeIdx + 1);
+        if (mixer._lastActiveWord[role] === cacheKey) continue;
+        mixer._lastActiveWord[role] = cacheKey;
+        const start = Math.max(0, activeIdx - 5);
+        const windowWords = spkWords.slice(start, start + 12);
+        el.replaceChildren(...windowWords.map((w, i) => {
+          const isNow = ms >= w.global_start_ms && ms <= w.global_end_ms;
+          return h("span", { class: isNow ? "k-hi" : "", text: (i ? " " : "") + w.word });
+        }));
+      }
+      const txBox = $("live-transcript-box");
+      if (txBox && !txBox.hidden) {
+        for (const node of txBox.children) {
+          const s0 = Number(node.dataset.startMs);
+          const s1 = Number(node.dataset.endMs);
+          const active = ms >= s0 && ms <= s1;
+          if (node.classList.contains("is-active-word") !== active) {
+            node.classList.toggle("is-active-word", active);
+          }
+        }
+      }
+    }
+
+    async function startAt(offsetSec) {
+      const ok = await ensureBuffers();
+      if (!ok) return;
+      stop(false);
+      if (mixer.ctx.state === "suspended") await mixer.ctx.resume();
+      mixer.offsetSec = Math.max(0, Math.min(mixer.durationSec, offsetSec));
+      const startAtTime = mixer.ctx.currentTime + 0.03;
+      mixer.startCtxTime = startAtTime;
+
+      for (const k of ["a", "b", "sfx"]) {
+        const buf = mixer.buffers[k];
+        if (!buf) continue;
+        const src = mixer.ctx.createBufferSource();
+        src.buffer = buf;
+        const gain = mixer.ctx.createGain();
+        const panner = mixer.ctx.createStereoPanner();
+        src.connect(gain);
+        gain.connect(panner);
+        panner.connect(mixer.ctx.destination);
+        mixer.sources[k] = src;
+        mixer.gains[k] = gain;
+        mixer.panners[k] = panner;
+        src.start(startAtTime, mixer.offsetSec);
+      }
+      applyBusRouting();
+      mixer.playing = true;
+      $("btn-mix-play").textContent = "❚❚";
+
+      const tick = () => {
+        if (!mixer.playing) return;
+        const nowSec = Math.max(0, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
+        if (nowSec >= mixer.durationSec) {
+          stop(true);
+          updateKaraokeAt(0);
+          return;
+        }
+        updateKaraokeAt(nowSec);
+        mixer.raf = requestAnimationFrame(tick);
+      };
+      mixer.raf = requestAnimationFrame(tick);
+    }
+
+    return Object.assign(mixer, {
+      syncFromProject,
+      invalidateCache,
+      applyBusRouting,
+      stop,
+      ensureBuffers,
+      updateKaraokeAt,
+      startAt,
+    });
+  }
+
+  return { createMixer };
+})();

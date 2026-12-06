@@ -1,0 +1,258 @@
+"""Persistent Live Studio Scenario Preset Store (CRUD + built-in defaults)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import re
+import shutil
+from typing import Any
+import uuid
+
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+
+from .schema import (
+    DEFAULT_GUIDANCE_SCALE,
+    GUIDANCE_RANGE,
+    PodcastStore,
+    atomic_write_json,
+    clamp,
+    normalize_language_code,
+    path_lock,
+)
+
+_SCENARIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
+    {
+        "scenario_id": "ai_coders",
+        "name": "Tech Debate: Will AI Replace Programmers?",
+        "language": "en",
+        "topic": "Will AI agents replace software engineers or turn everyone into a 10x systems architect?",
+        "background": (
+            "Both hosts have watched coding agents go from autocomplete to multi-file autonomous workflows over the past two years. "
+            "Real engineers still spend huge time debugging architecture, edge cases, and product requirements, yet boilerplate code now writes itself in seconds."
+        ),
+        "persona_a": (
+            "Optimistic, slightly mischievous tech founder who believes traditional hand-typed coding will feel like assembly language within five years. "
+            "Loves bold predictions and playfully pokes at cautious engineers."
+        ),
+        "persona_b": (
+            "Battle-scarred principal systems engineer who has debugged too many 3 AM production outages to buy pure hype. "
+            "Sharp, witty, grounded in real failure stories, yet genuinely excited about better tooling."
+        ),
+        "twist": "",
+        "first_speaker": "host_a",
+        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
+        "builtin": True,
+    },
+    {
+        "scenario_id": "first_contact",
+        "name": "Late-Night Sci-Fi: Mysterious Signal from Europa",
+        "language": "en",
+        "topic": "Late-night reaction to a mysterious repeating narrowband radio signal detected beneath Europa's ice shell",
+        "background": (
+            "Two science podcasters are recording an emergency midnight episode right after an observatory leaked a clean mathematical pulse sequence "
+            "coming from Jupiter's moon Europa. Nobody knows yet whether it is a strange geophysical resonance, a forgotten probe, or something intelligent."
+        ),
+        "persona_a": (
+            "Wonder-struck space enthusiast who immediately jumps to wild sci-fi possibilities, thinks about what humanity should reply, "
+            "and gets carried away with excitement."
+        ),
+        "persona_b": (
+            "Dry-humored astrophysicist who keeps pulling the conversation back to Occam's razor and natural explanations—"
+            "even though you can hear she is secretly thrilled too."
+        ),
+        "twist": "",
+        "first_speaker": "host_a",
+        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
+        "builtin": True,
+    },
+    {
+        "scenario_id": "startup_pitch",
+        "name": "Comedy: Absurd Startup Pitch Meeting",
+        "language": "en",
+        "topic": "An absurdly over-engineered Silicon Valley startup pitch for 'AI-Powered Smart Toast'",
+        "background": (
+            "Host A is pitching a $40 million Series A round for a Wi-Fi-connected toaster that uses computer vision and cloud subscriptions "
+            "to brown bread to each user's biometric mood. Host B is a skeptical venture partner trying not to laugh while asking basic business questions."
+        ),
+        "persona_a": (
+            "Hyper-confident startup founder who speaks in grand buzzwords about 'disrupting morning carbs' "
+            "and treats every ridiculous flaw as a revolutionary feature."
+        ),
+        "persona_b": (
+            "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, "
+            "and keeps trying to figure out if this is a prank."
+        ),
+        "twist": "",
+        "first_speaker": "host_a",
+        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
+        "builtin": True,
+    },
+    {
+        "scenario_id": "zh_ai_creators",
+        "name": "中文圆桌：AI 会取代人类创作者吗？",
+        "language": "zh",
+        "topic": "当大模型能实时聊天、写歌、拍短片，人类创作者真正的护城河还剩什么？",
+        "background": (
+            "两位中文科技与文化播客主理人正在深夜对谈。最近一年，实时语音、视频和音乐生成模型爆发式进步，"
+            "独立创作者用一台电脑就能做出过去整个团队的作品，但内容同质化和审美疲劳也越来越明显。"
+        ),
+        "persona_a": (
+            "温和而敏锐的文化观察者，语速沉稳，喜欢从电影、播客和真实生活体验出发，"
+            "关心作品里的‘人味’和情绪共鸣，经常抛出让人停下来思考的反问。"
+        ),
+        "persona_b": (
+            "思维跳跃、风趣直接的 AI 产品设计师，语速偏快爱开玩笑，认为工具越强越能释放普通人的脑洞，"
+            "喜欢用身边的真实案例和冷幽默反驳悲观论调。"
+        ),
+        "twist": "",
+        "first_speaker": "host_a",
+        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
+        "builtin": True,
+    },
+)
+
+
+def normalize_live_scenario(raw: dict[str, Any], *, fallback_id: str | None = None) -> dict[str, Any]:
+    raw_id = str(raw.get("scenario_id") or fallback_id or f"scn_{uuid.uuid4().hex[:8]}").strip()
+    scenario_id = raw_id if _SCENARIO_ID_RE.match(raw_id) else f"scn_{uuid.uuid4().hex[:8]}"
+    topic = str(raw.get("topic") or "").strip()[:400]
+    name = " ".join(str(raw.get("name") or topic or "Untitled Scenario").split())[:120] or "Untitled Scenario"
+    first = str(raw.get("first_speaker") or "host_a").strip().lower()
+    if first not in {"host_a", "host_b"}:
+        first = "host_a"
+    raw_cfg = raw.get("guidance_scale")
+    try:
+        cfg = float(raw_cfg) if raw_cfg is not None else DEFAULT_GUIDANCE_SCALE
+    except (TypeError, ValueError):
+        cfg = DEFAULT_GUIDANCE_SCALE
+    cfg = round(clamp(cfg, *GUIDANCE_RANGE), 2)
+    lang = normalize_language_code(raw.get("language"), allow_auto=False, allow_inherit=True)
+    return {
+        "scenario_id": scenario_id,
+        "name": name,
+        "language": lang,
+        "topic": topic,
+        "background": str(raw.get("background") or "").strip()[:3000],
+        "persona_a": str(raw.get("persona_a") or "").strip()[:1500],
+        "persona_b": str(raw.get("persona_b") or "").strip()[:1500],
+        "twist": str(raw.get("twist") or "").strip()[:500],
+        "first_speaker": first,
+        "guidance_scale": cfg,
+        "builtin": bool(raw.get("builtin", False)),
+        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    }
+
+
+class LiveScenarioStore:
+    """Thread-safe JSON persistence for Live Studio scenarios at `<podcasts_dir>/live_scenarios.json`."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+        self.file_path = self.root_dir / "live_scenarios.json"
+        self._lock = path_lock(self.file_path)
+
+    @classmethod
+    def for_runtime(cls, runtime: RuntimeConfig) -> "LiveScenarioStore":
+        return cls(PodcastStore.for_runtime(runtime).root)
+
+    def _write_unlocked(self, items: list[dict[str, Any]]) -> None:
+        atomic_write_json(self.file_path, {"scenarios": items})
+
+    def _read_unlocked(self) -> list[dict[str, Any]]:
+        if not self.file_path.is_file():
+            seeded = [normalize_live_scenario(item) for item in DEFAULT_LIVE_SCENARIOS]
+            self._write_unlocked(seeded)
+            return seeded
+        try:
+            raw_text = self.file_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            # Never overwrite an existing scenario file on transient I/O or lock errors.
+            raise H3Error(f"Could not read live scenarios: {exc}") from exc
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            # Preserve corrupt file for manual recovery before reseeding defaults.
+            backup = self.file_path.with_suffix(".json.corrupt")
+            try:
+                shutil.copy2(self.file_path, backup)
+            except OSError:
+                pass
+            seeded = [normalize_live_scenario(item) for item in DEFAULT_LIVE_SCENARIOS]
+            self._write_unlocked(seeded)
+            return seeded
+
+        raw_list = data.get("scenarios") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            norm = normalize_live_scenario(entry)
+            if norm["scenario_id"] in seen:
+                norm["scenario_id"] = f"scn_{uuid.uuid4().hex[:8]}"
+            seen.add(norm["scenario_id"])
+            out.append(norm)
+        return out
+
+    def list_scenarios(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._read_unlocked()
+
+    def get(self, scenario_id: str) -> dict[str, Any]:
+        with self._lock:
+            for item in self._read_unlocked():
+                if item["scenario_id"] == scenario_id:
+                    return item
+        raise H3Error(f'Live scenario "{scenario_id}" was not found.')
+
+    def create(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            items = self._read_unlocked()
+            existing_ids = {item["scenario_id"] for item in items}
+            norm = normalize_live_scenario({**payload, "builtin": False})
+            if norm["scenario_id"] in existing_ids:
+                norm["scenario_id"] = f"scn_{uuid.uuid4().hex[:8]}"
+            norm["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            items.insert(0, norm)
+            self._write_unlocked(items)
+            return norm
+
+    def update(self, scenario_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            items = self._read_unlocked()
+            for idx, item in enumerate(items):
+                if item["scenario_id"] == scenario_id:
+                    merged = {**item, **patch, "scenario_id": scenario_id}
+                    norm = normalize_live_scenario(merged, fallback_id=scenario_id)
+                    norm["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    items[idx] = norm
+                    self._write_unlocked(items)
+                    return norm
+        raise H3Error(f'Live scenario "{scenario_id}" was not found.')
+
+    def delete(self, scenario_id: str) -> None:
+        with self._lock:
+            items = self._read_unlocked()
+            kept = [item for item in items if item["scenario_id"] != scenario_id]
+            if len(kept) == len(items):
+                raise H3Error(f'Live scenario "{scenario_id}" was not found.')
+            self._write_unlocked(kept)
+
+    def reset_defaults(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = self._read_unlocked()
+            by_id = {item["scenario_id"]: item for item in items}
+            for default in DEFAULT_LIVE_SCENARIOS:
+                sid = default["scenario_id"]
+                by_id[sid] = normalize_live_scenario(default, fallback_id=sid)
+            # Keep user custom scenarios first, followed by built-in defaults in canonical order.
+            default_ids = {d["scenario_id"] for d in DEFAULT_LIVE_SCENARIOS}
+            restored = [item for item in items if item["scenario_id"] not in default_ids]
+            restored.extend(by_id[d["scenario_id"]] for d in DEFAULT_LIVE_SCENARIOS)
+            self._write_unlocked(restored)
+            return restored

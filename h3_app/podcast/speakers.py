@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 import tempfile
@@ -207,7 +208,7 @@ _FEMALE_RE = re.compile(r"\b(?:female|woman|girl|soprano|alto|mezzo|she|her)\b|å
 _MALE_RE = re.compile(r"\b(?:male|man|boy|baritone|tenor|bass|he|him)\b|ç”·", re.IGNORECASE)
 _AUTO_PLACEHOLDER_RE = re.compile(r"^Reference voice sample for .+ \(24 kHz mono\)\.$")
 
-_CODE_TO_VD_LANGUAGE = {
+_LANGUAGE_NAMES = {
     "en": "English",
     "zh": "Chinese",
     "ja": "Japanese",
@@ -218,7 +219,21 @@ _CODE_TO_VD_LANGUAGE = {
     "pt": "Portuguese",
     "ru": "Russian",
 }
-_CODE_TO_DISPLAY_NAME = dict(_CODE_TO_VD_LANGUAGE)
+
+
+def rms(samples: np.ndarray) -> float:
+    """Root-mean-square amplitude of a float sample array (0.0 when empty)."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(arr ** 2)))
+
+
+def equal_power_gains(pan: float) -> tuple[float, float]:
+    """Return `(left_gain, right_gain)` under constant-power pan law for `pan` in `[-1.0, 1.0]`."""
+    clamped = max(-1.0, min(1.0, float(pan)))
+    theta = (clamped + 1.0) * (math.pi / 4.0)
+    return math.cos(theta), math.sin(theta)
 
 
 def detect_language_code(text: str) -> str:
@@ -245,7 +260,7 @@ def detect_language_code(text: str) -> str:
 def voice_design_language_for_code(code: str) -> str:
     """Map a Haru language code (`en`, `zh`, ...) to its Voice Design language name (`English`, `Chinese`, ...)."""
     norm = normalize_language_code(code, allow_auto=True)
-    return _CODE_TO_VD_LANGUAGE.get(norm, "Auto")
+    return _LANGUAGE_NAMES.get(norm, "Auto")
 
 
 def voice_design_language_for_text(preview_text: str, requested: str = "Auto", *, project_language: str = "") -> str:
@@ -255,9 +270,9 @@ def voice_design_language_for_text(preview_text: str, requested: str = "Auto", *
         return req
     proj_norm = normalize_language_code(project_language, allow_auto=True)
     if proj_norm in PODCAST_LANGUAGE_CODES:
-        return _CODE_TO_VD_LANGUAGE.get(proj_norm, "Auto")
+        return _LANGUAGE_NAMES.get(proj_norm, "Auto")
     code = detect_language_code(preview_text)
-    return _CODE_TO_VD_LANGUAGE.get(code, "Auto")
+    return _LANGUAGE_NAMES.get(code, "Auto")
 
 
 def detect_project_language(project: dict[str, Any]) -> str:
@@ -327,8 +342,8 @@ def check_language_mismatches(project: dict[str, Any], runtime: RuntimeConfig) -
             continue
         for target_lang in target_langs:
             if preset_lang != target_lang:
-                p_name = _CODE_TO_DISPLAY_NAME.get(preset_lang, preset_lang)
-                t_name = _CODE_TO_DISPLAY_NAME.get(target_lang, target_lang)
+                p_name = _LANGUAGE_NAMES.get(preset_lang, preset_lang)
+                t_name = _LANGUAGE_NAMES.get(target_lang, target_lang)
                 warnings.append(
                     f"{label} ({preset.name}) uses a {p_name} voice clip, "
                     f"but the target podcast language is {t_name}. "
@@ -349,18 +364,19 @@ class PreparedReference:
     channels: int = 1
 
 
-def _load_mono_24k(source: Path) -> np.ndarray:
+def load_mono_24k(source: str | Path) -> np.ndarray:
     """Decode any supported audio clip into float32 mono at 24 kHz without relying on ffmpeg for plain WAV."""
-    if source.suffix.lower() == ".wav":
+    src = Path(source)
+    if src.suffix.lower() == ".wav":
         try:
-            samples, rate = pcm.decode_wav(source.read_bytes(), keep_channels=False)
+            samples, rate = pcm.decode_wav(src.read_bytes(), keep_channels=False)
             if rate != SAMPLE_RATE_NATIVE:
                 samples = pcm.resample_audio(samples, rate, SAMPLE_RATE_NATIVE)
             return np.asarray(samples, dtype=np.float32).reshape(-1)
         except Exception:
             pass
     with tempfile.TemporaryDirectory(prefix="podcast-ref-") as tmp:
-        wav_24k = pcm.extract_mono_wav(source, Path(tmp) / "mono_24k.wav", sample_rate=SAMPLE_RATE_NATIVE)
+        wav_24k = pcm.extract_mono_wav(src, Path(tmp) / "mono_24k.wav", sample_rate=SAMPLE_RATE_NATIVE)
         samples, _rate = pcm.decode_wav(wav_24k.read_bytes(), keep_channels=False)
         return np.asarray(samples, dtype=np.float32).reshape(-1)
 
@@ -371,7 +387,7 @@ def prepare_haru_reference(source_path: str | Path, target_wav: str | Path) -> P
     if not src.is_file():
         raise H3Error(f"Reference audio file not found: {src}")
 
-    samples = _load_mono_24k(src)
+    samples = load_mono_24k(src)
     orig_sec = len(samples) / float(SAMPLE_RATE_NATIVE)
     if len(samples) == 0:
         raise H3Error("The uploaded reference clip contains no audio.")
@@ -417,6 +433,41 @@ def prepare_haru_reference(source_path: str | Path, target_wav: str | Path) -> P
     )
 
 
+def chain_reference_samples(
+    preset_wav: str | Path,
+    prev_samples: np.ndarray | None,
+    *,
+    anchor_seconds: float = ANCHOR_SECONDS,
+    tail_seconds: float = PREV_TAIL_SECONDS,
+) -> np.ndarray:
+    """Build `[<=20 s Shared Preset Anchor] + [<=3.5 s voiced tail]` float32 24 kHz mono samples."""
+    anchor_samples = load_mono_24k(preset_wav)
+    max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
+    if len(anchor_samples) > max_anchor:
+        anchor_samples = anchor_samples[:max_anchor]
+
+    parts = [anchor_samples]
+    if prev_samples is not None and len(prev_samples) > 0:
+        arr = np.asarray(prev_samples, dtype=np.float32).reshape(-1)
+        # Only splice the tail when it carries clear voiced speech (>= 1.0 s),
+        # so a silent or noisy take never poisons downstream voice conditioning.
+        silent = pcm.silent_frames(arr, SAMPLE_RATE_NATIVE, below_peak_db=32.0)
+        voiced = np.flatnonzero(~silent)
+        voiced_sec = len(voiced) * pcm.FRAME_SECONDS
+        if len(voiced) > 0 and voiced_sec >= MIN_TAIL_VOICED_SECONDS:
+            frame_len = max(1, int(SAMPLE_RATE_NATIVE * pcm.FRAME_SECONDS))
+            voiced_end = min(len(arr), (int(voiced[-1]) + 3) * frame_len)
+            trimmed_prev = arr[:voiced_end]
+            tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
+            tail = trimmed_prev[-tail_len:] if len(trimmed_prev) > tail_len else trimmed_prev
+            if len(tail) > 0 and rms(tail) >= TAIL_VOICED_RMS:
+                # Tiny 20 ms room-tone splice between preset anchor and previous tail.
+                gap = np.zeros(int(0.02 * SAMPLE_RATE_NATIVE), dtype=np.float32)
+                parts.extend([gap, tail])
+
+    return np.concatenate(parts) if len(parts) > 1 else parts[0]
+
+
 def build_scene_reference_chain(
     preset_wav: str | Path,
     prev_scene_wav: str | Path | None,
@@ -426,32 +477,13 @@ def build_scene_reference_chain(
     tail_seconds: float = PREV_TAIL_SECONDS,
 ) -> Path:
     """Build `[<=20 s Shared Preset Anchor] + [3.5 s tail of Scene k-1]` at 24 kHz mono for ripple-safe continuity."""
-    anchor_samples = _load_mono_24k(Path(preset_wav))
-    max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
-    if len(anchor_samples) > max_anchor:
-        anchor_samples = anchor_samples[:max_anchor]
-
-    parts = [anchor_samples]
-    if prev_scene_wav is not None and Path(prev_scene_wav).is_file():
-        prev_samples = _load_mono_24k(Path(prev_scene_wav))
-        if len(prev_samples) > 0:
-            # Only splice the previous scene's tail if it contains clear voiced speech (>= 1.0 s),
-            # so a silent or noisy take never poisons downstream scenes.
-            silent = pcm.silent_frames(prev_samples, SAMPLE_RATE_NATIVE, below_peak_db=32.0)
-            voiced = np.flatnonzero(~silent)
-            voiced_sec = len(voiced) * pcm.FRAME_SECONDS
-            if len(voiced) > 0 and voiced_sec >= MIN_TAIL_VOICED_SECONDS:
-                frame_len = max(1, int(SAMPLE_RATE_NATIVE * pcm.FRAME_SECONDS))
-                voiced_end = min(len(prev_samples), (int(voiced[-1]) + 3) * frame_len)
-                trimmed_prev = prev_samples[:voiced_end]
-                tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
-                tail = trimmed_prev[-tail_len:] if len(trimmed_prev) > tail_len else trimmed_prev
-                if len(tail) > 0 and float(np.sqrt(np.mean(tail ** 2))) >= TAIL_VOICED_RMS:
-                    # Tiny 20 ms room-tone splice between preset anchor and previous-scene tail.
-                    gap = np.zeros(int(0.02 * SAMPLE_RATE_NATIVE), dtype=np.float32)
-                    parts.extend([gap, tail])
-
-    chained = np.concatenate(parts) if len(parts) > 1 else parts[0]
+    prev_samples = load_mono_24k(prev_scene_wav) if prev_scene_wav is not None and Path(prev_scene_wav).is_file() else None
+    chained = chain_reference_samples(
+        preset_wav,
+        prev_samples,
+        anchor_seconds=anchor_seconds,
+        tail_seconds=tail_seconds,
+    )
     return pcm.write_wav(chained, SAMPLE_RATE_NATIVE, Path(target_wav))
 
 
@@ -485,7 +517,7 @@ def _probe_duration_seconds(path: Path) -> float | None:
         except Exception:
             pass
     try:
-        samples = _load_mono_24k(path)
+        samples = load_mono_24k(path)
         return len(samples) / float(SAMPLE_RATE_NATIVE)
     except Exception:
         return None

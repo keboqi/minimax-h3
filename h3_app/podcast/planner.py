@@ -9,14 +9,15 @@ from typing import Any
 
 from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, DEFAULT_OPENAI_PROMPT_MODEL
 from h3_app.errors import H3Error
-from h3_app.llm import strip_code_fence
+from h3_app.llm import repair_json, strip_code_fence
 from h3_app.prompt_writers import common as writer_common
 
 from .schema import (
     DEFAULT_SCENE_DURATION_S,
-    PODCAST_LANGUAGES,
+    PODCAST_LANGUAGE_LABELS,
     SCENE_DURATION_RANGE_S,
     SFX_GAIN_RANGE_DB,
+    next_scene_id,
     normalize_language_code,
     normalize_scene,
 )
@@ -131,14 +132,9 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
                 return parsed
         except ValueError:
             pass
-    try:
-        import json_repair  # type: ignore
-
-        repaired = json_repair.loads(candidates[-1])
-        if isinstance(repaired, dict):
-            return repaired
-    except Exception:
-        pass
+    repaired = repair_json(candidates[-1])
+    if isinstance(repaired, dict):
+        return repaired
     raise H3Error("Could not parse valid JSON from the model reply. Check that the reply contains a JSON object.")
 
 
@@ -180,12 +176,12 @@ def build_script_prompt(
     count = max(1, min(30, int(scene_count or 4)))
     dur_s = _parse_target_duration_s(target_seconds, DEFAULT_SCENE_DURATION_S)
     lang_code = normalize_language_code(language, allow_auto=True)
-    lang_labels = dict(PODCAST_LANGUAGES)
-    if lang_code in lang_labels:
+    if lang_code in PODCAST_LANGUAGE_LABELS:
+        lang_label = PODCAST_LANGUAGE_LABELS[lang_code]
         lang_line = (
-            f"Target spoken language: {lang_labels[lang_code]} (`{lang_code}`). "
+            f"Target spoken language: {lang_label} (`{lang_code}`). "
             f"Write ALL host names, `speaking_style` personas, `backchannels`, `preview_text`, chapter titles, "
-            f"`display_script`, and `haru_cues` (`situation_a`, `situation_b`) STRICTLY in {lang_labels[lang_code]} — "
+            f"`display_script`, and `haru_cues` (`situation_a`, `situation_b`) STRICTLY in {lang_label} — "
             "do NOT mix in other languages. Keep ONLY `voice_description` in English for Voice Design.\n\n"
         )
     else:
@@ -368,10 +364,7 @@ def parse_script_reply(
 
         candidate_id = str(item.get("scene_id") or f"sc_{len(scenes) + 1:02d}").strip()
         if candidate_id in seen_ids:
-            suffix = len(scenes) + 1
-            while f"sc_{suffix:02d}" in seen_ids:
-                suffix += 1
-            candidate_id = f"sc_{suffix:02d}"
+            candidate_id = next_scene_id(seen_ids, start=len(scenes) + 1)
         norm = normalize_scene(
             {
                 "scene_id": candidate_id,
@@ -627,9 +620,9 @@ def build_live_scenario_prompt(
     if not idea:
         raise H3Error("Describe a topic or premise before generating a Live Studio scenario.")
     lang_code = normalize_language_code(language, allow_auto=True)
-    lang_labels = dict(PODCAST_LANGUAGES)
-    if lang_code in lang_labels:
-        lang_line = f"Target language: {lang_labels[lang_code]} (`{lang_code}`). Write EVERY field strictly in {lang_labels[lang_code]}."
+    if lang_code in PODCAST_LANGUAGE_LABELS:
+        lang_label = PODCAST_LANGUAGE_LABELS[lang_code]
+        lang_line = f"Target language: {lang_label} (`{lang_code}`). Write EVERY field strictly in {lang_label}."
     else:
         lang_line = "Target language: Match the language of the user's topic/persona notes below and set `language` to its 2-letter code (`en`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`)."
 

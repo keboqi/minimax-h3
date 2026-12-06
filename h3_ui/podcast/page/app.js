@@ -77,6 +77,28 @@
     return n < 0 ? `L${Math.abs(n)}%` : `R${n}%`;
   };
 
+  const nextUniqueId = (prefix, existingIds) => {
+    const taken = new Set(existingIds || []);
+    let idx = taken.size + 1;
+    while (taken.has(`${prefix}_${String(idx).padStart(2, "0")}`)) idx += 1;
+    return `${prefix}_${String(idx).padStart(2, "0")}`;
+  };
+
+  const bindTabs = (pairs) => {
+    const activate = (activeTabId) => {
+      for (const [tabId, panelId] of pairs) {
+        const selected = tabId === activeTabId;
+        $(tabId)?.setAttribute("aria-selected", String(selected));
+        const panel = $(panelId);
+        if (panel) panel.hidden = !selected;
+      }
+    };
+    for (const [tabId] of pairs) {
+      $(tabId)?.addEventListener("click", () => activate(tabId));
+    }
+    return activate;
+  };
+
   const state = {
     boot: null,
     projects: [],
@@ -94,168 +116,13 @@
     selectedWordId: "",
     selectedCueIdx: 0,
     subView: "live",
+    subViewReqId: 0,
     showJson: false,
     activeRun: null,
     pollTimer: null,
   };
 
-  // --- Locked 3-Bus WebAudio Engine ---
-  const mixer = {
-    ctx: null,
-    buffers: { a: null, b: null, sfx: null },
-    sources: { a: null, b: null, sfx: null },
-    gains: { a: null, b: null, sfx: null },
-    panners: { a: null, b: null, sfx: null },
-    vol: { a: 0.95, b: 0.95, sfx: 1.0 },
-    pan: { a: -0.2, b: 0.2, sfx: 0.0 },
-    mute: { a: false, b: false, sfx: false },
-    solo: { a: false, b: false, sfx: false },
-    playing: false,
-    startCtxTime: 0,
-    offsetSec: 0,
-    durationSec: 0,
-    loadedKey: "",
-    raf: 0,
-  };
-
-  function applyBusRouting() {
-    const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
-    for (const k of ["a", "b", "sfx"]) {
-      const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
-      if (mixer.gains[k]) {
-        mixer.gains[k].gain.value = silenced ? 0 : mixer.vol[k];
-      }
-      if (mixer.panners[k]) {
-        mixer.panners[k].pan.value = mixer.pan[k];
-      }
-      const row = $(`bus-row-${k}`);
-      if (row) row.classList.toggle("is-silenced", silenced);
-      document.querySelectorAll(`[data-bus="${k}"][data-ctl="mute"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.mute[k])));
-      document.querySelectorAll(`[data-bus="${k}"][data-ctl="solo"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.solo[k])));
-    }
-  }
-
-  function stopMixer(resetOffset = false) {
-    for (const k of ["a", "b", "sfx"]) {
-      if (mixer.sources[k]) {
-        try { mixer.sources[k].stop(); } catch { /* ended */ }
-        mixer.sources[k].disconnect();
-        mixer.sources[k] = null;
-      }
-    }
-    if (mixer.playing && mixer.ctx) {
-      mixer.offsetSec = Math.min(mixer.durationSec, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
-    }
-    if (resetOffset) mixer.offsetSec = 0;
-    mixer.playing = false;
-    cancelAnimationFrame(mixer.raf);
-    $("btn-mix-play").textContent = "▶";
-  }
-
-  async function ensureMixerBuffers() {
-    if (!state.project) return false;
-    const key = `${state.project.project_id}:${state.project.updated_at}`;
-    if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
-      toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
-      return false;
-    }
-    if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
-    if (!mixer.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      mixer.ctx = new AudioCtx();
-    }
-    const id = encodeURIComponent(state.project.project_id);
-    const loadOne = async (kind) => {
-      const resp = await fetch(`/podcast/api/project/audio/${kind}?id=${id}&t=${Date.now()}`, { credentials: "same-origin" });
-      if (!resp.ok) return null;
-      return mixer.ctx.decodeAudioData(await resp.arrayBuffer());
-    };
-    const [ba, bb, bsfx] = await Promise.all([
-      loadOne("track_1_host_a"),
-      loadOne("track_2_host_b"),
-      loadOne("track_3_sfx"),
-    ]);
-    if (!ba || !bb) {
-      toast("Could not decode episode stems.", true);
-      return false;
-    }
-    mixer.buffers = { a: ba, b: bb, sfx: bsfx };
-    mixer.durationSec = Math.max(ba.duration, bb.duration, bsfx ? bsfx.duration : 0);
-    mixer.loadedKey = key;
-    $("mix-total").textContent = fmtTime(mixer.durationSec * 1000);
-    return true;
-  }
-
-  function updateKaraokeAt(sec) {
-    const ms = sec * 1000;
-    $("mix-clock").textContent = fmtTime(ms);
-    if (mixer.durationSec > 0) {
-      $("mix-scrub").value = String(Math.round((sec / mixer.durationSec) * 1000));
-    }
-    const words = state.timeline?.words || [];
-    for (const [role, elId] of [["host_a", "k-text-a"], ["host_b", "k-text-b"]]) {
-      const spkWords = words.filter((w) => w.speaker === role);
-      const activeIdx = spkWords.findIndex((w) => ms >= w.global_start_ms && ms <= w.global_end_ms + 300);
-      const el = $(elId);
-      if (!el) continue;
-      if (activeIdx < 0) continue;
-      const start = Math.max(0, activeIdx - 5);
-      const windowWords = spkWords.slice(start, start + 12);
-      el.replaceChildren(...windowWords.map((w, i) => {
-        const isNow = ms >= w.global_start_ms && ms <= w.global_end_ms;
-        return h("span", { class: isNow ? "k-hi" : "", text: (i ? " " : "") + w.word });
-      }));
-    }
-    document.querySelectorAll("#live-transcript-box .word-chip").forEach((node) => {
-      const s0 = Number(node.dataset.startMs);
-      const s1 = Number(node.dataset.endMs);
-      node.classList.toggle("is-active-word", ms >= s0 && ms <= s1);
-    });
-  }
-
-  async function startMixerAt(offsetSec) {
-    const ok = await ensureMixerBuffers();
-    if (!ok) return;
-    stopMixer(false);
-    if (mixer.ctx.state === "suspended") await mixer.ctx.resume();
-    mixer.offsetSec = Math.max(0, Math.min(mixer.durationSec, offsetSec));
-    const startAt = mixer.ctx.currentTime + 0.03;
-    mixer.startCtxTime = startAt;
-
-    for (const k of ["a", "b", "sfx"]) {
-      const buf = mixer.buffers[k];
-      if (!buf) continue;
-      const src = mixer.ctx.createBufferSource();
-      src.buffer = buf;
-      const gain = mixer.ctx.createGain();
-      const panner = mixer.ctx.createStereoPanner();
-      src.connect(gain);
-      gain.connect(panner);
-      panner.connect(mixer.ctx.destination);
-      mixer.sources[k] = src;
-      mixer.gains[k] = gain;
-      mixer.panners[k] = panner;
-      src.start(startAt, mixer.offsetSec);
-    }
-    applyBusRouting();
-    mixer.playing = true;
-    $("btn-mix-play").textContent = "❚❚";
-
-    const tick = () => {
-      if (!mixer.playing) return;
-      const nowSec = Math.max(0, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
-      if (nowSec >= mixer.durationSec) {
-        stopMixer(true);
-        updateKaraokeAt(0);
-        return;
-      }
-      updateKaraokeAt(nowSec);
-      mixer.raf = requestAnimationFrame(tick);
-    };
-    mixer.raf = requestAnimationFrame(tick);
-  }
-
-  // --- API & State Helpers ---
+  const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
 
   function activeScene() {
     const scenes = state.project?.scenes || [];
@@ -263,40 +130,6 @@
     if (state.sceneIdx >= scenes.length) state.sceneIdx = scenes.length - 1;
     if (state.sceneIdx < 0) state.sceneIdx = 0;
     return scenes[state.sceneIdx];
-  }
-
-  function setProjectPayload(data) {
-    const switched = data.project && data.project.project_id !== state.project?.project_id;
-    if (switched) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-      $("run-pill").hidden = true;
-      showRunProgress("");
-      stopMixer(true);
-      stopLiveSession();
-      liveSim.preparing = null;
-      $("live-transcript").replaceChildren();
-      $("live-clock").textContent = fmtTime(0);
-      const { host_a, host_b } = data.project.speakers;
-      const sfx = data.project.sfx_bus;
-      mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan };
-      mixer.vol = { a: 10 ** (host_a.volume_db / 20), b: 10 ** (host_b.volume_db / 20), sfx: 10 ** (sfx.gain_db / 20) };
-      mixer.mute = { a: false, b: false, sfx: false };
-      mixer.solo = { a: false, b: false, sfx: false };
-      mixer.loadedKey = "";
-    }
-    if ("live_take_id" in data && (switched || !liveSim.active)) liveSim.takeId = data.live_take_id;
-    if (data.projects) state.projects = data.projects;
-    if (data.speakers && state.boot) state.boot.speakers = data.speakers;
-    if (data.project) state.project = data.project;
-    if (data.timeline) state.timeline = data.timeline;
-    if (data.exports) state.exports = data.exports;
-    if (data.vram) state.vram = data.vram;
-    if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
-    if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
-    if ("active_run" in data) state.activeRun = data.active_run;
-    if (state.activeRun?.active) startPollingRun(state.activeRun.id);
-    renderAll();
   }
 
   function showRunProgress(status, logText = "", meta = "") {
@@ -336,9 +169,38 @@
     }
   }
 
-  function startPollingRun(runId) {
+  function stopPollingRun() {
     clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+
+  async function waitForRun(runId, { initialStatus = "Working…", metaLabel = "", isCancelled = () => false } = {}) {
+    state.activeRun = { id: runId, active: true };
+    $("run-pill").hidden = false;
+    $("run-status-text").textContent = initialStatus;
+    showRunProgress(initialStatus, "", metaLabel);
+    while (!isCancelled()) {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (isCancelled()) return null;
+      const { run } = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+      state.activeRun = run;
+      if (isCancelled()) return null;
+      if (run.error) {
+        showRunError(run.error);
+        throw new Error(run.error);
+      }
+      if (!run.active) return run;
+      const statusText = run.status || "Working…";
+      $("run-status-text").textContent = statusText;
+      showRunProgress(statusText, run.log || "", metaLabel || (run.kind ? `stage · ${run.kind}` : ""));
+    }
+    return null;
+  }
+
+  function startPollingRun(runId) {
+    stopPollingRun();
     showRunError("");
+    state.activeRun = { id: runId, active: true };
     $("run-pill").hidden = false;
     showRunProgress("Starting job…");
     state.pollTimer = setInterval(async () => {
@@ -351,8 +213,7 @@
         if (run.active) {
           showRunProgress(statusText, run.log || "", run.kind ? `stage · ${run.kind}` : "");
         } else {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
+          stopPollingRun();
           $("run-pill").hidden = true;
           showRunProgress("");
           if (run.error) {
@@ -363,40 +224,139 @@
             toast(run.message);
           }
           if (state.project) {
-            const fresh = await api.request("GET", `/project?id=${encodeURIComponent(state.project.project_id)}`);
-            const spk = await api.request("GET", "/speakers");
+            const [fresh, spk] = await Promise.all([
+              api.request("GET", projectUrl("/project")),
+              api.request("GET", "/speakers"),
+            ]);
             if (state.boot) state.boot.speakers = spk.speakers;
             setProjectPayload(fresh);
           }
         }
       } catch {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
+        stopPollingRun();
         $("run-pill").hidden = true;
         showRunProgress("");
       }
     }, 900);
   }
 
+  function populateLanguageSelect(sel, { includeAuto = false, includeInherit = false, projectLang = "" } = {}) {
+    if (!sel) return;
+    const langs = state.boot?.languages || [
+      { code: "en", label: "English" },
+      { code: "zh", label: "中文 (Chinese)" },
+      { code: "ja", label: "日本語 (Japanese)" },
+      { code: "ko", label: "한국어 (Korean)" },
+      { code: "es", label: "Español (Spanish)" },
+      { code: "fr", label: "Français (French)" },
+      { code: "de", label: "Deutsch (German)" },
+      { code: "pt", label: "Português (Portuguese)" },
+      { code: "ru", label: "Русский (Russian)" },
+    ];
+    const opts = [];
+    if (includeAuto) opts.push(h("option", { value: "auto", text: "Auto-detect" }));
+    if (includeInherit) {
+      const tag = projectLang && projectLang !== "auto" ? projectLang.toUpperCase() : "Auto";
+      opts.push(h("option", { value: "", text: `Inherit (${tag})` }));
+    }
+    for (const item of langs) {
+      opts.push(h("option", { value: item.code, text: item.label }));
+    }
+    sel.replaceChildren(...opts);
+  }
+
+  function renderLanguageWarnings() {
+    const warnings = state.languageWarnings || [];
+    const text = warnings.join(" ");
+    for (const id of ["speakers-lang-warning", "render-lang-warning", "live-lang-warning"]) {
+      const el = $(id);
+      if (!el) continue;
+      if (text) {
+        el.textContent = `Language mismatch: ${text}`;
+        el.hidden = false;
+      } else {
+        el.textContent = "";
+        el.hidden = true;
+      }
+    }
+  }
+
+  const currentWriterPayload = () => ({
+    backend: $("writer-backend").value,
+    gemini_model: $("writer-gemini-model").value,
+    gemini_api_key: $("writer-backend").value === "Gemini" ? $("writer-api-key").value : "",
+    openai_model: $("writer-openai-model").value,
+    openai_api_key: $("writer-backend").value !== "Gemini" ? $("writer-api-key").value : "",
+    openai_base_url: $("writer-base-url").value,
+  });
+
+  const mixer = window.H3PodcastMixer.createMixer({ $, h, toast, fmtTime, getState: () => state });
+  const liveSim = window.H3PodcastLive.createLiveController({
+    $,
+    h,
+    api,
+    toast,
+    guard,
+    fmtTime,
+    copyText,
+    getState: () => state,
+    getActiveScene: activeScene,
+    populateLanguageSelect,
+    renderLanguageWarnings,
+    setProjectPayload,
+    showRunProgress,
+    showRunError,
+    stopMixer: (reset) => mixer.stop(reset),
+    currentWriterPayload,
+    bindTabs,
+    waitForRun,
+  });
+
+  function setProjectPayload(data) {
+    const switched = data.project && data.project.project_id !== state.project?.project_id;
+    if (switched) {
+      stopPollingRun();
+      $("run-pill").hidden = true;
+      showRunProgress("");
+      mixer.stop(true);
+      liveSim.resetForProjectSwitch();
+      mixer.syncFromProject(data.project);
+    }
+    if ("live_take_id" in data && (switched || !liveSim.active)) liveSim.takeId = data.live_take_id;
+    if (data.projects) state.projects = data.projects;
+    if (data.speakers && state.boot) state.boot.speakers = data.speakers;
+    if (data.project) state.project = data.project;
+    if (data.timeline) state.timeline = data.timeline;
+    if (data.exports) state.exports = data.exports;
+    if (data.vram) state.vram = data.vram;
+    if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
+    if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
+    if ("active_run" in data) state.activeRun = data.active_run;
+    if (state.activeRun?.active) startPollingRun(state.activeRun.id);
+    renderAll();
+  }
+
+  const PERSISTED_KEYS = [
+    "title",
+    "language",
+    "topic_or_draft",
+    "input_mode",
+    "export_sample_rate",
+    "serving",
+    "speakers",
+    "sfx_bus",
+    "scenes",
+  ];
+
   function persistProject(patch = null) {
     if (!state.project) return Promise.resolve();
     $("save-state").textContent = "Saving…";
-    const body = patch || {
-      title: state.project.title,
-      language: state.project.language,
-      topic_or_draft: state.project.topic_or_draft,
-      input_mode: state.project.input_mode,
-      export_sample_rate: state.project.export_sample_rate,
-      serving: state.project.serving,
-      speakers: state.project.speakers,
-      sfx_bus: state.project.sfx_bus,
-      scenes: state.project.scenes,
-    };
+    const body = patch || Object.fromEntries(PERSISTED_KEYS.map((k) => [k, state.project[k]]));
     const submitted = structuredClone(state.project);
     return api.request("PATCH", `/project?id=${encodeURIComponent(submitted.project_id)}`, body).then((data) => {
       if (state.project.project_id !== submitted.project_id) return;
       let pending = false;
-      for (const key of ["title", "topic_or_draft", "input_mode", "scenes"]) {
+      for (const key of PERSISTED_KEYS) {
         if (JSON.stringify(state.project[key]) !== JSON.stringify(submitted[key]) ||
             (!(key in body) && JSON.stringify(state.project[key]) !== JSON.stringify(data.project[key]))) {
           data.project[key] = state.project[key];
@@ -405,6 +365,11 @@
       }
       $("save-state").textContent = pending ? "Unsaved edits" : "Saved";
       setProjectPayload(data);
+    }, (err) => {
+      if (state.project?.project_id === submitted.project_id) {
+        $("save-state").textContent = "Save failed";
+      }
+      throw err;
     });
   }
 
@@ -429,7 +394,6 @@
     $("vram-usage-detail").textContent = vramUsage;
     $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 76.5} GiB`;
 
-    // Serving config fields
     if (state.project?.serving) {
       const s = state.project.serving;
       $("serving-backend").value = s.backend;
@@ -439,7 +403,6 @@
       $("serving-model").value = s.model_path || "";
     }
 
-    // Stepper summaries
     const scenes = state.project?.scenes || [];
     const tl = state.timeline || { scenes: [], total_seconds: 0, words: [], sfx_cues: [] };
     const rendered = tl.scenes.filter((s) => s.rendered_stems).length;
@@ -495,31 +458,6 @@
     for (const k of ["script", "speakers", "render", "align", "mix", "live"]) {
       $(`screen-${k}`).hidden = state.step !== k;
     }
-  }
-
-  function populateLanguageSelect(sel, { includeAuto = false, includeInherit = false, projectLang = "" } = {}) {
-    if (!sel) return;
-    const langs = state.boot?.languages || [
-      { code: "en", label: "English" },
-      { code: "zh", label: "中文 (Chinese)" },
-      { code: "ja", label: "日本語 (Japanese)" },
-      { code: "ko", label: "한국어 (Korean)" },
-      { code: "es", label: "Español (Spanish)" },
-      { code: "fr", label: "Français (French)" },
-      { code: "de", label: "Deutsch (German)" },
-      { code: "pt", label: "Português (Portuguese)" },
-      { code: "ru", label: "Русский (Russian)" },
-    ];
-    const opts = [];
-    if (includeAuto) opts.push(h("option", { value: "auto", text: "Auto-detect" }));
-    if (includeInherit) {
-      const tag = projectLang && projectLang !== "auto" ? projectLang.toUpperCase() : "Auto";
-      opts.push(h("option", { value: "", text: `Inherit (${tag})` }));
-    }
-    for (const item of langs) {
-      opts.push(h("option", { value: item.code, text: item.label }));
-    }
-    sel.replaceChildren(...opts);
   }
 
   function effectiveSceneLangCode(sc) {
@@ -599,8 +537,7 @@
     $("edit-situation-a").value = sc.haru_cues?.situation_a || "";
     $("edit-situation-b").value = sc.haru_cues?.situation_b || "";
 
-    const turnsEl = $("display-turns");
-    turnsEl.replaceChildren(...sc.display_script.map((turn, tIdx) => {
+    $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
         onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; },
@@ -633,22 +570,6 @@
     }
   }
 
-  function renderLanguageWarnings() {
-    const warnings = state.languageWarnings || [];
-    const text = warnings.join(" ");
-    for (const id of ["speakers-lang-warning", "render-lang-warning", "live-lang-warning"]) {
-      const el = $(id);
-      if (!el) continue;
-      if (text) {
-        el.textContent = `Language mismatch: ${text}`;
-        el.hidden = false;
-      } else {
-        el.textContent = "";
-        el.hidden = true;
-      }
-    }
-  }
-
   function renderStep2Speakers() {
     if (!state.project) return;
     renderLanguageWarnings();
@@ -656,8 +577,7 @@
     const presets = state.boot?.speakers || [];
     const byKey = new Map(presets.map((p) => [p.key, p]));
 
-    const slotsEl = $("host-slots");
-    slotsEl.replaceChildren(...["host_a", "host_b"].map((role) => {
+    $("host-slots").replaceChildren(...["host_a", "host_b"].map((role) => {
       const cfg = spks[role];
       const preset = byKey.get(cfg.preset_id);
       const isA = role === "host_a";
@@ -717,15 +637,15 @@
     }));
 
     const activeCfg = spks[state.hostSlot];
-    $("bind-slot-heading").textContent = `Bind Voice for ${state.hostSlot === "host_a" ? "Host A" : "Host B"} (${activeCfg.name})`;
-    $("card-heading").textContent = `Haru render_card · ${state.hostSlot === "host_a" ? "Host A" : "Host B"}`;
+    const slotLabel = state.hostSlot === "host_a" ? "Host A" : "Host B";
+    $("bind-slot-heading").textContent = `Bind Voice for ${slotLabel} (${activeCfg.name})`;
+    $("card-heading").textContent = `Haru render_card · ${slotLabel}`;
     $("card-name").value = activeCfg.name || "";
     $("card-pan").value = String(activeCfg.pan ?? (state.hostSlot === "host_a" ? -0.2 : 0.2));
     $("card-gender").value = activeCfg.gender || "";
     $("card-style").value = activeCfg.speaking_style || "";
     $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
 
-    // Pre-fill Voice Design form from the active host's Soundstage-style voice guidelines.
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
     if (document.activeElement !== $("design-spk-desc")) $("design-spk-desc").value = activeCfg.voice_description || "";
     if (document.activeElement !== $("design-spk-text")) $("design-spk-text").value = activeCfg.preview_text || "";
@@ -780,18 +700,17 @@
             h("button", {
               type: "button",
               class: `btn btn-xs ${isBound ? "btn-primary" : ""}`,
-              text: isBound ? "Bound" : `Bind to ${state.hostSlot === "host_a" ? "Host A" : "Host B"}`,
+              text: isBound ? "Bound" : `Bind to ${slotLabel}`,
               onclick: guard(async () => {
-                state.project.speakers[state.hostSlot].preset_id = p.key;
-                state.project.speakers[state.hostSlot].name = p.name;
+                const slot = state.project.speakers[state.hostSlot];
+                slot.preset_id = p.key;
+                slot.name = p.name;
                 if (p.description) {
-                  state.project.speakers[state.hostSlot].voice_description = p.description;
-                  if (!state.project.speakers[state.hostSlot].speaking_style) {
-                    state.project.speakers[state.hostSlot].speaking_style = p.description;
-                  }
+                  slot.voice_description = p.description;
+                  if (!slot.speaking_style) slot.speaking_style = p.description;
                 }
                 await persistProject();
-                toast(`Bound "${p.name}" to ${state.hostSlot === "host_a" ? "Host A" : "Host B"}.`);
+                toast(`Bound "${p.name}" to ${slotLabel}.`);
               }),
             }),
           ),
@@ -806,9 +725,8 @@
     const modelSel = $("render-model-select");
     if (modelSel) {
       const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-122B-A10B-Preview-NVFP4";
-      const known = (state.boot?.haru_models || []).map((m) => m.id);
       const opts = [...(state.boot?.haru_models || [])];
-      if (!known.includes(curModel)) {
+      if (!opts.some((m) => m.id === curModel)) {
         opts.unshift({ id: curModel, label: curModel });
       }
       modelSel.replaceChildren(...opts.map((m) =>
@@ -817,15 +735,12 @@
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
-      const curPar = String(state.project.serving?.parallel_scenes || 2);
-      parSel.value = curPar;
+      parSel.value = String(state.project.serving?.parallel_scenes || 2);
       parSel.disabled = state.project.serving?.backend !== "haru_vllm";
     }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [] };
-    const strip = $("render-scene-strip");
-
-    strip.replaceChildren(...scenes.map((sc, idx) => {
+    $("render-scene-strip").replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
       const effLang = effectiveSceneLangCode(sc).toUpperCase();
       return h("button", {
@@ -969,7 +884,7 @@
           onclick: guard(async () => {
             c.muted = !c.muted;
             await persistProject();
-            await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+            await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
             renderStep4Align();
           }),
         }),
@@ -1018,15 +933,15 @@
       $(`bus-vol-${k}`).value = String(mixer.vol[k]);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
     }
-    applyBusRouting();
+    mixer.applyBusRouting();
 
-    // Live clickable word stream
     const words = state.timeline?.words || [];
     const txBox = $("live-transcript-box");
     const codeBox = $("sub-code-box");
     document.querySelectorAll("#sub-view-seg button").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.sub === state.subView));
     });
+    const reqId = ++state.subViewReqId;
     if (state.subView === "live") {
       txBox.hidden = false;
       codeBox.hidden = true;
@@ -1036,7 +951,7 @@
           class: `word-chip ${w.overlap ? "is-ovl" : ""}`,
           "data-start-ms": String(w.global_start_ms),
           "data-end-ms": String(w.global_end_ms),
-          onclick: () => startMixerAt(w.global_start_ms / 1000),
+          onclick: () => mixer.startAt(w.global_start_ms / 1000),
         },
           h("span", { class: w.speaker === "host_a" ? "host-a-text" : "host-b-text", text: w.word }),
           h("span", { class: "w-ms mono", text: fmtTime(w.global_start_ms) }),
@@ -1045,15 +960,20 @@
     } else {
       txBox.hidden = true;
       codeBox.hidden = false;
+      const requestedFmt = state.subView;
       try {
-        const resp = await fetch(`/podcast/api/project/subtitles/${state.subView}?id=${pid}`, { credentials: "same-origin" });
-        codeBox.textContent = await resp.text();
+        const resp = await fetch(`/podcast/api/project/subtitles/${requestedFmt}?id=${pid}`, { credentials: "same-origin" });
+        const text = await resp.text();
+        if (state.subViewReqId === reqId && state.subView === requestedFmt) {
+          codeBox.textContent = text;
+        }
       } catch {
-        codeBox.textContent = "Unable to load subtitle preview.";
+        if (state.subViewReqId === reqId) {
+          codeBox.textContent = "Unable to load subtitle preview.";
+        }
       }
     }
 
-    // Export links
     const audioLinks = [
       ["track_1_host_a.wav", "track_1_host_a", state.exports.track_1_host_a],
       ["track_2_host_b.wav", "track_2_host_b", state.exports.track_2_host_b],
@@ -1083,586 +1003,6 @@
     bundle.textContent = ready ? "Download Production Bundle (.zip)" : "Render all chapters to download the bundle";
   }
 
-  // --- Live Conversation Simulator (Real-Time Stereo MP3 + Runtime Hot-Pivot + Scenario Manager) ---
-  const liveSim = {
-    ws: null,
-    active: false,
-    takeId: null,
-    preparing: null,
-    scenarios: [],
-    selectedScenarioId: "project",
-    drawerOpen: false,
-    audioFormat: "mp3",
-    transport: "ws_mp3",
-    mediaSource: null,
-    sourceBuffer: null,
-    objectUrl: "",
-    mp3Queue: [],
-    startedPlayback: false,
-    ctx: null,
-    gainA: null,
-    gainB: null,
-    nextTime: 0,
-    firstSpeaker: "host_a",
-    seededProjectId: "",
-    lastSpeakerEl: { a: null, b: null },
-    lastBubbleSpeaker: "",
-    muteA: false,
-    muteB: false,
-    volA: 1.0,
-    volB: 1.0,
-  };
-
-  function getLiveScenarioById(id) {
-    return (liveSim.scenarios || []).find((s) => s.scenario_id === id) || null;
-  }
-
-  function applyLiveScenarioToConsole(sc) {
-    if (!sc) return;
-    liveSim.selectedScenarioId = sc.scenario_id;
-    $("live-topic").value = sc.topic || "";
-    $("live-background").value = sc.background || "";
-    $("live-persona-a").value = sc.persona_a || "";
-    $("live-persona-b").value = sc.persona_b || "";
-    $("live-twist").value = sc.twist || "";
-    const liveLangSel = $("live-language");
-    if (liveLangSel) {
-      if (!liveLangSel.options.length) {
-        populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project?.language || state.scriptLanguage });
-      }
-      liveLangSel.value = sc.language || "";
-    }
-    liveSim.firstSpeaker = sc.first_speaker || "host_a";
-    const cfg = Number(sc.guidance_scale || 1.7);
-    $("live-cfg").value = String(cfg);
-    $("live-cfg-val").textContent = cfg.toFixed(2);
-    renderLiveStudio();
-  }
-
-  function renderLiveScenariosUI() {
-    const scenarios = liveSim.scenarios || [];
-    const sel = $("live-scenario-select");
-    if (sel) {
-      const curId = liveSim.selectedScenarioId || "project";
-      const validCur = curId === "project" || scenarios.some((s) => s.scenario_id === curId);
-      liveSim.selectedScenarioId = validCur ? curId : "project";
-      sel.replaceChildren(
-        h("option", { value: "project", selected: liveSim.selectedScenarioId === "project", text: "Current Project Topic & Personas" }),
-        ...scenarios.map((s) =>
-          h("option", {
-            value: s.scenario_id,
-            selected: liveSim.selectedScenarioId === s.scenario_id,
-            text: `${s.language ? `[${s.language.toUpperCase()}] ` : ""}${s.name}`,
-          }),
-        ),
-      );
-      sel.value = liveSim.selectedScenarioId;
-    }
-
-    const countChip = $("live-scenario-count");
-    if (countChip) countChip.textContent = String(scenarios.length);
-
-    const llmLang = $("live-llm-lang");
-    if (llmLang && !llmLang.options.length) {
-      populateLanguageSelect(llmLang, { includeAuto: true });
-      llmLang.value = state.project?.language || "auto";
-    }
-
-    const listEl = $("live-scenario-list");
-    if (!listEl) return;
-    if (!scenarios.length) {
-      listEl.replaceChildren(h("p", { class: "small muted", text: "No saved scenarios yet. Save the current Director Console, click + New Blank, or generate one with the LLM on the right." }));
-      return;
-    }
-    listEl.replaceChildren(...scenarios.map((sc) => {
-      const isSelected = liveSim.selectedScenarioId === sc.scenario_id;
-      const langBadge = sc.language ? sc.language.toUpperCase() : "AUTO";
-      return h("div", { class: `live-scn-row ${isSelected ? "is-active" : ""}` },
-        h("div", { class: "row-between wrap-gap" },
-          h("div", { class: "row-gap" },
-            h("span", { class: "chip mono", text: langBadge }),
-            h("strong", { class: "small", text: sc.name }),
-          ),
-          h("div", { class: "row-gap" },
-            h("button", {
-              type: "button",
-              class: `btn btn-xs ${isSelected ? "btn-primary" : ""}`,
-              text: isSelected ? "Loaded" : "Load",
-              onclick: () => {
-                applyLiveScenarioToConsole(sc);
-                toast(`Loaded "${sc.name}".`);
-              },
-            }),
-            liveSim.active
-              ? h("button", {
-                type: "button",
-                class: "btn btn-xs",
-                text: "Pivot",
-                onclick: () => {
-                  applyLiveScenarioToConsole(sc);
-                  if (liveSim.ws?.readyState === WebSocket.OPEN) {
-                    liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
-                    toast(`Live pivot queued → "${sc.name}"!`);
-                  }
-                },
-              })
-              : null,
-            h("button", {
-              type: "button",
-              class: "btn btn-xs",
-              text: "Rename",
-              onclick: guard(async () => {
-                const nextName = prompt("Rename live scenario:", sc.name);
-                if (!nextName || !nextName.trim()) return;
-                const res = await api.request("PATCH", `/live/scenarios/${encodeURIComponent(sc.scenario_id)}`, {
-                  name: nextName.trim(),
-                });
-                liveSim.scenarios = res.scenarios || [];
-                renderLiveScenariosUI();
-                toast(res.status || `Renamed to "${nextName.trim()}".`);
-              }),
-            }),
-            h("button", {
-              type: "button",
-              class: "btn btn-xs danger-btn",
-              text: "Delete",
-              onclick: guard(async () => {
-                if (!confirm(`Delete live scenario "${sc.name}"?`)) return;
-                const res = await api.request("DELETE", `/live/scenarios/${encodeURIComponent(sc.scenario_id)}`);
-                liveSim.scenarios = res.scenarios || [];
-                if (liveSim.selectedScenarioId === sc.scenario_id) {
-                  liveSim.selectedScenarioId = "project";
-                }
-                renderLiveScenariosUI();
-                toast(res.status || "Deleted live scenario.");
-              }),
-            }),
-          ),
-        ),
-        sc.topic ? h("div", { class: "live-scn-topic", text: sc.topic }) : null,
-      );
-    }));
-  }
-
-  function supportsMp3Mse() {
-    return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
-  }
-
-  function tryPlayLiveAudio() {
-    const el = $("live-audio-player");
-    if (!el) return;
-    const p = el.play();
-    if (p && typeof p.catch === "function") {
-      p.catch(() => {
-        el.hidden = false;
-        toast("Autoplay blocked by browser — click Play on the Live audio bar to listen.");
-      });
-    }
-  }
-
-  function teardownLiveMp3Player() {
-    const el = $("live-audio-player");
-    liveSim.mp3Queue = [];
-    liveSim.startedPlayback = false;
-    liveSim.sourceBuffer = null;
-    if (liveSim.mediaSource) {
-      try {
-        if (liveSim.mediaSource.readyState === "open") {
-          liveSim.mediaSource.endOfStream();
-        }
-      } catch { /* ignore */ }
-      liveSim.mediaSource = null;
-    }
-    if (el) {
-      try { el.pause(); } catch { /* ignore */ }
-      el.removeAttribute("src");
-      try { el.load(); } catch { /* ignore */ }
-      el.hidden = true;
-    }
-    if (liveSim.objectUrl) {
-      try { URL.revokeObjectURL(liveSim.objectUrl); } catch { /* ignore */ }
-      liveSim.objectUrl = "";
-    }
-  }
-
-  function pumpLiveMp3Queue() {
-    const sb = liveSim.sourceBuffer;
-    const el = $("live-audio-player");
-    if (!sb || !el || sb.updating) return;
-    if (liveSim.mediaSource?.readyState !== "open") return;
-
-    // Keep MSE buffer bounded on long (up to 30-min) live sessions.
-    if (sb.buffered.length > 0 && el.currentTime > 30 && sb.buffered.start(0) < el.currentTime - 15) {
-      try {
-        sb.remove(0, el.currentTime - 15);
-        return;
-      } catch { /* ignore */ }
-    }
-
-    if (!liveSim.mp3Queue.length) {
-      if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
-        liveSim.startedPlayback = true;
-        tryPlayLiveAudio();
-      }
-      return;
-    }
-
-    // Coalesce queued MP3 frames into one appendBuffer call for minimal overhead.
-    let total = 0;
-    for (const chunk of liveSim.mp3Queue) total += chunk.byteLength;
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of liveSim.mp3Queue) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    liveSim.mp3Queue = [];
-
-    try {
-      sb.appendBuffer(merged);
-    } catch (err) {
-      if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0 && el.currentTime > 5) {
-        liveSim.mp3Queue.unshift(merged);
-        try { sb.remove(0, Math.max(0, el.currentTime - 2)); } catch { /* ignore */ }
-      }
-    }
-  }
-
-  function initLiveMp3Mse() {
-    teardownLiveMp3Player();
-    const el = $("live-audio-player");
-    if (!el) return;
-    const ms = new MediaSource();
-    liveSim.mediaSource = ms;
-    liveSim.objectUrl = URL.createObjectURL(ms);
-    el.src = liveSim.objectUrl;
-    ms.addEventListener("sourceopen", () => {
-      if (liveSim.mediaSource !== ms) return;
-      try {
-        const sb = ms.addSourceBuffer("audio/mpeg");
-        liveSim.sourceBuffer = sb;
-        sb.addEventListener("updateend", () => {
-          if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
-            liveSim.startedPlayback = true;
-            tryPlayLiveAudio();
-          }
-          pumpLiveMp3Queue();
-        });
-        pumpLiveMp3Queue();
-      } catch {
-        toast("Unable to initialize MP3 stream buffer.", true);
-      }
-    }, { once: true });
-  }
-
-  function sendLiveMixUpdate() {
-    if (liveSim.gainA) liveSim.gainA.gain.value = liveSim.muteA ? 0 : liveSim.volA;
-    if (liveSim.gainB) liveSim.gainB.gain.value = liveSim.muteB ? 0 : liveSim.volB;
-    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
-      liveSim.ws.send(JSON.stringify({
-        type: "mix",
-        vol_a: liveSim.volA,
-        vol_b: liveSim.volB,
-        mute_a: liveSim.muteA,
-        mute_b: liveSim.muteB,
-      }));
-    }
-  }
-
-  function ensureLiveAudioGraph() {
-    if (!liveSim.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      liveSim.ctx = new AudioCtx({ sampleRate: 24000 });
-      liveSim.gainA = liveSim.ctx.createGain();
-      liveSim.gainB = liveSim.ctx.createGain();
-      const panA = liveSim.ctx.createStereoPanner();
-      const panB = liveSim.ctx.createStereoPanner();
-      panA.pan.value = -0.2;
-      panB.pan.value = 0.2;
-      liveSim.gainA.connect(panA).connect(liveSim.ctx.destination);
-      liveSim.gainB.connect(panB).connect(liveSim.ctx.destination);
-    }
-    if (liveSim.ctx.state === "suspended") {
-      liveSim.ctx.resume().catch(() => {});
-    }
-    liveSim.gainA.gain.value = liveSim.muteA ? 0 : liveSim.volA;
-    liveSim.gainB.gain.value = liveSim.muteB ? 0 : liveSim.volB;
-  }
-
-  function decodePcm16B64(b64) {
-    const bin = atob(b64);
-    const n = Math.floor(bin.length / 2);
-    const out = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      let lo = bin.charCodeAt(i * 2);
-      let hi = bin.charCodeAt(i * 2 + 1);
-      let s = (hi << 8) | lo;
-      if (s >= 0x8000) s -= 0x10000;
-      out[i] = s / 32768.0;
-    }
-    return out;
-  }
-
-  function scheduleLivePair(b64A, b64B) {
-    ensureLiveAudioGraph();
-    const arrA = decodePcm16B64(b64A);
-    const arrB = decodePcm16B64(b64B);
-    const len = Math.max(arrA.length, arrB.length, 1);
-    const sr = 24000;
-    const bufA = liveSim.ctx.createBuffer(1, len, sr);
-    const bufB = liveSim.ctx.createBuffer(1, len, sr);
-    bufA.getChannelData(0).set(arrA);
-    bufB.getChannelData(0).set(arrB);
-
-    const now = liveSim.ctx.currentTime;
-    // Keep a ~350 ms jitter buffer so hot-pivots glide smoothly without clicks.
-    if (liveSim.nextTime < now + 0.04) {
-      liveSim.nextTime = now + 0.35;
-    }
-    const srcA = liveSim.ctx.createBufferSource();
-    const srcB = liveSim.ctx.createBufferSource();
-    srcA.buffer = bufA;
-    srcB.buffer = bufB;
-    srcA.connect(liveSim.gainA);
-    srcB.connect(liveSim.gainB);
-    srcA.start(liveSim.nextTime);
-    srcB.start(liveSim.nextTime);
-    liveSim.nextTime += len / sr;
-  }
-
-  function appendLiveTranscript(role, delta) {
-    if (!delta) return;
-    const feed = $("live-transcript");
-    if (!feed) return;
-    const isA = role === "host_a";
-    const name = isA ? (state.project?.speakers?.host_a?.name || "Host A") : (state.project?.speakers?.host_b?.name || "Host B");
-    const slotKey = isA ? "a" : "b";
-    if (liveSim.lastBubbleSpeaker === role && liveSim.lastSpeakerEl[slotKey]) {
-      liveSim.lastSpeakerEl[slotKey].textContent += delta;
-    } else {
-      const body = h("span", { text: delta });
-      const bubble = h("div", { class: `live-bubble ${isA ? "is-a" : "is-b"}` },
-        h("strong", { class: `small ${isA ? "host-a-text" : "host-b-text"}`, text: name }),
-        body,
-      );
-      feed.appendChild(bubble);
-      liveSim.lastSpeakerEl[slotKey] = body;
-      liveSim.lastBubbleSpeaker = role;
-    }
-    feed.scrollTop = feed.scrollHeight;
-  }
-
-  function appendLiveMarker(text) {
-    const feed = $("live-transcript");
-    if (!feed) return;
-    liveSim.lastBubbleSpeaker = "";
-    feed.appendChild(h("div", { class: "live-pivot-marker", text }));
-    feed.scrollTop = feed.scrollHeight;
-  }
-
-  function updateLiveButtons() {
-    const stepBtn = document.querySelector(".step-live");
-    if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
-    $("step-sub-live").textContent = liveSim.active ? "ON AIR" : "Real-time sim";
-    $("btn-live-start").disabled = liveSim.active || Boolean(liveSim.preparing);
-    $("btn-live-stop").disabled = !liveSim.active;
-    $("btn-live-pivot").disabled = !liveSim.active;
-    $("btn-live-save").disabled = !liveSim.takeId;
-    const badge = $("live-badge");
-    badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : "Standby";
-    badge.className = `chip mono ${liveSim.active ? "chip-danger" : ""}`;
-  }
-
-  function seedLiveFieldsFromProject(force = false) {
-    if (!state.project) return;
-    if (!force && liveSim.seededProjectId === state.project.project_id) return;
-    liveSim.seededProjectId = state.project.project_id;
-    const spks = state.project.speakers;
-    const sc = activeScene();
-    $("live-topic").value = state.project.title || "";
-    $("live-background").value = sc?.haru_cues?.situation_a || state.project.topic_or_draft || "";
-    $("live-persona-a").value = spks.host_a.speaking_style || "";
-    $("live-persona-b").value = spks.host_b.speaking_style || "";
-    $("live-twist").value = "";
-    const liveLangSel = $("live-language");
-    if (liveLangSel) {
-      populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
-      liveLangSel.value = (state.project.language && state.project.language !== "auto") ? state.project.language : "";
-    }
-    liveSim.firstSpeaker = sc?.first_speaker || "host_a";
-  }
-
-  function renderLiveStudio() {
-    if (!state.project) return;
-    renderLanguageWarnings();
-    seedLiveFieldsFromProject(false);
-    const liveLangSel = $("live-language");
-    if (liveLangSel && !liveLangSel.options.length) {
-      populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
-      liveLangSel.value = (state.project.language && state.project.language !== "auto") ? state.project.language : "";
-    }
-    const nameA = state.project.speakers.host_a.name || "Host A";
-    const nameB = state.project.speakers.host_b.name || "Host B";
-    $("live-name-a").textContent = `Host A · ${nameA}`;
-    $("live-name-b").textContent = `Host B · ${nameB}`;
-    $("live-persona-label-a").textContent = nameA;
-    $("live-persona-label-b").textContent = nameB;
-    document.querySelectorAll("#live-first-seg button").forEach((b) => {
-      const isA = b.dataset.first === "host_a";
-      b.textContent = `${isA ? nameA : nameB} leads`;
-      b.setAttribute("aria-pressed", String(b.dataset.first === liveSim.firstSpeaker));
-    });
-    renderLiveScenariosUI();
-    updateLiveButtons();
-  }
-
-  function currentLiveDirectionPayload() {
-    return {
-      topic: $("live-topic").value.trim(),
-      background: $("live-background").value.trim(),
-      persona_a: $("live-persona-a").value.trim(),
-      persona_b: $("live-persona-b").value.trim(),
-      twist: $("live-twist").value.trim(),
-      language: $("live-language")?.value || "",
-      first_speaker: liveSim.firstSpeaker,
-      guidance_scale: Number($("live-cfg").value || 1.7),
-    };
-  }
-
-  function stopLiveSession() {
-    if (liveSim.ws) {
-      try {
-        if (liveSim.ws.readyState === WebSocket.OPEN) {
-          liveSim.ws.send(JSON.stringify({ type: "stop" }));
-        }
-        liveSim.ws.close();
-      } catch { /* ignore */ }
-      liveSim.ws = null;
-    }
-    teardownLiveMp3Player();
-    if (liveSim.ctx) {
-      liveSim.ctx.close().catch(() => {});
-      liveSim.ctx = null;
-      liveSim.gainA = null;
-      liveSim.gainB = null;
-    }
-    liveSim.active = false;
-    liveSim.nextTime = 0;
-    $("live-meter-a").style.width = "0%";
-    $("live-meter-b").style.width = "0%";
-    updateLiveButtons();
-  }
-
-  function openLiveWebSocket() {
-    if (!state.project) return;
-    stopMixer(true);
-    teardownLiveMp3Player();
-    liveSim.nextTime = 0;
-    liveSim.lastBubbleSpeaker = "";
-    liveSim.lastSpeakerEl = { a: null, b: null };
-    liveSim.transport = supportsMp3Mse() ? "ws_mp3" : "http_mp3";
-    if (liveSim.transport === "ws_mp3") {
-      initLiveMp3Mse();
-    }
-    $("live-transcript").replaceChildren();
-    appendLiveMarker("Connecting to Haru Live Studio…");
-
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${window.location.host}/podcast/api/live/ws?id=${encodeURIComponent(state.project.project_id)}`;
-    const ws = new WebSocket(url);
-    ws.binaryType = "arraybuffer";
-    liveSim.ws = ws;
-    liveSim.active = true;
-    liveSim.takeId = null;
-    let sessionId = null;
-    updateLiveButtons();
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: "start",
-        audio_transport: liveSim.transport,
-        vol_a: liveSim.volA,
-        vol_b: liveSim.volB,
-        mute_a: liveSim.muteA,
-        mute_b: liveSim.muteB,
-        anti_loop: Boolean($("live-anti-loop")?.checked ?? true),
-        ...currentLiveDirectionPayload(),
-      }));
-    };
-    ws.onmessage = (ev) => {
-      if (liveSim.ws !== ws) return;
-      if (ev.data instanceof ArrayBuffer) {
-        if (liveSim.audioFormat === "mp3" && liveSim.transport === "ws_mp3") {
-          liveSim.mp3Queue.push(new Uint8Array(ev.data));
-          pumpLiveMp3Queue();
-        }
-        return;
-      }
-      const msg = JSON.parse(ev.data);
-      if (msg.type === "ready") {
-        sessionId = msg.session_id;
-        liveSim.audioFormat = msg.audio_format || "pcm16";
-        if (liveSim.audioFormat === "mp3") {
-          const kbps = msg.bitrate_kbps || 96;
-          $("live-stream-meta").textContent = `24 kHz Stereo MP3 · ${kbps} kbps (${liveSim.transport === "ws_mp3" ? "WS" : "HTTP"})`;
-          if (liveSim.transport === "http_mp3" && msg.stream_url) {
-            const el = $("live-audio-player");
-            if (el) {
-              el.src = msg.stream_url;
-              tryPlayLiveAudio();
-            }
-          }
-        } else {
-          teardownLiveMp3Player();
-          ensureLiveAudioGraph();
-          $("live-stream-meta").textContent = "24 kHz Stereo PCM16 (fallback)";
-        }
-        appendLiveMarker(`● Live started · ${msg.host_a} & ${msg.host_b} on air (${liveSim.audioFormat.toUpperCase()})`);
-      } else if (msg.type === "frame") {
-        liveSim.takeId = sessionId;
-        $("btn-live-save").disabled = !sessionId;
-        if (msg.audio_a && msg.audio_b) {
-          scheduleLivePair(msg.audio_a, msg.audio_b);
-        }
-        $("live-clock").textContent = fmtTime((msg.elapsed_s || 0) * 1000);
-        $("live-meter-a").style.width = `${Math.min(100, Math.round((msg.rms_a || 0) * 650))}%`;
-        $("live-meter-b").style.width = `${Math.min(100, Math.round((msg.rms_b || 0) * 650))}%`;
-        if (msg.text_a) appendLiveTranscript("host_a", msg.text_a);
-        if (msg.text_b) appendLiveTranscript("host_b", msg.text_b);
-      } else if (msg.type === "pivoting") {
-        const langTag = msg.language ? `[${String(msg.language).toUpperCase()}] ` : "";
-        appendLiveMarker(`⚡ Pivoting live ${langTag}→ ${msg.twist || msg.topic || "updated direction"}…`);
-      } else if (msg.type === "pivoted") {
-        const langTag = msg.language ? ` [${String(msg.language).toUpperCase()}]` : "";
-        appendLiveMarker(`✓ Live pivot active${langTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
-      } else if (msg.type === "rollover") {
-        appendLiveMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
-      } else if (msg.type === "anti_loop") {
-        appendLiveMarker(`✦ Auto anti-loop at ${fmtTime((msg.elapsed_s || 0) * 1000)} → Nudging to a fresh angle`);
-      } else if (msg.type === "error") {
-        showRunError(msg.error);
-        toast(String(msg.error).split("\n")[0], true);
-        stopLiveSession();
-      } else if (msg.type === "ended") {
-        appendLiveMarker(`■ Session ended (${msg.duration_s || 0}s recorded)`);
-        stopLiveSession();
-      }
-    };
-    ws.onerror = () => {
-      if (liveSim.ws !== ws) return;
-      toast("Live WebSocket error.", true);
-      stopLiveSession();
-    };
-    ws.onclose = () => {
-      if (liveSim.ws === ws) {
-        liveSim.ws = null;
-        liveSim.active = false;
-        teardownLiveMp3Player();
-        updateLiveButtons();
-      }
-    };
-  }
-
   function renderAll() {
     renderTopbarAndStepper();
     if (state.step === "script") renderStep1Script();
@@ -1670,7 +1010,7 @@
     if (state.step === "render") renderStep3Render();
     if (state.step === "align") renderStep4Align();
     if (state.step === "mix") renderStep5Mix();
-    if (state.step === "live") renderLiveStudio();
+    if (state.step === "live") liveSim.render();
   }
 
   // --- Event Bindings ---
@@ -1706,7 +1046,7 @@
   $("btn-close-planner").addEventListener("click", togglePlanner);
 
   $("project-select").addEventListener("change", guard(async (e) => {
-    stopMixer(true);
+    mixer.stop(true);
     const data = await api.request("GET", `/project?id=${encodeURIComponent(e.target.value)}`);
     state.sceneIdx = 0;
     setProjectPayload(data);
@@ -1715,7 +1055,7 @@
   $("btn-new-project").addEventListener("click", guard(async () => {
     const title = prompt("New podcast episode title:", "New Episode");
     if (!title) return;
-    stopMixer(true);
+    mixer.stop(true);
     const data = await api.post("/projects", { title, example: false });
     state.sceneIdx = 0;
     setProjectPayload(data);
@@ -1723,7 +1063,7 @@
   }));
 
   const loadExample = guard(async () => {
-    stopMixer(true);
+    mixer.stop(true);
     const data = await api.post("/projects", { example: true });
     state.sceneIdx = 0;
     setProjectPayload(data);
@@ -1734,7 +1074,7 @@
 
   $("btn-duplicate-project").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const data = await api.post(`/project/duplicate?id=${encodeURIComponent(state.project.project_id)}`, {});
+    const data = await api.post(projectUrl("/project/duplicate"), {});
     $("project-menu").open = false;
     setProjectPayload(data);
     toast("Episode duplicated.");
@@ -1742,8 +1082,8 @@
 
   $("btn-delete-project").addEventListener("click", guard(async () => {
     if (!state.project || !confirm(`Delete "${state.project.title}"?`)) return;
-    stopMixer(true);
-    const res = await api.request("DELETE", `/project?id=${encodeURIComponent(state.project.project_id)}`);
+    mixer.stop(true);
+    const res = await api.request("DELETE", projectUrl("/project"));
     $("project-menu").open = false;
     state.projects = res.projects;
     if (state.projects.length) {
@@ -1770,7 +1110,8 @@
   }));
 
   $("btn-render-evict").addEventListener("click", guard(async () => {
-    const res = await api.post(`/vram/evict?id=${encodeURIComponent(state.project.project_id)}`, {});
+    if (!state.project) return;
+    const res = await api.post(projectUrl("/vram/evict"), {});
     state.vram = res.vram;
     state.step = "align";
     renderAll();
@@ -1786,6 +1127,7 @@
   $("btn-save-serving").addEventListener("click", guard(async () => {
     if (!state.project) return;
     state.project.serving = {
+      ...state.project.serving,
       backend: $("serving-backend").value,
       endpoint_url: $("serving-url").value.trim(),
       port: Number($("serving-port").value || 8098),
@@ -1805,13 +1147,16 @@
     await persistProject();
     toast(`Project language set to ${e.target.selectedOptions[0]?.textContent || state.project.language}.`);
   }));
-  $("edit-scene-language").addEventListener("change", guard(async (e) => {
+  const onSceneLanguageChange = guard(async (e) => {
     const sc = activeScene();
     if (!sc || !state.project) return;
     sc.language = e.target.value || "";
     await persistProject({ scenes: state.project.scenes });
     toast(`${sc.scene_id} language set to ${e.target.selectedOptions[0]?.textContent || "Inherit"}.`);
-  }));
+  });
+  $("edit-scene-language").addEventListener("change", onSceneLanguageChange);
+  $("retry-scene-language").addEventListener("change", onSceneLanguageChange);
+
   $("topic-or-draft").addEventListener("input", (e) => { if (state.project) state.project.topic_or_draft = e.target.value; });
   $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.title = e.target.value; });
   $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_a = e.target.value; });
@@ -1837,7 +1182,7 @@
   const addBlankScene = () => {
     if (!state.project) return;
     const idx = state.project.scenes.length;
-    const sid = `sc_${String(idx + 1).padStart(2, "0")}`;
+    const sid = nextUniqueId("sc", state.project.scenes.map((s) => s.scene_id));
     state.project.scenes.push({
       scene_id: sid,
       order: idx,
@@ -1872,8 +1217,7 @@
   $("btn-add-turn").addEventListener("click", () => {
     const sc = activeScene();
     if (!sc) return;
-    const nextSpk = sc.display_script.length % 2 === 0 ? "host_a" : "host_b";
-    sc.display_script.push({ speaker: nextSpk, text: "" });
+    sc.display_script.push({ speaker: sc.display_script.length % 2 === 0 ? "host_a" : "host_b", text: "" });
     renderStep1Script();
   });
 
@@ -1888,15 +1232,10 @@
     toast("Episode script saved.");
   }));
 
-  // Writer tabs: Built-in LLM vs Copy prompt & Parse
-  const setWriterTab = (mode) => {
-    $("tab-writer-built").setAttribute("aria-selected", String(mode === "built"));
-    $("tab-writer-paste").setAttribute("aria-selected", String(mode === "paste"));
-    $("panel-writer-built").hidden = mode !== "built";
-    $("panel-writer-paste").hidden = mode !== "paste";
-  };
-  $("tab-writer-built").addEventListener("click", () => setWriterTab("built"));
-  $("tab-writer-paste").addEventListener("click", () => setWriterTab("paste"));
+  bindTabs([
+    ["tab-writer-built", "panel-writer-built"],
+    ["tab-writer-paste", "panel-writer-paste"],
+  ]);
 
   $("writer-backend").addEventListener("change", (e) => {
     const isGemini = e.target.value === "Gemini";
@@ -1904,18 +1243,9 @@
     $("writer-openai-wrap").hidden = isGemini;
   });
 
-  const currentWriterPayload = () => ({
-    backend: $("writer-backend").value,
-    gemini_model: $("writer-gemini-model").value,
-    gemini_api_key: $("writer-backend").value === "Gemini" ? $("writer-api-key").value : "",
-    openai_model: $("writer-openai-model").value,
-    openai_api_key: $("writer-backend").value !== "Gemini" ? $("writer-api-key").value : "",
-    openai_base_url: $("writer-base-url").value,
-  });
-
   $("btn-copy-script-prompt").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/script/prompt?id=${encodeURIComponent(state.project.project_id)}`, {
+    const res = await api.post(projectUrl("/project/script/prompt"), {
       topic_or_draft: $("topic-or-draft").value,
       input_mode: state.project.input_mode,
       language: $("project-language")?.value || state.project.language || "auto",
@@ -1928,7 +1258,7 @@
 
   $("btn-parse-script-reply").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/script/parse?id=${encodeURIComponent(state.project.project_id)}`, {
+    const res = await api.post(projectUrl("/project/script/parse"), {
       reply: $("script-paste-reply").value,
       topic_or_draft: $("topic-or-draft").value,
       input_mode: state.project.input_mode,
@@ -1945,7 +1275,7 @@
     const btn = $("btn-generate-script");
     btn.disabled = true;
     try {
-      const res = await api.post(`/project/script/generate?id=${encodeURIComponent(state.project.project_id)}`, {
+      const res = await api.post(projectUrl("/project/script/generate"), {
         topic_or_draft: $("topic-or-draft").value,
         input_mode: state.project.input_mode,
         language: $("project-language")?.value || state.project.language || "auto",
@@ -2004,22 +1334,14 @@
     toast(res.status);
   }));
 
-  $("design-spk-name").addEventListener("input", (e) => {
-    if (state.project) state.project.speakers[state.hostSlot].name = e.target.value;
-  });
-  $("design-spk-desc").addEventListener("input", (e) => {
-    if (state.project) state.project.speakers[state.hostSlot].voice_description = e.target.value;
-  });
-  $("design-spk-text").addEventListener("input", (e) => {
-    if (state.project) state.project.speakers[state.hostSlot].preview_text = e.target.value;
-  });
-  $("design-spk-lang").addEventListener("change", (e) => {
-    if (state.project) state.project.speakers[state.hostSlot].voice_language = e.target.value;
-  });
+  $("design-spk-name").addEventListener("input", (e) => { if (state.project) state.project.speakers[state.hostSlot].name = e.target.value; });
+  $("design-spk-desc").addEventListener("input", (e) => { if (state.project) state.project.speakers[state.hostSlot].voice_description = e.target.value; });
+  $("design-spk-text").addEventListener("input", (e) => { if (state.project) state.project.speakers[state.hostSlot].preview_text = e.target.value; });
+  $("design-spk-lang").addEventListener("change", (e) => { if (state.project) state.project.speakers[state.hostSlot].voice_language = e.target.value; });
 
   $("btn-design-speaker").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/speakers/design?id=${encodeURIComponent(state.project.project_id)}`, {
+    const res = await api.post(projectUrl("/project/speakers/design"), {
       role: state.hostSlot,
       name: $("design-spk-name").value.trim() || state.project.speakers[state.hostSlot].name,
       engine: $("design-spk-engine").value,
@@ -2033,9 +1355,8 @@
 
   $("btn-design-both").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    // Save any in-progress edits to the active host's voice guidelines before batch synthesis.
     await persistProject({ speakers: state.project.speakers });
-    const res = await api.post(`/project/speakers/design?id=${encodeURIComponent(state.project.project_id)}`, {
+    const res = await api.post(projectUrl("/project/speakers/design"), {
       role: "both",
       only_missing: true,
       engine: $("design-spk-engine").value,
@@ -2061,25 +1382,13 @@
     toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} vLLM sessions).`);
   }));
 
-  $("retry-scene-language").addEventListener("change", guard(async (e) => {
-    const sc = activeScene();
-    if (!sc || !state.project) return;
-    sc.language = e.target.value || "";
-    await persistProject({ scenes: state.project.scenes });
-    toast(`${sc.scene_id} language set to ${e.target.selectedOptions[0]?.textContent || "Inherit"}.`);
-  }));
-
-  $("edit-scene-duration").addEventListener("input", (e) => {
+  const onDurationInput = (e) => {
     const sc = activeScene();
     const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
     if (sc) sc.target_duration_s = val;
-  });
-
-  $("retry-duration-s").addEventListener("input", (e) => {
-    const sc = activeScene();
-    const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
-    if (sc) sc.target_duration_s = val;
-  });
+  };
+  $("edit-scene-duration").addEventListener("input", onDurationInput);
+  $("retry-duration-s").addEventListener("input", onDurationInput);
 
   $("retry-cfg").addEventListener("input", (e) => {
     const val = Number(e.target.value);
@@ -2095,9 +1404,7 @@
   $("btn-render-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
     const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
-    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
-      parallel_scenes: par,
-    });
+    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par });
     startPollingRun(res.run.id);
     toast(par > 1 ? `Started ${par}× parallel vLLM-Omni batch render (${par * 2} duplex sessions).` : "Started sequential batch dual-stem Haru render.");
   }));
@@ -2105,7 +1412,7 @@
   $("btn-render-one").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
-    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
+    const res = await api.post(projectUrl("/project/render"), {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
       target_duration_s: Math.max(20, Math.min(300, Math.round(Number($("retry-duration-s").value || sc.target_duration_s || 60)))),
@@ -2127,57 +1434,46 @@
   });
 
   // Step 4 Align & SFX controls
-  const setSfxTab = (tab) => {
-    $("tab-sfx-cues").setAttribute("aria-selected", String(tab === "cues"));
-    $("tab-sfx-llm").setAttribute("aria-selected", String(tab === "llm"));
-    $("panel-sfx-cues").hidden = tab !== "cues";
-    $("panel-sfx-llm").hidden = tab !== "llm";
-  };
-  $("tab-sfx-cues").addEventListener("click", () => setSfxTab("cues"));
-  $("tab-sfx-llm").addEventListener("click", () => setSfxTab("llm"));
+  const activateSfxTab = bindTabs([
+    ["tab-sfx-cues", "panel-sfx-cues"],
+    ["tab-sfx-llm", "panel-sfx-llm"],
+  ]);
 
   $("btn-align-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/align?id=${encodeURIComponent(state.project.project_id)}`, {
-      engine: $("asr-engine").value,
-    });
+    const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value });
     startPollingRun(res.run.id);
     toast("Evicting Haru & aligning isolated Host A / Host B stems…");
   }));
 
   $("btn-propose-sfx").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/sfx/propose?id=${encodeURIComponent(state.project.project_id)}`, {
-      writer: currentWriterPayload(),
-    });
+    const res = await api.post(projectUrl("/project/sfx/propose"), { writer: currentWriterPayload() });
     setProjectPayload(res);
-    setSfxTab("cues");
+    activateSfxTab("tab-sfx-cues");
     toast(res.status);
   }));
 
   $("btn-copy-sfx-prompt").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/sfx/prompt?id=${encodeURIComponent(state.project.project_id)}`, {});
+    const res = await api.post(projectUrl("/project/sfx/prompt"), {});
     await copyText(res.prompt);
     toast("SFX planner prompt copied. Paste into any chat model and paste its JSON reply below.");
   }));
 
   $("btn-parse-sfx-reply").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/sfx/parse?id=${encodeURIComponent(state.project.project_id)}`, {
-      reply: $("sfx-paste-reply").value,
-    });
+    const res = await api.post(projectUrl("/project/sfx/parse"), { reply: $("sfx-paste-reply").value });
     $("sfx-paste-reply").value = "";
     setProjectPayload(res);
-    setSfxTab("cues");
+    activateSfxTab("tab-sfx-cues");
     toast(res.status);
   }));
 
   $("btn-add-sfx-cue").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
-    const nextNum = (sc.sfx_cues?.length || 0) + 1;
-    const cid = `sfx_${String(nextNum).padStart(2, "0")}`;
+    const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
     sc.sfx_cues.push({
       cue_id: cid,
       anchor_word_id: state.selectedWordId || (sc.words?.[0]?.id || ""),
@@ -2189,7 +1485,7 @@
       file: `scenes/${sc.scene_id}/${cid}.wav`,
     });
     state.selectedCueIdx = sc.sfx_cues.length - 1;
-    setSfxTab("cues");
+    activateSfxTab("tab-sfx-cues");
     await persistProject();
     toast(`Pinned ${cid} to ${state.selectedWordId || sc.scene_id}.`);
   }));
@@ -2207,7 +1503,7 @@
     cue.duration_s = Number($("cue-edit-dur").value || 1.5);
     cue.gain_db = Number($("cue-edit-gain").value || -10.0);
     await persistProject();
-    const res = await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+    const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
     setProjectPayload(res);
     toast("Updated cue and recomposited Track 3 stem.");
   }));
@@ -2218,44 +1514,44 @@
     sc.sfx_cues.splice(state.selectedCueIdx, 1);
     state.selectedCueIdx = Math.max(0, state.selectedCueIdx - 1);
     await persistProject();
-    await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+    await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
     renderStep4Align();
     toast("Deleted SFX cue.");
   }));
 
   $("btn-render-sfx-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/sfx/render?id=${encodeURIComponent(state.project.project_id)}`, {});
+    const res = await api.post(projectUrl("/project/sfx/render"), {});
     startPollingRun(res.run.id);
     toast("Synthesizing Track 3 SFX cues…");
   }));
 
   $("btn-composite-sfx").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, {});
+    const res = await api.post(projectUrl("/project/sfx/composite"), {});
     setProjectPayload(res);
     toast(res.status);
   }));
 
   // Step 5 Mix & Export controls
   $("btn-mix-play").addEventListener("click", guard(async () => {
-    if (mixer.playing) stopMixer(false);
-    else await startMixerAt(mixer.offsetSec);
+    if (mixer.playing) mixer.stop(false);
+    else await mixer.startAt(mixer.offsetSec);
   }));
 
   $("mix-scrub").addEventListener("input", (e) => {
     const frac = Number(e.target.value) / 1000;
     const targetSec = frac * (mixer.durationSec || (state.timeline?.total_seconds || 0));
-    if (mixer.playing) startMixerAt(targetSec);
-    else { mixer.offsetSec = targetSec; updateKaraokeAt(targetSec); }
+    if (mixer.playing) mixer.startAt(targetSec);
+    else { mixer.offsetSec = targetSec; mixer.updateKaraokeAt(targetSec); }
   });
 
   for (const k of ["a", "b", "sfx"]) {
-    $(`bus-vol-${k}`).addEventListener("input", (e) => { mixer.vol[k] = Number(e.target.value); applyBusRouting(); });
+    $(`bus-vol-${k}`).addEventListener("input", (e) => { mixer.vol[k] = Number(e.target.value); mixer.applyBusRouting(); });
     $(`bus-pan-${k}`).addEventListener("input", (e) => {
       mixer.pan[k] = Number(e.target.value);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
-      applyBusRouting();
+      mixer.applyBusRouting();
     });
   }
   document.querySelectorAll("[data-bus][data-ctl]").forEach((btn) => {
@@ -2263,7 +1559,7 @@
       const k = btn.dataset.bus;
       const ctl = btn.dataset.ctl;
       mixer[ctl][k] = !mixer[ctl][k];
-      applyBusRouting();
+      mixer.applyBusRouting();
     });
   });
 
@@ -2290,8 +1586,8 @@
 
   $("btn-build-mix").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    stopMixer(true);
-    const res = await api.post(`/project/mix?id=${encodeURIComponent(state.project.project_id)}`, {
+    mixer.stop(true);
+    const res = await api.post(projectUrl("/project/mix"), {
       export_sample_rate: state.project.export_sample_rate,
       speakers: {
         host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
@@ -2299,265 +1595,13 @@
       },
       sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
     });
-    mixer.loadedKey = "";
+    mixer.invalidateCache();
     setProjectPayload(res);
     toast(res.status);
   }));
 
-  // Live Studio Controls
-  $("live-scenario-select").addEventListener("change", (e) => {
-    const key = e.target.value;
-    if (key === "project") {
-      liveSim.selectedScenarioId = "project";
-      seedLiveFieldsFromProject(true);
-      renderLiveStudio();
-      return;
-    }
-    const sc = getLiveScenarioById(key);
-    if (!sc) return;
-    applyLiveScenarioToConsole(sc);
-    toast(`Loaded "${sc.name}" into Live Director Console.`);
-  });
-
-  $("btn-live-scn-toggle").addEventListener("click", () => {
-    liveSim.drawerOpen = !liveSim.drawerOpen;
-    $("live-scenario-drawer").hidden = !liveSim.drawerOpen;
-    $("btn-live-scn-toggle").setAttribute("aria-expanded", String(liveSim.drawerOpen));
-    if (liveSim.drawerOpen) renderLiveScenariosUI();
-  });
-
-  $("btn-live-scn-save").addEventListener("click", guard(async () => {
-    const dir = currentLiveDirectionPayload();
-    const cur = liveSim.selectedScenarioId !== "project" ? getLiveScenarioById(liveSim.selectedScenarioId) : null;
-    if (cur) {
-      const res = await api.request("PATCH", `/live/scenarios/${encodeURIComponent(cur.scenario_id)}`, {
-        ...dir,
-        name: cur.name,
-      });
-      liveSim.scenarios = res.scenarios || [];
-      renderLiveScenariosUI();
-      toast(res.status || `Saved changes to "${cur.name}".`);
-      return;
-    }
-    const name = prompt("Name for this Live Studio scenario:", dir.topic || "My Live Scenario");
-    if (!name || !name.trim()) return;
-    const res = await api.post("/live/scenarios", { name: name.trim(), ...dir });
-    liveSim.scenarios = res.scenarios || [];
-    if (res.scenario) liveSim.selectedScenarioId = res.scenario.scenario_id;
-    renderLiveScenariosUI();
-    toast(res.status || `Saved "${name.trim()}".`);
-  }));
-
-  $("btn-live-scn-save-as").addEventListener("click", guard(async () => {
-    const dir = currentLiveDirectionPayload();
-    const cur = getLiveScenarioById(liveSim.selectedScenarioId);
-    const suggested = cur ? `${cur.name} (Copy)` : (dir.topic || "New Live Scenario");
-    const name = prompt("Save current Live Director Console as:", suggested);
-    if (!name || !name.trim()) return;
-    const res = await api.post("/live/scenarios", { name: name.trim(), ...dir });
-    liveSim.scenarios = res.scenarios || [];
-    if (res.scenario) liveSim.selectedScenarioId = res.scenario.scenario_id;
-    renderLiveScenariosUI();
-    toast(res.status || `Saved "${name.trim()}".`);
-  }));
-
-  $("btn-live-scn-blank").addEventListener("click", guard(async () => {
-    const name = prompt("New blank live scenario name:", "Untitled Live Topic");
-    if (!name || !name.trim()) return;
-    const res = await api.post("/live/scenarios", {
-      name: name.trim(),
-      language: state.project?.language && state.project.language !== "auto" ? state.project.language : "",
-      topic: "",
-      background: "",
-      persona_a: "",
-      persona_b: "",
-      twist: "",
-      first_speaker: "host_a",
-    });
-    liveSim.scenarios = res.scenarios || [];
-    if (res.scenario) applyLiveScenarioToConsole(res.scenario);
-    toast(res.status || `Created "${name.trim()}".`);
-  }));
-
-  $("btn-live-scn-reset").addEventListener("click", guard(async () => {
-    const res = await api.post("/live/scenarios/reset", {});
-    liveSim.scenarios = res.scenarios || [];
-    renderLiveScenariosUI();
-    toast(res.status || "Restored built-in scenarios.");
-  }));
-
-  const setLiveLlmTab = (mode) => {
-    $("tab-live-llm-built").setAttribute("aria-selected", String(mode === "built"));
-    $("tab-live-llm-paste").setAttribute("aria-selected", String(mode === "paste"));
-    $("panel-live-llm-built").hidden = mode !== "built";
-    $("panel-live-llm-paste").hidden = mode !== "paste";
-  };
-  $("tab-live-llm-built").addEventListener("click", () => setLiveLlmTab("built"));
-  $("tab-live-llm-paste").addEventListener("click", () => setLiveLlmTab("paste"));
-
-  $("btn-live-llm-copy").addEventListener("click", guard(async () => {
-    const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
-    const res = await api.post(`/live/scenarios/prompt${pidParam}`, {
-      topic: $("live-llm-topic").value.trim(),
-      persona_hint: $("live-llm-personas").value.trim(),
-      background_hint: $("live-llm-bg").value.trim(),
-      language: $("live-llm-lang").value || "auto",
-    });
-    await copyText(res.prompt);
-    toast("Scenario generator prompt copied. Paste into any LLM, then paste its JSON reply below.");
-  }));
-
-  $("btn-live-llm-parse").addEventListener("click", guard(async () => {
-    const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
-    const res = await api.post(`/live/scenarios/parse${pidParam}`, {
-      reply: $("live-llm-paste-reply").value,
-      language: $("live-llm-lang").value || "auto",
-    });
-    $("live-llm-paste-reply").value = "";
-    liveSim.scenarios = res.scenarios || [];
-    if (res.scenario) applyLiveScenarioToConsole(res.scenario);
-    toast(res.status || "Parsed and loaded live scenario.");
-  }));
-
-  $("btn-live-llm-generate").addEventListener("click", guard(async () => {
-    const btn = $("btn-live-llm-generate");
-    btn.disabled = true;
-    try {
-      const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
-      const res = await api.post(`/live/scenarios/generate${pidParam}`, {
-        topic: $("live-llm-topic").value.trim(),
-        persona_hint: $("live-llm-personas").value.trim(),
-        background_hint: $("live-llm-bg").value.trim(),
-        language: $("live-llm-lang").value || "auto",
-        writer: currentWriterPayload(),
-      });
-      liveSim.scenarios = res.scenarios || [];
-      if (res.scenario) applyLiveScenarioToConsole(res.scenario);
-      toast(res.status || "Generated and loaded live scenario!");
-    } finally {
-      btn.disabled = false;
-    }
-  }));
-
-  document.querySelectorAll("#live-first-seg button").forEach((b) => {
-    b.addEventListener("click", () => {
-      liveSim.firstSpeaker = b.dataset.first;
-      renderLiveStudio();
-    });
-  });
-
-  $("live-cfg").addEventListener("input", (e) => {
-    $("live-cfg-val").textContent = Number(e.target.value).toFixed(2);
-  });
-
-  $("live-anti-loop").addEventListener("change", (e) => {
-    const on = Boolean(e.target.checked);
-    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
-      liveSim.ws.send(JSON.stringify({ type: "config", anti_loop: on }));
-      toast(on ? "Auto anti-loop enabled." : "Auto anti-loop paused.");
-    }
-  });
-
-  $("live-language").addEventListener("change", (e) => {
-    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
-      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
-      toast(`Live language switch queued → ${e.target.selectedOptions[0]?.textContent || e.target.value || "Auto"}!`);
-    }
-  });
-
-  document.querySelectorAll("#live-twist-chips button").forEach((b) => {
-    b.addEventListener("click", () => {
-      $("live-twist").value = b.dataset.twist || "";
-      if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
-        liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
-        toast("Live twist queued — hosts will react on the next beat!");
-      }
-    });
-  });
-
-  $("live-vol-a").addEventListener("input", (e) => {
-    liveSim.volA = Number(e.target.value);
-    sendLiveMixUpdate();
-  });
-  $("live-vol-b").addEventListener("input", (e) => {
-    liveSim.volB = Number(e.target.value);
-    sendLiveMixUpdate();
-  });
-  $("btn-live-mute-a").addEventListener("click", (e) => {
-    liveSim.muteA = !liveSim.muteA;
-    e.currentTarget.setAttribute("aria-pressed", String(liveSim.muteA));
-    sendLiveMixUpdate();
-  });
-  $("btn-live-mute-b").addEventListener("click", (e) => {
-    liveSim.muteB = !liveSim.muteB;
-    e.currentTarget.setAttribute("aria-pressed", String(liveSim.muteB));
-    sendLiveMixUpdate();
-  });
-
-  $("btn-live-start").addEventListener("click", guard(async () => {
-    if (!state.project || liveSim.active || liveSim.preparing) return;
-    const projectId = state.project.project_id;
-    const attempt = {};
-    liveSim.preparing = attempt;
-    updateLiveButtons();
-    showRunError("");
-    try {
-      const prep = await api.post(`/live/prepare?id=${encodeURIComponent(projectId)}`, {});
-      if (liveSim.preparing !== attempt) return;
-      if (!prep.ready) {
-        const runId = prep.run.id;
-        $("run-pill").hidden = false;
-        showRunProgress("Preparing Haru for Live Studio…");
-        while (liveSim.preparing === attempt) {
-          await new Promise((resolve) => setTimeout(resolve, 900));
-          if (liveSim.preparing !== attempt) return;
-          const { run } = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
-          if (liveSim.preparing !== attempt) return;
-          if (run.error) {
-            showRunError(run.error);
-            throw new Error(run.error);
-          }
-          if (!run.active) break;
-          $("run-status-text").textContent = run.status;
-          showRunProgress(run.status, run.log || "", "stage · live prepare");
-        }
-      }
-      if (liveSim.preparing === attempt) openLiveWebSocket();
-    } finally {
-      if (liveSim.preparing === attempt) {
-        liveSim.preparing = null;
-        $("run-pill").hidden = true;
-        showRunProgress("");
-        updateLiveButtons();
-      }
-    }
-  }));
-
-  $("btn-live-stop").addEventListener("click", () => {
-    stopLiveSession();
-    toast("Stopped Live Studio session.");
-  });
-
-  $("btn-live-pivot").addEventListener("click", () => {
-    if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) {
-      toast("Go Live first before applying a runtime pivot.", true);
-      return;
-    }
-    liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
-    toast("Live pivot queued — hosts will transition on the next pause!");
-  });
-
-  $("btn-live-save").addEventListener("click", guard(async () => {
-    if (!state.project || !liveSim.takeId) return;
-    const projectId = state.project.project_id;
-    const res = await api.post(`/live/save?id=${encodeURIComponent(projectId)}`, {
-      session_id: liveSim.takeId,
-      title: $("live-topic").value.trim(),
-    });
-    if (state.project?.project_id !== projectId) return;
-    setProjectPayload(res);
-    toast(res.status || "Saved live recording as a chapter.");
-  }));
+  // Live Studio event bindings (delegated to live.js)
+  liveSim.bindEvents();
 
   // --- Boot ---
   $("btn-dismiss-error").addEventListener("click", () => showRunError(""));

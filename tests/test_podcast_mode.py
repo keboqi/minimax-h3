@@ -740,18 +740,20 @@ class PodcastFastApiTests(unittest.TestCase):
     def test_podcast_frontend_assets_and_browser_copy_prompt_and_gemini_models(self) -> None:
         import re
 
-        # Verify common.js and app.js load cleanly, export/import H3PageCommon, and match every DOM ID.
+        # Verify common.js and podcast JS modules load cleanly, export/import H3PageCommon, and match every DOM ID.
         common_resp = self.client.get("/page-common/common.js")
         self.assertEqual(common_resp.status_code, 200)
         self.assertIn("H3PageCommon", common_resp.text)
-        app_js = self.client.get("/podcast/app.js")
-        self.assertEqual(app_js.status_code, 200)
-        self.assertIn("window.H3PageCommon", app_js.text)
-        self.assertNotIn("window.H3Common", app_js.text)
         html_text = self.client.get("/podcast/").text
         html_ids = set(re.findall(r'id="([^"]+)"', html_text))
-        js_ids = set(re.findall(r'\$\("([^"]+)"\)', app_js.text))
-        self.assertEqual(sorted(js_ids - html_ids), [], "app.js references missing HTML element IDs")
+        for asset in ("app.js", "mixer.js", "live.js"):
+            js_resp = self.client.get(f"/podcast/{asset}")
+            self.assertEqual(js_resp.status_code, 200, f"Missing asset {asset}")
+            if asset == "app.js":
+                self.assertIn("window.H3PageCommon", js_resp.text)
+                self.assertNotIn("window.H3Common", js_resp.text)
+            js_ids = set(re.findall(r'\$\("([^"]+)"\)', js_resp.text))
+            self.assertEqual(sorted(js_ids - html_ids), [], f"{asset} references missing HTML element IDs")
 
         try:
             from playwright.sync_api import sync_playwright
@@ -870,6 +872,19 @@ class PodcastFastApiTests(unittest.TestCase):
                 page.select_option("#render-parallel-select", "4")
                 page.wait_for_function("(document.getElementById('render-chain-strip').textContent || '').includes('4× parallel')")
                 self.assertIn("4× parallel", page.text_content("#render-chain-strip") or "")
+                # Saving serving config in the Haru Server popover must preserve parallel_scenes=4.
+                page.click("#serving-menu summary")
+                with page.expect_response(lambda r: r.request.method == "PATCH"):
+                    page.click("#btn-save-serving")
+                self.assertEqual(page.input_value("#render-parallel-select"), "4")
+                # Deleting an earlier chapter then adding a blank chapter must allocate a unique sc_XX ID.
+                page.click(".step[data-step='script']")
+                page.click("#btn-add-scene")
+                page.click("#scene-list .scene-item:first-child")
+                page.click("#btn-delete-scene")
+                page.click("#btn-add-scene")
+                scene_labels = page.eval_on_selector_all("#scene-list .scene-item strong", "els => els.map(e => e.textContent.split(' · ')[0])")
+                self.assertEqual(len(scene_labels), len(set(scene_labels)), f"Duplicate scene IDs after delete+add: {scene_labels}")
                 page.click(".step[data-step='live']")
                 self.assertIn("MP3", page.text_content("#live-stream-meta") or "")
                 page.select_option("#live-scenario-select", "ai_coders")
@@ -1522,6 +1537,88 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertFalse(loop_updates[2]["extra_body"]["speak_first"])
         self.assertTrue(loop_updates[3]["extra_body"]["speak_first"])
         self.assertIn("Do NOT repeat", loop_updates[2]["instructions"])
+
+    def test_refactor_reliability_regressions(self) -> None:
+        # 1) Planner rejects truncated unclosed JSON instead of silently repairing partial output.
+        with self.assertRaises(H3Error):
+            planner.parse_script_reply('{"title": "Halfway", "scenes": [{"scene_id": "sc_01"')
+
+        # 2) Remote evict_haru_server respects sleep_mode="off".
+        remote_off = haru_serving.HaruServerConfig(
+            backend="haru_vllm",
+            endpoint_url="http://127.0.0.1:8098",
+            sleep_mode="off",
+        )
+        with mock.patch("h3_app.podcast.haru_serving.requests.post") as mock_post:
+            self.assertFalse(haru_serving.evict_haru_server(config=remote_off))
+            mock_post.assert_not_called()
+
+        # 3) LiveScenarioStore backs up corrupt JSON before reseeding, and raises without overwriting on OSError.
+        scn_store = live.LiveScenarioStore(self.root / "scn_safety")
+        scn_store.create({"name": "Custom Topic", "topic": "Keep me"})
+        scn_store.file_path.write_text("{broken json", encoding="utf-8")
+        reseeded = scn_store.list_scenarios()
+        self.assertTrue(any(s["scenario_id"] == "ai_coders" for s in reseeded))
+        backup = scn_store.file_path.with_suffix(".json.corrupt")
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_text(encoding="utf-8"), "{broken json")
+
+        valid_before = scn_store.file_path.read_text(encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=OSError("locked")):
+            with self.assertRaises(H3Error):
+                scn_store.list_scenarios()
+        self.assertEqual(scn_store.file_path.read_text(encoding="utf-8"), valid_before)
+
+        # 4) Interrupt route invokes services.interrupt with (session, family=..., job_id=...) via interrupt_active_run.
+        interrupt_calls: list[tuple] = []
+
+        def fake_interrupt(session, *, family="", job_id=None):
+            interrupt_calls.append((session, family, job_id))
+            return "Interrupted."
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(
+                runtime=lambda: self.runtime,
+                free_gpu=lambda: None,
+                interrupt=fake_interrupt,
+            ),
+        )
+        client = TestClient(app)
+        created = client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+
+        import threading
+        import time
+
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_render(*_args, **_kwargs):
+            entered.set()
+            gate.wait(timeout=3.0)
+            return []
+
+        with mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scenes_batch", side_effect=slow_render):
+            started = client.post(f"/podcast/api/project/render?id={pid}", json={})
+            self.assertEqual(started.status_code, 200)
+            run_id = started.json()["run"]["id"]
+            self.assertTrue(entered.wait(timeout=3.0))
+            resp = client.post(f"/podcast/api/runs/{run_id}/interrupt")
+            self.assertEqual(resp.status_code, 204)
+            gate.set()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if not client.get(f"/podcast/api/runs/{run_id}").json()["run"]["active"]:
+                    break
+                time.sleep(0.03)
+        self.assertEqual(len(interrupt_calls), 1)
+        sess_arg, fam_arg, job_id_arg = interrupt_calls[0]
+        self.assertTrue(hasattr(sess_arg, "headers"))
+        self.assertEqual(fam_arg, "podcast_render")
+        self.assertTrue(job_id_arg)
 
 
 if __name__ == "__main__":

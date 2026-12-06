@@ -5,17 +5,13 @@ from __future__ import annotations
 import base64
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from difflib import SequenceMatcher
-import json
-import math
 from pathlib import Path
 import queue
 import random
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -28,6 +24,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
 from . import haru_serving
+from .live_scenarios import DEFAULT_LIVE_SCENARIOS, LiveScenarioStore, normalize_live_scenario
 from .schema import (
     ANCHOR_SECONDS,
     DEFAULT_GUIDANCE_SCALE,
@@ -38,15 +35,20 @@ from .schema import (
     PREV_TAIL_SECONDS,
     PodcastStore,
     SAMPLE_RATE_NATIVE,
+    clamp,
+    next_scene_id,
     normalize_language_code,
     normalize_scene,
     resolve_project_file,
 )
 from .speakers import (
+    chain_reference_samples,
     compile_render_card,
     detect_language_code,
+    equal_power_gains,
     resolve_preset_audio,
     resolve_project_language,
+    rms,
 )
 
 LIVE_CROSSFADE_MS = 30
@@ -182,17 +184,23 @@ def detect_repetition_loop(utterances: Sequence[tuple[str, str]]) -> str | None:
     return None
 
 
+_LANGUAGE_SWITCH_CUES: dict[str, str] = {
+    "en": "Starting right now, switch completely to natural English to continue the conversation. Do not speak the previous language.",
+    "zh": "从现在开始，请立刻完全切换为自然流畅的中文继续刚才的对话，不要再使用之前的语言。",
+    "ja": "今すぐ自然な日本語に完全に切り替えて、先ほどの会話を続けてください。前の言語は使わないでください。",
+    "ko": "지금부터 자연스러운 한국어로 완전히 전환해서 방금 대화를 이어가세요. 이전 언어는 사용하지 마세요.",
+    "es": "A partir de este momento, cambia completamente al español natural para continuar la conversación.",
+    "fr": "À partir de maintenant, passez entièrement au français naturel pour poursuivre la conversation.",
+    "de": "Wechsle ab sofort vollständig in natürliches Deutsch, um das Gespräch fortzusetzen.",
+    "pt": "A partir de agora, mude completamente para o português natural para continuar a conversa.",
+    "ru": "Прямо сейчас полностью перейдите на естественный русский язык, чтобы продолжить разговор.",
+}
+
+
 def _float_to_pcm16_b64(frame: np.ndarray) -> str:
     clipped = np.clip(np.asarray(frame, dtype=np.float32).reshape(-1), -1.0, 1.0)
     raw = (clipped * 32767.0).astype("<i2").tobytes()
     return base64.b64encode(raw).decode("ascii")
-
-
-def _equal_power_pan(pan: float) -> tuple[float, float]:
-    """Return `(left_gain, right_gain)` for a pan position in `[-1.0, 1.0]`."""
-    clamped = max(-1.0, min(1.0, float(pan)))
-    theta = (clamped + 1.0) * (math.pi / 4.0)
-    return math.cos(theta), math.sin(theta)
 
 
 class LiveMp3Encoder:
@@ -330,29 +338,15 @@ def _build_live_ref_b64(
     anchor_seconds: float = ANCHOR_SECONDS,
     tail_seconds: float = PREV_TAIL_SECONDS,
 ) -> str:
-    """Build `[<=20 s Shared Preset Anchor] + [<=3.5 s live voiced tail]` as base64 PCM16 WAV for seamless hot-pivots."""
-    raw_anchor, sr = pcm.decode_wav(preset_wav.read_bytes(), keep_channels=False)
-    if sr != SAMPLE_RATE_NATIVE:
-        raw_anchor = pcm.resample_audio(raw_anchor, sr, SAMPLE_RATE_NATIVE)
-    anchor = np.asarray(raw_anchor, dtype=np.float32).reshape(-1)
-    max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
-    if len(anchor) > max_anchor:
-        anchor = anchor[:max_anchor]
-
-    parts = [anchor]
-    if tail_frames:
-        recent = np.concatenate(tail_frames)
-        # Only splice recent audio if it carries clear speech so silence never degrades voice conditioning.
-        if len(recent) >= SAMPLE_RATE_NATIVE and float(np.sqrt(np.mean(recent ** 2))) >= haru_serving.PAD_RMS_THRESHOLD:
-            tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
-            tail = recent[-tail_len:] if len(recent) > tail_len else recent
-            gap = np.zeros(int(0.02 * SAMPLE_RATE_NATIVE), dtype=np.float32)
-            parts.extend([gap, tail])
-
-    chained = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    with tempfile.TemporaryDirectory(prefix="podcast-live-ref-") as tmp:
-        out_wav = pcm.write_wav(chained, SAMPLE_RATE_NATIVE, Path(tmp) / "ref.wav")
-        return base64.b64encode(out_wav.read_bytes()).decode("ascii")
+    """Build `[<=20 s Shared Preset Anchor] + [<=3.5 s live voiced tail]` as in-memory base64 PCM16 WAV."""
+    recent = np.concatenate(tail_frames) if tail_frames else None
+    chained = chain_reference_samples(
+        preset_wav,
+        recent,
+        anchor_seconds=anchor_seconds,
+        tail_seconds=tail_seconds,
+    )
+    return base64.b64encode(pcm.encode_wav(chained, SAMPLE_RATE_NATIVE)).decode("ascii")
 
 
 @dataclass
@@ -467,8 +461,7 @@ class LiveSimulatorRunner:
             direction=initial,
         )
         self._lock = threading.Lock()
-        self._ws_a = None
-        self._ws_b = None
+        self._pair: haru_serving.HaruDuplexPair | None = None
 
     def update_mix(
         self,
@@ -492,8 +485,8 @@ class LiveSimulatorRunner:
         with self._mix_lock:
             ga = 0.0 if self.mute_a else self.vol_a
             gb = 0.0 if self.mute_b else self.vol_b
-        la, ra = _equal_power_pan(self.pan_a)
-        lb, rb = _equal_power_pan(self.pan_b)
+        la, ra = equal_power_gains(self.pan_a)
+        lb, rb = equal_power_gains(self.pan_b)
         n = max(len(out_a), len(out_b))
         a = out_a if len(out_a) == n else np.pad(out_a, (0, n - len(out_a)))
         b = out_b if len(out_b) == n else np.pad(out_b, (0, n - len(out_b)))
@@ -578,18 +571,7 @@ class LiveSimulatorRunner:
 
     @staticmethod
     def _language_switch_cue(lang: str) -> str:
-        cues = {
-            "en": "Starting right now, switch completely to natural English to continue the conversation. Do not speak the previous language.",
-            "zh": "从现在开始，请立刻完全切换为自然流畅的中文继续刚才的对话，不要再使用之前的语言。",
-            "ja": "今すぐ自然な日本語に完全に切り替えて、先ほどの会話を続けてください。前の言語は使わないでください。",
-            "ko": "지금부터 자연스러운 한국어로 완전히 전환해서 방금 대화를 이어가세요. 이전 언어는 사용하지 마세요.",
-            "es": "A partir de este momento, cambia completamente al español natural para continuar la conversación.",
-            "fr": "À partir de maintenant, passez entièrement au français naturel pour poursuivre la conversation.",
-            "de": "Wechsle ab sofort vollständig in natürliches Deutsch, um das Gespräch fortzusetzen.",
-            "pt": "A partir de agora, mude completamente para o português natural para continuar a conversa.",
-            "ru": "Прямо сейчас полностью перейдите на естественный русский язык, чтобы продолжить разговор.",
-        }
-        return cues.get(lang, cues["en"])
+        return _LANGUAGE_SWITCH_CUES.get(lang, _LANGUAGE_SWITCH_CUES["en"])
 
     def _next_anti_loop_nudge(self, lang: str) -> str:
         pool = _LIVE_ANTI_LOOP_NUDGES.get(lang) or _LIVE_ANTI_LOOP_NUDGES["en"]
@@ -662,18 +644,9 @@ class LiveSimulatorRunner:
         return card_a, card_b, lang
 
     def _close_pair(self) -> None:
-        for sock in (self._ws_a, self._ws_b):
-            if sock is not None:
-                try:
-                    sock.send(json.dumps({"type": "session.close"}))
-                except Exception:
-                    pass
-                try:
-                    sock.close()
-                except Exception:
-                    pass
-        self._ws_a = None
-        self._ws_b = None
+        if self._pair is not None:
+            self._pair.close()
+            self._pair = None
 
     def _open_pair(
         self,
@@ -700,51 +673,27 @@ class LiveSimulatorRunner:
         ref_b_b64 = _build_live_ref_b64(self.preset_b_path, list(self.ring_b) if use_tail else [])
 
         self._close_pair()
-        ws_a = haru_serving._open_duplex_ws(self.config, timeout=90.0)
-        try:
-            ws_b = haru_serving._open_duplex_ws(self.config, timeout=90.0)
-        except Exception:
-            ws_a.close()
-            raise
-        self._ws_a, self._ws_b = ws_a, ws_b
-
-        speak_first_a = direction.first_speaker == "host_a"
-        speak_first_b = not speak_first_a
         live_temp = LIVE_ANTI_LOOP_TEMPERATURE if anti_loop_nudge else LIVE_TEMPERATURE
         seed_a = random.randint(1, 2_147_483_000)
         seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
-        ws_a.send(json.dumps(haru_serving._vllm_session_update_payload(
-            card_a,
-            ref_a_b64,
+        pair, tick0 = haru_serving.HaruDuplexPair.open(
+            self.config,
+            card_a=card_a,
+            card_b=card_b,
+            ref_a_b64=ref_a_b64,
+            ref_b_b64=ref_b_b64,
             guidance_scale=direction.guidance_scale,
-            speak_first=speak_first_a,
+            speak_first_a=(direction.first_speaker == "host_a"),
             temperature=live_temp,
             top_k=LIVE_TOP_K,
             top_p=LIVE_TOP_P,
-            seed=seed_a,
-        )))
-        ws_b.send(json.dumps(haru_serving._vllm_session_update_payload(
-            card_b,
-            ref_b_b64,
-            guidance_scale=direction.guidance_scale,
-            speak_first=speak_first_b,
-            temperature=live_temp,
-            top_k=LIVE_TOP_K,
-            top_p=LIVE_TOP_P,
-            seed=seed_b,
-        )))
-        haru_serving._ws_read_until(ws_a, {"session.created", "session.updated"}, label="live_host_a")
-        haru_serving._ws_read_until(ws_b, {"session.created", "session.updated"}, label="live_host_b")
-
-        audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
-        silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
-        ws_a.send(haru_serving._vllm_append_payload(silence))
-        ws_b.send(haru_serving._vllm_append_payload(silence))
-        msg_a0, txt_a0 = haru_serving._ws_read_audio_tick(ws_a, audio_types, label="live_a frame 0")
-        msg_b0, txt_b0 = haru_serving._ws_read_audio_tick(ws_b, audio_types, label="live_b frame 0")
-        out_a = haru_serving._pcm16_b64_to_float(str(msg_a0.get("delta") or msg_a0.get("audio") or ""))
-        out_b = haru_serving._pcm16_b64_to_float(str(msg_b0.get("delta") or msg_b0.get("audio") or ""))
-        return out_a, out_b, txt_a0, txt_b0
+            seed_a=seed_a,
+            seed_b=seed_b,
+            timeout=90.0,
+            label_prefix="live",
+        )
+        self._pair = pair
+        return tick0.frame_a, tick0.frame_b, tick0.text_a, tick0.text_b
 
     @staticmethod
     def _apply_crossfade(prev_frame: np.ndarray | None, next_frame: np.ndarray) -> np.ndarray:
@@ -758,6 +707,21 @@ class LiveSimulatorRunner:
         out[:n] = prev_frame[-n:] * (1.0 - fade) + next_frame[:n] * fade
         return out
 
+    def _ingest_utterance_deltas(self, txt_a: str, txt_b: str, rms_a: float, rms_b: float) -> bool:
+        """Append incoming transcript deltas and flush completed utterances on pauses or length thresholds."""
+        flushed = False
+        for attr, txt, level in (("_buf_a", txt_a, rms_a), ("_buf_b", txt_b, rms_b)):
+            if txt:
+                updated = getattr(self, attr) + txt
+                setattr(self, attr, updated)
+                if len(updated) >= 160:
+                    self._flush_utterances()
+                    flushed = True
+            elif level < haru_serving.PAD_RMS_THRESHOLD and getattr(self, attr).strip():
+                self._flush_utterances()
+                flushed = True
+        return flushed
+
     def run(
         self,
         *,
@@ -768,7 +732,6 @@ class LiveSimulatorRunner:
         anti_loop_cooldown_ticks: int = LIVE_ANTI_LOOP_COOLDOWN_TICKS,
     ) -> LiveTakeRecord:
         """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
-        audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
         cap_ticks = int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
         if max_ticks is not None:
             cap_ticks = min(cap_ticks, max_ticks)
@@ -790,7 +753,21 @@ class LiveSimulatorRunner:
                 encoder = None
                 actual_format = "pcm16"
 
-        def _emit_frame(tick_idx: int, elapsed: float, fa: np.ndarray, fb: np.ndarray, ta: str, tb: str, ra: float, rb: float) -> None:
+        def _record_and_emit(tick_idx: int, fa: np.ndarray, fb: np.ndarray, ta: str, tb: str) -> tuple[float, float, float]:
+            ra = rms(fa)
+            rb = rms(fb)
+            elapsed = round((tick_idx + 1) * LIVE_FRAME_PERIOD_S, 2)
+            self.ring_a.append(fa)
+            self.ring_b.append(fb)
+            self.record.frames_a.append(fa)
+            self.record.frames_b.append(fb)
+            if ta or tb:
+                self.record.transcript_log.append({
+                    "tick": tick_idx,
+                    "elapsed_s": elapsed,
+                    "text_a": ta,
+                    "text_b": tb,
+                })
             ev: dict[str, Any] = {
                 "type": "frame",
                 "tick": tick_idx,
@@ -807,6 +784,7 @@ class LiveSimulatorRunner:
                 ev["audio_a"] = _float_to_pcm16_b64(fa)
                 ev["audio_b"] = _float_to_pcm16_b64(fb)
             self.on_event(ev)
+            return elapsed, ra, rb
 
         try:
             self.on_event({"type": "status", "status": "Connecting live dual Haru sessions…"})
@@ -835,23 +813,22 @@ class LiveSimulatorRunner:
             consecutive_ctx_rollovers = 0
             next_wall = time.monotonic()
 
-            def _swap_session(
+            def _do_swap(
                 cand_dir: LiveDirection,
                 *,
-                cur_tick: int,
                 cur_elapsed: float,
                 is_auto_rollover: bool = False,
                 anti_loop_nudge: str = "",
                 avoid_phrase: str = "",
-            ) -> tuple[np.ndarray, np.ndarray]:
+            ) -> None:
+                nonlocal last_a, last_b, tick, session_ticks, last_swap_tick, next_wall
                 if not is_auto_rollover and not anti_loop_nudge:
                     with self._lock:
                         self.direction = cand_dir
-                    next_lang = self._resolve_direction_language(cand_dir)
                     self.on_event({
                         "type": "pivoting",
                         "elapsed_s": cur_elapsed,
-                        "language": next_lang,
+                        "language": self._resolve_direction_language(cand_dir),
                         "topic": cand_dir.topic,
                         "twist": cand_dir.twist,
                     })
@@ -874,7 +851,7 @@ class LiveSimulatorRunner:
                     )
                     self.on_event({
                         "type": "anti_loop",
-                        "tick": cur_tick,
+                        "tick": tick,
                         "elapsed_s": cur_elapsed,
                         "language": self._active_lang,
                         "nudge": anti_loop_nudge,
@@ -882,18 +859,18 @@ class LiveSimulatorRunner:
                     })
                 elif is_auto_rollover:
                     print(
-                        f"[podcast:live] Rolled over live KV sessions seamlessly at {cur_elapsed:.1f}s (tick {cur_tick})",
+                        f"[podcast:live] Rolled over live KV sessions seamlessly at {cur_elapsed:.1f}s (tick {tick})",
                         flush=True,
                     )
                     self.on_event({
                         "type": "rollover",
-                        "tick": cur_tick,
+                        "tick": tick,
                         "elapsed_s": cur_elapsed,
                         "language": self._active_lang,
                     })
                 else:
                     pivot_meta = {
-                        "tick": cur_tick,
+                        "tick": tick,
                         "elapsed_s": cur_elapsed,
                         "language": self._active_lang,
                         "topic": cand_dir.topic,
@@ -904,39 +881,19 @@ class LiveSimulatorRunner:
                     self.record.pivots.append(pivot_meta)
                     self.on_event({"type": "pivoted", **pivot_meta})
 
-                self.ring_a.append(new_a)
-                self.ring_b.append(new_b)
-                self.record.frames_a.append(new_a)
-                self.record.frames_b.append(new_b)
-                if p_txt_a or p_txt_b:
-                    self.record.transcript_log.append({
-                        "tick": cur_tick,
-                        "elapsed_s": round((cur_tick + 1) * LIVE_FRAME_PERIOD_S, 2),
-                        "text_a": p_txt_a,
-                        "text_b": p_txt_b,
-                    })
-                _emit_frame(
-                    cur_tick,
-                    round((cur_tick + 1) * LIVE_FRAME_PERIOD_S, 2),
-                    new_a,
-                    new_b,
-                    p_txt_a,
-                    p_txt_b,
-                    float(np.sqrt(np.mean(new_a ** 2))),
-                    float(np.sqrt(np.mean(new_b ** 2))),
-                )
-                return new_a, new_b
+                _record_and_emit(tick, new_a, new_b, p_txt_a, p_txt_b)
+                last_a, last_b = new_a, new_b
+                tick += 1
+                session_ticks = 1
+                last_swap_tick = tick
+                next_wall = time.monotonic()
 
             while not self.stop_event.is_set() and tick < cap_ticks:
                 if tick > 0:
-                    assert self._ws_a is not None and self._ws_b is not None
+                    assert self._pair is not None
                     try:
-                        self._ws_a.send(haru_serving._vllm_append_payload(last_b))
-                        self._ws_b.send(haru_serving._vllm_append_payload(last_a))
-                        msg_a, txt_a = haru_serving._ws_read_audio_tick(self._ws_a, audio_types, label=f"live_a {tick}")
-                        msg_b, txt_b = haru_serving._ws_read_audio_tick(self._ws_b, audio_types, label=f"live_b {tick}")
-                        out_a = haru_serving._pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
-                        out_b = haru_serving._pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+                        step = self._pair.step(last_b, last_a, tick_label=str(tick))
+                        out_a, out_b, txt_a, txt_b = step.frame_a, step.frame_b, step.text_a, step.text_b
                         consecutive_ctx_rollovers = 0
                     except H3Error as exc:
                         err_low = str(exc).lower()
@@ -944,54 +901,18 @@ class LiveSimulatorRunner:
                             consecutive_ctx_rollovers += 1
                             with self._lock:
                                 cur_dir = self.direction
-                            last_a, last_b = _swap_session(
+                            _do_swap(
                                 cur_dir,
-                                cur_tick=tick,
                                 cur_elapsed=round(tick * LIVE_FRAME_PERIOD_S, 2),
                                 is_auto_rollover=True,
                             )
-                            tick += 1
-                            session_ticks = 1
-                            next_wall = time.monotonic()
                             continue
                         raise
                 else:
                     out_a, out_b = last_a, last_b
 
-                rms_a = float(np.sqrt(np.mean(out_a ** 2)))
-                rms_b = float(np.sqrt(np.mean(out_b ** 2)))
-                flushed_utterance = False
-                if txt_a:
-                    self._buf_a += txt_a
-                    if len(self._buf_a) >= 160:
-                        self._flush_utterances()
-                        flushed_utterance = True
-                elif rms_a < haru_serving.PAD_RMS_THRESHOLD and self._buf_a.strip():
-                    self._flush_utterances()
-                    flushed_utterance = True
-                if txt_b:
-                    self._buf_b += txt_b
-                    if len(self._buf_b) >= 160:
-                        self._flush_utterances()
-                        flushed_utterance = True
-                elif rms_b < haru_serving.PAD_RMS_THRESHOLD and self._buf_b.strip():
-                    self._flush_utterances()
-                    flushed_utterance = True
-
-                self.ring_a.append(out_a)
-                self.ring_b.append(out_b)
-                self.record.frames_a.append(out_a)
-                self.record.frames_b.append(out_b)
-                elapsed_s = round((tick + 1) * LIVE_FRAME_PERIOD_S, 2)
-                if txt_a or txt_b:
-                    self.record.transcript_log.append({
-                        "tick": tick,
-                        "elapsed_s": elapsed_s,
-                        "text_a": txt_a,
-                        "text_b": txt_b,
-                    })
-
-                _emit_frame(tick, elapsed_s, out_a, out_b, txt_a, txt_b, rms_a, rms_b)
+                elapsed_s, rms_a, rms_b = _record_and_emit(tick, out_a, out_b, txt_a, txt_b)
+                flushed_utterance = self._ingest_utterance_deltas(txt_a, txt_b, rms_a, rms_b)
 
                 last_a, last_b = out_a, out_b
                 tick += 1
@@ -1029,21 +950,11 @@ class LiveSimulatorRunner:
 
                 if pending_pivot is not None:
                     cand_dir, imm, requested_at = pending_pivot
-                    waited_ticks = tick - requested_at
                     # Pivot on the next brief natural pause, or after at most ~1.3 s (10 ticks), or immediately.
-                    if imm or both_quiet or waited_ticks >= 10:
+                    if imm or both_quiet or (tick - requested_at) >= 10:
                         pending_pivot = None
                         pending_anti_loop = None
-                        last_a, last_b = _swap_session(
-                            cand_dir,
-                            cur_tick=tick,
-                            cur_elapsed=elapsed_s,
-                            is_auto_rollover=False,
-                        )
-                        tick += 1
-                        session_ticks = 1
-                        last_swap_tick = tick
-                        next_wall = time.monotonic()
+                        _do_swap(cand_dir, cur_elapsed=elapsed_s, is_auto_rollover=False)
                         continue
                 elif pending_anti_loop is not None and tick < cap_ticks:
                     loop_sample, detected_at = pending_anti_loop
@@ -1064,33 +975,14 @@ class LiveSimulatorRunner:
                             guidance_scale=cur_dir.guidance_scale,
                         )
                         nudge = self._next_anti_loop_nudge(self._resolve_direction_language(nudged_dir))
-                        last_a, last_b = _swap_session(
-                            nudged_dir,
-                            cur_tick=tick,
-                            cur_elapsed=elapsed_s,
-                            anti_loop_nudge=nudge,
-                            avoid_phrase=loop_sample,
-                        )
-                        tick += 1
-                        session_ticks = 1
-                        last_swap_tick = tick
-                        next_wall = time.monotonic()
+                        _do_swap(nudged_dir, cur_elapsed=elapsed_s, anti_loop_nudge=nudge, avoid_phrase=loop_sample)
                         continue
                 elif tick < cap_ticks and (
                     session_ticks >= hard_rollover or (session_ticks >= soft_rollover and both_quiet)
                 ):
                     with self._lock:
                         cur_dir = self.direction
-                    last_a, last_b = _swap_session(
-                        cur_dir,
-                        cur_tick=tick,
-                        cur_elapsed=elapsed_s,
-                        is_auto_rollover=True,
-                    )
-                    tick += 1
-                    session_ticks = 1
-                    last_swap_tick = tick
-                    next_wall = time.monotonic()
+                    _do_swap(cur_dir, cur_elapsed=elapsed_s, is_auto_rollover=True)
                     continue
 
                 if pace_realtime:
@@ -1129,17 +1021,15 @@ def save_live_take_to_project(
 
     def mutate(proj: dict[str, Any]) -> None:
         nonlocal added_scene_id
-        existing_ids = {sc["scene_id"] for sc in proj.get("scenes") or []}
-        idx = len(proj.get("scenes") or []) + 1
-        while f"sc_{idx:02d}" in existing_ids:
-            idx += 1
-        sid = f"sc_{idx:02d}"
+        scenes = proj.get("scenes") or []
+        existing_ids = {sc["scene_id"] for sc in scenes}
+        sid = next_scene_id(existing_ids, start=len(scenes) + 1)
         added_scene_id = sid
 
-        title = " ".join(str(chapter_title or record.direction.topic or f"Live Session {idx}").split())[:120]
+        title = " ".join(str(chapter_title or record.direction.topic or f"Live Session {len(scenes) + 1}").split())[:120]
         sit_parts = [p for p in (record.direction.topic, record.direction.background, record.direction.twist) if p]
         situation = "\n".join(sit_parts) or "Live improvised podcast conversation."
-        dur_s = max(20, min(300, int(round(len(stem_a) / float(SAMPLE_RATE_NATIVE)))))
+        dur_s = int(round(clamp(len(stem_a) / float(SAMPLE_RATE_NATIVE), 20.0, 300.0)))
 
         # Build concise outline summary from live transcript deltas if available.
         a_text = "".join(item.get("text_a") or "" for item in record.transcript_log).strip()
@@ -1153,7 +1043,7 @@ def save_live_take_to_project(
         scene = normalize_scene(
             {
                 "scene_id": sid,
-                "order": len(proj.get("scenes") or []),
+                "order": len(scenes),
                 "title": title,
                 "language": record.direction.language,
                 "target_duration_s": dur_s,
@@ -1166,7 +1056,7 @@ def save_live_take_to_project(
                     "situation_b": situation,
                 },
             },
-            len(proj.get("scenes") or []),
+            len(scenes),
         )
         pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, scene["stems"]["host_a_wav"]))
         pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, scene["stems"]["host_b_wav"]))
@@ -1180,247 +1070,27 @@ def save_live_take_to_project(
     }
 
 
-# ---------------------------------------------------------------------------
-# Persistent Live Studio Scenario Preset Store (CRUD + Built-In Defaults)
-# ---------------------------------------------------------------------------
-
-_SCENARIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_SCENARIO_LOCKS: dict[Path, threading.RLock] = {}
-_SCENARIO_LOCKS_GUARD = threading.Lock()
-
-
-def _scenario_lock(path: Path) -> threading.RLock:
-    resolved = path.resolve()
-    with _SCENARIO_LOCKS_GUARD:
-        lock = _SCENARIO_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.RLock()
-            _SCENARIO_LOCKS[resolved] = lock
-        return lock
-
-
-DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
-    {
-        "scenario_id": "ai_coders",
-        "name": "Tech Debate: Will AI Replace Programmers?",
-        "language": "en",
-        "topic": "Will AI agents replace software engineers or turn everyone into a 10x systems architect?",
-        "background": (
-            "Both hosts have watched coding agents go from autocomplete to multi-file autonomous workflows over the past two years. "
-            "Real engineers still spend huge time debugging architecture, edge cases, and product requirements, yet boilerplate code now writes itself in seconds."
-        ),
-        "persona_a": (
-            "Optimistic, slightly mischievous tech founder who believes traditional hand-typed coding will feel like assembly language within five years. "
-            "Loves bold predictions and playfully pokes at cautious engineers."
-        ),
-        "persona_b": (
-            "Battle-scarred principal systems engineer who has debugged too many 3 AM production outages to buy pure hype. "
-            "Sharp, witty, grounded in real failure stories, yet genuinely excited about better tooling."
-        ),
-        "twist": "",
-        "first_speaker": "host_a",
-        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
-        "builtin": True,
-    },
-    {
-        "scenario_id": "first_contact",
-        "name": "Late-Night Sci-Fi: Mysterious Signal from Europa",
-        "language": "en",
-        "topic": "Late-night reaction to a mysterious repeating narrowband radio signal detected beneath Europa's ice shell",
-        "background": (
-            "Two science podcasters are recording an emergency midnight episode right after an observatory leaked a clean mathematical pulse sequence "
-            "coming from Jupiter's moon Europa. Nobody knows yet whether it is a strange geophysical resonance, a forgotten probe, or something intelligent."
-        ),
-        "persona_a": (
-            "Wonder-struck space enthusiast who immediately jumps to wild sci-fi possibilities, thinks about what humanity should reply, "
-            "and gets carried away with excitement."
-        ),
-        "persona_b": (
-            "Dry-humored astrophysicist who keeps pulling the conversation back to Occam's razor and natural explanations—"
-            "even though you can hear she is secretly thrilled too."
-        ),
-        "twist": "",
-        "first_speaker": "host_a",
-        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
-        "builtin": True,
-    },
-    {
-        "scenario_id": "startup_pitch",
-        "name": "Comedy: Absurd Startup Pitch Meeting",
-        "language": "en",
-        "topic": "An absurdly over-engineered Silicon Valley startup pitch for 'AI-Powered Smart Toast'",
-        "background": (
-            "Host A is pitching a $40 million Series A round for a Wi-Fi-connected toaster that uses computer vision and cloud subscriptions "
-            "to brown bread to each user's biometric mood. Host B is a skeptical venture partner trying not to laugh while asking basic business questions."
-        ),
-        "persona_a": (
-            "Hyper-confident startup founder who speaks in grand buzzwords about 'disrupting morning carbs' "
-            "and treats every ridiculous flaw as a revolutionary feature."
-        ),
-        "persona_b": (
-            "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, "
-            "and keeps trying to figure out if this is a prank."
-        ),
-        "twist": "",
-        "first_speaker": "host_a",
-        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
-        "builtin": True,
-    },
-    {
-        "scenario_id": "zh_ai_creators",
-        "name": "中文圆桌：AI 会取代人类创作者吗？",
-        "language": "zh",
-        "topic": "当大模型能实时聊天、写歌、拍短片，人类创作者真正的护城河还剩什么？",
-        "background": (
-            "两位中文科技与文化播客主理人正在深夜对谈。最近一年，实时语音、视频和音乐生成模型爆发式进步，"
-            "独立创作者用一台电脑就能做出过去整个团队的作品，但内容同质化和审美疲劳也越来越明显。"
-        ),
-        "persona_a": (
-            "温和而敏锐的文化观察者，语速沉稳，喜欢从电影、播客和真实生活体验出发，"
-            "关心作品里的‘人味’和情绪共鸣，经常抛出让人停下来思考的反问。"
-        ),
-        "persona_b": (
-            "思维跳跃、风趣直接的 AI 产品设计师，语速偏快爱开玩笑，认为工具越强越能释放普通人的脑洞，"
-            "喜欢用身边的真实案例和冷幽默反驳悲观论调。"
-        ),
-        "twist": "",
-        "first_speaker": "host_a",
-        "guidance_scale": DEFAULT_GUIDANCE_SCALE,
-        "builtin": True,
-    },
-)
-
-
-def normalize_live_scenario(raw: dict[str, Any], *, fallback_id: str | None = None) -> dict[str, Any]:
-    raw_id = str(raw.get("scenario_id") or fallback_id or f"scn_{uuid.uuid4().hex[:8]}").strip()
-    scenario_id = raw_id if _SCENARIO_ID_RE.match(raw_id) else f"scn_{uuid.uuid4().hex[:8]}"
-    topic = str(raw.get("topic") or "").strip()[:400]
-    name = " ".join(str(raw.get("name") or topic or "Untitled Scenario").split())[:120] or "Untitled Scenario"
-    first = str(raw.get("first_speaker") or "host_a").strip().lower()
-    if first not in {"host_a", "host_b"}:
-        first = "host_a"
-    raw_cfg = raw.get("guidance_scale")
-    try:
-        cfg = float(raw_cfg) if raw_cfg is not None else DEFAULT_GUIDANCE_SCALE
-    except (TypeError, ValueError):
-        cfg = DEFAULT_GUIDANCE_SCALE
-    cfg = round(max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], cfg)), 2)
-    lang = normalize_language_code(raw.get("language"), allow_auto=False, allow_inherit=True)
-    return {
-        "scenario_id": scenario_id,
-        "name": name,
-        "language": lang,
-        "topic": topic,
-        "background": str(raw.get("background") or "").strip()[:3000],
-        "persona_a": str(raw.get("persona_a") or "").strip()[:1500],
-        "persona_b": str(raw.get("persona_b") or "").strip()[:1500],
-        "twist": str(raw.get("twist") or "").strip()[:500],
-        "first_speaker": first,
-        "guidance_scale": cfg,
-        "builtin": bool(raw.get("builtin", False)),
-        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
-    }
-
-
-class LiveScenarioStore:
-    """Thread-safe JSON persistence for Live Studio scenarios at `<podcasts_dir>/live_scenarios.json`."""
-
-    def __init__(self, root_dir: Path) -> None:
-        self.root_dir = Path(root_dir)
-        self.file_path = self.root_dir / "live_scenarios.json"
-        self._lock = _scenario_lock(self.file_path)
-
-    @classmethod
-    def for_runtime(cls, runtime: RuntimeConfig) -> "LiveScenarioStore":
-        return cls(PodcastStore.for_runtime(runtime).root)
-
-    def _write_unlocked(self, items: list[dict[str, Any]]) -> None:
-        self.root_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.file_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"scenarios": items}, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.file_path)
-
-    def _read_unlocked(self) -> list[dict[str, Any]]:
-        if not self.file_path.is_file():
-            seeded = [normalize_live_scenario(item) for item in DEFAULT_LIVE_SCENARIOS]
-            self._write_unlocked(seeded)
-            return seeded
-        try:
-            data = json.loads(self.file_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            seeded = [normalize_live_scenario(item) for item in DEFAULT_LIVE_SCENARIOS]
-            self._write_unlocked(seeded)
-            return seeded
-        raw_list = data.get("scenarios") if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        out: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for entry in raw_list:
-            if not isinstance(entry, dict):
-                continue
-            norm = normalize_live_scenario(entry)
-            if norm["scenario_id"] in seen:
-                norm["scenario_id"] = f"scn_{uuid.uuid4().hex[:8]}"
-            seen.add(norm["scenario_id"])
-            out.append(norm)
-        return out
-
-    def list_scenarios(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return self._read_unlocked()
-
-    def get(self, scenario_id: str) -> dict[str, Any]:
-        with self._lock:
-            for item in self._read_unlocked():
-                if item["scenario_id"] == scenario_id:
-                    return item
-        raise H3Error(f'Live scenario "{scenario_id}" was not found.')
-
-    def create(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            items = self._read_unlocked()
-            existing_ids = {item["scenario_id"] for item in items}
-            norm = normalize_live_scenario({**payload, "builtin": False})
-            if norm["scenario_id"] in existing_ids:
-                norm["scenario_id"] = f"scn_{uuid.uuid4().hex[:8]}"
-            norm["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            items.insert(0, norm)
-            self._write_unlocked(items)
-            return norm
-
-    def update(self, scenario_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            items = self._read_unlocked()
-            for idx, item in enumerate(items):
-                if item["scenario_id"] == scenario_id:
-                    merged = {**item, **patch, "scenario_id": scenario_id}
-                    norm = normalize_live_scenario(merged, fallback_id=scenario_id)
-                    norm["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                    items[idx] = norm
-                    self._write_unlocked(items)
-                    return norm
-        raise H3Error(f'Live scenario "{scenario_id}" was not found.')
-
-    def delete(self, scenario_id: str) -> None:
-        with self._lock:
-            items = self._read_unlocked()
-            kept = [item for item in items if item["scenario_id"] != scenario_id]
-            if len(kept) == len(items):
-                raise H3Error(f'Live scenario "{scenario_id}" was not found.')
-            self._write_unlocked(kept)
-
-    def reset_defaults(self) -> list[dict[str, Any]]:
-        with self._lock:
-            items = self._read_unlocked()
-            by_id = {item["scenario_id"]: item for item in items}
-            restored: list[dict[str, Any]] = []
-            for default in DEFAULT_LIVE_SCENARIOS:
-                sid = default["scenario_id"]
-                by_id[sid] = normalize_live_scenario(default, fallback_id=sid)
-            # Keep user custom scenarios first, followed by built-in defaults in canonical order.
-            default_ids = {d["scenario_id"] for d in DEFAULT_LIVE_SCENARIOS}
-            custom = [item for item in items if item["scenario_id"] not in default_ids]
-            restored.extend(custom)
-            for default in DEFAULT_LIVE_SCENARIOS:
-                restored.append(by_id[default["scenario_id"]])
-            self._write_unlocked(restored)
-            return restored
+__all__ = [
+    "DEFAULT_LIVE_SCENARIOS",
+    "LIVE_ANTI_LOOP_COOLDOWN_TICKS",
+    "LIVE_ANTI_LOOP_TEMPERATURE",
+    "LIVE_CROSSFADE_MS",
+    "LIVE_FRAME_PERIOD_S",
+    "LIVE_MAX_DURATION_S",
+    "LIVE_MP3_BITRATE_KBPS",
+    "LIVE_RING_FRAMES",
+    "LIVE_ROLLOVER_HARD_TICKS",
+    "LIVE_ROLLOVER_SOFT_TICKS",
+    "LIVE_TEMPERATURE",
+    "LIVE_TOP_K",
+    "LIVE_TOP_P",
+    "LIVE_TRANSCRIPT_HISTORY",
+    "LiveDirection",
+    "LiveMp3Encoder",
+    "LiveScenarioStore",
+    "LiveSimulatorRunner",
+    "LiveTakeRecord",
+    "detect_repetition_loop",
+    "normalize_live_scenario",
+    "save_live_take_to_project",
+]

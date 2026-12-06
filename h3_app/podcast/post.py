@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
+import tempfile
 from typing import Any, Callable
 import zipfile
 
@@ -24,14 +24,22 @@ from .schema import (
     compute_timeline,
     estimate_scene_samples,
     resolve_project_file,
+    resolve_scene_index,
 )
+from .speakers import equal_power_gains, load_mono_24k
 
 
-def _read_mono_24k(path: Path) -> np.ndarray:
-    samples, rate = pcm.decode_wav(path.read_bytes(), keep_channels=False)
-    if rate != SAMPLE_RATE_NATIVE:
-        samples = pcm.resample_audio(samples, rate, SAMPLE_RATE_NATIVE)
-    return np.asarray(samples, dtype=np.float32).reshape(-1)
+def _apply_edge_fade(samples: np.ndarray, *, fade_s: float = 0.015) -> np.ndarray:
+    """Apply a gentle symmetric fade-in/out to prevent clicks on isolated SFX hits."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    fade = min(len(arr) // 4, max(1, int(fade_s * SAMPLE_RATE_NATIVE)))
+    if fade <= 1:
+        return arr
+    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+    out = arr.copy()
+    out[:fade] *= ramp
+    out[-fade:] *= ramp[::-1]
+    return out
 
 
 def align_scene_stems(
@@ -47,10 +55,7 @@ def align_scene_stems(
     report: Callable[[str], None] = lambda _m: None,
 ) -> list[dict[str, Any]]:
     """Run word-level ASR/forced alignment independently on host_a.wav and host_b.wav (never on a mixed bounce)."""
-    scenes = project.get("scenes") or []
-    if scene_index < 0 or scene_index >= len(scenes):
-        raise H3Error("Scene index out of range.")
-    scene = scenes[scene_index]
+    scene = resolve_scene_index(project, scene_index)
     sid = scene["scene_id"]
 
     wav_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
@@ -116,7 +121,7 @@ def _dialogue_reference_lufs(project_dir: Path, scene: dict[str, Any]) -> float:
     for key in ("host_a_wav", "host_b_wav"):
         path = resolve_project_file(project_dir, scene["stems"][key])
         if path.is_file():
-            clips.append(_read_mono_24k(path))
+            clips.append(load_mono_24k(path))
     if not clips:
         return -18.0
     combined = np.concatenate(clips)
@@ -129,6 +134,7 @@ def _normalize_sfx_relative_to_dialogue(
     *,
     dialogue_lufs: float,
     rel_gain_db: float,
+    apply_fade: bool = True,
 ) -> np.ndarray:
     """Normalize an SFX hit so its peak sits at `dialogue_lufs + rel_gain_db` (clamped safely below 0 dBFS)."""
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -138,13 +144,8 @@ def _normalize_sfx_relative_to_dialogue(
     target_peak_dbfs = max(-42.0, min(-3.0, dialogue_lufs + float(rel_gain_db)))
     target_linear = float(10.0 ** (target_peak_dbfs / 20.0))
     scaled = arr * (target_linear / peak)
-    # Apply gentle 15 ms edge fade to avoid clicks on isolated Track 3 hits.
-    fade = min(len(scaled) // 4, max(1, int(0.015 * SAMPLE_RATE_NATIVE)))
-    if fade > 1:
-        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-        scaled = scaled.copy()
-        scaled[:fade] *= ramp
-        scaled[-fade:] *= ramp[::-1]
+    if apply_fade:
+        scaled = _apply_edge_fade(scaled)
     return np.clip(scaled, -0.98, 0.98)
 
 
@@ -159,11 +160,8 @@ def render_scene_sfx_cues(
     hf_token: str | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> Path:
-    """Synthesize Track 3 SFX cues via Stable Audio 3 Medium, normalize relative to dialogue LUFS, and composite."""
-    scenes = project.get("scenes") or []
-    if scene_index < 0 or scene_index >= len(scenes):
-        raise H3Error("Scene index out of range.")
-    scene = scenes[scene_index]
+    """Synthesize Track 3 SFX cues via Stable Audio 3 Medium, save clean 24 kHz hits, and composite."""
+    scene = resolve_scene_index(project, scene_index)
     cues = scene.get("sfx_cues") or []
     targets = [c for c in cues if cue_id is None or c["cue_id"] == cue_id]
     if not targets:
@@ -171,7 +169,6 @@ def render_scene_sfx_cues(
 
     # Step 4 VRAM lifecycle: ensure Haru is evicted before Stable Audio 3 Medium loads.
     haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
-    dialogue_lufs = _dialogue_reference_lufs(project_dir, scene)
 
     for cue in targets:
         report(f"Synthesizing Track 3 SFX {scene['scene_id']}/{cue['cue_id']}: {cue['prompt']}")
@@ -188,33 +185,28 @@ def render_scene_sfx_cues(
         src_path = takes[0].audio_path
         if src_path is None or not src_path.is_file():
             raise H3Error(f"SFX generation returned no file for {cue['cue_id']}.")
-        raw_samples = _read_mono_24k(src_path)
+        raw_samples = load_mono_24k(src_path)
         max_len = int(round(float(cue.get("duration_s") or 2.0) * SAMPLE_RATE_NATIVE))
         if len(raw_samples) > max_len:
             raw_samples = raw_samples[:max_len]
-        norm = _normalize_sfx_relative_to_dialogue(
-            raw_samples,
-            dialogue_lufs=dialogue_lufs,
-            rel_gain_db=float(cue.get("gain_db", -10.0)),
-        )
+        # Store raw full-scale hit cleanly; dialogue-relative gain + fade are applied non-destructively in composite_scene_sfx.
+        peak = float(np.max(np.abs(raw_samples))) if len(raw_samples) else 0.0
+        clean = (raw_samples * (0.9 / peak)) if peak > 1e-6 else raw_samples
         dst = resolve_project_file(project_dir, cue["file"])
-        pcm.write_wav(norm, SAMPLE_RATE_NATIVE, dst)
+        pcm.write_wav(np.clip(clean, -0.98, 0.98), SAMPLE_RATE_NATIVE, dst)
 
     return composite_scene_sfx(project, project_dir, scene_index)
 
 
 def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index: int) -> Path:
     """CPU-only composite of non-muted scene SFX hits into isolated `scenes/<scene_id>/sfx.wav`."""
-    scenes = project.get("scenes") or []
-    if scene_index < 0 or scene_index >= len(scenes):
-        raise H3Error("Scene index out of range.")
-    scene = scenes[scene_index]
+    scene = resolve_scene_index(project, scene_index)
 
     total_samples = int(scene.get("duration_samples") or 0)
     if total_samples <= 0:
         wav_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
         if wav_a.is_file():
-            total_samples = len(_read_mono_24k(wav_a))
+            total_samples = len(load_mono_24k(wav_a))
         else:
             total_samples = estimate_scene_samples(scene, SAMPLE_RATE_NATIVE)
 
@@ -228,7 +220,7 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
         cue_path = resolve_project_file(project_dir, cue["file"])
         if not cue_path.is_file():
             continue
-        hit = _read_mono_24k(cue_path)
+        hit = load_mono_24k(cue_path)
         hit = _normalize_sfx_relative_to_dialogue(
             hit,
             dialogue_lufs=dialogue_lufs,
@@ -254,11 +246,8 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
 
 def _equal_power_pan(mono: np.ndarray, pan: float) -> np.ndarray:
     """Pan mono float32 signal into stereo (frames, 2) using constant-power law (-1.0 left .. +1.0 right)."""
-    p = max(-1.0, min(1.0, float(pan)))
-    angle = (p + 1.0) * (math.pi / 4.0)
-    left = mono * math.cos(angle)
-    right = mono * math.sin(angle)
-    return np.stack([left, right], axis=1).astype(np.float32)
+    left_gain, right_gain = equal_power_gains(pan)
+    return np.stack([mono * left_gain, mono * right_gain], axis=1).astype(np.float32)
 
 
 def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
@@ -281,8 +270,8 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         if not path_a.is_file() or not path_b.is_file():
             raise H3Error(f"Scene {sc['scene_id']} has missing vocal stems; render it in Step 3 first.")
 
-        sa = _read_mono_24k(path_a)
-        sb = _read_mono_24k(path_b)
+        sa = load_mono_24k(path_a)
+        sb = load_mono_24k(path_b)
         n = max(len(sa), len(sb), FRAME_SAMPLES)
         if len(sa) < n:
             sa = np.pad(sa, (0, n - len(sa)))
@@ -293,7 +282,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         sfx_path = resolve_project_file(project_dir, sc["stems"]["sfx_wav"])
         if not sfx_path.is_file():
             sfx_path = composite_scene_sfx(project, project_dir, idx)
-        ssfx = _read_mono_24k(sfx_path)
+        ssfx = load_mono_24k(sfx_path)
         if len(ssfx) < n:
             ssfx = np.pad(ssfx, (0, n - len(ssfx)))
         elif len(ssfx) > n:
@@ -410,9 +399,14 @@ def _ass_escape(text: str) -> str:
     return str(text or "").replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
-def format_overlap_ass(project: dict[str, Any], project_dir: Path | None = None) -> str:
+def format_overlap_ass(
+    project: dict[str, Any],
+    project_dir: Path | None = None,
+    *,
+    timeline: dict[str, Any] | None = None,
+) -> str:
     """Export overlap-aware `.ass` using stacked `HostA` / `HostB` styles + `\\kf` karaoke word tags."""
-    tl = compute_timeline(project, project_dir)
+    tl = timeline if timeline is not None else compute_timeline(project, project_dir)
     name_a = project["speakers"]["host_a"]["name"]
     name_b = project["speakers"]["host_b"]["name"]
     title = str(project.get("title") or "Podcast Episode").replace("\n", " ")
@@ -457,8 +451,13 @@ def format_overlap_ass(project: dict[str, Any], project_dir: Path | None = None)
     return "\n".join(header) + "\n"
 
 
-def format_podcast_srt(project: dict[str, Any], project_dir: Path | None = None) -> str:
-    tl = compute_timeline(project, project_dir)
+def format_podcast_srt(
+    project: dict[str, Any],
+    project_dir: Path | None = None,
+    *,
+    timeline: dict[str, Any] | None = None,
+) -> str:
+    tl = timeline if timeline is not None else compute_timeline(project, project_dir)
     name_a = project["speakers"]["host_a"]["name"]
     name_b = project["speakers"]["host_b"]["name"]
     blocks: list[str] = []
@@ -469,8 +468,13 @@ def format_podcast_srt(project: dict[str, Any], project_dir: Path | None = None)
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
-def format_podcast_vtt(project: dict[str, Any], project_dir: Path | None = None) -> str:
-    tl = compute_timeline(project, project_dir)
+def format_podcast_vtt(
+    project: dict[str, Any],
+    project_dir: Path | None = None,
+    *,
+    timeline: dict[str, Any] | None = None,
+) -> str:
+    tl = timeline if timeline is not None else compute_timeline(project, project_dir)
     name_a = project["speakers"]["host_a"]["name"]
     name_b = project["speakers"]["host_b"]["name"]
     blocks: list[str] = ["WEBVTT", ""]
@@ -481,8 +485,13 @@ def format_podcast_vtt(project: dict[str, Any], project_dir: Path | None = None)
     return "\n\n".join(blocks) + "\n"
 
 
-def build_words_aligned_json(project: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
-    tl = compute_timeline(project, project_dir)
+def build_words_aligned_json(
+    project: dict[str, Any],
+    project_dir: Path | None = None,
+    *,
+    timeline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tl = timeline if timeline is not None else compute_timeline(project, project_dir)
     return {
         "project_id": project["project_id"],
         "title": project["title"],
@@ -496,47 +505,62 @@ def build_words_aligned_json(project: dict[str, Any], project_dir: Path | None =
 
 
 def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
-    """Create the complete Production Export Bundle (.zip) with stems, H3 scene splices, and subtitles."""
+    """Create the complete Production Export Bundle (.zip) atomically with stems, H3 scene splices, and subtitles."""
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
 
     # A production bundle must contain a master built from the current chapters.
     build_episode_stems_and_master(project, project_dir)
 
-    ass_text = format_overlap_ass(project, project_dir)
-    srt_text = format_podcast_srt(project, project_dir)
-    vtt_text = format_podcast_vtt(project, project_dir)
-    words_json = json.dumps(build_words_aligned_json(project, project_dir), ensure_ascii=False, indent=2)
+    tl = compute_timeline(project, project_dir)
+    ass_text = format_overlap_ass(project, project_dir, timeline=tl)
+    srt_text = format_podcast_srt(project, project_dir, timeline=tl)
+    vtt_text = format_podcast_vtt(project, project_dir, timeline=tl)
+    words_json = json.dumps(build_words_aligned_json(project, project_dir, timeline=tl), ensure_ascii=False, indent=2)
     project_json = json.dumps(project, ensure_ascii=False, indent=2)
 
     zip_path = export_dir / f"{project['project_id']}_production_bundle.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for fname in (
-            "track_1_host_a.wav",
-            "track_2_host_b.wav",
-            "track_3_sfx.wav",
-            "podcast_master_stereo.wav",
-        ):
-            fpath = export_dir / fname
-            if fpath.is_file():
-                zf.write(fpath, arcname=fname)
-
-        # Per-scene H3-ready isolated splices (scenes/scene_XX/)
-        for idx, sc in enumerate(project.get("scenes") or [], start=1):
-            folder_name = f"scenes/scene_{idx:02d}"
-            for key, stem_out in (
-                ("host_a_wav", "host_a.wav"),
-                ("host_b_wav", "host_b.wav"),
-                ("sfx_wav", "sfx.wav"),
+    tmp_zip: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=export_dir,
+            prefix=f".{project['project_id']}_bundle.",
+            suffix=".zip.tmp",
+            delete=False,
+        ) as handle:
+            tmp_zip = Path(handle.name)
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in (
+                "track_1_host_a.wav",
+                "track_2_host_b.wav",
+                "track_3_sfx.wav",
+                "podcast_master_stereo.wav",
             ):
-                src = project_dir / sc["stems"][key]
-                if src.is_file():
-                    zf.write(src, arcname=f"{folder_name}/{stem_out}")
+                fpath = export_dir / fname
+                if fpath.is_file():
+                    zf.write(fpath, arcname=fname)
 
-        zf.writestr("episode.ass", ass_text)
-        zf.writestr("episode.srt", srt_text)
-        zf.writestr("episode.vtt", vtt_text)
-        zf.writestr("words_aligned.json", words_json)
-        zf.writestr("podcast_project.json", project_json)
+            # Per-scene H3-ready isolated splices (scenes/scene_XX/)
+            for idx, sc in enumerate(project.get("scenes") or [], start=1):
+                folder_name = f"scenes/scene_{idx:02d}"
+                for key, stem_out in (
+                    ("host_a_wav", "host_a.wav"),
+                    ("host_b_wav", "host_b.wav"),
+                    ("sfx_wav", "sfx.wav"),
+                ):
+                    src = project_dir / sc["stems"][key]
+                    if src.is_file():
+                        zf.write(src, arcname=f"{folder_name}/{stem_out}")
+
+            zf.writestr("episode.ass", ass_text)
+            zf.writestr("episode.srt", srt_text)
+            zf.writestr("episode.vtt", vtt_text)
+            zf.writestr("words_aligned.json", words_json)
+            zf.writestr("podcast_project.json", project_json)
+        tmp_zip.replace(zip_path)
+    except Exception:
+        if tmp_zip is not None:
+            tmp_zip.unlink(missing_ok=True)
+        raise
 
     return zip_path
