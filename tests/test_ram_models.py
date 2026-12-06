@@ -194,6 +194,58 @@ class RamModelTests(RamModelFixture, unittest.TestCase):
         self.assertTrue((target / ".h3-complete").is_file())
         self.assertTrue(target.resolve().is_relative_to(self.ram.resolve()))
 
+    def test_the_haru_preload_downloads_its_checkpoint_into_ram_and_falls_back_when_tight(self):
+        from h3_app.podcast import haru_serving
+
+        def snapshot_download(repo_id, local_dir, token=None):
+            (Path(local_dir) / "config.json").write_text("{}")
+
+        models_root = self.disk / "models"
+        hub = types.SimpleNamespace(snapshot_download=snapshot_download)
+
+        # 1) With G4-class headroom, Haru 122B NVFP4 (~76.5 GB) lands in RAM behind a symlink.
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), \
+                patch.object(h3_models, "_available_memory", return_value=200 * GIB), \
+                patch.object(
+                    h3_models.shutil, "disk_usage",
+                    return_value=h3_models.shutil._ntuple_diskusage(200 * GIB, 0, 150 * GIB),
+                ):
+            target = haru_serving.ensure_haru_checkpoint_local(
+                "nvfp4", models_root, log=lambda _message: None, ram=True,
+            )
+        self.assertTrue(target.is_symlink())
+        self.assertTrue((target / haru_serving.HARU_COMPLETE_MARKER).is_file())
+        self.assertTrue(target.resolve().is_relative_to(self.ram.resolve()))
+        self.assertEqual(h3_models._ram_reserved, 0)
+
+        # Managed server launch reuses the RAM-linked checkpoint immediately without re-downloading.
+        with patch.object(haru_serving.worker_env, "run_process") as run_process:
+            resolved = haru_serving._ensure_haru_checkpoint(
+                self.root / "venv",
+                haru_serving.HARU_DEFAULT_MODEL,
+                self.root / "dl.log",
+                models_root=models_root,
+            )
+        run_process.assert_not_called()
+        self.assertEqual(Path(resolved), target.resolve())
+
+        # 2) With default tighter fixture headroom (100 GiB RAM / 80 GiB tmpfs), Haru-4B (10 GB)
+        #    fits in RAM while NVFP4 (76.5 GB) falls back cleanly to disk.
+        shutil.rmtree(self.ram)
+        target.unlink()
+        with patch.dict(sys.modules, {"huggingface_hub": hub}):
+            disk_target = haru_serving.ensure_haru_checkpoint_local(
+                "nvfp4", models_root, log=lambda _message: None, ram=True,
+            )
+            ram_4b = haru_serving.ensure_haru_checkpoint_local(
+                "4b", models_root, log=lambda _message: None, ram=True,
+            )
+        self.assertFalse(disk_target.is_symlink())
+        self.assertTrue((disk_target / haru_serving.HARU_COMPLETE_MARKER).is_file())
+        self.assertTrue(ram_4b.is_symlink())
+        self.assertTrue(ram_4b.resolve().is_relative_to(self.ram.resolve()))
+        self.assertEqual(h3_models._ram_reserved, 0)
+
     def test_without_the_setting_nothing_goes_to_ram(self):
         h3_models.route_to_ram(["h3_model"])
         with patch.dict(os.environ, {h3_models.RAM_MODELS_ENV: ""}):
@@ -425,6 +477,61 @@ class RamResumeTests(RamModelFixture, unittest.TestCase):
         count.assert_called_once_with(cache)
         self.assertEqual(h3_models._ram_reserved, 30 * GIB)
         h3_models._release_ram(plan["ram_reserved_bytes"])
+        self.assertEqual(h3_models._ram_reserved, 0)
+
+    def test_haru_preload_reserves_ram_links_directory_and_falls_back_on_tight_ram(self):
+        from h3_app.podcast import haru_serving
+
+        models_root = self.disk / "models"
+        links: list[tuple[Path, Path, bool]] = []
+        observed_reserved: list[int] = []
+
+        def fake_symlink(path, target, target_is_directory=False):
+            links.append((path, Path(target), target_is_directory))
+
+        def snapshot_download(repo_id, local_dir, token=None):
+            observed_reserved.append(h3_models._ram_reserved)
+            (Path(local_dir) / "config.json").write_text("{}")
+
+        hub = types.SimpleNamespace(snapshot_download=snapshot_download)
+
+        # 1) With G4-like headroom, NVFP4 reserves ~76.5 GB of RAM, links into RAM, and releases on exit.
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), \
+                patch.object(h3_models, "_available_memory", return_value=200 * GIB), \
+                patch.object(
+                    h3_models.shutil, "disk_usage",
+                    return_value=h3_models.shutil._ntuple_diskusage(200 * GIB, 0, 150 * GIB),
+                ), \
+                patch.object(Path, "symlink_to", fake_symlink):
+            target = haru_serving.ensure_haru_checkpoint_local(
+                "nvfp4", models_root, log=lambda _message: None, ram=True,
+            )
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0][0], target)
+        self.assertEqual(links[0][1], self.ram / "haru_serving" / "haru_122b_nvfp4")
+        self.assertTrue(links[0][2])
+        self.assertEqual(observed_reserved, [int(76.5 * 1e9)])
+        self.assertTrue((target / haru_serving.HARU_COMPLETE_MARKER).is_file())
+        self.assertEqual(h3_models._ram_reserved, 0)
+
+        # 2) On tight RAM (100 GiB RAM / 80 GiB tmpfs), NVFP4 falls back to disk while 4B links into RAM.
+        links.clear()
+        observed_reserved.clear()
+        shutil.rmtree(target)
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), \
+                patch.object(Path, "symlink_to", fake_symlink):
+            disk_nvfp4 = haru_serving.ensure_haru_checkpoint_local(
+                "nvfp4", models_root, log=lambda _message: None, ram=True,
+            )
+            ram_4b = haru_serving.ensure_haru_checkpoint_local(
+                "4b", models_root, log=lambda _message: None, ram=True,
+            )
+        self.assertEqual(observed_reserved, [0, int(10.0 * 1e9)])
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0][0], ram_4b)
+        self.assertEqual(links[0][1], self.ram / "haru_serving" / "haru_4b")
+        self.assertTrue((disk_nvfp4 / haru_serving.HARU_COMPLETE_MARKER).is_file())
+        self.assertTrue((ram_4b / haru_serving.HARU_COMPLETE_MARKER).is_file())
         self.assertEqual(h3_models._ram_reserved, 0)
 
 

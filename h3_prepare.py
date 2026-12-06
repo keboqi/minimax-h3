@@ -6,6 +6,7 @@ Groups (``--groups``, comma separated):
   drama3      Drama 3: SGLang-Omni environment and checkpoint and the default ASR
               (Qwen VoiceDesign and Stable Audio 3 are small; they download on first use)
   qwen_image  Qwen Image 2.1 tab's default preset
+  haru        Podcast (Haru): vLLM-Omni (haru_vllm) environment and Haru checkpoint
 
 Every step is optional: a failure is reported and the step that needs the model
 downloads it on first use as before. Downloads share the model manifest lock with
@@ -26,7 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-GROUPS = ("h3", "drama3", "qwen_image")
+GROUPS = ("h3", "drama3", "qwen_image", "haru")
 DEFAULT_GROUPS = ("h3",)
 OFF_VALUES = {"", "0", "none", "off", "false", "no"}
 
@@ -41,7 +42,7 @@ def parse_groups(value: str) -> tuple[str, ...]:
     groups = []
     for name in value.replace(" ", ",").split(","):
         name = name.strip().lower().replace("-", "_")
-        name = {"minimax_h3": "h3", "qwen": "qwen_image", "drama": "drama3"}.get(name, name)
+        name = {"minimax_h3": "h3", "qwen": "qwen_image", "drama": "drama3", "podcast": "haru"}.get(name, name)
         if not name:
             continue
         if name == "all":
@@ -150,6 +151,38 @@ def prepare_drama3_checkpoint(runtime) -> None:
     ensure_model(settings, token=resolve_hf_token(), log=log, ram=True)
 
 
+def prepare_haru_vllm(runtime, log_path: Path) -> None:
+    from h3_app.podcast import haru_serving
+
+    if os.name != "posix":
+        raise RuntimeError("vLLM-Omni (haru_vllm) requires Linux")
+    log(f"vLLM-Omni (haru_vllm) environment: installing if needed (log: {log_path})")
+    haru_serving.prepare_haru_vllm_env(runtime, log_path, report=log)
+
+
+def prepare_haru_checkpoint(runtime) -> None:
+    from h3_app.podcast import haru_serving
+    from h3_app.podcast.schema import default_serving
+    from h3_models import resolve_hf_token
+
+    model_ref = default_serving()["model_path"]
+    if Path(model_ref).is_dir():
+        log(f"Haru checkpoint: already present at {model_ref}")
+        return
+    key = haru_serving.resolve_haru_checkpoint_key(model_ref)
+    if key is None:
+        raise ValueError(f"Unsupported Haru checkpoint for preload: {model_ref}")
+    log(f"Haru {key} checkpoint: checking")
+    # With H3_RAM_MODELS_DIR set (Colab), the Haru checkpoint goes to RAM while it has room.
+    haru_serving.ensure_haru_checkpoint_local(
+        key,
+        runtime.comfy_dir / "models",
+        token=resolve_hf_token(),
+        log=log,
+        ram=True,
+    )
+
+
 def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
          others: bool = True) -> list[tuple[str, object]]:
     """(label, callable) steps; the model-file steps share one parallel download.
@@ -177,18 +210,26 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
         from h3_app.drama3.serving.config import BACKEND_SGLANG, load_drama3_settings
 
         if load_drama3_settings().backend == BACKEND_SGLANG:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
+            sglang_log = log_dir / f"sglang_{time.strftime('%Y%m%d-%H%M%S')}.log"
             steps += [
-                ("SGLang-Omni environment", lambda: prepare_sglang(runtime, log_dir / f"sglang_{stamp}.log")),
+                ("SGLang-Omni environment", lambda: prepare_sglang(runtime, sglang_log)),
                 ("Drama 3 checkpoint", lambda: prepare_drama3_checkpoint(runtime)),
             ]
+    if "haru" in groups and others:
+        from h3_app.podcast.schema import default_serving
+
+        serving = default_serving()
+        if serving["backend"] == "haru_vllm" and not serving["endpoint_url"]:
+            haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"
+            steps.append(("vLLM-Omni (haru_vllm) environment", lambda: prepare_haru_vllm(runtime, haru_log)))
+        steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
     return steps
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--groups", type=parse_groups, default=DEFAULT_GROUPS,
-                        help="comma-separated groups: h3, drama3, qwen_image, all or none (default: h3)")
+                        help="comma-separated groups: h3, drama3, qwen_image, haru, all or none (default: h3)")
     parser.add_argument("--install-dir", type=Path, default=SCRIPT_DIR / "h3")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--files-only", action="store_true", help="only download the groups' model files")

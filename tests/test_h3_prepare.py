@@ -28,8 +28,9 @@ def bash_path():
 
 class GroupTests(unittest.TestCase):
     def test_groups_accept_aliases_all_and_none(self):
-        self.assertEqual(h3_prepare.parse_groups("minimax_h3, qwen,h3"), ("h3", "qwen_image"))
+        self.assertEqual(h3_prepare.parse_groups("minimax_h3, qwen,h3,podcast"), ("h3", "qwen_image", "haru"))
         self.assertEqual(h3_prepare.parse_groups("all"), h3_prepare.GROUPS)
+        self.assertIn("haru", h3_prepare.GROUPS)
         for off in ("none", "off", "", "0"):
             self.assertEqual(h3_prepare.parse_groups(off), ())
         with self.assertRaises(argparse.ArgumentTypeError):
@@ -63,12 +64,31 @@ class GroupTests(unittest.TestCase):
 
     def test_files_and_other_steps_can_run_apart(self):
         with TemporaryDirectory() as directory:
-            files = [label for label, _ in h3_prepare.plan(("h3", "drama3"), None, Path(directory), others=False)]
-            rest = [label for label, _ in h3_prepare.plan(("h3", "drama3"), None, Path(directory), files=False)]
+            files = [label for label, _ in h3_prepare.plan(("h3", "drama3", "haru"), None, Path(directory), others=False)]
+            rest = [label for label, _ in h3_prepare.plan(("h3", "drama3", "haru"), None, Path(directory), files=False)]
             self.assertEqual(h3_prepare.plan(("h3",), None, Path(directory), files=False), [])
+            self.assertEqual(h3_prepare.plan(("haru",), None, Path(directory), others=False), [])
         self.assertEqual(len(files), 1)
         self.assertTrue(files[0].endswith(")") and "model files" in files[0])
-        self.assertEqual(rest, ["SGLang-Omni environment", "Drama 3 checkpoint"])
+        self.assertEqual(rest, [
+            "SGLang-Omni environment",
+            "Drama 3 checkpoint",
+            "vLLM-Omni (haru_vllm) environment",
+            "Haru checkpoint",
+        ])
+
+    def test_prepare_haru_checkpoint_routes_selected_model_to_ram(self):
+        from types import SimpleNamespace
+        from h3_app.podcast import haru_serving
+
+        with TemporaryDirectory() as directory:
+            runtime = SimpleNamespace(comfy_dir=Path(directory) / "ComfyUI")
+            with patch.dict("os.environ", {"H3_PODCAST_HARU_MODEL": "4b"}), \
+                    patch.object(haru_serving, "ensure_haru_checkpoint_local") as ensure:
+                h3_prepare.prepare_haru_checkpoint(runtime)
+        ensure.assert_called_once()
+        self.assertEqual(ensure.call_args.args, ("4b", runtime.comfy_dir / "models"))
+        self.assertTrue(ensure.call_args.kwargs["ram"])
 
     def test_comfyui_drama3_prepares_quantized_model_without_sglang(self):
         with TemporaryDirectory() as directory, patch.dict(
@@ -146,6 +166,14 @@ class LauncherOptionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("--prepare GROUPS", result.stdout)
         self.assertIn("qwen_image", result.stdout)
+        self.assertIn("haru", result.stdout)
+
+    def test_launcher_accepts_haru_and_podcast_prepare_groups(self):
+        source = (ROOT / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn("haru|podcast", source)
+        self.assertIn("(drama3|drama|haru|podcast|all)", source)
+        result = self.run_launcher("--prepare", "haru,podcast", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unknown_group_or_option_stops_before_setup(self):
         for args, env in ((("--prepare", "h3,ltx"), None), ((), {"H3_PREPARE_MODELS": "nope"}), (("--bogus",), None)):

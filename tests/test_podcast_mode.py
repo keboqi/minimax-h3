@@ -1537,6 +1537,109 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertFalse(loop_updates[2]["extra_body"]["speak_first"])
         self.assertTrue(loop_updates[3]["extra_body"]["speak_first"])
         self.assertIn("Do NOT repeat", loop_updates[2]["instructions"])
+        # Live Studio cards must not inject chapter-only "kick off this chapter" openers.
+        self.assertNotIn("kick off this chapter", loop_updates[0]["instructions"])
+
+        # 4) Short phrase inside a long utterance must NOT trigger a false-positive repetition loop.
+        self.assertIsNone(live.detect_repetition_loop([
+            ("Alex", "We were comparing local inference memory bandwidth across workstation GPUs and I think this is really interesting when paired with streaming audio codecs."),
+            ("Maya", "Yeah totally, especially on 96 GB cards where expert weights stay resident."),
+            ("Alex", "I think this is really interesting"),
+        ]))
+
+        # 5) Consecutive anti-loop triggers must alternate speakers (never get stuck on the same host),
+        #    and one-sided monologues must hand the mic to the quiet host.
+        mono_updates: list[dict] = []
+
+        class _MonologueBWS:
+            def __init__(self, idx: int) -> None:
+                self.is_b = (idx % 2 == 1)
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    mono_updates.append(msg["session"])
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    if self.is_b:
+                        self.q.append({"type": "response.output_audio_transcript.delta", "delta": "Still talking alone here. "})
+                        self.q.append({"type": "response.output_audio.delta", "delta": frame_b64})
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": silent_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        mono_idx = {"n": 0}
+
+        def _open_mono(*_a, **_k):
+            i = mono_idx["n"]
+            mono_idx["n"] += 1
+            return _MonologueBWS(i)
+
+        mono_events: list[dict] = []
+        runner4 = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="Monologue guard check", language="en", first_speaker="host_a"),
+            on_event=mono_events.append,
+            audio_mode="pcm16",
+            anti_loop=True,
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_mono):
+            runner4.run(
+                pace_realtime=False,
+                max_ticks=20,
+                anti_loop_cooldown_ticks=3,
+                monologue_window_ticks=5,
+                monologue_dominant_ticks=4,
+                monologue_quiet_max_ticks=1,
+            )
+        mono_anti = [e for e in mono_events if e.get("type") == "anti_loop"]
+        self.assertGreaterEqual(len(mono_anti), 1)
+        # Host B was monologuing even though initial first_speaker was host_a -> must hand mic to host_a!
+        self.assertEqual(mono_anti[0]["next_speaker"], "host_a")
+        self.assertTrue(mono_updates[2]["extra_body"]["speak_first"])
+        self.assertFalse(mono_updates[3]["extra_body"]["speak_first"])
+
+        # Balanced consecutive repetition loops must alternate host_b -> host_a (not host_b -> host_b).
+        alt_updates: list[dict] = []
+        alt_counter = {"n": 0}
+
+        def _open_alt(*_a, **_k):
+            idx = alt_counter["n"]
+            alt_counter["n"] += 1
+            ws = _LoopingWS(idx)
+            orig_send = ws.send
+
+            def wrapped_send(raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    alt_updates.append(msg["session"])
+                orig_send(raw)
+
+            ws.send = wrapped_send  # type: ignore[method-assign]
+            return ws
+
+        alt_events: list[dict] = []
+        runner5 = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="Alternating anti-loop check", language="en", first_speaker="host_a"),
+            on_event=alt_events.append,
+            audio_mode="pcm16",
+            anti_loop=True,
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_alt):
+            runner5.run(pace_realtime=False, max_ticks=24, anti_loop_cooldown_ticks=2)
+        alt_anti = [e for e in alt_events if e.get("type") == "anti_loop"]
+        self.assertGreaterEqual(len(alt_anti), 2)
+        self.assertEqual(alt_anti[0]["next_speaker"], "host_b")
+        self.assertEqual(alt_anti[1]["next_speaker"], "host_a")
 
     def test_refactor_reliability_regressions(self) -> None:
         # 1) Planner rejects truncated unclosed JSON instead of silently repairing partial output.
@@ -1810,7 +1913,7 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(len(seen_scripts), 1)
         self.assertIn("local_dir=", seen_scripts[0])
 
-        # 3) If Workshop already downloaded into models/haru_serving/<name>/.h3-complete, returns immediately.
+        # 3) If Workshop or RAM preload already downloaded into models/haru_serving/<name>/.h3-complete, returns immediately.
         seen_scripts.clear()
         ready_dir = models_root / "haru_serving" / "haru_122b_nvfp4"
         ready_dir.mkdir(parents=True, exist_ok=True)
@@ -1821,6 +1924,11 @@ class PodcastFastApiTests(unittest.TestCase):
             resolved = haru_serving._ensure_haru_checkpoint(venv, repo, log_path, models_root=models_root)
         self.assertEqual(resolved, str(ready_dir.resolve()))
         self.assertEqual(seen_scripts, [])
+
+        # 4) Checkpoint aliases (e.g. H3_PODCAST_HARU_MODEL=4b) resolve cleanly in default_serving & key lookup.
+        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_MODEL": "4b"}):
+            self.assertEqual(schema.default_serving()["model_path"], "higurashi-ai/Haru-4B")
+            self.assertEqual(haru_serving.resolve_haru_checkpoint_key(), "4b")
 
     def test_beat_driven_haru_cards_transcript_capture_and_compact_sfx_pipeline(self) -> None:
         # 1) Ordered two-speaker beats, chapter continuity, and turn-opening lock in compile_scene_cards (EN & ZH).

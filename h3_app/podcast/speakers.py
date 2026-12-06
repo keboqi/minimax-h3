@@ -706,6 +706,7 @@ def compile_render_card(
     prev_chapter_title: str = "",
     prev_chapter_summary: str = "",
     target_duration_s: int | None = None,
+    include_turn_opener: bool = True,
 ) -> dict[str, Any]:
     """Build Haru's official trained character card matching `haru/assets/card_templates.json`.
 
@@ -766,9 +767,10 @@ def compile_render_card(
             sit_parts.append(_tmpl_str(tmpl, "prev_context_prefix") + str(prev_chapter_summary).strip()[:280])
 
     # Explicit opening-speaker cue (paired with Haru's `speak_first` / `eop_bias` session flag).
-    opener_tpl = _tmpl_str(tmpl, "open_first" if is_first_speaker else "open_second")
-    if opener_tpl:
-        sit_parts.append(opener_tpl.format(name=name, partner=partner_name))
+    if include_turn_opener:
+        opener_tpl = _tmpl_str(tmpl, "open_first" if is_first_speaker else "open_second")
+        if opener_tpl:
+            sit_parts.append(opener_tpl.format(name=name, partner=partner_name))
 
     if situation.strip():
         sit_parts.append(situation.strip())

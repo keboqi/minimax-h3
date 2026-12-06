@@ -275,6 +275,13 @@ def default_host(role: str) -> dict[str, Any]:
     }
 
 
+_HARU_MODEL_ALIASES = {
+    "nvfp4": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
+    "4b": "higurashi-ai/Haru-4B",
+    "bf16": "higurashi-ai/Haru-122B-A10B-Preview",
+}
+
+
 def default_serving() -> dict[str, Any]:
     backend = os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND)
     default_par = DEFAULT_PARALLEL_SCENES if backend == "haru_vllm" else 1
@@ -283,11 +290,13 @@ def default_serving() -> dict[str, Any]:
         par = max(1, min(MAX_PARALLEL_SCENES, int(raw_par)))
     except ValueError:
         par = default_par
+    raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
+    model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
     return {
         "backend": backend,
         "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
         "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
-        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"),
+        "model_path": model_path,
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
         "parallel_scenes": par,
     }

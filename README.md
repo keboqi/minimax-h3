@@ -259,23 +259,24 @@ The first run creates `h3/` and installs ComfyUI and dependencies. By default,
 `run_h3.sh` does not pre-download models at startup; models download on first
 use. To pre-download default model groups in the background from the start
 alongside setup (via `h3_prepare.py` in a small uv environment with only
-`huggingface_hub`, while the environments and checkpoints in `drama3` prepare
+`huggingface_hub`, while the environments and checkpoints in `drama3` and `haru` prepare
 once setup is done), pass `--prepare` or set `H3_PREPARE_MODELS`. Gradio starts
 beside ComfyUI and opens before ComfyUI's API is up; a job started that early
 waits for it. Startup never waits for background downloads, and a failed
 download only logs a warning:
 
 ```bash
-bash run_h3.sh                                # download models on first use (the default)
-bash run_h3.sh --prepare h3                   # pre-download MiniMax H3 defaults
-bash run_h3.sh --prepare h3,drama3,qwen_image # also Drama 3 and Qwen Image 2.1
-bash run_h3.sh --no-prepare                   # explicitly disable background preparation
+bash run_h3.sh                                     # download models on first use (the default)
+bash run_h3.sh --prepare h3                        # pre-download MiniMax H3 defaults
+bash run_h3.sh --prepare h3,drama3,qwen_image,haru # also Drama 3, Qwen Image 2.1, and Haru Podcast
+bash run_h3.sh --no-prepare                        # explicitly disable background preparation
 ```
 
 `h3` is the MiniMax H3 tab's default Video workflow, `drama3` the SGLang-Omni
 environment and checkpoint plus the default ASR (Qwen VoiceDesign and Stable Audio 3
-are small and download on first use), and `qwen_image` the Qwen Image 2.1 tab's
-default preset. Other checkpoints,
+are small and download on first use), `qwen_image` the Qwen Image 2.1 tab's
+default preset, and `haru` the Podcast tab's vLLM-Omni (`haru_vllm`) environment
+and Haru checkpoint (`H3_PODCAST_HARU_MODEL`, default `nvfp4`). Other checkpoints,
 encoders, VAEs and LoRAs download on first use; see the
 [H3 guide](docs/features/h3.md) for the model set and presets. Later runs refresh
 only stale files; lazy checkpoints remain local and are fetched again if missing

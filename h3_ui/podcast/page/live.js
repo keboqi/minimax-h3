@@ -623,7 +623,16 @@ window.H3PodcastLive = (() => {
         } else if (msg.type === "rollover") {
           appendMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
         } else if (msg.type === "anti_loop") {
-          appendMarker(`✦ Auto anti-loop at ${fmtTime((msg.elapsed_s || 0) * 1000)} → Nudging to a fresh angle`);
+          const st = getState();
+          const nextName = msg.next_speaker === "host_b"
+            ? (st.project?.speakers?.host_b?.name || "Host B")
+            : msg.next_speaker === "host_a"
+              ? (st.project?.speakers?.host_a?.name || "Host A")
+              : "";
+          const action = msg.reason === "monologue"
+            ? `Handing mic to ${nextName || "partner"}`
+            : `Nudging ${nextName ? `${nextName} ` : ""}to a fresh angle`;
+          appendMarker(`✦ Auto anti-loop at ${fmtTime((msg.elapsed_s || 0) * 1000)} → ${action}`);
         } else if (msg.type === "error") {
           showRunError(msg.error);
           toast(String(msg.error).split("\n")[0], true);
