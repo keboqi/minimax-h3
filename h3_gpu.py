@@ -26,6 +26,17 @@ def is_cpu_only() -> bool:
 DATACENTER_PROFILES = frozenset({"a100", "h100", "h200", "b200", "b300"})
 LARGE_VRAM_PROFILES = frozenset({"h200", "b200", "b300"})
 
+HARU_DEFAULT_CONTEXT_TOKENS = 32768
+HARU_CONTEXT_PRESETS: tuple[tuple[int, str], ...] = (
+    (8192, "8K (~18 min · low VRAM)"),
+    (16384, "16K (~36 min · compact)"),
+    (32768, "32K (~72 min · default / 96 GB peak)"),
+    (65536, "64K (~2.4 hr · H200 / B200 / B300)"),
+    (131072, "128K (~4.8 hr · H200 / B200 / B300)"),
+    (262144, "256K (~9.7 hr · B200 / B300 peak)"),
+)
+HARU_CONTEXT_TOKENS: tuple[int, ...] = tuple(tokens for tokens, _ in HARU_CONTEXT_PRESETS)
+
 
 def gpu_profile(env: Mapping[str, str] | None = None) -> str:
     """Policy selected by the launcher; no hardware queries during imports."""
@@ -74,6 +85,93 @@ def default_flux3_model() -> str:
 
 def default_drama3_checkpoint() -> str:
     return "int4" if is_a100() else "fp8"
+
+
+def haru_max_context_tokens(
+    env: Mapping[str, str] | None = None,
+    *,
+    gpu_total_gib: float | None = None,
+) -> int:
+    """Maximum safe Haru ``max_model_len`` for the active GPU profile or VRAM tier.
+
+    RTX PRO 6000 (96 GB, ``default``) and 80 GB A100/H100 peak at 32K so Haru-122B NVFP4
+    stays within its ~86 GiB footprint. H200 (141 GB) peaks at 128K; B200/B300 (180–288 GB)
+    unlock the full 256K (262,144) architectural limit.
+    """
+    profile = gpu_profile(env)
+    if profile in {"b200", "b300"}:
+        return 262144
+    if profile == "h200":
+        return 131072
+    if profile in {"a100", "h100"}:
+        return 32768
+    if gpu_total_gib is not None:
+        if gpu_total_gib >= 175.0:
+            return 262144
+        if gpu_total_gib >= 130.0:
+            return 131072
+    return HARU_DEFAULT_CONTEXT_TOKENS
+
+
+def normalize_haru_context_tokens(
+    value: object,
+    *,
+    default: int = HARU_DEFAULT_CONTEXT_TOKENS,
+) -> int:
+    """Parse a Haru context window (integer tokens or ``32k``/``128k`` shorthand) into ``[8192, 262144]``."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        raw = int(round(value))
+    else:
+        text = str(value).strip().lower().replace(",", "").replace("_", "")
+        if not text:
+            return default
+        if text.endswith("k") and text[:-1].replace(".", "", 1).isdigit():
+            raw = int(round(float(text[:-1]) * 1024))
+        else:
+            try:
+                raw = int(round(float(text)))
+            except ValueError:
+                return default
+    if raw <= 0:
+        return default
+    return max(HARU_CONTEXT_TOKENS[0], min(HARU_CONTEXT_TOKENS[-1], raw))
+
+
+def clamp_haru_context_tokens(
+    value: object,
+    env: Mapping[str, str] | None = None,
+    *,
+    gpu_total_gib: float | None = None,
+    enforce_gpu_cap: bool = True,
+) -> int:
+    """Normalize a Haru context length and optionally cap it to the active GPU's VRAM peak."""
+    tokens = normalize_haru_context_tokens(value)
+    if not enforce_gpu_cap:
+        return tokens
+    return min(tokens, haru_max_context_tokens(env, gpu_total_gib=gpu_total_gib))
+
+
+def haru_context_options(
+    env: Mapping[str, str] | None = None,
+    *,
+    gpu_total_gib: float | None = None,
+    include_locked: bool = False,
+) -> list[dict[str, object]]:
+    """Return UI context-window presets annotated with whether the active GPU supports each tier."""
+    peak = haru_max_context_tokens(env, gpu_total_gib=gpu_total_gib)
+    options: list[dict[str, object]] = []
+    for tokens, label in HARU_CONTEXT_PRESETS:
+        supported = tokens <= peak
+        if include_locked or supported:
+            options.append({
+                "tokens": tokens,
+                "minutes": round(tokens / 450.0, 1),
+                "label": label,
+                "supported": supported,
+            })
+    return options
 
 
 def attention_choices() -> list[str]:

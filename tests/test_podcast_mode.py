@@ -3744,6 +3744,103 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(saved_scn["beats"][0]["cue"], "hook")
         self.assertEqual(saved_scn["beats"][1]["speaker"], "host_b")
 
+    def test_haru_context_window_options_gpu_peaks_deploy_yaml_and_live_rollover(self) -> None:
+        import yaml
+
+        # 1) Boot API exposes context presets peaked by active GPU profile.
+        for profile, expected_peak in (
+            ("default", 32768),
+            ("h200", 131072),
+            ("b200", 262144),
+            ("b300", 262144),
+        ):
+            with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": profile}, clear=False), \
+                 mock.patch("h3_app.podcast.haru_serving.gpu_runtime.gpu_memory", return_value=None):
+                boot = self.client.get("/podcast/api/boot").json()
+                self.assertEqual(boot["haru_max_context_tokens"], expected_peak, profile)
+                supported = [o["tokens"] for o in boot["haru_context_options"] if o["supported"]]
+                self.assertEqual(max(supported), expected_peak, profile)
+
+        # 2) Project schema preserves saved max_model_len; local HaruServerConfig clamps to active GPU peak,
+        #    while remote endpoints preserve the full requested context window.
+        created = self.client.post("/podcast/api/projects", json={"title": "Ctx Window Test"}).json()
+        pid = created["project"]["project_id"]
+        patched = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={"serving": {**created["project"]["serving"], "max_model_len": 262144}},
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        proj = patched.json()["project"]
+        self.assertEqual(proj["serving"]["max_model_len"], 262144)
+
+        with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=False), \
+             mock.patch("h3_app.podcast.haru_serving.gpu_runtime.gpu_memory", return_value=(10 * 1024, 96 * 1024)):
+            local_cfg = haru_serving.HaruServerConfig.from_project(proj)
+            self.assertEqual(local_cfg.max_model_len, 32768)
+            remote_proj = {**proj, "serving": {**proj["serving"], "endpoint_url": "http://10.0.0.5:8098"}}
+            remote_cfg = haru_serving.HaruServerConfig.from_project(remote_proj)
+            self.assertEqual(remote_cfg.max_model_len, 262144)
+
+        # 3) build_parallel_deploy_config peaks max_model_len and scales KV cache by GPU VRAM tier (even at 1×).
+        base_yaml = self.root / "haru_ctx_base.yaml"
+        base_yaml.write_text(
+            yaml.safe_dump({
+                "duplex_session": {"max_sessions": 2},
+                "stages": [
+                    {"stage_id": 0, "max_num_seqs": 2, "max_model_len": 32768, "kv_cache_memory_bytes": 8 * (1024 ** 3)},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"H3_GPU_PROFILE": "default"}, clear=False):
+            rtx_cfg = yaml.safe_load(
+                haru_serving.build_parallel_deploy_config(
+                    base_yaml, self.root / "ctx_rtx.yaml",
+                    max_parallel_scenes=1, gpu_total_gib=96.0, max_model_len=262144,
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(rtx_cfg["stages"][0]["max_model_len"], 32768)
+            self.assertEqual(rtx_cfg["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
+
+            h200_cfg = yaml.safe_load(
+                haru_serving.build_parallel_deploy_config(
+                    base_yaml, self.root / "ctx_h200.yaml",
+                    max_parallel_scenes=1, gpu_total_gib=141.0, max_model_len=262144,
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(h200_cfg["stages"][0]["max_model_len"], 131072)
+            self.assertEqual(h200_cfg["stages"][0]["kv_cache_memory_bytes"], 24 * (1024 ** 3))
+
+            b200_cfg = yaml.safe_load(
+                haru_serving.build_parallel_deploy_config(
+                    base_yaml, self.root / "ctx_b200.yaml",
+                    max_parallel_scenes=1, gpu_total_gib=180.0, max_model_len=262144,
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(b200_cfg["stages"][0]["max_model_len"], 262144)
+            self.assertEqual(b200_cfg["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
+
+            b300_cfg = yaml.safe_load(
+                haru_serving.build_parallel_deploy_config(
+                    base_yaml, self.root / "ctx_b300.yaml",
+                    max_parallel_scenes=1, gpu_total_gib=288.0, max_model_len=262144,
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(b300_cfg["stages"][0]["max_model_len"], 262144)
+            self.assertEqual(b300_cfg["stages"][0]["kv_cache_memory_bytes"], 48 * (1024 ** 3))
+
+        # 4) Live Studio proactive rollover ticks scale cleanly with max_model_len.
+        self.assertEqual(live.live_rollover_ticks_for_context(32768), (live.LIVE_ROLLOVER_SOFT_TICKS, live.LIVE_ROLLOVER_HARD_TICKS))
+        s8, h8 = live.live_rollover_ticks_for_context(8192)
+        self.assertLess(s8, h8)
+        self.assertLess(h8, 8192)
+        s128, h128 = live.live_rollover_ticks_for_context(131072)
+        s256, h256 = live.live_rollover_ticks_for_context(262144)
+        self.assertGreater(h128, live.LIVE_ROLLOVER_HARD_TICKS)
+        self.assertGreater(h256, h128)
+        self.assertLess(s256, h256)
+        self.assertLess(h256, 262144)
+
 
 if __name__ == "__main__":
     unittest.main()

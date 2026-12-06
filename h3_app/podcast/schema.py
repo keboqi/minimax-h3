@@ -17,6 +17,7 @@ import uuid
 
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, normalize_haru_context_tokens
 
 SAMPLE_RATE_NATIVE = 24000
 EXPORT_SAMPLE_RATES = (32000, 48000)
@@ -294,6 +295,8 @@ def default_serving() -> dict[str, Any]:
         par = default_par
     raw_model = os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4").strip()
     model_path = _HARU_MODEL_ALIASES.get(raw_model.lower(), raw_model) or _HARU_MODEL_ALIASES["nvfp4"]
+    raw_ctx = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
+    max_model_len = normalize_haru_context_tokens(raw_ctx, default=HARU_DEFAULT_CONTEXT_TOKENS)
     return {
         "backend": backend,
         "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
@@ -301,6 +304,7 @@ def default_serving() -> dict[str, Any]:
         "model_path": model_path,
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
         "parallel_scenes": par,
+        "max_model_len": max_model_len,
     }
 
 
@@ -951,6 +955,10 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         par_val = DEFAULT_PARALLEL_SCENES
     serving["parallel_scenes"] = max(1, min(MAX_PARALLEL_SCENES, par_val))
+    serving["max_model_len"] = normalize_haru_context_tokens(
+        serving.get("max_model_len"),
+        default=base_serving["max_model_len"],
+    )
 
     raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}
     sfx_bus = {

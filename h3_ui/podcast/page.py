@@ -28,7 +28,7 @@ from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
-from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, haru_context_options, is_cpu_only
 
 from ..page_routes import (
     PageRun,
@@ -357,8 +357,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         rt = services.runtime()
         with owner_context(owner):
             decision_ready = podcast_decision.available()
+        vram = haru_serving.vram_lifecycle_status()
+        gpu_total_gib = vram.get("total_gib")
         return {
             "gpu": not is_cpu_only(),
+            "gpu_profile": gpu_profile(),
+            "haru_max_context_tokens": haru_serving.current_gpu_max_context_tokens(gpu_total_gib=gpu_total_gib),
+            "haru_context_options": haru_context_options(gpu_total_gib=gpu_total_gib, include_locked=True),
             "decision_available": decision_ready,
             "decision_model": "gemini-decision-1",
             "volume_reload": bool(
@@ -392,7 +397,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                 "openai_models": list(OPENAI_PROMPT_MODELS),
             },
-            "vram": haru_serving.vram_lifecycle_status(),
+            "vram": vram,
         }
 
     @app.get(f"{API}/projects", include_in_schema=False)

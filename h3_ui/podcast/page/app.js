@@ -133,6 +133,68 @@
   const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
   const hasGpu = () => Boolean(state.boot?.gpu);
   const hasRemoteHaru = () => Boolean((state.project?.serving?.endpoint_url || "").trim());
+  const formatCtxK = (tokens) => `${Math.round(Number(tokens || 32768) / 1024)}K`;
+  const gpuPeakContextTokens = () => Number(state.vram?.max_context_tokens || state.boot?.haru_max_context_tokens || 32768);
+  const allowAllContextOptions = () => !hasGpu() || hasRemoteHaru();
+
+  function syncContextWindowSelect(sel, rawTokens, { compact = false, remoteOverride = null } = {}) {
+    if (!sel) return;
+    const allowAll = !hasGpu() || (remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru());
+    const peak = gpuPeakContextTokens();
+    const cur = Number(rawTokens || 32768);
+    const effective = allowAll ? cur : Math.min(cur, peak);
+    const baseOpts = state.boot?.haru_context_options || [
+      { tokens: 8192, minutes: 18.2, label: "8K (~18 min · low VRAM)", supported: true },
+      { tokens: 16384, minutes: 36.4, label: "16K (~36 min · compact)", supported: true },
+      { tokens: 32768, minutes: 72.8, label: "32K (~72 min · default / 96 GB peak)", supported: true },
+      { tokens: 65536, minutes: 145.6, label: "64K (~2.4 hr · H200 / B200 / B300)", supported: peak >= 65536 },
+      { tokens: 131072, minutes: 291.3, label: "128K (~4.8 hr · H200 / B200 / B300)", supported: peak >= 131072 },
+      { tokens: 262144, minutes: 582.5, label: "256K (~9.7 hr · B200 / B300 peak)", supported: peak >= 262144 },
+    ];
+    const opts = baseOpts.map((o) => ({
+      ...o,
+      supported: allowAll ? true : Boolean(o.tokens <= peak),
+    }));
+    if (!opts.some((o) => Number(o.tokens) === effective)) {
+      opts.unshift({
+        tokens: effective,
+        minutes: Math.round((effective / 450) * 10) / 10,
+        label: `${formatCtxK(effective)} (${effective} tokens)`,
+        supported: true,
+      });
+    }
+    sel.replaceChildren(...opts.map((o) => {
+      const label = compact
+        ? `Ctx ${formatCtxK(o.tokens)}${o.supported ? "" : " (locked)"}`
+        : (o.supported ? o.label : `${o.label} [GPU limit]`);
+      return h("option", {
+        value: String(o.tokens),
+        selected: Number(o.tokens) === effective,
+        disabled: !o.supported,
+        text: label,
+      });
+    }));
+  }
+
+  function updateContextWindowHint(rawTokens, { remoteOverride = null } = {}) {
+    const hint = $("serving-context-hint");
+    if (!hint) return;
+    const peak = gpuPeakContextTokens();
+    const cur = Number(rawTokens || 32768);
+    const isRemote = remoteOverride !== null ? Boolean(remoteOverride) : hasRemoteHaru();
+    if (!hasGpu()) {
+      hint.textContent = "Workshop CPU mode · Studio GPU enforces its peak at launch (96 GB: 32K, H200: 128K, B200/B300: 256K).";
+      return;
+    }
+    if (isRemote) {
+      hint.textContent = "Remote Haru URL · all context windows unlocked.";
+      return;
+    }
+    const prof = (state.vram?.gpu_profile || state.boot?.gpu_profile || "default").toUpperCase();
+    const gpuLabel = prof === "DEFAULT" ? "RTX PRO 6000 (96 GB)" : prof;
+    const clampNote = cur > peak ? ` · project ${formatCtxK(cur)} capped to ${formatCtxK(peak)} locally` : "";
+    hint.textContent = `Peak on ${gpuLabel}: ${formatCtxK(peak)}${clampNote}`;
+  }
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
   const isJobActive = () => Boolean(state.activeRun?.active);
   const isBusy = (op = null) => (op ? state.busyOps.has(op) : state.busyOps.size > 0);
@@ -563,7 +625,8 @@
         ? `${v.backend} · Haru Warm (${vramUsage})`
         : `${v.backend || "haru_vllm"} · ${v.haru_state || "idle"} (${vramUsage})`;
       $("vram-usage-detail").textContent = vramUsage;
-      $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 76.5} GiB`;
+      const ctxK = Math.round((v.context_tokens || 32768) / 1024);
+      $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 86} GiB · ${ctxK}K ctx`;
     }
     const evictBtn = $("btn-evict-haru");
     if (evictBtn) {
@@ -580,6 +643,8 @@
       $("serving-port").value = String(s.port || 8098);
       $("serving-sleep").value = s.sleep_mode || "auto";
       $("serving-model").value = s.model_path || "";
+      syncContextWindowSelect($("serving-context-window"), s.max_model_len || 32768);
+      updateContextWindowHint(s.max_model_len || 32768);
     }
 
     const scenes = state.project?.scenes || [];
@@ -1092,6 +1157,15 @@
       modelSel.replaceChildren(...opts.map((m) =>
         h("option", { value: m.id, selected: m.id === curModel, text: m.label }),
       ));
+    }
+    const ctxSel = $("render-context-select");
+    if (ctxSel) {
+      syncContextWindowSelect(ctxSel, state.project.serving?.max_model_len || 32768, { compact: true });
+      ctxSel.disabled = state.project.serving?.backend !== "haru_vllm";
+      const peak = gpuPeakContextTokens();
+      ctxSel.title = allowAllContextOptions()
+        ? "Haru context window (max_model_len)"
+        : `Haru context window (peaked at ${formatCtxK(peak)} on this GPU; H200: 128K, B200/B300: 256K)`;
     }
     const parSel = $("render-parallel-select");
     if (parSel) {
@@ -2001,8 +2075,16 @@
     renderTopbarAndStepper();
   }));
 
+  $("serving-url")?.addEventListener("input", (e) => {
+    const remote = Boolean((e.target.value || "").trim());
+    const curVal = Number($("serving-context-window")?.value || state.project?.serving?.max_model_len || 32768);
+    syncContextWindowSelect($("serving-context-window"), curVal, { remoteOverride: remote });
+    updateContextWindowHint(curVal, { remoteOverride: remote });
+  });
+
   $("btn-save-serving").addEventListener("click", guard(async () => {
     if (!state.project) return;
+    const chosenCtx = Number($("serving-context-window")?.value || state.project.serving?.max_model_len || 32768);
     state.project.serving = {
       ...state.project.serving,
       backend: $("serving-backend").value,
@@ -2010,10 +2092,11 @@
       port: Number($("serving-port").value || 8098),
       sleep_mode: $("serving-sleep").value,
       model_path: $("serving-model").value.trim(),
+      max_model_len: chosenCtx,
     };
     await persistProject();
     $("serving-menu").open = false;
-    toast(`Saved Haru serving config (${state.project.serving.backend}).`);
+    toast(`Saved Haru serving config (${state.project.serving.backend} · ${formatCtxK(state.project.serving.max_model_len)} ctx).`);
   }));
 
   // Step 1 controls
@@ -2291,6 +2374,16 @@
     $("serving-model").value = e.target.value;
     await persistProject({ serving: state.project.serving });
     toast(`Switched Haru model to ${e.target.value}.`);
+  }));
+
+  $("render-context-select")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    const tokens = Number(e.target.value || 32768);
+    state.project.serving.max_model_len = tokens;
+    syncContextWindowSelect($("serving-context-window"), tokens);
+    updateContextWindowHint(tokens);
+    await persistProject({ serving: state.project.serving });
+    toast(`Haru context window set to ${formatCtxK(tokens)} (${tokens.toLocaleString()} tokens).`);
   }));
 
   $("render-parallel-select").addEventListener("change", guard(async (e) => {

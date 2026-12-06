@@ -404,6 +404,33 @@ print(json.dumps(dict(
                 self.assertEqual(payload["values"]["stage_model_offload"], requires_offload, profile)
                 self.assertEqual(bool(payload["locked"].get("stage_model_offload")), requires_offload, profile)
 
+    def test_haru_context_window_policy_peaked_by_gpu(self):
+        expected_peaks = {
+            "default": 32768,
+            "a100": 32768,
+            "h100": 32768,
+            "h200": 131072,
+            "b200": 262144,
+            "b300": 262144,
+        }
+        for profile, expected_peak in expected_peaks.items():
+            with patch.dict(os.environ, H3_GPU_PROFILE=profile):
+                self.assertEqual(h3_gpu.haru_max_context_tokens(), expected_peak, profile)
+                self.assertEqual(h3_gpu.clamp_haru_context_tokens(262144), expected_peak, profile)
+                self.assertEqual(h3_gpu.clamp_haru_context_tokens("256k"), expected_peak, profile)
+                self.assertEqual(h3_gpu.clamp_haru_context_tokens(16384), 16384, profile)
+                self.assertEqual(h3_gpu.clamp_haru_context_tokens(262144, enforce_gpu_cap=False), 262144, profile)
+                opts = h3_gpu.haru_context_options(include_locked=True)
+                supported_tokens = [o["tokens"] for o in opts if o["supported"]]
+                self.assertEqual(max(supported_tokens), expected_peak, profile)
+
+        # Fallback VRAM detection when H3_GPU_PROFILE is default / unset.
+        with patch.dict(os.environ, H3_GPU_PROFILE="default"):
+            self.assertEqual(h3_gpu.haru_max_context_tokens(gpu_total_gib=96.0), 32768)
+            self.assertEqual(h3_gpu.haru_max_context_tokens(gpu_total_gib=141.0), 131072)
+            self.assertEqual(h3_gpu.haru_max_context_tokens(gpu_total_gib=180.0), 262144)
+            self.assertEqual(h3_gpu.haru_max_context_tokens(gpu_total_gib=288.0), 262144)
+
 
 if __name__ == '__main__':
     unittest.main()

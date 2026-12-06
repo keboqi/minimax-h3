@@ -32,7 +32,17 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
 from h3_app.workers import env as worker_env
-from h3_gpu import CPU_ONLY_MESSAGE, LARGE_VRAM_PROFILES, gpu_profile, is_cpu_only, is_large_vram_gpu
+from h3_gpu import (
+    CPU_ONLY_MESSAGE,
+    HARU_DEFAULT_CONTEXT_TOKENS,
+    LARGE_VRAM_PROFILES,
+    clamp_haru_context_tokens,
+    gpu_profile,
+    haru_max_context_tokens,
+    is_cpu_only,
+    is_large_vram_gpu,
+    normalize_haru_context_tokens,
+)
 from h3_requirements import TORCH_INDEX
 
 from .schema import (
@@ -266,22 +276,86 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
     return venv
 
 
+def current_gpu_total_gib() -> float | None:
+    """Return total local GPU VRAM in GiB when available, else ``None``."""
+    mem = gpu_runtime.gpu_memory()
+    return round(mem[1] / 1024.0, 1) if mem else None
+
+
+def current_gpu_max_context_tokens(*, gpu_total_gib: float | None = None) -> int:
+    """Return the active GPU's maximum safe Haru ``max_model_len``."""
+    total_gib = current_gpu_total_gib() if gpu_total_gib is None else gpu_total_gib
+    return haru_max_context_tokens(gpu_total_gib=total_gib)
+
+
+def effective_haru_max_model_len(
+    requested: int | None = None,
+    *,
+    gpu_total_gib: float | None = None,
+    remote: bool = False,
+) -> int:
+    """Resolve effective Haru ``max_model_len`` (peaked by local GPU unless targeting a remote URL)."""
+    env_raw = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
+    raw_val: Any = env_raw if env_raw else (requested if requested is not None else HARU_DEFAULT_CONTEXT_TOKENS)
+    if remote:
+        return normalize_haru_context_tokens(raw_val)
+    total_gib = current_gpu_total_gib() if gpu_total_gib is None else gpu_total_gib
+    return clamp_haru_context_tokens(raw_val, gpu_total_gib=total_gib, enforce_gpu_cap=True)
+
+
+def _kv_cache_bytes_for_gpu(
+    gpu_total_gib: float | None,
+    *,
+    max_model_len: int | None = None,
+) -> int | None:
+    """Select an expanded KV-cache pool on high-VRAM GPUs while preserving stock 8 GiB on 96 GB cards."""
+    env_kv_gib = os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip()
+    if env_kv_gib:
+        try:
+            gib_val = float(env_kv_gib)
+            if gib_val >= 4.0:
+                return int(round(gib_val * (1024 ** 3)))
+        except ValueError:
+            return None
+        return None
+    if gpu_total_gib is None:
+        return None
+    eff_ctx = int(max_model_len or HARU_DEFAULT_CONTEXT_TOKENS)
+    if gpu_total_gib >= 220.0:
+        return (48 if eff_ctx >= 262144 else 32) * (1024 ** 3)
+    if gpu_total_gib >= 175.0:
+        return (32 if eff_ctx >= 262144 else 24) * (1024 ** 3)
+    if gpu_total_gib >= 130.0:
+        return 24 * (1024 ** 3)
+    return None
+
+
 def build_parallel_deploy_config(
     base_yaml: Path,
     target_yaml: Path,
     *,
     max_parallel_scenes: int = MAX_PARALLEL_SCENES,
     gpu_total_gib: float | None = None,
+    max_model_len: int | None = None,
 ) -> Path:
-    """Tune a bundled `haru_vllm` deploy YAML so up to `max_parallel_scenes` chapters (2× sessions) run in one GPU batch.
+    """Tune a bundled `haru_vllm` deploy YAML for parallel sessions, context window, and GPU VRAM tier.
 
-    Preserves stock `max_model_len` (32,768 tokens) and `kv_cache_memory_bytes` (8 GiB) on 96 GB GPUs.
-    On high-VRAM GPUs (`gpu_total_gib >= 140`, e.g. H200 / B200 / B300), expands `kv_cache_memory_bytes`
-    (24–32 GiB) and `max_num_seqs` (2× CFG headroom per session) so parallel duplex batches do not suffer
-    KV/DeltaNet preemption or silent PAD stalls.
+    Preserves stock `max_model_len` (32,768 tokens) and `kv_cache_memory_bytes` (8 GiB) on 96 GB GPUs
+    so Haru-122B NVFP4 stays within its ~86 GiB peak. On high-VRAM GPUs (`H200` / `B200` / `B300`),
+    unlocks larger context windows (up to 128K on H200 and 256K on B200/B300), expands
+    `kv_cache_memory_bytes` (24–48 GiB), and reserves 2× CFG sequence slots so parallel duplex batches
+    do not suffer KV/DeltaNet preemption or silent PAD stalls.
     """
     par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
-    if par <= 1:
+    env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
+    custom_max_len: int | None = None
+    if env_max_len or max_model_len is not None:
+        raw_ctx: Any = env_max_len if env_max_len else max_model_len
+        custom_max_len = clamp_haru_context_tokens(raw_ctx, gpu_total_gib=gpu_total_gib, enforce_gpu_cap=True)
+
+    custom_kv_bytes = _kv_cache_bytes_for_gpu(gpu_total_gib, max_model_len=custom_max_len)
+
+    if par <= 1 and custom_max_len is None and custom_kv_bytes is None:
         return base_yaml
     data = yaml.safe_load(Path(base_yaml).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -292,26 +366,9 @@ def build_parallel_deploy_config(
     if isinstance(duplex, dict):
         duplex["max_sessions"] = max(int(duplex.get("max_sessions") or 2), target_sessions)
 
-    env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
-    custom_max_len = int(env_max_len) if env_max_len.isdigit() and int(env_max_len) >= 4096 else None
-
-    env_kv_gib = os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip()
-    custom_kv_bytes: int | None = None
-    if env_kv_gib:
-        try:
-            gib_val = float(env_kv_gib)
-            if gib_val >= 4.0:
-                custom_kv_bytes = int(round(gib_val * (1024 ** 3)))
-        except ValueError:
-            custom_kv_bytes = None
-    elif gpu_total_gib is not None and gpu_total_gib >= 220.0:
-        custom_kv_bytes = 32 * (1024 ** 3)
-    elif gpu_total_gib is not None and gpu_total_gib >= 140.0:
-        custom_kv_bytes = 24 * (1024 ** 3)
-
-    # On large-VRAM GPUs (B200/B300), reserve 2× CFG slots per duplex session so Stage-0 schedules
+    # On large-VRAM GPUs (H200/B200/B300), reserve 2× CFG slots per duplex session so Stage-0 schedules
     # conditional + unconditional passes in lockstep without splitting or preempting active streams.
-    target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 140.0) else target_sessions
+    target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else target_sessions
 
     stages = data.get("stages")
     if isinstance(stages, list):
@@ -334,7 +391,13 @@ def build_parallel_deploy_config(
     return target_yaml
 
 
-def _resolve_deploy_config_path(venv: Path, model_path: str, *, logs_dir: Path | None = None) -> Path:
+def _resolve_deploy_config_path(
+    venv: Path,
+    model_path: str,
+    *,
+    logs_dir: Path | None = None,
+    max_model_len: int | None = None,
+) -> Path:
     override = os.getenv("H3_PODCAST_HARU_DEPLOY_CONFIG", "").strip()
     if override:
         path = Path(override)
@@ -361,12 +424,26 @@ def _resolve_deploy_config_path(venv: Path, model_path: str, *, logs_dir: Path |
         max_par = max(1, min(MAX_PARALLEL_SCENES, int(raw_max_par)))
     except ValueError:
         max_par = MAX_PARALLEL_SCENES
-    if max_par > 1 and logs_dir is not None:
-        mem = gpu_runtime.gpu_memory()
-        gpu_total_gib = round(mem[1] / 1024.0, 1) if mem else None
-        tier = f"_vram{int(gpu_total_gib)}g" if (gpu_total_gib is not None and gpu_total_gib >= 140.0) else ""
-        tuned = logs_dir / f"{path.stem}_parallel{max_par}{tier}.yaml"
-        return build_parallel_deploy_config(path, tuned, max_parallel_scenes=max_par, gpu_total_gib=gpu_total_gib)
+    gpu_total_gib = current_gpu_total_gib()
+    eff_ctx = effective_haru_max_model_len(max_model_len, gpu_total_gib=gpu_total_gib, remote=False)
+    needs_tuning = (
+        max_par > 1
+        or eff_ctx != HARU_DEFAULT_CONTEXT_TOKENS
+        or (gpu_total_gib is not None and gpu_total_gib >= 130.0)
+        or bool(os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip())
+        or bool(os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip())
+    )
+    if needs_tuning and logs_dir is not None:
+        tier = f"_vram{int(gpu_total_gib)}g" if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else ""
+        ctx_tag = f"_ctx{eff_ctx}" if eff_ctx != HARU_DEFAULT_CONTEXT_TOKENS else ""
+        tuned = logs_dir / f"{path.stem}_parallel{max_par}{tier}{ctx_tag}.yaml"
+        return build_parallel_deploy_config(
+            path,
+            tuned,
+            max_parallel_scenes=max_par,
+            gpu_total_gib=gpu_total_gib,
+            max_model_len=eff_ctx,
+        )
     return path
 
 
@@ -510,6 +587,7 @@ class HaruServerConfig:
     port: int = HARU_DEFAULT_PORT
     model_path: str = HARU_DEFAULT_MODEL
     sleep_mode: str = "auto"
+    max_model_len: int = HARU_DEFAULT_CONTEXT_TOKENS
 
     @classmethod
     def from_project(cls, project: dict[str, Any]) -> "HaruServerConfig":
@@ -518,12 +596,19 @@ class HaruServerConfig:
         backend = str(serving.get("backend") or base["backend"]).strip()
         if backend not in SERVING_BACKENDS:
             backend = DEFAULT_SERVING_BACKEND
+        endpoint_url = str(serving.get("endpoint_url") or base["endpoint_url"]).strip()
+        raw_ctx = serving.get("max_model_len")
+        ctx_tokens = effective_haru_max_model_len(
+            raw_ctx if raw_ctx is not None else base["max_model_len"],
+            remote=bool(endpoint_url),
+        )
         return cls(
             backend=backend,
-            endpoint_url=str(serving.get("endpoint_url") or base["endpoint_url"]).strip(),
+            endpoint_url=endpoint_url,
             port=int(serving.get("port") or base["port"]),
             model_path=str(serving.get("model_path") or base["model_path"]).strip(),
             sleep_mode="off" if str(serving.get("sleep_mode") or base["sleep_mode"]).lower() == "off" else "auto",
+            max_model_len=ctx_tokens,
         )
 
     @property
@@ -641,7 +726,12 @@ class ManagedHaruServer:
             if not vllm_bin.is_file():
                 raise H3Error(f"vLLM CLI not found at {vllm_bin}.")
 
-            deploy_yaml = _resolve_deploy_config_path(venv, self.config.model_path, logs_dir=logs_dir)
+            deploy_yaml = _resolve_deploy_config_path(
+                venv,
+                self.config.model_path,
+                logs_dir=logs_dir,
+                max_model_len=self.config.max_model_len,
+            )
             download_log = logs_dir / f"haru-download-{time.strftime('%Y%m%d-%H%M%S')}.log"
             resolved_model = _ensure_haru_checkpoint(
                 venv,
@@ -923,12 +1013,21 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
     else:
         haru_state = "evicted"
 
+    gpu_peak_ctx = haru_max_context_tokens(gpu_total_gib=total_gib)
+    eff_ctx = effective_haru_max_model_len(
+        cfg.max_model_len,
+        gpu_total_gib=total_gib,
+        remote=bool(cfg.endpoint_url),
+    )
+
     if cfg.backend == "haru_llama":
         est_gib = 18.0
     elif "4b" in cfg.model_path.lower():
         est_gib = 10.0
     else:
-        est_gib = 76.5
+        kv_bytes = _kv_cache_bytes_for_gpu(total_gib, max_model_len=eff_ctx)
+        kv_gib = (kv_bytes / (1024 ** 3)) if kv_bytes is not None else 8.0
+        est_gib = round(76.5 + kv_gib + 1.5, 1)
 
     return {
         "backend": cfg.backend,
@@ -940,6 +1039,9 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool 
         "used_gib": used_gib,
         "total_gib": total_gib,
         "estimated_haru_gib": est_gib,
+        "gpu_profile": gpu_profile(),
+        "context_tokens": eff_ctx,
+        "max_context_tokens": gpu_peak_ctx,
         "cpu_only": is_cpu_only(),
     }
 

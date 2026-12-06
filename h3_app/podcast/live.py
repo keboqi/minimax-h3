@@ -64,6 +64,19 @@ LIVE_PIVOT_MAX_WAIT_TICKS = 38  # ~5.0 s max wait so hosts finish their sentence
 # Reactive recovery in run() also handles smaller custom/legacy max_model_len servers seamlessly.
 LIVE_ROLLOVER_SOFT_TICKS = 22500  # ~50.0 min: roll over on the next natural pause
 LIVE_ROLLOVER_HARD_TICKS = 24750  # ~55.0 min: force seamless rollover with ~8,000 tokens headroom
+
+
+def live_rollover_ticks_for_context(max_model_len: int | None) -> tuple[int, int]:
+    """Scale proactive Live Studio KV rollover thresholds to the active Haru ``max_model_len``."""
+    ctx = int(max_model_len or 32768)
+    if ctx == 32768:
+        return (LIVE_ROLLOVER_SOFT_TICKS, LIVE_ROLLOVER_HARD_TICKS)
+    # Reserve enough tokens for system prompt + 12 s reference audio anchor + safety margin.
+    headroom = min(8018, max(2048, int(round(ctx * 0.245))))
+    hard = max(900, ctx - headroom)
+    soft_margin = min(2250, max(450, int(round(hard * 0.10))))
+    soft = max(600, hard - soft_margin)
+    return (soft, hard)
 LIVE_TEMPERATURE = 0.80  # richer live spontaneity (haru_vllm fixes repetition_penalty=1.0 internally)
 LIVE_ANTI_LOOP_TEMPERATURE = 0.86
 LIVE_TOP_K = 40
@@ -1284,8 +1297,8 @@ class LiveSimulatorRunner:
         *,
         pace_realtime: bool = True,
         max_ticks: int | None = None,
-        rollover_soft_ticks: int = LIVE_ROLLOVER_SOFT_TICKS,
-        rollover_hard_ticks: int = LIVE_ROLLOVER_HARD_TICKS,
+        rollover_soft_ticks: int | None = None,
+        rollover_hard_ticks: int | None = None,
         anti_loop_cooldown_ticks: int = LIVE_ANTI_LOOP_COOLDOWN_TICKS,
         monologue_window_ticks: int = LIVE_MONOLOGUE_WINDOW_TICKS,
         monologue_dominant_ticks: int = LIVE_MONOLOGUE_DOMINANT_TICKS,
@@ -1293,11 +1306,12 @@ class LiveSimulatorRunner:
         pivot_max_wait_ticks: int = LIVE_PIVOT_MAX_WAIT_TICKS,
     ) -> LiveTakeRecord:
         """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
+        default_soft, default_hard = live_rollover_ticks_for_context(self.config.max_model_len)
         cap_ticks = int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
         if max_ticks is not None:
             cap_ticks = min(cap_ticks, max_ticks)
-        soft_rollover = max(2, int(rollover_soft_ticks))
-        hard_rollover = max(soft_rollover, int(rollover_hard_ticks))
+        soft_rollover = max(2, int(default_soft if rollover_soft_ticks is None else rollover_soft_ticks))
+        hard_rollover = max(soft_rollover, int(default_hard if rollover_hard_ticks is None else rollover_hard_ticks))
         anti_loop_cooldown = max(1, int(anti_loop_cooldown_ticks))
         pivot_max_wait = max(1, int(pivot_max_wait_ticks))
         encoder: LiveMp3Encoder | None = None
@@ -1855,6 +1869,7 @@ __all__ = [
     "LiveSimulatorRunner",
     "LiveTakeRecord",
     "detect_repetition_loop",
+    "live_rollover_ticks_for_context",
     "normalize_live_beats",
     "normalize_live_scenario",
     "save_live_take_to_project",
