@@ -27,7 +27,9 @@ from h3_app.config import RuntimeConfig
 from h3_app.drama3.serving import environment as omni_env
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS, check_cancelled
+from h3_app.workers import env as worker_env
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+from h3_requirements import DRAMA3_SGLANG_OMNI_REPO, DRAMA3_SGLANG_OVERRIDES, DRAMA3_SGLANG_PIP_FLAGS, DRAMA3_SGLANG_PYTHON, DRAMA3_SGLANG_TORCH_BACKEND
 
 from .schema import (
     DEFAULT_GUIDANCE_SCALE,
@@ -45,9 +47,53 @@ from .speakers import build_scene_reference_chain, compile_render_card, resolve_
 HARU_DEFAULT_PORT = 8098
 HARU_NVFP4_MIB = int(76.5 * 1024)
 HARU_GGUF_MIB = int(18.0 * 1024)
+HARU_SGLANG_READY_MARKER = "h3-haru-sglang-ready.txt"
+HARU_SGLANG_REF = os.getenv("H3_PODCAST_SGLANG_OMNI_REF", "main")
 MIN_SCENE_FRAMES = 30  # ~4.0 s minimum before mutual PAD can end a scene
 MAX_SCENE_FRAMES = 128  # ~17.1 s hard cap per modular scene
 PAD_RMS_THRESHOLD = 0.0045
+
+
+def _haru_sglang_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    python = str(venv / "bin" / "python")
+    overrides = str(venv / "h3-overrides.txt")
+    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
+    ref = os.getenv("H3_PODCAST_SGLANG_OMNI_REF", HARU_SGLANG_REF).strip() or "main"
+    return [
+        [*uv_cmd, "venv", "--python", DRAMA3_SGLANG_PYTHON, "--seed", str(venv)],
+        [python, "-c", f"open({overrides!r}, 'w').write({DRAMA3_SGLANG_OVERRIDES!r})"],
+        [
+            *uv_cmd,
+            "pip",
+            "install",
+            "--python",
+            python,
+            *DRAMA3_SGLANG_PIP_FLAGS,
+            f"--torch-backend={DRAMA3_SGLANG_TORCH_BACKEND}",
+            "--overrides",
+            overrides,
+            f"sglang-omni @ git+{DRAMA3_SGLANG_OMNI_REPO}@{ref}",
+        ],
+    ]
+
+
+def _prepare_haru_sglang_venv(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None]) -> Path:
+    configured = os.getenv("H3_PODCAST_HARU_VENV", "").strip()
+    venv = Path(configured) if configured else (runtime.script_dir / "h3" / "haru-sglang-venv")
+    ref = os.getenv("H3_PODCAST_SGLANG_OMNI_REF", HARU_SGLANG_REF).strip() or "main"
+    worker_env.prepare_venv(
+        venv,
+        log_path,
+        name="Haru SGLang-Omni",
+        label="SGLang-Omni (Haru-122B)",
+        fingerprint=f"haru-sglang-omni|{DRAMA3_SGLANG_PYTHON}|{DRAMA3_SGLANG_OMNI_REPO}|{ref}|{DRAMA3_SGLANG_TORCH_BACKEND}",
+        ready_marker=HARU_SGLANG_READY_MARKER,
+        install_commands=_haru_sglang_install_commands,
+        timeout=2400,
+        env=omni_env.install_env(venv),
+        report=report,
+    )
+    return venv
 
 COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
 
@@ -118,10 +164,18 @@ class ManagedHaruServer:
                 continue
         return False
 
+    def log_tail(self, lines: int = 20) -> str:
+        try:
+            text = self.log_path.read_text(encoding="utf-8", errors="replace") if self.log_path else ""
+            return "\n".join(text.splitlines()[-lines:]) or "(empty log)"
+        except OSError:
+            return "(no log)"
+
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
         *,
+        hf_token: str | None = None,
         report: Callable[[str], None] = lambda _m: None,
         evict_others: bool = True,
     ) -> None:
@@ -140,7 +194,7 @@ class ManagedHaruServer:
                 "Start the server (or switch to managed SGLang-Omni on Linux) and retry."
             )
 
-        # Managed local SGLang-Omni launch (reuses the isolated Drama 3 SGLang-Omni venv on Linux).
+        # Managed local SGLang-Omni launch (dedicated Haru SGLang-Omni venv on Linux/Colab).
         with self._lock:
             if self.healthy():
                 return
@@ -158,15 +212,15 @@ class ManagedHaruServer:
 
                 drama_server.release_all()
 
-            venv = omni_env.default_venv(self.runtime.script_dir)
+            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            setup_log = logs_dir / f"haru-setup-{time.strftime('%Y%m%d-%H%M%S')}.log"
             report("Preparing SGLang-Omni environment for Haru-122B-A10B-Preview")
-            omni_env.prepare(venv, log=report)
+            venv = _prepare_haru_sglang_venv(self.runtime, setup_log, report=report)
             sgl_bin = omni_env.executable(venv, "sgl-omni")
             if not sgl_bin.is_file():
                 raise H3Error(f"SGLang-Omni CLI not found at {sgl_bin}.")
 
-            logs_dir = (self.runtime.output_dir / "podcast_serving").resolve()
-            logs_dir.mkdir(parents=True, exist_ok=True)
             self.log_path = logs_dir / f"haru-sglang-omni-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
 
@@ -180,11 +234,18 @@ class ManagedHaruServer:
                 "--port",
                 str(self.config.port),
             ]
-            if self.config.sleep_mode == "auto":
-                cmd.append("--enable-sleep-mode")
 
             env = omni_env.install_env(venv)
-            report(f"Starting SGLang-Omni Haru server on port {self.config.port}")
+            env["HF_XET_HIGH_PERFORMANCE"] = "1"
+            if Path(self.config.model_path).is_dir():
+                env["HF_HUB_OFFLINE"] = "1"
+            else:
+                env["HF_HUB_OFFLINE"] = "0"
+                env["TRANSFORMERS_OFFLINE"] = "0"
+            if hf_token:
+                env["HF_TOKEN"] = hf_token
+
+            report(f"Starting SGLang-Omni Haru server on port {self.config.port}…")
             self.process = subprocess.Popen(
                 cmd,
                 env=env,
@@ -198,14 +259,17 @@ class ManagedHaruServer:
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
-                    raise H3Error(f"SGLang-Omni Haru server exited early (code {self.process.returncode}). See {self.log_path}.")
+                    raise H3Error(
+                        f"SGLang-Omni Haru server exited early (code {self.process.returncode}).\n"
+                        f"Log ({self.log_path}):\n{self.log_tail()}"
+                    )
                 if self.healthy(timeout=1.5):
                     self.sleeping = False
                     report("SGLang-Omni Haru-122B server is warm and ready")
                     return
                 time.sleep(1.5)
             self.stop()
-            raise H3Error("Timed out waiting for SGLang-Omni Haru-122B server to become ready.")
+            raise H3Error(f"Timed out waiting for SGLang-Omni Haru-122B server.\n{self.log_tail()}")
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         """Ask SGLang-Omni / vLLM-Omni to sleep weights to host RAM; falls back to stop() if local."""
@@ -579,6 +643,7 @@ def render_dual_stem_scene(
     runtime: RuntimeConfig,
     *,
     free_gpu: Callable[[], None],
+    hf_token: str | None = None,
     guidance_scale: float | None = None,
     director_tweak: str | None = None,
     report: Callable[[str], None] = lambda _m: None,
@@ -592,7 +657,7 @@ def render_dual_stem_scene(
 
     cfg = HaruServerConfig.from_project(project)
     server = shared_haru_server(runtime, cfg)
-    server.ensure_ready(free_gpu, report=report)
+    server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
 
     host_a_cfg = project["speakers"]["host_a"]
     host_b_cfg = project["speakers"]["host_b"]

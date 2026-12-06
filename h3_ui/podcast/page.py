@@ -378,7 +378,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         run = PageRun(owner=owner, storyboard_id=id, kind="voice_design", status="Synthesizing voice preset…")
 
         def work(active_run: PageRun) -> None:
-            def _do():
+            def _do(*_args):
                 preset, prepared = podcast_speakers.design_and_save_preset(
                     name=name,
                     description=description,
@@ -463,7 +463,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         )
 
         def work(active_run: PageRun) -> None:
-            def _do():
+            def _do(*_args):
                 cur = st.load(id)
                 pdir = st.project_dir(id)
                 for step_num, idx in enumerate(indices, start=1):
@@ -476,6 +476,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         idx,
                         services.runtime(),
                         free_gpu=services.free_gpu,
+                        hf_token=services.hf_token(),
                         guidance_scale=float(guidance_override) if guidance_override is not None else None,
                         director_tweak=str(tweak_override) if tweak_override is not None else None,
                         report=lambda m: setattr(active_run, "status", m),
@@ -531,7 +532,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         )
 
         def work(active_run: PageRun) -> None:
-            def _do():
+            def _do(*_args):
                 cur = st.load(id)
                 pdir = st.project_dir(id)
                 total_words = 0
@@ -629,7 +630,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         run = PageRun(owner=owner, storyboard_id=id, kind="sfx", status="Synthesizing Track 3 SFX cues…")
 
         def work(active_run: PageRun) -> None:
-            def _do():
+            def _do(*_args):
                 cur = st.load(id)
                 pdir = st.project_dir(id)
                 for idx in indices:

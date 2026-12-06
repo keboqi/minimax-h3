@@ -426,6 +426,32 @@ class PodcastFastApiTests(unittest.TestCase):
         deduped = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": dup_reply}).json()
         self.assertEqual([s["scene_id"] for s in deduped["project"]["scenes"]], ["sc_01", "sc_02"])
 
+        # Background run_job execution test: render route executes through real JOBS.accept + execute_accepted.
+        import time
+
+        def fake_render(project, project_dir, scene_index, _runtime, **_kwargs):
+            sc = project["scenes"][scene_index]
+            samples = np.zeros(12 * schema.FRAME_SAMPLES, dtype=np.float32)
+            pcm.write_wav(samples, 24000, project_dir / sc["stems"]["host_a_wav"])
+            pcm.write_wav(samples, 24000, project_dir / sc["stems"]["host_b_wav"])
+            sc["duration_samples"] = len(samples)
+            return {"scene_id": sc["scene_id"], "duration_samples": len(samples)}
+
+        with mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scene", side_effect=fake_render):
+            started = self.client.post(f"/podcast/api/project/render?id={pid}", json={})
+            self.assertEqual(started.status_code, 200, started.text)
+            run_id = started.json()["run"]["id"]
+            deadline = time.monotonic() + 5.0
+            run_state = None
+            while time.monotonic() < deadline:
+                run_state = self.client.get(f"/podcast/api/runs/{run_id}").json()["run"]
+                if not run_state["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(run_state)
+            self.assertFalse(run_state["active"])
+            self.assertIsNone(run_state["error"], f"Render run failed: {run_state}")
+
     def test_podcast_frontend_assets_and_browser_copy_prompt_and_gemini_models(self) -> None:
         import re
 
