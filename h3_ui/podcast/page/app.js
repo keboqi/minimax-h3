@@ -1428,9 +1428,11 @@
         if (msg.text_a) appendLiveTranscript("host_a", msg.text_a);
         if (msg.text_b) appendLiveTranscript("host_b", msg.text_b);
       } else if (msg.type === "pivoting") {
-        appendLiveMarker(`⚡ Pivoting live → ${msg.twist || msg.topic || "updated personas & background"}…`);
+        const langTag = msg.language ? `[${String(msg.language).toUpperCase()}] ` : "";
+        appendLiveMarker(`⚡ Pivoting live ${langTag}→ ${msg.twist || msg.topic || "updated direction"}…`);
       } else if (msg.type === "pivoted") {
-        appendLiveMarker(`✓ Live pivot active at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+        const langTag = msg.language ? ` [${String(msg.language).toUpperCase()}]` : "";
+        appendLiveMarker(`✓ Live pivot active${langTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
       } else if (msg.type === "error") {
         showRunError(msg.error);
         toast(String(msg.error).split("\n")[0], true);
@@ -2103,6 +2105,13 @@
 
   $("live-cfg").addEventListener("input", (e) => {
     $("live-cfg-val").textContent = Number(e.target.value).toFixed(2);
+  });
+
+  $("live-language").addEventListener("change", (e) => {
+    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
+      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
+      toast(`Live language switch queued → ${e.target.selectedOptions[0]?.textContent || e.target.value || "Auto"}!`);
+    }
   });
 
   document.querySelectorAll("#live-twist-chips button").forEach((b) => {

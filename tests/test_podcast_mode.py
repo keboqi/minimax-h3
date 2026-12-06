@@ -930,9 +930,10 @@ class PodcastFastApiTests(unittest.TestCase):
                             ws.send_json({"type": "mix", "vol_a": 0.9, "vol_b": 1.1, "mute_a": False, "mute_b": False})
                             ws.send_json({
                                 "type": "pivot",
-                                "topic": "Breaking news: AGI just passed the Turing test",
-                                "persona_a": "Suddenly cautious and stunned.",
-                                "twist": "A live news alert interrupts the show!",
+                                "language": "zh",
+                                "topic": "突发新闻：AGI 刚刚通过图灵测试",
+                                "persona_a": "突然变得谨慎而震惊的科技创始人。",
+                                "twist": "一条突发新闻打断了节目！",
                                 "immediate": True,
                             })
                         elif ev.get("type") == "ended":
@@ -954,12 +955,16 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(ws_mp3_bytes[0], 0xFF)
         self.assertEqual(ws_mp3_bytes[1] & 0xE0, 0xE0)
 
+        pivoted_ev = next((e for e in json_events if e.get("type") == "pivoted"), None)
         self.assertTrue(any(e.get("type") == "pivoting" for e in json_events))
-        self.assertTrue(any(e.get("type") == "pivoted" for e in json_events))
-        # Two initial sessions + two hot-swapped sessions with the updated twist/persona.
+        self.assertIsNotNone(pivoted_ev)
+        self.assertEqual(pivoted_ev.get("language"), "zh")
+        # Two initial English sessions + two hot-swapped Chinese sessions with switch cue & updated persona.
         self.assertEqual(len(opened_cards), 4)
-        self.assertIn("live news alert", opened_cards[2].lower())
-        self.assertIn("suddenly cautious", opened_cards[2].lower())
+        self.assertIn("[Your Persona]", opened_cards[0])
+        self.assertIn("【你的人物设定】", opened_cards[2])
+        self.assertIn("切换为自然流畅的中文", opened_cards[2])
+        self.assertIn("突发新闻打断了节目", opened_cards[2])
 
         # 4) Save recorded live take as a new dual-stem lossless WAV chapter!
         saved = self.client.post(f"/podcast/api/live/save?id={pid}", json={"title": "Live MP3 Take"})

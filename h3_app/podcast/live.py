@@ -327,6 +327,7 @@ class LiveSimulatorRunner:
         self.recent_utterances: deque[tuple[str, str]] = deque(maxlen=LIVE_TRANSCRIPT_HISTORY)
         self._buf_a = ""
         self._buf_b = ""
+        self._active_lang = ""
 
         self.record = LiveTakeRecord(
             project_id=project["project_id"],
@@ -430,15 +431,38 @@ class LiveSimulatorRunner:
             return f"刚才你们刚刚聊到：{joined}。请顺着刚才的话题自然衔接并回应最新变化。"
         return f"Just moments ago in this conversation: {joined}. React naturally from where you just left off."
 
-    def _compile_pair_cards(self, direction: LiveDirection, *, include_recent: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _resolve_direction_language(self, direction: LiveDirection) -> str:
         if direction.language in PODCAST_LANGUAGE_CODES:
-            lang = direction.language
-        else:
-            probe = f"{direction.topic}\n{direction.background}\n{direction.twist}\n{direction.persona_a}\n{direction.persona_b}"
-            proj_explicit = normalize_language_code(self.project.get("language"), allow_auto=True)
-            lang = proj_explicit if proj_explicit in PODCAST_LANGUAGE_CODES else (
-                detect_language_code(probe) if probe.strip() else resolve_project_language(self.project)
-            )
+            return direction.language
+        probe = f"{direction.topic}\n{direction.background}\n{direction.twist}\n{direction.persona_a}\n{direction.persona_b}"
+        proj_explicit = normalize_language_code(self.project.get("language"), allow_auto=True)
+        if proj_explicit in PODCAST_LANGUAGE_CODES:
+            return proj_explicit
+        return detect_language_code(probe) if probe.strip() else resolve_project_language(self.project)
+
+    @staticmethod
+    def _language_switch_cue(lang: str) -> str:
+        cues = {
+            "en": "Starting right now, switch completely to natural English to continue the conversation. Do not speak the previous language.",
+            "zh": "从现在开始，请立刻完全切换为自然流畅的中文继续刚才的对话，不要再使用之前的语言。",
+            "ja": "今すぐ自然な日本語に完全に切り替えて、先ほどの会話を続けてください。前の言語は使わないでください。",
+            "ko": "지금부터 자연스러운 한국어로 완전히 전환해서 방금 대화를 이어가세요. 이전 언어는 사용하지 마세요.",
+            "es": "A partir de este momento, cambia completamente al español natural para continuar la conversación.",
+            "fr": "À partir de maintenant, passez entièrement au français naturel pour poursuivre la conversation.",
+            "de": "Wechsle ab sofort vollständig in natürliches Deutsch, um das Gespräch fortzusetzen.",
+            "pt": "A partir de agora, mude completamente para o português natural para continuar a conversa.",
+            "ru": "Прямо сейчас полностью перейдите на естественный русский язык, чтобы продолжить разговор.",
+        }
+        return cues.get(lang, cues["en"])
+
+    def _compile_pair_cards(
+        self,
+        direction: LiveDirection,
+        *,
+        include_recent: bool,
+        lang_changed: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        lang = self._resolve_direction_language(direction)
 
         cfg_a = {**self.host_a_cfg}
         cfg_b = {**self.host_b_cfg}
@@ -452,6 +476,8 @@ class LiveSimulatorRunner:
 
         recent_block = self._recent_context_block(lang) if include_recent else ""
         sit_parts: list[str] = []
+        if lang_changed:
+            sit_parts.append(self._language_switch_cue(lang))
         if direction.topic:
             sit_parts.append(f"当前主题：{direction.topic}" if lang == "zh" else f"Topic: {direction.topic}")
         if direction.background:
@@ -480,7 +506,7 @@ class LiveSimulatorRunner:
             is_first_speaker=(direction.first_speaker == "host_b"),
             language=lang,
         )
-        return card_a, card_b
+        return card_a, card_b, lang
 
     def _close_pair(self) -> None:
         for sock in (self._ws_a, self._ws_b):
@@ -503,9 +529,16 @@ class LiveSimulatorRunner:
         is_pivot: bool,
     ) -> tuple[np.ndarray, np.ndarray, str, str]:
         """Open (or hot-swap) two cross-wired `haru_vllm` sessions and return frame 0 audio + text."""
-        card_a, card_b = self._compile_pair_cards(direction, include_recent=is_pivot)
-        ref_a_b64 = _build_live_ref_b64(self.preset_a_path, list(self.ring_a) if is_pivot else [])
-        ref_b_b64 = _build_live_ref_b64(self.preset_b_path, list(self.ring_b) if is_pivot else [])
+        next_lang = self._resolve_direction_language(direction)
+        lang_changed = bool(is_pivot and self._active_lang and next_lang != self._active_lang)
+        card_a, card_b, resolved_lang = self._compile_pair_cards(
+            direction, include_recent=is_pivot, lang_changed=lang_changed
+        )
+        self._active_lang = resolved_lang
+        # On a runtime language switch, drop the old-language 3.5 s audio tail so it doesn't pull Haru back.
+        use_tail = is_pivot and not lang_changed
+        ref_a_b64 = _build_live_ref_b64(self.preset_a_path, list(self.ring_a) if use_tail else [])
+        ref_b_b64 = _build_live_ref_b64(self.preset_b_path, list(self.ring_b) if use_tail else [])
 
         self._close_pair()
         ws_a = haru_serving._open_duplex_ws(self.config, timeout=90.0)
@@ -672,9 +705,11 @@ class LiveSimulatorRunner:
                         pending_pivot = None
                         with self._lock:
                             self.direction = cand_dir
+                        next_lang = self._resolve_direction_language(cand_dir)
                         self.on_event({
                             "type": "pivoting",
                             "elapsed_s": elapsed_s,
+                            "language": next_lang,
                             "topic": cand_dir.topic,
                             "twist": cand_dir.twist,
                         })
@@ -684,6 +719,7 @@ class LiveSimulatorRunner:
                         pivot_meta = {
                             "tick": tick,
                             "elapsed_s": elapsed_s,
+                            "language": self._active_lang,
                             "topic": cand_dir.topic,
                             "background": cand_dir.background,
                             "twist": cand_dir.twist,
