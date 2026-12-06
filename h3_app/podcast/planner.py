@@ -40,10 +40,10 @@ CRITICAL DUAL-LAYER RULE FOR HARU-122B:
 Haru is NOT a literal instruction-following TTS reader; its spoken behavior is driven by character beat cards (`situation_a` and `situation_b`) rather than raw verbatim script lines.
 Therefore, for EVERY scene you MUST emit BOTH:
 1. `display_script`: Human-readable `host_a` / `host_b` dialogue lines (2–3 turns max) for UI review and manual editing.
-2. `haru_cues`: Compiled `situation_a` and `situation_b` beat cards that explicitly specify:
-   - Who speaks first (`first_speaker`: `"host_a"` or `"host_b"`) and who listens first so both sessions NEVER collide at frame zero.
-   - The core claim, question, or punchline each host must land.
-   - The co-host's reactive stance (e.g., quick agreement backchannel, playful laugh, skeptical pushback).
+2. `haru_cues`: Compiled `situation_a` and `situation_b` beat cards written in the **EXACT SAME LANGUAGE as `display_script`** (never mix English cues with a Chinese script or vice versa), phrased as natural conversational situations without technical jargon like "frame 0":
+   - Who speaks first (`first_speaker`: `"host_a"` or `"host_b"`).
+   - The core claim, question, or punchline each host wants to bring up naturally.
+   - The co-host's reactive stance (e.g., warm agreement, playful laugh, skeptical pushback).
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {

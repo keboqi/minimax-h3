@@ -270,6 +270,8 @@
     if (data.timeline) state.timeline = data.timeline;
     if (data.exports) state.exports = data.exports;
     if (data.vram) state.vram = data.vram;
+    if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
+    if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
     if ("active_run" in data) state.activeRun = data.active_run;
     if (state.activeRun?.active) startPollingRun(state.activeRun.id);
     renderAll();
@@ -518,8 +520,25 @@
     }
   }
 
+  function renderLanguageWarnings() {
+    const warnings = state.languageWarnings || [];
+    const text = warnings.join(" ");
+    for (const id of ["speakers-lang-warning", "render-lang-warning"]) {
+      const el = $(id);
+      if (!el) continue;
+      if (text) {
+        el.textContent = `Language mismatch: ${text}`;
+        el.hidden = false;
+      } else {
+        el.textContent = "";
+        el.hidden = true;
+      }
+    }
+  }
+
   function renderStep2Speakers() {
     if (!state.project) return;
+    renderLanguageWarnings();
     const spks = state.project.speakers;
     const presets = state.boot?.speakers || [];
     const byKey = new Map(presets.map((p) => [p.key, p]));
@@ -633,7 +652,10 @@
           ),
           h("span", { class: "small muted", text: p.description || p.transcript || "Shared speaker preset" }),
           h("div", { class: "row-between" },
-            h("span", { class: "small", text: `${p.group}${p.valid_for_haru ? " · Haru OK" : ""}` }),
+            h("span", {
+              class: "small",
+              text: `${p.group}${p.language ? ` · ${p.language.toUpperCase()}` : ""}${p.valid_for_haru ? " · Haru OK" : ""}`,
+            }),
             h("button", {
               type: "button",
               class: `btn btn-xs ${isBound ? "btn-primary" : ""}`,
@@ -654,6 +676,7 @@
 
   function renderStep3Render() {
     if (!state.project) return;
+    renderLanguageWarnings();
     const modelSel = $("render-model-select");
     if (modelSel) {
       const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-122B-A10B-Preview-NVFP4";

@@ -42,7 +42,13 @@ from .schema import (
     SERVING_BACKENDS,
     resolve_project_file,
 )
-from .speakers import build_scene_reference_chain, compile_render_card, resolve_preset_audio
+from .speakers import (
+    build_scene_reference_chain,
+    check_language_mismatches,
+    compile_render_card,
+    detect_project_language,
+    resolve_preset_audio,
+)
 
 HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
@@ -61,9 +67,10 @@ HARU_VLLM_SMOKE = (
     "assert torch.version.cuda, 'haru_vllm installed CPU-only Torch'"
 )
 
-MIN_SCENE_FRAMES = 30  # ~4.0 s minimum before mutual PAD can end a scene
-MAX_SCENE_FRAMES = 128  # ~17.1 s hard cap per modular scene
-PAD_RMS_THRESHOLD = 0.0045
+MIN_SCENE_FRAMES = 52  # ~6.9 s minimum before mutual PAD can end a scene (gives both hosts a full exchange)
+MAX_SCENE_FRAMES = 112  # ~14.9 s cap per modular 10–15 s scene
+PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
+OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _STARTUP_POLL_SECONDS = 1.0
 
@@ -738,6 +745,37 @@ def _ws_read_until(
     raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
 
 
+def _ws_read_audio_tick(
+    ws: websocket.WebSocket,
+    audio_event_types: set[str],
+    *,
+    label: str,
+) -> tuple[dict[str, Any], str]:
+    """Read one frame's audio delta AND any accompanying transcript deltas from `haru_vllm`."""
+    transcript_parts: list[str] = []
+    for _ in range(128):
+        check_cancelled()
+        raw = ws.recv()
+        if not raw:
+            raise H3Error(f"Haru WebSocket closed unexpectedly ({label}).")
+        event = json.loads(raw)
+        etype = str(event.get("type") or "")
+        if etype == "error":
+            err = event.get("error")
+            msg = err.get("message") if isinstance(err, dict) else str(err or event)
+            raise H3Error(f"Haru realtime error ({label}): {msg}")
+        if etype == "session.closed":
+            raise H3Error(f"Haru session closed early ({label}): {event}")
+        if etype in {"response.output_audio_transcript.delta", "response.output_text.delta"}:
+            delta_txt = str(event.get("delta") or "")
+            if delta_txt:
+                transcript_parts.append(delta_txt)
+            continue
+        if etype in audio_event_types:
+            return event, "".join(transcript_parts)
+    raise H3Error(f"Timed out waiting for audio frame from Haru ({label}).")
+
+
 def _vllm_session_update_payload(
     card: dict[str, Any],
     ref_b64: str,
@@ -764,6 +802,7 @@ def _vllm_session_update_payload(
             "guidance_scale": float(guidance_scale),
             "top_k": 25,
             "top_p": 1.0,
+            "eop_bias": OPENING_EOP_BIAS if speak_first else 0.0,
             "speak_first": bool(speak_first),
             "dry": True,
         },
@@ -822,18 +861,18 @@ def _run_crosswired_websocket_scene(
         # First append (silence) starts each session: prompt runs and frame 0 comes back.
         ws_a.send(_vllm_append_payload(silence))
         ws_b.send(_vllm_append_payload(silence))
-        msg_a0 = _ws_read_until(ws_a, audio_event_types, label="host_a frame 0")
-        msg_b0 = _ws_read_until(ws_b, audio_event_types, label="host_b frame 0")
+        msg_a0, txt_a0 = _ws_read_audio_tick(ws_a, audio_event_types, label="host_a frame 0")
+        msg_b0, txt_b0 = _ws_read_audio_tick(ws_b, audio_event_types, label="host_b frame 0")
         last_a = _pcm16_b64_to_float(str(msg_a0.get("delta") or msg_a0.get("audio") or ""))
         last_b = _pcm16_b64_to_float(str(msg_b0.get("delta") or msg_b0.get("audio") or ""))
         frames_a.append(last_a)
         frames_b.append(last_b)
 
+        a_transcript: list[str] = [txt_a0] if txt_a0 else []
+        b_transcript: list[str] = [txt_b0] if txt_b0 else []
+        a_spoke_frames = 1 if (txt_a0.strip() or float(np.sqrt(np.mean(last_a ** 2))) >= PAD_RMS_THRESHOLD) else 0
+        b_spoke_frames = 1 if (txt_b0.strip() or float(np.sqrt(np.mean(last_b ** 2))) >= PAD_RMS_THRESHOLD) else 0
         mutual_pad_run = 0
-        heard_speech = (
-            float(np.sqrt(np.mean(last_a ** 2))) >= PAD_RMS_THRESHOLD
-            or float(np.sqrt(np.mean(last_b ** 2))) >= PAD_RMS_THRESHOLD
-        )
 
         for tick in range(1, max_frames):
             check_cancelled()
@@ -841,8 +880,8 @@ def _run_crosswired_websocket_scene(
             ws_a.send(_vllm_append_payload(last_b))
             ws_b.send(_vllm_append_payload(last_a))
 
-            msg_a = _ws_read_until(ws_a, audio_event_types, label=f"host_a tick {tick}")
-            msg_b = _ws_read_until(ws_b, audio_event_types, label=f"host_b tick {tick}")
+            msg_a, txt_a = _ws_read_audio_tick(ws_a, audio_event_types, label=f"host_a tick {tick}")
+            msg_b, txt_b = _ws_read_audio_tick(ws_b, audio_event_types, label=f"host_b tick {tick}")
 
             out_a = _pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
             out_b = _pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
@@ -850,21 +889,41 @@ def _run_crosswired_websocket_scene(
             frames_b.append(out_b)
             last_a, last_b = out_a, out_b
 
-            pad_a = bool(msg_a.get("is_pad")) or float(np.sqrt(np.mean(out_a ** 2))) < PAD_RMS_THRESHOLD
-            pad_b = bool(msg_b.get("is_pad")) or float(np.sqrt(np.mean(out_b ** 2))) < PAD_RMS_THRESHOLD
-            if not (pad_a and pad_b):
-                heard_speech = True
+            if txt_a:
+                a_transcript.append(txt_a)
+            if txt_b:
+                b_transcript.append(txt_b)
+
+            speaking_a = bool(txt_a.strip()) or (not bool(msg_a.get("is_pad")) and float(np.sqrt(np.mean(out_a ** 2))) >= PAD_RMS_THRESHOLD)
+            speaking_b = bool(txt_b.strip()) or (not bool(msg_b.get("is_pad")) and float(np.sqrt(np.mean(out_b ** 2))) >= PAD_RMS_THRESHOLD)
+            if speaking_a:
+                a_spoke_frames += 1
+            if speaking_b:
+                b_spoke_frames += 1
+
+            if speaking_a or speaking_b:
                 mutual_pad_run = 0
-            elif heard_speech:
+            else:
                 mutual_pad_run += 1
 
             if tick % 15 == 0:
-                report(f"Streaming 7.5 Hz dual stems · tick {tick}/{max_frames}")
+                report(f"Streaming 7.5 Hz dual stems · tick {tick}/{max_frames} (A:{a_spoke_frames}f B:{b_spoke_frames}f)")
 
             if msg_a.get("done") and msg_b.get("done"):
                 break
-            if heard_speech and tick >= MIN_SCENE_FRAMES and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+            both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
+            if both_exchanged and tick >= MIN_SCENE_FRAMES and mutual_pad_run >= MUTUAL_PAD_FRAMES:
                 break
+            if (a_spoke_frames >= 4 or b_spoke_frames >= 4) and tick >= 82 and mutual_pad_run >= 10:
+                break
+
+        summary_a = "".join(a_transcript).strip().replace("\n", " ")[:120]
+        summary_b = "".join(b_transcript).strip().replace("\n", " ")[:120]
+        print(
+            f"[podcast:haru] Streamed {len(frames_a)} frames ({len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) | "
+            f"A({a_spoke_frames}f): {summary_a!r} | B({b_spoke_frames}f): {summary_b!r}",
+            flush=True,
+        )
 
         for sock in (ws_a, ws_b):
             try:
@@ -965,14 +1024,24 @@ def render_dual_stem_scene(
     eff_guidance = max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], eff_guidance))
     eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
 
+    lang_warnings = check_language_mismatches(project, runtime)
+    for w in lang_warnings:
+        print(f"[podcast:haru] WARNING: {w}", flush=True)
+
     first_speaker = scene.get("first_speaker") or "host_a"
     cues = scene.get("haru_cues") or {}
+    script_lang = detect_project_language(project)
+    display_lines = scene.get("display_script") or []
+    a_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_a"]
+    b_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_b"]
     card_a = compile_render_card(
         host_a_cfg,
         partner_name=host_b_cfg.get("name") or "Maya",
         situation=str(cues.get("situation_a") or ""),
         is_first_speaker=(first_speaker == "host_a"),
         director_tweak=eff_tweak,
+        language=script_lang,
+        key_lines=a_lines,
     )
     card_b = compile_render_card(
         host_b_cfg,
@@ -980,6 +1049,8 @@ def render_dual_stem_scene(
         situation=str(cues.get("situation_b") or ""),
         is_first_speaker=(first_speaker == "host_b"),
         director_tweak=eff_tweak,
+        language=script_lang,
+        key_lines=b_lines,
     )
 
     with tempfile.TemporaryDirectory(prefix=f"podcast-chain-{sid}-") as tmp:

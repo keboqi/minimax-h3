@@ -108,11 +108,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
         }
         active = runs.active(owner, project_id)
+        rt = services.runtime()
         return {
             "project": proj,
             "timeline": tl,
             "exports": exports,
             "vram": haru_serving.vram_lifecycle_status(proj),
+            "script_language": podcast_speakers.detect_project_language(proj),
+            "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
             "active_run": active.public(project_id) if active else None,
         }
 

@@ -96,7 +96,7 @@ def default_host(role: str) -> dict[str, Any]:
                 "audio models run live without dropping frames. Most people assume a hundred billion "
                 "parameters means high latency, so let us unpack what actually happens under the hood."
             ),
-            "voice_language": "Auto",
+            "voice_language": "English",
         }
     return {
         "preset_id": "",

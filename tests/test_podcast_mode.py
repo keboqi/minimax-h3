@@ -208,13 +208,62 @@ class PodcastCoreTests(unittest.TestCase):
         with self.assertRaises(H3Error):
             speakers.prepare_haru_reference(short_wav, self.root / "short_out.wav")
 
-        # Verify [<=20 s preset anchor + 3.5 s prev tail] chain builder.
+        # Verify [<=20 s preset anchor + 3.5 s prev tail] chain builder skips silent prev takes and chains voiced ones.
+        silent_prev = self.root / "silent_prev.wav"
+        pcm.write_wav(np.zeros(4 * 24000, dtype=np.float32), 24000, silent_prev)
+        unchained = speakers.build_scene_reference_chain(loaded.audio, silent_prev, self.root / "unchained.wav")
+        unchained_samples, _ = pcm.decode_wav(unchained.read_bytes())
+        anchor_samples, _ = pcm.decode_wav(loaded.audio.read_bytes())
+        self.assertEqual(len(unchained_samples), len(anchor_samples))
+
         prev_wav = self.root / "prev_sc.wav"
         prev_wav.write_bytes(_tone_wav_bytes(8.0, rate=24000, freq=330.0))
         chained = speakers.build_scene_reference_chain(loaded.audio, prev_wav, self.root / "chain.wav")
         chain_samples, chain_sr = pcm.decode_wav(chained.read_bytes())
         self.assertEqual(chain_sr, 24000)
         self.assertGreater(len(chain_samples) / 24000.0, 8.0)
+
+        # Verify official Haru character card templates (en & zh) + Voice Design language resolution + mismatch warning.
+        self.assertEqual(speakers.voice_design_language_for_text("Welcome back to the studio today.", "Auto"), "English")
+        self.assertEqual(speakers.voice_design_language_for_text("欢迎回到我们的播客节目，今天来聊聊最新模型。", "Auto"), "Chinese")
+
+        card_en = speakers.compile_render_card(
+            schema.default_host("host_a"),
+            partner_name="Maya",
+            situation="Ask Maya why people think 122B models are too slow.",
+            is_first_speaker=True,
+            key_lines=["Everyone thinks bigger models kill latency, right?"],
+        )
+        self.assertIn("You are the person described below, talking with the other person by voice.", card_en["instructions"])
+        self.assertIn("[Your Gender]\nmale", card_en["instructions"])
+        self.assertIn("[Your Backchannels]\nmoderate", card_en["instructions"])
+        self.assertNotIn("frame 0", card_en["instructions"].lower())
+
+        card_zh = speakers.compile_render_card(
+            {"name": "小雅", "gender": "女性", "speaking_style": "开朗犀利的科技播客搭档", "backchannels": ["对", "哈哈", "确实"]},
+            partner_name="阿乐",
+            situation="聊聊为什么稀疏专家模型也能做到低延迟实时对话。",
+            is_first_speaker=False,
+            key_lines=["每次其实只激活一百亿参数。"],
+        )
+        self.assertIn("你是下面描述的人物，正在和对方进行语音对话。", card_zh["instructions"])
+        self.assertIn("【你的性别】\n女性", card_zh["instructions"])
+        self.assertIn("【情境】", card_zh["instructions"])
+
+        # Bind a Chinese preset to an English project -> mismatch warning is raised.
+        zh_wav = self.root / "zh_host.wav"
+        zh_wav.write_bytes(_tone_wav_bytes(4.0, rate=24000))
+        zh_preset, _ = speakers.save_uploaded_preset(
+            name="Xiaoya ZH",
+            upload_path=zh_wav,
+            runtime=self.runtime,
+            transcript="大家好，欢迎收听今天的科技播客，我们来聊聊全双工语音模型。",
+            group="Podcast",
+        )
+        en_proj = schema.example_project_payload()
+        en_proj["speakers"]["host_b"]["preset_id"] = zh_preset.key
+        mismatches = speakers.check_language_mismatches(en_proj, self.runtime)
+        self.assertTrue(any("Chinese" in m and "English" in m for m in mismatches))
 
     def test_haru_boundary_pad_fade_and_vllm_default_config(self) -> None:
         proj = schema.new_project_payload("vLLM Default")
@@ -297,7 +346,9 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(socks[0].sent[0]["session"]["input_audio_format"], "pcm_f32le")
         self.assertTrue(socks[0].sent[0]["session"]["ref_audio"].startswith("data:audio/wav;base64,"))
         self.assertTrue(socks[0].sent[0]["session"]["extra_body"]["speak_first"])
+        self.assertGreater(socks[0].sent[0]["session"]["extra_body"]["eop_bias"], 0.0)
         self.assertFalse(socks[1].sent[0]["session"]["extra_body"]["speak_first"])
+        self.assertEqual(socks[1].sent[0]["session"]["extra_body"]["eop_bias"], 0.0)
         self.assertEqual(socks[0].sent[1]["type"], "input_audio_buffer.append")
         self.assertEqual(socks[0].sent[1]["format"], "pcm_f32le")
         self.assertEqual(socks[0].sent[1]["sample_rate_hz"], 24000)
