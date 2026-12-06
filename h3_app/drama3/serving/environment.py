@@ -29,8 +29,11 @@ def fingerprint() -> str:
 
 
 def default_venv(script_dir: Path) -> Path:
-    configured = os.getenv("H3_DRAMA3_SGLANG_VENV")
-    return Path(configured) if configured else Path(script_dir) / "h3" / "drama3-sglang-venv"
+    configured = (
+        os.getenv("H3_SGLANG_OMNI_VENV", "").strip()
+        or os.getenv("H3_DRAMA3_SGLANG_VENV", "").strip()
+    )
+    return Path(configured) if configured else Path(script_dir) / "h3" / "sglang-omni-venv"
 
 
 def python_path(venv: Path) -> Path:

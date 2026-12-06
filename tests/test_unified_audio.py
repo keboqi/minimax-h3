@@ -223,8 +223,43 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
         modal_src = (root / "modal_h3.py").read_text(encoding="utf-8")
         self.assertIn("BREEZE_TTS2_COMFY_REPO", modal_src)
         self.assertIn("ComfyUI-Breeze-TTS-2", modal_src)
+        self.assertIn("H3_VLLM_OMNI_VENV", modal_src)
         self.assertIn("H3_BREEZE_OMNI_VENV", modal_src)
-        self.assertIn("breeze_omni_install_commands", modal_src)
+        self.assertIn("vllm_omni_install_commands", modal_src)
+
+    def test_vllm_omni_haru_compat_patch_is_idempotent(self):
+        import importlib.machinery
+        import h3_requirements
+
+        with TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "vllm_omni"
+            haru_cfg = pkg / "transformers_utils" / "configs" / "haru.py"
+            arg_utils = pkg / "engine" / "arg_utils.py"
+            haru_cfg.parent.mkdir(parents=True)
+            arg_utils.parent.mkdir(parents=True)
+            haru_cfg.write_text(
+                'from transformers import AutoConfig\n'
+                'AutoConfig.register("haru", HaruConfig)\n',
+                encoding="utf-8",
+            )
+            arg_utils.write_text(
+                "def register_omni_models_to_vllm():\n"
+                "    for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():\n"
+                "        ModelRegistry.register_model(arch, mod_folder)\n",
+                encoding="utf-8",
+            )
+            fake_spec = importlib.machinery.ModuleSpec("vllm_omni", loader=None, origin=str(pkg / "__init__.py"))
+            with patch("importlib.util.find_spec", return_value=fake_spec):
+                exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
+                first_haru = haru_cfg.read_text(encoding="utf-8")
+                first_args = arg_utils.read_text(encoding="utf-8")
+                # Running a second time must be a no-op
+                exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
+            self.assertIn("_hv.register()", first_haru)
+            self.assertIn("except ValueError:", first_haru)
+            self.assertIn('if arch == "HaruForConditionalGeneration":', first_args)
+            self.assertEqual(haru_cfg.read_text(encoding="utf-8"), first_haru)
+            self.assertEqual(arg_utils.read_text(encoding="utf-8"), first_args)
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):

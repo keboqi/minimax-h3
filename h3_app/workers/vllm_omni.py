@@ -13,12 +13,18 @@ import requests
 def shared_vllm_omni_venv(
     script_dir: Path,
     *,
-    primary_env: str,
-    fallback_env: str,
+    primary_env: str = "H3_VLLM_OMNI_VENV",
+    fallback_env: str = "",
 ) -> Path:
     """Resolve the shared vLLM-Omni 0.34 venv path, honoring explicit env overrides first."""
-    configured = os.getenv(primary_env, "").strip() or os.getenv(fallback_env, "").strip()
-    return Path(configured) if configured else (Path(script_dir) / "h3" / "breeze-omni-venv")
+    candidates = ("H3_VLLM_OMNI_VENV", primary_env, fallback_env)
+    for name in candidates:
+        if not name:
+            continue
+        configured = os.getenv(name, "").strip()
+        if configured:
+            return Path(configured)
+    return Path(script_dir) / "h3" / "vllm-omni-venv"
 
 
 def sleep_stage_overrides(stage_ids: Sequence[int]) -> str:

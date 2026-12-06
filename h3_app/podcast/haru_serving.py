@@ -46,16 +46,16 @@ from h3_gpu import (
     normalize_haru_context_tokens,
 )
 from h3_requirements import (
-    BREEZE_OMNI_PYTHON,
-    BREEZE_OMNI_READY_MARKER,
-    BREEZE_OMNI_SMOKE,
     HARU_VLLM_REF as _DEFAULT_HARU_VLLM_REF,
     HARU_VLLM_REPO,
     TORCH_INDEX,
+    VLLM_OMNI_PYTHON,
+    VLLM_OMNI_READY_MARKER,
+    VLLM_OMNI_SMOKE,
     VLLM_OMNI_VERSION,
-    breeze_omni_fingerprint,
-    breeze_omni_install_commands,
     haru_vllm_ref,
+    vllm_omni_fingerprint,
+    vllm_omni_install_commands,
 )
 
 from .schema import (
@@ -193,11 +193,11 @@ def ensure_haru_checkpoint_local(
             marker.write_text(f"{repo_id}\n", encoding="utf-8")
     return target
 
-HARU_VLLM_PYTHON = BREEZE_OMNI_PYTHON
+HARU_VLLM_PYTHON = VLLM_OMNI_PYTHON
 HARU_VLLM_VERSION = VLLM_OMNI_VERSION
 HARU_VLLM_REF = os.getenv("H3_PODCAST_HARU_REF", _DEFAULT_HARU_VLLM_REF)
-HARU_VLLM_READY_MARKER = BREEZE_OMNI_READY_MARKER
-HARU_VLLM_SMOKE = BREEZE_OMNI_SMOKE
+HARU_VLLM_READY_MARKER = VLLM_OMNI_READY_MARKER
+HARU_VLLM_SMOKE = VLLM_OMNI_SMOKE
 HARU_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0,))
 
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural wrap-up
@@ -242,11 +242,11 @@ def _haru_vllm_env(venv: Path) -> dict[str, str]:
 
 def _haru_vllm_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
     ref = haru_vllm_ref(os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF))
-    return breeze_omni_install_commands(venv, uv=uv, haru_ref=ref)
+    return vllm_omni_install_commands(venv, uv=uv, haru_ref=ref)
 
 
 def prepare_haru_vllm_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
-    """Ensure the shared vLLM-Omni 0.34 (`breeze-omni-venv`) environment is installed and ready."""
+    """Ensure the shared vLLM-Omni 0.34 (`vllm-omni-venv`) environment is installed and ready."""
     return _prepare_haru_vllm_venv(runtime, log_path, report=report)
 
 
@@ -260,9 +260,9 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
     worker_env.prepare_venv(
         venv,
         log_path,
-        name="haru_vllm",
+        name="vllm_omni",
         label="vLLM-Omni (Breeze + Haru)",
-        fingerprint=breeze_omni_fingerprint(haru_ref=ref),
+        fingerprint=vllm_omni_fingerprint(haru_ref=ref),
         ready_marker=HARU_VLLM_READY_MARKER,
         install_commands=_haru_vllm_install_commands,
         timeout=2400,
@@ -832,7 +832,7 @@ class ManagedHaruServer:
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
-                    tail = self.log_tail(30)
+                    tail = self.log_tail(80)
                     raise H3Error(
                         f"haru_vllm {model_label} server exited early (code {self.process.returncode}).\n"
                         f"Log ({self.log_path}):\n{tail}"

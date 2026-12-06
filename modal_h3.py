@@ -69,9 +69,9 @@ LOCAL_PROMPT_REWRITER = LOCAL / "h3_prompt_rewriter.py"
 LOCAL_PROMPTS = LOCAL / "prompts"
 
 DATA = PurePosixPath("/data")
-# Optional Drama 3 backend: an isolated SGLang-Omni environment in the image, with
-# its checkpoint under ComfyUI's models link and caches/logs on the volume.
-DRAMA3_SGLANG_VENV = ROOT / "drama3-sglang-venv"
+# Shared SGLang-Omni serving (Drama 3 + MOSS): isolated env in the image, checkpoints/caches on the volume.
+SGLANG_OMNI_VENV = ROOT / "sglang-omni-venv"
+DRAMA3_SGLANG_VENV = SGLANG_OMNI_VENV
 DRAMA3_SGLANG_DATA = DATA / "drama3-serving"
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
@@ -83,7 +83,8 @@ UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
 # Shared vLLM-Omni 0.34 serving (Breeze-TTS-2 + Haru): isolated env in the image, logs/media on the volume.
-BREEZE_OMNI_VENV = ROOT / "breeze-omni-venv"
+VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
+BREEZE_OMNI_VENV = VLLM_OMNI_VENV
 BREEZE_OMNI_DATA = DATA / "breeze-serving"
 MODELS = DATA / "models"
 INPUT = DATA / "input"
@@ -184,9 +185,9 @@ from h3_requirements import (  # noqa: E402
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
-    BREEZE_OMNI_READY_MARKER,
-    breeze_omni_fingerprint,
-    breeze_omni_install_commands,
+    VLLM_OMNI_READY_MARKER,
+    vllm_omni_fingerprint,
+    vllm_omni_install_commands,
     BREEZE_TTS2_COMFY_REPO,
     BREEZE_TTS2_COMFY_REF,
     PLAYWRIGHT_REQUIREMENT,
@@ -812,9 +813,9 @@ image = (
 # for clang, which the image lacks, so build them with the installed gcc.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}"
-      for command in drama3_sglang_install_commands(DRAMA3_SGLANG_VENV)),
+      for command in drama3_sglang_install_commands(SGLANG_OMNI_VENV)),
     f"echo {drama3_sglang_fingerprint()} > "
-    f"{(DRAMA3_SGLANG_VENV / DRAMA3_SGLANG_READY_MARKER).as_posix()}",
+    f"{(SGLANG_OMNI_VENV / DRAMA3_SGLANG_READY_MARKER).as_posix()}",
 )
 
 # Nemotron 3.5 Transcribe's NeMo Speech + vLLM stack (Python 3.13, its own lockfile) in a
@@ -918,8 +919,8 @@ image = image.run_commands(
 
 # Prebuild the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru) in its own layer; weights download lazily to the volume.
 image = image.run_commands(
-    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in breeze_omni_install_commands(BREEZE_OMNI_VENV)),
-    f"echo {breeze_omni_fingerprint()} > {(BREEZE_OMNI_VENV / BREEZE_OMNI_READY_MARKER).as_posix()}",
+    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in vllm_omni_install_commands(VLLM_OMNI_VENV)),
+    f"echo {vllm_omni_fingerprint()} > {(VLLM_OMNI_VENV / VLLM_OMNI_READY_MARKER).as_posix()}",
 )
 
 # Local bytecode is rewritten by every test run or import. Mounting it changes the
@@ -1065,7 +1066,8 @@ def service_env() -> dict[str, str]:
             "MODELS_CONFIG": CONFIG.as_posix(),
             "GRADIO_OUTPUT_DIR": OUTPUT.as_posix(),
             "H3_WORKSPACE_DIR": (DATA / "h3-workspace").as_posix(),
-            "H3_DRAMA3_SGLANG_VENV": DRAMA3_SGLANG_VENV.as_posix(),
+            "H3_SGLANG_OMNI_VENV": SGLANG_OMNI_VENV.as_posix(),
+            "H3_DRAMA3_SGLANG_VENV": SGLANG_OMNI_VENV.as_posix(),
             "H3_DRAMA3_SGLANG_DATA": DRAMA3_SGLANG_DATA.as_posix(),
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
@@ -1075,11 +1077,12 @@ def service_env() -> dict[str, str]:
             "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
-            "H3_BREEZE_OMNI_VENV": BREEZE_OMNI_VENV.as_posix(),
+            "H3_VLLM_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),
+            "H3_BREEZE_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_BREEZE_OMNI_DATA": BREEZE_OMNI_DATA.as_posix(),
             "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
-            "H3_PODCAST_HARU_VENV": BREEZE_OMNI_VENV.as_posix(),
+            "H3_PODCAST_HARU_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,

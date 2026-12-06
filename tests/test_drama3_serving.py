@@ -208,14 +208,14 @@ class EnvironmentTests(unittest.TestCase):
                 patch("importlib.util.find_spec", return_value=None):
             self.assertIsNone(environment.uv_command())
     def test_sglang_install_pins_the_revision_with_fishaudio_extras(self):
-        commands = drama3_sglang_install_commands(PurePosixPath("/opt/h3/drama3-sglang-venv"))
+        commands = drama3_sglang_install_commands(PurePosixPath("/opt/h3/sglang-omni-venv"))
         self.assertIn("protobuf>=6.31.1,<7.0.0", commands[1][-1])
-        self.assertEqual(commands[2][commands[2].index("--overrides") + 1], "/opt/h3/drama3-sglang-venv/h3-overrides.txt")
+        self.assertEqual(commands[2][commands[2].index("--overrides") + 1], "/opt/h3/sglang-omni-venv/h3-overrides.txt")
         self.assertIn("--prerelease=allow", commands[2])
         self.assertIn("--compile-bytecode", commands[2])
         self.assertIn("--torch-backend=cu130", commands[2])
         self.assertTrue(commands[2][-1].startswith("sglang-omni[fishaudio] @ git+https://github.com/sgl-project/sglang-omni.git@e560005f"))
-        self.assertEqual(environment.default_venv(Path("/app")), Path("/app/h3/drama3-sglang-venv"))
+        self.assertEqual(environment.default_venv(Path("/app")), Path("/app/h3/sglang-omni-venv"))
     def test_readiness_requires_the_current_fingerprint(self):
         with tempfile.TemporaryDirectory() as root:
             venv = Path(root) / "venv"

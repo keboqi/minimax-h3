@@ -681,7 +681,7 @@ SGLang configuration uses these environment variables:
 | `H3_DRAMA3_SGLANG_CODEC_MEMORY` | `0.08` of GPU memory |
 | `H3_DRAMA3_SGLANG_MAX_SEQS` | `32` |
 | `H3_DRAMA3_SGLANG_PORT` | `8096` |
-| `H3_DRAMA3_SGLANG_VENV` | `h3/drama3-sglang-venv` under the app directory |
+| `H3_SGLANG_OMNI_VENV` (`H3_DRAMA3_SGLANG_VENV`) | `h3/sglang-omni-venv` under the app directory |
 | `H3_DRAMA3_SGLANG_DATA` | `drama3-serving` beside ComfyUI |
 | `H3_DRAMA3_SGLANG_MODELS` | `ComfyUI/models/drama3_serving` |
 | `H3_DRAMA3_SGLANG_SLEEP` | `auto`; use `off` for stop/restart only |

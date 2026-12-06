@@ -147,21 +147,66 @@ BREEZE_TTS2_COMFY_REPO = "https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2.git
 BREEZE_TTS2_COMFY_REF = "0a7f8db7990439d417f8d04f1629785aa35dd120"
 BREEZE_TTS2_HF_REPO = "BreezeBlue/Breeze-TTS-2"
 BREEZE_TTS2_HF_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
-BREEZE_OMNI_READY_MARKER = "h3-breeze-omni-ready.txt"
-BREEZE_OMNI_PYTHON = "3.12"
-BREEZE_OMNI_REQUIREMENTS = (
+VLLM_OMNI_READY_MARKER = "h3-vllm-omni-ready.txt"
+VLLM_OMNI_PYTHON = "3.12"
+VLLM_OMNI_REQUIREMENTS = (
     f"vllm=={VLLM_OMNI_VERSION}",
     f"vllm-omni=={VLLM_OMNI_VERSION}",
     "hf-xet>=1.1",
     "soundfile>=0.13",
     "requests>=2.32",
 )
-BREEZE_OMNI_SMOKE = (
+# vLLM-Omni 0.34 bundles a Haru-4B-only HaruConfig / HaruForConditionalGeneration that collides
+# with `haru-speech-vllm` (which supports Haru-4B, Haru-122B, and Haru-122B-NVFP4):
+# 1) `vllm_omni/transformers_utils/configs/haru.py` calls AutoConfig.register("haru", HaruConfig)
+#    without exist_ok=True, raising ValueError if `haru_vllm` registered first.
+# 2) `vllm_omni/engine/arg_utils.py:register_omni_models_to_vllm` unconditionally overwrites
+#    ModelRegistry["HaruForConditionalGeneration"] with the Haru-4B-only class when loaded after
+#    the `haru` plugin ("v" > "h"), breaking Haru-122B MoE/NVFP4 startup.
+# Patch both in the shared venv so `haru_vllm` owns `haru` / `HaruForConditionalGeneration`
+# regardless of plugin or import order, while leaving Breeze-TTS-2 and all other models untouched.
+VLLM_OMNI_HARU_COMPAT_PATCH = (
+    "import importlib.util, pathlib; "
+    "root = pathlib.Path(importlib.util.find_spec('vllm_omni').origin).parent; "
+    "haru_cfg = root / 'transformers_utils' / 'configs' / 'haru.py'; "
+    "src = haru_cfg.read_text(encoding='utf-8'); "
+    "old = 'AutoConfig.register(\"haru\", HaruConfig)'; "
+    "new = ("
+    "'try:\\n    import haru_vllm as _hv\\n    _hv.register()\\n"
+    "except Exception:\\n    try:\\n        AutoConfig.register(\"haru\", HaruConfig)\\n"
+    "    except ValueError:\\n        pass'"
+    "); "
+    "haru_cfg.write_text(src.replace(old, new, 1), encoding='utf-8') "
+    "if old in src and '_hv.register()' not in src else None; "
+    "arg_utils = root / 'engine' / 'arg_utils.py'; "
+    "asrc = arg_utils.read_text(encoding='utf-8'); "
+    "aold = '    for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():\\n'; "
+    "anew = aold + '        if arch == \"HaruForConditionalGeneration\":\\n            continue\\n'; "
+    "arg_utils.write_text(asrc.replace(aold, anew, 1), encoding='utf-8') "
+    "if aold in asrc and 'if arch == \"HaruForConditionalGeneration\":' not in asrc else None"
+)
+VLLM_OMNI_SMOKE = (
     "import torch, vllm, vllm_omni, soundfile, hf_xet, haru, haru_vllm; "
+    "from vllm.plugins import load_general_plugins; "
+    "from vllm.model_executor.models import ModelRegistry; "
+    "import vllm_omni.transformers_utils.configs; "
+    "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; "
+    "from haru_vllm.configuration import HaruVllmConfig; "
+    "from vllm_omni.config.pipeline_registry import OMNI_PIPELINES; "
     "from vllm_omni.entrypoints.cli.main import main; "
+    "load_general_plugins(); "
     "assert torch.version.cuda, 'vLLM-Omni installed CPU-only Torch'; "
+    "assert CONFIG_MAPPING['haru'] is HaruVllmConfig, f'Expected HaruVllmConfig, got {CONFIG_MAPPING[\"haru\"]}'; "
+    "assert 'haru_vllm.model' in str(ModelRegistry.models['HaruForConditionalGeneration']), "
+    "f'Haru model registry clobbered: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
+    "assert 'haru_vllm.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
     "assert callable(main)"
 )
+# Backward-compatible aliases
+BREEZE_OMNI_READY_MARKER = VLLM_OMNI_READY_MARKER
+BREEZE_OMNI_PYTHON = VLLM_OMNI_PYTHON
+BREEZE_OMNI_REQUIREMENTS = VLLM_OMNI_REQUIREMENTS
+BREEZE_OMNI_SMOKE = VLLM_OMNI_SMOKE
 WSPROTO_VERSION = "1.2.0"
 # Drama 3 speaker vocal effects; without it they fall back to cruder scipy versions.
 PEDALBOARD_VERSION = "0.9.19"
@@ -831,33 +876,34 @@ def haru_vllm_ref(haru_ref: str | None = None) -> str:
     return str(raw or "").strip() or HARU_VLLM_REF
 
 
-def breeze_omni_requirements(haru_ref: str | None = None) -> tuple[str, ...]:
+def vllm_omni_requirements(haru_ref: str | None = None) -> tuple[str, ...]:
     """Full requirement list for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
     ref = haru_vllm_ref(haru_ref)
     return (
-        *BREEZE_OMNI_REQUIREMENTS,
+        *VLLM_OMNI_REQUIREMENTS,
         f"haru-speech @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru",
         f"haru-speech-vllm @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru_vllm",
     )
 
 
-def breeze_omni_fingerprint(haru_ref: str | None = None) -> str:
+def vllm_omni_fingerprint(haru_ref: str | None = None) -> str:
     """Fingerprint for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
     import hashlib
 
-    reqs = breeze_omni_requirements(haru_ref)
+    reqs = vllm_omni_requirements(haru_ref)
     pins = "|".join((
-        BREEZE_OMNI_PYTHON,
+        VLLM_OMNI_PYTHON,
         BREEZE_TTS2_HF_REPO,
         BREEZE_TTS2_HF_REVISION,
         *reqs,
         TORCH_INDEX,
-        BREEZE_OMNI_SMOKE,
+        VLLM_OMNI_HARU_COMPAT_PATCH,
+        VLLM_OMNI_SMOKE,
     ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
 
 
-def breeze_omni_install_commands(
+def vllm_omni_install_commands(
     venv: str | Path,
     uv: str | list[str] = "uv",
     *,
@@ -867,13 +913,20 @@ def breeze_omni_install_commands(
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
-    reqs = breeze_omni_requirements(haru_ref)
+    reqs = vllm_omni_requirements(haru_ref)
     return [
-        [*uv, "venv", "--python", BREEZE_OMNI_PYTHON, "--seed", str(base)],
+        [*uv, "venv", "--python", VLLM_OMNI_PYTHON, "--seed", str(base)],
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *reqs],
-        [python, "-c", BREEZE_OMNI_SMOKE],
+        [python, "-c", VLLM_OMNI_HARU_COMPAT_PATCH],
+        [python, "-c", VLLM_OMNI_SMOKE],
     ]
+
+
+# Backward-compatible aliases
+breeze_omni_requirements = vllm_omni_requirements
+breeze_omni_fingerprint = vllm_omni_fingerprint
+breeze_omni_install_commands = vllm_omni_install_commands
 
 
 def selftest() -> None:
@@ -972,9 +1025,9 @@ def selftest() -> None:
     svg_cmds = unlimited_svg_install_commands(Path("/opt/h3/unlimited-svg-venv"))
     assert svg_cmds[0][:2] == ["uv", "venv"]
     assert any("transformers==4.46.3" in cmd for cmd in svg_cmds)
-    assert len(breeze_omni_fingerprint()) == 64
-    breeze_cmds = breeze_omni_install_commands(Path("/opt/h3/breeze-omni-venv"))
-    assert breeze_cmds[0][:2] == ["uv", "venv"]
+    assert len(vllm_omni_fingerprint()) == 64
+    omni_cmds = vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
+    assert omni_cmds[0][:2] == ["uv", "venv"]
     print("h3_requirements selftest OK")
 
 

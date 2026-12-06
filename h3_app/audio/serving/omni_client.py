@@ -25,11 +25,11 @@ from h3_app.workers import env as worker_env
 from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, is_cpu_only
 from h3_requirements import (
-    BREEZE_OMNI_READY_MARKER,
     BREEZE_TTS2_HF_REPO,
     BREEZE_TTS2_HF_REVISION,
-    breeze_omni_fingerprint,
-    breeze_omni_install_commands,
+    VLLM_OMNI_READY_MARKER,
+    vllm_omni_fingerprint,
+    vllm_omni_install_commands,
 )
 
 from .config import BACKEND_SGLANG_OMNI, BreezeServingSettings, load_breeze_settings
@@ -221,11 +221,11 @@ class OmniBreezeServer:
             python = worker_env.prepare_venv(
                 self.venv_dir,
                 log_path,
-                name="Breeze-TTS-2 vLLM-Omni",
-                label="vLLM-Omni Breeze-TTS-2",
-                fingerprint=breeze_omni_fingerprint(),
-                ready_marker=BREEZE_OMNI_READY_MARKER,
-                install_commands=breeze_omni_install_commands,
+                name="vllm_omni",
+                label="vLLM-Omni (Breeze + Haru)",
+                fingerprint=vllm_omni_fingerprint(),
+                ready_marker=VLLM_OMNI_READY_MARKER,
+                install_commands=vllm_omni_install_commands,
                 timeout=2400,
                 report=progress,
             )

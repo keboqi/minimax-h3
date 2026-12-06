@@ -395,7 +395,8 @@ class ModalLifecycleTests(unittest.TestCase):
             "DATA": PurePosixPath("/data"),
             "MODELS": PurePosixPath("/data/models"),
             "VOL": "minimax-h3-data",
-            "DRAMA3_SGLANG_VENV": PurePosixPath("/opt/h3/drama3-sglang-venv"),
+            "SGLANG_OMNI_VENV": PurePosixPath("/opt/h3/sglang-omni-venv"),
+            "DRAMA3_SGLANG_VENV": PurePosixPath("/opt/h3/sglang-omni-venv"),
             "DRAMA3_SGLANG_DATA": PurePosixPath("/data/drama3-serving"),
             "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
@@ -405,7 +406,8 @@ class ModalLifecycleTests(unittest.TestCase):
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
             "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
-            "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/breeze-omni-venv"),
+            "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
+            "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "BREEZE_OMNI_DATA": PurePosixPath("/data/breeze-serving"),
             "GPT_IMAGE_SECRET_ENVS": (),
         }
@@ -419,8 +421,11 @@ class ModalLifecycleTests(unittest.TestCase):
             else:
                 self.assertEqual(env["SERVER_ATTENTION_BACKEND"], "sla", profile)
                 self.assertEqual(env["SERVER_DENSE_ATTENTION_BACKEND"], "pytorch", profile)
-            self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/breeze-omni-venv")
-            self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/breeze-omni-venv")
+            self.assertEqual(env["H3_SGLANG_OMNI_VENV"], "/opt/h3/sglang-omni-venv")
+            self.assertEqual(env["H3_DRAMA3_SGLANG_VENV"], "/opt/h3/sglang-omni-venv")
+            self.assertEqual(env["H3_VLLM_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
+            self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
+            self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
 
 
 if __name__ == "__main__":
