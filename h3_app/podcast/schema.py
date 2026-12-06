@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import threading
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -787,6 +788,27 @@ class PodcastStore:
             project = self.load(project_id)
             mutator(project)
             return self.save(project)
+
+    def replace_script(self, project_id: str, mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        """Commit a new script together with invalidation of its predecessor's audio."""
+        with self._lock:
+            project = self.load(project_id)
+            mutator(project)
+            folder = self.project_dir(project_id)
+            with tempfile.TemporaryDirectory(dir=folder) as backup:
+                moved = []
+                try:
+                    for name in ("scenes", "export"):
+                        original = folder / name
+                        if original.exists():
+                            detached = Path(backup) / name
+                            original.rename(detached)
+                            moved.append((detached, original))
+                    return self.save(project)
+                except Exception:
+                    for detached, original in reversed(moved):
+                        detached.rename(original)
+                    raise
 
     def create(self, title: str = "Untitled Podcast", *, example: bool = False) -> dict[str, Any]:
         payload = example_project_payload() if example else new_project_payload(title)

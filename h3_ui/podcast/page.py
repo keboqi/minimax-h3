@@ -39,6 +39,7 @@ STATIC_TYPES = {
 ROUTE = "/podcast"
 API = f"{ROUTE}/api"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB cap for 3 s–3 min voice reference uploads
+MAX_RETAINED_LIVE_TAKES = 2
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     runs = Runs(busy="A Podcast job is already running for this project.")
     live_lock = threading.RLock()
-    live_takes: dict[tuple[str, str], podcast_live.LiveTakeRecord] = {}
+    live_takes: dict[tuple[str, str], tuple[str, podcast_live.LiveTakeRecord]] = {}
     active_live: dict[str, podcast_live.LiveSimulatorRunner] = {}
     live_sessions: dict[str, tuple[str, str, podcast_live.LiveSimulatorRunner]] = {}
 
@@ -118,9 +119,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
         }
         active = runs.active(owner, project_id)
+        with live_lock:
+            take = live_takes.get((owner, project_id))
+            take_id = take[0] if take and take[1].frames_b else None
         rt = services.runtime()
         return {
             "project": proj,
+            "live_take_id": take_id,
             "timeline": tl,
             "exports": exports,
             "vram": haru_serving.vram_lifecycle_status(proj),
@@ -225,10 +230,23 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def delete_project(id: str, request: Request):
         owner_of(request)
         st = store()
-        st.delete(id)
+        with live_lock:
+            st.delete(id)
+            for _, project_id, runner in live_sessions.values():
+                if project_id == id:
+                    runner.stop()
+            for key in list(live_takes):
+                if key[1] == id:
+                    del live_takes[key]
         return {"deleted": id, "projects": st.list_projects()}
 
     # --- Step 1: Script Planner (Built-in LLM + Copy Prompt & Paste/Parse) ---
+
+    def replace_script(st: podcast_schema.PodcastStore, project_id: str, mutate: Callable) -> None:
+        with runs.lock:
+            if runs.active(None, project_id):
+                raise H3Error("Wait for the current job to finish before replacing the script.")
+            st.replace_script(project_id, mutate)
 
     @app.post(f"{API}/project/script/prompt", include_in_schema=False)
     @guarded
@@ -292,7 +310,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             if "input_mode" in body:
                 proj["input_mode"] = str(body["input_mode"] or "topic")
 
-        st.edit(id, mutate)
+        replace_script(st, id, mutate)
         spk_note = f" + {speakers_updated} host voice brief(s)" if speakers_updated else ""
         return {
             **project_payload(owner, id),
@@ -335,7 +353,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             proj["input_mode"] = input_mode
             proj["scenes"] = res["scenes"]
 
-        st.edit(id, mutate)
+        replace_script(st, id, mutate)
         spk_note = f" + {speakers_updated} host voice brief(s)" if speakers_updated else ""
         return {
             **project_payload(owner, id),
@@ -1109,9 +1127,12 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def live_save_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         with live_lock:
-            rec = live_takes.get((owner, id))
-            if rec is None:
+            entry = live_takes.get((owner, id))
+            if entry is None:
                 raise H3Error("No recorded live session found for this project yet. Go Live first.")
+            sid, rec = entry
+            if body.get("session_id") and body["session_id"] != sid:
+                raise H3Error("The selected live take has been replaced. Reload the project.")
             snapshot = podcast_live.LiveTakeRecord(
                 project_id=rec.project_id,
                 title=rec.title,
@@ -1127,6 +1148,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             snapshot,
             chapter_title=str(body.get("title") or "").strip(),
         )
+        with live_lock:
+            if sid not in live_sessions and live_takes.get((owner, id)) is entry:
+                del live_takes[(owner, id)]
         return {
             **project_payload(owner, id),
             "projects": store().list_projects(),
@@ -1249,13 +1273,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 anti_loop=bool(init_msg.get("anti_loop", True)),
             )
             with live_lock:
+                st.load(id)  # Deletion may have completed during runner setup.
                 # Stop any previous live runner on this server so Haru's 2 session slots stay free.
                 prev = active_live.get("current")
                 if prev is not None:
                     prev.stop()
                 active_live["current"] = runner
                 live_sessions[runner.session_id] = (owner, id, runner)
-                live_takes[(owner, id)] = runner.record
+                key = (owner, id)
+                live_takes.pop(key, None)
+                if len(live_takes) >= MAX_RETAINED_LIVE_TAKES:
+                    del live_takes[next(iter(live_takes))]
+                live_takes[key] = (runner.session_id, runner.record)
 
             def _run_worker() -> None:
                 try:

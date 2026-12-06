@@ -155,11 +155,11 @@
   async function ensureMixerBuffers() {
     if (!state.project) return false;
     const key = `${state.project.project_id}:${state.project.updated_at}`;
-    if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
     if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
       toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
       return false;
     }
+    if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
     if (!mixer.ctx) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       mixer.ctx = new AudioCtx();
@@ -266,6 +266,26 @@
   }
 
   function setProjectPayload(data) {
+    const switched = data.project && data.project.project_id !== state.project?.project_id;
+    if (switched) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+      $("run-pill").hidden = true;
+      showRunProgress("");
+      stopMixer(true);
+      stopLiveSession();
+      liveSim.preparing = null;
+      $("live-transcript").replaceChildren();
+      $("live-clock").textContent = fmtTime(0);
+      const { host_a, host_b } = data.project.speakers;
+      const sfx = data.project.sfx_bus;
+      mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan };
+      mixer.vol = { a: 10 ** (host_a.volume_db / 20), b: 10 ** (host_b.volume_db / 20), sfx: 10 ** (sfx.gain_db / 20) };
+      mixer.mute = { a: false, b: false, sfx: false };
+      mixer.solo = { a: false, b: false, sfx: false };
+      mixer.loadedKey = "";
+    }
+    if ("live_take_id" in data && (switched || !liveSim.active)) liveSim.takeId = data.live_take_id;
     if (data.projects) state.projects = data.projects;
     if (data.speakers && state.boot) state.boot.speakers = data.speakers;
     if (data.project) state.project = data.project;
@@ -363,6 +383,7 @@
     $("save-state").textContent = "Saving…";
     const body = patch || {
       title: state.project.title,
+      language: state.project.language,
       topic_or_draft: state.project.topic_or_draft,
       input_mode: state.project.input_mode,
       export_sample_rate: state.project.export_sample_rate,
@@ -371,8 +392,18 @@
       sfx_bus: state.project.sfx_bus,
       scenes: state.project.scenes,
     };
-    return api.request("PATCH", `/project?id=${encodeURIComponent(state.project.project_id)}`, body).then((data) => {
-      $("save-state").textContent = "Saved";
+    const submitted = structuredClone(state.project);
+    return api.request("PATCH", `/project?id=${encodeURIComponent(submitted.project_id)}`, body).then((data) => {
+      if (state.project.project_id !== submitted.project_id) return;
+      let pending = false;
+      for (const key of ["title", "topic_or_draft", "input_mode", "scenes"]) {
+        if (JSON.stringify(state.project[key]) !== JSON.stringify(submitted[key]) ||
+            (!(key in body) && JSON.stringify(state.project[key]) !== JSON.stringify(data.project[key]))) {
+          data.project[key] = state.project[key];
+          pending = true;
+        }
+      }
+      $("save-state").textContent = pending ? "Unsaved edits" : "Saved";
       setProjectPayload(data);
     });
   }
@@ -982,13 +1013,11 @@
       b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === rate));
     });
 
-    mixer.pan.a = spkA.pan ?? -0.2;
-    mixer.pan.b = spkB.pan ?? 0.2;
-    $("bus-pan-a").value = String(mixer.pan.a);
-    $("bus-pan-b").value = String(mixer.pan.b);
-    $("bus-pan-label-a").textContent = fmtPan(mixer.pan.a);
-    $("bus-pan-label-b").textContent = fmtPan(mixer.pan.b);
-    $("bus-pan-label-sfx").textContent = fmtPan(mixer.pan.sfx);
+    for (const k of ["a", "b", "sfx"]) {
+      $(`bus-pan-${k}`).value = String(mixer.pan[k]);
+      $(`bus-vol-${k}`).value = String(mixer.vol[k]);
+      $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
+    }
     applyBusRouting();
 
     // Live clickable word stream
@@ -1046,14 +1075,20 @@
     $("export-sub-links").replaceChildren(...subLinks.map(([label, fmt]) =>
       h("a", { class: "btn btn-xs mono", href: `/podcast/api/project/subtitles/${fmt}?id=${pid}`, download: true, text: label }),
     ));
-    $("btn-download-bundle").href = `/podcast/api/project/export.zip?id=${pid}`;
+    const bundle = $("btn-download-bundle");
+    const ready = tlScenes.length > 0 && tlScenes.every((scene) => scene.rendered_stems);
+    if (ready) bundle.href = `/podcast/api/project/export.zip?id=${pid}`;
+    else bundle.removeAttribute("href");
+    bundle.setAttribute("aria-disabled", String(!ready));
+    bundle.textContent = ready ? "Download Production Bundle (.zip)" : "Render all chapters to download the bundle";
   }
 
   // --- Live Conversation Simulator (Real-Time Stereo MP3 + Runtime Hot-Pivot + Scenario Manager) ---
   const liveSim = {
     ws: null,
     active: false,
-    hasTake: false,
+    takeId: null,
+    preparing: null,
     scenarios: [],
     selectedScenarioId: "project",
     drawerOpen: false,
@@ -1429,10 +1464,10 @@
     const stepBtn = document.querySelector(".step-live");
     if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
     $("step-sub-live").textContent = liveSim.active ? "ON AIR" : "Real-time sim";
-    $("btn-live-start").disabled = liveSim.active;
+    $("btn-live-start").disabled = liveSim.active || Boolean(liveSim.preparing);
     $("btn-live-stop").disabled = !liveSim.active;
     $("btn-live-pivot").disabled = !liveSim.active;
-    $("btn-live-save").disabled = !liveSim.hasTake;
+    $("btn-live-save").disabled = !liveSim.takeId;
     const badge = $("live-badge");
     badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : "Standby";
     badge.className = `chip mono ${liveSim.active ? "chip-danger" : ""}`;
@@ -1505,6 +1540,12 @@
       liveSim.ws = null;
     }
     teardownLiveMp3Player();
+    if (liveSim.ctx) {
+      liveSim.ctx.close().catch(() => {});
+      liveSim.ctx = null;
+      liveSim.gainA = null;
+      liveSim.gainB = null;
+    }
     liveSim.active = false;
     liveSim.nextTime = 0;
     $("live-meter-a").style.width = "0%";
@@ -1532,6 +1573,8 @@
     ws.binaryType = "arraybuffer";
     liveSim.ws = ws;
     liveSim.active = true;
+    liveSim.takeId = null;
+    let sessionId = null;
     updateLiveButtons();
 
     ws.onopen = () => {
@@ -1547,6 +1590,7 @@
       }));
     };
     ws.onmessage = (ev) => {
+      if (liveSim.ws !== ws) return;
       if (ev.data instanceof ArrayBuffer) {
         if (liveSim.audioFormat === "mp3" && liveSim.transport === "ws_mp3") {
           liveSim.mp3Queue.push(new Uint8Array(ev.data));
@@ -1556,6 +1600,7 @@
       }
       const msg = JSON.parse(ev.data);
       if (msg.type === "ready") {
+        sessionId = msg.session_id;
         liveSim.audioFormat = msg.audio_format || "pcm16";
         if (liveSim.audioFormat === "mp3") {
           const kbps = msg.bitrate_kbps || 96;
@@ -1574,8 +1619,8 @@
         }
         appendLiveMarker(`● Live started · ${msg.host_a} & ${msg.host_b} on air (${liveSim.audioFormat.toUpperCase()})`);
       } else if (msg.type === "frame") {
-        liveSim.hasTake = true;
-        $("btn-live-save").disabled = false;
+        liveSim.takeId = sessionId;
+        $("btn-live-save").disabled = !sessionId;
         if (msg.audio_a && msg.audio_b) {
           scheduleLivePair(msg.audio_a, msg.audio_b);
         }
@@ -1604,6 +1649,7 @@
       }
     };
     ws.onerror = () => {
+      if (liveSim.ws !== ws) return;
       toast("Live WebSocket error.", true);
       stopLiveSession();
     };
@@ -1756,7 +1802,7 @@
   $("project-language").addEventListener("change", guard(async (e) => {
     if (!state.project) return;
     state.project.language = e.target.value || "auto";
-    await persistProject({ language: state.project.language });
+    await persistProject();
     toast(`Project language set to ${e.target.selectedOptions[0]?.textContent || state.project.language}.`);
   }));
   $("edit-scene-language").addEventListener("change", guard(async (e) => {
@@ -1929,6 +1975,7 @@
     const cfg = state.project.speakers[state.hostSlot];
     cfg.name = $("card-name").value.trim() || cfg.name;
     cfg.pan = Number($("card-pan").value || 0);
+    mixer.pan[state.hostSlot === "host_a" ? "a" : "b"] = cfg.pan;
     cfg.gender = $("card-gender").value.trim();
     cfg.speaking_style = $("card-style").value.trim();
     cfg.backchannels = $("card-backchannels").value.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2448,45 +2495,41 @@
   });
 
   $("btn-live-start").addEventListener("click", guard(async () => {
-    if (!state.project) return;
+    if (!state.project || liveSim.active || liveSim.preparing) return;
+    const projectId = state.project.project_id;
+    const attempt = {};
+    liveSim.preparing = attempt;
+    updateLiveButtons();
     showRunError("");
-    const prep = await api.post(`/live/prepare?id=${encodeURIComponent(state.project.project_id)}`, {});
-    if (prep.ready) {
-      openLiveWebSocket();
-      return;
-    }
-    if (prep.run?.id) {
-      toast("Warming up Haru server for Live Studio…");
-      clearInterval(state.pollTimer);
-      $("run-pill").hidden = false;
-      showRunProgress("Preparing Haru for Live Studio…");
-      const runId = prep.run.id;
-      state.pollTimer = setInterval(async () => {
-        try {
-          const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
-          const run = res.run;
-          $("run-status-text").textContent = run.status || "Preparing…";
-          if (run.active) {
-            showRunProgress(run.status || "Preparing…", run.log || "", "stage · live prepare");
-          } else {
-            clearInterval(state.pollTimer);
-            state.pollTimer = null;
-            $("run-pill").hidden = true;
-            showRunProgress("");
-            if (run.error) {
-              showRunError(run.error);
-              toast(run.error.split("\n")[0], true);
-            } else {
-              openLiveWebSocket();
-            }
+    try {
+      const prep = await api.post(`/live/prepare?id=${encodeURIComponent(projectId)}`, {});
+      if (liveSim.preparing !== attempt) return;
+      if (!prep.ready) {
+        const runId = prep.run.id;
+        $("run-pill").hidden = false;
+        showRunProgress("Preparing Haru for Live Studio…");
+        while (liveSim.preparing === attempt) {
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          if (liveSim.preparing !== attempt) return;
+          const { run } = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+          if (liveSim.preparing !== attempt) return;
+          if (run.error) {
+            showRunError(run.error);
+            throw new Error(run.error);
           }
-        } catch {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          $("run-pill").hidden = true;
-          showRunProgress("");
+          if (!run.active) break;
+          $("run-status-text").textContent = run.status;
+          showRunProgress(run.status, run.log || "", "stage · live prepare");
         }
-      }, 900);
+      }
+      if (liveSim.preparing === attempt) openLiveWebSocket();
+    } finally {
+      if (liveSim.preparing === attempt) {
+        liveSim.preparing = null;
+        $("run-pill").hidden = true;
+        showRunProgress("");
+        updateLiveButtons();
+      }
     }
   }));
 
@@ -2505,10 +2548,13 @@
   });
 
   $("btn-live-save").addEventListener("click", guard(async () => {
-    if (!state.project) return;
-    const res = await api.post(`/live/save?id=${encodeURIComponent(state.project.project_id)}`, {
+    if (!state.project || !liveSim.takeId) return;
+    const projectId = state.project.project_id;
+    const res = await api.post(`/live/save?id=${encodeURIComponent(projectId)}`, {
+      session_id: liveSim.takeId,
       title: $("live-topic").value.trim(),
     });
+    if (state.project?.project_id !== projectId) return;
     setProjectPayload(res);
     toast(res.status || "Saved live recording as a chapter.");
   }));

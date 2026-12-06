@@ -500,10 +500,8 @@ def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    # Rebuild stems + stereo master if all scene vocal stems are present.
-    tl = compute_timeline(project, project_dir)
-    if tl["scenes"] and all(sc["rendered_stems"] for sc in tl["scenes"]):
-        build_episode_stems_and_master(project, project_dir)
+    # A production bundle must contain a master built from the current chapters.
+    build_episode_stems_and_master(project, project_dir)
 
     ass_text = format_overlap_ass(project, project_dir)
     srt_text = format_podcast_srt(project, project_dir)

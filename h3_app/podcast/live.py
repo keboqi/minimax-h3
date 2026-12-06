@@ -769,7 +769,9 @@ class LiveSimulatorRunner:
     ) -> LiveTakeRecord:
         """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
         audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
-        cap_ticks = max_ticks if max_ticks is not None else int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
+        cap_ticks = int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
+        if max_ticks is not None:
+            cap_ticks = min(cap_ticks, max_ticks)
         soft_rollover = max(2, int(rollover_soft_ticks))
         hard_rollover = max(soft_rollover, int(rollover_hard_ticks))
         anti_loop_cooldown = max(1, int(anti_loop_cooldown_ticks))

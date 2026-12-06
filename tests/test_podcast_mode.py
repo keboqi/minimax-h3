@@ -60,6 +60,36 @@ class PodcastCoreTests(unittest.TestCase):
         self._env_patch.stop()
         self._tmp.cleanup()
 
+    def test_replacing_script_invalidates_scene_audio_and_exports(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        project = store.create(example=True)
+        pid = project["project_id"]
+        folder = store.project_dir(pid)
+        scene = project["scenes"][0]
+        for field in ("host_a_wav", "host_b_wav"):
+            path = folder / scene["stems"][field]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(_tone_wav_bytes(0.2))
+        master = folder / "export" / "podcast_master_stereo.wav"
+        master.parent.mkdir()
+        master.write_bytes(b"previous mix")
+        with self.assertRaisesRegex(H3Error, "missing vocal stems"):
+            post.build_export_bundle_zip(project, folder)
+        self.assertFalse(list(master.parent.glob("*.zip")))
+
+        def replace(proj):
+            proj["scenes"] = [{"scene_id": scene["scene_id"], "title": "Replacement"}]
+
+        with mock.patch.object(store, "save", side_effect=OSError("save failed")):
+            with self.assertRaises(OSError):
+                store.replace_script(pid, replace)
+        self.assertTrue(master.exists())
+        self.assertTrue(schema.compute_timeline(project, folder)["scenes"][0]["rendered_stems"])
+        updated = store.replace_script(pid, replace)
+        self.assertEqual(updated["scenes"][0]["title"], "Replacement")
+        self.assertFalse(schema.compute_timeline(updated, folder)["scenes"][0]["rendered_stems"])
+        self.assertFalse(master.exists())
+
     def test_top_level_capability_registers_podcast_beside_soundstage(self) -> None:
         from h3_app.capabilities import ENGINES, TASKS, engines_for_task
 
@@ -704,7 +734,7 @@ class PodcastFastApiTests(unittest.TestCase):
             import threading
             import uvicorn
         except ImportError:
-            return
+            self.skipTest("Browser regression requires Playwright and Uvicorn")
 
         def _launch_browser(pw):
             for opts in ({}, {"channel": "msedge"}, {"channel": "chrome"}):
@@ -732,7 +762,7 @@ class PodcastFastApiTests(unittest.TestCase):
             with sync_playwright() as p:
                 browser = _launch_browser(p)
                 if browser is None:
-                    return
+                    self.skipTest("No Chromium browser available")
                 ctx = browser.new_context(permissions=["clipboard-read", "clipboard-write"])
                 page = ctx.new_page()
                 page.on("pageerror", lambda err: errors.append(str(err)))
@@ -804,7 +834,13 @@ class PodcastFastApiTests(unittest.TestCase):
                 for step in ("speakers", "render", "align", "mix", "live", "script"):
                     page.click(f".step[data-step='{step}']")
                     self.assertTrue(page.is_visible(f"#screen-{step}"))
-                page.select_option("#project-language", "zh")
+                page.fill("#episode-title", "Edited before language change")
+                with page.expect_response(lambda r: r.request.method == "PATCH"):
+                    page.select_option("#project-language", "zh")
+                self.assertEqual(page.input_value("#episode-title"), "Edited before language change")
+                current_pid = page.input_value("#project-select")
+                self.assertEqual(ctx.request.get(f"http://127.0.0.1:{port}/podcast/api/project?id={current_pid}").json()["project"]["title"],
+                                 "Edited before language change")
                 page.select_option("#edit-scene-language", "en")
                 page.click(".step[data-step='render']")
                 page.select_option("#render-parallel-select", "4")
@@ -842,6 +878,28 @@ class PodcastFastApiTests(unittest.TestCase):
                 self.assertTrue(page.is_visible("#panel-sfx-llm"))
                 page.click("#btn-copy-sfx-prompt")
                 page.wait_for_function("document.getElementById('toast').textContent.toLowerCase().includes('sfx')")
+                # Reopening a project restores stored bus settings. Same-project redraws preserve edits.
+                api_url = f"http://127.0.0.1:{port}/podcast/api"
+                other = ctx.request.post(f"{api_url}/projects", data={"title": "Mixer regression"}).json()["project"]
+                other_id = other["project_id"]
+                save = ctx.request.patch(f"{api_url}/project?id={other_id}", data={
+                    "speakers": {"host_a": {"volume_db": -6}, "host_b": {"volume_db": 6}},
+                    "sfx_bus": {"pan": -0.4, "gain_db": -12},
+                })
+                self.assertTrue(save.ok)
+                page.reload(wait_until="networkidle")
+                page.select_option("#project-select", current_pid)
+                page.wait_for_function("document.querySelector('#episode-title').value === 'Edited before language change'")
+                page.select_option("#project-select", other_id)
+                page.wait_for_function("document.querySelector('#episode-title').value === 'Mixer regression'")
+                page.click(".step[data-step='mix']")
+                for bus, db in (("a", -6), ("b", 6), ("sfx", -12)):
+                    self.assertAlmostEqual(float(page.input_value(f"#bus-vol-{bus}")), 10 ** (db / 20), places=3)
+                self.assertEqual(float(page.input_value("#bus-pan-sfx")), -0.4)
+                page.locator("#bus-pan-a").evaluate("el => { el.value = '0.55'; el.dispatchEvent(new Event('input')); }")
+                page.click(".step[data-step='script']")
+                page.click(".step[data-step='mix']")
+                self.assertEqual(float(page.input_value("#bus-pan-a")), 0.55)
                 browser.close()
         finally:
             server.should_exit = True
@@ -987,9 +1045,14 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertIn("突发新闻打断了节目", opened_cards[2])
 
         # 4) Save recorded live take as a new dual-stem lossless WAV chapter!
-        saved = self.client.post(f"/podcast/api/live/save?id={pid}", json={"title": "Live MP3 Take"})
+        take_id = self.client.get(f"/podcast/api/project?id={pid}").json()["live_take_id"]
+        self.assertTrue(take_id)
+        stale = self.client.post(f"/podcast/api/live/save?id={pid}", json={"session_id": "previous"})
+        self.assertGreaterEqual(stale.status_code, 400)
+        saved = self.client.post(f"/podcast/api/live/save?id={pid}", json={"title": "Live MP3 Take", "session_id": take_id})
         self.assertEqual(saved.status_code, 200, saved.text)
         saved_data = saved.json()
+        self.assertIsNone(saved_data["live_take_id"])
         sid = saved_data["saved_scene_id"]
         self.assertEqual(sid, "sc_05")
         pdir = schema.PodcastStore.for_runtime(self.runtime).project_dir(pid)
