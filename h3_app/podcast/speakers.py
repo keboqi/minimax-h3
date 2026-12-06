@@ -210,6 +210,7 @@ def design_and_save_preset(
     group: str = "Podcast",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
+    unload_after: bool = True,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[shared_speakers.SpeakerPreset, PreparedReference]:
     """Synthesize a voice via the repo's Voice Design engine, save into shared presets, and unload worker VRAM."""
@@ -239,8 +240,9 @@ def design_and_save_preset(
         )
         return preset, prepared
     finally:
-        # Step 2 VRAM lifecycle: unload Voice Design worker once preset WAV is cached to disk.
-        audio_tools.stop()
+        # Step 2 VRAM lifecycle: unload Voice Design worker once preset WAV(s) are cached to disk.
+        if unload_after:
+            audio_tools.stop()
 
 
 def resolve_preset_audio(preset_key: str, runtime: RuntimeConfig) -> Path:

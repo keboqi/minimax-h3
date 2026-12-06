@@ -86,6 +86,17 @@ def default_host(role: str) -> dict[str, Any]:
             "gender": "Warm baritone",
             "speaking_style": "Curious tech host, articulate close-mic studio warmth, steady pacing.",
             "backchannels": ["right", "mm-hmm", "interesting"],
+            "voice_description": (
+                "A male voice: early thirties, warm baritone with close-mic studio presence, "
+                "clear articulation, steady conversational pacing, and an inquisitive, approachable tone. "
+                "Clean dry studio speech, no music or noise."
+            ),
+            "preview_text": (
+                "Welcome back to the studio. Today we are looking at how sparse mixture-of-experts "
+                "audio models run live without dropping frames. Most people assume a hundred billion "
+                "parameters means high latency, so let us unpack what actually happens under the hood."
+            ),
+            "voice_language": "Auto",
         }
     return {
         "preset_id": "",
@@ -95,6 +106,17 @@ def default_host(role: str) -> dict[str, Any]:
         "gender": "Bright alto",
         "speaking_style": "Sharp conversational ML engineer, natural chuckles, energetic banter.",
         "backchannels": ["haha", "wait, really?", "totally", "exactly"],
+        "voice_description": (
+            "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, "
+            "lively conversational rhythm, and sharp, warm analytical energy. "
+            "Clean dry studio speech, no music or noise."
+        ),
+        "preview_text": (
+            "It really comes down to how many parameters activate on each frame. When only ten "
+            "billion weights fire per step, a single workstation GPU can stream full-duplex audio "
+            "smoothly. Separating both hosts onto isolated tracks also keeps every reaction clean."
+        ),
+        "voice_language": "Auto",
     }
 
 
@@ -368,6 +390,13 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         merged["volume_db"] = round(_clamp(float(merged.get("volume_db") if merged.get("volume_db") is not None else -0.5), -24.0, 6.0), 1)
         merged["gender"] = str(merged.get("gender") or base["gender"]).strip()[:80]
         merged["speaking_style"] = str(merged.get("speaking_style") or base["speaking_style"]).strip()[:400]
+        merged["voice_description"] = " ".join(
+            str(merged.get("voice_description") if merged.get("voice_description") is not None else base["voice_description"]).split()
+        )[:2000]
+        merged["preview_text"] = " ".join(
+            str(merged.get("preview_text") if merged.get("preview_text") is not None else base["preview_text"]).split()
+        )[:1000]
+        merged["voice_language"] = str(merged.get("voice_language") or base["voice_language"]).strip()[:40] or "Auto"
         bc = merged.get("backchannels")
         if isinstance(bc, str):
             bc = [item.strip() for item in bc.split(",") if item.strip()]

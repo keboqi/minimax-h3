@@ -103,6 +103,14 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(cue2_after["global_trigger_ms"] - cue2_before["global_trigger_ms"], 1600)
 
     def test_script_planner_copy_prompt_and_parse(self) -> None:
+        # Example episode ships with Soundstage-style voice design briefs ready to synthesize.
+        example = schema.example_project_payload()
+        for role, expected_prefix in (("host_a", "A male voice:"), ("host_b", "A female voice:")):
+            spk = example["speakers"][role]
+            self.assertTrue(spk["voice_description"].startswith(expected_prefix))
+            self.assertIn("Clean dry studio speech", spk["voice_description"])
+            self.assertGreaterEqual(len(spk["preview_text"].split()), 25)
+
         prompt = planner.build_script_prompt(
             "Why SGLang-Omni excels at full-duplex podcast audio.",
             input_mode="topic",
@@ -112,22 +120,44 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("situation_b", prompt)
         self.assertIn("display_script", prompt)
         self.assertIn("first_speaker", prompt)
+        self.assertIn("voice_description", prompt)
+        self.assertIn("preview_text", prompt)
+        self.assertIn("A male voice:", prompt)
+        self.assertIn("A female voice:", prompt)
 
         fenced_reply = """Here is your plan:
 ```json
 {
   "title": "SGLang-Omni Live Audio",
+  "speakers": {
+    "host_a": {
+      "name": "Sam",
+      "gender": "Warm baritone",
+      "speaking_style": "Steady studio interviewer with relaxed cadence.",
+      "backchannels": ["right", "got it", "interesting"],
+      "voice_description": "A male voice: mid-thirties, warm baritone with crisp studio articulation and relaxed conversational pacing. Clean dry studio speech, no music or noise.",
+      "preview_text": "Welcome back everyone. [warmly] Today we are unpacking how full-duplex audio serving works on a single workstation GPU. It turns out latency depends far more on active parameters than total weight size."
+    },
+    "host_b": {
+      "name": "Priya",
+      "gender": "Bright alto",
+      "speaking_style": "Sharp systems engineer with quick playful wit.",
+      "backchannels": ["haha", "exactly", "wait really"],
+      "voice_description": "Crisp energetic systems engineer with fast pacing. Clean dry studio speech, no music or noise.",
+      "preview_text": "When only ten billion parameters activate per frame, you get real-time conversation without sacrificing quality. Keeping each host on a separate mono track makes post-production effortless."
+    }
+  },
   "scenes": [
     {
       "scene_id": "sc_01",
       "title": "Cold Open",
       "first_speaker": "host_b",
       "display_script": [
-        {"speaker": "Maya", "text": "SGLang-Omni handles full-duplex Haru natively now."},
-        {"speaker": "Alex", "text": "And we keep both host stems completely isolated."}
+        {"speaker": "Priya", "text": "SGLang-Omni handles full-duplex Haru natively now."},
+        {"speaker": "Sam", "text": "And we keep both host stems completely isolated."}
       ],
       "haru_cues": {
-        "situation_a": "Listen to Maya open, react enthusiastically, then highlight isolated mono stems.",
+        "situation_a": "Listen to Priya open, react enthusiastically, then highlight isolated mono stems.",
         "situation_b": "Open immediately announcing SGLang-Omni support for Haru-122B."
       }
     }
@@ -137,6 +167,12 @@ class PodcastCoreTests(unittest.TestCase):
 """
         parsed = planner.parse_script_reply(fenced_reply, host_a_name="Alex", host_b_name="Maya")
         self.assertEqual(parsed["title"], "SGLang-Omni Live Audio")
+        self.assertEqual(parsed["speakers"]["host_a"]["name"], "Sam")
+        self.assertEqual(parsed["speakers"]["host_b"]["name"], "Priya")
+        self.assertNotIn("[", parsed["speakers"]["host_a"]["preview_text"])
+        self.assertNotIn("]", parsed["speakers"]["host_a"]["preview_text"])
+        # Host B omitted male/female sex in voice_description -> Soundstage-style warning emitted.
+        self.assertTrue(any("Priya" in w and "male or female" in w for w in parsed["warnings"]))
         self.assertEqual(len(parsed["scenes"]), 1)
         sc = parsed["scenes"][0]
         self.assertEqual(sc["first_speaker"], "host_b")
@@ -426,9 +462,60 @@ class PodcastFastApiTests(unittest.TestCase):
         deduped = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": dup_reply}).json()
         self.assertEqual([s["scene_id"] for s in deduped["project"]["scenes"]], ["sc_01", "sc_02"])
 
-        # Background run_job execution test: render route executes through real JOBS.accept + execute_accepted.
+        # Background run_job execution test: design both missing voices from pre-filled guidelines.
         import time
 
+        designed_roles: list[str] = []
+
+        def fake_design_and_save(name, description, preview_text, runtime, **_kwargs):
+            designed_roles.append(name)
+            wav_tmp = self.root / f"vd_{name}.wav"
+            wav_tmp.write_bytes(_tone_wav_bytes(4.0, rate=24000))
+            return speakers.save_uploaded_preset(
+                name=name,
+                upload_path=wav_tmp,
+                runtime=runtime,
+                transcript=preview_text,
+                description=description,
+                group="Podcast",
+            )
+
+        with mock.patch("h3_app.podcast.speakers.design_and_save_preset", side_effect=fake_design_and_save):
+            # Host A already has an uploaded preset bound from earlier in this test, so default only_missing=True designs only Host B.
+            vd_start = self.client.post(f"/podcast/api/project/speakers/design?id={pid}", json={"role": "both"})
+            self.assertEqual(vd_start.status_code, 200, vd_start.text)
+            vd_run_id = vd_start.json()["run"]["id"]
+            deadline = time.monotonic() + 5.0
+            vd_state = None
+            while time.monotonic() < deadline:
+                vd_state = self.client.get(f"/podcast/api/runs/{vd_run_id}").json()["run"]
+                if not vd_state["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(vd_state)
+            self.assertFalse(vd_state["active"])
+            self.assertIsNone(vd_state["error"], f"Voice design run failed: {vd_state}")
+            self.assertEqual(designed_roles, ["Maya"])
+            updated_proj = self.client.get(f"/podcast/api/project?id={pid}").json()["project"]
+            self.assertTrue(updated_proj["speakers"]["host_a"]["preset_id"])
+            self.assertTrue(updated_proj["speakers"]["host_b"]["preset_id"])
+
+            # With only_missing=False (or when both are already bound), role="both" regenerates both hosts.
+            designed_roles.clear()
+            vd_all = self.client.post(f"/podcast/api/project/speakers/design?id={pid}", json={"role": "both", "only_missing": False})
+            self.assertEqual(vd_all.status_code, 200, vd_all.text)
+            vd_all_id = vd_all.json()["run"]["id"]
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                vd_state = self.client.get(f"/podcast/api/runs/{vd_all_id}").json()["run"]
+                if not vd_state["active"]:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(vd_state["active"])
+            self.assertIsNone(vd_state["error"], f"Voice design both run failed: {vd_state}")
+            self.assertEqual(len(designed_roles), 2)
+
+        # Background run_job execution test: render route executes through real JOBS.accept + execute_accepted.
         def fake_render(project, project_dir, scene_index, _runtime, **_kwargs):
             sc = project["scenes"][scene_index]
             samples = np.zeros(12 * schema.FRAME_SAMPLES, dtype=np.float32)
@@ -527,6 +614,18 @@ class PodcastFastApiTests(unittest.TestCase):
 
                 reply = json.dumps({
                     "title": "Browser Parsed Episode",
+                    "speakers": {
+                        "host_a": {
+                            "name": "Devon",
+                            "voice_description": "A male voice: early thirties, resonant baritone with calm studio delivery. Clean dry studio speech, no music or noise.",
+                            "preview_text": "Welcome to our studio session. Today we are testing automatic voice briefs so you can synthesize hosts with a single click.",
+                        },
+                        "host_b": {
+                            "name": "Nadia",
+                            "voice_description": "A female voice: late twenties, crisp bright alto with lively conversational rhythm. Clean dry studio speech, no music or noise.",
+                            "preview_text": "Every host brief arrives pre-filled right inside the Voice Design tab. That keeps casting fast and consistent across episodes.",
+                        },
+                    },
                     "scenes": [{
                         "scene_id": "sc_01",
                         "title": "Parsed Scene One",
@@ -544,6 +643,18 @@ class PodcastFastApiTests(unittest.TestCase):
                 page.fill("#script-paste-reply", reply)
                 page.click("#btn-parse-script-reply")
                 page.wait_for_function("document.getElementById('episode-title').value === 'Browser Parsed Episode'")
+
+                # Verify Step 2 Voice Design is pre-filled with parsed voice guidelines for Host A & Host B.
+                page.click(".step[data-step='speakers']")
+                page.click("#speaker-path-seg button[data-path='design']")
+                self.assertEqual(page.input_value("#design-spk-name"), "Devon")
+                self.assertIn("A male voice:", page.input_value("#design-spk-desc"))
+                self.assertIn("automatic voice briefs", page.input_value("#design-spk-text"))
+                # Switch to Host B and confirm Host B's voice design brief loads automatically.
+                page.click("#host-slots .host-card.is-b button:has-text('Select')")
+                self.assertEqual(page.input_value("#design-spk-name"), "Nadia")
+                self.assertIn("A female voice:", page.input_value("#design-spk-desc"))
+                self.assertIn("Voice Design tab", page.input_value("#design-spk-text"))
 
                 # Verify all 5 pipeline screens + Step 4 SFX Copy Prompt tab render with zero JS errors.
                 for step in ("speakers", "render", "align", "mix", "script"):

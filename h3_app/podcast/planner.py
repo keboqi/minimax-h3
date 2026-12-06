@@ -14,9 +14,27 @@ from h3_app.prompt_writers import common as writer_common
 
 from .schema import SFX_GAIN_RANGE_DB, normalize_scene
 
+_VOICE_SEX_RE = re.compile(
+    r"\b(?:fe)?male\b|\bwom[ae]n\b|\bm[ae]n\b|\bgirl|\bboy|\bfeminine\b|\bmasculine\b"
+    r"|\bandrogynous\b|\bgender-neutral\b|[男女]",
+    re.IGNORECASE,
+)
+_PREVIEW_CONTROL_RE = re.compile(r"[<>\[\]{}]")
+
 SCRIPT_SYSTEM_PROMPT = """You are a senior conversational podcast showrunner and Haru-122B-A10B-Preview director.
 
-Your job is to turn either a rough topic prompt or a full draft manuscript into an ordered list of modular 10-to-15-second podcast scenes (`scenes[]`), capped at 2 to 3 exchanges per scene so single-scene retries stay fast and each scene stays H3-video-ready.
+Your job is to turn either a rough topic prompt or a full draft manuscript into:
+1. Voice design briefs (`speakers.host_a` and `speakers.host_b`) so the user can synthesize distinct, clean studio host voices directly in Step 2 (Voice Design) without writing prompts from scratch.
+2. An ordered list of modular 10-to-15-second podcast scenes (`scenes[]`), capped at 2 to 3 exchanges per scene so single-scene retries stay fast and each scene stays H3-video-ready.
+
+CRITICAL VOICE DESIGN GUIDELINES (matching Soundstage Voice Design):
+For BOTH `host_a` and `host_b` inside `speakers`, emit:
+- `name`: Canonical short host name (1–40 chars, matching the episode's language and topic).
+- `gender`: Short vocal register tag (e.g., "Warm baritone", "Bright mezzo-soprano").
+- `speaking_style`: Concise persona + cadence note for Haru's `render_card`.
+- `backchannels`: 2–5 short natural listener interjections in the episode's language (e.g., ["right", "mm-hmm", "interesting"] or ["对", "真的吗", "确实"]).
+- `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:" (voice design models cannot infer sex from a role alone). Follow with perceived age range, pitch/register, distinctive timbre/resonance, articulation, natural pacing, accent if justified, and baseline temperament. Contrast Host A and Host B through timbre, pitch, and rhythm so they stay unmistakably distinct in overlap. Describe audible traits only (never clothing or appearance) and end with "Clean dry studio speech, no music or noise."
+- `preview_text`: Two to four complete, calm spoken sentences in the episode's language, roughly 10–20 seconds aloud (~30–50 English words or ~50–90 Chinese characters), in that host's everyday baseline voice at a steady volume and pace. This clip becomes both the Voice Design preview and Haru's acoustic reference anchor, so NEVER include shouting, whispering, crying, laughing, exclamation runs, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
 
 CRITICAL DUAL-LAYER RULE FOR HARU-122B:
 Haru is NOT a literal instruction-following TTS reader; its spoken behavior is driven by character beat cards (`situation_a` and `situation_b`) rather than raw verbatim script lines.
@@ -30,6 +48,24 @@ Therefore, for EVERY scene you MUST emit BOTH:
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {
   "title": "Short Episode Title",
+  "speakers": {
+    "host_a": {
+      "name": "Alex",
+      "gender": "Warm baritone",
+      "speaking_style": "Curious tech host, articulate close-mic studio warmth, steady pacing.",
+      "backchannels": ["right", "mm-hmm", "interesting"],
+      "voice_description": "A male voice: early thirties, warm baritone with close-mic studio presence, clear articulation, steady conversational pacing, and an inquisitive, approachable tone. Clean dry studio speech, no music or noise.",
+      "preview_text": "Welcome back to the studio. Today we are unpacking how sparse audio models keep latency low on a single workstation. Most people assume big parameter counts slow everything down, so let us look closely at what happens under the hood."
+    },
+    "host_b": {
+      "name": "Maya",
+      "gender": "Bright mezzo-soprano",
+      "speaking_style": "Sharp conversational ML engineer, natural chuckles, energetic banter.",
+      "backchannels": ["haha", "wait, really?", "totally"],
+      "voice_description": "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm, and sharp, warm analytical energy. Clean dry studio speech, no music or noise.",
+      "preview_text": "It comes down to how many weights actually fire on each frame. When only ten billion parameters activate per step, live full-duplex conversation runs smoothly without dropping beats. Keeping both hosts on isolated stems makes every reaction crystal clear."
+    }
+  },
   "scenes": [
     {
       "scene_id": "sc_01",
@@ -117,14 +153,18 @@ def build_script_prompt(
     name_b = b.get("name") or "Maya"
     style_a = a.get("speaking_style") or "Warm, curious podcast host."
     style_b = b.get("speaking_style") or "Sharp, witty co-host."
+    bound_a = bool(str(a.get("preset_id") or "").strip())
+    bound_b = bool(str(b.get("preset_id") or "").strip())
+    note_a = " (saved voice preset already bound — keep this host name)" if bound_a else " (needs Voice Design — tailor name, voice_description, and preview_text to fit the topic)"
+    note_b = " (saved voice preset already bound — keep this host name)" if bound_b else " (needs Voice Design — tailor name, voice_description, and preview_text to fit the topic)"
     count = max(1, min(30, int(scene_count or 5)))
     mode_label = "FULL DRAFT MANUSCRIPT (segment and adapt into scenes)" if input_mode == "draft" else "TOPIC PROMPT (write original conversational scenes)"
     user_block = (
         f"Mode: {mode_label}\n"
         f"Target pacing: {count} scenes, {target_seconds} seconds each (strictly 2-3 dialogue exchanges per scene).\n"
-        f"Host A (`host_a`): {name_a} — {style_a}\n"
-        f"Host B (`host_b`): {name_b} — {style_b}\n"
-        "Language: Match the language of the source material below.\n\n"
+        f"Host A (`host_a`): {name_a} — {style_a}{note_a}\n"
+        f"Host B (`host_b`): {name_b} — {style_b}{note_b}\n"
+        "Language: Match the language of the source material below for title, scenes, backchannels, and preview_text; keep voice_description in English.\n\n"
         "SOURCE MATERIAL:\n"
         f"{source}"
     )
@@ -142,13 +182,94 @@ def _speaker_key(raw: Any, name_a: str, name_b: str) -> str:
     return "host_a"
 
 
+def _parse_speaker_guidelines(
+    raw_speakers: Any,
+    *,
+    warnings: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Extract optional Soundstage-style voice design briefs for `host_a` and `host_b`."""
+    entries: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_speakers, dict):
+        for role in ("host_a", "host_b"):
+            candidate = raw_speakers.get(role)
+            if isinstance(candidate, dict):
+                entries[role] = candidate
+        if not entries:
+            # Accept aliases like speaker_a / speaker_b or a / b.
+            for key, val in raw_speakers.items():
+                if not isinstance(val, dict):
+                    continue
+                low = str(key).strip().lower()
+                if low in {"a", "speaker_a", "speaker a", "host a"} and "host_a" not in entries:
+                    entries["host_a"] = val
+                elif low in {"b", "speaker_b", "speaker b", "host b"} and "host_b" not in entries:
+                    entries["host_b"] = val
+    elif isinstance(raw_speakers, list):
+        dict_items = [item for item in raw_speakers if isinstance(item, dict)]
+        for idx, item in enumerate(dict_items[:2]):
+            raw_role = str(item.get("role") or item.get("id") or "").strip().lower()
+            if raw_role in {"host_a", "host_b"}:
+                role = raw_role
+            elif raw_role in {"a", "speaker_a", "0"}:
+                role = "host_a"
+            elif raw_role in {"b", "speaker_b", "1"}:
+                role = "host_b"
+            else:
+                role = "host_a" if idx == 0 else "host_b"
+            if role not in entries:
+                entries[role] = item
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for role, item in entries.items():
+        clean: dict[str, Any] = {}
+        name = " ".join(str(item.get("name") or "").split()).strip()[:60]
+        if name:
+            clean["name"] = name
+        gender = " ".join(str(item.get("gender") or "").split()).strip()[:80]
+        if gender:
+            clean["gender"] = gender
+        style = " ".join(str(item.get("speaking_style") or item.get("style") or "").split()).strip()[:400]
+        if style:
+            clean["speaking_style"] = style
+        raw_desc = str(item.get("voice_description") or item.get("description") or "").strip()
+        desc = " ".join(raw_desc.split())[:2000]
+        if desc:
+            clean["voice_description"] = desc
+            if not _VOICE_SEX_RE.search(desc):
+                label = name or ("Host A" if role == "host_a" else "Host B")
+                warnings.append(
+                    f"Voice description for {label} does not explicitly say male or female; "
+                    "add it in Step 2 before generating voices."
+                )
+        raw_preview = str(item.get("preview_text") or item.get("sample_text") or item.get("preview") or "").strip()
+        if raw_preview:
+            preview = " ".join(_PREVIEW_CONTROL_RE.sub("", raw_preview).split())[:1000]
+            if preview:
+                clean["preview_text"] = preview
+        bc = item.get("backchannels")
+        if isinstance(bc, str):
+            bc_list = [part.strip() for part in bc.split(",") if part.strip()][:12]
+            if bc_list:
+                clean["backchannels"] = bc_list
+        elif isinstance(bc, list):
+            bc_list = [str(part).strip() for part in bc if str(part).strip()][:12]
+            if bc_list:
+                clean["backchannels"] = bc_list
+        lang = str(item.get("voice_language") or item.get("language") or "").strip()[:40]
+        if lang:
+            clean["voice_language"] = lang
+        if clean:
+            parsed[role] = clean
+    return parsed
+
+
 def parse_script_reply(
     raw_text: str,
     *,
     host_a_name: str = "Alex",
     host_b_name: str = "Maya",
 ) -> dict[str, Any]:
-    """Parse an LLM reply (built-in or pasted) into validated dual-layer `scenes[]`."""
+    """Parse an LLM reply (built-in or pasted) into validated dual-layer `scenes[]` and speaker voice guidelines."""
     data = _extract_json_object(raw_text)
     raw_scenes = data.get("scenes")
     if not isinstance(raw_scenes, list) or not raw_scenes:
@@ -157,6 +278,10 @@ def parse_script_reply(
     scenes: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     warnings: list[str] = []
+    parsed_speakers = _parse_speaker_guidelines(data.get("speakers"), warnings=warnings)
+    effective_a = str(parsed_speakers.get("host_a", {}).get("name") or host_a_name)
+    effective_b = str(parsed_speakers.get("host_b", {}).get("name") or host_b_name)
+
     for idx, item in enumerate(raw_scenes):
         if not isinstance(item, dict):
             continue
@@ -165,7 +290,7 @@ def parse_script_reply(
         if isinstance(lines_in, list):
             for ln in lines_in:
                 if isinstance(ln, dict):
-                    spk = _speaker_key(ln.get("speaker"), host_a_name, host_b_name)
+                    spk = _speaker_key(ln.get("speaker"), effective_a, effective_b)
                     txt = " ".join(str(ln.get("text") or "").split()).strip()
                     if txt:
                         lines.append({"speaker": spk, "text": txt})
@@ -173,7 +298,7 @@ def parse_script_reply(
                     who, txt = ln.split(":", 1)
                     txt = " ".join(txt.split()).strip()
                     if txt:
-                        lines.append({"speaker": _speaker_key(who, host_a_name, host_b_name), "text": txt})
+                        lines.append({"speaker": _speaker_key(who, effective_a, effective_b), "text": txt})
 
         if len(lines) > 4:
             warnings.append(f"Scene {idx + 1} had {len(lines)} turns; consider splitting to stay within 10–15 s.")
@@ -184,8 +309,8 @@ def parse_script_reply(
 
         first = _speaker_key(
             item.get("first_speaker") or (lines[0]["speaker"] if lines else "host_a"),
-            host_a_name,
-            host_b_name,
+            effective_a,
+            effective_b,
         )
 
         # Synthesize sensible fallback Haru cues if an external LLM only provided display_script.
@@ -194,14 +319,14 @@ def parse_script_reply(
             b_summary = " ".join(turn["text"] for turn in lines if turn["speaker"] == "host_b")
             if not sit_a:
                 if first == "host_a":
-                    sit_a = f"Open this scene warmly as {host_a_name}. Land this point: {a_summary or 'kick off the beat.'}"
+                    sit_a = f"Open this scene warmly as {effective_a}. Land this point: {a_summary or 'kick off the beat.'}"
                 else:
-                    sit_a = f"Listen to {host_b_name}'s opener first, react naturally, then deliver: {a_summary or 'your response.'}"
+                    sit_a = f"Listen to {effective_b}'s opener first, react naturally, then deliver: {a_summary or 'your response.'}"
             if not sit_b:
                 if first == "host_b":
-                    sit_b = f"Open this scene directly as {host_b_name}. Land this point: {b_summary or 'kick off the beat.'}"
+                    sit_b = f"Open this scene directly as {effective_b}. Land this point: {b_summary or 'kick off the beat.'}"
                 else:
-                    sit_b = f"Listen to {host_a_name}'s opener first, offer a brief backchannel, then deliver: {b_summary or 'your response.'}"
+                    sit_b = f"Listen to {effective_a}'s opener first, offer a brief backchannel, then deliver: {b_summary or 'your response.'}"
 
         if not lines and not (sit_a or sit_b):
             continue
@@ -233,7 +358,7 @@ def parse_script_reply(
         raise H3Error("No valid scenes were found in the reply.")
 
     title = " ".join(str(data.get("title") or "").split())[:160]
-    return {"title": title, "scenes": scenes, "warnings": warnings}
+    return {"title": title, "speakers": parsed_speakers, "scenes": scenes, "warnings": warnings}
 
 
 def generate_script_scenes(

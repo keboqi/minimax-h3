@@ -306,11 +306,11 @@
           </div>
 
           <div id="panel-writer-paste" class="stack-sm" hidden>
-            <p class="small muted">Copy the full dual-layer planner prompt into any external chat model, then paste its JSON reply below to parse into <span class="mono">scenes[]</span>.</p>
+            <p class="small muted">Copy the full dual-layer planner prompt (including Soundstage-style voice design briefs for Host A &amp; Host B) into any external chat model, then paste its JSON reply below.</p>
             <button type="button" class="btn btn-block" id="btn-copy-script-prompt">Copy full planner prompt</button>
             <label class="field">
               <span class="label">Pasted JSON reply</span>
-              <textarea id="script-paste-reply" rows="6" placeholder='{"title": "...", "scenes": [{"scene_id": "sc_01", "first_speaker": "host_a", "display_script": [...], "haru_cues": {...}}]}'></textarea>
+              <textarea id="script-paste-reply" rows="6" placeholder='{"title": "...", "speakers": {"host_a": {"name": "...", "voice_description": "A male voice: ...", "preview_text": "..."}, "host_b": {...}}, "scenes": [{"scene_id": "sc_01", "first_speaker": "host_a", "display_script": [...], "haru_cues": {...}}]}'></textarea>
             </label>
             <button type="button" class="btn btn-primary btn-block" id="btn-parse-script-reply">Parse &amp; Apply Scenes</button>
           </div>
@@ -365,16 +365,20 @@
 
             <!-- Path 3: Voice Design -->
             <div id="path-design" class="stack-sm" hidden>
-              <p class="small muted">Synthesize a new voice via the repo&apos;s Voice Design engine, save WAV + prompt into the shared preset directory, and automatically unload the worker once cached to disk.</p>
+              <p class="small muted">Pre-filled from the example or LLM script planner (Soundstage voice guidelines). Synthesize a new voice via the repo&apos;s Voice Design engine, cache the 24 kHz mono WAV into the shared preset store, and auto-unload VRAM.</p>
               <div class="grid-2">
                 <label class="field"><span class="label">Speaker name</span><input type="text" id="design-spk-name" placeholder="e.g. Maya"></label>
                 <label class="field"><span class="label">Voice Design engine</span><select id="design-spk-engine"></select></label>
               </div>
-              <label class="field"><span class="label">Voice timbre &amp; persona description</span><textarea id="design-spk-desc" rows="2" placeholder="Crisp energetic female tech co-host, warm studio microphone, natural conversational chuckles"></textarea></label>
-              <label class="field"><span class="label">Preview speech (10–20 s recommended for Haru anchor)</span><textarea id="design-spk-text" rows="2" placeholder="Welcome back to the show. Today we are unpacking how full-duplex audio models keep latency razor sharp on a single workstation."></textarea></label>
-              <div class="row-between">
+              <label class="field"><span class="label">Language</span><select id="design-spk-lang"></select></label>
+              <label class="field"><span class="label">Voice description (English; start with &ldquo;A male voice:&rdquo; / &ldquo;A female voice:&rdquo;)</span><textarea id="design-spk-desc" rows="3" placeholder="A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm. Clean dry studio speech, no music or noise."></textarea></label>
+              <label class="field"><span class="label">Preview speech (2–4 calm sentences, 10–20 s for Haru anchor)</span><textarea id="design-spk-text" rows="3" placeholder="Welcome back to the studio. Today we are unpacking how full-duplex audio models keep latency razor sharp on a single workstation."></textarea></label>
+              <div class="row-between wrap-gap">
                 <span class="small muted">Worker unloads VRAM automatically after caching WAV.</span>
-                <button type="button" class="btn btn-primary" id="btn-design-speaker">Synthesize, Save &amp; Bind</button>
+                <div class="row-gap">
+                  <button type="button" class="btn" id="btn-design-both">Synthesize Both Missing</button>
+                  <button type="button" class="btn btn-primary" id="btn-design-speaker">Synthesize, Save &amp; Bind</button>
+                </div>
               </div>
             </div>
           </div>

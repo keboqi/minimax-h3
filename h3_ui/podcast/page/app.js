@@ -481,22 +481,45 @@
       const preset = byKey.get(cfg.preset_id);
       const isA = role === "host_a";
       const active = state.hostSlot === role;
+      const hasBrief = Boolean((cfg.voice_description || "").trim() && (cfg.preview_text || "").trim());
       return h("div", { class: `host-card ${isA ? "is-a" : "is-b"} ${active ? "is-active" : ""}` },
         h("div", { class: "row-between" },
           h("div", {},
             h("strong", { class: isA ? "host-a-text" : "host-b-text", text: `${isA ? "Host A" : "Host B"} · ${cfg.name}` }),
-            h("div", { class: "mono small muted", text: preset ? `${preset.name} (${preset.duration_s || "?"}s · 24 kHz ready)` : "No shared preset bound yet" }),
+            h("div", {
+              class: "mono small muted",
+              text: preset
+                ? `${preset.name} (${preset.duration_s || "?"}s · 24 kHz ready)`
+                : hasBrief
+                  ? "No preset bound · Voice Design brief ready"
+                  : "No shared preset bound yet",
+            }),
           ),
-          h("button", {
-            type: "button",
-            class: `btn btn-small ${active ? "btn-primary" : ""}`,
-            text: active ? "Editing" : "Select",
-            onclick: () => { state.hostSlot = role; renderStep2Speakers(); },
-          }),
+          h("div", { class: "row-gap" },
+            !preset && hasBrief
+              ? h("button", {
+                type: "button",
+                class: "btn btn-small",
+                text: "Voice Design",
+                onclick: () => { state.hostSlot = role; state.speakerPath = "design"; renderStep2Speakers(); },
+              })
+              : null,
+            h("button", {
+              type: "button",
+              class: `btn btn-small ${active ? "btn-primary" : ""}`,
+              text: active ? "Editing" : "Select",
+              onclick: () => { state.hostSlot = role; renderStep2Speakers(); },
+            }),
+          ),
         ),
         preset
           ? h("audio", { controls: true, class: "audio-bar", src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}` })
-          : h("span", { class: "small muted", text: "Pick a shared preset, upload a 3 s–3 min clip, or synthesize a voice below." }),
+          : h("span", {
+            class: "small muted",
+            text: hasBrief
+              ? "Voice description & preview speech are pre-filled — switch to Voice Design to generate, or pick/upload a preset."
+              : "Pick a shared preset, upload a 3 s–3 min clip, or synthesize a voice below.",
+          }),
         h("div", { class: "row-between small muted" },
           h("span", { class: "mono", text: `Pan ${fmtPan(cfg.pan)} (${cfg.pan})` }),
           h("span", { text: `Backchannels: ${(cfg.backchannels || []).join(", ")}` }),
@@ -512,6 +535,22 @@
     $("card-gender").value = activeCfg.gender || "";
     $("card-style").value = activeCfg.speaking_style || "";
     $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
+
+    // Pre-fill Voice Design form from the active host's Soundstage-style voice guidelines.
+    if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
+    if (document.activeElement !== $("design-spk-desc")) $("design-spk-desc").value = activeCfg.voice_description || "";
+    if (document.activeElement !== $("design-spk-text")) $("design-spk-text").value = activeCfg.preview_text || "";
+    const langSel = $("design-spk-lang");
+    if (langSel && document.activeElement !== langSel) {
+      langSel.value = activeCfg.voice_language || "Auto";
+    }
+    const missingRoles = ["host_a", "host_b"].filter((r) => !spks[r]?.preset_id);
+    const bothBtn = $("btn-design-both");
+    if (bothBtn) {
+      if (missingRoles.length === 2) bothBtn.textContent = "Synthesize Both Missing";
+      else if (missingRoles.length === 1) bothBtn.textContent = `Synthesize Missing (${spks[missingRoles[0]].name})`;
+      else bothBtn.textContent = "Regenerate Both Voices";
+    }
 
     for (const p of ["preset", "upload", "design"]) {
       $(`path-${p}`).hidden = state.speakerPath !== p;
@@ -1043,7 +1082,8 @@
     $("script-paste-reply").value = "";
     state.sceneIdx = 0;
     setProjectPayload(res);
-    toast(res.status || "Parsed pasted scenes.");
+    const warn = (res.warnings || []).join(" ");
+    toast(warn ? `${res.status || "Parsed pasted scenes."} Note: ${warn}` : (res.status || "Parsed pasted scenes."));
   }));
 
   $("btn-generate-script").addEventListener("click", guard(async () => {
@@ -1060,7 +1100,8 @@
       });
       state.sceneIdx = 0;
       setProjectPayload(res);
-      toast(res.status || "Generated scene plan.");
+      const warn = (res.warnings || []).join(" ");
+      toast(warn ? `${res.status || "Generated scene plan."} Note: ${warn}` : (res.status || "Generated scene plan."));
     } finally {
       btn.disabled = false;
     }
@@ -1107,17 +1148,44 @@
     toast(res.status);
   }));
 
+  $("design-spk-name").addEventListener("input", (e) => {
+    if (state.project) state.project.speakers[state.hostSlot].name = e.target.value;
+  });
+  $("design-spk-desc").addEventListener("input", (e) => {
+    if (state.project) state.project.speakers[state.hostSlot].voice_description = e.target.value;
+  });
+  $("design-spk-text").addEventListener("input", (e) => {
+    if (state.project) state.project.speakers[state.hostSlot].preview_text = e.target.value;
+  });
+  $("design-spk-lang").addEventListener("change", (e) => {
+    if (state.project) state.project.speakers[state.hostSlot].voice_language = e.target.value;
+  });
+
   $("btn-design-speaker").addEventListener("click", guard(async () => {
     if (!state.project) return;
     const res = await api.post(`/project/speakers/design?id=${encodeURIComponent(state.project.project_id)}`, {
       role: state.hostSlot,
       name: $("design-spk-name").value.trim() || state.project.speakers[state.hostSlot].name,
       engine: $("design-spk-engine").value,
+      language: $("design-spk-lang").value || "Auto",
       description: $("design-spk-desc").value.trim(),
       preview_text: $("design-spk-text").value.trim(),
     });
     startPollingRun(res.run.id);
     toast("Synthesizing voice preset (worker will auto-unload after caching WAV)…");
+  }));
+
+  $("btn-design-both").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    // Save any in-progress edits to the active host's voice guidelines before batch synthesis.
+    await persistProject({ speakers: state.project.speakers });
+    const res = await api.post(`/project/speakers/design?id=${encodeURIComponent(state.project.project_id)}`, {
+      role: "both",
+      only_missing: true,
+      engine: $("design-spk-engine").value,
+    });
+    startPollingRun(res.run.id);
+    toast("Synthesizing missing host voices (worker will auto-unload once all WAVs are cached)…");
   }));
 
   // Step 3 Render controls
@@ -1358,6 +1426,9 @@
     ));
     $("design-spk-engine").replaceChildren(...(boot.voice_design_engines || []).map((e) =>
       h("option", { value: e, text: e }),
+    ));
+    $("design-spk-lang").replaceChildren(...(boot.voice_design_languages || ["Auto"]).map((lang) =>
+      h("option", { value: lang, text: lang }),
     ));
 
     if (state.projects.length) {

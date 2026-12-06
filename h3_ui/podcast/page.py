@@ -10,6 +10,7 @@ from typing import Any, Callable
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 
+from h3_app import audio_tools
 from h3_app.audio import preset_files
 from h3_app.audio import speakers as shared_speakers
 from h3_app.audio import transcribe as audio_transcribe
@@ -21,6 +22,7 @@ from h3_app.llm.gemini import owner_context
 from h3_app.podcast import haru_serving, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
+from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
 from h3_gpu import is_cpu_only
 
 from ..page_routes import PageRun, file_response, found, install_static_page, owner_of, run_job, session_of
@@ -126,6 +128,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
+            "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
             "writer": {
                 "gemini_models": list(GEMINI_PROMPT_MODELS),
                 "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
@@ -214,6 +217,24 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         )
         return {"prompt": prompt}
 
+    def _apply_parsed_speakers(proj: dict[str, Any], parsed_speakers: dict[str, dict[str, Any]] | None) -> int:
+        if not parsed_speakers:
+            return 0
+        applied = 0
+        for role in ("host_a", "host_b"):
+            incoming = parsed_speakers.get(role)
+            if not isinstance(incoming, dict):
+                continue
+            target = proj["speakers"][role]
+            has_bound_preset = bool(str(target.get("preset_id") or "").strip())
+            if incoming.get("name") and not has_bound_preset:
+                target["name"] = incoming["name"]
+            for field in ("gender", "speaking_style", "voice_description", "preview_text", "voice_language", "backchannels"):
+                if incoming.get(field):
+                    target[field] = incoming[field]
+            applied += 1
+        return applied
+
     @app.post(f"{API}/project/script/parse", include_in_schema=False)
     @guarded
     def script_parse(id: str, request: Request, body: dict = Body(...)):
@@ -226,9 +247,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             host_b_name=snap["speakers"]["host_b"]["name"],
         )
 
+        speakers_updated = 0
+
         def mutate(proj: dict[str, Any]) -> None:
+            nonlocal speakers_updated
             if parsed.get("title") and body.get("apply_title", True):
                 proj["title"] = parsed["title"]
+            speakers_updated = _apply_parsed_speakers(proj, parsed.get("speakers"))
             proj["scenes"] = parsed["scenes"]
             if "topic_or_draft" in body:
                 proj["topic_or_draft"] = str(body["topic_or_draft"] or "")
@@ -236,10 +261,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 proj["input_mode"] = str(body["input_mode"] or "topic")
 
         st.edit(id, mutate)
+        spk_note = f" + {speakers_updated} host voice brief(s)" if speakers_updated else ""
         return {
             **project_payload(owner, id),
             "projects": st.list_projects(),
-            "status": f"Parsed {len(parsed['scenes'])} dual-layer scene(s) from pasted reply.",
+            "status": f"Parsed {len(parsed['scenes'])} dual-layer scene(s){spk_note} from pasted reply.",
             "warnings": parsed.get("warnings") or [],
         }
 
@@ -262,18 +288,23 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 **_writer_kwargs(body),
             )
 
+        speakers_updated = 0
+
         def mutate(proj: dict[str, Any]) -> None:
+            nonlocal speakers_updated
             if res.get("title") and body.get("apply_title", True):
                 proj["title"] = res["title"]
+            speakers_updated = _apply_parsed_speakers(proj, res.get("speakers"))
             proj["topic_or_draft"] = source
             proj["input_mode"] = input_mode
             proj["scenes"] = res["scenes"]
 
         st.edit(id, mutate)
+        spk_note = f" + {speakers_updated} host voice brief(s)" if speakers_updated else ""
         return {
             **project_payload(owner, id),
             "projects": st.list_projects(),
-            "status": f"Planned {len(res['scenes'])} scenes. {res.get('status', '')}".strip(),
+            "status": f"Planned {len(res['scenes'])} scenes{spk_note}. {res.get('status', '')}".strip(),
             "warnings": res.get("warnings") or [],
         }
 
@@ -363,50 +394,87 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def design_speaker_route(id: str, request: Request, body: dict = Body(...)):
         owner = owner_of(request)
         session = session_of(request)
-        role = str(body.get("role") or "host_a")
-        if role not in {"host_a", "host_b"}:
-            raise H3Error("Role must be host_a or host_b.")
-        name = str(body.get("name") or "").strip()
-        description = str(body.get("description") or "").strip()
-        preview_text = str(body.get("preview_text") or "").strip()
+        st = store()
+        proj_snap = st.load(id)
+        role = str(body.get("role") or "host_a").strip().lower()
+        if role not in {"host_a", "host_b", "both"}:
+            raise H3Error("Role must be host_a, host_b, or both.")
         engine = str(body.get("engine") or shared_vd.ENGINE_QWEN)
-        language = str(body.get("language") or "Auto")
         group = str(body.get("group") or "Podcast")
-        if not name or not description or not preview_text:
-            raise H3Error("Enter a speaker name, voice description, and preview text.")
+        only_missing = bool(body.get("only_missing", True))
 
-        run = PageRun(owner=owner, storyboard_id=id, kind="voice_design", status="Synthesizing voice preset…")
+        targets: list[dict[str, str]] = []
+        if role == "both":
+            roles_to_run = [r for r in ("host_a", "host_b") if not only_missing or not str(proj_snap["speakers"][r].get("preset_id") or "").strip()]
+            if not roles_to_run:
+                roles_to_run = ["host_a", "host_b"]
+            for r in roles_to_run:
+                cfg = proj_snap["speakers"][r]
+                nm = str(cfg.get("name") or "").strip()
+                desc = str(cfg.get("voice_description") or cfg.get("speaking_style") or "").strip()
+                prev = str(cfg.get("preview_text") or "").strip()
+                lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+                if not nm or not desc or not prev:
+                    label = "Host A" if r == "host_a" else "Host B"
+                    raise H3Error(f"{label} needs a speaker name, voice description, and preview speech before Voice Design.")
+                targets.append({"role": r, "name": nm, "description": desc, "preview_text": prev, "language": lang})
+        else:
+            cfg = proj_snap["speakers"][role]
+            nm = str(body.get("name") if "name" in body else cfg.get("name") or "").strip()
+            desc = str(body.get("description") if "description" in body else cfg.get("voice_description") or "").strip()
+            prev = str(body.get("preview_text") if "preview_text" in body else cfg.get("preview_text") or "").strip()
+            lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+            if not nm or not desc or not prev:
+                raise H3Error("Enter a speaker name, voice description, and preview text.")
+            targets.append({"role": role, "name": nm, "description": desc, "preview_text": prev, "language": lang})
+
+        label_summary = " + ".join(t["name"] for t in targets)
+        run = PageRun(owner=owner, storyboard_id=id, kind="voice_design", status=f"Synthesizing voice preset ({label_summary})…")
 
         def work(active_run: PageRun) -> None:
             def _do(*_args):
-                preset, prepared = podcast_speakers.design_and_save_preset(
-                    name=name,
-                    description=description,
-                    preview_text=preview_text,
-                    runtime=services.runtime(),
-                    engine=engine,
-                    language=language,
-                    group=group,
-                    free_gpu=services.free_gpu,
-                    hf_token=services.hf_token(),
-                    report=lambda m: setattr(active_run, "status", m),
-                )
-                st = store()
+                summaries: list[str] = []
+                try:
+                    for idx, item in enumerate(targets, start=1):
+                        prefix = f"[{idx}/{len(targets)}] " if len(targets) > 1 else ""
+                        active_run.status = f"{prefix}Designing {item['name']}…"
+                        yield active_run.status
+                        preset, prepared = podcast_speakers.design_and_save_preset(
+                            name=item["name"],
+                            description=item["description"],
+                            preview_text=item["preview_text"],
+                            runtime=services.runtime(),
+                            engine=engine,
+                            language=item["language"],
+                            group=group,
+                            free_gpu=services.free_gpu,
+                            hf_token=services.hf_token(),
+                            unload_after=False,
+                            report=lambda m, p=prefix: setattr(active_run, "status", f"{p}{m}"),
+                        )
 
-                def bind_designed(proj: dict[str, Any]) -> None:
-                    proj["speakers"][role]["preset_id"] = preset.key
-                    proj["speakers"][role]["name"] = preset.name
-                    proj["speakers"][role]["speaking_style"] = description
+                        def bind_designed(proj: dict[str, Any], target_item=item, saved=preset) -> None:
+                            spk = proj["speakers"][target_item["role"]]
+                            spk["preset_id"] = saved.key
+                            spk["name"] = saved.name
+                            spk["voice_description"] = target_item["description"]
+                            spk["preview_text"] = target_item["preview_text"]
+                            spk["voice_language"] = target_item["language"]
+                            if not spk.get("speaking_style"):
+                                spk["speaking_style"] = target_item["description"][:400]
 
-                st.edit(id, bind_designed)
+                        st.edit(id, bind_designed)
+                        summaries.append(f"{preset.name} ({prepared.trimmed_seconds:.1f}s)")
+                finally:
+                    audio_tools.stop()
                 active_run.message = (
-                    f"Designed & cached {preset.name} ({prepared.trimmed_seconds:.1f}s @ 24 kHz mono); "
+                    f"Designed & cached {', '.join(summaries)} @ 24 kHz mono; "
                     "Voice Design worker unloaded."
                 )
                 active_run.status = "Done."
                 yield active_run.status
 
-            for msg in run_job(active_run, owner, session, "podcast_voice_design", [id, role, name], _do):
+            for msg in run_job(active_run, owner, session, "podcast_voice_design", [id, role, label_summary], _do):
                 active_run.status = str(msg)
 
         runs.start(run, work)
