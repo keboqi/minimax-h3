@@ -65,6 +65,70 @@ from .speakers import (
 HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
 HARU_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", "1800") or "1800")
+HARU_COMPLETE_MARKER = ".h3-complete"
+
+HARU_CHECKPOINTS: dict[str, tuple[str, str, float]] = {
+    "nvfp4": ("higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "haru_122b_nvfp4", 76.5),
+    "4b": ("higurashi-ai/Haru-4B", "haru_4b", 10.0),
+    "bf16": ("higurashi-ai/Haru-122B-A10B-Preview", "haru_122b", 244.0),
+}
+
+
+def haru_models_root(models_root: Path | None = None) -> Path:
+    """Return the persistent directory holding pre-downloaded Haru checkpoints."""
+    configured = os.getenv("H3_PODCAST_HARU_MODELS", "").strip()
+    if configured:
+        return Path(configured)
+    base = Path(models_root) if models_root is not None else Path("models")
+    return base / "haru_serving"
+
+
+def haru_checkpoint_dir(model_path_or_key: str, models_root: Path | None = None) -> Path | None:
+    """Map a Haru checkpoint key or HF repo ID to its persistent local directory."""
+    raw = str(model_path_or_key or "").strip()
+    if not raw:
+        return None
+    root = haru_models_root(models_root)
+    if raw in HARU_CHECKPOINTS:
+        return root / HARU_CHECKPOINTS[raw][1]
+    low = raw.lower()
+    for _key, (repo_id, folder, _gb) in HARU_CHECKPOINTS.items():
+        if low == repo_id.lower():
+            return root / folder
+    return None
+
+
+def haru_checkpoint_ready(model_path_or_key: str, models_root: Path | None = None) -> bool:
+    """True when a persistent Haru checkpoint directory completed download."""
+    target = haru_checkpoint_dir(model_path_or_key, models_root)
+    return bool(target is not None and (target / HARU_COMPLETE_MARKER).is_file())
+
+
+def ensure_haru_checkpoint_local(
+    checkpoint_key: str,
+    models_root: Path,
+    *,
+    token: str | None = None,
+    log: Callable[[str], None] = lambda _m: None,
+) -> Path:
+    """Download a Haru checkpoint into `<models_root>/haru_serving/<name>` on CPU or GPU."""
+    from huggingface_hub import snapshot_download
+
+    repo_id, folder, _gb = HARU_CHECKPOINTS[checkpoint_key]
+    target = Path(models_root) / "haru_serving" / folder
+    marker = target / HARU_COMPLETE_MARKER
+    if marker.is_file():
+        return target
+    target.mkdir(parents=True, exist_ok=True)
+    log(f"Downloading {repo_id} into {target}")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=str(target),
+        token=token or None,
+    )
+    marker.write_text(f"{repo_id}\n", encoding="utf-8")
+    return target
 
 HARU_VLLM_PYTHON = "3.12"
 HARU_VLLM_VERSION = "0.32.0"
@@ -234,12 +298,17 @@ def _ensure_haru_checkpoint(
     model_path: str,
     log_path: Path,
     *,
+    models_root: Path | None = None,
     hf_token: str | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> str:
-    """Pre-download a Hub checkpoint before `vllm serve` so downloads never trip `stage_init_timeout`."""
+    """Resolve a pre-downloaded Haru checkpoint or download it before `vllm serve` starts."""
     if Path(model_path).is_dir():
         return str(Path(model_path).resolve())
+    persistent = haru_checkpoint_dir(model_path, models_root)
+    if persistent is not None and (persistent / HARU_COMPLETE_MARKER).is_file():
+        report(f"Using cached Haru checkpoint at {persistent}")
+        return str(persistent.resolve())
     python = str(venv / "bin" / "python")
     with tempfile.NamedTemporaryFile(prefix="haru-snap-", suffix=".txt", delete=False) as tf:
         out_marker = Path(tf.name)
@@ -250,13 +319,25 @@ def _ensure_haru_checkpoint(
         env["TRANSFORMERS_OFFLINE"] = "0"
         if hf_token:
             env["HF_TOKEN"] = hf_token
-        script = (
-            "from pathlib import Path; "
-            "from huggingface_hub import snapshot_download; "
-            f"p = snapshot_download(repo_id={model_path!r}); "
-            f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
-            "print('Snapshot ready:', p, flush=True)"
-        )
+        if persistent is not None:
+            persistent.mkdir(parents=True, exist_ok=True)
+            marker_file = persistent / HARU_COMPLETE_MARKER
+            script = (
+                "from pathlib import Path; "
+                "from huggingface_hub import snapshot_download; "
+                f"p = snapshot_download(repo_id={model_path!r}, local_dir={str(persistent)!r}); "
+                f"Path({str(marker_file)!r}).write_text({model_path!r} + '\\n', encoding='utf-8'); "
+                f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
+                "print('Snapshot ready:', p, flush=True)"
+            )
+        else:
+            script = (
+                "from pathlib import Path; "
+                "from huggingface_hub import snapshot_download; "
+                f"p = snapshot_download(repo_id={model_path!r}); "
+                f"Path({str(out_marker)!r}).write_text(p, encoding='utf-8'); "
+                "print('Snapshot ready:', p, flush=True)"
+            )
         label = model_path.rsplit("/", 1)[-1] or "Haru"
         report(f"Downloading / verifying {label} checkpoint from Hugging Face…")
         worker_env.run_process(
@@ -449,6 +530,7 @@ class ManagedHaruServer:
                 venv,
                 self.config.model_path,
                 download_log,
+                models_root=self.runtime.comfy_dir / "models",
                 hf_token=hf_token,
                 report=report,
             )

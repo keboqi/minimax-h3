@@ -14,6 +14,7 @@
     ["storyboard", "Storyboard"],
     ["dubbing", "Dubbing"],
     ["remake", "Remake"],
+    ["podcast", "Podcast"],
   ];
   const KIND_LABELS = Object.fromEntries(PROJECT_KINDS.filter(([kind]) => kind !== "all"));
   const CONFLICT_MODES = [
@@ -371,7 +372,7 @@
 
   // Projects: helpers ------------------------------------------------------------
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM"};
+  const KIND_ABBR = {soundstage: "SS", storyboard: "SB", dubbing: "DB", remake: "RM", podcast: "PD"};
   const KIND_ORDER = Object.fromEntries(PROJECT_KINDS.map(([kind], index) => [kind, index]));
   const ICONS = {
     pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',

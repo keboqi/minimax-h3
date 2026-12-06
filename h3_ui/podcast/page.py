@@ -22,8 +22,9 @@ from h3_app.llm.gemini import owner_context
 from h3_app.podcast import haru_serving, live as podcast_live, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
+from h3_app.take_cleanup import register_project_busy_check
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
-from h3_gpu import is_cpu_only
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 from ..page_routes import (
     PageRun,
@@ -179,6 +180,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     runs = Runs(busy="A Podcast job is already running for this project.")
     live_manager = LiveSessionManager()
 
+    def _podcast_busy_reason(project_id: str) -> str | None:
+        with runs.lock:
+            if runs.active(None, project_id) is not None:
+                return "Wait for this Podcast job to finish before modifying or clearing its files."
+        if live_manager.has_active_session(project_id):
+            return "Stop the active Live Studio session for this podcast before modifying or clearing its files."
+        return None
+
+    register_project_busy_check(app, "podcast", _podcast_busy_reason)
+
     def store() -> podcast_schema.PodcastStore:
         return podcast_schema.PodcastStore.for_runtime(services.runtime())
 
@@ -233,6 +244,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "active_run": active.public(project_id) if active else None,
         }
 
+    def _require_local_gpu(action: str) -> None:
+        if is_cpu_only():
+            raise H3Error(f"{action} requires Studio (GPU). {CPU_ONLY_MESSAGE}")
+
+    def _require_haru_target(proj: dict[str, Any], action: str) -> None:
+        has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
+        if is_cpu_only() and not has_remote:
+            raise H3Error(
+                f"{action} requires Studio (GPU) or a configured remote Haru Server URL. "
+                "Save your changes here in Workshop, then open or push this project to Studio to render."
+            )
+
     # --- Boot & Project CRUD ---
 
     @app.get(f"{API}/boot", include_in_schema=False)
@@ -242,6 +265,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         rt = services.runtime()
         return {
             "gpu": not is_cpu_only(),
+            "volume_reload": bool(
+                getattr(request.app.state, "podcast_volume_reload", False)
+                or getattr(request.app.state, "dubbing_volume_reload", False)
+            ),
             "projects": store().list_projects(),
             "speakers": podcast_speakers.list_shared_presets(rt),
             "speaker_groups": shared_speakers.list_groups(rt),
@@ -280,9 +307,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def create_project(request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         title = str(body.get("title") or "Untitled Podcast").strip()
-        is_example = bool(body.get("example", False))
+        raw_example = body.get("example", False)
+        is_example = bool(raw_example)
+        example_lang = (
+            str(raw_example).strip().lower()
+            if isinstance(raw_example, str) and raw_example.strip().lower() in {"en", "zh"}
+            else str(body.get("example_language") or body.get("language") or "en").strip().lower()
+        )
         st = store()
-        proj = st.create(title=title, example=is_example)
+        proj = st.create(title=title, example=is_example, example_language=example_lang)
         return {**project_payload(owner, proj["project_id"]), "projects": st.list_projects()}
 
     @app.get(f"{API}/project", include_in_schema=False)
@@ -424,13 +457,40 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "groups": shared_speakers.list_groups(rt),
         }
 
+    def _serve_audio(
+        source_path: Path,
+        *,
+        fmt: str = "mp3",
+        cache_dir: Path | None = None,
+        bitrate: str | None = None,
+        download_stem: str | None = None,
+    ):
+        audio_fmt = str(fmt or "mp3").strip().lower()
+        if audio_fmt not in {"mp3", "wav"}:
+            raise H3Error("Unsupported audio format (choose mp3 or wav).")
+        if not source_path.is_file():
+            raise HTTPException(status_code=404, detail="Audio file not found")
+        if audio_fmt == "mp3":
+            served = post.ensure_mp3_preview(source_path, bitrate=bitrate, cache_dir=cache_dir)
+        else:
+            served = source_path
+        is_mp3 = served.suffix.lower() == ".mp3"
+        media_type = "audio/mpeg" if is_mp3 else ("audio/wav" if served.suffix.lower() == ".wav" else None)
+        filename = f"{download_stem}{'.mp3' if is_mp3 else served.suffix.lower()}" if download_stem else None
+        return file_response(served, cache="no-store", media_type=media_type, filename=filename)
+
     @app.get(f"{API}/speakers/audio", include_in_schema=False)
     @guarded
-    def speaker_audio(key: str, request: Request):
+    def speaker_audio(key: str, request: Request, format: str = "mp3"):
         owner_of(request)
         with found():
             preset = shared_speakers.load_speaker(key, services.runtime())
-            return file_response(preset.audio, cache="no-store")
+            return _serve_audio(
+                preset.audio,
+                fmt=format,
+                cache_dir=preset.audio.parent / post.MP3_CACHE_DIR,
+                bitrate=post.MP3_MONO_BITRATE,
+            )
 
     @app.post(f"{API}/project/speakers/upload", include_in_schema=False)
     @guarded
@@ -497,6 +557,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def design_speaker_route(id: str, request: Request, body: dict = Body(...)):
         owner = owner_of(request)
         session = session_of(request)
+        _require_local_gpu("Voice Design synthesis")
         st = store()
         proj_snap = st.load(id)
         role = str(body.get("role") or "host_a").strip().lower()
@@ -575,6 +636,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def vram_evict_route(request: Request, id: str | None = None):
         owner_of(request)
         proj = store().load(id) if id else None
+        has_remote = bool(proj and str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
+        if is_cpu_only() and not has_remote:
+            return {
+                "evicted": False,
+                "vram": haru_serving.vram_lifecycle_status(proj),
+                "status": "Workshop CPU mode — no local Haru server to evict.",
+            }
         cfg = haru_serving.HaruServerConfig.from_project(proj) if proj else None
         evicted = haru_serving.evict_haru_server(config=cfg)
         return {
@@ -592,8 +660,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.load(id)
         if not proj["scenes"]:
             raise H3Error("Plan at least one scene in Step 1 before rendering.")
+        _require_haru_target(proj, "Haru dual-stem rendering")
 
         scene_id = body.get("scene_id")
+        only_pending = bool(body.get("only_pending", False))
         guidance_override = body.get("guidance_scale")
         tweak_override = body.get("director_tweak")
         duration_override = body.get("target_duration_s")
@@ -607,6 +677,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             parallel_override = max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override))
 
         indices = _resolve_scene_indices(proj, scene_id, require_match=True)
+        if not scene_id and only_pending:
+            pdir = st.project_dir(id)
+            tl = podcast_schema.compute_timeline(proj, pdir)
+            tl_by_id = {row["scene_id"]: row for row in tl["scenes"]}
+            indices = [
+                idx
+                for idx in indices
+                if not tl_by_id.get(proj["scenes"][idx]["scene_id"], {}).get("rendered_stems")
+                or bool(proj["scenes"][idx].get("needs_retake"))
+            ]
+            if not indices:
+                raise H3Error("All chapters are already rendered and none are flagged for retake.")
         eff_par = (
             1
             if len(indices) <= 1 or proj["serving"].get("backend") != "haru_vllm"
@@ -630,6 +712,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         target["target_duration_s"] = res.get("target_duration_s", fallback_sc["target_duration_s"])
                         target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
                         target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
+                        target["needs_retake"] = False
                         if language_override is not None:
                             target["language"] = language_override
 
@@ -676,12 +759,26 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def align_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         session = session_of(request)
+        _require_local_gpu("Isolated stem alignment")
         st = store()
         proj = st.load(id)
         engine = str(body.get("engine") or audio_transcribe.ASR_QWEN3)
         language = str(body.get("language") or "")
         scene_id = body.get("scene_id")
+        only_missing = bool(body.get("only_missing", False))
         indices = _resolve_scene_indices(proj, scene_id, require_match=True)
+        if not scene_id and only_missing:
+            pdir = st.project_dir(id)
+            tl = podcast_schema.compute_timeline(proj, pdir)
+            tl_by_id = {row["scene_id"]: row for row in tl["scenes"]}
+            indices = [
+                idx
+                for idx in indices
+                if tl_by_id.get(proj["scenes"][idx]["scene_id"], {}).get("rendered_stems")
+                and not (proj["scenes"][idx].get("words") or [])
+            ]
+            if not indices:
+                raise H3Error("All rendered chapters already have aligned words.")
 
         def _do(active_run: PageRun):
             cur = st.load(id)
@@ -758,11 +855,25 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def sfx_render_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         session = session_of(request)
+        _require_local_gpu("Track 3 SFX synthesis")
         st = store()
         proj = st.load(id)
         scene_id = body.get("scene_id")
         cue_id = body.get("cue_id")
+        only_missing = bool(body.get("only_missing", False))
         indices = _resolve_scene_indices(proj, scene_id)
+        if only_missing and not cue_id:
+            pdir = st.project_dir(id)
+            indices = [
+                idx
+                for idx in indices
+                if any(
+                    not podcast_schema.resolve_project_file(pdir, c["file"]).is_file()
+                    for c in (proj["scenes"][idx].get("sfx_cues") or [])
+                )
+            ]
+            if not indices:
+                raise H3Error("All Track 3 SFX cues are already synthesized.")
 
         def _do(active_run: PageRun):
             cur = st.load(id)
@@ -774,6 +885,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     idx,
                     services.runtime(),
                     cue_id=str(cue_id) if cue_id else None,
+                    only_missing=only_missing,
                     free_gpu=services.free_gpu,
                     hf_token=services.hf_token(),
                     report=lambda m: setattr(active_run, "status", m),
@@ -849,31 +961,61 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
     @app.get(f"{API}/project/audio/{{kind}}", include_in_schema=False)
     @guarded
-    def stream_audio(kind: str, id: str, request: Request, scene_id: str | None = None, cue_id: str | None = None):
+    def stream_audio(
+        kind: str,
+        id: str,
+        request: Request,
+        scene_id: str | None = None,
+        cue_id: str | None = None,
+        format: str = "mp3",
+        download: bool = False,
+    ):
         owner_of(request)
         st = store()
         proj = st.load(id)
         pdir = st.project_dir(id)
+        mp3_cache = pdir / post.MP3_CACHE_DIR
         with found():
             export_map = {
-                "track_1_host_a": pdir / "export" / "track_1_host_a.wav",
-                "track_2_host_b": pdir / "export" / "track_2_host_b.wav",
-                "track_3_sfx": pdir / "export" / "track_3_sfx.wav",
-                "master": pdir / "export" / "podcast_master_stereo.wav",
+                "track_1_host_a": (pdir / "export" / "track_1_host_a.wav", post.MP3_MONO_BITRATE, "track_1_host_a"),
+                "track_2_host_b": (pdir / "export" / "track_2_host_b.wav", post.MP3_MONO_BITRATE, "track_2_host_b"),
+                "track_3_sfx": (pdir / "export" / "track_3_sfx.wav", post.MP3_MONO_BITRATE, "track_3_sfx"),
+                "master": (pdir / "export" / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE, "podcast_master_stereo"),
             }
             if kind in export_map:
-                return file_response(export_map[kind], cache="no-store")
+                src_path, br, dl_stem = export_map[kind]
+                return _serve_audio(
+                    src_path,
+                    fmt=format,
+                    cache_dir=mp3_cache,
+                    bitrate=br,
+                    download_stem=dl_stem if download else None,
+                )
             if scene_id:
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
                 if sc is None:
                     raise HTTPException(status_code=404, detail="Scene not found")
                 stem_key = {"scene_a": "host_a_wav", "scene_b": "host_b_wav", "scene_sfx": "sfx_wav"}.get(kind)
                 if stem_key:
-                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key]), cache="no-store")
+                    src_path = podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key])
+                    return _serve_audio(
+                        src_path,
+                        fmt=format,
+                        cache_dir=mp3_cache,
+                        bitrate=post.MP3_MONO_BITRATE,
+                        download_stem=f"{sc['scene_id']}_{kind}" if download else None,
+                    )
                 if kind == "cue" and cue_id:
                     cue = next((c for c in sc["sfx_cues"] if c["cue_id"] == cue_id), None)
                     if cue:
-                        return file_response(podcast_schema.resolve_project_file(pdir, cue["file"]), cache="no-store")
+                        src_path = podcast_schema.resolve_project_file(pdir, cue["file"])
+                        return _serve_audio(
+                            src_path,
+                            fmt=format,
+                            cache_dir=mp3_cache,
+                            bitrate=post.MP3_MONO_BITRATE,
+                            download_stem=f"{sc['scene_id']}_{cue['cue_id']}" if download else None,
+                        )
             raise HTTPException(status_code=404, detail="Audio stem not found")
 
     @app.get(f"{API}/project/subtitles/{{fmt}}", include_in_schema=False)

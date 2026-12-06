@@ -429,16 +429,29 @@ window.H3PodcastLive = (() => {
     }
 
     function updateButtons() {
+      const state = getState();
+      const canLive = Boolean(state.boot?.gpu) || Boolean((state.project?.serving?.endpoint_url || "").trim());
       const stepBtn = document.querySelector(".step-live");
       if (stepBtn) stepBtn.classList.toggle("is-live", liveSim.active);
-      $("step-sub-live").textContent = liveSim.active ? "ON AIR" : "Real-time sim";
-      $("btn-live-start").disabled = liveSim.active || Boolean(liveSim.preparing);
+      $("step-sub-live").textContent = liveSim.active ? "ON AIR" : (canLive ? "Real-time sim" : "Scenarios (CPU)");
+      const startBtn = $("btn-live-start");
+      startBtn.disabled = !canLive || liveSim.active || Boolean(liveSim.preparing);
+      startBtn.title = canLive ? "" : "Requires Studio (GPU) or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
       $("btn-live-stop").disabled = !liveSim.active;
       $("btn-live-pivot").disabled = !liveSim.active;
       $("btn-live-save").disabled = !liveSim.takeId;
       const badge = $("live-badge");
-      badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : "Standby";
+      badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : (canLive ? "Standby" : "Workshop · CPU");
       badge.className = `chip mono ${liveSim.active ? "chip-danger" : ""}`;
+      const liveBanner = $("workshop-banner-live");
+      if (liveBanner) {
+        if (!canLive) {
+          liveBanner.textContent = "Workshop CPU Mode: You can create, edit, and LLM-generate Live Studio scenarios here. Open Studio (GPU) — or configure a remote Haru Server URL — to Go Live.";
+          liveBanner.hidden = false;
+        } else {
+          liveBanner.hidden = true;
+        }
+      }
     }
 
     function seedFieldsFromProject(force = false) {

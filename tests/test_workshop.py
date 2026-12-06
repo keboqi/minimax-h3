@@ -131,13 +131,15 @@ class ModelManagerTests(unittest.TestCase):
     def test_snapshot_download_calls_runtime_downloaders(self):
         from h3_app import audio_tools_worker
         from h3_app.drama3.serving import server
+        from h3_app.podcast import haru_serving
 
         with patch.object(audio_tools_worker, "download") as audio, \
                 patch.object(server, "ensure_model") as drama, \
+                patch.object(haru_serving, "ensure_haru_checkpoint_local") as haru, \
                 patch.object(manager_module, "sync_models") as files, \
                 patch.dict("os.environ", {"HF_TOKEN": "token"}):
             result = self.manager.download(list(SNAPSHOT_SPECS))
-        self.assertIn("4/4", result.message)
+        self.assertIn(f"{len(SNAPSHOT_SPECS)}/{len(SNAPSHOT_SPECS)}", result.message)
         files.assert_not_called()
         self.assertEqual([call.args for call in audio.call_args_list], [
             ("voice_design", str(self.manager.root)), ("stable_audio", str(self.manager.root)),
@@ -146,6 +148,10 @@ class ModelManagerTests(unittest.TestCase):
         settings, = drama.call_args.args
         self.assertEqual(settings.model_root, self.manager.root / "drama3_serving")
         self.assertEqual(drama.call_args.kwargs["token"], "token")
+        self.assertEqual([call.args for call in haru.call_args_list], [
+            ("nvfp4", self.manager.root), ("4b", self.manager.root),
+        ])
+        self.assertEqual(haru.call_args.kwargs["token"], "token")
         self.assertEqual(self.volume.commit.call_count, len(SNAPSHOT_SPECS) + 2)
 
     def test_remove_snapshot_deletes_only_its_directory(self):

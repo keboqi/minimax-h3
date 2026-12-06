@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -145,8 +146,46 @@ def _list_remake(runtime) -> list[dict[str, Any]]:
     return items
 
 
+def _podcast_updated_ts(raw: Any, fallback_path: Path | None = None) -> float:
+    text = str(raw or "").strip()
+    if text:
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    if fallback_path is not None:
+        try:
+            return fallback_path.stat().st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+def _list_podcast(runtime) -> list[dict[str, Any]]:
+    from h3_app.podcast import schema as podcast_schema
+
+    st = podcast_schema.PodcastStore.for_runtime(runtime)
+    items: list[dict[str, Any]] = []
+    for entry in st.list_projects():
+        pid = str(entry["project_id"])
+        title = str(entry.get("title") or pid)
+        scenes = int(entry.get("scene_count") or 0)
+        rendered = int(entry.get("rendered_scenes") or 0)
+        summary = f"{plural(scenes, 'chapter')} · {rendered} rendered" if scenes else "Draft"
+        items.append(
+            {
+                "kind": "podcast",
+                "id": pid,
+                "name": title,
+                "updated": _podcast_updated_ts(entry.get("updated_at"), st.json_path(pid)),
+                "summary": summary,
+            }
+        )
+    return items
+
+
 def list_local_projects(store, runtime) -> list[dict[str, Any]]:
-    """Return every local Soundstage, Storyboard, Dubbing, and Remake project, newest first."""
+    """Return every local Soundstage, Storyboard, Dubbing, Remake, and Podcast project, newest first."""
     from h3_app.dubbing import session as dub_sessions
     from h3_app.remake.project import FOLDER as REMAKE_FOLDER
 
@@ -158,18 +197,25 @@ def list_local_projects(store, runtime) -> list[dict[str, Any]]:
 
     dub_root = dub_sessions.sessions_dir(runtime).parent / "dubbing-projects"
     remake_root = Path(runtime.output_dir) / REMAKE_FOLDER
-    has_dub = dub_root.is_dir()
-    has_remake = remake_root.is_dir()
-    if has_dub and has_remake:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-project-list") as pool:
-            dub_fut = pool.submit(_list_dubbing, runtime)
-            rem_fut = pool.submit(_list_remake, runtime)
-            fs_items = [*dub_fut.result(), *rem_fut.result()]
-    else:
-        fs_items = [
-            *(_list_dubbing(runtime) if has_dub else ()),
-            *(_list_remake(runtime) if has_remake else ()),
-        ]
+    workspace_env = os.getenv("H3_WORKSPACE_DIR")
+    podcast_base = Path(workspace_env) if workspace_env else Path(runtime.outputs_dir) / ".h3-workspace"
+    podcast_root = podcast_base.resolve() / "podcast_projects"
+    fs_tasks: list[Callable[[], list[dict[str, Any]]]] = []
+    if dub_root.is_dir():
+        fs_tasks.append(lambda: _list_dubbing(runtime))
+    if remake_root.is_dir():
+        fs_tasks.append(lambda: _list_remake(runtime))
+    if podcast_root.is_dir():
+        fs_tasks.append(lambda: _list_podcast(runtime))
+
+    fs_items: list[dict[str, Any]] = []
+    if len(fs_tasks) > 1:
+        with ThreadPoolExecutor(max_workers=len(fs_tasks), thread_name_prefix="h3-project-list") as pool:
+            futures = [pool.submit(fn) for fn in fs_tasks]
+            for fut in futures:
+                fs_items.extend(fut.result())
+    elif fs_tasks:
+        fs_items.extend(fs_tasks[0]())
 
     items = [*db_items, *fs_items]
     items.sort(key=lambda item: item.get("updated") or 0, reverse=True)
@@ -268,6 +314,22 @@ def project_export_stamp(
         ]
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
+    if kind == "podcast":
+        from h3_app.podcast import schema as podcast_schema
+
+        st = podcast_schema.PodcastStore.for_runtime(runtime)
+        try:
+            proj = st.load(project_id)
+        except H3Error as exc:
+            raise H3Error(f'Podcast project "{project_id}" no longer exists.') from exc
+        pdir = st.project_dir(project_id)
+        parts = [_stat_stamp(st.json_path(project_id)), str(proj.get("updated_at") or "")]
+        scenes_dir = pdir / "scenes"
+        if scenes_dir.is_dir():
+            for fpath, rel in sorted(_iter_scandir_files(scenes_dir), key=lambda pair: pair[1]):
+                parts.append(f"{rel}:{_stat_stamp(fpath)}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+
     from h3_app.remake.project import Projects as RemakeProjects
 
     project = RemakeProjects(runtime.output_dir).load(None, project_id)
@@ -363,6 +425,24 @@ def rename_local_project(
                 "name": updated,
                 "message": f'Renamed Dubbing "{project_id}" to "{updated}".',
             }
+        elif kind == "podcast":
+            from h3_app.podcast import schema as podcast_schema
+
+            st = podcast_schema.PodcastStore.for_runtime(runtime)
+            try:
+                existing = st.load(project_id)
+            except H3Error as exc:
+                raise H3Error(f'Podcast project "{project_id}" no longer exists.') from exc
+            old_title = str(existing.get("title") or project_id)
+            updated_proj = st.edit(project_id, lambda p: p.__setitem__("title", cleaned))
+            new_title = str(updated_proj.get("title") or cleaned)
+            outcome = {
+                "kind": "podcast",
+                "old_id": project_id,
+                "id": project_id,
+                "name": new_title,
+                "message": f'Renamed Podcast "{old_title}" to "{new_title}".',
+            }
         else:
             from h3_app.remake.project import Projects as RemakeProjects
 
@@ -443,6 +523,22 @@ def delete_local_project(
                 "name": project_id,
                 "message": f'Removed Dubbing "{project_id}".',
             }
+        elif kind == "podcast":
+            from h3_app.podcast import schema as podcast_schema
+
+            st = podcast_schema.PodcastStore.for_runtime(runtime)
+            try:
+                existing = st.load(project_id)
+            except H3Error as exc:
+                raise H3Error(f'Podcast project "{project_id}" no longer exists.') from exc
+            old_title = str(existing.get("title") or project_id)
+            st.delete(project_id)
+            outcome = {
+                "kind": "podcast",
+                "id": project_id,
+                "name": old_title,
+                "message": f'Removed Podcast "{old_title}".',
+            }
         else:
             from h3_app.remake.project import Projects as RemakeProjects
 
@@ -473,6 +569,8 @@ def _build_local_lookup(
     sb_by_name: dict[str, dict[str, Any]] = {}
     remake_by_key: dict[str, tuple[str, str | None]] = {}
     remake_by_alias: dict[str, tuple[str, str | None]] = {}
+    podcast_by_id: dict[str, tuple[str, str]] = {}
+    podcast_by_title: dict[str, tuple[str, str]] = {}
 
     with PROJECT_TRANSFER_LOCK:
         if store is not None and ("soundstage" in kinds or "storyboard" in kinds):
@@ -499,6 +597,15 @@ def _build_local_lookup(
                 for alias in item.get("aliases", ()):
                     if alias:
                         remake_by_alias.setdefault(str(alias), pair)
+        if "podcast" in kinds:
+            from h3_app.podcast import schema as podcast_schema
+
+            for item in podcast_schema.PodcastStore.for_runtime(runtime).list_projects():
+                pid = str(item["project_id"])
+                title = str(item.get("title") or pid)
+                pair = (pid, title)
+                podcast_by_id[pid] = pair
+                podcast_by_title.setdefault(title, pair)
 
     def lookup(kind: str, project_id: str, remote_name: str | None) -> tuple[str, str] | None:
         if kind == "soundstage":
@@ -520,6 +627,8 @@ def _build_local_lookup(
                 return None
             local_id, local_name = found
             return local_id, (local_name or remote_name or local_id)
+        if kind == "podcast":
+            return podcast_by_id.get(project_id) or (podcast_by_title.get(remote_name) if remote_name else None)
         return None
 
     return lookup
@@ -575,6 +684,16 @@ def find_existing_local_project(
         local_id = str(existing_remake["key"])
         local_name = str(existing_remake.get("name") or remote_name or local_id)
         return local_id, local_name
+    if kind == "podcast":
+        from h3_app.podcast import schema as podcast_schema
+
+        items = podcast_schema.PodcastStore.for_runtime(runtime).list_projects()
+        by_id = {str(item["project_id"]): item for item in items}
+        by_title = {str(item.get("title") or item["project_id"]): item for item in items}
+        match = by_id.get(project_id) or (by_title.get(remote_name) if remote_name else None)
+        if match is None:
+            return None
+        return str(match["project_id"]), str(match.get("title") or match["project_id"])
     return None
 
 

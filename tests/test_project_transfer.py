@@ -3739,3 +3739,149 @@ def test_tailscale_raw_tcp_serve_and_peer_link_metadata(monkeypatch):
     assert peers["p2p"].direct is True and peers["p2p"].relay == "nyc"
     assert peers["relayed"].direct is False and peers["relayed"].relay == "sfo"
 
+
+def test_podcast_project_transfer_roundtrip_delta_and_speakers(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from h3_app.audio import pcm as audio_pcm, speakers as shared_speakers
+    from h3_app.podcast import post as podcast_post, schema as podcast_schema
+    from h3_app.project_transfer import remote
+
+    monkeypatch.delenv("H3_WORKSPACE_DIR", raising=False)
+    src_runtime, src_store = _make_workspace(tmp_path / "studio")
+    dst_runtime, dst_store = _make_workspace(tmp_path / "workshop")
+
+    assert normalize_server_url("https://example.modal.run/podcast") == "https://example.modal.run"
+
+    # Create two shared speaker presets on Studio and bind them to a Podcast project.
+    ref_wav = tmp_path / "ref.wav"
+    import numpy as np
+    t = np.linspace(0.0, 0.4, int(0.4 * 24000), endpoint=False, dtype=np.float32)
+    tone = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    audio_pcm.write_wav(tone, 24000, ref_wav)
+    preset_a = shared_speakers.save_speaker("PodHostA", ref_wav, "Hello from A", src_runtime, group="Podcast")
+    preset_b = shared_speakers.save_speaker("PodHostB", ref_wav, "Hello from B", src_runtime, group="Podcast")
+
+    src_pods = podcast_schema.PodcastStore.for_runtime(src_runtime)
+    proj = src_pods.create(example=True)
+    pid = proj["project_id"]
+    proj["speakers"]["host_a"]["preset_id"] = preset_a.key
+    proj["speakers"]["host_b"]["preset_id"] = preset_b.key
+    proj["scenes"] = proj["scenes"][:2]
+    src_pods.save(proj)
+
+    pdir = src_pods.project_dir(pid)
+    sc1_payload = os.urandom(256 << 10)
+    sc2_payload = os.urandom(256 << 10)
+    for sid, payload_bytes in (("sc_01", sc1_payload), ("sc_02", sc2_payload)):
+        sdir = pdir / "scenes" / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "host_a.wav").write_bytes(payload_bytes)
+        (sdir / "host_b.wav").write_bytes(payload_bytes)
+    # Create derived export/ and .mp3_cache/ files that must be skipped on transfer.
+    (pdir / "export").mkdir(parents=True, exist_ok=True)
+    (pdir / "export" / "podcast_master_stereo.wav").write_bytes(b"derived-master" * 1000)
+    (pdir / "export" / f"{pid}_production_bundle.zip").write_bytes(b"derived-zip" * 1000)
+    (pdir / podcast_post.MP3_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+    (pdir / podcast_post.MP3_CACHE_DIR / "cached.mp3").write_bytes(b"mp3cache" * 100)
+
+    listed = list_local_projects(src_store, src_runtime)
+    assert any(item["kind"] == "podcast" and item["id"] == pid for item in listed)
+
+    # Export archive skips derived export/ and .mp3_cache/, but bundles scenes/ and speakers/.
+    archive_file = tmp_path / "pod.zip"
+    export_project_archive("podcast", pid, archive_file, store=src_store, runtime=src_runtime)
+    with zipfile.ZipFile(archive_file, "r") as zf:
+        names = set(zf.namelist())
+        assert "scenes/sc_01/host_a.wav" in names
+        assert "scenes/sc_02/host_b.wav" in names
+        assert not any(n.startswith("export/") or ".mp3_cache" in n for n in names)
+        assert any(n.startswith("speakers/") for n in names)
+
+    # Round-trip push + incremental overwrite + up_to_date via FastAPI transfer routes.
+    app = FastAPI()
+    install_project_transfer_routes(app, store=dst_store, runtime_config=lambda: dst_runtime)
+    with TestClient(app) as client:
+        client_type = httpx.Client
+        uploads: list[int] = []
+
+        def forward(request):
+            if request.method == "PUT":
+                uploads.append(len(request.content))
+            resp = client.request(
+                request.method,
+                request.url.raw_path.decode(),
+                headers=request.headers,
+                content=request.content,
+            )
+            return httpx.Response(resp.status_code, json=resp.json())
+
+        monkeypatch.setattr(remote.httpx, "Client", lambda **_: client_type(transport=httpx.MockTransport(forward)))
+
+        res1, = remote.push_remote_projects(
+            "http://workshop.test",
+            [("podcast", pid)],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="rename",
+            storyboard_takes="all",
+            progress=lambda _m: None,
+        )
+        assert res1["status"] == "imported"
+        dst_pods = podcast_schema.PodcastStore.for_runtime(dst_runtime)
+        imported = dst_pods.load(pid)
+        assert imported["title"] == proj["title"]
+        assert (dst_pods.project_dir(pid) / "scenes" / "sc_01" / "host_a.wav").read_bytes() == sc1_payload
+        assert shared_speakers.load_speaker(preset_a.key, dst_runtime).name == "PodHostA"
+        assert shared_speakers.load_speaker(preset_b.key, dst_runtime).name == "PodHostB"
+
+        # Identical overwrite push reports up_to_date with zero uploads.
+        res2, = remote.push_remote_projects(
+            "http://workshop.test",
+            [("podcast", pid)],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="overwrite",
+            storyboard_takes="all",
+            progress=lambda _m: None,
+        )
+        assert res2["status"] == "up_to_date"
+        assert len(uploads) == 1
+
+        # Modify only sc_02's director tweak (no audio change) -> delta push reuses ALL stem bytes!
+        src_pods.edit(pid, lambda p: p["scenes"][1].__setitem__("director_tweak", "More energy"))
+        res3, = remote.push_remote_projects(
+            "http://workshop.test",
+            [("podcast", pid)],
+            store=src_store,
+            runtime=src_runtime,
+            conflict="overwrite",
+            storyboard_takes="all",
+            progress=lambda _m: None,
+        )
+        assert res3["status"] == "overwritten"
+        assert res3["reused_bytes"] >= len(sc1_payload) * 4
+        assert uploads[1] < uploads[0] // 10
+        assert dst_pods.load(pid)["scenes"][1]["director_tweak"] == "More energy"
+
+    # Skip, rename, clear history takes, and delete local project.
+    skipped = import_project_archive(archive_file, store=dst_store, runtime=dst_runtime, conflict="skip")
+    assert skipped["status"] == "skipped"
+    renamed = import_project_archive(archive_file, store=dst_store, runtime=dst_runtime, conflict="rename")
+    assert renamed["status"] == "renamed"
+    assert renamed["target_id"] != pid
+
+    renamed_local = rename_local_project("podcast", pid, "Renamed Episode", store=dst_store, runtime=dst_runtime)
+    assert renamed_local["name"] == "Renamed Episode"
+    assert dst_pods.load(pid)["title"] == "Renamed Episode"
+
+    dst_pdir = dst_pods.project_dir(pid)
+    (dst_pdir / podcast_post.MP3_CACHE_DIR).mkdir(parents=True, exist_ok=True)
+    (dst_pdir / podcast_post.MP3_CACHE_DIR / "old.mp3").write_bytes(b"old-cache")
+    cleared = clear_local_project_history_takes("podcast", pid, store=dst_store, runtime=dst_runtime)
+    assert cleared["removed_files"] == 1
+    assert (dst_pdir / "scenes" / "sc_01" / "host_a.wav").is_file()
+
+    delete_local_project("podcast", pid, store=dst_store, runtime=dst_runtime)
+    assert all(item["id"] != pid for item in list_local_projects(dst_store, dst_runtime))
+
+

@@ -25,6 +25,7 @@ from .constants import (
     normalize_storyboard_takes,
 )
 from .dubbing import _export_dubbing, _import_dubbing
+from .podcast import _export_podcast, _import_podcast
 from .remake import _export_remake, _import_remake
 from .soundstage import _export_soundstage, _import_soundstage
 from .storyboard import _export_storyboard, _import_storyboard
@@ -57,6 +58,8 @@ def build_project_export_plan(
             )
         elif kind == "dubbing":
             plan.display_name = _export_dubbing(plan, project_id, runtime=runtime)
+        elif kind == "podcast":
+            plan.display_name = _export_podcast(plan, project_id, runtime=runtime)
         else:
             plan.display_name = _export_remake(plan, project_id, runtime=runtime)
     if compute_digests:
@@ -190,6 +193,14 @@ def import_project_archive(
                     source_name=source_name,
                     deferred_media=deferred_media,
                 )
+        if kind == "podcast":
+            return _import_podcast(
+                src,
+                runtime=runtime,
+                conflict=conflict,
+                source_id=source_id,
+                source_name=source_name,
+            )
         from h3_app.remake import project
         with project.project_lock():
             return _import_remake(

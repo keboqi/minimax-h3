@@ -30,6 +30,7 @@ _APP_PAGE_SUFFIXES = (
     "/dubbing",
     "/storyboard",
     "/remake",
+    "/podcast",
     "/media",
     "/h3",
     "/image",

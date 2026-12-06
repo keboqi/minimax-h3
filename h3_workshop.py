@@ -124,6 +124,44 @@ def _drama3_spec(checkpoint: str, description: str) -> SnapshotSpec:
     )
 
 
+def _haru_path(checkpoint: str, root: Path) -> Path:
+    from h3_app.podcast import haru_serving
+
+    _, folder, _ = haru_serving.HARU_CHECKPOINTS[checkpoint]
+    return root / "haru_serving" / folder
+
+
+def _haru_ready(checkpoint: str, root: Path) -> bool:
+    from h3_app.podcast import haru_serving
+
+    return (_haru_path(checkpoint, root) / haru_serving.HARU_COMPLETE_MARKER).is_file()
+
+
+def _haru_download(checkpoint: str, root: Path) -> None:
+    from h3_app.podcast import haru_serving
+
+    haru_serving.ensure_haru_checkpoint_local(
+        checkpoint,
+        root,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _haru_spec(checkpoint: str, description: str) -> SnapshotSpec:
+    from h3_app.podcast import haru_serving
+
+    repo_id, _folder, gb = haru_serving.HARU_CHECKPOINTS[checkpoint]
+    return SnapshotSpec(
+        "Podcast (Haru)",
+        repo_id,
+        f"{description} (~{gb:.0f} GB)",
+        partial(_haru_path, checkpoint),
+        partial(_haru_ready, checkpoint),
+        partial(_haru_download, checkpoint),
+    )
+
+
 def _snapshot_specs() -> dict[str, SnapshotSpec]:
     return {
         "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni"),
@@ -140,6 +178,8 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
             partial(_audio_tools_path, "stable_audio"), partial(_audio_tools_ready, "stable_audio"),
             partial(_audio_tools_download, "stable_audio"),
         ),
+        "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (haru_vllm)"),
+        "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (haru_vllm)"),
     }
 
 
@@ -183,6 +223,7 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "Drama 3": ("drama3_",),
         "Breeze-TTS-2": ("breeze_tts2_",),
         AUDIO_TOOLS_FAMILY: (),
+        "Podcast (Haru)": (),
         "SeedVR2": ("seedvr2_",),
     }
     groups = {family: [] for family in prefixes}
@@ -252,6 +293,8 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Drama 3 ComfyUI (FP8 + codec)": ("drama3_comfy_fp8", "drama3_comfy_codec"),
         "Drama 3 ComfyUI (W4A8 + codec)": ("drama3_comfy_w4a8", "drama3_comfy_codec"),
         "Qwen VoiceDesign + Stable Audio": ("qwen_voice_design", "stable_audio3_medium"),
+        "Podcast Haru-122B NVFP4": ("haru_122b_nvfp4",),
+        "Podcast Haru-4B": ("haru_4b",),
     }
 
 
@@ -687,6 +730,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
                 ) from exc
 
     @app.post("/dubbing/api/reload-volume", include_in_schema=False)
+    @app.post("/podcast/api/reload-volume", include_in_schema=False)
     async def reload_volume():
         if not ready.is_set() or len(queue) or any(queue.active_jobs):
             raise HTTPException(status_code=409, detail=busy)
@@ -705,6 +749,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
         return {"reloaded": True}
 
     app.state.dubbing_volume_reload = True
+    app.state.podcast_volume_reload = True
     app.add_middleware(VolumeRequests)
 
 

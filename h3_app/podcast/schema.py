@@ -262,8 +262,10 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
     }
 
 
-def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
-    """Seed a full-length 4-segment (~4 minute) conversational podcast episode with rich Haru personas & scene briefs."""
+def example_project_payload(*, project_id: str | None = None, language: str = "en") -> dict[str, Any]:
+    """Seed a full-length 4-segment (~4 minute) conversational podcast episode (`en` or `zh`)."""
+    if normalize_language_code(language, allow_auto=False) == "zh":
+        return example_project_payload_zh(project_id=project_id)
     proj = new_project_payload("Ep. 14 · Why 122B MoE Runs Live", project_id=project_id)
     proj["language"] = "en"
     proj["topic_or_draft"] = (
@@ -439,6 +441,214 @@ def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
     return normalize_project(proj)
 
 
+def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, Any]:
+    """Seed a full-length 4-chapter (~4 minute) Chinese conversational podcast with rich Haru personas & voice briefs."""
+    proj = new_project_payload("第18期 · 一个人就是一座声音工作室", project_id=project_id)
+    proj["language"] = "zh"
+    proj["topic_or_draft"] = (
+        "一期轻松深入的中文科技与创作对谈播客，两位主播聊聊个人创作者在 AI 时代如何用轻量流程做出专业级播客与影像内容："
+        "（1）为什么过去录一期高质量双人播客要折腾麦克风串音、剪气口、反复补录，现在全双工独立音轨把这些痛点一次解决；"
+        "（2）先用低成本 CPU 工作台打磨脚本、人设和混音，只在真正需要生成语音与对齐时短时唤醒 GPU，把算力成本压到最低；"
+        "（3）AI 越能模仿自然插话和笑声，人类创作者真正不可替代的“人味”、观点锋芒和真实经历到底是什么；"
+        "（4）从单集播客延伸到声音剧、多语配音与视觉内容，独立创作者下一步怎么做出有辨识度的作品。"
+    )
+    proj["speakers"]["host_a"] = {
+        **default_host("host_a"),
+        "name": "林远",
+        "pan": -0.20,
+        "volume_db": -0.5,
+        "gender": "温润男中音",
+        "speaking_style": (
+            "林远三十出头，是一位做了六年播客的文化科技主理人，也拍过独立纪录片。他说话节奏沉稳、声线温润，有近场电台般的陪伴感。"
+            "他善于用生活里的具体小事把复杂技术讲透，喜欢在搭档抛出一堆硬核参数时笑着追问“这对普通创作者到底有什么用”，"
+            "遇到有共鸣的观点会自然地附和，被搭档调侃时也很放得开。"
+        ),
+        "backchannels": ["嗯嗯", "确实", "有意思", "对对对"],
+        "voice_description": (
+            "A male voice: early thirties, warm grounded Mandarin baritone with close-mic radio presence, "
+            "clear articulation, steady conversational rhythm, and an approachable, thoughtful tone. "
+            "Clean dry studio speech, no music or noise."
+        ),
+        "preview_text": (
+            "欢迎回到深夜声音工作室。今天我们想聊一个很多创作者都在关心的话题：当工具越来越顺手，"
+            "一个人到底能不能稳定做出有温度、有节奏的好节目。我们先从最真实的制作流程说起，慢慢拆开来看。"
+        ),
+        "voice_language": "Chinese",
+    }
+    proj["speakers"]["host_b"] = {
+        **default_host("host_b"),
+        "name": "苏晚",
+        "pan": 0.20,
+        "volume_db": -0.5,
+        "gender": "清亮女中音",
+        "speaking_style": (
+            "苏晚二十八岁，是专注实时语音与音频工作流的产品工程师，同时也是重度播客听众。她语速偏轻快、吐字清脆，聊到巧妙的工程取舍时眼睛发亮。"
+            "她反应极快、风趣直接，经常第一时间接话并给出真实体验和一手细节，既不盲吹概念也不泼冷水，"
+            "擅长用接地气的类比和林远一唱一和，把技术聊得像朋友深夜聊天一样轻松。"
+        ),
+        "backchannels": ["哈哈", "等一下", "太真实了", "没错"],
+        "voice_description": (
+            "A female voice: late twenties, bright clear Mandarin mezzo-soprano with crisp consonants, "
+            "lively conversational pacing, and warm, quick-witted studio energy. "
+            "Clean dry studio speech, no music or noise."
+        ),
+        "preview_text": (
+            "其实很多时候决定节目听感好不好的，并不是设备有多贵，而是对话节奏自不自然。"
+            "如果两位主播的声音各自干净独立，笑声和插话互不干扰，后期微调和配音效都会轻松很多，也能把精力留给内容本身。"
+        ),
+        "voice_language": "Chinese",
+    }
+    proj["scenes"] = [
+        {
+            "scene_id": "sc_01",
+            "order": 0,
+            "title": "开场白 · 从串音噩梦到双轨自由",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
+            "first_speaker": "host_a",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_a", "text": "欢迎回到第18期，今天咱们聊个创作者最头疼的老问题——录双人播客到底有多费劲。"},
+                {"speaker": "host_b", "text": "哈哈，光是一人笑场把另一人的麦也串进去，后期剪辑师就能当场崩溃。"},
+                {"speaker": "host_a", "text": "而且传统语音合成总像两个人各念各的稿子，完全没有你一句我一句的火花。"},
+                {"speaker": "host_b", "text": "全双工双轨最爽的地方就是一边实时听着对方接话，一边还给你留出两道零串音的干净人声轨。"},
+            ],
+            "haru_cues": {
+                "situation_a": (
+                    "林远和苏晚正在录制第18期中文科技与创作对谈播客的开场章节。背景信息：传统线下录双人播客常遇到麦克风串音、"
+                    "嘉宾插话盖住主讲人、录完发现某一段节奏不对却很难局部修补；而传统单句语音合成听起来像拼接朗读，缺乏真实对谈的呼吸感。"
+                    "新一代全双工播客流程能在两位主播实时互听、自然插话和大笑的同时，分别导出两道完全独立的零串音人声轨道。"
+                    "林远热情自然地开场问候听众，分享自己早年剪双人播客时遇到串音和补录的狼狈经历，顺势把话题抛给苏晚，聊为什么独立双轨对创作者这么解压。"
+                ),
+                "situation_b": (
+                    "林远和苏晚正在录制第18期中文播客的开场章节。背景信息：全双工双轨对话以每秒7.5次极低延迟互听，"
+                    "两位主播能像坐在一个录音棚里那样自然附和、抢话和笑场，却在磁盘上分别保存完全零串音的独立音轨，后续无论做词级字幕还是局部重录都很从容。"
+                    "苏晚听完林远的开场忍不住笑出声，顺着吐槽传统串音和机械拼贴配音的违和感，用通俗有趣的说法拆解全双工双轨为什么既自然又好剪，"
+                    "并和林远轻松互动，引出整期节目的主线。"
+                ),
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_01/host_a.wav",
+                "host_b_wav": "scenes/sc_01/host_b.wav",
+                "sfx_wav": "scenes/sc_01/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+        {
+            "scene_id": "sc_02",
+            "order": 1,
+            "title": "省钱秘籍 · CPU备稿与GPU短时爆发",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
+            "first_speaker": "host_b",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_b", "text": "很多人一听大模型做播客就觉得烧显卡烧钱，其实最耗时间的环节根本用不着 GPU。"},
+                {"speaker": "host_a", "text": "对，写提纲、改人设、听成品挑毛病、调三轨音量，这些全在 CPU 工作台就能慢慢磨。"},
+                {"speaker": "host_b", "text": "把整集准备妥当再推到 Studio，集中几分钟跑完渲染和词级对齐，完事马上把项目拉回来。"},
+                {"speaker": "host_a", "text": "而且哪一章不满意就只标那一章重录，增量同步不用把整集音频反复传来传去。"},
+            ],
+            "haru_cues": {
+                "situation_a": (
+                    "进入第二章节，苏晚聊起如何把播客制作里的 GPU 算力开销降到最低。背景信息：一集播客80%的时间其实花在选题构思、"
+                    "修改章节背景提示、试听参考声线、回听成片、微调音效触发毫秒偏移、以及三轨混音导出上——这些全都能在几乎零成本的 CPU Workshop 完成。"
+                    "只有在真正需要合成人声、跑 Haru 批量章节渲染、词级对齐和生成音效素材时，才短暂打开 GPU Studio 集中跑完；"
+                    "第二轮修片时，也只标记需要重录的那一两章，通过增量同步只传改动文件。林远一边听一边连连点头，拿拍片时的“前期磨剧本、进棚抢时间”作类比，"
+                    "追问这样来回切换流程会不会麻烦，并点赞只重录单章的设计。"
+                ),
+                "situation_b": (
+                    "进入第二章节，苏晚主动把话题转向创作者最关心的成本与效率问题。背景信息：把准备工作和审片混音留在便宜的 CPU Workshop，"
+                    "把高算力的声音渲染、词级对齐和音效生成集中到短时 GPU 爆发里完成；审片时用压缩后的 MP3 试听秒开不卡顿，"
+                    "改完某章备注再通过增量传输推回 Studio 只补录标记章节。苏晚兴致勃勃地算了一笔账，吐槽以前开着顶级显卡发呆改文案有多肉疼，"
+                    "并和林远默契接梗，聊这种“备稿在工作台、出活在棚里、精修回工作台”的节奏为什么特别贴合独立创作者。"
+                ),
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_02/host_a.wav",
+                "host_b_wav": "scenes/sc_02/host_b.wav",
+                "sfx_wav": "scenes/sc_02/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+        {
+            "scene_id": "sc_03",
+            "order": 2,
+            "title": "内容护城河 · 工具拉平之后什么最稀缺",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
+            "first_speaker": "host_a",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_a", "text": "技术门槛降下来是好事，但听众耳朵也变刁了，满大街都是四平八稳的“AI味”节目怎么办？"},
+                {"speaker": "host_b", "text": "所以千万别只丢一句话让模型自由发挥，真正好听的播客靠的是具体的事实、真实立场和鲜明反差。"},
+                {"speaker": "host_a", "text": "就像给两位真人主播写详细提纲，留出发挥空间，但核心案例和观点碰撞得扎实。"},
+            ],
+            "haru_cues": {
+                "situation_a": (
+                    "进入第三章节，林远把视角从工具效率拉回到内容品质本身。背景信息：当大家都能轻松做出音质过关的节目，真正拉开差距的不再是技术门槛，"
+                    "而是选题洞察、具体细节、鲜明的人物视角以及两个人之间的观点张力；给模型写好充实的背景事实和性格反差，远比照本宣科的流水账生动得多。"
+                    "林远带着一点文化观察者的敏锐，提出“AI 同质化审美疲劳”的担忧，举例说明自己听播客时最受不了毫无营养的正确废话，"
+                    "并和苏晚探讨创作者该把省下来的时间投入到哪里。"
+                ),
+                "situation_b": (
+                    "进入第三章节，林远抛出“AI 工具普及后内容同质化”的问题。背景信息：再聪明的对话模型，如果没有扎实的背景资料、真实的争议点"
+                    "和性格迥异的角色设定，聊两分钟也会变空洞；反之，当创作者把自己的调研笔记、亲身踩坑经历和犀利问题放进章节设定，节目立刻就有灵魂。"
+                    "苏晚非常认同林远的判断，半开玩笑地说“模型再会捧哏，也替你经历不了凌晨三点改方案的崩溃”，"
+                    "强调好工具是把创作者从繁琐体力活里解放出来，去专注打磨真正有温度的观点和故事。"
+                ),
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_03/host_a.wav",
+                "host_b_wav": "scenes/sc_03/host_b.wav",
+                "sfx_wav": "scenes/sc_03/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+        {
+            "scene_id": "sc_04",
+            "order": 3,
+            "title": "收尾彩蛋 · 从三轨混音到下期预告",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
+            "first_speaker": "host_b",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_b", "text": "最后一步把两轨人声和第三轨音效对齐混音，再导出双语叠字字幕，一集节目就算大功告成。"},
+                {"speaker": "host_a", "text": "而且左右微调声像之后，戴耳机听真的像咱俩坐在听众对面聊天。"},
+                {"speaker": "host_a", "text": "好啦，这就是第18期深夜声音工作室，欢迎在评论区聊聊你最想做的播客主题，我们下期见！"},
+            ],
+            "haru_cues": {
+                "situation_a": (
+                    "林远和苏晚进入第18期节目的收尾章节。背景信息：完成各章渲染与独立词级对齐后，创作者可以在工作台里把少量精致音效锚定到具体词上，"
+                    "用三轨推子微调左右声像（比如主播A偏左20%、主播B偏右20%、音效居中），一键导出立体声母带、分轨 WAV/MP3 和防重叠卡拉OK字幕。"
+                    "林远接过苏晚对混音收尾的总结，笑着形容戴耳机听微调声像后的临场感，感谢听众一路陪伴，"
+                    "鼓励大家动手试试用自己的真实故事做一期短播客，并温暖自然地和苏晚一起跟大家道别。"
+                ),
+                "situation_b": (
+                    "林远和苏晚来到第18期节目的尾声。背景信息：三轨独立母带加上词级锚定音效和防重叠字幕，既能直接发播客平台，"
+                    "也能无缝接进后续视频剪辑或二次创作。苏晚轻快地盘点最后一步三轨混音与字幕导出的爽点，"
+                    "聊起今天节目里自己最喜欢的一段讨论，顺势预告下期想聊有声剧和跨语种配音的幕后玩法，最后元气满满地和林远一起向听众说晚安、下期见。"
+                ),
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_04/host_a.wav",
+                "host_b_wav": "scenes/sc_04/host_b.wav",
+                "sfx_wav": "scenes/sc_04/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+    ]
+    return normalize_project(proj)
+
+
 def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
     scene_id = str(raw.get("scene_id") or f"sc_{index + 1:02d}").strip()
     if not _SCENE_ID_RE.match(scene_id):
@@ -542,6 +752,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "first_speaker": first_speaker,
         "guidance_scale": round(guidance, 2),
         "director_tweak": str(raw.get("director_tweak") or "").strip()[:500],
+        "needs_retake": bool(raw.get("needs_retake", False)),
         "display_script": display_script,
         "haru_cues": {
             "situation_a": situation_a,
@@ -740,6 +951,7 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             "estimated": is_estimated,
             "rendered_stems": rendered_a and rendered_b,
             "rendered_sfx": rendered_sfx,
+            "needs_retake": bool(scene.get("needs_retake", False)),
             "word_count": len(sorted_words),
             "overlap_count": overlap_count,
             "sfx_count": len(scene_cues),
@@ -844,7 +1056,7 @@ class PodcastStore:
             with tempfile.TemporaryDirectory(dir=folder) as backup:
                 moved = []
                 try:
-                    for name in ("scenes", "export"):
+                    for name in ("scenes", "export", ".mp3_cache"):
                         original = folder / name
                         if original.exists():
                             detached = Path(backup) / name
@@ -856,8 +1068,12 @@ class PodcastStore:
                         detached.rename(original)
                     raise
 
-    def create(self, title: str = "Untitled Podcast", *, example: bool = False) -> dict[str, Any]:
-        payload = example_project_payload() if example else new_project_payload(title)
+    def create(self, title: str = "Untitled Podcast", *, example: bool = False, example_language: str = "en") -> dict[str, Any]:
+        payload = (
+            example_project_payload(language=example_language)
+            if example
+            else new_project_payload(title)
+        )
         if not example and title:
             payload["title"] = " ".join(str(title).split())[:160]
         return self.save(payload)

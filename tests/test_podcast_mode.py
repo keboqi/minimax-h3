@@ -1620,6 +1620,169 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(fam_arg, "podcast_render")
         self.assertTrue(job_id_arg)
 
+    def test_chinese_example_project_and_api_creation(self) -> None:
+        zh = schema.example_project_payload(language="zh")
+        self.assertEqual(zh["language"], "zh")
+        self.assertEqual(len(zh["scenes"]), 4)
+        self.assertEqual(zh["speakers"]["host_a"]["voice_language"], "Chinese")
+        self.assertEqual(zh["speakers"]["host_b"]["voice_language"], "Chinese")
+        self.assertTrue(zh["speakers"]["host_a"]["voice_description"].startswith("A male voice:"))
+        self.assertTrue(zh["speakers"]["host_b"]["voice_description"].startswith("A female voice:"))
+        self.assertEqual(speakers.resolve_project_language(zh), "zh")
+        for sc in zh["scenes"]:
+            self.assertTrue(sc["haru_cues"]["situation_a"])
+            self.assertTrue(sc["haru_cues"]["situation_b"])
+            self.assertGreaterEqual(len(sc["display_script"]), 3)
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(app, services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None))
+        client = TestClient(app)
+        resp = client.post("/podcast/api/projects", json={"example": True, "example_language": "zh"})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["project"]["language"], "zh")
+        self.assertEqual(body["script_language"], "zh")
+        self.assertEqual(len(body["project"]["scenes"]), 4)
+
+    def test_mp3_audio_serving_and_wav_opt_in(self) -> None:
+        import shutil
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(app, services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None))
+        client = TestClient(app)
+
+        created = client.post("/podcast/api/projects", json={"title": "MP3 Stream Check"}).json()
+        pid = created["project"]["project_id"]
+        st = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = st.project_dir(pid)
+        st.edit(pid, lambda p: p.__setitem__("scenes", [{
+            "scene_id": "sc_01",
+            "title": "Clip",
+            "display_script": [{"speaker": "host_a", "text": "Hello"}],
+        }]))
+        wav_bytes = _tone_wav_bytes(0.5, freq=330.0)
+        for rel in ("scenes/sc_01/host_a.wav", "scenes/sc_01/host_b.wav"):
+            f = pdir / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(wav_bytes)
+        mix_resp = client.post(f"/podcast/api/project/mix?id={pid}", json={})
+        self.assertEqual(mix_resp.status_code, 200)
+
+        # Explicit WAV opt-in always returns WAV.
+        wav_resp = client.get(f"/podcast/api/project/audio/master?id={pid}&format=wav")
+        self.assertEqual(wav_resp.status_code, 200)
+        self.assertEqual(wav_resp.headers["content-type"], "audio/wav")
+        self.assertTrue(wav_resp.content.startswith(b"RIFF"))
+
+        # Default format serves cached MP3 when ffmpeg is available, else falls back cleanly to WAV.
+        default_resp = client.get(f"/podcast/api/project/audio/master?id={pid}")
+        self.assertEqual(default_resp.status_code, 200)
+        if shutil.which("ffmpeg"):
+            self.assertEqual(default_resp.headers["content-type"], "audio/mpeg")
+            self.assertLess(len(default_resp.content), len(wav_resp.content))
+            self.assertTrue(any((pdir / post.MP3_CACHE_DIR).glob("*.mp3")))
+        else:
+            self.assertEqual(default_resp.headers["content-type"], "audio/wav")
+
+        # Missing ffmpeg fallback inside ensure_mp3_preview returns source WAV path safely.
+        src_wav = pdir / "scenes" / "sc_01" / "host_a.wav"
+        with mock.patch("h3_app.podcast.post.shutil.which", return_value=None):
+            self.assertEqual(post.ensure_mp3_preview(src_wav), src_wav.resolve())
+
+    def test_workshop_cpu_guards_and_incremental_batching(self) -> None:
+        import time
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(app, services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None))
+        client = TestClient(app)
+
+        created = client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        st = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = st.project_dir(pid)
+
+        # In CPU Workshop mode, boot reports gpu=False and local GPU routes fast-fail cleanly.
+        with mock.patch.dict(os.environ, {"H3_CPU_ONLY": "1"}):
+            boot = client.get("/podcast/api/boot").json()
+            self.assertFalse(boot["gpu"])
+            self.assertEqual(client.post(f"/podcast/api/project/speakers/design?id={pid}", json={"role": "host_a"}).status_code, 400)
+            self.assertEqual(client.post(f"/podcast/api/project/render?id={pid}", json={}).status_code, 400)
+            self.assertEqual(client.post(f"/podcast/api/project/align?id={pid}", json={}).status_code, 400)
+            self.assertEqual(client.post(f"/podcast/api/project/sfx/render?id={pid}", json={}).status_code, 400)
+            self.assertEqual(client.post(f"/podcast/api/live/prepare?id={pid}").status_code, 400)
+            # Evict returns clean CPU no-op.
+            evict = client.post(f"/podcast/api/vram/evict?id={pid}").json()
+            self.assertFalse(evict["evicted"])
+            # Saving retake direction + needs_retake flag works on CPU Workshop.
+            proj = st.load(pid)
+            proj["scenes"][1]["needs_retake"] = True
+            proj["scenes"][1]["director_tweak"] = "Make it punchier"
+            patched = client.patch(f"/podcast/api/project?id={pid}", json={"scenes": proj["scenes"]})
+            self.assertEqual(patched.status_code, 200)
+            self.assertTrue(patched.json()["project"]["scenes"][1]["needs_retake"])
+
+        # Seed rendered stems for sc_01 and sc_02 (sc_02 flagged for retake; sc_03 & sc_04 unrendered).
+        wav_bytes = _tone_wav_bytes(0.4)
+        for sid in ("sc_01", "sc_02"):
+            for fn in ("host_a.wav", "host_b.wav"):
+                fp = pdir / "scenes" / sid / fn
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(wav_bytes)
+        st.edit(pid, lambda p: p["scenes"][0].__setitem__("words", [
+            {"id": "w_0", "speaker": "host_a", "word": "Welcome", "start_ms": 0, "end_ms": 200},
+        ]))
+
+        rendered_indices: list[list[int]] = []
+
+        def fake_batch(project, project_dir, indices, runtime, **kwargs):
+            rendered_indices.append(list(indices))
+            on_done = kwargs.get("on_scene_done")
+            for idx in indices:
+                sc = project["scenes"][idx]
+                for fn in ("host_a.wav", "host_b.wav"):
+                    fp = project_dir / "scenes" / sc["scene_id"] / fn
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_bytes(wav_bytes)
+                if on_done:
+                    on_done(idx, {"scene_id": sc["scene_id"], "duration_samples": 9600})
+            return []
+
+        with mock.patch.dict(os.environ, {"H3_CPU_ONLY": "0"}), \
+                mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scenes_batch", side_effect=fake_batch):
+            res = client.post(f"/podcast/api/project/render?id={pid}", json={"only_pending": True})
+            self.assertEqual(res.status_code, 200)
+            run_id = res.json()["run"]["id"]
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if not client.get(f"/podcast/api/runs/{run_id}").json()["run"]["active"]:
+                    break
+                time.sleep(0.02)
+        # sc_01 (already rendered, not flagged) was skipped; sc_02 (flagged) + sc_03/sc_04 (unrendered) ran.
+        self.assertEqual(rendered_indices, [[1, 2, 3]])
+        self.assertFalse(st.load(pid)["scenes"][1]["needs_retake"])
+
+        # Align with only_missing=True skips sc_01 (already has words) and aligns sc_02..sc_04.
+        aligned_indices: list[int] = []
+
+        def fake_align(project, project_dir, idx, runtime, **kwargs):
+            aligned_indices.append(idx)
+            return [{"id": "w_0", "speaker": "host_a", "word": "ok", "start_ms": 0, "end_ms": 150}]
+
+        with mock.patch.dict(os.environ, {"H3_CPU_ONLY": "0"}), \
+                mock.patch("h3_app.podcast.post.align_scene_stems", side_effect=fake_align):
+            res = client.post(f"/podcast/api/project/align?id={pid}", json={"only_missing": True})
+            self.assertEqual(res.status_code, 200)
+            run_id = res.json()["run"]["id"]
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if not client.get(f"/podcast/api/runs/{run_id}").json()["run"]["active"]:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(aligned_indices, [1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

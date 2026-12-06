@@ -155,6 +155,7 @@ def cpu_studio_env() -> dict[str, str]:
             "GRADIO_OUTPUT_DIR": OUTPUT.as_posix(),
             "H3_WORKSPACE_DIR": (DATA / "h3-workspace").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
+            "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             "H3_MODAL_COMMIT_VOLUME": VOL,
             "ENABLE_CLOUDFLARE_TUNNEL": "false",
             "GRADIO_SHARE": "false",

@@ -22,6 +22,9 @@ window.H3PodcastMixer = (() => {
       _wordsSource: null,
       _wordsByRole: { host_a: [], host_b: [] },
       _lastActiveWord: { host_a: -2, host_b: -2 },
+      _renderedSceneId: "",
+      _renderedWordsSource: null,
+      _activeSceneId: "",
     };
 
     function syncFromProject(project) {
@@ -36,12 +39,18 @@ window.H3PodcastMixer = (() => {
       mixer.mute = { a: false, b: false, sfx: false };
       mixer.solo = { a: false, b: false, sfx: false };
       mixer.loadedKey = "";
+      mixer._renderedSceneId = "";
+      mixer._renderedWordsSource = null;
+      mixer._activeSceneId = "";
     }
 
     function invalidateCache() {
       mixer.loadedKey = "";
       mixer._wordsSource = null;
       mixer._lastActiveWord = { host_a: -2, host_b: -2 };
+      mixer._renderedSceneId = "";
+      mixer._renderedWordsSource = null;
+      mixer._activeSceneId = "";
     }
 
     function applyBusRouting() {
@@ -127,11 +136,83 @@ window.H3PodcastMixer = (() => {
       return mixer._wordsByRole;
     }
 
+    function _sceneForMs(ms) {
+      const tlScenes = getState().timeline?.scenes || [];
+      if (!tlScenes.length) return "";
+      for (const sc of tlScenes) {
+        if (ms >= sc.start_ms && ms < sc.end_ms) return sc.scene_id;
+      }
+      return ms >= tlScenes[tlScenes.length - 1].start_ms
+        ? tlScenes[tlScenes.length - 1].scene_id
+        : tlScenes[0].scene_id;
+    }
+
+    function _syncChapterHighlights(sceneId) {
+      const markers = $("mix-chapter-markers");
+      if (markers) {
+        for (const btn of markers.children) {
+          btn.classList.toggle("is-active", btn.dataset.sceneId === sceneId);
+        }
+      }
+      const tabs = $("mix-transcript-scenes");
+      if (tabs) {
+        for (const btn of tabs.children) {
+          btn.setAttribute("aria-pressed", String(btn.dataset.sceneId === sceneId));
+        }
+      }
+    }
+
+    function renderTranscriptScene(sceneId = "", { force = false } = {}) {
+      const state = getState();
+      const txBox = $("live-transcript-box");
+      if (!txBox) return;
+      const words = state.timeline?.words || [];
+      const tlScenes = state.timeline?.scenes || [];
+      const targetId = sceneId || mixer._activeSceneId || tlScenes[0]?.scene_id || "";
+      if (!force && mixer._renderedSceneId === targetId && mixer._renderedWordsSource === words) {
+        _syncChapterHighlights(targetId);
+        return;
+      }
+      mixer._renderedSceneId = targetId;
+      mixer._renderedWordsSource = words;
+      _syncChapterHighlights(targetId);
+      const sceneWords = targetId ? words.filter((w) => w.scene_id === targetId) : words;
+      if (!sceneWords.length) {
+        txBox.replaceChildren(h("span", {
+          class: "small muted",
+          text: words.length
+            ? `No aligned words in ${targetId} yet.`
+            : "Run Step 4 Isolated Stem Alignment to inspect synchronized word-level highlights.",
+        }));
+        return;
+      }
+      txBox.replaceChildren(...sceneWords.map((w) =>
+        h("button", {
+          type: "button",
+          class: `word-chip ${w.overlap ? "is-ovl" : ""}`,
+          "data-start-ms": String(w.global_start_ms),
+          "data-end-ms": String(w.global_end_ms),
+          onclick: () => startAt(w.global_start_ms / 1000),
+        },
+          h("span", { class: w.speaker === "host_a" ? "host-a-text" : "host-b-text", text: w.word }),
+          h("span", { class: "w-ms mono", text: fmtTime(w.global_start_ms) }),
+        ),
+      ));
+      txBox.scrollTop = 0;
+    }
+
     function updateKaraokeAt(sec) {
       const ms = sec * 1000;
       $("mix-clock").textContent = fmtTime(ms);
       if (mixer.durationSec > 0) {
         $("mix-scrub").value = String(Math.round((sec / mixer.durationSec) * 1000));
+      }
+      const sceneId = _sceneForMs(ms);
+      if (sceneId && sceneId !== mixer._activeSceneId) {
+        mixer._activeSceneId = sceneId;
+        renderTranscriptScene(sceneId);
+      } else if (sceneId && mixer._renderedSceneId !== sceneId && mixer.playing) {
+        renderTranscriptScene(sceneId);
       }
       const byRole = _wordsByRole();
       for (const [role, elId] of [["host_a", "k-text-a"], ["host_b", "k-text-b"]]) {
@@ -154,12 +235,23 @@ window.H3PodcastMixer = (() => {
       }
       const txBox = $("live-transcript-box");
       if (txBox && !txBox.hidden) {
+        let firstNewlyActive = null;
         for (const node of txBox.children) {
+          if (!node.dataset?.startMs) continue;
           const s0 = Number(node.dataset.startMs);
           const s1 = Number(node.dataset.endMs);
           const active = ms >= s0 && ms <= s1;
-          if (node.classList.contains("is-active-word") !== active) {
+          const wasActive = node.classList.contains("is-active-word");
+          if (wasActive !== active) {
             node.classList.toggle("is-active-word", active);
+            if (active && !firstNewlyActive) firstNewlyActive = node;
+          }
+        }
+        if (firstNewlyActive && mixer.playing) {
+          const boxRect = txBox.getBoundingClientRect();
+          const nodeRect = firstNewlyActive.getBoundingClientRect();
+          if (nodeRect.top < boxRect.top + 8 || nodeRect.bottom > boxRect.bottom - 8) {
+            firstNewlyActive.scrollIntoView({ block: "nearest", behavior: "smooth" });
           }
         }
       }
@@ -213,6 +305,7 @@ window.H3PodcastMixer = (() => {
       applyBusRouting,
       stop,
       ensureBuffers,
+      renderTranscriptScene,
       updateKaraokeAt,
       startAt,
     });

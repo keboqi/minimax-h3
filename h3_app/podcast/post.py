@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, Callable
 import zipfile
@@ -15,6 +17,7 @@ from h3_app.audio import sfx as audio_sfx
 from h3_app.audio import transcribe as audio_transcribe
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
+from h3_app.media_tools import run_media_process
 
 from . import haru_serving
 from .schema import (
@@ -23,10 +26,72 @@ from .schema import (
     SAMPLE_RATE_NATIVE,
     compute_timeline,
     estimate_scene_samples,
+    path_lock,
     resolve_project_file,
     resolve_scene_index,
 )
 from .speakers import equal_power_gains, load_mono_24k
+
+MP3_CACHE_DIR = ".mp3_cache"
+MP3_MONO_BITRATE = "128k"
+MP3_STEREO_BITRATE = "192k"
+
+
+def ensure_mp3_preview(
+    source_audio: str | Path,
+    *,
+    bitrate: str | None = None,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Return a cached CBR MP3 preview of ``source_audio`` for fast browser transfer.
+
+    Uses constant bitrate (``libmp3lame``) so browser seeking and karaoke word timestamps stay
+    frame-accurate. Falls back to ``source_audio`` if it is already an MP3 or if ``ffmpeg`` is
+    unavailable on the host.
+    """
+    src = Path(source_audio).resolve()
+    if not src.is_file():
+        raise H3Error(f"Audio file not found: {src.name}")
+    if src.suffix.lower() == ".mp3":
+        return src
+    if not shutil.which("ffmpeg"):
+        return src
+
+    effective_bitrate = bitrate or (
+        MP3_STEREO_BITRATE if ("master" in src.stem.lower() or "stereo" in src.stem.lower()) else MP3_MONO_BITRATE
+    )
+    st = src.stat()
+    cache_root = (Path(cache_dir) if cache_dir is not None else (src.parent / MP3_CACHE_DIR)).resolve()
+    cache_root.mkdir(parents=True, exist_ok=True)
+    parent_hash = hashlib.sha1(str(src.parent).encode("utf-8")).hexdigest()[:8]
+    prefix = f"{parent_hash}_{src.stem}_"
+    target = cache_root / f"{prefix}{st.st_size}_{st.st_mtime_ns}_{effective_bitrate}.mp3"
+
+    with path_lock(cache_root / f"{prefix}{effective_bitrate}.lock"):
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+        pending = target.with_suffix(".mp3.partial")
+        try:
+            proc = run_media_process(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(src),
+                    "-c:a", "libmp3lame", "-b:a", effective_bitrate,
+                    "-f", "mp3", str(pending),
+                ],
+                partial_outputs=(pending,),
+            )
+            if proc.returncode != 0 or not pending.is_file() or pending.stat().st_size == 0:
+                pending.unlink(missing_ok=True)
+                return src
+            pending.replace(target)
+        except Exception:
+            pending.unlink(missing_ok=True)
+            return src
+        for stale in cache_root.glob(f"{prefix}*.mp3"):
+            if stale != target:
+                stale.unlink(missing_ok=True)
+        return target
 
 
 def _apply_edge_fade(samples: np.ndarray, *, fade_s: float = 0.015) -> np.ndarray:
@@ -156,6 +221,7 @@ def render_scene_sfx_cues(
     runtime: RuntimeConfig,
     *,
     cue_id: str | None = None,
+    only_missing: bool = False,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] = lambda _m: None,
@@ -164,6 +230,8 @@ def render_scene_sfx_cues(
     scene = resolve_scene_index(project, scene_index)
     cues = scene.get("sfx_cues") or []
     targets = [c for c in cues if cue_id is None or c["cue_id"] == cue_id]
+    if only_missing and cue_id is None:
+        targets = [c for c in targets if not resolve_project_file(project_dir, c["file"]).is_file()]
     if not targets:
         return composite_scene_sfx(project, project_dir, scene_index)
 

@@ -47,7 +47,13 @@
       <label class="sr-only" for="project-select">Active episode</label>
       <select id="project-select" class="select-compact" aria-label="Active episode"></select>
       <button type="button" class="btn btn-small" id="btn-new-project">New</button>
-      <button type="button" class="btn btn-small" id="btn-load-example">Example</button>
+      <details class="menu" id="example-menu">
+        <summary class="btn btn-small" title="Load a sample episode">Examples</summary>
+        <div class="menu-items">
+          <button type="button" id="btn-load-example">English Example · 122B MoE</button>
+          <button type="button" id="btn-load-example-zh">中文示例 · 一个人就是一座声音工作室</button>
+        </div>
+      </details>
       <details class="menu" id="project-menu">
         <summary class="btn btn-small btn-icon" aria-label="Episode actions" title="Duplicate or delete episode">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -75,6 +81,7 @@
 
     <!-- VRAM Stage-Offload Pill + Serving Config + Planner Toggle -->
     <div class="topbar-group">
+      <button type="button" class="btn btn-small" id="btn-reload-volume" hidden title="Reload shared volume to pick up new renders from Studio">Reload from Studio</button>
       <button type="button" class="btn btn-small" id="btn-toggle-planner" aria-pressed="true" title="Show or hide the AI Episode Planner sidebar">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="18" height="18" rx="2"></rect>
@@ -251,8 +258,9 @@
         <div id="scene-editor-empty" class="empty-state" hidden>
           <h2>No chapters yet</h2>
           <p class="muted">Enter a topic or draft on the right to plan full conversational podcast chapters with rich host personas and scene backgrounds, or use <strong>Copy &amp; Parse</strong> with any chat model.</p>
-          <div class="row-gap">
-            <button type="button" class="btn btn-primary" id="btn-empty-example">Load Full-Length Example</button>
+          <div class="row-gap wrap-gap">
+            <button type="button" class="btn btn-primary" id="btn-empty-example">Load English Example</button>
+            <button type="button" class="btn" id="btn-empty-example-zh">加载中文示例</button>
             <button type="button" class="btn" id="btn-empty-add">Create Blank Chapter</button>
           </div>
         </div>
@@ -418,6 +426,7 @@
   <!-- ================= STEP 2: CAST & VOICES ================= -->
   <main class="screen" id="screen-speakers" hidden>
     <div class="stack-md">
+      <div id="workshop-banner-speakers" class="info-banner" role="status" hidden></div>
       <div id="speakers-lang-warning" class="warn-banner" role="status" hidden></div>
       <!-- Dual Host Acoustic Stage Cards -->
       <div class="grid-2-wide" id="host-slots"></div>
@@ -475,7 +484,8 @@
               <label class="field"><span class="label">Anchor preview speech (2–4 calm sentences, 10–20 s for Haru anchor)</span><textarea id="design-spk-text" rows="3" placeholder="Welcome back to the studio. Today we are unpacking how full-duplex audio models keep latency razor sharp on a single workstation."></textarea></label>
               <div class="row-between wrap-gap">
                 <span class="small muted">Worker unloads VRAM automatically after caching WAV.</span>
-                <div class="row-gap">
+                <div class="row-gap wrap-gap">
+                  <button type="button" class="btn" id="btn-save-design-brief">Save Brief</button>
                   <button type="button" class="btn" id="btn-design-both">Synthesize Both Missing</button>
                   <button type="button" class="btn btn-primary" id="btn-design-speaker">Synthesize, Save &amp; Bind</button>
                 </div>
@@ -510,6 +520,7 @@
   <!-- ================= STEP 3: DUAL-STEM HARU RENDER ================= -->
   <main class="screen" id="screen-render" hidden>
     <div class="stack-md">
+      <div id="workshop-banner-render" class="info-banner" role="status" hidden></div>
       <div id="render-lang-warning" class="warn-banner" role="status" hidden></div>
       <section class="card card-pad">
         <div class="row-between wrap-gap">
@@ -529,6 +540,7 @@
               <option value="4">4× Parallel (8 vLLM sessions)</option>
             </select>
             <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Align</button>
+            <button type="button" class="btn btn-small" id="btn-render-pending">Render Pending</button>
             <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Chapters</button>
           </div>
         </div>
@@ -608,7 +620,14 @@
               <span class="label">One-line director tweak (optional on retry)</span>
               <textarea id="retry-tweak" rows="3" placeholder="e.g. Dig deeper into the real-world benchmark numbers and keep the banter lively"></textarea>
             </label>
-            <button type="button" class="btn btn-primary btn-block" id="btn-render-one">Regenerate Selected Chapter</button>
+            <label class="inline-field small">
+              <input type="checkbox" id="retry-needs-retake">
+              <span>Flag chapter for next Studio GPU pass</span>
+            </label>
+            <div class="row-gap wrap-gap">
+              <button type="button" class="btn" id="btn-save-retake">Save Retake Notes</button>
+              <button type="button" class="btn btn-primary flex-1-min" id="btn-render-one">Regenerate Selected Chapter</button>
+            </div>
             <div class="info-callout small">
               <strong>Ripple-Safe Offsets:</strong> Regenerating Chapter <em>k</em> automatically ripple-shifts downstream offsets in <span class="mono">podcast_project.json</span> without re-rendering Chapter <em>k+1</em>.
             </div>
@@ -621,6 +640,7 @@
   <!-- ================= STEP 4: ISOLATED ALIGNMENT & TRACK 3 SFX ================= -->
   <main class="screen" id="screen-align" hidden>
     <div class="stack-md">
+      <div id="workshop-banner-align" class="info-banner" role="status" hidden></div>
       <section class="card card-pad row-between wrap-gap">
         <div class="row-gap wrap-gap">
           <label class="inline-field">
@@ -630,9 +650,11 @@
           <span class="chip chip-ok">Pre-mix isolated pass: host_a.wav + host_b.wav</span>
         </div>
         <div class="row-gap wrap-gap">
+          <button type="button" class="btn btn-small" id="btn-align-missing">Align Missing</button>
           <button type="button" class="btn btn-small" id="btn-align-all">Align All Stems (Evicts Haru)</button>
           <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite Track 3 (CPU)</button>
-          <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render Track 3 SFX</button>
+          <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
+          <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
         </div>
       </section>
 
@@ -834,7 +856,8 @@
               <div class="karaoke-line karaoke-a"><span class="karaoke-spk" id="k-spk-a">Alex</span><span id="k-text-a" class="karaoke-words">Press Play after building the 3-bus mix to watch synchronized word highlighting.</span></div>
               <div class="karaoke-line karaoke-b"><span class="karaoke-spk" id="k-spk-b">Maya</span><span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span></div>
             </div>
-            <div id="live-transcript-box" class="word-chips"></div>
+            <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
+            <div id="live-transcript-box" class="word-chips live-transcript-scroll"></div>
             <pre id="sub-code-box" class="code-box mono" hidden></pre>
           </div>
         </section>
@@ -868,6 +891,7 @@
   <!-- ================= LIVE STUDIO: REAL-TIME CONVERSATION SIMULATOR ================= -->
   <main class="screen" id="screen-live" hidden>
     <div class="stack-md">
+      <div id="workshop-banner-live" class="info-banner" role="status" hidden></div>
       <div id="live-lang-warning" class="warn-banner" role="status" hidden></div>
 
       <!-- Broadcast On-Air Control Strip -->

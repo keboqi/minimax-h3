@@ -15,6 +15,7 @@ from h3_app.llm.gemini import owner_context
 from h3_app.podcast import haru_serving, live as podcast_live, planner
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
+from h3_gpu import is_cpu_only
 
 from ..page_routes import PageRun, owner_of, session_of
 from ..page_runs import guarded
@@ -82,6 +83,10 @@ class LiveSessionManager:
             if entry is None or entry[0] != owner or entry[1] != project_id:
                 return None
             return entry[2]
+
+    def has_active_session(self, project_id: str) -> bool:
+        with self._lock:
+            return any(pid == project_id for _, pid, _ in self._sessions.values())
 
     def snapshot_take(
         self,
@@ -253,6 +258,12 @@ def install_live_routes(
         owner = owner_of(request)
         session = session_of(request)
         proj = store().load(id)
+        has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
+        if is_cpu_only() and not has_remote:
+            raise H3Error(
+                "Live Studio requires Studio (GPU) or a configured remote Haru Server URL. "
+                "You can still author and generate Live Scenarios here in Workshop."
+            )
         rt = services.runtime()
         # Validate both speaker presets before warming up Haru.
         podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"].get("preset_id") or "", rt)
@@ -385,6 +396,14 @@ def install_live_routes(
 
             st = store()
             proj = st.load(id)
+            has_remote = bool(str((proj.get("serving") or {}).get("endpoint_url") or "").strip())
+            if is_cpu_only() and not has_remote:
+                await ws.send_json({
+                    "type": "error",
+                    "error": "Live Studio requires Studio (GPU) or a configured remote Haru Server URL.",
+                })
+                await ws.close(code=1008)
+                return
             rt = services.runtime()
             default_dir = podcast_live.LiveDirection(
                 topic=str(proj.get("topic_or_draft") or proj.get("title") or ""),

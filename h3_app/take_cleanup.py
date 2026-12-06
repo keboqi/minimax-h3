@@ -15,12 +15,13 @@ from h3_app.drama3.results import planning_audio, resolve_result
 from h3_app.errors import H3Error
 from h3_app.formatting import format_bytes, plural
 
-PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake")
+PROJECT_KINDS = ("soundstage", "storyboard", "dubbing", "remake", "podcast")
 KIND_LABELS = {
     "soundstage": "Soundstage",
     "storyboard": "Storyboard",
     "dubbing": "Dubbing",
     "remake": "Remake",
+    "podcast": "Podcast",
 }
 PROJECT_TRANSFER_LOCK = threading.RLock()
 _BUSY_CHECKS_LOCK = threading.Lock()
@@ -80,6 +81,17 @@ def ensure_project_idle(kind: str, project_id: str) -> None:
         }
         if any(job.family in dubbing_families for job in active_jobs):
             raise H3Error("Wait for the current Dubbing operation to finish before clearing history takes.")
+    elif kind == "podcast":
+        podcast_families = {
+            "podcast_render", "podcast_align", "podcast_sfx",
+            "podcast_voice_design", "podcast_haru",
+        }
+        for job in active_jobs:
+            if job.family not in podcast_families:
+                continue
+            vals = job.values() if job.snapshot_json else []
+            if not vals or str(vals[0]) == project_id:
+                raise H3Error("Wait for this Podcast job to finish before modifying or clearing its files.")
 
 
 def _unlink_tracked(path: Path) -> tuple[int, int]:
@@ -679,6 +691,51 @@ def _clear_dubbing_history_takes(
     }
 
 
+def _clear_podcast_history_takes(project_id: str, *, runtime) -> dict[str, Any]:
+    from h3_app.podcast import post as podcast_post, schema as podcast_schema
+
+    st = podcast_schema.PodcastStore.for_runtime(runtime)
+    try:
+        proj = st.load(project_id)
+    except H3Error as exc:
+        raise H3Error(f'Podcast project "{project_id}" no longer exists.') from exc
+
+    pdir = st.project_dir(project_id)
+    tl = podcast_schema.compute_timeline(proj, pdir)
+    kept_takes = sum(1 for sc in tl["scenes"] if sc["rendered_stems"])
+    removed_files = 0
+    freed_bytes = 0
+
+    c_mp3, b_mp3 = _clear_directory_files(pdir / podcast_post.MP3_CACHE_DIR, remove_root=True)
+    removed_files += c_mp3
+    freed_bytes += b_mp3
+
+    export_dir = pdir / "export"
+    if export_dir.is_dir() and not export_dir.is_symlink():
+        for bundle in export_dir.glob("*.zip"):
+            c_zip, b_zip = _unlink_tracked(bundle)
+            removed_files += c_zip
+            freed_bytes += b_zip
+
+    # Remove orphaned scene folders no longer referenced by podcast_project.json.
+    active_scene_ids = {str(sc["scene_id"]) for sc in proj.get("scenes") or []}
+    scenes_root = pdir / "scenes"
+    if scenes_root.is_dir() and not scenes_root.is_symlink():
+        for child in list(scenes_root.iterdir()):
+            if child.is_dir() and not child.is_symlink() and child.name not in active_scene_ids:
+                c_sc, b_sc = _clear_directory_files(child, remove_root=True)
+                removed_files += c_sc
+                freed_bytes += b_sc
+
+    return {
+        "name": str(proj.get("title") or project_id),
+        "kept_takes": kept_takes,
+        "removed_takes": 0,
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+    }
+
+
 def _cleared_summary(removed_takes: int, removed_files: int, freed_bytes: int) -> str:
     freed = f"{format_bytes(freed_bytes)} freed"
     if removed_takes > 0:
@@ -802,6 +859,8 @@ def clear_local_project_history_takes(
             stats = _clear_dubbing_history_takes(
                 project_id, store=store, runtime=runtime, prune_shared=do_drama3,
             )
+        elif kind == "podcast":
+            stats = _clear_podcast_history_takes(project_id, runtime=runtime)
         else:
             from h3_app.remake.project import Projects as RemakeProjects
 

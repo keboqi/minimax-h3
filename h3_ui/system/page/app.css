@@ -745,6 +745,7 @@ a:hover { text-decoration: underline; }
   --kind-soundstage-bg: #f1e8f8; --kind-soundstage-ink: #6a2c91;
   --kind-dubbing-bg: #fbeedd; --kind-dubbing-ink: #8a4b08;
   --kind-remake-bg: #e2f4f2; --kind-remake-ink: #0f5f58;
+  --kind-podcast-bg: #e5f5ea; --kind-podcast-ink: #18643c;
   --shadow-pop: 0 12px 32px rgba(16, 40, 34, 0.18);
 }
 :root[data-theme="dark"] {
@@ -753,6 +754,7 @@ a:hover { text-decoration: underline; }
   --kind-soundstage-bg: #3a2a44; --kind-soundstage-ink: #e7c8ff;
   --kind-dubbing-bg: #41301c; --kind-dubbing-ink: #ffd8a8;
   --kind-remake-bg: #1f3a3a; --kind-remake-ink: #a8eee6;
+  --kind-podcast-bg: #1c392a; --kind-podcast-ink: #9be8bf;
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 
@@ -887,6 +889,7 @@ a:hover { text-decoration: underline; }
 .kind-soundstage { background: var(--kind-soundstage-bg); color: var(--kind-soundstage-ink); }
 .kind-dubbing { background: var(--kind-dubbing-bg); color: var(--kind-dubbing-ink); }
 .kind-remake { background: var(--kind-remake-bg); color: var(--kind-remake-ink); }
+.kind-podcast { background: var(--kind-podcast-bg); color: var(--kind-podcast-ink); }
 
 .prow-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .prow {

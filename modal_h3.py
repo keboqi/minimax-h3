@@ -1079,6 +1079,7 @@ def service_env() -> dict[str, str]:
             "H3_BREEZE_OMNI_DATA": BREEZE_OMNI_DATA.as_posix(),
             "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
+            "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,
             "SERVER_ATTENTION_BACKEND": "sla" if pytorch_attention else "sol",

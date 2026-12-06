@@ -462,9 +462,16 @@ textarea { resize: vertical; line-height: 1.5; }
 }
 .scrub-range { width: 100%; accent-color: #5cd6b8; margin: 0; }
 .mix-chapter-markers {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
   font-size: 11px; color: var(--stage-muted);
 }
+.mix-chapter-marker {
+  border: 1px solid transparent; background: transparent; color: var(--stage-muted);
+  font-family: inherit; font-size: 11px; padding: 2px 7px; border-radius: 6px; cursor: pointer;
+}
+.mix-chapter-marker:hover { color: #eaf2ee; border-color: var(--stage-line); }
+.mix-chapter-marker.is-active { color: #5cd6b8; border-color: rgba(92, 214, 184, 0.45); background: rgba(92, 214, 184, 0.12); font-weight: 700; }
+.live-transcript-scroll { max-height: 360px; overflow-y: auto; align-content: flex-start; padding: 2px; }
 .bus-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(275px, 100%), 1fr)); gap: 11px; }
 .bus-row { padding: 12px 14px; border-radius: 11px; border: 1.5px solid var(--line); background: var(--raised); display: flex; flex-direction: column; gap: 8px; }
 .bus-row.bus-a { border-color: var(--host-a-line); }
@@ -510,6 +517,12 @@ textarea { resize: vertical; line-height: 1.5; }
   padding: 10px 14px; border-radius: 10px;
   border: 1px solid var(--warn-border); background: var(--warn-bg);
   color: var(--warn); font-size: 12.5px; line-height: 1.45; font-weight: 600;
+}
+
+.info-banner {
+  padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--accent-soft);
+  color: var(--text); font-size: 12.5px; line-height: 1.45;
 }
 
 .error-banner {
