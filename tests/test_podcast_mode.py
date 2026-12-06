@@ -1353,6 +1353,89 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(state["opened"], 4, "Expected seamless session re-open after context_length_exceeded")
         self.assertTrue(any(e.get("type") == "rollover" for e in rec_events))
 
+        # 3) Repetition detector & automatic anti-loop fresh-angle pivot.
+        self.assertIsNone(live.detect_repetition_loop([
+            ("Alex", "First we should look at memory bandwidth on single-GPU setups."),
+            ("Maya", "Totally, NVFP4 cuts expert weight traffic by roughly four times."),
+            ("Alex", "Wait, how does that affect audio codec quantization quality?"),
+        ]))
+        loop_en = live.detect_repetition_loop([
+            ("Alex", "Yeah totally, that is such a great point about AI coding tools."),
+            ("Maya", "Totally, that is such a great point about AI coding tools right now."),
+            ("Alex", "Yeah totally, that is such a great point about AI coding tools."),
+        ])
+        self.assertIsNotNone(loop_en)
+        loop_zh = live.detect_repetition_loop([
+            ("Alex", "确实如此，我觉得人工智能确实能大幅提升普通创作者的效率。"),
+            ("Maya", "没错没错，我也觉得人工智能确实能大幅提升普通创作者的效率。"),
+            ("Alex", "对，所以说人工智能确实能大幅提升普通创作者的效率。"),
+        ])
+        self.assertIsNotNone(loop_zh)
+
+        # Simulate a looping live session and verify automatic anti-loop fresh-angle recovery.
+        loop_updates: list[dict] = []
+        silent_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
+
+        class _LoopingWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.step = 0
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    loop_updates.append(msg["session"])
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.step += 1
+                    # Alternate spoken repeated phrase and brief pause so utterances flush cleanly.
+                    if self.step % 2 == 1:
+                        self.q.append({
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": "Yeah totally that is such a great point about AI tools.",
+                        })
+                        self.q.append({"type": "response.output_audio.delta", "delta": frame_b64})
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": silent_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        loop_counter = {"n": 0}
+
+        def _open_looping(*_a, **_k):
+            idx = loop_counter["n"]
+            loop_counter["n"] += 1
+            return _LoopingWS(idx)
+
+        loop_events: list[dict] = []
+        runner3 = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="AI coding tools", language="en", first_speaker="host_a"),
+            on_event=loop_events.append,
+            audio_mode="pcm16",
+            anti_loop=True,
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_looping):
+            runner3.run(pace_realtime=False, max_ticks=12, anti_loop_cooldown_ticks=2)
+
+        anti_evs = [e for e in loop_events if e.get("type") == "anti_loop"]
+        self.assertGreaterEqual(len(anti_evs), 1, "Expected automatic anti-loop fresh-angle pivot on repeated speech")
+        self.assertGreaterEqual(len(loop_updates), 4)
+        # Initial Host A & Host B sessions must get distinct seeds and live sampling parameters.
+        self.assertNotEqual(loop_updates[0]["extra_body"]["seed"], loop_updates[1]["extra_body"]["seed"])
+        self.assertAlmostEqual(loop_updates[0]["temperature"], live.LIVE_TEMPERATURE, places=2)
+        # Anti-loop pivot must elevate temperature, flip speak_first, and inject avoid/nudge instructions.
+        self.assertAlmostEqual(loop_updates[2]["temperature"], live.LIVE_ANTI_LOOP_TEMPERATURE, places=2)
+        self.assertFalse(loop_updates[2]["extra_body"]["speak_first"])
+        self.assertTrue(loop_updates[3]["extra_body"]["speak_first"])
+        self.assertIn("Do NOT repeat", loop_updates[2]["instructions"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -920,6 +920,7 @@
               <input type="text" id="live-twist" placeholder="e.g. Suddenly reveal a surprising twist or shift to a new angle...">
             </label>
             <div class="row-gap wrap-gap" id="live-twist-chips">
+              <button type="button" class="btn btn-xs" data-twist="Move to a completely fresh angle with a concrete real-world example neither of you has mentioned yet.">Fresh angle</button>
               <button type="button" class="btn btn-xs" data-twist="Introduce a playful, sharp disagreement and challenge each other's assumptions.">Disagreement</button>
               <button type="button" class="btn btn-xs" data-twist="Share a hilarious personal anecdote related to this topic.">Funny story</button>
               <button type="button" class="btn btn-xs" data-twist="Breaking plot twist: reveal a shocking new piece of evidence that flips the debate.">Plot twist!</button>
@@ -930,6 +931,10 @@
                 <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
                 <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
               </div>
+              <label class="inline-field small" title="Automatically detect repetition spirals and pivot to a fresh angle">
+                <input type="checkbox" id="live-anti-loop" checked>
+                <span>Auto anti-loop</span>
+              </label>
               <label class="inline-field small">
                 <span>CFG <strong class="mono" id="live-cfg-val">1.7</strong></span>
                 <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:90px">

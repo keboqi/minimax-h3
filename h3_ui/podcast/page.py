@@ -1246,6 +1246,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 vol_b=float(init_msg.get("vol_b", 1.0)),
                 mute_a=bool(init_msg.get("mute_a", False)),
                 mute_b=bool(init_msg.get("mute_b", False)),
+                anti_loop=bool(init_msg.get("anti_loop", True)),
             )
             with live_lock:
                 # Stop any previous live runner on this server so Haru's 2 session slots stay free.
@@ -1294,6 +1295,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                             mute_a=msg.get("mute_a"),
                             mute_b=msg.get("mute_b"),
                         )
+                    elif mtype == "config":
+                        if "anti_loop" in msg:
+                            runner.set_anti_loop(bool(msg["anti_loop"]))
                     elif mtype == "stop":
                         runner.stop()
                         break

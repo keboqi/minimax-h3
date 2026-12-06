@@ -1490,6 +1490,7 @@
         vol_b: liveSim.volB,
         mute_a: liveSim.muteA,
         mute_b: liveSim.muteB,
+        anti_loop: Boolean($("live-anti-loop")?.checked ?? true),
         ...currentLiveDirectionPayload(),
       }));
     };
@@ -1539,6 +1540,8 @@
         appendLiveMarker(`✓ Live pivot active${langTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
       } else if (msg.type === "rollover") {
         appendLiveMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+      } else if (msg.type === "anti_loop") {
+        appendLiveMarker(`✦ Auto anti-loop at ${fmtTime((msg.elapsed_s || 0) * 1000)} → Nudging to a fresh angle`);
       } else if (msg.type === "error") {
         showRunError(msg.error);
         toast(String(msg.error).split("\n")[0], true);
@@ -2323,6 +2326,14 @@
 
   $("live-cfg").addEventListener("input", (e) => {
     $("live-cfg-val").textContent = Number(e.target.value).toFixed(2);
+  });
+
+  $("live-anti-loop").addEventListener("change", (e) => {
+    const on = Boolean(e.target.checked);
+    if (liveSim.active && liveSim.ws?.readyState === WebSocket.OPEN) {
+      liveSim.ws.send(JSON.stringify({ type: "config", anti_loop: on }));
+      toast(on ? "Auto anti-loop enabled." : "Auto anti-loop paused.");
+    }
   });
 
   $("live-language").addEventListener("change", (e) => {

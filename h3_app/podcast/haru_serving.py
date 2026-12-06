@@ -843,9 +843,24 @@ def _vllm_session_update_payload(
     *,
     guidance_scale: float,
     speak_first: bool,
+    temperature: float = 0.7,
+    top_k: int = 25,
+    top_p: float = 1.0,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Build the exact `session.update` payload expected by `haru_vllm` (`VllmConversation.start`)."""
     instructions = str(card.get("instructions") or f"{card.get('persona', '')}\n{card.get('situation', '')}").strip()
+    extra_body: dict[str, Any] = {
+        "auto_response": True,
+        "guidance_scale": float(guidance_scale),
+        "top_k": int(top_k),
+        "top_p": float(top_p),
+        "eop_bias": OPENING_EOP_BIAS if speak_first else 0.0,
+        "speak_first": bool(speak_first),
+        "dry": True,
+    }
+    if seed is not None:
+        extra_body["seed"] = int(seed)
     session: dict[str, Any] = {
         "modalities": ["audio", "text"],
         "instructions": instructions,
@@ -857,16 +872,8 @@ def _vllm_session_update_payload(
             "output": {"sample_rate_hz": SAMPLE_RATE_NATIVE},
         },
         "turn_detection": None,
-        "temperature": 0.7,
-        "extra_body": {
-            "auto_response": True,
-            "guidance_scale": float(guidance_scale),
-            "top_k": 25,
-            "top_p": 1.0,
-            "eop_bias": OPENING_EOP_BIAS if speak_first else 0.0,
-            "speak_first": bool(speak_first),
-            "dry": True,
-        },
+        "temperature": float(temperature),
+        "extra_body": extra_body,
     }
     if ref_b64:
         session["ref_audio"] = f"data:audio/wav;base64,{ref_b64}"
