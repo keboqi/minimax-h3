@@ -52,6 +52,7 @@ from .speakers import (
 )
 
 LIVE_CROSSFADE_MS = 30
+LIVE_ANCHOR_SECONDS = 12.0  # shorter anchor on live hot-pivots cuts audio prefill latency nearly 2×
 LIVE_MAX_DURATION_S = 7200  # 2-hour safety cap (KV cache rolls over seamlessly before max_model_len)
 LIVE_RING_FRAMES = 45  # ~6.0 s rolling audio ring for hot-pivot & rollover vocal continuity
 LIVE_TRANSCRIPT_HISTORY = 12  # recent utterance fragments injected on hot-pivot & rollover
@@ -65,12 +66,55 @@ LIVE_TEMPERATURE = 0.80  # richer live spontaneity (haru_vllm fixes repetition_p
 LIVE_ANTI_LOOP_TEMPERATURE = 0.86
 LIVE_TOP_K = 40
 LIVE_TOP_P = 0.92
-LIVE_ANTI_LOOP_COOLDOWN_TICKS = 150  # ~20 s minimum spacing between automatic fresh-angle nudges
-LIVE_MONOLOGUE_WINDOW_TICKS = 150  # ~20 s window before checking for one-sided monologue
-LIVE_MONOLOGUE_DOMINANT_TICKS = 75  # ~10 s of speech by one host while the other stays quiet
-LIVE_MONOLOGUE_QUIET_MAX_TICKS = 8  # <= ~1 s of activity from the quiet host
+LIVE_ANTI_LOOP_COOLDOWN_TICKS = 340  # ~45 s minimum spacing between automatic fresh-angle nudges
+LIVE_MONOLOGUE_WINDOW_TICKS = 340  # ~45 s window before checking for true one-sided monologue
+LIVE_MONOLOGUE_DOMINANT_TICKS = 225  # ~30 s of speech by one host while the other stays quiet
+LIVE_MONOLOGUE_QUIET_MAX_TICKS = 10  # <= ~1.3 s of activity from the quiet host
+LIVE_FLUSH_QUIET_TICKS = 3  # ~400 ms pause before flushing an unfinished clause without sentence punctuation
 
 _NORM_UTT_RE = re.compile(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_SENTENCE_END_RE = re.compile(r"[.!?。！？…]['\"”’」』)）]*\s*$")
+
+_LIVE_CONTINUATION_RULES: dict[str, str] = {
+    "en": (
+        "Mid-conversation continuity ({elapsed} elapsed): You are ALREADY in the middle of this live broadcast. "
+        "Pick up smoothly from the latest exchange—NEVER restart from the beginning, NEVER re-introduce the show "
+        "or topic, and NEVER greet listeners with 'welcome back' or 'today we are talking about'."
+    ),
+    "zh": (
+        "直播中段衔接（已进行 {elapsed}）：你们已经在直播对谈中段，请紧接刚才的话题自然往下聊——"
+        "绝对不要重新开场、不要再次问候听众或重新介绍节目主题，也不要把开头的话重说一遍。"
+    ),
+    "ja": (
+        "会話継続ルール（経過 {elapsed}）：すでにライブ会話の途中です。直前の流れからそのまま続けてください。"
+        "最初からやり直したり、番組紹介や挨拶を繰り返したりしないでください。"
+    ),
+    "ko": (
+        "대화 이어가기 ({elapsed} 경과): 이미 생방송 대화 중간입니다. 방금 흐름에서 바로 이어가세요. "
+        "처음부터 다시 시작하거나 프로그램 소개·인사를 반복하지 마세요."
+    ),
+    "es": (
+        "Continuidad en vivo ({elapsed} transcurridos): Ya están en medio de la charla. "
+        "Continúen con naturalidad—NUNCA reinicien desde el principio ni vuelvan a saludar o presentar el tema."
+    ),
+    "fr": (
+        "Continuité en direct ({elapsed} écoulées) : Vous êtes déjà au milieu de l'échange. "
+        "Enchaînez naturellement — ne recommencez JAMAIS depuis le début et ne saluez plus les auditeurs."
+    ),
+    "de": (
+        "Live-Fortsetzung ({elapsed} vergangen): Ihr seid bereits mitten im Gespräch. "
+        "Knüpft nahtlos an—startet NIEMALS wieder von vorn und begrüßt die Zuhörer nicht erneut."
+    ),
+    "pt": (
+        "Continuidade ao vivo ({elapsed} decorridos): Vocês já estão no meio da conversa. "
+        "Sigam naturalmente—NUNCA recomece do zero nem repita saudações ou a introdução do tema."
+    ),
+    "ru": (
+        "Продолжение эфира (прошло {elapsed}): Вы уже в середине живого разговора. "
+        "Продолжайте плавно — НИКОГДА не начинайте заново, не здоровайтесь снова и не повторяйте вступление."
+    ),
+}
 
 _LIVE_ANTI_LOOP_RULES: dict[str, str] = {
     "en": (
@@ -126,6 +170,26 @@ _LIVE_ANTI_LOOP_NUDGES: dict[str, tuple[str, ...]] = {
         "반복을 깨세요: 방금 합의한 내용에 유쾌하게 반론을 제기하고, 아직 나오지 않은 구체적인 사례로 새 국면을 열어 보세요.",
         "새로운 각도로 전환하세요: 예상치 못한 가정이나 생생한 실제 사례를 던져 대화를 다음 단계로 이끌어 보세요.",
     ),
+    "es": (
+        "Rompe la repetición: haz de abogado del diablo frente al último punto y aporta un contraejemplo concreto que aún no hayan mencionado.",
+        "Cambia de enfoque: lanza una pregunta inesperada de 'qué pasaría si' o una historia real concreta que lleve el tema más lejos.",
+    ),
+    "fr": (
+        "Brisez la répétition : jouez l'avocat du diable sur le dernier point et apportez un contre-exemple concret encore inédit.",
+        "Changez d'angle : posez une question inattendue ou partagez une anecdote réelle qui relance vraiment la discussion.",
+    ),
+    "de": (
+        "Brich aus der Wiederholung aus: spiel den Advocatus Diaboli zum letzten Punkt und bring ein konkretes Gegenbeispiel ein.",
+        "Wechsle die Perspektive: stell eine überraschende Was-wäre-wenn-Frage oder erzähl ein lebendiges Praxisbeispiel.",
+    ),
+    "pt": (
+        "Quebre a repetição: faça o papel de advogado do diabo contra o último ponto e traga um contraexemplo concreto ainda inédito.",
+        "Mude de ângulo: faça uma pergunta inesperada ou conte uma história real concreta que leve a conversa para frente.",
+    ),
+    "ru": (
+        "Сломайте повтор: выступите оппонентом к последней мысли и приведите конкретный контрпример, которого ещё не было.",
+        "Смените ракурс: задайте неожиданный вопрос «а что если» или расскажите живой реальный случай, чтобы продвинуть беседу.",
+    ),
 }
 
 
@@ -139,15 +203,23 @@ def _char_ngrams(norm: str, n: int = 4) -> set[str]:
     return {norm[i : i + n] for i in range(len(norm) - n + 1)}
 
 
-def detect_repetition_loop(utterances: Sequence[tuple[str, str]]) -> str | None:
-    """Detect repetitive self-loops or cross-host echo spirals across recent live utterances.
+def _is_substantive_utterance(norm: str) -> bool:
+    """Ignore brief backchannels/agreements so normal live reactions never trigger false-positive loops."""
+    cjk_n = len(_CJK_CHAR_RE.findall(norm))
+    if cjk_n >= 10:
+        return True
+    return len(norm) >= 18
 
-    Returns a short snippet of the repeated phrase when a loop is detected, else ``None``.
+
+def detect_repetition_loop(utterances: Sequence[tuple[str, str]]) -> str | None:
+    """Detect genuine repetitive self-loops or cross-host echo spirals across recent live utterances.
+
+    Returns a short snippet of the repeated phrase when a clear loop is detected, else ``None``.
     """
     substantive: list[tuple[str, str, str]] = []
     for who, raw in utterances:
         norm = _normalize_utterance(raw)
-        if len(norm) >= 8:
+        if _is_substantive_utterance(norm):
             substantive.append((who, raw.strip(), norm))
     if len(substantive) < 3:
         return None
@@ -167,14 +239,14 @@ def detect_repetition_loop(utterances: Sequence[tuple[str, str]]) -> str | None:
             else 0.0
         )
         same_speaker = prev_who == latest_who
-        # Direct strong repeat (same host repeating themselves or close cross-host echo).
-        if (same_speaker and (ratio >= 0.62 or dice >= 0.62)) or ratio >= 0.72 or dice >= 0.72:
+        # Direct strong repeat (same host repeating themselves or very close cross-host echo).
+        if (same_speaker and (ratio >= 0.70 or dice >= 0.70)) or ratio >= 0.78 or dice >= 0.78:
             return latest_raw[:120]
-        if ratio >= 0.48 or dice >= 0.48:
+        if ratio >= 0.56 or dice >= 0.56:
             similar_hits += 1
 
-    # Repeated paraphrasing loop across 2+ recent turns.
-    if similar_hits >= 2:
+    # Repeated paraphrasing loop across 3+ recent turns.
+    if similar_hits >= 3:
         return latest_raw[:120]
 
     # Polite stagnation check: last 4 substantive turns all heavily overlapping with each other.
@@ -184,7 +256,7 @@ def detect_repetition_loop(utterances: Sequence[tuple[str, str]]) -> str | None:
         for i in range(len(tail4)):
             for j in range(i + 1, len(tail4)):
                 pair_sims.append(SequenceMatcher(None, tail4[i][2], tail4[j][2], autojunk=False).ratio())
-        if pair_sims and (sum(pair_sims) / len(pair_sims)) >= 0.48:
+        if pair_sims and (sum(pair_sims) / len(pair_sims)) >= 0.58:
             return latest_raw[:120]
     return None
 
@@ -453,12 +525,18 @@ class LiveSimulatorRunner:
 
         self.stop_event = threading.Event()
         self.pivot_queue: queue.Queue[tuple[LiveDirection, bool]] = queue.Queue()
+        self.nudge_queue: queue.Queue[str] = queue.Queue()
         self.ring_a: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
         self.ring_b: deque[np.ndarray] = deque(maxlen=LIVE_RING_FRAMES)
         self.recent_utterances: deque[tuple[str, str]] = deque(maxlen=LIVE_TRANSCRIPT_HISTORY)
+        # Persistent episode memory across swaps/anti-loop so Haru NEVER forgets what was already discussed.
+        self.conversation_memory: deque[tuple[str, str]] = deque(maxlen=24)
         self._buf_a = ""
         self._buf_b = ""
+        self._quiet_a = 0
+        self._quiet_b = 0
         self._active_lang = ""
+        self._elapsed_s = 0.0
 
         self.record = LiveTakeRecord(
             project_id=project["project_id"],
@@ -538,6 +616,10 @@ class LiveSimulatorRunner:
             next_dir = LiveDirection.from_dict(patch, fallback=self.direction)
         self.pivot_queue.put((next_dir, bool(immediate)))
 
+    def request_fresh_angle(self, custom_nudge: str = "") -> None:
+        """Manually queue a seamless fresh-angle / mic-handoff nudge without restarting the show."""
+        self.nudge_queue.put(str(custom_nudge or "").strip()[:300])
+
     def set_anti_loop(self, enabled: bool) -> None:
         with self._lock:
             self.anti_loop = bool(enabled)
@@ -548,17 +630,23 @@ class LiveSimulatorRunner:
     def _flush_speaker(self, role: str) -> bool:
         if role == "host_a":
             text = self._buf_a.strip()
+            self._quiet_a = 0
             if not text:
                 return False
             name_a = self.host_a_cfg.get("name") or "Alex"
-            self.recent_utterances.append((name_a, text[-200:]))
+            clipped = text[-200:]
+            self.recent_utterances.append((name_a, clipped))
+            self.conversation_memory.append((name_a, clipped))
             self._buf_a = ""
             return True
         text = self._buf_b.strip()
+        self._quiet_b = 0
         if not text:
             return False
         name_b = self.host_b_cfg.get("name") or "Maya"
-        self.recent_utterances.append((name_b, text[-200:]))
+        clipped = text[-200:]
+        self.recent_utterances.append((name_b, clipped))
+        self.conversation_memory.append((name_b, clipped))
         self._buf_b = ""
         return True
 
@@ -566,15 +654,48 @@ class LiveSimulatorRunner:
         self._flush_speaker("host_a")
         self._flush_speaker("host_b")
 
+    def _covered_memory_block(self, lang: str, *, exclude_phrase: str = "") -> str:
+        """Summarize earlier non-looped turns so Haru knows what was already discussed and never restarts."""
+        self._flush_utterances()
+        if not self.conversation_memory:
+            return ""
+        excl_norm = _normalize_utterance(exclude_phrase)
+        picked: list[str] = []
+        for who, txt in list(self.conversation_memory)[-10:]:
+            norm = _normalize_utterance(txt)
+            if excl_norm and norm and SequenceMatcher(None, norm, excl_norm, autojunk=False).ratio() >= 0.65:
+                continue
+            picked.append(f"{who}: {txt[:120]}")
+        if not picked:
+            return ""
+        joined = " / ".join(picked[-5:])
+        if lang == "zh":
+            return f"前面已经聊过的内容（不要再重复或重头讲）：{joined}。"
+        return f"Already covered earlier in this show (move past these; do NOT restart): {joined}."
+
+    @staticmethod
+    def _format_elapsed(seconds: float) -> str:
+        secs = max(0, int(round(seconds)))
+        mins, rem = divmod(secs, 60)
+        return f"{mins}:{rem:02d}"
+
     def _recent_context_block(self, lang: str) -> str:
         self._flush_utterances()
         if not self.recent_utterances:
             return ""
         lines = [f"{who}: {txt}" for who, txt in list(self.recent_utterances)[-6:]]
         joined = " / ".join(lines)
-        if lang == "zh":
-            return f"刚才你们刚刚聊到：{joined}。请顺着刚才的话题自然衔接并回应最新变化。"
-        return f"Just moments ago in this conversation: {joined}. React naturally from where you just left off."
+        templates = {
+            "zh": f"刚才你们刚刚聊到：{joined}。请顺着刚才的话题自然衔接并回应最新变化。",
+            "ja": f"直前の会話：{joined}。この流れを受けて自然に続け、最新の展開に反応してください。",
+            "ko": f"방금 나눈 대화: {joined}. 이 흐름을 자연스럽게 이어받아 최신 변화에 반응하세요.",
+            "es": f"Hace un momento hablaban de: {joined}. Continúa con naturalidad desde donde lo dejaron.",
+            "fr": f"À l'instant vous disiez : {joined}. Enchaînez naturellement là où vous vous êtes arrêtés.",
+            "de": f"Gerade eben im Gespräch: {joined}. Knüpfe natürlich genau dort an.",
+            "pt": f"Agora há pouco vocês falaram: {joined}. Continue naturalmente de onde pararam.",
+            "ru": f"Только что в беседе прозвучало: {joined}. Естественно продолжите с этого момента.",
+        }
+        return templates.get(lang, f"Just moments ago in this conversation: {joined}. React naturally from where you just left off.")
 
     def _resolve_direction_language(self, direction: LiveDirection) -> str:
         if direction.language in PODCAST_LANGUAGE_CODES:
@@ -603,6 +724,7 @@ class LiveSimulatorRunner:
         lang_changed: bool = False,
         anti_loop_nudge: str = "",
         avoid_phrase: str = "",
+        anti_loop_reason: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any], str]:
         lang = self._resolve_direction_language(direction)
 
@@ -616,16 +738,27 @@ class LiveSimulatorRunner:
         name_a = cfg_a.get("name") or "Alex"
         name_b = cfg_b.get("name") or "Maya"
 
-        recent_block = self._recent_context_block(lang) if include_recent else ""
+        is_repetition_break = bool(anti_loop_nudge and anti_loop_reason == "repetition")
+        recent_block = self._recent_context_block(lang) if (include_recent and not is_repetition_break) else ""
+        covered_block = (
+            self._covered_memory_block(lang, exclude_phrase=avoid_phrase)
+            if (include_recent and is_repetition_break)
+            else ""
+        )
         sit_parts: list[str] = [_LIVE_ANTI_LOOP_RULES.get(lang, _LIVE_ANTI_LOOP_RULES["en"])]
+        if include_recent:
+            cont_tpl = _LIVE_CONTINUATION_RULES.get(lang, _LIVE_CONTINUATION_RULES["en"])
+            sit_parts.append(cont_tpl.format(elapsed=self._format_elapsed(self._elapsed_s)))
         if lang_changed:
             sit_parts.append(self._language_switch_cue(lang))
         if direction.topic:
             sit_parts.append(f"当前主题：{direction.topic}" if lang == "zh" else f"Topic: {direction.topic}")
         if direction.background:
             sit_parts.append(f"背景信息：{direction.background}" if lang == "zh" else f"Background: {direction.background}")
-        if recent_block and not anti_loop_nudge:
+        if recent_block:
             sit_parts.append(recent_block)
+        elif covered_block:
+            sit_parts.append(covered_block)
         if anti_loop_nudge:
             if avoid_phrase:
                 avoid_line = (
@@ -691,6 +824,7 @@ class LiveSimulatorRunner:
         is_pivot: bool,
         anti_loop_nudge: str = "",
         avoid_phrase: str = "",
+        anti_loop_reason: str = "",
     ) -> tuple[np.ndarray, np.ndarray, str, str]:
         """Open (or hot-swap) two cross-wired `haru_vllm` sessions and return frame 0 audio + text."""
         next_lang = self._resolve_direction_language(direction)
@@ -701,19 +835,30 @@ class LiveSimulatorRunner:
             lang_changed=lang_changed,
             anti_loop_nudge=anti_loop_nudge,
             avoid_phrase=avoid_phrase,
+            anti_loop_reason=anti_loop_reason,
         )
         self._active_lang = resolved_lang
-        # Drop the 3.5 s audio tail on language switches or anti-loop resets so looped/old phrasing doesn't echo back.
-        use_tail = is_pivot and not lang_changed and not anti_loop_nudge
-        ref_a_b64 = _build_live_ref_b64(self.preset_a_path, list(self.ring_a) if use_tail else [])
-        ref_b_b64 = _build_live_ref_b64(self.preset_b_path, list(self.ring_b) if use_tail else [])
+        # Only drop the 3.5 s audio tail on language switches or actual repetition loops.
+        # Keep the live audio tail on monologue handoffs, rollovers, and manual pivots for seamless continuity!
+        is_repetition_break = bool(anti_loop_nudge and anti_loop_reason == "repetition")
+        use_tail = is_pivot and not lang_changed and not is_repetition_break
+        anchor_sec = LIVE_ANCHOR_SECONDS if is_pivot else ANCHOR_SECONDS
+        ref_a_b64 = _build_live_ref_b64(
+            self.preset_a_path,
+            list(self.ring_a) if use_tail else [],
+            anchor_seconds=anchor_sec,
+        )
+        ref_b_b64 = _build_live_ref_b64(
+            self.preset_b_path,
+            list(self.ring_b) if use_tail else [],
+            anchor_seconds=anchor_sec,
+        )
 
-        self._close_pair()
         live_temp = LIVE_ANTI_LOOP_TEMPERATURE if anti_loop_nudge else LIVE_TEMPERATURE
         seed_a = random.randint(1, 2_147_483_000)
         seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
-        pair, tick0 = haru_serving.HaruDuplexPair.open(
-            self.config,
+
+        open_kwargs = dict(
             card_a=card_a,
             card_b=card_b,
             ref_a_b64=ref_a_b64,
@@ -728,6 +873,31 @@ class LiveSimulatorRunner:
             timeout=90.0,
             label_prefix="live",
         )
+
+        # When vLLM-Omni has >= 4 session slots configured (parallel_scenes >= 2), pre-warm the
+        # replacement pair BEFORE closing the old pair to eliminate 1–4 s MP3 starvation on swaps.
+        serving_cfg = self.project.get("serving") if isinstance(self.project.get("serving"), dict) else {}
+        can_prewarm = (
+            is_pivot
+            and self._pair is not None
+            and self.config.backend == "haru_vllm"
+            and int(serving_cfg.get("parallel_scenes") or 1) >= 2
+        )
+        if can_prewarm:
+            old_pair = self._pair
+            try:
+                pair, tick0 = haru_serving.HaruDuplexPair.open(self.config, **open_kwargs)
+                self._pair = pair
+                if old_pair is not None:
+                    old_pair.close()
+                return tick0.frame_a, tick0.frame_b, tick0.text_a, tick0.text_b
+            except Exception:
+                # Server may only have 2 session slots; fall back cleanly to close-then-open.
+                self._close_pair()
+        else:
+            self._close_pair()
+
+        pair, tick0 = haru_serving.HaruDuplexPair.open(self.config, **open_kwargs)
         self._pair = pair
         return tick0.frame_a, tick0.frame_b, tick0.text_a, tick0.text_b
 
@@ -744,19 +914,28 @@ class LiveSimulatorRunner:
         return out
 
     def _ingest_utterance_deltas(self, txt_a: str, txt_b: str, rms_a: float, rms_b: float) -> bool:
-        """Append incoming transcript deltas and flush each speaker independently on pauses or length thresholds."""
+        """Append incoming transcript deltas and flush on completed sentences or sustained pauses."""
         flushed = False
-        for role, attr, txt, level in (
-            ("host_a", "_buf_a", txt_a, rms_a),
-            ("host_b", "_buf_b", txt_b, rms_b),
+        for role, buf_attr, quiet_attr, txt, level in (
+            ("host_a", "_buf_a", "_quiet_a", txt_a, rms_a),
+            ("host_b", "_buf_b", "_quiet_b", txt_b, rms_b),
         ):
             if txt:
-                updated = getattr(self, attr) + txt
-                setattr(self, attr, updated)
-                if len(updated) >= 160:
+                updated = getattr(self, buf_attr) + txt
+                setattr(self, buf_attr, updated)
+                setattr(self, quiet_attr, 0)
+                if len(updated) >= 180:
                     flushed = self._flush_speaker(role) or flushed
-            elif level < haru_serving.PAD_RMS_THRESHOLD and getattr(self, attr).strip():
-                flushed = self._flush_speaker(role) or flushed
+            elif level < haru_serving.PAD_RMS_THRESHOLD and getattr(self, buf_attr).strip():
+                quiet_run = int(getattr(self, quiet_attr)) + 1
+                setattr(self, quiet_attr, quiet_run)
+                cur_text = getattr(self, buf_attr).strip()
+                # Flush right away on a completed sentence boundary, else wait for a genuine pause (~400 ms)
+                # so mid-sentence breaths never chop a single turn into tiny fragments.
+                if _SENTENCE_END_RE.search(cur_text) or quiet_run >= LIVE_FLUSH_QUIET_TICKS:
+                    flushed = self._flush_speaker(role) or flushed
+            else:
+                setattr(self, quiet_attr, 0)
         return flushed
 
     def run(
@@ -846,15 +1025,25 @@ class LiveSimulatorRunner:
             })
 
             pending_pivot: tuple[LiveDirection, bool, int] | None = None
-            pending_anti_loop: tuple[str, int, str] | None = None
+            pending_anti_loop: tuple[str, int, str, str] | None = None  # (loop_sample, tick, reason, custom_nudge)
+            loop_check_inflight = False
+            loop_check_result: queue.Queue[tuple[bool | None, str, int]] = queue.Queue()
             tick = 0
             session_ticks = 0
             last_swap_tick = 0
+            anti_loop_streak = 0
             active_first_speaker = self.direction.first_speaker
             session_voiced_a = 0
             session_voiced_b = 0
             consecutive_ctx_rollovers = 0
             next_wall = time.monotonic()
+
+            def _effective_cooldown() -> int:
+                # Progressive backoff in real-time sessions prevents rapid back-to-back auto-restarts.
+                if anti_loop_cooldown < 60 or anti_loop_streak <= 0:
+                    return anti_loop_cooldown
+                mult = min(2.5, 1.0 + 0.7 * anti_loop_streak)
+                return int(round(anti_loop_cooldown * mult))
 
             def _do_swap(
                 cand_dir: LiveDirection,
@@ -866,8 +1055,10 @@ class LiveSimulatorRunner:
                 anti_loop_reason: str = "repetition",
             ) -> None:
                 nonlocal last_a, last_b, tick, session_ticks, last_swap_tick, next_wall
-                nonlocal active_first_speaker, session_voiced_a, session_voiced_b
+                nonlocal active_first_speaker, session_voiced_a, session_voiced_b, anti_loop_streak
+                self._elapsed_s = cur_elapsed
                 if not is_auto_rollover and not anti_loop_nudge:
+                    anti_loop_streak = 0
                     with self._lock:
                         self.direction = cand_dir
                     self.on_event({
@@ -882,15 +1073,22 @@ class LiveSimulatorRunner:
                     is_pivot=True,
                     anti_loop_nudge=anti_loop_nudge,
                     avoid_phrase=avoid_phrase,
+                    anti_loop_reason=anti_loop_reason,
                 )
                 active_first_speaker = cand_dir.first_speaker
                 new_a = self._apply_crossfade(last_a, new_a)
                 new_b = self._apply_crossfade(last_b, new_b)
                 if anti_loop_nudge:
-                    # Clear repetitive utterance memory after breaking a loop so it doesn't re-trigger immediately.
+                    if anti_loop_reason in {"repetition", "monologue"}:
+                        anti_loop_streak = min(4, anti_loop_streak + 1)
+                    else:
+                        anti_loop_streak = 0
+                    # Clear only the short loop-detection window (conversation_memory stays intact!).
                     self.recent_utterances.clear()
                     self._buf_a = ""
                     self._buf_b = ""
+                    self._quiet_a = 0
+                    self._quiet_b = 0
                     print(
                         f"[podcast:live] Anti-loop ({anti_loop_reason}) pivot to {cand_dir.first_speaker} "
                         f"at {cur_elapsed:.1f}s (sample: {avoid_phrase!r})",
@@ -940,15 +1138,23 @@ class LiveSimulatorRunner:
                 next_wall = time.monotonic()
 
             while not self.stop_event.is_set() and tick < cap_ticks:
+                session_signaled_done = False
                 if tick > 0:
                     assert self._pair is not None
                     try:
                         step = self._pair.step(last_b, last_a, tick_label=str(tick))
                         out_a, out_b, txt_a, txt_b = step.frame_a, step.frame_b, step.text_a, step.text_b
+                        session_signaled_done = bool(step.msg_a.get("done") or step.msg_b.get("done"))
                         consecutive_ctx_rollovers = 0
                     except H3Error as exc:
                         err_low = str(exc).lower()
-                        if ("context_length_exceeded" in err_low or "max_model_len" in err_low) and consecutive_ctx_rollovers < 2:
+                        recoverable = (
+                            "context_length_exceeded" in err_low
+                            or "max_model_len" in err_low
+                            or "session closed early" in err_low
+                            or "websocket closed unexpectedly" in err_low
+                        )
+                        if recoverable and consecutive_ctx_rollovers < 2:
                             consecutive_ctx_rollovers += 1
                             with self._lock:
                                 cur_dir = self.direction
@@ -963,6 +1169,7 @@ class LiveSimulatorRunner:
                     out_a, out_b = last_a, last_b
 
                 elapsed_s, rms_a, rms_b = _record_and_emit(tick, out_a, out_b, txt_a, txt_b)
+                self._elapsed_s = elapsed_s
                 if txt_a.strip() or rms_a >= haru_serving.PAD_RMS_THRESHOLD:
                     session_voiced_a += 1
                 if txt_b.strip() or rms_b >= haru_serving.PAD_RMS_THRESHOLD:
@@ -973,12 +1180,39 @@ class LiveSimulatorRunner:
                 tick += 1
                 session_ticks += 1
 
+                if anti_loop_streak > 0 and (tick - last_swap_tick) >= max(900, anti_loop_cooldown * 2):
+                    anti_loop_streak = 0
+
+                if session_signaled_done and tick < cap_ticks:
+                    with self._lock:
+                        cur_dir = self.direction
+                    _do_swap(cur_dir, cur_elapsed=elapsed_s, is_auto_rollover=True)
+                    continue
+
                 # Drain any queued runtime direction update (keep latest if user clicked multiple times).
                 while not self.pivot_queue.empty():
                     try:
                         cand_dir, imm = self.pivot_queue.get_nowait()
                         pending_pivot = (cand_dir, imm, tick)
                         pending_anti_loop = None
+                    except queue.Empty:
+                        break
+
+                # Drain manual fresh-angle / mic-handoff nudge requests.
+                while not self.nudge_queue.empty():
+                    try:
+                        manual_nudge = self.nudge_queue.get_nowait()
+                        pending_anti_loop = ("", tick, "manual_nudge", manual_nudge)
+                    except queue.Empty:
+                        break
+
+                # Drain any async Gemini Decision repetition-loop confirmation.
+                while not loop_check_result.empty():
+                    try:
+                        confirmed, sample_str, req_tick = loop_check_result.get_nowait()
+                        loop_check_inflight = False
+                        if confirmed is not False and pending_pivot is None and pending_anti_loop is None:
+                            pending_anti_loop = (sample_str, req_tick, "repetition", "")
                     except queue.Empty:
                         break
 
@@ -996,21 +1230,38 @@ class LiveSimulatorRunner:
                     anti_loop_on
                     and pending_pivot is None
                     and pending_anti_loop is None
-                    and (tick - last_swap_tick) >= anti_loop_cooldown
+                    and not loop_check_inflight
+                    and (tick - last_swap_tick) >= _effective_cooldown()
                 ):
                     if flushed_utterance:
                         loop_sample = detect_repetition_loop(list(self.recent_utterances))
                         if loop_sample:
-                            pending_anti_loop = (loop_sample, tick, "repetition")
+                            from . import decision as podcast_decision
+
+                            if pace_realtime and podcast_decision.available():
+                                # Verify asynchronously with Gemini Decision so normal conversation never false-restarts.
+                                loop_check_inflight = True
+                                snap_utts = list(self.recent_utterances)
+                                topic_snap = self.direction.topic
+                                req_t = tick
+
+                                def _verify_loop(utts=snap_utts, top=topic_snap, samp=loop_sample, rt=req_t) -> None:
+                                    verdict = podcast_decision.confirm_live_loop(utts, topic=top)
+                                    loop_check_result.put((verdict, samp, rt))
+
+                                threading.Thread(target=_verify_loop, name="podcast-live-dec", daemon=True).start()
+                            else:
+                                pending_anti_loop = (loop_sample, tick, "repetition", "")
                     if (
                         pending_anti_loop is None
+                        and not loop_check_inflight
                         and session_ticks >= max(1, int(monologue_window_ticks))
                         and (
                             (session_voiced_a >= monologue_dominant_ticks and session_voiced_b <= monologue_quiet_max_ticks)
                             or (session_voiced_b >= monologue_dominant_ticks and session_voiced_a <= monologue_quiet_max_ticks)
                         )
                     ):
-                        pending_anti_loop = ("", tick, "monologue")
+                        pending_anti_loop = ("", tick, "monologue", "")
 
                 if pending_pivot is not None:
                     cand_dir, imm, requested_at = pending_pivot
@@ -1021,7 +1272,7 @@ class LiveSimulatorRunner:
                         _do_swap(cand_dir, cur_elapsed=elapsed_s, is_auto_rollover=False)
                         continue
                 elif pending_anti_loop is not None and tick < cap_ticks:
-                    loop_sample, detected_at, reason = pending_anti_loop
+                    loop_sample, detected_at, reason, custom_nudge = pending_anti_loop
                     if both_quiet or (tick - detected_at) >= 8:
                         pending_anti_loop = None
                         with self._lock:
@@ -1044,7 +1295,7 @@ class LiveSimulatorRunner:
                             first_speaker=next_first,
                             guidance_scale=cur_dir.guidance_scale,
                         )
-                        nudge = self._next_anti_loop_nudge(self._resolve_direction_language(nudged_dir))
+                        nudge = custom_nudge or self._next_anti_loop_nudge(self._resolve_direction_language(nudged_dir))
                         _do_swap(
                             nudged_dir,
                             cur_elapsed=elapsed_s,
@@ -1130,6 +1381,10 @@ def save_live_take_to_project(
                 "haru_cues": {
                     "situation_a": situation,
                     "situation_b": situation,
+                },
+                "render_transcript": {
+                    "host_a": a_text[:4000],
+                    "host_b": b_text[:4000],
                 },
             },
             len(scenes),

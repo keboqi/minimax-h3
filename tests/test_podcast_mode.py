@@ -20,7 +20,7 @@ from h3_app.audio.transcribe import TranscriptionResult
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_app.podcast import haru_serving, live, planner, post, schema, speakers
+from h3_app.podcast import decision as podcast_decision, haru_serving, live, planner, post, schema, speakers
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.podcast import PodcastPageServices, install_podcast_page
 
@@ -2122,6 +2122,765 @@ class PodcastFastApiTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3)
         self.assertEqual(errors, [])
+
+
+class PodcastDecisionTests(unittest.TestCase):
+    """Tests for Gemini Decision (`gemini-decision-1`) integration across Steps 1–4 of Podcast Mode."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="podcast-dec-test-")
+        self.root = Path(self._tmp.name)
+        self.runtime = _make_runtime(self.root)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "H3_WORKSPACE_DIR": str(self.root / "ws"),
+                "H3_CPU_ONLY": "0",
+                "H3_DECISION": "1",
+                "GEMINI_API_KEY": "test-gemini-decision-key",
+            },
+        )
+        self._env_patch.start()
+        self.ws_store = WorkspaceStore(self.root / "ws_store")
+        self._jobs_patch = mock.patch.object(JOBS, "store", self.ws_store)
+        self._jobs_patch.start()
+        self.app = FastAPI()
+        install_owner_cookie(self.app, self.ws_store)
+        install_podcast_page(
+            self.app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        self.client = TestClient(self.app)
+        self.assertEqual(self.client.get("/podcast/").status_code, 200)
+
+    def tearDown(self) -> None:
+        self._jobs_patch.stop()
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_gate1_script_readiness_check_and_api_route(self) -> None:
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+
+        def fake_decide(questions, _blocks, **_kwargs):
+            out = {}
+            for qk in questions:
+                if qk.startswith("beats_sc_02"):
+                    out[qk] = {"type": "score", "score": 1.2, "legend": {str(i): "" for i in range(5)}}
+                elif qk.startswith("beats_"):
+                    out[qk] = {"type": "score", "score": 3.6, "legend": {str(i): "" for i in range(5)}}
+                elif qk == "contrast_sc_02":
+                    out[qk] = {"type": "noul", "noul": 0.32}
+                elif qk.startswith(("contrast_", "haru_ready_", "preview_")):
+                    out[qk] = {"type": "noul", "noul": 0.91}
+            return out
+
+        with mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide) as asked:
+            resp = self.client.post(f"/podcast/api/project/script/check?id={pid}", json={})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(asked.call_count, 1)
+        data = resp.json()
+        self.assertIn("sc_02", data["script_check"]["flagged_chapters"])
+        sc1 = next(s for s in data["project"]["scenes"] if s["scene_id"] == "sc_01")
+        sc2 = next(s for s in data["project"]["scenes"] if s["scene_id"] == "sc_02")
+        self.assertTrue(sc1["script_decision"]["pass"])
+        self.assertFalse(sc2["script_decision"]["pass"])
+        self.assertTrue(sc2["script_decision"]["issues"])
+
+        # Disabled flag raises clear 400 error.
+        with mock.patch.dict(os.environ, {"H3_DECISION": "0"}):
+            disabled = self.client.post(f"/podcast/api/project/script/check?id={pid}", json={})
+        self.assertEqual(disabled.status_code, 400)
+        self.assertIn("H3_DECISION=0", disabled.json()["error"])
+
+    def test_gate2_voice_design_picks_best_candidate_with_decision_and_falls_back_when_off(self) -> None:
+        from h3_app.audio.voice_design import VoiceDesignCandidate
+
+        c1_path = self.root / "cand_1.wav"
+        c2_path = self.root / "cand_2.wav"
+        c1_path.write_bytes(_tone_wav_bytes(4.2, freq=220.0))
+        c2_path.write_bytes(_tone_wav_bytes(4.5, freq=330.0))
+
+        seen_counts: list[int] = []
+
+        def fake_vd(**kwargs):
+            cnt = int(kwargs.get("count", 1))
+            seen_counts.append(cnt)
+            cands = [
+                VoiceDesignCandidate(c1_path, "Preview candidate one", 1, "Qwen3-TTS"),
+                VoiceDesignCandidate(c2_path, "Preview candidate two", 2, "Qwen3-TTS"),
+            ]
+            return cands[:cnt]
+
+        def fake_decide(questions, _blocks, **_kwargs):
+            return {
+                "match_1": {"type": "score", "score": 1.5, "legend": {str(i): "" for i in range(5)}},
+                "speech_1": {"type": "score", "score": 1.8, "legend": {str(i): "" for i in range(5)}},
+                "clean_1": {"type": "noul", "noul": 0.40},
+                "match_2": {"type": "score", "score": 3.7, "legend": {str(i): "" for i in range(5)}},
+                "speech_2": {"type": "score", "score": 3.8, "legend": {str(i): "" for i in range(5)}},
+                "clean_2": {"type": "noul", "noul": 0.96},
+                "best": {"type": "choice", "choice": "candidate_2", "confidence": 0.94},
+            }
+
+        with mock.patch("h3_app.audio.voice_design.design_voice_candidates", side_effect=fake_vd), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide), \
+                mock.patch("h3_app.audio_tools.stop"):
+            preset, _prep = speakers.design_and_save_preset(
+                name="Alex Decision",
+                description="A male voice: warm baritone.",
+                preview_text="Welcome back to the studio for today's deep dive into live audio models.",
+                runtime=self.runtime,
+                free_gpu=lambda: None,
+            )
+        self.assertEqual(seen_counts[-1], 2)
+        self.assertEqual(preset.transcript, "Preview candidate two")
+
+        # When H3_DECISION=0, falls back cleanly to count=1 with zero Decision calls.
+        with mock.patch.dict(os.environ, {"H3_DECISION": "0"}), \
+                mock.patch("h3_app.audio.voice_design.design_voice_candidates", side_effect=fake_vd), \
+                mock.patch("h3_app.llm.decisions.decide") as never_decide, \
+                mock.patch("h3_app.audio_tools.stop"):
+            preset_off, _ = speakers.design_and_save_preset(
+                name="Alex Offline",
+                description="A male voice: warm baritone.",
+                preview_text="Welcome back to the studio.",
+                runtime=self.runtime,
+                free_gpu=lambda: None,
+            )
+        self.assertEqual(seen_counts[-1], 1)
+        never_decide.assert_not_called()
+        self.assertEqual(preset_off.transcript, "Preview candidate one")
+
+    def test_gate3_chapter_render_auto_retries_and_keeps_higher_scoring_take(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pid = proj["project_id"]
+        pdir = store.project_dir(pid)
+
+        ref_a = self.root / "ref_a.wav"
+        ref_b = self.root / "ref_b.wav"
+        ref_a.write_bytes(_tone_wav_bytes(4.0, freq=180.0))
+        ref_b.write_bytes(_tone_wav_bytes(4.0, freq=310.0))
+        pa, _ = speakers.save_uploaded_preset("Alex", ref_a, self.runtime, transcript="Hello from Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya", ref_b, self.runtime, transcript="Hello from Maya.")
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        proj = store.save(proj)
+
+        # Take 1 has low Decision score + repetition loop; Take 2 recovers with high Decision score.
+        t_axis = np.linspace(0.0, 4.0, 4 * 24000, endpoint=False, dtype=np.float32)
+        take1_a = (0.20 * np.sin(2.0 * np.pi * 220.0 * t_axis)).astype(np.float32)
+        take1_b = (0.20 * np.sin(2.0 * np.pi * 260.0 * t_axis)).astype(np.float32)
+        take2_a = (0.35 * np.sin(2.0 * np.pi * 330.0 * t_axis)).astype(np.float32)
+        take2_b = (0.35 * np.sin(2.0 * np.pi * 440.0 * t_axis)).astype(np.float32)
+
+        calls = {"n": 0}
+        seen_guidance: list[float] = []
+
+        def fake_stream(_cfg, *, guidance_scale, transcript_out=None, meta_out=None, **_kw):
+            calls["n"] += 1
+            seen_guidance.append(guidance_scale)
+            if calls["n"] == 1:
+                if transcript_out is not None:
+                    transcript_out["host_a"] = "Yeah totally agree. Yeah totally agree."
+                    transcript_out["host_b"] = "Yeah totally agree."
+                return take1_a, take1_b
+            if transcript_out is not None:
+                transcript_out["host_a"] = "Welcome to episode 14 on sparse MoE audio."
+                transcript_out["host_b"] = "Only ten billion weights fire per frame in NVFP4."
+            return take2_a, take2_b
+
+        dec_calls = {"n": 0}
+
+        def fake_decide(_questions, _blocks, **_kwargs):
+            dec_calls["n"] += 1
+            if dec_calls["n"] == 1:
+                return {
+                    "beat_coverage": {"type": "score", "score": 1.2, "legend": {str(i): "" for i in range(5)}},
+                    "natural_flow": {"type": "score", "score": 1.0, "legend": {str(i): "" for i in range(5)}},
+                    "voice_fidelity": {"type": "score", "score": 3.0, "legend": {str(i): "" for i in range(5)}},
+                    "ending_clean": {"type": "score", "score": 2.5, "legend": {str(i): "" for i in range(5)}},
+                    "overall": {"type": "score", "score": 1.2, "legend": {str(i): "" for i in range(5)}},
+                    "repetition_loop": {"type": "noul", "noul": 0.88},
+                    "language_drift": {"type": "noul", "noul": 0.05},
+                    "monologue_imbalance": {"type": "noul", "noul": 0.12},
+                    "audio_artifacts": {"type": "noul", "noul": 0.10},
+                }
+            return {
+                "beat_coverage": {"type": "score", "score": 3.6, "legend": {str(i): "" for i in range(5)}},
+                "natural_flow": {"type": "score", "score": 3.5, "legend": {str(i): "" for i in range(5)}},
+                "voice_fidelity": {"type": "score", "score": 3.7, "legend": {str(i): "" for i in range(5)}},
+                "ending_clean": {"type": "score", "score": 3.6, "legend": {str(i): "" for i in range(5)}},
+                "overall": {"type": "score", "score": 3.6, "legend": {str(i): "" for i in range(5)}},
+                "repetition_loop": {"type": "noul", "noul": 0.06},
+                "language_drift": {"type": "noul", "noul": 0.03},
+                "monologue_imbalance": {"type": "noul", "noul": 0.08},
+                "audio_artifacts": {"type": "noul", "noul": 0.05},
+            }
+
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_stream), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide):
+            res = haru_serving.render_dual_stem_scene(
+                proj,
+                pdir,
+                0,
+                self.runtime,
+                free_gpu=lambda: None,
+                ensure_server_ready=False,
+                auto_qc=True,
+            )
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(dec_calls["n"], 2)
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(res["decision"]["kept_attempt"], 2)
+        self.assertTrue(res["decision"]["pass"])
+        self.assertFalse(res["needs_retake"])
+        self.assertGreaterEqual(res["decision"]["score"], 85)
+        self.assertGreater(seen_guidance[1], seen_guidance[0])  # Raised guidance for low beat coverage
+        # Saved audio should be take 2 (higher peak amplitude 0.35 vs 0.20).
+        saved_a = speakers.load_mono_24k(pdir / proj["scenes"][0]["stems"]["host_a_wav"])
+        self.assertGreater(float(np.max(np.abs(saved_a))), 0.28)
+
+        # On-demand `/project/render/review` endpoint scores rendered chapters on CPU too.
+        store.save(proj)
+        with mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide):
+            rev = self.client.post(f"/podcast/api/project/render/review?id={pid}", json={"scene_id": "sc_01"})
+        self.assertEqual(rev.status_code, 200, rev.text)
+        self.assertIn("sc_01", rev.json()["reviews"])
+
+        # Regression guard: if retry take 2 scores LOWER than take 1, take 1 is kept (never regresses).
+        reg_calls = {"n": 0}
+
+        def fake_decide_worse(_questions, _blocks, **_kwargs):
+            reg_calls["n"] += 1
+            score = 2.0 if reg_calls["n"] == 1 else 0.8  # take 1 = 50/100 (triggers retry), take 2 = 20/100
+            return {
+                "beat_coverage": {"type": "score", "score": score, "legend": {str(i): "" for i in range(5)}},
+                "natural_flow": {"type": "score", "score": score, "legend": {str(i): "" for i in range(5)}},
+                "voice_fidelity": {"type": "score", "score": 3.0, "legend": {str(i): "" for i in range(5)}},
+                "ending_clean": {"type": "score", "score": 3.0, "legend": {str(i): "" for i in range(5)}},
+                "overall": {"type": "score", "score": score, "legend": {str(i): "" for i in range(5)}},
+                "repetition_loop": {"type": "noul", "noul": 0.1},
+                "language_drift": {"type": "noul", "noul": 0.05},
+                "monologue_imbalance": {"type": "noul", "noul": 0.1},
+                "audio_artifacts": {"type": "noul", "noul": 0.1},
+            }
+
+        calls["n"] = 0
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_stream), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide_worse):
+            res_keep1 = haru_serving.render_dual_stem_scene(
+                proj,
+                pdir,
+                0,
+                self.runtime,
+                free_gpu=lambda: None,
+                ensure_server_ready=False,
+                auto_qc=True,
+            )
+        self.assertEqual(res_keep1["decision"]["kept_attempt"], 1)
+        self.assertTrue(res_keep1["needs_retake"])
+        kept_a = speakers.load_mono_24k(pdir / proj["scenes"][0]["stems"]["host_a_wav"])
+        self.assertLess(float(np.max(np.abs(kept_a))), 0.25)  # Take 1 (0.20) kept over Take 2 (0.35)
+
+    def test_gate4_sfx_cue_filter_and_audio_take_picker(self) -> None:
+        from h3_app.audio.sfx import SoundEffectTake
+
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pdir = store.project_dir(proj["project_id"])
+        proj["scenes"][0]["words"] = [
+            {"id": "w_0", "speaker": "host_a", "word": "Welcome", "start_ms": 100, "end_ms": 400},
+            {"id": "w_1", "speaker": "host_b", "word": "indeed", "start_ms": 1200, "end_ms": 1500},
+        ]
+
+        llm_reply = json.dumps({
+            "sfx_cues": [
+                {
+                    "scene_id": "sc_01",
+                    "cue_id": "sfx_01",
+                    "role": "intro_stinger",
+                    "anchor_word_id": "w_0",
+                    "offset_ms": -100,
+                    "prompt": "Warm minimalist Rhodes intro chime, clean dry studio mix, no speech, no vocals",
+                    "duration_s": 2.0,
+                    "gain_db": -10.5,
+                },
+                {
+                    "scene_id": "sc_01",
+                    "cue_id": "sfx_02",
+                    "role": "reveal_accent",
+                    "anchor_word_id": "w_1",
+                    "offset_ms": 0,
+                    "prompt": "Loud distracting desk bang and chair creak",
+                    "duration_s": 1.5,
+                    "gain_db": -11.0,
+                },
+            ]
+        })
+
+        def fake_filter_decide(questions, _blocks, **_kwargs):
+            return {
+                "fit_sc_01_sfx_01": {"type": "noul", "noul": 0.92},
+                "fit_sc_01_sfx_02": {"type": "noul", "noul": 0.14},
+            }
+
+        with mock.patch("h3_app.podcast.planner._request_plan", return_value=(llm_reply, "ok")), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_filter_decide):
+            prop = planner.propose_sfx_cues(proj, scene_id="sc_01")
+        self.assertEqual(prop["count"], 1)
+        self.assertEqual(prop["by_scene"]["sc_01"][0]["cue_id"], "sfx_01")
+        self.assertEqual(prop["by_scene"]["sc_01"][0]["decision_fit"], 92)
+        self.assertEqual(prop["decision"]["dropped"], 1)
+
+        # SFX take picker rejects vocal-contaminated variation 1 and selects clean variation 2.
+        proj["scenes"][0]["sfx_cues"] = prop["by_scene"]["sc_01"]
+        proj["scenes"][0]["duration_samples"] = 20 * schema.FRAME_SAMPLES
+        v1 = self.root / "sfx_v1.wav"
+        v2 = self.root / "sfx_v2.wav"
+        v1.write_bytes(_tone_wav_bytes(2.0, freq=200.0))
+        v2.write_bytes(_tone_wav_bytes(2.0, freq=500.0))
+
+        seen_vars: list[int] = []
+
+        def fake_sfx(_prompt, dur, *, variations=1, **_kw):
+            seen_vars.append(int(variations))
+            out = [SoundEffectTake(v1, "p", int(dur)), SoundEffectTake(v2, "p", int(dur))]
+            return out[:variations]
+
+        def fake_sfx_decide(_questions, _blocks, **_kwargs):
+            return {
+                "match_1": {"type": "score", "score": 2.5, "legend": {str(i): "" for i in range(5)}},
+                "no_vocals_1": {"type": "noul", "noul": 0.15},  # unwanted vocals!
+                "match_2": {"type": "score", "score": 3.6, "legend": {str(i): "" for i in range(5)}},
+                "no_vocals_2": {"type": "noul", "noul": 0.96},
+                "best": {"type": "choice", "choice": "var_2", "confidence": 0.93},
+            }
+
+        with mock.patch("h3_app.podcast.haru_serving.evict_haru_server"), \
+                mock.patch("h3_app.audio.sfx.generate_sfx_takes", side_effect=fake_sfx), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_sfx_decide):
+            post.render_scene_sfx_cues(proj, pdir, 0, self.runtime, free_gpu=lambda: None)
+
+        self.assertEqual(seen_vars[-1], 2)
+        cue_file = pdir / proj["scenes"][0]["sfx_cues"][0]["file"]
+        self.assertTrue(cue_file.is_file())
+        # Verify variation 2 (500 Hz) was saved rather than variation 1 (200 Hz) via zero-crossing count.
+        saved = speakers.load_mono_24k(cue_file)
+        zero_crossings = int(np.sum(np.diff(np.signbit(saved[:24000]))))
+        self.assertGreater(zero_crossings, 700)
+
+    def test_gender_inference_and_boundary_fade_before_pad(self) -> None:
+        # Male host whose speaking_style mentions co-host ("she") must still resolve to "male".
+        male_cfg = {
+            "gender": "Warm baritone",
+            "voice_description": "A male voice: early thirties, warm baritone.",
+            "speaking_style": "He laughs when his co-host teases him and she drops wild benchmarks.",
+        }
+        self.assertEqual(speakers._infer_haru_gender_key(male_cfg), "male")
+
+        # Boundary fade must taper the actual voiced audio tail before appending pad zeros (no step discontinuity).
+        raw_a = np.full(12800, 0.3, dtype=np.float32)  # exact 4 frames, active to the end
+        raw_b = np.full(12800, -0.3, dtype=np.float32)
+        a, b = haru_serving.apply_boundary_pad_and_fade(raw_a, raw_b)
+        self.assertLess(abs(float(a[12799])), 1e-3, "Voiced tail must fade smoothly before appended zero pad")
+        self.assertLess(abs(float(b[12799])), 1e-3, "Voiced tail must fade smoothly before appended zero pad")
+
+        # Boot payload should advertise decision availability and omit unsupported Drama 3 voice design engine.
+        boot = self.client.get("/podcast/api/boot").json()
+        self.assertTrue(boot["decision_available"])
+        self.assertNotIn("Drama 3", boot["voice_design_engines"])
+
+
+class PodcastRoadmapTests(unittest.TestCase):
+    """Tests for Passes 1–3 roadmap optimizations: localization, DSP, CJK subs, take history, and wave chaining."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="podcast-roadmap-")
+        self.root = Path(self._tmp.name)
+        self.runtime = _make_runtime(self.root)
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "H3_WORKSPACE_DIR": str(self.root / "ws"),
+                "H3_CPU_ONLY": "0",
+                "H3_DECISION": "0",
+            },
+        )
+        self._env_patch.start()
+        self.ws_store = WorkspaceStore(self.root / "ws_store")
+        self._jobs_patch = mock.patch.object(JOBS, "store", self.ws_store)
+        self._jobs_patch.start()
+        self.app = FastAPI()
+        install_owner_cookie(self.app, self.ws_store)
+        install_podcast_page(
+            self.app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        self.client = TestClient(self.app)
+        self.assertEqual(self.client.get("/podcast/").status_code, 200)
+
+    def tearDown(self) -> None:
+        self._jobs_patch.stop()
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_all_nine_languages_have_localized_haru_cards_and_live_nudges(self) -> None:
+        proj = schema.example_project_payload(project_id="pod_i18n_01")
+        for lang in ("es", "fr", "de", "pt", "ru"):
+            proj["language"] = lang
+            card_a, card_b, resolved = speakers.compile_scene_cards(proj, 1, director_tweak="Tweak")
+            self.assertEqual(resolved, lang)
+            for card in (card_a, card_b):
+                inst = card["instructions"]
+                self.assertNotIn("Turn opening:", inst)
+                self.assertNotIn("Ordered beats to perform", inst)
+                self.assertNotIn("Pacing & focus:", inst)
+                self.assertNotIn("Director override:", inst)
+                self.assertNotIn("Chapter 2/", inst)
+            self.assertIn(lang, live._LIVE_ANTI_LOOP_NUDGES)
+            self.assertTrue(len(live._LIVE_ANTI_LOOP_NUDGES[lang]) >= 2)
+
+    def test_planner_auto_aligns_first_speaker_and_warns_on_short_preview_or_solo_chapter(self) -> None:
+        reply = json.dumps({
+            "title": "Validation Test",
+            "speakers": {
+                "host_a": {
+                    "name": "Alex",
+                    "voice_description": "A male voice: warm baritone. Clean dry studio speech, no music or noise.",
+                    "preview_text": "Too short.",
+                }
+            },
+            "scenes": [
+                {
+                    "scene_id": "sc_01",
+                    "title": "Solo Beat Test",
+                    "first_speaker": "host_a",
+                    "display_script": [
+                        {"speaker": "host_b", "text": "Maya starts first here."},
+                        {"speaker": "host_b", "text": "Maya keeps talking alone."},
+                    ],
+                }
+            ],
+        })
+        parsed = planner.parse_script_reply(reply)
+        # first_speaker auto-aligned to beat 1 ("host_b").
+        self.assertEqual(parsed["scenes"][0]["first_speaker"], "host_b")
+        joined_warnings = " ".join(parsed["warnings"])
+        self.assertIn("3 s reference minimum", joined_warnings)
+        self.assertIn("only lists beats for one host", joined_warnings)
+
+    def test_reference_loudness_conditioning_and_pause_aligned_anchor_cut(self) -> None:
+        # Very quiet reference clip (-35 dBFS) should be conditioned upward cleanly toward -18 LUFS.
+        rate = 24000
+        t = np.linspace(0.0, 5.0, 5 * rate, endpoint=False, dtype=np.float32)
+        quiet = (0.015 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+        src = self.root / "quiet_ref.wav"
+        pcm.write_wav(quiet, rate, src)
+        dst = self.root / "cond_ref.wav"
+        prep = speakers.prepare_haru_reference(src, dst)
+        self.assertGreaterEqual(prep.trimmed_seconds, 4.5)
+        cond = speakers.load_mono_24k(dst)
+        self.assertGreater(speakers.rms(cond), speakers.rms(quiet) * 3.0)
+        self.assertLessEqual(float(np.max(np.abs(cond))), 0.92)
+
+        # Anchor > 20s with a clear pause at 17.5s should cut inside that pause (~17.5s) instead of mid-tone at 20.0s.
+        t_long = np.linspace(0.0, 24.0, 24 * rate, endpoint=False, dtype=np.float32)
+        long_clip = (0.25 * np.sin(2.0 * np.pi * 220.0 * t_long)).astype(np.float32)
+        long_clip[int(17.4 * rate) : int(17.7 * rate)] = 0.0
+        long_path = self.root / "long_anchor.wav"
+        pcm.write_wav(long_clip, rate, long_path)
+        chained = speakers.chain_reference_samples(long_path, None, anchor_seconds=20.0)
+        cut_s = len(chained) / float(rate)
+        self.assertGreaterEqual(cut_s, 17.3)
+        self.assertLessEqual(cut_s, 17.8)
+
+    def test_alignment_silent_gate_sfx_lufs_outro_end_anchor_cjk_subs_and_vocal_leveling(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True, example_language="zh")
+        pdir = store.project_dir(proj["project_id"])
+        sc = proj["scenes"][0]
+        sc["duration_samples"] = 30 * schema.FRAME_SAMPLES  # 4.0 s
+
+        # Host A has clear speech tone; Host B is completely silent -> ASR should skip Host B.
+        pcm.write_wav(speakers.load_mono_24k(self._write_tone("ha.wav", 4.0, 260.0)), 24000, pdir / sc["stems"]["host_a_wav"])
+        pcm.write_wav(np.zeros(4 * 24000, dtype=np.float32), 24000, pdir / sc["stems"]["host_b_wav"])
+
+        called_stems: list[str] = []
+
+        def fake_transcribe(path, _rt, *, language="", **_kw):
+            called_stems.append(f"{Path(path).name}:{language}")
+            return TranscriptionResult(
+                text="欢迎回到",
+                language="zh",
+                segments=[{"start": 0.2, "end": 1.4, "text": "欢迎回到"}],
+                words=[],  # exercise CJK-aware fallback tokenizer
+                engine="qwen3_asr",
+            )
+
+        with mock.patch("h3_app.podcast.haru_serving.evict_haru_server"), \
+                mock.patch("h3_app.audio.transcribe.transcribe_audio", side_effect=fake_transcribe):
+            words = post.align_scene_stems(proj, pdir, 0, self.runtime, free_gpu=lambda: None)
+
+        self.assertEqual(called_stems, ["host_a.wav:zh"])
+        self.assertEqual([w["word"] for w in words], ["欢", "迎", "回", "到"])
+
+        # CJK subtitle outputs must NOT insert ASCII spaces between Chinese characters.
+        srt = post.format_podcast_srt(proj, pdir)
+        vtt = post.format_podcast_vtt(proj, pdir)
+        ass = post.format_overlap_ass(proj, pdir)
+        self.assertIn("欢迎回到", srt)
+        self.assertIn("欢迎回到", vtt)
+        self.assertNotIn("欢 迎", srt)
+        self.assertNotIn("} {", ass)
+
+        # Outro stinger anchors at anchor["end_ms"] (not start_ms) and normalizes by perceived loudness.
+        sc["sfx_cues"] = [{
+            "cue_id": "sfx_outro",
+            "role": "outro_stinger",
+            "anchor_word_id": words[-1]["id"],
+            "offset_ms": 100,
+            "prompt": "Warm closing chord",
+            "duration_s": 2.0,
+            "gain_db": -10.0,
+            "muted": False,
+            "file": f"scenes/{sc['scene_id']}/sfx_outro.wav",
+        }]
+        tl = schema.compute_timeline(proj, pdir)
+        self.assertEqual(tl["sfx_cues"][0]["local_trigger_ms"], words[-1]["end_ms"] + 100)
+
+        pcm.write_wav(
+            (0.4 * np.sin(2.0 * np.pi * 440.0 * np.linspace(0, 2.0, 48000, dtype=np.float32))).astype(np.float32),
+            24000,
+            pdir / sc["sfx_cues"][0]["file"],
+        )
+        sfx_wav = post.composite_scene_sfx(proj, pdir, 0)
+        sfx_arr = speakers.load_mono_24k(sfx_wav)
+        # Before anchor end_ms (1400ms), canvas should be zero; after end_ms + 100ms (1500ms) it has audible SFX.
+        self.assertLess(speakers.rms(sfx_arr[: int(1.4 * 24000)]), 1e-4)
+        self.assertGreater(speakers.rms(sfx_arr[int(1.6 * 24000) : int(2.6 * 24000)]), 0.015)
+
+        # Vocal leveling pulls quiet and loud stems closer together.
+        t_v = np.linspace(0.0, 2.0, 48000, endpoint=False, dtype=np.float32)
+        quiet_v = (0.04 * np.sin(2.0 * np.pi * 300.0 * t_v)).astype(np.float32)
+        loud_v = (0.45 * np.sin(2.0 * np.pi * 300.0 * t_v)).astype(np.float32)
+        leveled_q = post._level_vocal_chapter(quiet_v)
+        leveled_l = post._level_vocal_chapter(loud_v)
+        self.assertGreater(speakers.rms(leveled_q), speakers.rms(quiet_v))
+        self.assertLess(speakers.rms(leveled_l), speakers.rms(loud_v))
+
+    def _write_tone(self, name: str, sec: float, freq: float) -> Path:
+        p = self.root / name
+        p.write_bytes(_tone_wav_bytes(sec, freq=freq))
+        return p
+
+    def test_chapter_take_history_and_reversible_restore_api(self) -> None:
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        ref_a = self._write_tone("h_a.wav", 4.0, 210.0)
+        ref_b = self._write_tone("h_b.wav", 4.0, 340.0)
+        pa, _ = speakers.save_uploaded_preset("Alex Hist", ref_a, self.runtime, transcript="Hello Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya Hist", ref_b, self.runtime, transcript="Hello Maya.")
+        proj = store.load(pid)
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        proj = store.save(proj)
+
+        t_axis = np.linspace(0.0, 3.0, 3 * 24000, endpoint=False, dtype=np.float32)
+        take1 = (0.18 * np.sin(2.0 * np.pi * 220.0 * t_axis)).astype(np.float32)
+        take2 = (0.36 * np.sin(2.0 * np.pi * 440.0 * t_axis)).astype(np.float32)
+
+        n = {"i": 0}
+
+        def fake_stream(_cfg, *, transcript_out=None, **_kw):
+            n["i"] += 1
+            if n["i"] == 1:
+                if transcript_out is not None:
+                    transcript_out["host_a"] = "Take one line"
+                return take1, take1
+            if transcript_out is not None:
+                transcript_out["host_a"] = "Take two line"
+            return take2, take2
+
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_stream):
+            haru_serving.render_dual_stem_scene(proj, pdir, 0, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False)
+            proj["scenes"][0]["words"] = [{"id": "w_0", "speaker": "host_a", "word": "Stale", "start_ms": 0, "end_ms": 200}]
+            haru_serving.render_dual_stem_scene(proj, pdir, 0, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False)
+        store.save(proj)
+
+        reloaded = store.load(pid)
+        history = reloaded["scenes"][0]["take_history"]
+        self.assertEqual(len(history), 1)
+        tk1_id = history[0]["take_id"]
+        self.assertEqual(history[0]["render_transcript"]["host_a"], "Take one line")
+
+        # Archived audio preview endpoint serves the archived take cleanly.
+        aud = self.client.get(f"/podcast/api/project/audio/scene_a?id={pid}&scene_id=sc_01&take_id={tk1_id}&format=wav")
+        self.assertEqual(aud.status_code, 200)
+
+        # Restoring take 1 swaps it back to active, clears stale words, and archives take 2 in history!
+        restored = self.client.post(
+            f"/podcast/api/project/scene/restore_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": tk1_id},
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        sc0 = restored.json()["project"]["scenes"][0]
+        self.assertEqual(sc0["render_transcript"]["host_a"], "Take one line")
+        self.assertEqual(sc0["words"], [])
+        self.assertEqual(len(sc0["take_history"]), 1)
+        self.assertEqual(sc0["take_history"][0]["render_transcript"]["host_a"], "Take two line")
+
+    def test_parallel_wave_batch_chains_completed_predecessor(self) -> None:
+        import time
+
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pdir = store.project_dir(proj["project_id"])
+        seen_chains: dict[int, bool] = {}
+
+        class _FakeSrv:
+            def ensure_ready(self, *_a, **_kw):
+                pass
+
+        def fake_render(project, _pdir, idx, _rt, **kw):
+            seen_chains[idx] = bool(kw.get("chain_prev_scene"))
+            # Let idx 1 finish before idx 0 so worker picks up idx 2 strictly after idx 1 completes.
+            time.sleep(0.12 if idx == 0 else 0.02)
+            return {
+                "scene_id": project["scenes"][idx]["scene_id"],
+                "duration_samples": 12 * schema.FRAME_SAMPLES,
+                "render_transcript": {"host_a": f"done {idx}", "host_b": ""},
+            }
+
+        with mock.patch("h3_app.podcast.haru_serving.shared_haru_server", return_value=_FakeSrv()), \
+                mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scene", side_effect=fake_render):
+            haru_serving.render_dual_stem_scenes_batch(
+                proj,
+                pdir,
+                [0, 1, 2],
+                self.runtime,
+                free_gpu=lambda: None,
+                parallel_scenes=2,
+            )
+
+        self.assertFalse(seen_chains[0])
+        self.assertFalse(seen_chains[1])
+        self.assertTrue(seen_chains[2], "Wave-2 chapter 3 should chain after chapter 2 completes")
+
+    def test_live_studio_continuity_prevents_restarting_from_beginning(self) -> None:
+        import base64
+
+        # 1) Short natural backchannels / agreements must NOT false-positive repetition detection.
+        self.assertIsNone(live.detect_repetition_loop([
+            ("Alex", "Yeah totally!"),
+            ("Maya", "Yeah totally!"),
+            ("Alex", "Yeah totally!"),
+        ]))
+        self.assertIsNone(live.detect_repetition_loop([
+            ("林远", "确实是这样"),
+            ("苏晚", "确实是这样"),
+            ("林远", "确实是这样"),
+        ]))
+
+        # 2) Monologue handoff & `done` rollover MUST preserve mid-conversation continuity lock + recent context
+        #    (and never wipe conversation_memory), preventing Haru from restarting from sentence 1.
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        ref_a = self._write_tone("lv_a.wav", 4.0, 210.0)
+        ref_b = self._write_tone("lv_b.wav", 4.0, 340.0)
+        pa, _ = speakers.save_uploaded_preset("Alex Live", ref_a, self.runtime, transcript="Hello Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya Live", ref_b, self.runtime, transcript="Hello Maya.")
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        proj = store.save(proj)
+
+        t = np.linspace(0.0, schema.FRAME_SAMPLES / 24000.0, schema.FRAME_SAMPLES, endpoint=False, dtype=np.float32)
+        tone = (0.22 * np.sin(2.0 * np.pi * 260.0 * t)).astype(np.float32)
+        frame_b64 = base64.b64encode((tone * 32767.0).astype("<i2").tobytes()).decode("ascii")
+        silent_b64 = base64.b64encode(np.zeros(schema.FRAME_SAMPLES, dtype="<i2").tobytes()).decode("ascii")
+
+        captured_updates: list[dict] = []
+
+        class _MonoThenDoneWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.is_b = (idx % 2 == 1)
+                self.step = 0
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    captured_updates.append(msg["session"])
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.step += 1
+                    if self.is_b:
+                        self.q.append({
+                            "type": "response.output_audio_transcript.delta",
+                            "delta": f"We just covered benchmark stage {self.step} on NVFP4 kernels. ",
+                        })
+                        self.q.append({
+                            "type": "response.output_audio.delta",
+                            "delta": frame_b64,
+                            "done": (self.idx >= 2 and self.step == 3),
+                        })
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": silent_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        counter = {"n": 0}
+
+        def _open_ws(*_a, **_k):
+            i = counter["n"]
+            counter["n"] += 1
+            return _MonoThenDoneWS(i)
+
+        events: list[dict] = []
+        runner = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="NVFP4 Benchmarks", language="en", first_speaker="host_a"),
+            on_event=events.append,
+            audio_mode="pcm16",
+            anti_loop=True,
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_ws):
+            runner.run(
+                pace_realtime=False,
+                max_ticks=20,
+                anti_loop_cooldown_ticks=3,
+                monologue_window_ticks=5,
+                monologue_dominant_ticks=4,
+                monologue_quiet_max_ticks=1,
+            )
+
+        self.assertGreaterEqual(len(captured_updates), 6)
+        # Swap #1 (monologue handoff): MUST keep recent conversation context + anti-restart continuity lock!
+        swap1_inst = captured_updates[2]["instructions"]
+        self.assertIn("NEVER restart from the beginning", swap1_inst)
+        self.assertIn("Just moments ago in this conversation", swap1_inst)
+        self.assertIn("NVFP4 kernels", swap1_inst)
+        # Swap #2 (`done: True` auto-rollover): seamlessly triggered a rollover with continuity!
+        self.assertTrue(any(e.get("type") == "rollover" for e in events))
+        self.assertGreater(len(runner.conversation_memory), 0)
+
+        # 3) Gemini Decision live loop confirmation distinguishes false alarm vs real loop.
+        with mock.patch.dict(os.environ, {"H3_DECISION": "1", "GEMINI_API_KEY": "test-key"}):
+            with mock.patch("h3_app.llm.decisions.decide", return_value={"is_loop": {"type": "noul", "noul": 0.22}}):
+                self.assertFalse(podcast_decision.confirm_live_loop([("A", "one"), ("B", "two"), ("A", "three")]))
+            with mock.patch("h3_app.llm.decisions.decide", return_value={"is_loop": {"type": "noul", "noul": 0.89}}):
+                self.assertTrue(podcast_decision.confirm_live_loop([("A", "same"), ("B", "same"), ("A", "same")]))
 
 
 if __name__ == "__main__":

@@ -135,6 +135,8 @@ def normalize_language_code(raw: Any, *, allow_auto: bool = True, allow_inherit:
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 _SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _CUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+_TAKE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+MAX_ARCHIVED_TAKES = 3
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
 _PATH_LOCKS_GUARD = threading.Lock()
 
@@ -816,6 +818,11 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             cue_out["role"] = role
         if reason:
             cue_out["reason"] = reason
+        if cue.get("decision_fit") is not None:
+            try:
+                cue_out["decision_fit"] = max(0, min(100, int(round(float(cue["decision_fit"])))))
+            except (TypeError, ValueError):
+                pass
         sfx_cues.append(cue_out)
 
     raw_tx = raw.get("render_transcript") if isinstance(raw.get("render_transcript"), dict) else {}
@@ -824,7 +831,36 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "host_b": str(raw_tx.get("host_b") or "").strip()[:4000],
     }
 
-    return {
+    take_history: list[dict[str, Any]] = []
+    seen_takes: set[str] = set()
+    for tk in (raw.get("take_history") or [])[:MAX_ARCHIVED_TAKES]:
+        if not isinstance(tk, dict):
+            continue
+        tid = str(tk.get("take_id") or "").strip()
+        if not tid or not _TAKE_ID_RE.match(tid) or tid in seen_takes:
+            continue
+        seen_takes.add(tid)
+        tk_samples = max(0, int(tk.get("duration_samples") or 0))
+        tk_tx = tk.get("render_transcript") if isinstance(tk.get("render_transcript"), dict) else {}
+        tk_entry: dict[str, Any] = {
+            "take_id": tid,
+            "created_at": str(tk.get("created_at") or ""),
+            "duration_samples": tk_samples,
+            "duration_s": round(tk_samples / float(SAMPLE_RATE_NATIVE), 2) if tk_samples > 0 else 0.0,
+            "guidance_scale": round(_clamp(float(tk.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), *GUIDANCE_RANGE), 2),
+            "director_tweak": str(tk.get("director_tweak") or "").strip()[:500],
+            "render_transcript": {
+                "host_a": str(tk_tx.get("host_a") or "").strip()[:4000],
+                "host_b": str(tk_tx.get("host_b") or "").strip()[:4000],
+            },
+            "host_a_wav": f"scenes/{scene_id}/takes/{tid}/host_a.wav",
+            "host_b_wav": f"scenes/{scene_id}/takes/{tid}/host_b.wav",
+        }
+        if isinstance(tk.get("decision"), dict) and tk["decision"].get("status"):
+            tk_entry["decision"] = dict(tk["decision"])
+        take_history.append(tk_entry)
+
+    out_scene: dict[str, Any] = {
         "scene_id": scene_id,
         "order": index,
         "title": " ".join(str(raw.get("title") or f"Scene {index + 1}").split())[:120],
@@ -844,7 +880,13 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "stems": stems,
         "words": words,
         "sfx_cues": sfx_cues,
+        "take_history": take_history,
     }
+    if isinstance(raw.get("decision"), dict) and raw["decision"].get("status"):
+        out_scene["decision"] = dict(raw["decision"])
+    if isinstance(raw.get("script_decision"), dict) and raw["script_decision"].get("status"):
+        out_scene["script_decision"] = dict(raw["script_decision"])
+    return out_scene
 
 
 def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
@@ -1005,7 +1047,10 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
         scene_cues: list[dict[str, Any]] = []
         for cue in scene.get("sfx_cues") or []:
             anchor = word_index.get(cue.get("anchor_word_id") or "")
-            anchor_local_ms = anchor["start_ms"] if anchor else 0
+            if anchor:
+                anchor_local_ms = anchor["end_ms"] if cue.get("role") == "outro_stinger" else anchor["start_ms"]
+            else:
+                anchor_local_ms = 0
             local_trigger_ms = max(0, anchor_local_ms + int(cue.get("offset_ms") or 0))
             global_trigger_ms = max(0, start_ms + anchor_local_ms + int(cue.get("offset_ms") or 0))
             cue_file_ready = bool(project_dir and (project_dir / cue["file"]).is_file())
@@ -1035,6 +1080,8 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             "rendered_stems": rendered_a and rendered_b,
             "rendered_sfx": rendered_sfx,
             "needs_retake": bool(scene.get("needs_retake", False)),
+            "decision_score": (scene.get("decision") or {}).get("score") if isinstance(scene.get("decision"), dict) else None,
+            "decision_pass": (scene.get("decision") or {}).get("pass") if isinstance(scene.get("decision"), dict) else None,
             "word_count": len(sorted_words),
             "overlap_count": overlap_count,
             "sfx_count": len(scene_cues),
@@ -1050,6 +1097,110 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
         "words": global_words,
         "sfx_cues": global_cues,
     }
+
+
+def archive_current_scene_take(
+    project_dir: Path,
+    scene: dict[str, Any],
+    *,
+    max_takes: int = MAX_ARCHIVED_TAKES,
+) -> dict[str, Any] | None:
+    """Copy a chapter's existing rendered stems into `scenes/<sid>/takes/<take_id>/` before overwriting."""
+    sid = str(scene.get("scene_id") or "").strip()
+    if not sid:
+        return None
+    cur_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
+    cur_b = resolve_project_file(project_dir, scene["stems"]["host_b_wav"])
+    if not (cur_a.is_file() and cur_b.is_file()):
+        return None
+
+    take_id = f"tk_{datetime.now(timezone.utc).strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    rel_a = f"scenes/{sid}/takes/{take_id}/host_a.wav"
+    rel_b = f"scenes/{sid}/takes/{take_id}/host_b.wav"
+    dst_a = resolve_project_file(project_dir, rel_a)
+    dst_b = resolve_project_file(project_dir, rel_b)
+    dst_a.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cur_a, dst_a)
+    shutil.copy2(cur_b, dst_b)
+
+    dur_samples = int(scene.get("duration_samples") or 0)
+    entry: dict[str, Any] = {
+        "take_id": take_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "duration_samples": dur_samples,
+        "duration_s": round(dur_samples / float(SAMPLE_RATE_NATIVE), 2) if dur_samples > 0 else 0.0,
+        "guidance_scale": round(float(scene.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), 2),
+        "director_tweak": str(scene.get("director_tweak") or "").strip()[:500],
+        "render_transcript": deepcopy(scene.get("render_transcript") or {"host_a": "", "host_b": ""}),
+        "host_a_wav": rel_a,
+        "host_b_wav": rel_b,
+    }
+    if isinstance(scene.get("decision"), dict) and scene["decision"].get("status"):
+        entry["decision"] = deepcopy(scene["decision"])
+
+    history = [entry, *[dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]]
+    kept = history[: max(1, int(max_takes))]
+    dropped = history[len(kept) :]
+    for old in dropped:
+        old_id = str(old.get("take_id") or "").strip()
+        if old_id and _TAKE_ID_RE.match(old_id):
+            old_dir = resolve_project_file(project_dir, f"scenes/{sid}/takes/{old_id}")
+            shutil.rmtree(old_dir, ignore_errors=True)
+    scene["take_history"] = kept
+    return entry
+
+
+def restore_scene_take(
+    project: dict[str, Any],
+    project_dir: Path,
+    scene_index: int,
+    take_id: str,
+) -> dict[str, Any]:
+    """Reversibly restore an archived chapter take back to the active stems (archiving the current take)."""
+    scene = resolve_scene_index(project, scene_index)
+    sid = scene["scene_id"]
+    tid = str(take_id or "").strip()
+    history = list(scene.get("take_history") or [])
+    target = next((tk for tk in history if tk.get("take_id") == tid), None)
+    if target is None:
+        raise H3Error(f'Archived take "{tid}" was not found for {sid}.')
+
+    src_a = resolve_project_file(project_dir, target["host_a_wav"])
+    src_b = resolve_project_file(project_dir, target["host_b_wav"])
+    if not (src_a.is_file() and src_b.is_file()):
+        raise H3Error(f'Archived audio files for take "{tid}" are missing on disk.')
+
+    with tempfile.TemporaryDirectory(prefix="podcast-restore-") as tmp:
+        staged_a = Path(tmp) / "host_a.wav"
+        staged_b = Path(tmp) / "host_b.wav"
+        shutil.copy2(src_a, staged_a)
+        shutil.copy2(src_b, staged_b)
+
+        # Remove target from history first, archive the currently active take, then promote staged stems.
+        scene["take_history"] = [tk for tk in history if tk.get("take_id") != tid]
+        archive_current_scene_take(project_dir, scene)
+
+        out_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
+        out_b = resolve_project_file(project_dir, scene["stems"]["host_b_wav"])
+        out_a.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(staged_a, out_a)
+        shutil.copy2(staged_b, out_b)
+
+    old_take_dir = resolve_project_file(project_dir, f"scenes/{sid}/takes/{tid}")
+    shutil.rmtree(old_take_dir, ignore_errors=True)
+
+    scene["duration_samples"] = int(target.get("duration_samples") or scene.get("duration_samples") or 0)
+    scene["guidance_scale"] = float(target.get("guidance_scale") or scene.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE)
+    scene["director_tweak"] = str(target.get("director_tweak") or "")
+    scene["render_transcript"] = deepcopy(target.get("render_transcript") or {"host_a": "", "host_b": ""})
+    if isinstance(target.get("decision"), dict) and target["decision"].get("status"):
+        scene["decision"] = deepcopy(target["decision"])
+        scene["needs_retake"] = not bool(scene["decision"].get("pass", True))
+    else:
+        scene.pop("decision", None)
+        scene["needs_retake"] = False
+    scene["words"] = []
+    return target
 
 
 class PodcastStore:

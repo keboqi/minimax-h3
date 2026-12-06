@@ -306,6 +306,14 @@ def _parse_speaker_guidelines(
             preview = " ".join(_PREVIEW_CONTROL_RE.sub("", raw_preview).split())[:1000]
             if preview:
                 clean["preview_text"] = preview
+                cjk_chars = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", preview))
+                latin_words = len(re.findall(r"[A-Za-z0-9]+", preview))
+                if (cjk_chars > 0 and cjk_chars < 22) or (cjk_chars == 0 and latin_words < 14):
+                    label = name or ("Host A" if role == "host_a" else "Host B")
+                    warnings.append(
+                        f"Preview speech for {label} may be shorter than Haru's 3 s reference minimum; "
+                        "add a full 2–3 sentence sample in Step 2 before Voice Design."
+                    )
         bc = item.get("backchannels")
         if isinstance(bc, str):
             bc_list = [part.strip() for part in bc.split(",") if part.strip()][:12]
@@ -370,11 +378,21 @@ def parse_script_reply(
         sit_b = str(cues.get("situation_b") or item.get("situation_b") or "").strip()
         dur_s = _parse_target_duration_s(item.get("target_duration_s"), default_duration_s)
 
-        first = _speaker_key(
-            item.get("first_speaker") or (lines[0]["speaker"] if lines else "host_a"),
-            effective_a,
-            effective_b,
-        )
+        raw_first = item.get("first_speaker")
+        if raw_first:
+            first = _speaker_key(raw_first, effective_a, effective_b)
+            if lines and lines[0]["speaker"] != first:
+                # Auto-align first_speaker to beat 1 so Haru's opening cue matches the ordered beat sheet.
+                first = lines[0]["speaker"]
+        else:
+            first = lines[0]["speaker"] if lines else "host_a"
+
+        speakers_in_beats = {ln["speaker"] for ln in lines}
+        if len(lines) >= 2 and len(speakers_in_beats) == 1:
+            warnings.append(
+                f"Chapter {idx + 1} ({item.get('title') or f'sc_{idx + 1:02d}'}) only lists beats for one host; "
+                "add contrasting beats for both hosts to avoid a one-sided monologue."
+            )
 
         # Synthesize sensible fallback Haru cues if an external LLM only provided display_script.
         if not sit_a or not sit_b:
@@ -658,8 +676,11 @@ def propose_sfx_cues(
     openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
     openai_api_key: str = "",
     openai_base_url: str = "",
+    filter_with_decision: bool = True,
 ) -> dict[str, Any]:
-    """Use the built-in LLM to propose sparse scene-relative SFX cues (episode-wide or single-chapter)."""
+    """Use the built-in LLM to propose sparse scene-relative SFX cues, optionally vetted by Gemini Decision."""
+    from . import decision as podcast_decision
+
     full_prompt = build_sfx_prompt(project, scene_id=scene_id)
     est_tokens = estimate_prompt_tokens(full_prompt)
     raw_reply, status = _request_plan(
@@ -677,8 +698,23 @@ def propose_sfx_cues(
     by_scene = parse_sfx_reply(raw_reply, project)
     if scene_id:
         by_scene = {scene_id: by_scene.get(scene_id, [])}
+    decision_meta: dict[str, Any] | None = None
+    if filter_with_decision and podcast_decision.available(gemini_api_key):
+        compact_tx = full_prompt.split("\n\n---\n\n", 1)[-1]
+        by_scene, decision_meta = podcast_decision.filter_sfx_cues(
+            project,
+            by_scene,
+            compact_transcript=compact_tx,
+            api_key=gemini_api_key,
+        )
     total = sum(len(v) for v in by_scene.values())
-    return {"by_scene": by_scene, "count": total, "estimated_tokens": est_tokens, "status": status}
+    return {
+        "by_scene": by_scene,
+        "count": total,
+        "estimated_tokens": est_tokens,
+        "decision": decision_meta,
+        "status": status,
+    }
 
 
 # ---------------------------------------------------------------------------

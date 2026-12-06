@@ -784,3 +784,25 @@ textarea { resize: vertical; line-height: 1.5; }
   .stepper-track { flex-direction: row; flex-wrap: wrap; gap: 6px; }
   .studio-rail .step { width: auto; flex: 1 1 130px; min-height: 36px; }
 }
+
+/* Gemini Decision QC cards & readiness bars */
+.decision-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.03));
+}
+.decision-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-alt, rgba(255, 255, 255, 0.03));
+}

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Any, Callable
@@ -31,11 +32,99 @@ from .schema import (
     resolve_project_file,
     resolve_scene_index,
 )
-from .speakers import equal_power_gains, load_mono_24k
+from .speakers import _highpass_speech, equal_power_gains, load_mono_24k, resolve_scene_language, rms
 
 MP3_CACHE_DIR = ".mp3_cache"
 MP3_MONO_BITRATE = "128k"
 MP3_STEREO_BITRATE = "192k"
+
+_CJK_TOKEN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_FALLBACK_WORD_RE = re.compile(
+    r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[^\s\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
+)
+_CJK_PUNCT_NO_SPACE = frozenset("，。！？、；：（）【】《》“”‘’—…·")
+
+
+def _needs_space_between(prev_tok: str, next_tok: str) -> bool:
+    if not prev_tok or not next_tok:
+        return False
+    last_ch = prev_tok[-1]
+    first_ch = next_tok[0]
+    if first_ch in ".,!?;:)]}" or first_ch in _CJK_PUNCT_NO_SPACE:
+        return False
+    if last_ch in "([{" or last_ch in _CJK_PUNCT_NO_SPACE:
+        return False
+    if _CJK_TOKEN_RE.match(last_ch) and _CJK_TOKEN_RE.match(first_ch):
+        return False
+    return True
+
+
+def _join_tokens_naturally(tokens: list[str]) -> str:
+    out: list[str] = []
+    for tok in tokens:
+        s = str(tok or "").strip()
+        if not s:
+            continue
+        if out and _needs_space_between(out[-1], s):
+            out.append(" ")
+        out.append(s)
+    return "".join(out)
+
+
+def _display_width(text: str) -> float:
+    w = 0.0
+    for ch in text:
+        w += 1.8 if _CJK_TOKEN_RE.match(ch) else 1.0
+    return w
+
+
+def _polish_vocal_stem(samples: np.ndarray, *, rate: int = SAMPLE_RATE_NATIVE) -> np.ndarray:
+    """Clean VibeVoice vocal stems with a 75 Hz high-pass filter and subtle soft room-tone expander."""
+    arr = _highpass_speech(samples, rate=rate, cutoff_hz=75.0)
+    if len(arr) < int(0.1 * rate):
+        return arr
+    # Soft expander: gently attenuate sustained VibeVoice idle room tone (< 0.011 RMS) by ~-10 dB
+    # with 150 ms smoothing so natural breaths and quiet consonants stay untouched.
+    hop = max(1, int(round(0.02 * rate)))
+    n_frames = int(math.ceil(len(arr) / float(hop)))
+    padded = np.pad(arr, (0, n_frames * hop - len(arr)))
+    frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1))
+    peak = float(np.max(frame_rms)) if len(frame_rms) else 0.0
+    if peak < 0.015:
+        return arr
+    floor_thresh = min(0.011, peak * 0.08)
+    # Continuous soft curve between floor_thresh*0.4 and floor_thresh -> gain in [0.32, 1.0].
+    lo = max(1e-5, floor_thresh * 0.4)
+    ratio = np.clip((frame_rms - lo) / max(1e-5, floor_thresh - lo), 0.0, 1.0)
+    frame_gain = (0.32 + 0.68 * ratio).astype(np.float32)
+    if n_frames >= 7:
+        kernel = np.hanning(7).astype(np.float32)
+        kernel /= float(np.sum(kernel))
+        frame_gain = np.convolve(np.pad(frame_gain, (3, 3), mode="edge"), kernel, mode="valid")
+    centers = (np.arange(n_frames, dtype=np.float32) + 0.5) * hop
+    env = np.interp(np.arange(len(arr), dtype=np.float32), centers, frame_gain).astype(np.float32)
+    return (arr * env).astype(np.float32)
+
+
+def _level_vocal_chapter(
+    samples: np.ndarray,
+    *,
+    rate: int = SAMPLE_RATE_NATIVE,
+    target_lufs: float = -18.0,
+    max_adj_db: float = 4.5,
+) -> np.ndarray:
+    """Gently level a host chapter stem toward a consistent speech LUFS target (clamped to preserve dynamics)."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(arr) < int(0.4 * rate):
+        return arr
+    loud = pcm.integrated_loudness(arr, rate)
+    if loud is None or loud < -45.0:
+        return arr
+    adj_db = max(-max_adj_db, min(max_adj_db, target_lufs - float(loud)))
+    if abs(adj_db) < 0.25:
+        return arr
+    scaled = arr * float(10.0 ** (adj_db / 20.0))
+    return pcm.limit_peaks(scaled, rate, ceiling_db=-1.0)
 
 
 def ensure_mp3_preview(
@@ -181,14 +270,27 @@ def align_scene_stems(
     # Step 4 VRAM lifecycle: evict Haru before loading Stem ASR.
     haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
+    eff_lang = str(language or "").strip() or resolve_scene_language(project, scene)
+    dur_samples = int(scene.get("duration_samples") or 0)
+    scene_max_ms = int(round(dur_samples * 1000.0 / SAMPLE_RATE_NATIVE)) if dur_samples > 0 else None
+
     merged: list[dict[str, Any]] = []
     for role, stem_path in (("host_a", wav_a), ("host_b", wav_b)):
-        report(f"Aligning isolated stem {sid}/{role} ({engine})")
+        # Skip ASR on near-silent stems (< 0.15 s voiced speech) to prevent phantom hallucinated captions.
+        stem_samples = load_mono_24k(stem_path)
+        if len(stem_samples) > 0:
+            silent = pcm.silent_frames(stem_samples, SAMPLE_RATE_NATIVE, below_peak_db=32.0)
+            voiced_s = float((~silent).sum()) * pcm.FRAME_SECONDS
+            if voiced_s < 0.15 or rms(stem_samples) < 0.008:
+                report(f"Skipping near-silent stem {sid}/{role} ({voiced_s:.2f}s voiced)")
+                continue
+
+        report(f"Aligning isolated stem {sid}/{role} ({engine} · {eff_lang})")
         res = audio_transcribe.transcribe_audio(
             stem_path,
             runtime,
             engine=engine,
-            language=language,
+            language=eff_lang,
             align_words=True,
             stem_separation="off",
             free_gpu=free_gpu,
@@ -197,23 +299,32 @@ def align_scene_stems(
         )
         words_raw = list(res.words or [])
         if not words_raw and res.segments:
-            # Synthesize approximate word timing from segment bounds if an engine omits word entries.
+            # Synthesize approximate word timing (CJK-aware) when an engine omits word-level details.
             for seg in res.segments:
-                seg_words = str(seg.get("text") or "").split()
+                seg_words = _FALLBACK_WORD_RE.findall(str(seg.get("text") or ""))
                 if not seg_words:
                     continue
                 s0 = float(seg.get("start") or 0.0)
-                s1 = max(s0 + 0.1, float(seg.get("end") or (s0 + len(seg_words) * 0.3)))
+                s1 = max(s0 + 0.1, float(seg.get("end") or (s0 + len(seg_words) * 0.25)))
                 step = (s1 - s0) / len(seg_words)
                 for i, token in enumerate(seg_words):
                     words_raw.append({"word": token, "start": s0 + i * step, "end": s0 + (i + 1) * step})
 
+        prev_end_ms = 0
         for item in words_raw:
             token = str(item.get("word") or item.get("text") or "").strip()
             if not token:
                 continue
-            start_ms = max(0, int(round(float(item.get("start") or 0.0) * 1000.0)))
-            end_ms = max(start_ms + 30, int(round(float(item.get("end") or (start_ms / 1000.0 + 0.15)) * 1000.0)))
+            start_ms = max(prev_end_ms, int(round(float(item.get("start") or 0.0) * 1000.0)))
+            raw_end = int(round(float(item.get("end") or (start_ms / 1000.0 + 0.15)) * 1000.0))
+            end_ms = max(start_ms + 30, raw_end)
+            if scene_max_ms is not None:
+                if start_ms >= scene_max_ms:
+                    continue
+                end_ms = min(scene_max_ms, end_ms)
+                if end_ms <= start_ms:
+                    end_ms = min(scene_max_ms, start_ms + 30)
+            prev_end_ms = end_ms
             merged.append({
                 "speaker": role,
                 "word": token,
@@ -251,14 +362,24 @@ def _normalize_sfx_relative_to_dialogue(
     rel_gain_db: float,
     apply_fade: bool = True,
 ) -> np.ndarray:
-    """Normalize an SFX hit so its peak sits at `dialogue_lufs + rel_gain_db` (clamped safely below 0 dBFS)."""
+    """Normalize an SFX hit by perceived loudness to `dialogue_lufs + rel_gain_db` with a -3 dBFS peak ceiling."""
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
     if peak < 1e-6:
         return arr
-    target_peak_dbfs = max(-42.0, min(-3.0, dialogue_lufs + float(rel_gain_db)))
-    target_linear = float(10.0 ** (target_peak_dbfs / 20.0))
-    scaled = arr * (target_linear / peak)
+    # Measure perceived SFX loudness (LUFS if long enough, else active RMS dBFS) so chimes & synth pads match consistently.
+    sfx_lufs = pcm.integrated_loudness(arr, SAMPLE_RATE_NATIVE)
+    if sfx_lufs is None:
+        cur_rms = rms(arr)
+        sfx_lufs = float(20.0 * math.log10(max(cur_rms, 1e-6)))
+    target_lufs = max(-38.0, min(-10.0, float(dialogue_lufs) + float(rel_gain_db)))
+    gain_db = max(-24.0, min(18.0, target_lufs - float(sfx_lufs)))
+    scaled = arr * float(10.0 ** (gain_db / 20.0))
+    # Enforce safe -3 dBFS peak ceiling so sharp transients never clip.
+    ceiling = float(10.0 ** (-3.0 / 20.0))
+    scaled_peak = float(np.max(np.abs(scaled)))
+    if scaled_peak > ceiling:
+        scaled = scaled * (ceiling / scaled_peak)
     if apply_fade:
         scaled = _apply_edge_fade(scaled)
     return np.clip(scaled, -0.98, 0.98)
@@ -289,6 +410,11 @@ def render_scene_sfx_cues(
     # Step 4 VRAM lifecycle: ensure Haru is evicted before Stable Audio 3 Medium loads.
     haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
+    from . import decision as podcast_decision
+
+    use_decision = podcast_decision.available()
+    variations = podcast_decision.SFX_CANDIDATE_COUNT if use_decision else 1
+
     for idx, cue in enumerate(targets, start=1):
         req_dur = float(cue.get("duration_s") or 2.0)
         # Stable Audio rounds to integer seconds; give >= 2s generation headroom so decay tails form naturally.
@@ -297,14 +423,25 @@ def render_scene_sfx_cues(
         takes = audio_sfx.generate_sfx_takes(
             cue["prompt"],
             gen_dur,
-            variations=1,
+            variations=variations,
             role="cue",
             publish_to_gallery=False,
             runtime=runtime,
             free_gpu=free_gpu,
             hf_token=hf_token,
         )
-        src_path = takes[0].audio_path
+        chosen = takes[0]
+        if len(takes) > 1 and use_decision:
+            report(f"Auditioning {len(takes)} SFX variations for {cue['cue_id']} with Gemini Decision…")
+            chosen, sfx_verdict = podcast_decision.pick_best_sfx_take(
+                takes,
+                prompt=cue["prompt"],
+                role=str(cue.get("role") or ""),
+            )
+            if sfx_verdict and sfx_verdict.get("winner"):
+                w = sfx_verdict["winner"]
+                report(f"Gemini Decision picked SFX variation {w['variation']}/{len(takes)} ({w['score']}/100)")
+        src_path = chosen.audio_path
         if src_path is None or not src_path.is_file():
             raise H3Error(f"SFX generation returned no file for {cue['cue_id']}.")
         raw_samples = load_mono_24k(src_path)
@@ -351,13 +488,21 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
             rel_gain_db=float(cue.get("gain_db", -10.0)),
         )
         anchor = word_map.get(cue.get("anchor_word_id") or "")
-        anchor_ms = int(anchor["start_ms"]) if anchor else 0
+        if anchor:
+            # Outro stingers trail cleanly AFTER the final word (`end_ms`); other cues anchor to word onset (`start_ms`).
+            anchor_ms = int(anchor["end_ms"]) if cue.get("role") == "outro_stinger" else int(anchor["start_ms"])
+        else:
+            anchor_ms = 0
         trigger_ms = max(0, anchor_ms + int(cue.get("offset_ms") or 0))
         start_idx = int(round(trigger_ms * SAMPLE_RATE_NATIVE / 1000.0))
         if start_idx >= total_samples:
             continue
         end_idx = min(total_samples, start_idx + len(hit))
-        canvas[start_idx:end_idx] += hit[: end_idx - start_idx]
+        piece = hit[: end_idx - start_idx]
+        if end_idx == total_samples and len(piece) < len(hit):
+            # Fade out smoothly if an outro/late stinger reaches the end of the chapter canvas.
+            piece = _apply_edge_fade(piece, fade_in_s=0.0, fade_out_s=0.14)
+        canvas[start_idx:end_idx] += piece
 
     if np.any(canvas != 0.0):
         canvas *= _dialogue_duck_envelope(project_dir, scene, total_samples)
@@ -396,8 +541,8 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         if not path_a.is_file() or not path_b.is_file():
             raise H3Error(f"Scene {sc['scene_id']} has missing vocal stems; render it in Step 3 first.")
 
-        sa = load_mono_24k(path_a)
-        sb = load_mono_24k(path_b)
+        sa = _level_vocal_chapter(_polish_vocal_stem(load_mono_24k(path_a), rate=SAMPLE_RATE_NATIVE), rate=SAMPLE_RATE_NATIVE)
+        sb = _level_vocal_chapter(_polish_vocal_stem(load_mono_24k(path_b), rate=SAMPLE_RATE_NATIVE), rate=SAMPLE_RATE_NATIVE)
         n = max(len(sa), len(sb), FRAME_SAMPLES)
         if len(sa) < n:
             sa = np.pad(sa, (0, n - len(sa)))
@@ -487,7 +632,13 @@ def _vtt_time(ms: int) -> str:
     return _srt_time(ms).replace(",", ".")
 
 
-def _group_speaker_phrases(words: list[dict[str, Any]], *, max_gap_ms: int = 850, max_words: int = 12) -> list[dict[str, Any]]:
+def _group_speaker_phrases(
+    words: list[dict[str, Any]],
+    *,
+    max_gap_ms: int = 850,
+    max_words: int = 12,
+    max_width: float = 42.0,
+) -> list[dict[str, Any]]:
     """Group isolated per-speaker word lists into clean subtitle phrases without merging across speakers."""
     phrases: list[dict[str, Any]] = []
     for speaker in ("host_a", "host_b"):
@@ -496,10 +647,17 @@ def _group_speaker_phrases(words: list[dict[str, Any]], *, max_gap_ms: int = 850
             key=lambda item: item["global_start_ms"],
         )
         bucket: list[dict[str, Any]] = []
+        bucket_width = 0.0
         for w in spk_words:
+            tok = str(w.get("word") or "")
+            tok_is_cjk = bool(_CJK_TOKEN_RE.search(tok))
+            tok_width = _display_width(tok) + (0.0 if tok_is_cjk else 1.0)
+            exceeds_count = (not tok_is_cjk) and len(bucket) >= max_words
+            exceeds_width = bool(bucket) and (bucket_width + tok_width > max_width)
             if bucket and (
                 w["global_start_ms"] - bucket[-1]["global_end_ms"] > max_gap_ms
-                or len(bucket) >= max_words
+                or exceeds_count
+                or exceeds_width
                 or w["scene_id"] != bucket[-1]["scene_id"]
             ):
                 phrases.append({
@@ -509,7 +667,9 @@ def _group_speaker_phrases(words: list[dict[str, Any]], *, max_gap_ms: int = 850
                     "words": bucket,
                 })
                 bucket = []
+                bucket_width = 0.0
             bucket.append(w)
+            bucket_width += tok_width
         if bucket:
             phrases.append({
                 "speaker": speaker,
@@ -562,14 +722,19 @@ def format_overlap_ass(
         actor = name_a if phrase["speaker"] == "host_a" else name_b
         cursor = phrase["start_ms"]
         parts: list[str] = []
+        prev_raw = ""
         for w in phrase["words"]:
+            raw_tok = str(w["word"] or "").strip()
+            if parts and _needs_space_between(prev_raw, raw_tok):
+                parts.append(" ")
             gap_cs = max(0, int(round((w["global_start_ms"] - cursor) / 10.0)))
             if gap_cs > 0:
                 parts.append(f"{{\\k{gap_cs}}}")
             dur_cs = max(2, int(round((w["global_end_ms"] - w["global_start_ms"]) / 10.0)))
-            parts.append(f"{{\\kf{dur_cs}}}{_ass_escape(w['word'])}")
+            parts.append(f"{{\\kf{dur_cs}}}{_ass_escape(raw_tok)}")
             cursor = w["global_end_ms"]
-        text_body = " ".join(parts)
+            prev_raw = raw_tok
+        text_body = "".join(parts)
         header.append(
             f"Dialogue: {layer},{_ass_time(phrase['start_ms'])},{_ass_time(phrase['end_ms'])},{style},{actor},0,0,0,,{text_body}"
         )
@@ -589,7 +754,7 @@ def format_podcast_srt(
     blocks: list[str] = []
     for idx, phrase in enumerate(_group_speaker_phrases(tl["words"]), start=1):
         actor = name_a if phrase["speaker"] == "host_a" else name_b
-        text = " ".join(w["word"] for w in phrase["words"])
+        text = _join_tokens_naturally([w["word"] for w in phrase["words"]])
         blocks.append(f"{idx}\n{_srt_time(phrase['start_ms'])} --> {_srt_time(phrase['end_ms'])}\n{actor}: {text}")
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
@@ -606,7 +771,7 @@ def format_podcast_vtt(
     blocks: list[str] = ["WEBVTT", ""]
     for phrase in _group_speaker_phrases(tl["words"]):
         actor = name_a if phrase["speaker"] == "host_a" else name_b
-        text = " ".join(w["word"] for w in phrase["words"])
+        text = _join_tokens_naturally([w["word"] for w in phrase["words"]])
         blocks.append(f"{_vtt_time(phrase['start_ms'])} --> {_vtt_time(phrase['end_ms'])}\n<v {actor}>{text}</v>")
     return "\n\n".join(blocks) + "\n"
 

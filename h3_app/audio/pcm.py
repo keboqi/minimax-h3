@@ -596,10 +596,28 @@ FITTED_AUDIO_RATE = 44100
 
 
 def write_wav(samples: np.ndarray, rate: int, target: Path) -> Path:
-    """Write float32 mono or stereo samples as PCM16 WAV."""
+    """Atomically write float32 mono or stereo samples as PCM16 WAV via a same-directory temp file."""
+    import os
+    import time
+    import uuid
+
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(encode_wav(samples, int(rate)))
+    data = encode_wav(samples, int(rate))
+    scratch = target.with_name(f".{target.stem}.{uuid.uuid4().hex[:8]}.wav.tmp")
+    try:
+        scratch.write_bytes(data)
+        for attempt in range(10):
+            try:
+                os.replace(scratch, target)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.03)
+    except Exception:
+        scratch.unlink(missing_ok=True)
+        raise
     return target
 
 

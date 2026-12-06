@@ -24,6 +24,7 @@ from .schema import (
     PODCAST_LANGUAGE_CODES,
     PREV_TAIL_SECONDS,
     SAMPLE_RATE_NATIVE,
+    clamp,
     normalize_language_code,
 )
 
@@ -60,7 +61,7 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "prev_context_prefix": "Previous chapter just ended on: ",
         "beats_header": "Ordered beats to perform in sequence (hit each beat in order; do not ramble off-topic or repeat earlier points):",
         "self_tag": "YOU",
-        "pacing_rule": "Pacing & focus: Cover all beats naturally within ~{dur}s using the concrete facts above, react directly to {partner}, and land cleanly on the final beat.",
+        "pacing_rule": "Pacing & focus: Cover all beats naturally within ~{dur}s using the concrete facts above, react directly to {partner}, keep turns crisp (1–3 sentences) without repeating earlier points, and land cleanly on the final beat.",
         "director_prefix": "Director override: ",
     },
     "zh": {
@@ -88,7 +89,7 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "prev_context_prefix": "上一章刚聊到的结尾：",
         "beats_header": "请按以下顺序自然推进对话节拍（紧扣每个节拍展开，不要跑题闲聊或原地重复）：",
         "self_tag": "你",
-        "pacing_rule": "节奏与聚焦：在约 {dur} 秒内用上述具体事实依次完成这些节拍，紧扣{partner}的话实时互动，并平稳落在最后一个节拍上。",
+        "pacing_rule": "节奏与聚焦：在约 {dur} 秒内用上述具体事实依次完成这些节拍，每次发言简短自然（1–3 句）绝不原地重复，紧扣{partner}的话实时互动，并平稳落在最后一个节拍上。",
         "director_prefix": "导演重点要求：",
     },
     "ja": {
@@ -164,6 +165,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} es un presentador de pódcast cercano y expresivo que conversa con naturalidad.",
         "language_rule": "Regla de idioma: Habla únicamente en español natural durante toda la conversación. No cambies de idioma.",
         "key_points_prefix": "Puntos clave que quieres comentar con naturalidad: ",
+        "open_first": "Orden de turno: Habla tú primero de inmediato para abrir este capítulo.",
+        "open_second": "Orden de turno: Deja que {partner} hable primero, escucha con atención, reacciona con naturalidad y luego interviene.",
+        "chapter_opening": "Capítulo 1/{total} (Apertura · {title}): Saluda brevemente a los oyentes y engánchalos con el tema central.",
+        "chapter_middle": "Capítulo {num}/{total} (Desarrollo · {title}): Continúa justo después de {prev}; NO vuelvas a presentar el pódcast ni repitas saludos de bienvenida.",
+        "chapter_closing": "Capítulo {num}/{total} (Cierre · {title}): Continúa con fluidez desde {prev}, remata la conclusión principal y despídete con calidez.",
+        "prev_context_prefix": "El capítulo anterior terminó en: ",
+        "beats_header": "Puntos ordenados para desarrollar en secuencia (sigue el orden; evita divagar o repetir ideas):",
+        "self_tag": "TÚ",
+        "pacing_rule": "Ritmo y enfoque: Cubre todos los puntos con naturalidad en unos {dur}s usando los datos concretos de arriba, mantén turnos ágiles (1–3 frases) sin repetirte y aterriza limpiamente en el último punto.",
+        "director_prefix": "Indicación del director: ",
     },
     "fr": {
         "lead": "Vous êtes la personne décrite ci-dessous et vous parlez de vive voix avec l'autre personne.",
@@ -182,6 +193,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} est un animateur de podcast chaleureux et vif qui réagit naturellement.",
         "language_rule": "Règle de langue : Parlez uniquement en français naturel tout au long de la conversation. Ne changez pas de langue.",
         "key_points_prefix": "Points clés à aborder naturellement : ",
+        "open_first": "Prise de parole : Parlez en premier immédiatement pour lancer ce chapitre.",
+        "open_second": "Prise de parole : Laissez {partner} commencer, écoutez attentivement, réagissez naturellement puis rebondissez.",
+        "chapter_opening": "Chapitre 1/{total} (Ouverture · {title}) : Accueillez brièvement les auditeurs et lancez l'accroche principale.",
+        "chapter_middle": "Chapitre {num}/{total} (Suite de l'épisode · {title}) : Enchaînez directement après {prev} — ne réintroduisez PAS le podcast et ne redites pas bonjour.",
+        "chapter_closing": "Chapitre {num}/{total} (Chapitre final · {title}) : Poursuivez naturellement depuis {prev}, posez la conclusion clé et terminez par un au revoir chaleureux.",
+        "prev_context_prefix": "Le chapitre précédent vient de se terminer sur : ",
+        "beats_header": "Temps forts ordonnés à dérouler dans l'ordre (suivez chaque point sans digresser ni vous répéter) :",
+        "self_tag": "VOUS",
+        "pacing_rule": "Rythme et précision : Couvrez naturellement tous les points en ~{dur}s avec les faits concrets ci-dessus, gardez des tours vifs (1–3 phrases) sans répétition et concluez nettement sur le dernier point.",
+        "director_prefix": "Note de réalisation : ",
     },
     "de": {
         "lead": "Du bist die unten beschriebene Person und sprichst mit der anderen Person.",
@@ -200,6 +221,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} ist ein lebendiger, aufmerksamer Podcast-Moderator mit natürlichem Gesprächsstil.",
         "language_rule": "Sprachregel: Sprich während des gesamten Gesprächs ausschließlich natürliches Deutsch. Wechsle nicht die Sprache.",
         "key_points_prefix": "Punkte, die du natürlich einbringen möchtest: ",
+        "open_first": "Gesprächsbeginn: Du beginnst sofort und eröffnest dieses Kapitel.",
+        "open_second": "Gesprächsbeginn: Lass {partner} zuerst sprechen, hör aufmerksam zu, reagiere natürlich und steige dann ein.",
+        "chapter_opening": "Kapitel 1/{total} (Einstieg · {title}): Begrüße die Zuhörer kurz und steige direkt in das Kernthema ein.",
+        "chapter_middle": "Kapitel {num}/{total} (Fortsetzung · {title}): Knüpfe nahtlos an {prev} an — stelle den Podcast NICHT erneut vor und wiederhole keine Begrüßung.",
+        "chapter_closing": "Kapitel {num}/{total} (Abschluss · {title}): Knüpfe locker an {prev} an, bringe das Fazit auf den Punkt und verabschiede dich herzlich.",
+        "prev_context_prefix": "Das vorherige Kapitel endete mit: ",
+        "beats_header": "Geordnete Gesprächspunkte in fester Reihenfolge (gehe jeden Punkt durch, ohne abzuschweifen oder dich zu wiederholen):",
+        "self_tag": "DU",
+        "pacing_rule": "Tempo & Fokus: Behandle alle Punkte natürlich in etwa {dur}s mit den konkreten Fakten oben, halte deine Beiträge knackig (1–3 Sätze) ohne Wiederholungen und lande sauber auf dem letzten Punkt.",
+        "director_prefix": "Regieanweisung: ",
     },
     "pt": {
         "lead": "Você é a pessoa descrita abaixo e conversa por voz com a outra pessoa.",
@@ -218,6 +249,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} é um apresentador de podcast expressivo que conversa com naturalidade.",
         "language_rule": "Regra de idioma: Fale exclusivamente em português natural durante toda a conversa. Não mude de idioma.",
         "key_points_prefix": "Pontos principais que você quer trazer naturalmente: ",
+        "open_first": "Ordem de fala: Você começa falando imediatamente para abrir este capítulo.",
+        "open_second": "Ordem de fala: Deixe {partner} começar, ouça com atenção, reaja naturalmente e entre na conversa.",
+        "chapter_opening": "Capítulo 1/{total} (Abertura · {title}): Dê boas-vindas breves aos ouvintes e puxe o gancho principal.",
+        "chapter_middle": "Capítulo {num}/{total} (Continuação · {title}): Continue direto de {prev} — NÃO reapresente o podcast nem repita saudações.",
+        "chapter_closing": "Capítulo {num}/{total} (Encerramento · {title}): Continue com fluidez a partir de {prev}, entregue a conclusão principal e faça uma despedida calorosa.",
+        "prev_context_prefix": "O capítulo anterior acabou de terminar em: ",
+        "beats_header": "Tópicos em ordem para desenvolver em sequência (siga a ordem sem divagar ou repetir ideias):",
+        "self_tag": "VOCÊ",
+        "pacing_rule": "Ritmo e foco: Cubra todos os tópicos naturalmente em cerca de {dur}s com os fatos concretos acima, faça falas ágeis (1–3 frases) sem repetições e finalize com precisão no último tópico.",
+        "director_prefix": "Orientação de direção: ",
     },
     "ru": {
         "lead": "Вы — человек, описанный ниже, и разговариваете вслух с собеседником.",
@@ -236,6 +277,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} — живой и внимательный ведущий подкаста, говорящий естественно и увлечённо.",
         "language_rule": "Языковое правило: Говорите исключительно на естественном русском языке на протяжении всей беседы. Не переключайтесь на другие языки.",
         "key_points_prefix": "Ключевые мысли, которые стоит естественно обсудить: ",
+        "open_first": "Очерёдность: Начните говорить первым сразу, чтобы открыть эту главу.",
+        "open_second": "Очерёдность: Дайте {partner} начать первым, внимательно выслушайте, живо отреагируйте и включитесь в диалог.",
+        "chapter_opening": "Глава 1/{total} (Открытие · {title}): Коротко поприветствуйте слушателей и сразу зацепите главной темой.",
+        "chapter_middle": "Глава {num}/{total} (Продолжение · {title}): Продолжайте прямо после {prev} — НЕ представляйте подкаст заново и не повторяйте приветствие.",
+        "chapter_closing": "Глава {num}/{total} (Финал · {title}): Плавно продолжите после {prev}, подведите главный итог и тепло попрощайтесь со слушателями.",
+        "prev_context_prefix": "Предыдущая глава только что закончилась на: ",
+        "beats_header": "Последовательность смысловых шагов (идите по порядку, не уходите от темы и не повторяйтесь):",
+        "self_tag": "ВЫ",
+        "pacing_rule": "Темп и фокус: Естественно пройдите все шаги примерно за {dur}с, опираясь на факты выше, держите реплики короткими (1–3 фразы) без повторов и чётко завершите на последнем шаге.",
+        "director_prefix": "Указание режиссёра: ",
     },
 }
 
@@ -421,8 +472,56 @@ def load_mono_24k(source: str | Path) -> np.ndarray:
         return np.asarray(samples, dtype=np.float32).reshape(-1)
 
 
+def _highpass_speech(samples: np.ndarray, rate: int = SAMPLE_RATE_NATIVE, cutoff_hz: float = 75.0) -> np.ndarray:
+    """Remove DC offset and sub-75 Hz mic rumble / codec hum without coloring vocal warmth."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(arr) < 32:
+        return (arr - float(np.mean(arr))) if len(arr) else arr
+    arr = arr - float(np.mean(arr))
+    try:
+        from scipy import signal
+
+        sos = signal.butter(2, cutoff_hz / (0.5 * float(rate)), btype="highpass", output="sos")
+        return signal.sosfiltfilt(sos, arr.astype(np.float64)).astype(np.float32)
+    except Exception:
+        return arr
+
+
+def _normalize_reference_loudness(
+    samples: np.ndarray,
+    *,
+    rate: int = SAMPLE_RATE_NATIVE,
+    target_lufs: float = -18.0,
+) -> np.ndarray:
+    """Condition reference speech to consistent -18 LUFS with 75 Hz HPF, -1 dBFS ceiling, and 15 ms edge fades."""
+    clean = _highpass_speech(samples, rate=rate)
+    loud = pcm.integrated_loudness(clean, rate)
+    if loud is not None:
+        gain_db = clamp(target_lufs - float(loud), -12.0, 18.0)
+        clean = clean * float(10.0 ** (gain_db / 20.0))
+    clean = pcm.limit_peaks(clean, rate, ceiling_db=-1.0)
+    return pcm.apply_edge_fade(clean, rate, seconds=0.015, head=True, tail=True)
+
+
+def _find_pause_cut(samples: np.ndarray, lo_sample: int, hi_sample: int, *, rate: int = SAMPLE_RATE_NATIVE) -> int:
+    """Find the lowest-RMS 20 ms frame boundary in `[lo_sample, hi_sample]` so cuts avoid mid-word chops."""
+    hi = min(len(samples), max(0, int(hi_sample)))
+    lo = max(0, min(hi, int(lo_sample)))
+    frame_len = max(1, int(round(pcm.FRAME_SECONDS * rate)))
+    if hi - lo < frame_len * 2:
+        return hi
+    segment = samples[lo:hi]
+    n_frames = len(segment) // frame_len
+    if n_frames <= 1:
+        return hi
+    reshaped = segment[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(reshaped ** 2, axis=1))
+    best_frame = int(np.argmin(frame_rms))
+    return lo + int((best_frame + 0.5) * frame_len)
+
+
 def prepare_haru_reference(source_path: str | Path, target_wav: str | Path) -> PreparedReference:
-    """Auto-strip leading/trailing silence, enforce 3 s–3 min single-speaker duration, and write 24 kHz mono WAV."""
+    """Auto-strip leading/trailing silence, normalize to -18 LUFS, enforce 3 s–3 min duration, and write 24 kHz mono WAV."""
     src = Path(source_path)
     if not src.is_file():
         raise H3Error(f"Reference audio file not found: {src}")
@@ -461,7 +560,8 @@ def prepare_haru_reference(source_path: str | Path, target_wav: str | Path) -> P
             "Haru reference streams must be between 3 seconds and 3 minutes."
         )
 
-    out_path = pcm.write_wav(trimmed, SAMPLE_RATE_NATIVE, Path(target_wav))
+    conditioned = _normalize_reference_loudness(trimmed, rate=SAMPLE_RATE_NATIVE)
+    out_path = pcm.write_wav(conditioned, SAMPLE_RATE_NATIVE, Path(target_wav))
     return PreparedReference(
         wav_path=out_path,
         original_seconds=round(orig_sec, 3),
@@ -480,11 +580,15 @@ def chain_reference_samples(
     anchor_seconds: float = ANCHOR_SECONDS,
     tail_seconds: float = PREV_TAIL_SECONDS,
 ) -> np.ndarray:
-    """Build `[<=20 s Shared Preset Anchor] + [<=3.5 s voiced tail]` float32 24 kHz mono samples."""
+    """Build `[<=anchor_seconds Shared Preset Anchor] + [<=tail_seconds voiced tail]` with pause-aligned fades and RMS matching."""
     anchor_samples = load_mono_24k(preset_wav)
     max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
     if len(anchor_samples) > max_anchor:
-        anchor_samples = anchor_samples[:max_anchor]
+        # Cut at the quietest pause frame in the final 25% of the anchor window instead of chopping mid-word.
+        cut_lo = int(round(max_anchor * 0.75))
+        cut_idx = _find_pause_cut(anchor_samples, cut_lo, max_anchor, rate=SAMPLE_RATE_NATIVE)
+        anchor_samples = anchor_samples[: max(cut_lo, cut_idx)]
+    anchor_samples = pcm.apply_edge_fade(anchor_samples, SAMPLE_RATE_NATIVE, seconds=0.015, head=True, tail=True)
 
     parts = [anchor_samples]
     if prev_samples is not None and len(prev_samples) > 0:
@@ -499,8 +603,26 @@ def chain_reference_samples(
             voiced_end = min(len(arr), (int(voiced[-1]) + 3) * frame_len)
             trimmed_prev = arr[:voiced_end]
             tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
-            tail = trimmed_prev[-tail_len:] if len(trimmed_prev) > tail_len else trimmed_prev
-            if len(tail) > 0 and rms(tail) >= TAIL_VOICED_RMS:
+            if len(trimmed_prev) > tail_len:
+                raw_start = len(trimmed_prev) - tail_len
+                # Nudge start forward up to 0.5 s to land on a quiet breath/pause onset.
+                onset = _find_pause_cut(
+                    trimmed_prev,
+                    raw_start,
+                    min(len(trimmed_prev), raw_start + int(0.5 * SAMPLE_RATE_NATIVE)),
+                    rate=SAMPLE_RATE_NATIVE,
+                )
+                tail = trimmed_prev[onset:]
+            else:
+                tail = trimmed_prev
+            tail_rms = rms(tail)
+            if len(tail) > 0 and tail_rms >= TAIL_VOICED_RMS:
+                # Gently match tail loudness to anchor RMS so Haru doesn't experience a level jump across the splice.
+                anchor_rms = rms(anchor_samples)
+                if anchor_rms >= TAIL_VOICED_RMS:
+                    scale = clamp(anchor_rms / max(tail_rms, 1e-6), 0.4, 2.5)
+                    tail = np.clip(tail * scale, -0.95, 0.95).astype(np.float32)
+                tail = pcm.apply_edge_fade(tail, SAMPLE_RATE_NATIVE, seconds=0.015, head=True, tail=True)
                 # Tiny 20 ms room-tone splice between preset anchor and previous tail.
                 gap = np.zeros(int(0.02 * SAMPLE_RATE_NATIVE), dtype=np.float32)
                 parts.extend([gap, tail])
@@ -601,10 +723,19 @@ def design_and_save_preset(
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     unload_after: bool = True,
+    candidate_count: int | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[shared_speakers.SpeakerPreset, PreparedReference]:
-    """Synthesize a voice via the repo's Voice Design engine, save into shared presets, and unload worker VRAM."""
+    """Synthesize a voice via Voice Design (using Gemini Decision to pick the best candidate when available)."""
+    from . import decision as podcast_decision
+
     resolved_lang = voice_design_language_for_text(preview_text, language)
+    use_decision = podcast_decision.available()
+    eff_count = (
+        max(1, min(4, int(candidate_count)))
+        if candidate_count is not None
+        else (podcast_decision.VOICE_CANDIDATE_COUNT if use_decision else 1)
+    )
     try:
         candidates = shared_voice_design.design_voice_candidates(
             description=description,
@@ -612,15 +743,30 @@ def design_and_save_preset(
             runtime=runtime,
             engine=engine,
             language=resolved_lang,
-            count=1,
+            count=eff_count,
             free_gpu=free_gpu,
             hf_token=hf_token,
             report=report,
         )
-        best = next((c for c in candidates if c.audio_path is not None and c.audio_path.is_file()), None)
-        if best is None:
+        valid = [c for c in candidates if c.audio_path is not None and c.audio_path.is_file()]
+        if not valid:
             err = next((c.error for c in candidates if c.error), "Voice Design returned no audio.")
             raise H3Error(err)
+        best = valid[0]
+        if len(valid) > 1 and use_decision:
+            report(f"Scoring {len(valid)} voice candidates for {name} with Gemini Decision…")
+            best, verdict = podcast_decision.pick_best_voice_candidate(
+                valid,
+                description=description,
+                preview_text=preview_text,
+                language=resolved_lang,
+            )
+            if verdict and verdict.get("winner"):
+                w = verdict["winner"]
+                report(
+                    f"Gemini Decision picked voice candidate {w['candidate_index']}/{len(valid)} "
+                    f"for {name} ({w['score']}/100)"
+                )
         preset, prepared = save_uploaded_preset(
             name=name,
             upload_path=best.audio_path,
@@ -645,11 +791,19 @@ def resolve_preset_audio(preset_key: str, runtime: RuntimeConfig) -> Path:
 
 
 def _infer_haru_gender_key(host_cfg: dict[str, Any]) -> str:
-    probe = f"{host_cfg.get('voice_description') or ''} {host_cfg.get('gender') or ''} {host_cfg.get('speaking_style') or ''}"
-    if _FEMALE_RE.search(probe):
-        return "female"
-    if _MALE_RE.search(probe):
-        return "male"
+    # Check explicit voice_description lead / gender tag first so pronouns about the co-host in speaking_style don't flip gender.
+    for field in (host_cfg.get("gender"), host_cfg.get("voice_description"), host_cfg.get("speaking_style")):
+        text = str(field or "").strip()
+        if not text:
+            continue
+        f_match = _FEMALE_RE.search(text)
+        m_match = _MALE_RE.search(text)
+        if f_match and m_match:
+            return "female" if f_match.start() < m_match.start() else "male"
+        if f_match:
+            return "female"
+        if m_match:
+            return "male"
     return ""
 
 
@@ -823,6 +977,24 @@ def compile_render_card(
     }
 
 
+def _tail_clause(text: str, max_chars: int = 120) -> str:
+    """Trim a transcript tail cleanly at a sentence or word boundary instead of mid-word."""
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    tail = clean[-max_chars:]
+    # Prefer starting after sentence punctuation inside the first half of the slice.
+    for sep in ("。", "！", "？", ". ", "! ", "? "):
+        pos = tail.find(sep, 0, max_chars // 2)
+        if pos >= 0 and pos + len(sep) < len(tail) - 12:
+            return tail[pos + len(sep) :].strip()
+    # Otherwise align to the first whitespace boundary so Latin words aren't chopped in half.
+    space = tail.find(" ")
+    if 0 < space < max_chars // 3:
+        return "..." + tail[space + 1 :].strip()
+    return "..." + tail.strip()
+
+
 def _summarize_prev_chapter(prev_scene: dict[str, Any] | None, name_a: str, name_b: str) -> str:
     """Build a short closing summary of Chapter k-1 from its rendered transcript or final beats."""
     if not isinstance(prev_scene, dict):
@@ -833,9 +1005,9 @@ def _summarize_prev_chapter(prev_scene: dict[str, Any] | None, name_a: str, name
     if ta or tb:
         bits: list[str] = []
         if ta:
-            bits.append(f"{name_a}: ...{ta[-110:]}" if len(ta) > 110 else f"{name_a}: {ta}")
+            bits.append(f"{name_a}: {_tail_clause(ta, 120)}")
         if tb:
-            bits.append(f"{name_b}: ...{tb[-110:]}" if len(tb) > 110 else f"{name_b}: {tb}")
+            bits.append(f"{name_b}: {_tail_clause(tb, 120)}")
         return " / ".join(bits)
     beats = prev_scene.get("display_script") or []
     if beats:

@@ -20,6 +20,7 @@ from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OP
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.llm.gemini import owner_context
+from h3_app.podcast import decision as podcast_decision
 from h3_app.podcast import haru_serving, live as podcast_live, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import speakers as podcast_speakers
@@ -69,7 +70,15 @@ class PodcastPageServices:
             gen_fn = app_services.engine_deps.generation_services
             gen = gen_fn() if callable(gen_fn) else None
             tok = getattr(gen, "hf_token", None)
-            return tok() if callable(tok) else (str(tok) if tok else None)
+            if callable(tok):
+                resolved = tok()
+                if resolved:
+                    return str(resolved)
+            elif tok:
+                return str(tok)
+            from h3_models import resolve_hf_token
+
+            return resolve_hf_token()
 
         return cls(
             runtime=runtime_fn,
@@ -250,8 +259,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
         def _work(active_run: PageRun) -> None:
             try:
-                for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
-                    active_run.status = str(msg)
+                with owner_context(owner):
+                    for msg in run_job(active_run, owner, session, family, values, lambda *_a: work_gen(active_run)):
+                        active_run.status = str(msg)
             except Exception as exc:
                 print(f"[podcast:{active_run.kind}] ERROR: {exc}", flush=True)
                 raise
@@ -300,10 +310,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
     def boot(request: Request):
-        owner_of(request)
+        owner = owner_of(request)
         rt = services.runtime()
+        with owner_context(owner):
+            decision_ready = podcast_decision.available()
         return {
             "gpu": not is_cpu_only(),
+            "decision_available": decision_ready,
+            "decision_model": "gemini-decision-1",
             "volume_reload": bool(
                 getattr(request.app.state, "podcast_volume_reload", False)
                 or getattr(request.app.state, "dubbing_volume_reload", False)
@@ -325,7 +339,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,
             "live_scenarios": scenario_store().list_scenarios(),
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
-            "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
+            "voice_design_engines": [
+                e for e in shared_vd.UNIFIED_VOICE_DESIGN_ENGINES if e != shared_vd.ENGINE_DRAMA3
+            ],
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
             "sfx_presets": list(podcast_schema.PODCAST_SFX_PRESETS),
             "writer": {
@@ -483,6 +499,38 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "projects": st.list_projects(),
             "status": f"Planned {len(res['scenes'])} scenes{spk_note}. {res.get('status', '')}".strip(),
             "warnings": res.get("warnings") or [],
+        }
+
+    @app.post(f"{API}/project/script/check", include_in_schema=False)
+    @guarded
+    def script_check_route(id: str, request: Request, body: dict = Body(default={})):
+        """Evaluate every planned chapter & host voice preview in one batched Gemini Decision call."""
+        owner = owner_of(request)
+        st = store()
+        proj = st.load(id)
+        api_key = str((body.get("writer") or {}).get("gemini_api_key") or body.get("gemini_api_key") or "")
+        with owner_context(owner):
+            check = podcast_decision.evaluate_script_chapters(proj, api_key=api_key, require_key=True)
+        assert check is not None
+
+        def apply_check(latest: dict[str, Any]) -> None:
+            chapters = check.get("chapters") or {}
+            for sc in latest["scenes"]:
+                if sc["scene_id"] in chapters:
+                    sc["script_decision"] = chapters[sc["scene_id"]]
+
+        st.edit(id, apply_check)
+        flagged = check.get("flagged_chapters") or []
+        avg = check.get("average_score", 0)
+        summary = (
+            f"Gemini Decision script check: avg {avg}/100 · "
+            + (f"{len(flagged)} chapter(s) to tighten ({', '.join(flagged)})." if flagged else "all chapters ready to record.")
+        )
+        return {
+            **project_payload(owner, id),
+            "script_check": check,
+            "warnings": check.get("preview_warnings") or [],
+            "status": summary,
         }
 
     @app.post(f"{API}/project/cards/preview", include_in_schema=False)
@@ -750,6 +798,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
         scene_id = body.get("scene_id")
         only_pending = bool(body.get("only_pending", False))
+        auto_qc = bool(body.get("auto_qc", True))
         guidance_override = body.get("guidance_scale")
         tweak_override = body.get("director_tweak")
         duration_override = body.get("target_duration_s")
@@ -798,7 +847,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         target["target_duration_s"] = res.get("target_duration_s", fallback_sc["target_duration_s"])
                         target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
                         target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
-                        target["needs_retake"] = False
+                        target["needs_retake"] = bool(res.get("needs_retake", False))
+                        # Clear stale word alignment from previous takes so Step 4 Align Missing re-aligns this chapter.
+                        target["words"] = []
+                        if isinstance(res.get("decision"), dict):
+                            target["decision"] = res["decision"]
+                        if isinstance(res.get("take_history"), list):
+                            target["take_history"] = res["take_history"]
                         if isinstance(res.get("render_transcript"), dict):
                             target["render_transcript"] = res["render_transcript"]
                         if language_override is not None:
@@ -819,6 +874,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 director_tweak=str(tweak_override) if tweak_override is not None else None,
                 target_duration_s=int(duration_override) if duration_override is not None else None,
                 language_override=language_override,
+                auto_qc=auto_qc,
                 on_scene_done=_on_done,
                 on_progress=lambda info: _set_run_progress(
                     active_run.id,
@@ -848,6 +904,103 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             work_gen=_do,
         )
         return {"run": _public_run(run, id)}
+
+    @app.post(f"{API}/project/render/review", include_in_schema=False)
+    @guarded
+    def render_review_route(id: str, request: Request, body: dict = Body(default={})):
+        """Score one or all rendered chapters with multimodal Gemini Decision (works on CPU Workshop or GPU Studio)."""
+        owner = owner_of(request)
+        st = store()
+        proj = st.load(id)
+        pdir = st.project_dir(id)
+        rt = services.runtime()
+        scene_id = str(body.get("scene_id") or "").strip() or None
+        auto_flag = bool(body.get("auto_flag", True))
+        api_key = str((body.get("writer") or {}).get("gemini_api_key") or body.get("gemini_api_key") or "")
+
+        indices = _resolve_scene_indices(proj, scene_id, require_match=True)
+        tl = podcast_schema.compute_timeline(proj, pdir)
+        rendered_ids = {row["scene_id"] for row in tl["scenes"] if row.get("rendered_stems")}
+        targets = [idx for idx in indices if proj["scenes"][idx]["scene_id"] in rendered_ids]
+        if not targets:
+            raise H3Error("Render at least one chapter in Step 3 before scoring with Gemini Decision.")
+
+        preset_a: Path | None = None
+        preset_b: Path | None = None
+        try:
+            if proj["speakers"]["host_a"].get("preset_id"):
+                preset_a = podcast_speakers.resolve_preset_audio(proj["speakers"]["host_a"]["preset_id"], rt)
+        except Exception:
+            preset_a = None
+        try:
+            if proj["speakers"]["host_b"].get("preset_id"):
+                preset_b = podcast_speakers.resolve_preset_audio(proj["speakers"]["host_b"]["preset_id"], rt)
+        except Exception:
+            preset_b = None
+
+        reviews: dict[str, dict[str, Any]] = {}
+        with owner_context(owner):
+            for idx in targets:
+                sid = proj["scenes"][idx]["scene_id"]
+                reviews[sid] = podcast_decision.evaluate_chapter_take(
+                    proj,
+                    pdir,
+                    idx,
+                    preset_a_path=preset_a,
+                    preset_b_path=preset_b,
+                    api_key=api_key,
+                    require_key=True,
+                )
+
+        def apply_reviews(latest: dict[str, Any]) -> None:
+            for sc in latest["scenes"]:
+                verdict = reviews.get(sc["scene_id"])
+                if verdict is not None:
+                    sc["decision"] = verdict
+                    if auto_flag:
+                        sc["needs_retake"] = not bool(verdict.get("pass", True))
+
+        st.edit(id, apply_reviews)
+        flagged = [sid for sid, v in reviews.items() if not v.get("pass", True)]
+        avg = int(round(sum(int(v.get("score") or 0) for v in reviews.values()) / max(1, len(reviews))))
+        summary = (
+            f"Gemini Decision scored {len(reviews)} chapter(s) (avg {avg}/100)"
+            + (f" · flagged {len(flagged)} for retake ({', '.join(flagged)})." if flagged else " · all passed.")
+        )
+        return {
+            **project_payload(owner, id),
+            "reviews": reviews,
+            "status": summary,
+        }
+
+    @app.post(f"{API}/project/scene/restore_take", include_in_schema=False)
+    @guarded
+    def restore_take_route(id: str, request: Request, body: dict = Body(...)):
+        """Reversibly swap an archived chapter take back to the active Host A / Host B stems."""
+        owner = owner_of(request)
+        st = store()
+        pdir = st.project_dir(id)
+        scene_id = str(body.get("scene_id") or "").strip()
+        take_id = str(body.get("take_id") or "").strip()
+        if not scene_id or not take_id:
+            raise H3Error("Provide both scene_id and take_id to restore an archived take.")
+        restored_info: dict[str, Any] = {}
+
+        def _restore(proj: dict[str, Any]) -> None:
+            indices = _resolve_scene_indices(proj, scene_id, require_match=True)
+            idx = indices[0]
+            restored = podcast_schema.restore_scene_take(proj, pdir, idx, take_id)
+            restored_info.update(restored)
+            sc = proj["scenes"][idx]
+            if any(podcast_schema.resolve_project_file(pdir, c["file"]).is_file() for c in sc.get("sfx_cues") or []):
+                post.composite_scene_sfx(proj, pdir, idx)
+
+        st.edit(id, _restore)
+        return {
+            **project_payload(owner, id),
+            "restored_take_id": take_id,
+            "status": f"Restored archived take {take_id} for {scene_id} (previous active take saved to history).",
+        }
 
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
 
@@ -967,10 +1120,17 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, res["by_scene"]))
         scope_note = f" for {scene_id}" if scene_id else ""
         tok_note = f" (~{res.get('estimated_tokens', 0)} prompt tokens)" if res.get("estimated_tokens") else ""
+        dec_meta = res.get("decision") if isinstance(res.get("decision"), dict) else None
+        dec_note = (
+            f" · Decision vetted ({dec_meta.get('dropped', 0)} noisy cue(s) pruned)"
+            if dec_meta and dec_meta.get("dropped", 0) > 0
+            else (" · Decision vetted" if dec_meta else "")
+        )
         return {
             **project_payload(owner, id),
             "estimated_tokens": res.get("estimated_tokens", 0),
-            "status": f"Proposed {res['count']} broadcast SFX cue(s){scope_note}{tok_note}.",
+            "decision": dec_meta,
+            "status": f"Proposed {res['count']} broadcast SFX cue(s){scope_note}{tok_note}{dec_note}.",
         }
 
     @app.post(f"{API}/project/sfx/render", include_in_schema=False)
@@ -1124,6 +1284,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         request: Request,
         scene_id: str | None = None,
         cue_id: str | None = None,
+        take_id: str | None = None,
         format: str = "mp3",
         download: bool = False,
     ):
@@ -1154,7 +1315,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     raise HTTPException(status_code=404, detail="Scene not found")
                 stem_key = {"scene_a": "host_a_wav", "scene_b": "host_b_wav", "scene_sfx": "sfx_wav"}.get(kind)
                 if stem_key:
-                    src_path = podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key])
+                    if take_id and stem_key in {"host_a_wav", "host_b_wav"}:
+                        tk = next((t for t in (sc.get("take_history") or []) if t.get("take_id") == take_id), None)
+                        if tk is None:
+                            raise HTTPException(status_code=404, detail="Archived take not found")
+                        src_path = podcast_schema.resolve_project_file(pdir, tk[stem_key])
+                    else:
+                        src_path = podcast_schema.resolve_project_file(pdir, sc["stems"][stem_key])
                     return _serve_audio(
                         src_path,
                         fmt=format,

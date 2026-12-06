@@ -749,8 +749,28 @@
       saveScriptBtn.disabled = isBusy("save_script") || jobBusy;
       saveScriptBtn.classList.toggle("is-dirty", state.dirty);
     }
+    const checkScriptBtn = $("btn-check-script");
+    if (checkScriptBtn) {
+      checkScriptBtn.disabled = isBusy("script_check") || jobBusy || !scenes.length;
+    }
 
     if (!sc) return;
+
+    const scriptDecBar = $("script-decision-bar");
+    if (scriptDecBar) {
+      const sd = sc.script_decision;
+      if (sd && sd.status === "done") {
+        const cls = sd.pass ? "chip chip-ok mono" : "chip chip-warn mono";
+        const issueTxt = (sd.issues || []).length ? ` · ${sd.issues.join("; ")}` : " · Ready for Haru";
+        scriptDecBar.replaceChildren(
+          h("span", { class: cls, text: `${sd.score}/100 · ${sd.label || "Checked"}` }),
+          h("span", { class: "small muted", text: issueTxt }),
+        );
+        scriptDecBar.hidden = false;
+      } else {
+        scriptDecBar.hidden = true;
+      }
+    }
 
     const nameA = state.project.speakers.host_a.name;
     const nameB = state.project.speakers.host_b.name;
@@ -1136,6 +1156,14 @@
         : sc.needs_retake
           ? "chip chip-warn"
           : (row.rendered_stems ? "chip chip-ok" : "");
+      const dec = sc.decision && sc.decision.status === "done" ? sc.decision : null;
+      const scoreBadge = dec
+        ? h("span", {
+          class: `chip mono ${dec.pass ? "chip-ok" : "chip-warn"}`,
+          text: `${dec.score}`,
+          title: `Gemini Decision: ${dec.score}/100 (${dec.label || ""})`,
+        })
+        : null;
       return h("button", {
         type: "button",
         class: `strip-tile ${isRendering ? "is-rendering" : ""}`,
@@ -1149,7 +1177,7 @@
         h("strong", { text: sc.title }),
         h("div", { class: "row-between small muted" },
           h("span", { class: "mono", text: `${row.frames || 0}f · ${((row.duration_ms || 0) / 1000).toFixed(2)}s` }),
-          h("span", { class: badgeCls, text: statusText }),
+          h("span", { class: "row-gap-sm" }, scoreBadge, h("span", { class: badgeCls, text: statusText })),
         ),
       );
     }));
@@ -1198,6 +1226,113 @@
       $("stem-b-status").textContent = "Not rendered yet";
       $("audio-scene-a").removeAttribute("src");
       $("audio-scene-b").removeAttribute("src");
+    }
+
+    const reviewAllBtn = $("btn-review-all-chapters");
+    const hasAnyRendered = tl.scenes.some((r) => r.rendered_stems);
+    if (reviewAllBtn) {
+      reviewAllBtn.disabled = !hasAnyRendered || isBusy("render_review") || jobBusy;
+    }
+
+    // Gemini Decision multimodal take QC card
+    const decCard = $("render-decision-card");
+    if (decCard) {
+      const dec = sc.decision && sc.decision.status === "done" ? sc.decision : null;
+      const reviewOneBtn = $("btn-review-one-chapter");
+      if (reviewOneBtn) reviewOneBtn.disabled = !row.rendered_stems || isBusy("render_review") || jobBusy;
+      if (row.rendered_stems || dec) {
+        decCard.hidden = false;
+        const scoreChip = $("decision-score-chip");
+        const modelMeta = $("decision-model-meta");
+        const metricsRow = $("decision-metrics-row");
+        const flagsRow = $("decision-flags-row");
+        const hintEl = $("decision-hint-text");
+        const applyHintBtn = $("btn-apply-decision-hint");
+        if (dec) {
+          scoreChip.className = `chip mono ${dec.pass ? "chip-ok" : (dec.score < 55 ? "chip-danger" : "chip-warn")}`;
+          scoreChip.textContent = `${dec.score}/100 · ${dec.label || "Scored"}`;
+          const retryNote = dec.attempts > 1
+            ? ` · auto-retried (${dec.kept_attempt === 2 ? `take 2 kept over ${dec.previous_score}` : `take 1 kept over ${dec.retry_score}`})`
+            : "";
+          modelMeta.textContent = `${dec.model || "gemini-decision-1"}${retryNote}`;
+          const scores = dec.scores || {};
+          const metricDefs = [
+            ["Beats", scores.beats],
+            ["Flow", scores.flow],
+            ["Voice", scores.voice],
+            ["Ending", scores.ending],
+          ].filter(([, v]) => v !== undefined && v !== null);
+          metricsRow.replaceChildren(...metricDefs.map(([lbl, val]) =>
+            h("span", { class: "chip-outline mono", text: `${lbl} ${val}` }),
+          ));
+          const flags = dec.flags || [];
+          if (flags.length) {
+            flagsRow.replaceChildren(...flags.map((f) => h("span", { class: "chip chip-warn", text: f })));
+            flagsRow.hidden = false;
+          } else {
+            flagsRow.hidden = true;
+          }
+          if (dec.retake_hint) {
+            hintEl.textContent = `Suggested retake tweak: ${dec.retake_hint}`;
+            hintEl.hidden = false;
+            if (applyHintBtn) applyHintBtn.hidden = false;
+          } else {
+            hintEl.hidden = true;
+            if (applyHintBtn) applyHintBtn.hidden = true;
+          }
+        } else {
+          scoreChip.className = "chip mono";
+          scoreChip.textContent = "Not scored";
+          modelMeta.textContent = "Click Score Chapter to evaluate audio with Gemini Decision";
+          metricsRow.replaceChildren();
+          flagsRow.hidden = true;
+          hintEl.hidden = true;
+          if (applyHintBtn) applyHintBtn.hidden = true;
+        }
+      } else {
+        decCard.hidden = true;
+      }
+    }
+
+    // Previous Takes (A/B Rollback)
+    const histBox = $("render-take-history-box");
+    const histList = $("render-take-history");
+    const histCount = $("render-take-history-count");
+    if (histBox && histList) {
+      const takes = sc.take_history || [];
+      if (takes.length) {
+        histBox.hidden = false;
+        if (histCount) histCount.textContent = `${takes.length} saved`;
+        histList.replaceChildren(...takes.map((tk) => {
+          const dec = tk.decision && tk.decision.status === "done" ? tk.decision : null;
+          const scoreEl = dec
+            ? h("span", { class: `chip mono ${dec.pass ? "chip-ok" : "chip-warn"}`, text: `${dec.score}` })
+            : null;
+          return h("div", { class: "row-between wrap-gap decision-bar" },
+            h("span", { class: "row-gap-sm small mono" },
+              scoreEl,
+              h("span", { text: `${tk.take_id} · ${(tk.duration_s || 0).toFixed(1)}s` }),
+            ),
+            h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "Restore",
+              disabled: jobBusy,
+              onclick: guard(async () => {
+                const res = await api.post(projectUrl("/project/scene/restore_take"), {
+                  scene_id: sc.scene_id,
+                  take_id: tk.take_id,
+                });
+                applyPayload(res);
+                toast(res.status || `Restored take ${tk.take_id}.`);
+              }),
+            }),
+          );
+        }));
+      } else {
+        histBox.hidden = true;
+        histList.replaceChildren();
+      }
     }
 
     // Guided beats vs Actual spoken transcript check
@@ -2150,11 +2285,55 @@
     toast(`Saved retake direction for ${sc.scene_id}${sc.needs_retake ? " (flagged for Studio)" : ""}.`);
   }));
 
+  $("btn-check-script")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    await flushDirty();
+    await runBusy("script_check", async () => {
+      const res = await api.post(projectUrl("/project/script/check"), { writer: writerPayload() });
+      applyPayload(res);
+      toast(res.status || "Script readiness checked with Gemini Decision.");
+      if ((res.warnings || []).length) toast(res.warnings[0], true);
+    });
+  }));
+
+  $("btn-review-all-chapters")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    await runBusy("render_review", async () => {
+      const res = await api.post(projectUrl("/project/render/review"), { writer: writerPayload() });
+      applyPayload(res);
+      toast(res.status || "Chapters scored with Gemini Decision.");
+    });
+  }));
+
+  $("btn-review-one-chapter")?.addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    await runBusy("render_review", async () => {
+      const res = await api.post(projectUrl("/project/render/review"), {
+        scene_id: sc.scene_id,
+        writer: writerPayload(),
+      });
+      applyPayload(res);
+      toast(res.status || `Scored ${sc.scene_id} with Gemini Decision.`);
+    });
+  }));
+
+  $("btn-apply-decision-hint")?.addEventListener("click", () => {
+    const sc = activeScene();
+    const hint = sc?.decision?.retake_hint;
+    if (!sc || !hint) return;
+    $("retry-tweak").value = hint;
+    sc.director_tweak = hint;
+    markDirty();
+    toast("Applied Gemini Decision retake tweak to director notes.");
+  });
+
   $("btn-render-pending")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
     await flushDirty();
     const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
-    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, only_pending: true });
+    const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
+    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, only_pending: true, auto_qc: autoQc });
     state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Started rendering pending & flagged chapters.");
@@ -2164,7 +2343,8 @@
     if (!state.project) return;
     await flushDirty();
     const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
-    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par });
+    const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
+    const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, auto_qc: autoQc });
     state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast(par > 1 ? `Started ${par}× parallel vLLM-Omni batch render (${par * 2} duplex sessions).` : "Started sequential batch dual-stem Haru render.");
@@ -2174,12 +2354,14 @@
     const sc = activeScene();
     if (!state.project || !sc) return;
     await flushDirty();
+    const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
     const res = await api.post(projectUrl("/project/render"), {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
       target_duration_s: Math.max(20, Math.min(300, Math.round(Number($("retry-duration-s").value || sc.target_duration_s || 60)))),
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
+      auto_qc: autoQc,
     });
     state.activeRun = res.run;
     startPollingRun(res.run.id);

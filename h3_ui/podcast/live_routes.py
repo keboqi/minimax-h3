@@ -439,7 +439,8 @@ def install_live_routes(
             def _run_worker() -> None:
                 try:
                     assert runner is not None
-                    runner.run(pace_realtime=pace_rt, max_ticks=max_ticks)
+                    with owner_context(owner):
+                        runner.run(pace_realtime=pace_rt, max_ticks=max_ticks)
                 except Exception as exc:
                     print(f"[podcast:live] ERROR: {exc}", flush=True)
                     _push({"type": "error", "error": str(exc)})
@@ -467,6 +468,8 @@ def install_live_routes(
                     mtype = str(msg.get("type") or "")
                     if mtype == "pivot":
                         runner.request_pivot(msg, immediate=bool(msg.get("immediate", False)))
+                    elif mtype == "nudge":
+                        runner.request_fresh_angle(str(msg.get("nudge") or ""))
                     elif mtype == "mix":
                         runner.update_mix(
                             vol_a=msg.get("vol_a"),

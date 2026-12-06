@@ -307,6 +307,7 @@
                   <span class="small muted">Lang</span>
                   <select id="project-language" aria-label="Project language"></select>
                 </label>
+                <button type="button" class="btn btn-small" id="btn-check-script" title="Check all chapters with Gemini Decision (gemini-decision-1)">Check Script</button>
                 <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">JSON</button>
                 <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save Changes</button>
               </div>
@@ -344,6 +345,7 @@
                   <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
                 </div>
               </div>
+              <div id="script-decision-bar" class="decision-bar" hidden></div>
 
               <div class="dual-grid" id="script-dual-grid">
                 <!-- Layer 1: Talking Points Outline -->
@@ -628,6 +630,11 @@
                   <option value="3">3× Parallel (6 vLLM sessions)</option>
                   <option value="4">4× Parallel (8 vLLM sessions)</option>
                 </select>
+                <label class="inline-field small" title="Run local + Gemini Decision QC after each chapter and auto-retry once if a take fails">
+                  <input type="checkbox" id="render-auto-qc" checked>
+                  <span>Auto-QC &amp; Retry</span>
+                </label>
+                <button type="button" class="btn btn-small" id="btn-review-all-chapters" title="Score rendered chapters with Gemini Decision (gemini-decision-1)">Score Chapters</button>
                 <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Align</button>
                 <button type="button" class="btn btn-small" id="btn-render-pending">Render Pending</button>
                 <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Chapters</button>
@@ -683,6 +690,24 @@
                   </div>
                 </div>
 
+                <!-- Gemini Decision Multimodal Take QC Card -->
+                <div class="decision-card" id="render-decision-card" hidden>
+                  <div class="row-between wrap-gap">
+                    <span class="row-gap-sm wrap-gap">
+                      <span class="eyebrow">Gemini Decision QC</span>
+                      <span class="chip mono" id="decision-score-chip">—</span>
+                      <span class="small muted mono" id="decision-model-meta"></span>
+                    </span>
+                    <div class="row-gap-sm">
+                      <button type="button" class="btn btn-xs" id="btn-apply-decision-hint" hidden>Apply Retake Hint</button>
+                      <button type="button" class="btn btn-xs" id="btn-review-one-chapter">Score Chapter</button>
+                    </div>
+                  </div>
+                  <div id="decision-metrics-row" class="row-gap wrap-gap"></div>
+                  <div id="decision-flags-row" class="row-gap wrap-gap" hidden></div>
+                  <div id="decision-hint-text" class="small muted" hidden></div>
+                </div>
+
                 <!-- Guided Beats vs Actual Spoken Transcript Check -->
                 <div class="compare-grid" id="render-beats-compare">
                   <div class="compare-box">
@@ -728,6 +753,13 @@
                 <div class="row-gap wrap-gap">
                   <button type="button" class="btn" id="btn-save-retake">Save Retake Notes</button>
                   <button type="button" class="btn btn-primary flex-1-min" id="btn-render-one">Regenerate Selected Chapter</button>
+                </div>
+                <div id="render-take-history-box" class="stack-xs" hidden>
+                  <div class="row-between">
+                    <span class="eyebrow">Previous Takes (A/B Rollback)</span>
+                    <span class="small muted mono" id="render-take-history-count"></span>
+                  </div>
+                  <div id="render-take-history" class="stack-xs"></div>
                 </div>
                 <div class="info-callout small">
                   <strong>Ripple-Safe Offsets:</strong> Regenerating Chapter <em>k</em> automatically ripple-shifts downstream offsets in <span class="mono">podcast_project.json</span> without re-rendering Chapter <em>k+1</em>.
@@ -1052,6 +1084,7 @@
               </div>
               <div class="row-gap wrap-gap">
                 <button type="button" class="btn btn-stage-primary" id="btn-live-start">Go Live</button>
+                <button type="button" class="btn btn-stage-ghost" id="btn-live-nudge" disabled title="Steer hosts onto a fresh angle / hand over the mic without restarting">Fresh Angle</button>
                 <button type="button" class="btn btn-stage-danger" id="btn-live-stop" disabled>Stop</button>
                 <button type="button" class="btn btn-stage-ghost" id="btn-live-save" disabled>Save Take as Chapter</button>
               </div>

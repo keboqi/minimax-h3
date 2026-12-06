@@ -254,22 +254,47 @@ window.H3PodcastLive = (() => {
       }
     }
 
+    function keepLiveEdge(el, sb) {
+      if (!el || !sb || !sb.buffered || sb.buffered.length === 0) return;
+      const lastIdx = sb.buffered.length - 1;
+      const liveEnd = sb.buffered.end(lastIdx);
+      const firstStart = sb.buffered.start(0);
+      // Jump past pruned/gap regions so Chrome MSE never freezes after a swap pause.
+      if (el.currentTime < firstStart) {
+        el.currentTime = firstStart + 0.02;
+        return;
+      }
+      for (let i = 0; i < sb.buffered.length - 1; i++) {
+        const rangeEnd = sb.buffered.end(i);
+        const nextStart = sb.buffered.start(i + 1);
+        if (el.currentTime >= rangeEnd - 0.05 && el.currentTime < nextStart) {
+          el.currentTime = nextStart + 0.02;
+          return;
+        }
+      }
+      // If background throttling caused > 8 s lag behind live, pull back near the live edge.
+      if (liveSim.startedPlayback && !el.paused && liveEnd - el.currentTime > 8.0) {
+        el.currentTime = Math.max(firstStart, liveEnd - 0.6);
+      }
+    }
+
     function pumpMp3Queue() {
       const sb = liveSim.sourceBuffer;
       const el = $("live-audio-player");
       if (!sb || !el || sb.updating) return;
       if (liveSim.mediaSource?.readyState !== "open") return;
 
-      // Keep MSE buffer bounded on long (up to 30-min) live sessions.
-      if (sb.buffered.length > 0 && el.currentTime > 30 && sb.buffered.start(0) < el.currentTime - 15) {
+      // Keep MSE buffer bounded on long live sessions without rewinding playback.
+      if (sb.buffered.length > 0 && el.currentTime > 35 && sb.buffered.start(0) < el.currentTime - 20) {
         try {
-          sb.remove(0, el.currentTime - 15);
+          sb.remove(0, el.currentTime - 20);
           return;
         } catch { /* ignore */ }
       }
 
       if (!liveSim.mp3Queue.length) {
-        if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
+        keepLiveEdge(el, sb);
+        if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(sb.buffered.length - 1) >= 0.12) {
           liveSim.startedPlayback = true;
           tryPlayLiveAudio();
         }
@@ -292,7 +317,7 @@ window.H3PodcastLive = (() => {
       } catch (err) {
         if (err && err.name === "QuotaExceededError" && sb.buffered.length > 0 && el.currentTime > 5) {
           liveSim.mp3Queue.unshift(merged);
-          try { sb.remove(0, Math.max(0, el.currentTime - 2)); } catch { /* ignore */ }
+          try { sb.remove(0, Math.max(0, el.currentTime - 4)); } catch { /* ignore */ }
         }
       }
     }
@@ -309,9 +334,11 @@ window.H3PodcastLive = (() => {
         if (liveSim.mediaSource !== ms) return;
         try {
           const sb = ms.addSourceBuffer("audio/mpeg");
+          try { sb.mode = "sequence"; } catch { /* ignore */ }
           liveSim.sourceBuffer = sb;
           sb.addEventListener("updateend", () => {
-            if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(0) >= 0.12) {
+            keepLiveEdge(el, sb);
+            if (!liveSim.startedPlayback && sb.buffered.length > 0 && sb.buffered.end(sb.buffered.length - 1) >= 0.12) {
               liveSim.startedPlayback = true;
               tryPlayLiveAudio();
             }
@@ -439,6 +466,8 @@ window.H3PodcastLive = (() => {
       startBtn.title = canLive ? "" : "Requires Studio (GPU) or a remote Haru Server URL. Scenarios and AI generator work here in Workshop.";
       $("btn-live-stop").disabled = !liveSim.active;
       $("btn-live-pivot").disabled = !liveSim.active;
+      const nudgeBtn = $("btn-live-nudge");
+      if (nudgeBtn) nudgeBtn.disabled = !liveSim.active;
       $("btn-live-save").disabled = !liveSim.takeId;
       const badge = $("live-badge");
       badge.textContent = liveSim.active ? "ON AIR · 7.5 Hz" : (canLive ? "Standby" : "Workshop · CPU");
@@ -630,9 +659,11 @@ window.H3PodcastLive = (() => {
               ? (st.project?.speakers?.host_a?.name || "Host A")
               : "";
           const action = msg.reason === "monologue"
-            ? `Handing mic to ${nextName || "partner"}`
-            : `Nudging ${nextName ? `${nextName} ` : ""}to a fresh angle`;
-          appendMarker(`✦ Auto anti-loop at ${fmtTime((msg.elapsed_s || 0) * 1000)} → ${action}`);
+            ? `Mic handoff to ${nextName || "partner"}`
+            : msg.reason === "manual_nudge"
+              ? `Manual fresh angle (${nextName || "next host"})`
+              : `Fresh-angle nudge (${nextName || "next host"})`;
+          appendMarker(`✦ Continuing at ${fmtTime((msg.elapsed_s || 0) * 1000)} → ${action}`);
         } else if (msg.type === "error") {
           showRunError(msg.error);
           toast(String(msg.error).split("\n")[0], true);
@@ -854,6 +885,15 @@ window.H3PodcastLive = (() => {
 
       $("btn-live-pivot").addEventListener("click", () => {
         sendLivePivot("Live pivot queued — hosts will transition on the next pause!", { warnIfIdle: true });
+      });
+
+      $("btn-live-nudge")?.addEventListener("click", () => {
+        if (!liveSim.active || !liveSim.ws || liveSim.ws.readyState !== WebSocket.OPEN) {
+          toast("Go Live first before nudging a fresh angle.", true);
+          return;
+        }
+        liveSim.ws.send(JSON.stringify({ type: "nudge" }));
+        toast("Fresh-angle nudge queued — hosts will pivot forward seamlessly.");
       });
 
       $("btn-live-save").addEventListener("click", guard(async () => {

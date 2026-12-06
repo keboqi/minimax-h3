@@ -48,6 +48,7 @@ from .schema import (
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
+    archive_current_scene_take,
     clamp,
     default_serving,
     resolve_project_file,
@@ -682,6 +683,7 @@ class ManagedHaruServer:
         with self._lock:
             if self.running() and not self.config.endpoint_url:
                 self.stop()
+                _invalidate_health_cache(self.config.base_url)
                 report("Stopped managed haru_vllm server and freed VRAM (weights stay cached on disk)")
                 return True
             if self.config.endpoint_url and self.config.sleep_mode != "off":
@@ -690,6 +692,7 @@ class ManagedHaruServer:
                         resp = requests.post(f"{self.config.base_url}{endpoint}", json={"level": 1}, timeout=15.0)
                         if resp.ok:
                             self.sleeping = True
+                            _invalidate_health_cache(self.config.base_url)
                             report("Remote Haru server offloaded to host RAM (sleep mode)")
                             return True
                     except requests.RequestException:
@@ -718,6 +721,7 @@ class ManagedHaruServer:
             proc = self.process
             self.process = None
             self.sleeping = False
+            _invalidate_health_cache(self.config.base_url)
             if proc is not None and proc.poll() is None:
                 try:
                     if os.name == "posix":
@@ -802,7 +806,18 @@ def active_server_log_tail(lines: int = 10) -> str:
         return "" if tail in {"(empty log)", "(no log)"} else tail
 
 
-def vram_lifecycle_status(project: dict[str, Any] | None = None) -> dict[str, Any]:
+_HEALTH_CACHE_TTL_S = 2.5
+_HEALTH_CACHE: dict[str, tuple[float, bool]] = {}
+
+
+def _invalidate_health_cache(base_url: str | None = None) -> None:
+    if base_url is None:
+        _HEALTH_CACHE.clear()
+    else:
+        _HEALTH_CACHE.pop(base_url.rstrip("/"), None)
+
+
+def vram_lifecycle_status(project: dict[str, Any] | None = None, *, fresh: bool = False) -> dict[str, Any]:
     """Summarize single-GPU VRAM availability and Haru / Audio Tools residency for the topbar VRAM pill."""
     mem = gpu_runtime.gpu_memory()
     cfg = HaruServerConfig.from_project(project or {})
@@ -811,13 +826,19 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None) -> dict[str, An
         managed_running = srv is not None and srv.running()
         sleeping = srv is not None and srv.sleeping
     endpoint_healthy = False
-    if srv is not None and not sleeping:
+    now = time.monotonic()
+    cached = None if fresh else _HEALTH_CACHE.get(cfg.base_url)
+    if cached is not None and (now - cached[0]) <= _HEALTH_CACHE_TTL_S and not sleeping:
+        endpoint_healthy = cached[1]
+    elif srv is not None and not sleeping:
         endpoint_healthy = srv.healthy(timeout=0.5)
+        _HEALTH_CACHE[cfg.base_url] = (now, endpoint_healthy)
     elif cfg.endpoint_url:
         try:
             endpoint_healthy = requests.get(f"{cfg.base_url}/health", timeout=0.4).ok
         except requests.RequestException:
             endpoint_healthy = False
+        _HEALTH_CACHE[cfg.base_url] = (now, endpoint_healthy)
 
     audio_loaded = sorted(audio_tools.loaded_models())
     free_gib = round(mem[0] / 1024.0, 1) if mem else None
@@ -891,17 +912,28 @@ def apply_boundary_pad_and_fade(
         else:
             break
 
+    # Apply a 30 ms cosine fade-out on the actual audio tail BEFORE appending trailing pad zeros
+    # so abrupt mid-speech endings never leave a hard click where audio meets zero padding.
+    a = a.copy()
+    b = b.copy()
+    fade_samples = min(len(a) // 4, max(1, int(round(fade_ms * sample_rate / 1000.0))))
+    ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_samples, dtype=np.float32)))
+    if trailing_pad == 0:
+        a[-fade_samples:] *= ramp_out
+        b[-fade_samples:] *= ramp_out
+    else:
+        voiced_end = max(fade_samples, (frames - trailing_pad) * FRAME_SAMPLES)
+        if voiced_end <= len(a):
+            a[voiced_end - fade_samples : voiced_end] *= ramp_out
+            b[voiced_end - fade_samples : voiced_end] *= ramp_out
+
     missing_pad = max(0, pad_frames - trailing_pad)
     if missing_pad > 0:
         extra = np.zeros(missing_pad * FRAME_SAMPLES, dtype=np.float32)
         a = np.concatenate([a, extra])
         b = np.concatenate([b, extra])
 
-    # Apply a 30 ms cosine fade-out before the final room-tone boundary (and gentle 10 ms fade-in).
-    fade_samples = min(len(a) // 4, max(1, int(round(fade_ms * sample_rate / 1000.0))))
-    ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_samples, dtype=np.float32)))
-    a = a.copy()
-    b = b.copy()
+    # Also taper the final boundary and apply a gentle 10 ms fade-in.
     a[-fade_samples:] *= ramp_out
     b[-fade_samples:] *= ramp_out
 
@@ -985,29 +1017,59 @@ def _ws_read_event(
     *,
     label: str,
     collect_transcript: bool = False,
+    poll_timeout_s: float = 1.5,
 ) -> tuple[dict[str, Any], str]:
-    """Read JSON events from a `haru_vllm` realtime socket until one of `target_types` arrives."""
+    """Read JSON events from a `haru_vllm` realtime socket until one of `target_types` arrives.
+
+    Uses a short per-recv poll timeout inside the socket's overall deadline so user Interrupt /
+    cancellation is honored within ~1.5 s instead of blocking up to 120 s on `ws.recv()`.
+    """
     transcript_parts: list[str] = []
-    for _ in range(128):
-        check_cancelled()
-        raw = ws.recv()
-        if not raw:
-            raise H3Error(f"Haru WebSocket closed unexpectedly ({label}).")
-        event = json.loads(raw)
-        etype = str(event.get("type") or "")
-        if etype == "error":
-            err = event.get("error")
-            msg = err.get("message") if isinstance(err, dict) else str(err or event)
-            raise H3Error(_format_realtime_error(label, msg))
-        if etype == "session.closed" and "session.closed" not in target_types:
-            raise H3Error(f"Haru session closed early ({label}): {event}")
-        if collect_transcript and etype in _TRANSCRIPT_EVENT_TYPES:
-            delta_txt = str(event.get("delta") or "")
-            if delta_txt:
-                transcript_parts.append(delta_txt)
-            continue
-        if etype in target_types:
-            return event, "".join(transcript_parts)
+    orig_timeout = ws.gettimeout() if hasattr(ws, "gettimeout") else None
+    total_budget = float(orig_timeout) if isinstance(orig_timeout, (int, float)) and orig_timeout > 0 else 120.0
+    deadline = time.monotonic() + total_budget
+    can_set_timeout = hasattr(ws, "settimeout")
+    try:
+        for _ in range(128):
+            raw = None
+            while True:
+                check_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
+                if can_set_timeout:
+                    try:
+                        ws.settimeout(min(poll_timeout_s, max(0.2, remaining)))
+                    except Exception:
+                        pass
+                try:
+                    raw = ws.recv()
+                    break
+                except (websocket.WebSocketTimeoutException, TimeoutError):
+                    continue
+            if not raw:
+                raise H3Error(f"Haru WebSocket closed unexpectedly ({label}).")
+            event = json.loads(raw)
+            etype = str(event.get("type") or "")
+            if etype == "error":
+                err = event.get("error")
+                msg = err.get("message") if isinstance(err, dict) else str(err or event)
+                raise H3Error(_format_realtime_error(label, msg))
+            if etype == "session.closed" and "session.closed" not in target_types:
+                raise H3Error(f"Haru session closed early ({label}): {event}")
+            if collect_transcript and etype in _TRANSCRIPT_EVENT_TYPES:
+                delta_txt = str(event.get("delta") or "")
+                if delta_txt:
+                    transcript_parts.append(delta_txt)
+                continue
+            if etype in target_types:
+                return event, "".join(transcript_parts)
+    finally:
+        if can_set_timeout and orig_timeout is not None:
+            try:
+                ws.settimeout(orig_timeout)
+            except Exception:
+                pass
     raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
 
 
@@ -1202,6 +1264,7 @@ def _run_crosswired_websocket_scene(
     target_duration_s: float = DEFAULT_SCENE_DURATION_S,
     max_frames: int | None = None,
     transcript_out: dict[str, str] | None = None,
+    meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1246,6 +1309,7 @@ def _run_crosswired_websocket_scene(
         b_spoke_frames = 1 if (tick0.text_b.strip() or rms(last_b) >= PAD_RMS_THRESHOLD) else 0
         mutual_pad_run = 0
 
+        stopped_naturally = False
         for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
@@ -1278,12 +1342,15 @@ def _run_crosswired_websocket_scene(
                 )
 
             if step.msg_a.get("done") and step.msg_b.get("done"):
+                stopped_naturally = True
                 break
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
             if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+                stopped_naturally = True
                 break
             # After reaching the target window, wrap cleanly on any brief natural pause.
             if tick >= target_frames and mutual_pad_run >= max(4, MUTUAL_PAD_FRAMES - 1):
+                stopped_naturally = True
                 break
 
         full_a = " ".join("".join(a_transcript).split()).strip()
@@ -1291,6 +1358,10 @@ def _run_crosswired_websocket_scene(
         if transcript_out is not None:
             transcript_out["host_a"] = full_a[:4000]
             transcript_out["host_b"] = full_b[:4000]
+        if meta_out is not None:
+            meta_out["hit_hard_cap"] = (not stopped_naturally) and (mutual_pad_run == 0)
+            meta_out["a_spoke_frames"] = a_spoke_frames
+            meta_out["b_spoke_frames"] = b_spoke_frames
         print(
             f"[podcast:haru] Streamed {len(frames_a)} frames ({len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) | "
             f"A({a_spoke_frames}f): {full_a[:120]!r} | B({b_spoke_frames}f): {full_b[:120]!r}",
@@ -1313,10 +1384,14 @@ def render_dual_stem_scene(
     language_override: str | None = None,
     chain_prev_scene: bool = True,
     ensure_server_ready: bool = True,
+    auto_qc: bool = True,
+    max_auto_retries: int = 1,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
+    from . import decision as podcast_decision
+
     scene = resolve_scene_index(project, scene_index)
     scenes = project["scenes"]
     sid = scene["scene_id"]
@@ -1361,35 +1436,100 @@ def render_dual_stem_scene(
     for w in lang_warnings:
         print(f"[podcast:haru] WARNING: {w}", flush=True)
 
-    card_a, card_b, script_lang = compile_scene_cards(
-        project,
-        scene_index,
-        director_tweak=eff_tweak,
-        target_duration_s=eff_duration_s,
-        language_override=language_override,
-    )
-
     prev_a_samples = load_mono_24k(prev_a) if prev_a is not None and prev_a.is_file() else None
     prev_b_samples = load_mono_24k(prev_b) if prev_b is not None and prev_b.is_file() else None
     ref_a_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
     ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
 
-    report(f"Rendering {sid} [{script_lang.upper()}] via {cfg.backend} · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
-    captured_tx: dict[str, str] = {"host_a": "", "host_b": ""}
-    raw_a, raw_b = _run_crosswired_websocket_scene(
-        cfg,
-        ref_a_b64=ref_a_b64,
-        ref_b_b64=ref_b_b64,
-        card_a=card_a,
-        card_b=card_b,
-        guidance_scale=eff_guidance,
-        target_duration_s=eff_duration_s,
-        transcript_out=captured_tx,
-        on_frame_progress=on_frame_progress,
-        report=report,
-    )
+    def _run_attempt(attempt_tweak: str, attempt_guidance: float, attempt_num: int) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
+        card_a, card_b, lang_code = compile_scene_cards(
+            project,
+            scene_index,
+            director_tweak=attempt_tweak,
+            target_duration_s=eff_duration_s,
+            language_override=language_override,
+        )
+        prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
+        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
+        tx_buf: dict[str, str] = {"host_a": "", "host_b": ""}
+        meta_buf: dict[str, Any] = {}
+        raw_a, raw_b = _run_crosswired_websocket_scene(
+            cfg,
+            ref_a_b64=ref_a_b64,
+            ref_b_b64=ref_b_b64,
+            card_a=card_a,
+            card_b=card_b,
+            guidance_scale=attempt_guidance,
+            target_duration_s=eff_duration_s,
+            transcript_out=tx_buf,
+            meta_out=meta_buf,
+            on_frame_progress=on_frame_progress,
+            report=report,
+        )
+        st_a, st_b = apply_boundary_pad_and_fade(raw_a, raw_b)
+        return st_a, st_b, tx_buf, meta_buf, lang_code
 
-    stem_a, stem_b = apply_boundary_pad_and_fade(raw_a, raw_b)
+    stem_a, stem_b, captured_tx, run_meta, script_lang = _run_attempt(eff_tweak, eff_guidance, 1)
+    best_guidance = eff_guidance
+    decision_verdict: dict[str, Any] | None = None
+    attempts_used = 1
+
+    if auto_qc:
+        qc_label = "Gemini Decision" if podcast_decision.available() else "local QC"
+        report(f"Scoring {sid} take 1 with {qc_label}…")
+        decision_verdict = podcast_decision.evaluate_chapter_take(
+            project,
+            project_dir,
+            scene_index,
+            stem_a=stem_a,
+            stem_b=stem_b,
+            transcript=captured_tx,
+            hit_hard_cap=bool(run_meta.get("hit_hard_cap")),
+            preset_a_path=preset_a_path,
+            preset_b_path=preset_b_path,
+        )
+        if decision_verdict.get("should_retry") and max(0, int(max_auto_retries)) > 0:
+            retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
+                decision_verdict,
+                base_guidance=eff_guidance,
+                base_tweak=eff_tweak,
+                lang=script_lang,
+            )
+            flags_summary = "; ".join(decision_verdict.get("flags") or []) or f"score {decision_verdict.get('score')}/100"
+            print(
+                f"[podcast:decision] {sid} take 1 failed QC ({flags_summary}) — auto-retrying once (cfg {retry_guidance:.2f})",
+                flush=True,
+            )
+            report(f"{sid} QC flagged ({flags_summary}) · auto-retrying take 2…")
+            attempts_used = 2
+            cand_a, cand_b, cand_tx, cand_meta, _ = _run_attempt(retry_tweak, retry_guidance, 2)
+            report(f"Scoring {sid} take 2 with {qc_label}…")
+            cand_verdict = podcast_decision.evaluate_chapter_take(
+                project,
+                project_dir,
+                scene_index,
+                stem_a=cand_a,
+                stem_b=cand_b,
+                transcript=cand_tx,
+                hit_hard_cap=bool(cand_meta.get("hit_hard_cap")),
+                preset_a_path=preset_a_path,
+                preset_b_path=preset_b_path,
+            )
+            # Keep whichever take scored higher so an auto-retry can never regress quality.
+            prev_score = int(decision_verdict.get("score") or 0)
+            new_score = int(cand_verdict.get("score") or 0)
+            if new_score >= prev_score:
+                stem_a, stem_b, captured_tx = cand_a, cand_b, cand_tx
+                best_guidance = retry_guidance
+                decision_verdict = {**cand_verdict, "attempts": attempts_used, "kept_attempt": 2, "previous_score": prev_score}
+            else:
+                decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1, "retry_score": new_score}
+        elif decision_verdict is not None:
+            decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1}
+
+    # Archive any previously rendered take for A/B rollback before overwriting active stems.
+    archive_current_scene_take(project_dir, scene)
+
     out_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
     out_b = resolve_project_file(project_dir, scene["stems"]["host_b_wav"])
     pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, out_a)
@@ -1397,9 +1537,13 @@ def render_dual_stem_scene(
 
     scene["duration_samples"] = int(len(stem_a))
     scene["target_duration_s"] = eff_duration_s
-    scene["guidance_scale"] = round(eff_guidance, 2)
+    scene["guidance_scale"] = round(best_guidance, 2)
     scene["director_tweak"] = eff_tweak
     scene["render_transcript"] = captured_tx
+    if decision_verdict is not None:
+        scene["decision"] = decision_verdict
+    needs_retake = bool(decision_verdict is not None and not decision_verdict.get("pass", True))
+    scene["needs_retake"] = needs_retake
     if language_override is not None:
         scene["language"] = language_override
 
@@ -1413,9 +1557,13 @@ def render_dual_stem_scene(
         "language": script_lang,
         "duration_samples": int(len(stem_a)),
         "target_duration_s": eff_duration_s,
-        "guidance_scale": round(eff_guidance, 2),
+        "guidance_scale": round(best_guidance, 2),
         "director_tweak": eff_tweak,
         "render_transcript": captured_tx,
+        "decision": decision_verdict,
+        "needs_retake": needs_retake,
+        "take_history": list(scene.get("take_history") or []),
+        "attempts": attempts_used,
         "frames": int(len(stem_a) // FRAME_SAMPLES),
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 3),
         "host_a_wav": str(out_a),
@@ -1436,6 +1584,7 @@ def render_dual_stem_scenes_batch(
     director_tweak: str | None = None,
     target_duration_s: int | None = None,
     language_override: str | None = None,
+    auto_qc: bool = True,
     on_scene_done: Callable[[int, dict[str, Any]], None] | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
@@ -1490,6 +1639,7 @@ def render_dual_stem_scenes_batch(
                 language_override=language_override,
                 chain_prev_scene=True,
                 ensure_server_ready=(step_num == 1),
+                auto_qc=auto_qc,
                 on_frame_progress=_seq_frame_prog,
                 report=report,
             )
@@ -1504,12 +1654,14 @@ def render_dual_stem_scenes_batch(
     server = shared_haru_server(runtime, cfg)
     server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
 
-    # Snapshot which predecessors already exist on disk before the parallel batch starts so concurrent
-    # workers never read a half-written neighbor stem.
-    preexisting_stems = {
+    # Track completed predecessors dynamically under lock: pre-existing chapters outside this batch
+    # PLUS any chapter in an earlier wave that finishes before its successor launches!
+    batch_set = set(scene_indices)
+    completed_stems: set[int] = {
         idx
         for idx, sc in enumerate(project.get("scenes") or [])
-        if resolve_project_file(project_dir, sc["stems"]["host_a_wav"]).is_file()
+        if idx not in batch_set
+        and resolve_project_file(project_dir, sc["stems"]["host_a_wav"]).is_file()
         and resolve_project_file(project_dir, sc["stems"]["host_b_wav"]).is_file()
     }
 
@@ -1531,6 +1683,7 @@ def render_dual_stem_scenes_batch(
     def _worker(idx: int) -> tuple[int, dict[str, Any]]:
         sid = project["scenes"][idx]["scene_id"]
         with progress_lock:
+            can_chain_prev = (idx - 1) in completed_stems
             active_status[sid] = "starting…"
             active_fracs[sid] = 0.02
             _emit_batch_status()
@@ -1557,11 +1710,16 @@ def render_dual_stem_scenes_batch(
             director_tweak=director_tweak,
             target_duration_s=target_duration_s,
             language_override=language_override,
-            chain_prev_scene=((idx - 1) in preexisting_stems and (idx - 1) not in scene_indices),
+            chain_prev_scene=can_chain_prev,
             ensure_server_ready=False,
+            auto_qc=auto_qc,
             on_frame_progress=_par_frame_prog,
             report=_scene_report,
         )
+        with progress_lock:
+            completed_stems.add(idx)
+            if isinstance(res.get("render_transcript"), dict):
+                project["scenes"][idx]["render_transcript"] = dict(res["render_transcript"])
         return idx, res
 
     report(f"Launching {total} chapters in {eff_parallel}× parallel ({eff_parallel * 2} vLLM-Omni duplex sessions)…")
