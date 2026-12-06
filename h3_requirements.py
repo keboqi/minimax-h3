@@ -163,8 +163,13 @@ VLLM_OMNI_REQUIREMENTS = (
 # 2) `vllm_omni/engine/arg_utils.py:register_omni_models_to_vllm` unconditionally overwrites
 #    ModelRegistry["HaruForConditionalGeneration"] with the Haru-4B-only class when loaded after
 #    the `haru` plugin ("v" > "h"), breaking Haru-122B MoE/NVFP4 startup.
-# Patch both in the shared venv so `haru_vllm` owns `haru` / `HaruForConditionalGeneration`
-# regardless of plugin or import order, while leaving Breeze-TTS-2 and all other models untouched.
+# 3) `vllm_omni/worker/memory_utils.py` and `vllm_omni/worker/base.py` read
+#    `cache_config.gpu_memory_utilization` directly instead of vLLM 0.34's
+#    `cache_config.resolved_gpu_memory_utilization`, crashing with
+#    `TypeError: unsupported operand type(s) for *: 'int' and 'NoneType'` whenever a deploy YAML
+#    (such as Haru's) sets `kv_cache_memory_bytes` without `gpu_memory_utilization`.
+# Patch all three in the shared venv so `haru_vllm` owns `haru` / `HaruForConditionalGeneration`
+# regardless of plugin or import order, and `gpu_memory_utilization=None` resolves cleanly.
 VLLM_OMNI_HARU_COMPAT_PATCH = (
     "import importlib.util, pathlib; "
     "root = pathlib.Path(importlib.util.find_spec('vllm_omni').origin).parent; "
@@ -183,7 +188,17 @@ VLLM_OMNI_HARU_COMPAT_PATCH = (
     "aold = '    for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():\\n'; "
     "anew = aold + '        if arch == \"HaruForConditionalGeneration\":\\n            continue\\n'; "
     "arg_utils.write_text(asrc.replace(aold, anew, 1), encoding='utf-8') "
-    "if aold in asrc and 'if arch == \"HaruForConditionalGeneration\":' not in asrc else None"
+    "if aold in asrc and 'if arch == \"HaruForConditionalGeneration\":' not in asrc else None; "
+    "mem_utils = root / 'worker' / 'memory_utils.py'; "
+    "msrc = mem_utils.read_text(encoding='utf-8'); "
+    "mem_utils.write_text("
+    "msrc.replace('cache_config.gpu_memory_utilization', 'cache_config.resolved_gpu_memory_utilization'), "
+    "encoding='utf-8') if 'cache_config.gpu_memory_utilization' in msrc else None; "
+    "wbase = root / 'worker' / 'base.py'; "
+    "bsrc = wbase.read_text(encoding='utf-8'); "
+    "wbase.write_text("
+    "bsrc.replace('self.cache_config.gpu_memory_utilization', 'self.cache_config.resolved_gpu_memory_utilization'), "
+    "encoding='utf-8') if 'self.cache_config.gpu_memory_utilization' in bsrc else None"
 )
 VLLM_OMNI_SMOKE = (
     "import torch, vllm, vllm_omni, soundfile, hf_xet, haru, haru_vllm; "

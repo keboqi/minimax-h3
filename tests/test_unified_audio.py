@@ -235,8 +235,11 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             pkg = Path(tmp) / "vllm_omni"
             haru_cfg = pkg / "transformers_utils" / "configs" / "haru.py"
             arg_utils = pkg / "engine" / "arg_utils.py"
+            mem_utils = pkg / "worker" / "memory_utils.py"
+            wbase = pkg / "worker" / "base.py"
             haru_cfg.parent.mkdir(parents=True)
             arg_utils.parent.mkdir(parents=True)
+            mem_utils.parent.mkdir(parents=True)
             haru_cfg.write_text(
                 'from transformers import AutoConfig\n'
                 'AutoConfig.register("haru", HaruConfig)\n',
@@ -248,18 +251,35 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
                 "        ModelRegistry.register_model(arch, mod_folder)\n",
                 encoding="utf-8",
             )
+            mem_utils.write_text(
+                "requested = math.ceil(init.total_memory * cache_config.gpu_memory_utilization)\n"
+                "logger.warning('%.2f', cache_config.gpu_memory_utilization)\n",
+                encoding="utf-8",
+            )
+            wbase.write_text(
+                "current_util = self.cache_config.gpu_memory_utilization\n",
+                encoding="utf-8",
+            )
             fake_spec = importlib.machinery.ModuleSpec("vllm_omni", loader=None, origin=str(pkg / "__init__.py"))
             with patch("importlib.util.find_spec", return_value=fake_spec):
                 exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
                 first_haru = haru_cfg.read_text(encoding="utf-8")
                 first_args = arg_utils.read_text(encoding="utf-8")
+                first_mem = mem_utils.read_text(encoding="utf-8")
+                first_base = wbase.read_text(encoding="utf-8")
                 # Running a second time must be a no-op
                 exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
             self.assertIn("_hv.register()", first_haru)
             self.assertIn("except ValueError:", first_haru)
             self.assertIn('if arch == "HaruForConditionalGeneration":', first_args)
+            self.assertNotIn("cache_config.gpu_memory_utilization", first_mem)
+            self.assertIn("cache_config.resolved_gpu_memory_utilization", first_mem)
+            self.assertNotIn("self.cache_config.gpu_memory_utilization", first_base)
+            self.assertIn("self.cache_config.resolved_gpu_memory_utilization", first_base)
             self.assertEqual(haru_cfg.read_text(encoding="utf-8"), first_haru)
             self.assertEqual(arg_utils.read_text(encoding="utf-8"), first_args)
+            self.assertEqual(mem_utils.read_text(encoding="utf-8"), first_mem)
+            self.assertEqual(wbase.read_text(encoding="utf-8"), first_base)
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):

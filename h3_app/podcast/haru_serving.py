@@ -699,6 +699,21 @@ class ManagedHaruServer:
         except OSError:
             return "(no log)"
 
+    def startup_error_excerpt(self, lines: int = 60) -> str:
+        """Return the EngineCore root-cause traceback when present, otherwise the last ``lines`` of the log."""
+        try:
+            text = _ANSI_RE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace")) if self.log_path else ""
+            cleaned = [ln for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+        except OSError:
+            return "(no log)"
+        if not cleaned:
+            return "(empty log)"
+        for idx, line in enumerate(cleaned):
+            if "StageEngineCoreProc failed to start" in line or "EngineCore failed to start" in line:
+                end = min(len(cleaned), idx + lines)
+                return "\n".join(cleaned[idx:end])
+        return "\n".join(cleaned[-lines:])
+
     def ensure_ready(
         self,
         free_gpu: Callable[[], None],
@@ -832,7 +847,7 @@ class ManagedHaruServer:
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
-                    tail = self.log_tail(80)
+                    tail = self.startup_error_excerpt(60)
                     raise H3Error(
                         f"haru_vllm {model_label} server exited early (code {self.process.returncode}).\n"
                         f"Log ({self.log_path}):\n{tail}"
