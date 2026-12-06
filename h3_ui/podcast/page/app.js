@@ -997,42 +997,14 @@
     $("btn-download-bundle").href = `/podcast/api/project/export.zip?id=${pid}`;
   }
 
-  // --- Live Conversation Simulator (Real-Time Stereo WebAudio + Runtime Hot-Pivot) ---
-  const LIVE_SCENARIOS = {
-    ai_coders: {
-      topic: "Will AI agents replace software engineers or turn everyone into a 10x systems architect?",
-      background: "Both hosts have watched coding agents go from autocomplete to multi-file autonomous workflows over the past two years. Real engineers still spend huge time debugging architecture, edge cases, and product requirements, yet boilerplate code now writes itself in seconds.",
-      persona_a: "Optimistic, slightly mischievous tech founder who believes traditional hand-typed coding will feel like assembly language within five years. Loves bold predictions and playfully pokes at cautious engineers.",
-      persona_b: "Battle-scarred principal systems engineer who has debugged too many 3 AM production outages to buy pure hype. Sharp, witty, grounded in real failure stories, yet genuinely excited about better tooling.",
-      first_speaker: "host_a",
-    },
-    first_contact: {
-      topic: "Late-night reaction to a mysterious repeating narrowband radio signal detected beneath Europa's ice shell",
-      background: "Two science podcasters are recording an emergency midnight episode right after an observatory leaked a clean mathematical pulse sequence coming from Jupiter's moon Europa. Nobody knows yet whether it is a strange geophysical resonance, a forgotten probe, or something intelligent.",
-      persona_a: "Wonder-struck space enthusiast who immediately jumps to wild sci-fi possibilities, thinks about what humanity should reply, and gets carried away with excitement.",
-      persona_b: "Dry-humored astrophysicist who keeps pulling the conversation back to Occam's razor and natural explanations—even though you can hear she is secretly thrilled too.",
-      first_speaker: "host_a",
-    },
-    startup_pitch: {
-      topic: "An absurdly over-engineered Silicon Valley startup pitch for 'AI-Powered Smart Toast'",
-      background: "Host A is pitching a $40 million Series A round for a Wi-Fi-connected toaster that uses computer vision and cloud subscriptions to brown bread to each user's biometric mood. Host B is a skeptical venture partner trying not to laugh while asking basic business questions.",
-      persona_a: "Hyper-confident startup founder who speaks in grand buzzwords about 'disrupting morning carbs' and treats every ridiculous flaw as a revolutionary feature.",
-      persona_b: "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, and keeps trying to figure out if this is a prank.",
-      first_speaker: "host_a",
-    },
-    zh_ai_creators: {
-      topic: "当大模型能实时聊天、写歌、拍短片，人类创作者真正的护城河还剩什么？",
-      background: "两位中文科技与文化播客主理人正在深夜对谈。最近一年，实时语音、视频和音乐生成模型爆发式进步，独立创作者用一台电脑就能做出过去整个团队的作品，但内容同质化和审美疲劳也越来越明显。",
-      persona_a: "温和而敏锐的文化观察者，语速沉稳，喜欢从电影、播客和真实生活体验出发，关心作品里的‘人味’和情绪共鸣，经常抛出让人停下来思考的反问。",
-      persona_b: "思维跳跃、风趣直接的 AI 产品设计师，语速偏快爱开玩笑，认为工具越强越能释放普通人的脑洞，喜欢用身边的真实案例和冷幽默反驳悲观论调。",
-      first_speaker: "host_a",
-    },
-  };
-
+  // --- Live Conversation Simulator (Real-Time Stereo MP3 + Runtime Hot-Pivot + Scenario Manager) ---
   const liveSim = {
     ws: null,
     active: false,
     hasTake: false,
+    scenarios: [],
+    selectedScenarioId: "project",
+    drawerOpen: false,
     audioFormat: "mp3",
     transport: "ws_mp3",
     mediaSource: null,
@@ -1053,6 +1025,137 @@
     volA: 1.0,
     volB: 1.0,
   };
+
+  function getLiveScenarioById(id) {
+    return (liveSim.scenarios || []).find((s) => s.scenario_id === id) || null;
+  }
+
+  function applyLiveScenarioToConsole(sc) {
+    if (!sc) return;
+    liveSim.selectedScenarioId = sc.scenario_id;
+    $("live-topic").value = sc.topic || "";
+    $("live-background").value = sc.background || "";
+    $("live-persona-a").value = sc.persona_a || "";
+    $("live-persona-b").value = sc.persona_b || "";
+    $("live-twist").value = sc.twist || "";
+    const liveLangSel = $("live-language");
+    if (liveLangSel) {
+      if (!liveLangSel.options.length) {
+        populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project?.language || state.scriptLanguage });
+      }
+      liveLangSel.value = sc.language || "";
+    }
+    liveSim.firstSpeaker = sc.first_speaker || "host_a";
+    const cfg = Number(sc.guidance_scale || 1.7);
+    $("live-cfg").value = String(cfg);
+    $("live-cfg-val").textContent = cfg.toFixed(2);
+    renderLiveStudio();
+  }
+
+  function renderLiveScenariosUI() {
+    const scenarios = liveSim.scenarios || [];
+    const sel = $("live-scenario-select");
+    if (sel) {
+      const curId = liveSim.selectedScenarioId || "project";
+      const validCur = curId === "project" || scenarios.some((s) => s.scenario_id === curId);
+      liveSim.selectedScenarioId = validCur ? curId : "project";
+      sel.replaceChildren(
+        h("option", { value: "project", selected: liveSim.selectedScenarioId === "project", text: "Current Project Topic & Personas" }),
+        ...scenarios.map((s) =>
+          h("option", {
+            value: s.scenario_id,
+            selected: liveSim.selectedScenarioId === s.scenario_id,
+            text: `${s.language ? `[${s.language.toUpperCase()}] ` : ""}${s.name}`,
+          }),
+        ),
+      );
+      sel.value = liveSim.selectedScenarioId;
+    }
+
+    const countChip = $("live-scenario-count");
+    if (countChip) countChip.textContent = String(scenarios.length);
+
+    const llmLang = $("live-llm-lang");
+    if (llmLang && !llmLang.options.length) {
+      populateLanguageSelect(llmLang, { includeAuto: true });
+      llmLang.value = state.project?.language || "auto";
+    }
+
+    const listEl = $("live-scenario-list");
+    if (!listEl) return;
+    if (!scenarios.length) {
+      listEl.replaceChildren(h("p", { class: "small muted", text: "No saved scenarios yet. Save the current Director Console, click + New Blank, or generate one with the LLM on the right." }));
+      return;
+    }
+    listEl.replaceChildren(...scenarios.map((sc) => {
+      const isSelected = liveSim.selectedScenarioId === sc.scenario_id;
+      const langBadge = sc.language ? sc.language.toUpperCase() : "AUTO";
+      return h("div", { class: `live-scn-row ${isSelected ? "is-active" : ""}` },
+        h("div", { class: "row-between wrap-gap" },
+          h("div", { class: "row-gap" },
+            h("span", { class: "chip mono", text: langBadge }),
+            h("strong", { class: "small", text: sc.name }),
+          ),
+          h("div", { class: "row-gap" },
+            h("button", {
+              type: "button",
+              class: `btn btn-xs ${isSelected ? "btn-primary" : ""}`,
+              text: isSelected ? "Loaded" : "Load",
+              onclick: () => {
+                applyLiveScenarioToConsole(sc);
+                toast(`Loaded "${sc.name}".`);
+              },
+            }),
+            liveSim.active
+              ? h("button", {
+                type: "button",
+                class: "btn btn-xs",
+                text: "⚡ Pivot",
+                onclick: () => {
+                  applyLiveScenarioToConsole(sc);
+                  if (liveSim.ws?.readyState === WebSocket.OPEN) {
+                    liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentLiveDirectionPayload() }));
+                    toast(`Live pivot queued → "${sc.name}"!`);
+                  }
+                },
+              })
+              : null,
+            h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "Rename",
+              onclick: guard(async () => {
+                const nextName = prompt("Rename live scenario:", sc.name);
+                if (!nextName || !nextName.trim()) return;
+                const res = await api.request("PATCH", `/live/scenarios/${encodeURIComponent(sc.scenario_id)}`, {
+                  name: nextName.trim(),
+                });
+                liveSim.scenarios = res.scenarios || [];
+                renderLiveScenariosUI();
+                toast(res.status || `Renamed to "${nextName.trim()}".`);
+              }),
+            }),
+            h("button", {
+              type: "button",
+              class: "btn btn-xs danger-btn",
+              text: "Delete",
+              onclick: guard(async () => {
+                if (!confirm(`Delete live scenario "${sc.name}"?`)) return;
+                const res = await api.request("DELETE", `/live/scenarios/${encodeURIComponent(sc.scenario_id)}`);
+                liveSim.scenarios = res.scenarios || [];
+                if (liveSim.selectedScenarioId === sc.scenario_id) {
+                  liveSim.selectedScenarioId = "project";
+                }
+                renderLiveScenariosUI();
+                toast(res.status || "Deleted live scenario.");
+              }),
+            }),
+          ),
+        ),
+        sc.topic ? h("div", { class: "live-scn-topic", text: sc.topic }) : null,
+      );
+    }));
+  }
 
   function supportsMp3Mse() {
     return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
@@ -1322,6 +1425,7 @@
       b.textContent = `${isA ? nameA : nameB} leads`;
       b.setAttribute("aria-pressed", String(b.dataset.first === liveSim.firstSpeaker));
     });
+    renderLiveScenariosUI();
     updateLiveButtons();
   }
 
@@ -2077,24 +2181,136 @@
   $("live-scenario-select").addEventListener("change", (e) => {
     const key = e.target.value;
     if (key === "project") {
+      liveSim.selectedScenarioId = "project";
       seedLiveFieldsFromProject(true);
       renderLiveStudio();
       return;
     }
-    const sc = LIVE_SCENARIOS[key];
+    const sc = getLiveScenarioById(key);
     if (!sc) return;
-    $("live-topic").value = sc.topic;
-    $("live-background").value = sc.background;
-    $("live-persona-a").value = sc.persona_a;
-    $("live-persona-b").value = sc.persona_b;
-    $("live-twist").value = "";
-    if ($("live-language")) {
-      $("live-language").value = key.startsWith("zh_") ? "zh" : "en";
-    }
-    liveSim.firstSpeaker = sc.first_speaker || "host_a";
-    renderLiveStudio();
-    toast("Loaded scenario into Live Director Console.");
+    applyLiveScenarioToConsole(sc);
+    toast(`Loaded "${sc.name}" into Live Director Console.`);
   });
+
+  $("btn-live-scn-toggle").addEventListener("click", () => {
+    liveSim.drawerOpen = !liveSim.drawerOpen;
+    $("live-scenario-drawer").hidden = !liveSim.drawerOpen;
+    $("btn-live-scn-toggle").setAttribute("aria-expanded", String(liveSim.drawerOpen));
+    if (liveSim.drawerOpen) renderLiveScenariosUI();
+  });
+
+  $("btn-live-scn-save").addEventListener("click", guard(async () => {
+    const dir = currentLiveDirectionPayload();
+    const cur = liveSim.selectedScenarioId !== "project" ? getLiveScenarioById(liveSim.selectedScenarioId) : null;
+    if (cur) {
+      const res = await api.request("PATCH", `/live/scenarios/${encodeURIComponent(cur.scenario_id)}`, {
+        ...dir,
+        name: cur.name,
+      });
+      liveSim.scenarios = res.scenarios || [];
+      renderLiveScenariosUI();
+      toast(res.status || `Saved changes to "${cur.name}".`);
+      return;
+    }
+    const name = prompt("Name for this Live Studio scenario:", dir.topic || "My Live Scenario");
+    if (!name || !name.trim()) return;
+    const res = await api.post("/live/scenarios", { name: name.trim(), ...dir });
+    liveSim.scenarios = res.scenarios || [];
+    if (res.scenario) liveSim.selectedScenarioId = res.scenario.scenario_id;
+    renderLiveScenariosUI();
+    toast(res.status || `Saved "${name.trim()}".`);
+  }));
+
+  $("btn-live-scn-save-as").addEventListener("click", guard(async () => {
+    const dir = currentLiveDirectionPayload();
+    const cur = getLiveScenarioById(liveSim.selectedScenarioId);
+    const suggested = cur ? `${cur.name} (Copy)` : (dir.topic || "New Live Scenario");
+    const name = prompt("Save current Live Director Console as:", suggested);
+    if (!name || !name.trim()) return;
+    const res = await api.post("/live/scenarios", { name: name.trim(), ...dir });
+    liveSim.scenarios = res.scenarios || [];
+    if (res.scenario) liveSim.selectedScenarioId = res.scenario.scenario_id;
+    renderLiveScenariosUI();
+    toast(res.status || `Saved "${name.trim()}".`);
+  }));
+
+  $("btn-live-scn-blank").addEventListener("click", guard(async () => {
+    const name = prompt("New blank live scenario name:", "Untitled Live Topic");
+    if (!name || !name.trim()) return;
+    const res = await api.post("/live/scenarios", {
+      name: name.trim(),
+      language: state.project?.language && state.project.language !== "auto" ? state.project.language : "",
+      topic: "",
+      background: "",
+      persona_a: "",
+      persona_b: "",
+      twist: "",
+      first_speaker: "host_a",
+    });
+    liveSim.scenarios = res.scenarios || [];
+    if (res.scenario) applyLiveScenarioToConsole(res.scenario);
+    toast(res.status || `Created "${name.trim()}".`);
+  }));
+
+  $("btn-live-scn-reset").addEventListener("click", guard(async () => {
+    const res = await api.post("/live/scenarios/reset", {});
+    liveSim.scenarios = res.scenarios || [];
+    renderLiveScenariosUI();
+    toast(res.status || "Restored built-in scenarios.");
+  }));
+
+  const setLiveLlmTab = (mode) => {
+    $("tab-live-llm-built").setAttribute("aria-selected", String(mode === "built"));
+    $("tab-live-llm-paste").setAttribute("aria-selected", String(mode === "paste"));
+    $("panel-live-llm-built").hidden = mode !== "built";
+    $("panel-live-llm-paste").hidden = mode !== "paste";
+  };
+  $("tab-live-llm-built").addEventListener("click", () => setLiveLlmTab("built"));
+  $("tab-live-llm-paste").addEventListener("click", () => setLiveLlmTab("paste"));
+
+  $("btn-live-llm-copy").addEventListener("click", guard(async () => {
+    const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
+    const res = await api.post(`/live/scenarios/prompt${pidParam}`, {
+      topic: $("live-llm-topic").value.trim(),
+      persona_hint: $("live-llm-personas").value.trim(),
+      background_hint: $("live-llm-bg").value.trim(),
+      language: $("live-llm-lang").value || "auto",
+    });
+    await copyText(res.prompt);
+    toast("Scenario generator prompt copied. Paste into any LLM, then paste its JSON reply below.");
+  }));
+
+  $("btn-live-llm-parse").addEventListener("click", guard(async () => {
+    const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
+    const res = await api.post(`/live/scenarios/parse${pidParam}`, {
+      reply: $("live-llm-paste-reply").value,
+      language: $("live-llm-lang").value || "auto",
+    });
+    $("live-llm-paste-reply").value = "";
+    liveSim.scenarios = res.scenarios || [];
+    if (res.scenario) applyLiveScenarioToConsole(res.scenario);
+    toast(res.status || "Parsed and loaded live scenario.");
+  }));
+
+  $("btn-live-llm-generate").addEventListener("click", guard(async () => {
+    const btn = $("btn-live-llm-generate");
+    btn.disabled = true;
+    try {
+      const pidParam = state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : "";
+      const res = await api.post(`/live/scenarios/generate${pidParam}`, {
+        topic: $("live-llm-topic").value.trim(),
+        persona_hint: $("live-llm-personas").value.trim(),
+        background_hint: $("live-llm-bg").value.trim(),
+        language: $("live-llm-lang").value || "auto",
+        writer: currentWriterPayload(),
+      });
+      liveSim.scenarios = res.scenarios || [];
+      if (res.scenario) applyLiveScenarioToConsole(res.scenario);
+      toast(res.status || "Generated and loaded live scenario!");
+    } finally {
+      btn.disabled = false;
+    }
+  }));
 
   document.querySelectorAll("#live-first-seg button").forEach((b) => {
     b.addEventListener("click", () => {
@@ -2217,6 +2433,7 @@
     state.boot = boot;
     state.projects = boot.projects || [];
     state.vram = boot.vram;
+    liveSim.scenarios = boot.live_scenarios || [];
 
     $("serving-backend").replaceChildren(...(boot.serving_backends || []).map((b) =>
       h("option", { value: b.id, text: b.label }),

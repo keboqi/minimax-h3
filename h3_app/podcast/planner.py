@@ -562,3 +562,159 @@ def propose_sfx_cues(
     by_scene = parse_sfx_reply(raw_reply, project)
     total = sum(len(v) for v in by_scene.values())
     return {"by_scene": by_scene, "count": total, "status": status}
+
+
+# ---------------------------------------------------------------------------
+# Live Studio Scenario Generator (Built-in LLM + Copy Prompt / Paste Parse)
+# ---------------------------------------------------------------------------
+
+LIVE_SCENARIO_SYSTEM_PROMPT = """You are a creative showrunner designing a real-time improvised two-host audio conversation scenario for Haru, a full-duplex conversational speech model.
+
+Given a user's topic idea, optional persona notes, and optional background info, craft a rich, vivid, fun-to-listen scenario preset that makes two speakers riff naturally for minutes without running out of material.
+
+RULES:
+- Write `name`, `topic`, `background`, `persona_a`, `persona_b`, and `twist` STRICTLY in the target language (never mix languages).
+- `background` should include concrete shared facts, setting, stakes, or witty details both speakers know so they can improvise deeply.
+- `persona_a` and `persona_b` should each be 3–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host.
+- `twist` should be one optional mid-conversation producer curveball the user can trigger later while listening live.
+- `first_speaker` must be `"host_a"` or `"host_b"`.
+- `language` must be one of: `"en"`, `"zh"`, `"ja"`, `"ko"`, `"es"`, `"fr"`, `"de"`, `"pt"`, `"ru"`.
+
+Respond with ONLY valid JSON (no markdown commentary outside JSON) matching this schema:
+{
+  "name": "Short Scenario Preset Title",
+  "language": "en",
+  "topic": "Clear, engaging discussion topic",
+  "background": "Rich shared setting, concrete facts, stakes, and context both hosts know...",
+  "persona_a": "3–4 sentences describing Host A's persona, speaking rhythm, angle, and banter style...",
+  "persona_b": "3–4 sentences describing Host B's contrasting persona, speaking rhythm, humor, and style...",
+  "twist": "An optional surprising mid-conversation plot twist or producer cue...",
+  "first_speaker": "host_a"
+}"""
+
+
+def build_live_scenario_prompt(
+    topic_idea: str,
+    *,
+    persona_hint: str = "",
+    background_hint: str = "",
+    language: str = "auto",
+    host_a_name: str = "Alex",
+    host_b_name: str = "Maya",
+) -> str:
+    """Build a copy-pasteable or built-in LLM prompt that generates a complete Live Studio scenario preset."""
+    idea = str(topic_idea or "").strip()
+    if not idea:
+        raise H3Error("Describe a topic or premise before generating a Live Studio scenario.")
+    lang_code = normalize_language_code(language, allow_auto=True)
+    lang_labels = dict(PODCAST_LANGUAGES)
+    if lang_code in lang_labels:
+        lang_line = f"Target language: {lang_labels[lang_code]} (`{lang_code}`). Write EVERY field strictly in {lang_labels[lang_code]}."
+    else:
+        lang_line = "Target language: Match the language of the user's topic/persona notes below and set `language` to its 2-letter code (`en`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`)."
+
+    parts = [
+        f"Host names: Host A is {host_a_name or 'Alex'}, Host B is {host_b_name or 'Maya'}.",
+        lang_line,
+        f"Topic / premise:\n{idea}",
+    ]
+    if str(persona_hint or "").strip():
+        parts.append(f"Persona direction from user:\n{str(persona_hint).strip()}")
+    if str(background_hint or "").strip():
+        parts.append(f"Optional background information / facts from user:\n{str(background_hint).strip()}")
+    user_block = "\n\n".join(parts)
+    return f"{LIVE_SCENARIO_SYSTEM_PROMPT}\n\n---\n\n{user_block}"
+
+
+def parse_live_scenario_reply(
+    raw_text: str,
+    *,
+    fallback_language: str = "auto",
+    host_a_name: str = "Alex",
+    host_b_name: str = "Maya",
+) -> dict[str, Any]:
+    """Parse an LLM JSON reply into a normalized Live Studio scenario payload (ready for `LiveScenarioStore.create`)."""
+    data = _extract_json_object(raw_text)
+    topic = str(data.get("topic") or "").strip()
+    background = str(data.get("background") or "").strip()
+    persona_a = str(data.get("persona_a") or "").strip()
+    persona_b = str(data.get("persona_b") or "").strip()
+    if not topic and not background:
+        raise H3Error('The scenario JSON must include at least a "topic" or "background" field.')
+
+    first = _speaker_key(data.get("first_speaker") or "host_a", host_a_name, host_b_name)
+    raw_lang = str(data.get("language") or "").strip()
+    lang = normalize_language_code(raw_lang, allow_auto=False, allow_inherit=True)
+    if not lang:
+        fb = normalize_language_code(fallback_language, allow_auto=True)
+        if fb != "auto":
+            lang = fb
+        else:
+            from .speakers import detect_language_code
+
+            lang = detect_language_code(f"{topic}\n{background}\n{persona_a}\n{persona_b}")
+    name = " ".join(str(data.get("name") or topic or "AI Live Scenario").split())[:120]
+    return {
+        "name": name,
+        "language": lang,
+        "topic": topic[:400],
+        "background": background[:3000],
+        "persona_a": persona_a[:1500],
+        "persona_b": persona_b[:1500],
+        "twist": str(data.get("twist") or "").strip()[:500],
+        "first_speaker": first,
+    }
+
+
+def generate_live_scenario(
+    topic_idea: str,
+    *,
+    persona_hint: str = "",
+    background_hint: str = "",
+    language: str = "auto",
+    host_a_name: str = "Alex",
+    host_b_name: str = "Maya",
+    writer_backend: str = "Gemini",
+    gemini_model: str = DEFAULT_GEMINI_PROMPT_MODEL,
+    gemini_api_key: str = "",
+    openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
+    openai_api_key: str = "",
+    openai_base_url: str = "",
+) -> dict[str, Any]:
+    """Generate a rich Live Studio scenario preset via the built-in LLM (Gemini / OpenAI-compatible)."""
+    full_prompt = build_live_scenario_prompt(
+        topic_idea,
+        persona_hint=persona_hint,
+        background_hint=background_hint,
+        language=language,
+        host_a_name=host_a_name,
+        host_b_name=host_b_name,
+    )
+    user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
+    raw_reply, status = writer_common.write_prompt(
+        prompt=user_part,
+        request_text=user_part,
+        backend=writer_backend,
+        model=gemini_model,
+        temporary_api_key=gemini_api_key,
+        openai_model=openai_model,
+        openai_api_key=openai_api_key,
+        openai_base_url=openai_base_url,
+        target="Live Studio Scenario Generator",
+        system_path=Path(__file__),
+        media_values=(),
+        context="",
+        temperature=0.75,
+        json_output=True,
+        system_prompt_override=LIVE_SCENARIO_SYSTEM_PROMPT,
+    )
+    if status.startswith("Prompt enhancement failed"):
+        raise H3Error(status)
+    parsed = parse_live_scenario_reply(
+        raw_reply,
+        fallback_language=language,
+        host_a_name=host_a_name,
+        host_b_name=host_b_name,
+    )
+    parsed["status"] = status
+    return parsed

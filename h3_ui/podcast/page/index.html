@@ -776,16 +776,72 @@
           <div class="row-gap wrap-gap">
             <select id="live-scenario-select" class="btn btn-small" aria-label="Live scenario preset">
               <option value="project">Current Project Topic &amp; Personas</option>
-              <option value="ai_coders">Tech Debate: Will AI Replace Programmers?</option>
-              <option value="first_contact">Late-Night Sci-Fi: Mysterious Signal from Europa</option>
-              <option value="startup_pitch">Comedy: Absurd Startup Pitch Meeting</option>
-              <option value="zh_ai_creators">中文圆桌：AI 会取代人类创作者吗？</option>
             </select>
+            <button type="button" class="btn btn-small" id="btn-live-scn-save" title="Save edits to the selected scenario">Save</button>
+            <button type="button" class="btn btn-small" id="btn-live-scn-save-as" title="Save current Director Console as a new scenario">Save As…</button>
+            <button type="button" class="btn btn-small" id="btn-live-scn-toggle" aria-expanded="false">Manage / AI Create</button>
             <span class="chip mono" id="live-badge">Offline</span>
             <span class="mono small muted" id="live-clock">0:00.00</span>
             <button type="button" class="btn btn-primary" id="btn-live-start">● Go Live</button>
             <button type="button" class="btn danger-btn" id="btn-live-stop" disabled>Stop</button>
             <button type="button" class="btn" id="btn-live-save" disabled>Save Take as Chapter</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Scenario Manager & LLM Creator Drawer -->
+      <section class="card card-pad" id="live-scenario-drawer" hidden>
+        <div class="cols-2-wide">
+          <div class="stack-sm">
+            <div class="row-between wrap-gap">
+              <div class="row-gap">
+                <strong>Saved Live Scenarios</strong>
+                <span class="chip mono" id="live-scenario-count">0</span>
+              </div>
+              <div class="row-gap">
+                <button type="button" class="btn btn-xs" id="btn-live-scn-blank">+ New Blank</button>
+                <button type="button" class="btn btn-xs" id="btn-live-scn-reset">Restore Built-ins</button>
+              </div>
+            </div>
+            <div id="live-scenario-list" class="live-scenario-list"></div>
+          </div>
+
+          <div class="stack-sm live-llm-box">
+            <div class="row-between wrap-gap">
+              <strong>Create Scenario with LLM</strong>
+              <span class="small muted">Uses Step 1 LLM backend / key</span>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span class="label">Topic / Premise</span>
+                <input type="text" id="live-llm-topic" placeholder="e.g. Two time-traveling chefs argue over street food">
+              </label>
+              <label class="field">
+                <span class="label">Target Language</span>
+                <select id="live-llm-lang" aria-label="Generated scenario language"></select>
+              </label>
+            </div>
+            <label class="field">
+              <span class="label">Personas Idea (optional)</span>
+              <textarea id="live-llm-personas" rows="2" placeholder="e.g. Host A is a dramatic Michelin purist; Host B is a chaotic street-food fanatic who loves teasing A"></textarea>
+            </label>
+            <label class="field">
+              <span class="label">Background Info / Facts (optional)</span>
+              <textarea id="live-llm-bg" rows="2" placeholder="Optional setting, facts, stakes, or constraints to weave into their talk..."></textarea>
+            </label>
+
+            <div class="tabs-bar" role="tablist" aria-label="Live scenario LLM mode">
+              <button type="button" role="tab" id="tab-live-llm-built" aria-selected="true">Built-in LLM</button>
+              <button type="button" role="tab" id="tab-live-llm-paste" aria-selected="false">Copy prompt &amp; Parse</button>
+            </div>
+            <div id="panel-live-llm-built" class="stack-sm">
+              <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-generate">✨ Generate, Save &amp; Load Scenario</button>
+            </div>
+            <div id="panel-live-llm-paste" class="stack-sm" hidden>
+              <button type="button" class="btn btn-block" id="btn-live-llm-copy">Copy scenario generator prompt</button>
+              <textarea id="live-llm-paste-reply" rows="3" placeholder='{"name": "...", "language": "en", "topic": "...", "background": "...", "persona_a": "...", "persona_b": "..."}'></textarea>
+              <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-parse">Parse, Save &amp; Load Scenario</button>
+            </div>
           </div>
         </div>
       </section>

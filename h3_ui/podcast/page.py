@@ -102,6 +102,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def store() -> podcast_schema.PodcastStore:
         return podcast_schema.PodcastStore.for_runtime(services.runtime())
 
+    def scenario_store() -> podcast_live.LiveScenarioStore:
+        return podcast_live.LiveScenarioStore.for_runtime(services.runtime())
+
     def project_payload(owner: str, project_id: str) -> dict[str, Any]:
         st = store()
         proj = st.load(project_id)
@@ -152,6 +155,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
             "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,
+            "live_scenarios": scenario_store().list_scenarios(),
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
@@ -943,6 +947,127 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         return Response(status_code=204)
 
     # --- Live Conversation Simulator (Real-Time Dual-Host Stream + Runtime Hot-Pivot) ---
+
+    def _host_names_for_project(project_id: str | None) -> tuple[str, str]:
+        if project_id:
+            try:
+                proj = store().load(project_id)
+                return (
+                    str(proj["speakers"]["host_a"].get("name") or "Alex"),
+                    str(proj["speakers"]["host_b"].get("name") or "Maya"),
+                )
+            except Exception:
+                pass
+        return ("Alex", "Maya")
+
+    @app.get(f"{API}/live/scenarios", include_in_schema=False)
+    @guarded
+    def list_live_scenarios_route(request: Request):
+        owner_of(request)
+        return {"scenarios": scenario_store().list_scenarios()}
+
+    @app.post(f"{API}/live/scenarios", include_in_schema=False)
+    @guarded
+    def create_live_scenario_route(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        scn_store = scenario_store()
+        created = scn_store.create(body)
+        return {
+            "scenario": created,
+            "scenarios": scn_store.list_scenarios(),
+            "status": f'Saved live scenario "{created["name"]}".',
+        }
+
+    @app.patch(f"{API}/live/scenarios/{{scenario_id}}", include_in_schema=False)
+    @guarded
+    def update_live_scenario_route(scenario_id: str, request: Request, body: dict = Body(...)):
+        owner_of(request)
+        scn_store = scenario_store()
+        updated = scn_store.update(scenario_id, body)
+        return {
+            "scenario": updated,
+            "scenarios": scn_store.list_scenarios(),
+            "status": f'Updated live scenario "{updated["name"]}".',
+        }
+
+    @app.delete(f"{API}/live/scenarios/{{scenario_id}}", include_in_schema=False)
+    @guarded
+    def delete_live_scenario_route(scenario_id: str, request: Request):
+        owner_of(request)
+        scn_store = scenario_store()
+        scn_store.delete(scenario_id)
+        return {
+            "deleted": scenario_id,
+            "scenarios": scn_store.list_scenarios(),
+            "status": "Deleted live scenario.",
+        }
+
+    @app.post(f"{API}/live/scenarios/reset", include_in_schema=False)
+    @guarded
+    def reset_live_scenarios_route(request: Request):
+        owner_of(request)
+        restored = scenario_store().reset_defaults()
+        return {
+            "scenarios": restored,
+            "status": "Restored built-in Live Studio scenarios.",
+        }
+
+    @app.post(f"{API}/live/scenarios/prompt", include_in_schema=False)
+    @guarded
+    def live_scenario_prompt_route(request: Request, id: str | None = None, body: dict = Body(...)):
+        owner_of(request)
+        name_a, name_b = _host_names_for_project(id)
+        prompt = planner.build_live_scenario_prompt(
+            str(body.get("topic") or body.get("topic_idea") or ""),
+            persona_hint=str(body.get("persona_hint") or body.get("personas") or ""),
+            background_hint=str(body.get("background_hint") or body.get("background") or ""),
+            language=str(body.get("language") or "auto"),
+            host_a_name=name_a,
+            host_b_name=name_b,
+        )
+        return {"prompt": prompt}
+
+    @app.post(f"{API}/live/scenarios/parse", include_in_schema=False)
+    @guarded
+    def live_scenario_parse_route(request: Request, id: str | None = None, body: dict = Body(...)):
+        owner_of(request)
+        name_a, name_b = _host_names_for_project(id)
+        parsed = planner.parse_live_scenario_reply(
+            str(body.get("reply") or ""),
+            fallback_language=str(body.get("language") or "auto"),
+            host_a_name=name_a,
+            host_b_name=name_b,
+        )
+        scn_store = scenario_store()
+        created = scn_store.create(parsed)
+        return {
+            "scenario": created,
+            "scenarios": scn_store.list_scenarios(),
+            "status": f'Parsed & saved live scenario "{created["name"]}".',
+        }
+
+    @app.post(f"{API}/live/scenarios/generate", include_in_schema=False)
+    @guarded
+    def live_scenario_generate_route(request: Request, id: str | None = None, body: dict = Body(...)):
+        owner = owner_of(request)
+        name_a, name_b = _host_names_for_project(id)
+        with owner_context(owner):
+            generated = planner.generate_live_scenario(
+                str(body.get("topic") or body.get("topic_idea") or ""),
+                persona_hint=str(body.get("persona_hint") or body.get("personas") or ""),
+                background_hint=str(body.get("background_hint") or body.get("background") or ""),
+                language=str(body.get("language") or "auto"),
+                host_a_name=name_a,
+                host_b_name=name_b,
+                **_writer_kwargs(body),
+            )
+        scn_store = scenario_store()
+        created = scn_store.create(generated)
+        return {
+            "scenario": created,
+            "scenarios": scn_store.list_scenarios(),
+            "status": f'Generated & saved live scenario "{created["name"]}".',
+        }
 
     @app.post(f"{API}/live/prepare", include_in_schema=False)
     @guarded

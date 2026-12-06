@@ -817,6 +817,26 @@ class PodcastFastApiTests(unittest.TestCase):
                 self.assertEqual(page.input_value("#live-language"), "en")
                 page.select_option("#live-scenario-select", "zh_ai_creators")
                 self.assertEqual(page.input_value("#live-language"), "zh")
+                # Open Scenario Manager & AI Create drawer, parse a pasted LLM scenario, verify it loads cleanly.
+                page.click("#btn-live-scn-toggle")
+                self.assertTrue(page.is_visible("#live-scenario-drawer"))
+                page.click("#tab-live-llm-paste")
+                self.assertTrue(page.is_visible("#panel-live-llm-paste"))
+                scn_reply = json.dumps({
+                    "name": "Time-Traveling Chefs",
+                    "language": "en",
+                    "topic": "Which street food changed culinary history forever?",
+                    "background": "Two rival chefs meet in a midnight kitchen across eras.",
+                    "persona_a": "Dramatic Michelin purist who defends classic technique.",
+                    "persona_b": "Chaotic night-market fanatic who roasts fine dining.",
+                    "twist": "A surprise judge walks in asking for instant ramen.",
+                    "first_speaker": "host_b",
+                })
+                page.fill("#live-llm-paste-reply", scn_reply)
+                page.click("#btn-live-llm-parse")
+                page.wait_for_function("document.getElementById('live-topic').value.includes('street food')")
+                self.assertIn("Michelin purist", page.input_value("#live-persona-a"))
+                self.assertIn("instant ramen", page.input_value("#live-twist"))
                 page.click(".step[data-step='align']")
                 page.click("#tab-sfx-llm")
                 self.assertTrue(page.is_visible("#panel-sfx-llm"))
@@ -1142,6 +1162,89 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertGreaterEqual(in_flight["peak"], 2, "Expected concurrent multi-scene workers in parallel batch mode")
         self.assertEqual(seen_langs, {"sc_01": "en", "sc_02": "zh", "sc_03": "ja", "sc_04": "zh"})
         self.assertTrue(all(not chained for chained in seen_chains.values()))
+
+    def test_live_scenario_crud_and_llm_generation(self) -> None:
+        # 1) Initial list seeds the 4 built-in scenarios.
+        listed = self.client.get("/podcast/api/live/scenarios")
+        self.assertEqual(listed.status_code, 200)
+        ids = [s["scenario_id"] for s in listed.json()["scenarios"]]
+        self.assertIn("ai_coders", ids)
+        self.assertIn("zh_ai_creators", ids)
+
+        # 2) Create, rename/update, delete, and restore built-ins without losing custom scenarios.
+        created = self.client.post("/podcast/api/live/scenarios", json={
+            "name": "Coffee vs Tea",
+            "language": "en",
+            "topic": "Is espresso objectively superior to loose-leaf oolong?",
+            "background": "Late afternoon cafe debate.",
+            "persona_a": "Espresso snob.",
+            "persona_b": "Zen tea master.",
+            "first_speaker": "host_b",
+        })
+        self.assertEqual(created.status_code, 200, created.text)
+        cid = created.json()["scenario"]["scenario_id"]
+        self.assertEqual(created.json()["scenario"]["name"], "Coffee vs Tea")
+
+        renamed = self.client.patch(f"/podcast/api/live/scenarios/{cid}", json={
+            "name": "Espresso vs Oolong",
+            "twist": "The barista serves decaf by accident.",
+        })
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["scenario"]["name"], "Espresso vs Oolong")
+        self.assertIn("decaf", renamed.json()["scenario"]["twist"])
+
+        # Delete a built-in scenario, then restore built-ins and confirm custom scenario survives.
+        del_builtin = self.client.delete("/podcast/api/live/scenarios/startup_pitch")
+        self.assertEqual(del_builtin.status_code, 200)
+        self.assertNotIn("startup_pitch", [s["scenario_id"] for s in del_builtin.json()["scenarios"]])
+
+        restored = self.client.post("/podcast/api/live/scenarios/reset", json={})
+        self.assertEqual(restored.status_code, 200)
+        restored_ids = [s["scenario_id"] for s in restored.json()["scenarios"]]
+        self.assertIn("startup_pitch", restored_ids)
+        self.assertIn(cid, restored_ids)
+
+        deleted = self.client.delete(f"/podcast/api/live/scenarios/{cid}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertNotIn(cid, [s["scenario_id"] for s in deleted.json()["scenarios"]])
+
+        # 3) Prompt builder, Paste/Parse, and Built-in LLM generator.
+        prompt_resp = self.client.post("/podcast/api/live/scenarios/prompt", json={
+            "topic": "Mars colony laws",
+            "persona_hint": "Strict space lawyer vs rebellious engineer",
+            "background_hint": "First 500 settlers just landed on Mars.",
+            "language": "zh",
+        })
+        self.assertEqual(prompt_resp.status_code, 200)
+        ptxt = prompt_resp.json()["prompt"]
+        self.assertIn("Mars colony laws", ptxt)
+        self.assertIn("Strict space lawyer", ptxt)
+        self.assertIn("First 500 settlers", ptxt)
+        self.assertIn("中文", ptxt)
+
+        llm_json = json.dumps({
+            "name": "火星殖民地第一部法律",
+            "language": "zh",
+            "topic": "火星第一批 500 名定居者应该制定怎样的基本法？",
+            "background": "第一批 500 名宇航员和工程师刚在火星建立前哨站。",
+            "persona_a": "严谨风趣的太空法学者，喜欢用地球历史类比。",
+            "persona_b": "务实叛逆的总工程师，觉得氧气循环比法条重要得多。",
+            "twist": "突然发现通信延迟让地球总部三个月无法回复。",
+            "first_speaker": "host_a",
+        })
+        with mock.patch("h3_app.prompt_writers.common.write_prompt", return_value=(llm_json, "Generated with Gemini")):
+            gen_resp = self.client.post("/podcast/api/live/scenarios/generate", json={
+                "topic": "Mars colony laws",
+                "persona_hint": "Space lawyer vs engineer",
+                "background_hint": "500 settlers",
+                "language": "zh",
+                "writer": {"backend": "Gemini"},
+            })
+        self.assertEqual(gen_resp.status_code, 200, gen_resp.text)
+        gen_scn = gen_resp.json()["scenario"]
+        self.assertEqual(gen_scn["name"], "火星殖民地第一部法律")
+        self.assertEqual(gen_scn["language"], "zh")
+        self.assertIn(gen_scn["scenario_id"], [s["scenario_id"] for s in gen_resp.json()["scenarios"]])
 
 
 if __name__ == "__main__":
