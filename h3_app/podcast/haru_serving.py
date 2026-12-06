@@ -33,12 +33,14 @@ from h3_requirements import TORCH_INDEX
 
 from .schema import (
     DEFAULT_GUIDANCE_SCALE,
+    DEFAULT_SCENE_DURATION_S,
     DEFAULT_SERVING_BACKEND,
     FADE_MS,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
     MUTUAL_PAD_FRAMES,
     SAMPLE_RATE_NATIVE,
+    SCENE_DURATION_RANGE_S,
     SERVING_BACKENDS,
     resolve_project_file,
 )
@@ -67,8 +69,9 @@ HARU_VLLM_SMOKE = (
     "assert torch.version.cuda, 'haru_vllm installed CPU-only Torch'"
 )
 
-MIN_SCENE_FRAMES = 52  # ~6.9 s minimum before mutual PAD can end a scene (gives both hosts a full exchange)
-MAX_SCENE_FRAMES = 112  # ~14.9 s cap per modular 10–15 s scene
+MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural wrap-up
+DEFAULT_MAX_SCENE_FRAMES = int(round((DEFAULT_SCENE_DURATION_S + 10.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
+HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + 15.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
 OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -829,13 +832,24 @@ def _run_crosswired_websocket_scene(
     card_a: dict[str, Any],
     card_b: dict[str, Any],
     guidance_scale: float,
-    max_frames: int = MAX_SCENE_FRAMES,
+    target_duration_s: float = DEFAULT_SCENE_DURATION_S,
+    max_frames: int | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions at 7.5 Hz (3,200 samples/tick)."""
-    ws_a = _open_duplex_ws(config, timeout=60.0)
+    """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
+    eff_target_s = max(float(SCENE_DURATION_RANGE_S[0]), min(float(SCENE_DURATION_RANGE_S[1]), float(target_duration_s or DEFAULT_SCENE_DURATION_S)))
+    target_frames = int(round(eff_target_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
+    if max_frames is None:
+        # Allow up to +10 s graceful wrap-up after target window so neither host is cut mid-sentence.
+        eff_max_frames = min(HARD_MAX_SCENE_FRAMES, target_frames + int(round(10.0 * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)))
+    else:
+        eff_max_frames = max(2, int(max_frames))
+    # Let both hosts talk organically for at least 85% of the requested window before wrapping on a natural pause.
+    min_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * 0.85))))
+
+    ws_a = _open_duplex_ws(config, timeout=120.0)
     try:
-        ws_b = _open_duplex_ws(config, timeout=60.0)
+        ws_b = _open_duplex_ws(config, timeout=120.0)
     except Exception:
         ws_a.close()
         raise
@@ -874,7 +888,7 @@ def _run_crosswired_websocket_scene(
         b_spoke_frames = 1 if (txt_b0.strip() or float(np.sqrt(np.mean(last_b ** 2))) >= PAD_RMS_THRESHOLD) else 0
         mutual_pad_run = 0
 
-        for tick in range(1, max_frames):
+        for tick in range(1, eff_max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
             ws_a.send(_vllm_append_payload(last_b))
@@ -907,14 +921,19 @@ def _run_crosswired_websocket_scene(
                 mutual_pad_run += 1
 
             if tick % 15 == 0:
-                report(f"Streaming 7.5 Hz dual stems · tick {tick}/{max_frames} (A:{a_spoke_frames}f B:{b_spoke_frames}f)")
+                elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+                report(
+                    f"Streaming 7.5 Hz dual stems · {elapsed_audio_s:.1f}s / {eff_target_s:.0f}s "
+                    f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
+                )
 
             if msg_a.get("done") and msg_b.get("done"):
                 break
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
-            if both_exchanged and tick >= MIN_SCENE_FRAMES and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+            if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
                 break
-            if (a_spoke_frames >= 4 or b_spoke_frames >= 4) and tick >= 82 and mutual_pad_run >= 10:
+            # After reaching the target window, wrap cleanly on any brief natural pause.
+            if tick >= target_frames and mutual_pad_run >= max(4, MUTUAL_PAD_FRAMES - 1):
                 break
 
         summary_a = "".join(a_transcript).strip().replace("\n", " ")[:120]
@@ -948,7 +967,7 @@ def _try_http_dual_scene(
     card_a: dict[str, Any],
     card_b: dict[str, Any],
     guidance_scale: float,
-    max_frames: int = MAX_SCENE_FRAMES,
+    max_frames: int = DEFAULT_MAX_SCENE_FRAMES,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Optional single-request HTTP dual-session bridge when the serving layer exposes `/v1/podcast/render_scene`."""
     payload = {
@@ -991,9 +1010,10 @@ def render_dual_stem_scene(
     hf_token: str | None = None,
     guidance_scale: float | None = None,
     director_tweak: str | None = None,
+    target_duration_s: int | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Render (or ripple-safely regenerate) one modular 10–15 s scene into isolated Host A & Host B WAV stems."""
+    """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
     scenes = project.get("scenes") or []
     if scene_index < 0 or scene_index >= len(scenes):
         raise H3Error("Scene index out of range.")
@@ -1023,6 +1043,17 @@ def render_dual_stem_scene(
     eff_guidance = float(guidance_scale if guidance_scale is not None else scene.get("guidance_scale", DEFAULT_GUIDANCE_SCALE))
     eff_guidance = max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], eff_guidance))
     eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
+    eff_duration_s = int(
+        round(
+            max(
+                SCENE_DURATION_RANGE_S[0],
+                min(
+                    SCENE_DURATION_RANGE_S[1],
+                    float(target_duration_s if target_duration_s is not None else scene.get("target_duration_s", DEFAULT_SCENE_DURATION_S)),
+                ),
+            )
+        )
+    )
 
     lang_warnings = check_language_mismatches(project, runtime)
     for w in lang_warnings:
@@ -1059,7 +1090,7 @@ def render_dual_stem_scene(
         ref_a_b64 = base64.b64encode(ref_a_chain.read_bytes()).decode("ascii")
         ref_b_b64 = base64.b64encode(ref_b_chain.read_bytes()).decode("ascii")
 
-        report(f"Rendering {sid} via {cfg.backend} ({cfg.base_url}) · cfg {eff_guidance:.1f}")
+        report(f"Rendering {sid} via {cfg.backend} ({cfg.base_url}) · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
         http_pair = _try_http_dual_scene(
             cfg,
             ref_a_b64=ref_a_b64,
@@ -1067,6 +1098,7 @@ def render_dual_stem_scene(
             card_a=card_a,
             card_b=card_b,
             guidance_scale=eff_guidance,
+            max_frames=int(round((eff_duration_s + 10.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES)),
         )
         if http_pair is not None:
             raw_a, raw_b = http_pair
@@ -1078,6 +1110,7 @@ def render_dual_stem_scene(
                 card_a=card_a,
                 card_b=card_b,
                 guidance_scale=eff_guidance,
+                target_duration_s=eff_duration_s,
                 report=report,
             )
 
@@ -1088,6 +1121,7 @@ def render_dual_stem_scene(
     pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, out_b)
 
     scene["duration_samples"] = int(len(stem_a))
+    scene["target_duration_s"] = eff_duration_s
     scene["guidance_scale"] = round(eff_guidance, 2)
     scene["director_tweak"] = eff_tweak
 

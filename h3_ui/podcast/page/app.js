@@ -439,8 +439,8 @@
       b.setAttribute("aria-pressed", String(b.dataset.mode === (state.project.input_mode || "topic")));
     });
     $("source-input-label").textContent = state.project.input_mode === "draft"
-      ? "Full draft manuscript to segment into 10–15 s scenes"
-      : "Episode topic & key beats";
+      ? "Full draft manuscript to organize into podcast chapters"
+      : "Episode topic & background notes";
 
     $("stat-duration").textContent = fmtTime(tl.total_ms || 0);
     $("stat-scenes").textContent = String(scenes.length);
@@ -473,10 +473,11 @@
     const nameB = state.project.speakers.host_b.name;
     $("edit-scene-id").textContent = sc.scene_id;
     $("edit-scene-title").value = sc.title;
+    $("edit-scene-duration").value = String(sc.target_duration_s || 60);
     $("cue-label-a").textContent = nameA;
     $("cue-label-b").textContent = nameB;
-    $("cue-role-a").textContent = sc.first_speaker === "host_a" ? "Speaks first · Frame 0" : "Listens first · Reactive";
-    $("cue-role-b").textContent = sc.first_speaker === "host_b" ? "Speaks first · Frame 0" : "Listens first · Reactive";
+    $("cue-role-a").textContent = sc.first_speaker === "host_a" ? "Opens conversation" : "Listens & responds";
+    $("cue-role-b").textContent = sc.first_speaker === "host_b" ? "Opens conversation" : "Listens & responds";
     document.querySelectorAll("#first-speaker-seg button").forEach((b) => {
       const isA = b.dataset.first === "host_a";
       b.textContent = `${isA ? nameA : nameB} opens`;
@@ -663,7 +664,12 @@
               onclick: guard(async () => {
                 state.project.speakers[state.hostSlot].preset_id = p.key;
                 state.project.speakers[state.hostSlot].name = p.name;
-                if (p.description) state.project.speakers[state.hostSlot].speaking_style = p.description;
+                if (p.description) {
+                  state.project.speakers[state.hostSlot].voice_description = p.description;
+                  if (!state.project.speakers[state.hostSlot].speaking_style) {
+                    state.project.speakers[state.hostSlot].speaking_style = p.description;
+                  }
+                }
                 await persistProject();
                 toast(`Bound "${p.name}" to ${state.hostSlot === "host_a" ? "Host A" : "Host B"}.`);
               }),
@@ -726,6 +732,7 @@
       ? `[20 s Shared Preset Anchor] + [3.5 s tail of ${prevId}] → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`
       : `[20 s Shared Preset Anchor] (Cold start) → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`;
 
+    $("retry-duration-s").value = String(sc.target_duration_s || 60);
     $("retry-cfg").value = String(sc.guidance_scale || 1.7);
     $("retry-cfg-val").textContent = Number(sc.guidance_scale || 1.7).toFixed(2);
     $("retry-tweak").value = sc.director_tweak || "";
@@ -1281,6 +1288,18 @@
     toast(`Switched Haru model to ${e.target.value}.`);
   }));
 
+  $("edit-scene-duration").addEventListener("input", (e) => {
+    const sc = activeScene();
+    const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
+    if (sc) sc.target_duration_s = val;
+  });
+
+  $("retry-duration-s").addEventListener("input", (e) => {
+    const sc = activeScene();
+    const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
+    if (sc) sc.target_duration_s = val;
+  });
+
   $("retry-cfg").addEventListener("input", (e) => {
     const val = Number(e.target.value);
     $("retry-cfg-val").textContent = val.toFixed(2);
@@ -1304,11 +1323,12 @@
     if (!state.project || !sc) return;
     const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
       scene_id: sc.scene_id,
+      target_duration_s: Math.max(20, Math.min(300, Math.round(Number($("retry-duration-s").value || sc.target_duration_s || 60)))),
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
     });
     startPollingRun(res.run.id);
-    toast(`Regenerating ${sc.scene_id} (downstream offsets will ripple automatically).`);
+    toast(`Regenerating ${sc.scene_id} (${$("retry-duration-s").value || 60}s window; downstream offsets will ripple automatically).`);
   }));
 
   $("btn-play-dual-scene").addEventListener("click", () => {

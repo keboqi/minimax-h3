@@ -12,7 +12,7 @@ from h3_app.errors import H3Error
 from h3_app.llm import strip_code_fence
 from h3_app.prompt_writers import common as writer_common
 
-from .schema import SFX_GAIN_RANGE_DB, normalize_scene
+from .schema import DEFAULT_SCENE_DURATION_S, SCENE_DURATION_RANGE_S, SFX_GAIN_RANGE_DB, normalize_scene
 
 _VOICE_SEX_RE = re.compile(
     r"\b(?:fe)?male\b|\bwom[ae]n\b|\bm[ae]n\b|\bgirl|\bboy|\bfeminine\b|\bmasculine\b"
@@ -21,29 +21,29 @@ _VOICE_SEX_RE = re.compile(
 )
 _PREVIEW_CONTROL_RE = re.compile(r"[<>\[\]{}]")
 
-SCRIPT_SYSTEM_PROMPT = """You are a senior conversational podcast showrunner and Haru-122B-A10B-Preview director.
+SCRIPT_SYSTEM_PROMPT = """You are a senior conversational podcast showrunner and Haru full-duplex audio director.
 
-Your job is to turn either a rough topic prompt or a full draft manuscript into:
-1. Voice design briefs (`speakers.host_a` and `speakers.host_b`) so the user can synthesize distinct, clean studio host voices directly in Step 2 (Voice Design) without writing prompts from scratch.
-2. An ordered list of modular 10-to-15-second podcast scenes (`scenes[]`), capped at 2 to 3 exchanges per scene so single-scene retries stay fast and each scene stays H3-video-ready.
+Your job is to turn either a rough topic prompt or a full draft manuscript into a full-length, natural two-host conversational podcast episode:
+1. Rich host personas + Soundstage voice design briefs (`speakers.host_a` and `speakers.host_b`) so the user can synthesize distinct studio voices directly in Step 2 AND condition Haru with deep, lifelike character cards.
+2. An ordered list of full conversational podcast chapters (`scenes[]`), each running for a configured time window (typically 45–120 seconds per chapter) where the two hosts talk organically instead of reading clipped 2-line snippets.
 
-CRITICAL VOICE DESIGN GUIDELINES (matching Soundstage Voice Design):
+CRITICAL PERSONA & VOICE DESIGN GUIDELINES:
 For BOTH `host_a` and `host_b` inside `speakers`, emit:
 - `name`: Canonical short host name (1–40 chars, matching the episode's language and topic).
 - `gender`: Short vocal register tag (e.g., "Warm baritone", "Bright mezzo-soprano").
-- `speaking_style`: Concise persona + cadence note for Haru's `render_card`.
+- `speaking_style`: A RICH 3-to-5-sentence Haru character persona written in the episode's language (describing their background/role, vocal rhythm, curiosity, humor, how they interrupt or react to ideas, and how they contrast with their co-host).
 - `backchannels`: 2–5 short natural listener interjections in the episode's language (e.g., ["right", "mm-hmm", "interesting"] or ["对", "真的吗", "确实"]).
 - `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:" (voice design models cannot infer sex from a role alone). Follow with perceived age range, pitch/register, distinctive timbre/resonance, articulation, natural pacing, accent if justified, and baseline temperament. Contrast Host A and Host B through timbre, pitch, and rhythm so they stay unmistakably distinct in overlap. Describe audible traits only (never clothing or appearance) and end with "Clean dry studio speech, no music or noise."
 - `preview_text`: Two to four complete, calm spoken sentences in the episode's language, roughly 10–20 seconds aloud (~30–50 English words or ~50–90 Chinese characters), in that host's everyday baseline voice at a steady volume and pace. This clip becomes both the Voice Design preview and Haru's acoustic reference anchor, so NEVER include shouting, whispering, crying, laughing, exclamation runs, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
 
-CRITICAL DUAL-LAYER RULE FOR HARU-122B:
-Haru is NOT a literal instruction-following TTS reader; its spoken behavior is driven by character beat cards (`situation_a` and `situation_b`) rather than raw verbatim script lines.
-Therefore, for EVERY scene you MUST emit BOTH:
-1. `display_script`: Human-readable `host_a` / `host_b` dialogue lines (2–3 turns max) for UI review and manual editing.
-2. `haru_cues`: Compiled `situation_a` and `situation_b` beat cards written in the **EXACT SAME LANGUAGE as `display_script`** (never mix English cues with a Chinese script or vice versa), phrased as natural conversational situations without technical jargon like "frame 0":
-   - Who speaks first (`first_speaker`: `"host_a"` or `"host_b"`).
-   - The core claim, question, or punchline each host wants to bring up naturally.
-   - The co-host's reactive stance (e.g., warm agreement, playful laugh, skeptical pushback).
+CRITICAL HARU CONVERSATIONAL BRIEF RULE:
+Haru is a spontaneous full-duplex conversational model, NOT a literal word-for-word TTS reader. Its spoken dialogue is driven by rich character personas and per-chapter background briefs (`situation_a` and `situation_b`) over the chapter's time window (`target_duration_s`).
+Therefore, for EVERY chapter in `scenes[]` you MUST emit:
+1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length, e.g. 60).
+2. `display_script`: 3–6 concise outline beats / sample exchanges (`host_a` / `host_b`) showing the chapter's key talking points for UI review.
+3. `haru_cues`: Rich paragraph-length `situation_a` and `situation_b` background & direction briefs written in the **EXACT SAME LANGUAGE as `display_script`** (never mix English cues with a Chinese episode or vice versa), with NO technical jargon like "frame 0":
+   - Shared chapter background facts, concrete examples, numbers, or stories so both hosts stay deeply informed and never run out of things to say during the time window.
+   - Each host's specific viewpoint, curiosity, follow-up angles, and emotional arc (who kicks off the chapter via `first_speaker`, how the co-host reacts, and how they build momentum together).
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {
@@ -52,7 +52,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     "host_a": {
       "name": "Alex",
       "gender": "Warm baritone",
-      "speaking_style": "Curious tech host, articulate close-mic studio warmth, steady pacing.",
+      "speaking_style": "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. He speaks in a warm, grounded voice with an easygoing studio rhythm. Curious and friendly—he loves asking how engineering ideas actually work in practice, uses vivid everyday analogies, and laughs easily when teased.",
       "backchannels": ["right", "mm-hmm", "interesting"],
       "voice_description": "A male voice: early thirties, warm baritone with close-mic studio presence, clear articulation, steady conversational pacing, and an inquisitive, approachable tone. Clean dry studio speech, no music or noise.",
       "preview_text": "Welcome back to the studio. Today we are unpacking how sparse audio models keep latency low on a single workstation. Most people assume big parameter counts slow everything down, so let us look closely at what happens under the hood."
@@ -60,7 +60,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     "host_b": {
       "name": "Maya",
       "gender": "Bright mezzo-soprano",
-      "speaking_style": "Sharp conversational ML engineer, natural chuckles, energetic banter.",
+      "speaking_style": "Maya is in her late twenties and builds real-time speech systems. She speaks at a lively, crisp pace and gets visibly animated when breaking down clever architecture details. Quick-witted and candid—she jumps in with spontaneous reactions, pushes back playfully on hype, and grounds claims in real hardware numbers.",
       "backchannels": ["haha", "wait, really?", "totally"],
       "voice_description": "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm, and sharp, warm analytical energy. Clean dry studio speech, no music or noise.",
       "preview_text": "It comes down to how many weights actually fire on each frame. When only ten billion parameters activate per step, live full-duplex conversation runs smoothly without dropping beats. Keeping both hosts on isolated stems makes every reaction crystal clear."
@@ -69,15 +69,16 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
   "scenes": [
     {
       "scene_id": "sc_01",
-      "title": "Short Beat Title",
+      "title": "Cold Open & Core Hook",
+      "target_duration_s": 60,
       "first_speaker": "host_a",
       "display_script": [
         {"speaker": "host_a", "text": "..."},
         {"speaker": "host_b", "text": "..."}
       ],
       "haru_cues": {
-        "situation_a": "Open the beat warmly. ...",
-        "situation_b": "Listen to Host A's opener, react with a quick backchannel, then ..."
+        "situation_a": "Shared background facts and concrete examples for this chapter, plus Alex's opening question, viewpoint, and follow-up curiosities...",
+        "situation_b": "Shared background facts and concrete examples for this chapter, plus Maya's reactive stance, concrete stories, and banter with Alex..."
       }
     }
   ]
@@ -134,14 +135,25 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     raise H3Error("Could not parse valid JSON from the model reply. Check that the reply contains a JSON object.")
 
 
+def _parse_target_duration_s(raw: Any, default: int = DEFAULT_SCENE_DURATION_S) -> int:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    nums = re.findall(r"\d+", text)
+    if not nums:
+        return default
+    val = int(round(sum(int(n) for n in nums[:2]) / min(2, len(nums))))
+    return max(SCENE_DURATION_RANGE_S[0], min(SCENE_DURATION_RANGE_S[1], val))
+
+
 def build_script_prompt(
     topic_or_draft: str,
     *,
     input_mode: str = "topic",
     host_a: dict[str, Any] | None = None,
     host_b: dict[str, Any] | None = None,
-    scene_count: int = 5,
-    target_seconds: str = "10-15",
+    scene_count: int = 4,
+    target_seconds: str | int = DEFAULT_SCENE_DURATION_S,
 ) -> str:
     """Build the full copy-pasteable prompt for external chat models or the built-in LLM."""
     source = str(topic_or_draft or "").strip()
@@ -155,16 +167,17 @@ def build_script_prompt(
     style_b = b.get("speaking_style") or "Sharp, witty co-host."
     bound_a = bool(str(a.get("preset_id") or "").strip())
     bound_b = bool(str(b.get("preset_id") or "").strip())
-    note_a = " (saved voice preset already bound — keep this host name)" if bound_a else " (needs Voice Design — tailor name, voice_description, and preview_text to fit the topic)"
-    note_b = " (saved voice preset already bound — keep this host name)" if bound_b else " (needs Voice Design — tailor name, voice_description, and preview_text to fit the topic)"
-    count = max(1, min(30, int(scene_count or 5)))
-    mode_label = "FULL DRAFT MANUSCRIPT (segment and adapt into scenes)" if input_mode == "draft" else "TOPIC PROMPT (write original conversational scenes)"
+    note_a = " (saved voice preset already bound — keep this host name)" if bound_a else " (needs Voice Design — tailor name, persona, voice_description, and preview_text to fit the topic)"
+    note_b = " (saved voice preset already bound — keep this host name)" if bound_b else " (needs Voice Design — tailor name, persona, voice_description, and preview_text to fit the topic)"
+    count = max(1, min(30, int(scene_count or 4)))
+    dur_s = _parse_target_duration_s(target_seconds, DEFAULT_SCENE_DURATION_S)
+    mode_label = "FULL DRAFT MANUSCRIPT (organize into full conversational podcast chapters)" if input_mode == "draft" else "TOPIC PROMPT (write an original full-length conversational podcast)"
     user_block = (
         f"Mode: {mode_label}\n"
-        f"Target pacing: {count} scenes, {target_seconds} seconds each (strictly 2-3 dialogue exchanges per scene).\n"
+        f"Target structure: {count} conversational chapters, ~{dur_s} seconds each (`target_duration_s`: {dur_s}). Give each chapter rich background facts and talking angles so both hosts can talk organically for the full {dur_s}-second window.\n"
         f"Host A (`host_a`): {name_a} — {style_a}{note_a}\n"
         f"Host B (`host_b`): {name_b} — {style_b}{note_b}\n"
-        "Language: Match the language of the source material below for title, scenes, backchannels, and preview_text; keep voice_description in English.\n\n"
+        "Language: Match the language of the source material below for title, persona (`speaking_style`), chapters (`display_script`, `situation_a`, `situation_b`), backchannels, and `preview_text`; keep `voice_description` in English.\n\n"
         "SOURCE MATERIAL:\n"
         f"{source}"
     )
@@ -228,7 +241,7 @@ def _parse_speaker_guidelines(
         gender = " ".join(str(item.get("gender") or "").split()).strip()[:80]
         if gender:
             clean["gender"] = gender
-        style = " ".join(str(item.get("speaking_style") or item.get("style") or "").split()).strip()[:400]
+        style = " ".join(str(item.get("speaking_style") or item.get("persona") or item.get("style") or "").split()).strip()[:1500]
         if style:
             clean["speaking_style"] = style
         raw_desc = str(item.get("voice_description") or item.get("description") or "").strip()
@@ -268,6 +281,7 @@ def parse_script_reply(
     *,
     host_a_name: str = "Alex",
     host_b_name: str = "Maya",
+    default_duration_s: int = DEFAULT_SCENE_DURATION_S,
 ) -> dict[str, Any]:
     """Parse an LLM reply (built-in or pasted) into validated dual-layer `scenes[]` and speaker voice guidelines."""
     data = _extract_json_object(raw_text)
@@ -300,12 +314,10 @@ def parse_script_reply(
                     if txt:
                         lines.append({"speaker": _speaker_key(who, effective_a, effective_b), "text": txt})
 
-        if len(lines) > 4:
-            warnings.append(f"Scene {idx + 1} had {len(lines)} turns; consider splitting to stay within 10–15 s.")
-
         cues = item.get("haru_cues") if isinstance(item.get("haru_cues"), dict) else {}
         sit_a = str(cues.get("situation_a") or item.get("situation_a") or "").strip()
         sit_b = str(cues.get("situation_b") or item.get("situation_b") or "").strip()
+        dur_s = _parse_target_duration_s(item.get("target_duration_s"), default_duration_s)
 
         first = _speaker_key(
             item.get("first_speaker") or (lines[0]["speaker"] if lines else "host_a"),
@@ -342,6 +354,7 @@ def parse_script_reply(
                 "scene_id": candidate_id,
                 "order": len(scenes),
                 "title": item.get("title") or f"Scene {len(scenes) + 1}",
+                "target_duration_s": dur_s,
                 "first_speaker": first,
                 "display_script": lines,
                 "haru_cues": {
@@ -367,8 +380,8 @@ def generate_script_scenes(
     input_mode: str = "topic",
     host_a: dict[str, Any] | None = None,
     host_b: dict[str, Any] | None = None,
-    scene_count: int = 5,
-    target_seconds: str = "10-15",
+    scene_count: int = 4,
+    target_seconds: str | int = DEFAULT_SCENE_DURATION_S,
     writer_backend: str = "Gemini",
     gemini_model: str = DEFAULT_GEMINI_PROMPT_MODEL,
     gemini_api_key: str = "",
@@ -376,14 +389,15 @@ def generate_script_scenes(
     openai_api_key: str = "",
     openai_base_url: str = "",
 ) -> dict[str, Any]:
-    """Run the built-in LLM planner and return parsed dual-layer `scenes[]`."""
+    """Run the built-in LLM planner and return parsed podcast chapters + speaker personas."""
+    dur_s = _parse_target_duration_s(target_seconds, DEFAULT_SCENE_DURATION_S)
     full_prompt = build_script_prompt(
         topic_or_draft,
         input_mode=input_mode,
         host_a=host_a,
         host_b=host_b,
         scene_count=scene_count,
-        target_seconds=target_seconds,
+        target_seconds=dur_s,
     )
     user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
     raw_reply, status = writer_common.write_prompt(
@@ -409,6 +423,7 @@ def generate_script_scenes(
         raw_reply,
         host_a_name=(host_a or {}).get("name") or "Alex",
         host_b_name=(host_b or {}).get("name") or "Maya",
+        default_duration_s=dur_s,
     )
     return {**parsed, "status": status}
 

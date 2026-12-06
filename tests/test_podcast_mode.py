@@ -89,7 +89,11 @@ class PodcastCoreTests(unittest.TestCase):
             }
         ]
         tl_before = schema.compute_timeline(proj)
-        self.assertEqual(tl_before["scenes"][0]["duration_samples"], 297600)
+        self.assertEqual(len(proj["scenes"]), 4)
+        self.assertEqual(proj["scenes"][0]["target_duration_s"], 60)
+        self.assertEqual(proj["scenes"][0]["sfx_cues"], [])
+        self.assertEqual(proj["scenes"][0]["words"], [])
+        self.assertEqual(tl_before["scenes"][0]["duration_samples"], 1440000)
         sc2_start_before = tl_before["scenes"][1]["start_ms"]
         cue2_before = next(c for c in tl_before["sfx_cues"] if c["cue_id"] == "sfx_02")
         self.assertEqual(cue2_before["global_trigger_ms"], sc2_start_before + 400)
@@ -103,13 +107,15 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(cue2_after["global_trigger_ms"] - cue2_before["global_trigger_ms"], 1600)
 
     def test_script_planner_copy_prompt_and_parse(self) -> None:
-        # Example episode ships with Soundstage-style voice design briefs ready to synthesize.
+        # Example episode ships with Soundstage-style voice design briefs and rich Haru personas.
         example = schema.example_project_payload()
         for role, expected_prefix in (("host_a", "A male voice:"), ("host_b", "A female voice:")):
             spk = example["speakers"][role]
             self.assertTrue(spk["voice_description"].startswith(expected_prefix))
             self.assertIn("Clean dry studio speech", spk["voice_description"])
             self.assertGreaterEqual(len(spk["preview_text"].split()), 25)
+            self.assertEqual(spk["voice_language"], "English")
+            self.assertGreaterEqual(len(spk["speaking_style"].split()), 30)
 
         prompt = planner.build_script_prompt(
             "Why SGLang-Omni excels at full-duplex podcast audio.",
@@ -498,7 +504,7 @@ class PodcastFastApiTests(unittest.TestCase):
 
         created = self.client.post("/podcast/api/projects", json={"example": True}).json()
         pid = created["project"]["project_id"]
-        self.assertEqual(len(created["project"]["scenes"]), 3)
+        self.assertEqual(len(created["project"]["scenes"]), 4)
 
         # Copy script prompt & parse pasted JSON reply.
         prompt_res = self.client.post(f"/podcast/api/project/script/prompt?id={pid}", json={"scene_count": 2}).json()

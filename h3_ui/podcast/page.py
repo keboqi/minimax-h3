@@ -229,8 +229,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             input_mode=input_mode,
             host_a=proj["speakers"]["host_a"],
             host_b=proj["speakers"]["host_b"],
-            scene_count=int(body.get("scene_count") or 5),
-            target_seconds=str(body.get("target_seconds") or "10-15"),
+            scene_count=int(body.get("scene_count") or 4),
+            target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
         )
         return {"prompt": prompt}
 
@@ -300,8 +300,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 input_mode=input_mode,
                 host_a=snap["speakers"]["host_a"],
                 host_b=snap["speakers"]["host_b"],
-                scene_count=int(body.get("scene_count") or 5),
-                target_seconds=str(body.get("target_seconds") or "10-15"),
+                scene_count=int(body.get("scene_count") or 4),
+                target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
                 **_writer_kwargs(body),
             )
 
@@ -532,6 +532,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         scene_id = body.get("scene_id")
         guidance_override = body.get("guidance_scale")
         tweak_override = body.get("director_tweak")
+        duration_override = body.get("target_duration_s")
 
         if scene_id:
             indices = [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
@@ -564,6 +565,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         hf_token=services.hf_token(),
                         guidance_scale=float(guidance_override) if guidance_override is not None else None,
                         director_tweak=str(tweak_override) if tweak_override is not None else None,
+                        target_duration_s=int(duration_override) if duration_override is not None else None,
                         report=lambda m: setattr(active_run, "status", m),
                     )
                     rendered_scene = cur["scenes"][idx]

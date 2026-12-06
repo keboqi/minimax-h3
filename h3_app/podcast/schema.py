@@ -29,6 +29,8 @@ DEFAULT_SERVING_BACKEND = "haru_vllm"
 SERVING_BACKENDS = ("haru_vllm", "haru_llama")
 DEFAULT_GUIDANCE_SCALE = 1.7
 GUIDANCE_RANGE = (1.5, 1.9)
+DEFAULT_SCENE_DURATION_S = 60
+SCENE_DURATION_RANGE_S = (20, 300)
 SFX_GAIN_RANGE_DB = (-14.0, -8.0)
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
@@ -84,7 +86,13 @@ def default_host(role: str) -> dict[str, Any]:
             "pan": -0.20,
             "volume_db": -0.5,
             "gender": "Warm baritone",
-            "speaking_style": "Curious tech host, articulate close-mic studio warmth, steady pacing.",
+            "speaking_style": (
+                "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. "
+                "He speaks in a warm, steady, grounded voice with an easygoing studio rhythm. "
+                "Curious and skeptical in a friendly way—he loves asking 'wait, how does that actually work in practice?' "
+                "when someone glosses over an engineering detail, uses concrete everyday analogies, "
+                "and laughs easily when his co-host teases him."
+            ),
             "backchannels": ["right", "mm-hmm", "interesting"],
             "voice_description": (
                 "A male voice: early thirties, warm baritone with close-mic studio presence, "
@@ -104,7 +112,12 @@ def default_host(role: str) -> dict[str, Any]:
         "pan": 0.20,
         "volume_db": -0.5,
         "gender": "Bright alto",
-        "speaking_style": "Sharp conversational ML engineer, natural chuckles, energetic banter.",
+        "speaking_style": (
+            "Maya is in her late twenties and works as an ML systems engineer who builds real-time speech pipelines. "
+            "She talks at a lively, crisp conversational pace and gets noticeably animated when explaining clever "
+            "architecture tricks. Quick-witted and candid—she jumps in with spontaneous reactions, pushes back playfully "
+            "on hype, and always backs her claims with real hardware numbers and hands-on stories."
+        ),
         "backchannels": ["haha", "wait, really?", "totally", "exactly"],
         "voice_description": (
             "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, "
@@ -116,7 +129,7 @@ def default_host(role: str) -> dict[str, Any]:
             "billion weights fire per step, a single workstation GPU can stream full-duplex audio "
             "smoothly. Separating both hosts onto isolated tracks also keeps every reaction clean."
         ),
-        "voice_language": "Auto",
+        "voice_language": "English",
     }
 
 
@@ -154,82 +167,90 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
 
 
 def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
-    """Seed an example episode matching the 5-stage Haru-122B podcast schema."""
+    """Seed a full-length 4-segment (~4 minute) conversational podcast episode with rich Haru personas & scene briefs."""
     proj = new_project_payload("Ep. 14 · Why 122B MoE Runs Live", project_id=project_id)
     proj["topic_or_draft"] = (
-        "Explain why Haru-122B-A10B-Preview runs live at 7.5 Hz despite 122B total parameters: "
-        "MoE keeps active parameters at 10B per token, cross-wired dual sessions eliminate bleed "
-        "across Host A and Host B stems, and 10–15 s modular scenes keep single-scene retries fast."
+        "A full-length conversational tech podcast episode exploring how Haru-122B-A10B-Preview achieves natural "
+        "full-duplex conversation on a single workstation GPU: (1) why 122B total parameters stays fast when sparse MoE "
+        "activates only 10B per token in NVFP4, (2) how 7.5 Hz cross-wired dual sessions keep Host A and Host B on "
+        "isolated zero-bleed audio tracks, (3) why rich character cards and background briefs produce far more lifelike "
+        "banter than stiff word-for-word TTS scripts, and (4) how chapter-level retakes and isolated word alignment "
+        "change modern podcast production."
     )
     proj["scenes"] = [
         {
             "scene_id": "sc_01",
             "order": 0,
-            "title": "The 122B Latency Myth",
-            "duration_samples": 297600,
+            "title": "Cold Open & The 122B Latency Myth",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "Everyone thinks bigger models kill latency, right?"},
-                {"speaker": "host_b", "text": "Right—until MoE keeps active params at ten billion."},
+                {"speaker": "host_a", "text": "Welcome back to the show—everyone thinks bigger models kill live audio latency, right?"},
+                {"speaker": "host_b", "text": "Right—until sparse MoE keeps active parameters at ten billion per frame."},
+                {"speaker": "host_a", "text": "So you can really fit a 122B full-duplex voice model on a single workstation GPU?"},
+                {"speaker": "host_b", "text": "With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead."},
             ],
             "haru_cues": {
-                "situation_a": "Open the show warmly. Ask Maya why people assume 122B models are too slow for live audio.",
-                "situation_b": "Listen to Alex's opener, give a quick agreement backchannel, then point out only 10B parameters activate per token.",
+                "situation_a": (
+                    "Alex and Maya are opening episode 14 of their weekly tech podcast. "
+                    "Background facts for this chapter: Haru-122B-A10B-Preview has 122 billion total parameters across 256 MoE experts, "
+                    "but only 8 experts (~10B active parameters) run on each 133 ms audio frame, and quantization-aware NVFP4 packs "
+                    "the experts into roughly 80 GB so the whole model lives on one 96 GB Blackwell workstation GPU. "
+                    "Alex opens the show warmly, welcomes listeners, teases how people panic whenever they hear '122 billion parameters,' "
+                    "and asks Maya how something that big can feel snappy in live voice conversation. He digs in with practical follow-up "
+                    "questions about memory bandwidth, quantization quality, and whether it really beats smaller dense models."
+                ),
+                "situation_b": (
+                    "Alex and Maya are opening episode 14 of their weekly tech podcast. "
+                    "Background facts for this chapter: Haru-122B uses sparse MoE (only 10B active parameters per token out of 122B total) "
+                    "and quantization-aware NVFP4 for the routed experts while keeping attention, linear attention, and the VibeVoice audio codec "
+                    "in bfloat16, fitting on a single 96 GB Blackwell GPU without multi-GPU network hops. "
+                    "Maya reacts warmly to Alex's intro with a chuckle, breaks down why active parameters and local memory bandwidth matter "
+                    "far more than headline parameter count, shares her excitement about running a 122B model on a single deskside GPU, "
+                    "and banters naturally with Alex as they set up the rest of the episode."
+                ),
             },
             "stems": {
                 "host_a_wav": "scenes/sc_01/host_a.wav",
                 "host_b_wav": "scenes/sc_01/host_b.wav",
                 "sfx_wav": "scenes/sc_01/sfx.wav",
             },
-            "words": [
-                {"id": "w_0", "speaker": "host_a", "word": "Everyone", "start_ms": 280, "end_ms": 690},
-                {"id": "w_1", "speaker": "host_a", "word": "thinks", "start_ms": 700, "end_ms": 1010},
-                {"id": "w_2", "speaker": "host_a", "word": "bigger", "start_ms": 1040, "end_ms": 1390},
-                {"id": "w_3", "speaker": "host_a", "word": "models", "start_ms": 1410, "end_ms": 1820},
-                {"id": "w_4", "speaker": "host_a", "word": "kill", "start_ms": 1850, "end_ms": 2110},
-                {"id": "w_5", "speaker": "host_a", "word": "latency,", "start_ms": 2140, "end_ms": 2790},
-                {"id": "w_6", "speaker": "host_a", "word": "right?", "start_ms": 2840, "end_ms": 3290},
-                {"id": "w_8", "speaker": "host_b", "word": "Right—", "start_ms": 2910, "end_ms": 3240},
-                {"id": "w_9", "speaker": "host_b", "word": "until", "start_ms": 3300, "end_ms": 3680},
-                {"id": "w_10", "speaker": "host_b", "word": "MoE", "start_ms": 3710, "end_ms": 4120},
-                {"id": "w_11", "speaker": "host_b", "word": "keeps", "start_ms": 4150, "end_ms": 4490},
-                {"id": "w_12", "speaker": "host_b", "word": "active", "start_ms": 4520, "end_ms": 4960},
-                {"id": "w_13", "speaker": "host_b", "word": "params", "start_ms": 4990, "end_ms": 5460},
-                {"id": "w_14", "speaker": "host_b", "word": "at", "start_ms": 5480, "end_ms": 5640},
-                {"id": "w_15", "speaker": "host_b", "word": "ten", "start_ms": 5670, "end_ms": 5920},
-                {"id": "w_16", "speaker": "host_b", "word": "billion.", "start_ms": 5950, "end_ms": 6540},
-            ],
-            "sfx_cues": [
-                {
-                    "cue_id": "sfx_01",
-                    "anchor_word_id": "w_0",
-                    "offset_ms": -250,
-                    "prompt": "Warm subtle podcast intro synth chime",
-                    "duration_s": 2.0,
-                    "gain_db": -10.0,
-                    "muted": False,
-                    "file": "scenes/sc_01/sfx_01.wav",
-                }
-            ],
+            "words": [],
+            "sfx_cues": [],
         },
         {
             "scene_id": "sc_02",
             "order": 1,
-            "title": "7.5 Hz Cross-Wired Tick",
-            "duration_samples": 345600,
+            "title": "7.5 Hz Cross-Wired Dual Tracks",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "text": "At seven-point-five hertz, every tick is just 133 milliseconds—3,200 samples."},
+                {"speaker": "host_b", "text": "At 7.5 Hz, every tick is 133 milliseconds—3,200 samples at 24 kHz."},
                 {"speaker": "host_a", "text": "And you cross-wire both sessions on every single tick?"},
-                {"speaker": "host_b", "text": "Frame A feeds session B, so both hosts react live with zero stem bleed."},
+                {"speaker": "host_b", "text": "Frame A feeds session B directly, so laughs and interruptions stay on completely isolated stems."},
             ],
             "haru_cues": {
-                "situation_a": "Listen to Maya explain the 7.5 Hz tick rate, then jump in asking how the two sessions stay sample-locked.",
-                "situation_b": "Open this beat enthusiastically. Explain the 133 ms frame clock (3,200 samples at 24 kHz) and how piping frame_A into session_B keeps tracks isolated.",
+                "situation_a": (
+                    "In chapter 2 of their podcast, Maya shifts the conversation to how two full-duplex AI sessions can talk "
+                    "to each other like real co-hosts in a studio. Background facts: both hosts run simultaneously on one server "
+                    "clocked at 7.5 Hz (133 ms / 3,200 samples at 24 kHz); Host A's generated frame feeds Host B's listener input "
+                    "and Host B's frame feeds Host A's input, while recording two completely isolated mono WAV files with zero bleed. "
+                    "Alex listens closely, compares it to fighting microphone bleed in real podcast studios, asks what happens when "
+                    "both hosts laugh or interrupt at the same moment, and appreciates how clean separate stems are for editing."
+                ),
+                "situation_b": (
+                    "In chapter 2 of their podcast, Maya enthusiastically explains how cross-wired full-duplex sessions work. "
+                    "Background facts: every 133 ms tick (3,200 samples at 24 kHz), session A's output audio is piped into session B's "
+                    "input stream and vice versa, so both hosts react live to each other's tone, pauses, and chuckles while saving "
+                    "two sample-locked zero-bleed mono WAV stems. Maya kicks off the topic with energy, explains why traditional "
+                    "turn-based TTS sounds stitched together compared to live 7.5 Hz listening, and riffs with Alex on real studio banter."
+                ),
             },
             "stems": {
                 "host_a_wav": "scenes/sc_02/host_a.wav",
@@ -242,23 +263,77 @@ def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
         {
             "scene_id": "sc_03",
             "order": 2,
-            "title": "Ripple-Safe Single-Scene Retakes",
-            "duration_samples": 332800,
+            "title": "Why Character Cards Beat Rigid Scripts",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "What if take three drifts—do we re-render the rest of the episode?"},
-                {"speaker": "host_b", "text": "Never. We chain the twenty-second preset anchor with 3.5 seconds of the previous scene's tail."},
+                {"speaker": "host_a", "text": "So you don't actually hand the model a word-for-word teleprompter script?"},
+                {"speaker": "host_b", "text": "No—giving each host a persona and scene background produces way more natural timing and reactions."},
+                {"speaker": "host_a", "text": "It's more like briefing two real hosts before you hit record."},
             ],
             "haru_cues": {
-                "situation_a": "Open by asking what happens when a mid-episode scene needs a retake.",
-                "situation_b": "Reassure Alex with a brief laugh, then explain the 20s preset anchor + 3.5s tail continuity and automatic downstream ripple.",
+                "situation_a": (
+                    "In chapter 3 of their podcast, Alex brings up a surprising creative insight about directing full-duplex models. "
+                    "Background facts: unlike conventional TTS that reads literal lines verbatim, Haru is conditioned on a character card "
+                    "(persona, relationship, backchannel style, and shared scene background) plus a clean voice reference clip, so the two "
+                    "hosts improvise natural phrasing, follow-ups, and laughs over a 1-minute segment. "
+                    "Alex opens by comparing it to handing real podcast hosts bullet-point show notes instead of a robotic teleprompter, "
+                    "asks Maya where improvisation shines versus where you want tighter guardrails, and shares a funny example of stiff radio reads."
+                ),
+                "situation_b": (
+                    "In chapter 3 of their podcast, Alex asks Maya why full-duplex podcast models work better with character cards and "
+                    "background briefs than rigid line-by-line scripts. Background facts: when each host gets a clear persona, shared facts, "
+                    "and enough time (45–90 seconds per chapter) to build rhythm, real conversational dynamics—spontaneous backchannels, "
+                    "thoughtful pauses, playful pushback—emerge naturally. Maya agrees enthusiastically, explains why ultra-short 10-second "
+                    "clips never give speakers room to breathe, and trades stories with Alex about what makes a podcast feel genuinely human."
+                ),
             },
             "stems": {
                 "host_a_wav": "scenes/sc_03/host_a.wav",
                 "host_b_wav": "scenes/sc_03/host_b.wav",
                 "sfx_wav": "scenes/sc_03/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+        {
+            "scene_id": "sc_04",
+            "order": 3,
+            "title": "Chapter Retakes, Mixing & Sign-Off",
+            "target_duration_s": 60,
+            "duration_samples": 1440000,
+            "first_speaker": "host_b",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_b", "text": "And if one chapter drifts, you only re-roll that chapter—not the whole episode."},
+                {"speaker": "host_a", "text": "Plus transcribing each stem separately keeps overlapping subtitles and sound effects locked."},
+                {"speaker": "host_a", "text": "That wraps up episode 14—thanks for listening everyone!"},
+            ],
+            "haru_cues": {
+                "situation_a": (
+                    "Alex and Maya are bringing episode 14 to a close in the final chapter. "
+                    "Background facts: structuring an episode into 1-minute chapters lets producers regenerate a single chapter with a "
+                    "director tweak if a take drifts, while per-stem forced alignment transcribes Host A and Host B separately so overlapping "
+                    "laughs never scramble word timestamps or word-anchored Track 3 sound effects. "
+                    "Alex reacts to Maya's recap on post-production, highlights how liberating it is to mix three clean buses (Host A left, "
+                    "Host B right, SFX center), and leads into a warm, friendly sign-off thanking listeners and teasing next week's show."
+                ),
+                "situation_b": (
+                    "Alex and Maya are wrapping up episode 14 in the final chapter. "
+                    "Background facts: modular podcast chapters chain each host's shared voice preset anchor with a short tail from the "
+                    "previous chapter for seamless vocal continuity, while isolated stems make word-level alignment, subtle SFX placement, "
+                    "and stereo mastering effortless. Maya kicks off the wrap-up by sharing her favorite part of the 3-track workflow, "
+                    "banters warmly with Alex about their favorite moment from today's talk, and joins him for a cheerful, natural goodbye."
+                ),
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_04/host_a.wav",
+                "host_b_wav": "scenes/sc_04/host_b.wav",
+                "sfx_wav": "scenes/sc_04/sfx.wav",
             },
             "words": [],
             "sfx_cues": [],
@@ -301,6 +376,15 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         duration_samples = 0
 
     guidance = _clamp(float(raw.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), *GUIDANCE_RANGE)
+    target_duration_s = int(
+        round(
+            _clamp(
+                float(raw.get("target_duration_s") or DEFAULT_SCENE_DURATION_S),
+                float(SCENE_DURATION_RANGE_S[0]),
+                float(SCENE_DURATION_RANGE_S[1]),
+            )
+        )
+    )
 
     # Always derive stem paths canonically from validated `scene_id` to prevent path traversal.
     stems = {
@@ -355,6 +439,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "scene_id": scene_id,
         "order": index,
         "title": " ".join(str(raw.get("title") or f"Scene {index + 1}").split())[:120],
+        "target_duration_s": target_duration_s,
         "duration_samples": duration_samples,
         "first_speaker": first_speaker,
         "guidance_scale": round(guidance, 2),
@@ -389,7 +474,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         merged["pan"] = round(_clamp(float(merged.get("pan") if merged.get("pan") is not None else base["pan"]), -1.0, 1.0), 2)
         merged["volume_db"] = round(_clamp(float(merged.get("volume_db") if merged.get("volume_db") is not None else -0.5), -24.0, 6.0), 1)
         merged["gender"] = str(merged.get("gender") or base["gender"]).strip()[:80]
-        merged["speaking_style"] = str(merged.get("speaking_style") or base["speaking_style"]).strip()[:400]
+        merged["speaking_style"] = str(merged.get("speaking_style") or base["speaking_style"]).strip()[:1500]
         merged["voice_description"] = " ".join(
             str(merged.get("voice_description") if merged.get("voice_description") is not None else base["voice_description"]).split()
         )[:2000]
@@ -459,8 +544,8 @@ def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE
     """Fallback duration estimate (quantized to N * 3200 samples) before stems are rendered."""
     if int(scene.get("duration_samples") or 0) > 0:
         return int(scene["duration_samples"])
-    words = sum(len(str(line.get("text") or "").split()) for line in (scene.get("display_script") or []))
-    est_sec = max(10.0, min(15.0, words / 2.6 + 1.4)) if words else 12.0
+    target_sec = float(scene.get("target_duration_s") or DEFAULT_SCENE_DURATION_S)
+    est_sec = _clamp(target_sec, float(SCENE_DURATION_RANGE_S[0]), float(SCENE_DURATION_RANGE_S[1]))
     frames = max(1, round(est_sec * sample_rate / FRAME_SAMPLES))
     return frames * FRAME_SAMPLES
 
