@@ -1537,6 +1537,8 @@
       } else if (msg.type === "pivoted") {
         const langTag = msg.language ? ` [${String(msg.language).toUpperCase()}]` : "";
         appendLiveMarker(`✓ Live pivot active${langTag} at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
+      } else if (msg.type === "rollover") {
+        appendLiveMarker(`↻ Refreshed live memory window seamlessly at ${fmtTime((msg.elapsed_s || 0) * 1000)}`);
       } else if (msg.type === "error") {
         showRunError(msg.error);
         toast(String(msg.error).split("\n")[0], true);

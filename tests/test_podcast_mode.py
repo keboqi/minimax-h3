@@ -1246,6 +1246,113 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(gen_scn["language"], "zh")
         self.assertIn(gen_scn["scenario_id"], [s["scenario_id"] for s in gen_resp.json()["scenarios"]])
 
+    def test_live_simulator_auto_rollover_and_context_length_recovery(self) -> None:
+        import base64
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        wav_bytes = _tone_wav_bytes(4.0, rate=24000)
+        for role, name in (("host_a", "Alex"), ("host_b", "Maya")):
+            up = self.client.post(
+                "/podcast/api/project/speakers/upload",
+                data={"id": pid, "role": role, "name": name, "group": "Podcast"},
+                files={"file": (f"{name.lower()}.wav", wav_bytes, "audio/wav")},
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+        proj = self.client.get(f"/podcast/api/project?id={pid}").json()["project"]
+
+        ts = np.arange(schema.FRAME_SAMPLES, dtype=np.float32) / 24000.0
+        tone = (0.2 * np.sin(2.0 * np.pi * 440.0 * ts)).astype(np.float32)
+        frame_b64 = base64.b64encode((tone * 32767.0).astype("<i2").tobytes()).decode("ascii")
+
+        # 1) Proactive rollover before max_model_len (rollover_hard_ticks=4 over 9 ticks -> 2 rollovers).
+        proactive_opens: list[str] = []
+
+        class _OkWS:
+            def __init__(self) -> None:
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    proactive_opens.append(str(msg["session"].get("instructions") or ""))
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.q.append({"type": "response.output_audio_transcript.delta", "delta": "talking "})
+                    self.q.append({"type": "response.output_audio.delta", "delta": frame_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        events: list[dict] = []
+        runner = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="Long marathon talk", language="en"),
+            on_event=events.append,
+            audio_mode="pcm16",
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=lambda *_a, **_k: _OkWS()):
+            rec = runner.run(pace_realtime=False, max_ticks=9, rollover_soft_ticks=4, rollover_hard_ticks=4)
+        self.assertEqual(len(rec.frames_a), 9)
+        rollovers = [e for e in events if e.get("type") == "rollover"]
+        self.assertGreaterEqual(len(rollovers), 2)
+        self.assertGreaterEqual(len(proactive_opens), 6)
+        self.assertIn("Just moments ago in this conversation", proactive_opens[2])
+
+        # 2) Reactive recovery if a server raises context_length_exceeded unexpectedly mid-stream.
+        state = {"opened": 0}
+
+        class _OverflowOnceWS:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.appends = 0
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.appends += 1
+                    if self.idx == 1 and self.appends == 3:
+                        self.q.append({
+                            "type": "error",
+                            "error": {
+                                "message": "RuntimeError: context_length_exceeded: streaming session prompt would grow to 8192 tokens, leaving no room to sample within max_model_len 8192"
+                            },
+                        })
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": frame_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        def _open_overflow(*_a, **_k):
+            idx = state["opened"]
+            state["opened"] += 1
+            return _OverflowOnceWS(idx)
+
+        rec_events: list[dict] = []
+        runner2 = live.LiveSimulatorRunner(
+            proj,
+            self.runtime,
+            live.LiveDirection(topic="Overflow recovery check", language="en"),
+            on_event=rec_events.append,
+            audio_mode="pcm16",
+        )
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=_open_overflow):
+            rec2 = runner2.run(pace_realtime=False, max_ticks=6, rollover_soft_ticks=100, rollover_hard_ticks=100)
+        self.assertEqual(len(rec2.frames_a), 6)
+        self.assertEqual(state["opened"], 4, "Expected seamless session re-open after context_length_exceeded")
+        self.assertTrue(any(e.get("type") == "rollover" for e in rec_events))
+
 
 if __name__ == "__main__":
     unittest.main()

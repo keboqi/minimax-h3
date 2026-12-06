@@ -48,11 +48,14 @@ from .speakers import (
 )
 
 LIVE_CROSSFADE_MS = 30
-LIVE_MAX_DURATION_S = 1800  # 30-minute safety cap per continuous live session
-LIVE_RING_FRAMES = 45  # ~6.0 s rolling audio ring for hot-pivot vocal continuity
-LIVE_TRANSCRIPT_HISTORY = 12  # recent utterance fragments injected on hot-pivot
+LIVE_MAX_DURATION_S = 7200  # 2-hour safety cap (KV cache rolls over seamlessly before max_model_len)
+LIVE_RING_FRAMES = 45  # ~6.0 s rolling audio ring for hot-pivot & rollover vocal continuity
+LIVE_TRANSCRIPT_HISTORY = 12  # recent utterance fragments injected on hot-pivot & rollover
 LIVE_FRAME_PERIOD_S = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)  # 0.13333 s (7.5 Hz)
 LIVE_MP3_BITRATE_KBPS = 96
+# Proactively roll over KV sessions before max_model_len (8192 tokens ≈ 17 min including prompt + 20 s ref).
+LIVE_ROLLOVER_SOFT_TICKS = 5400  # ~12.0 min: roll over on the next natural pause
+LIVE_ROLLOVER_HARD_TICKS = 6000  # ~13.3 min: force seamless rollover with ~2,000 tokens headroom
 
 
 def _float_to_pcm16_b64(frame: np.ndarray) -> str:
@@ -584,10 +587,19 @@ class LiveSimulatorRunner:
         out[:n] = prev_frame[-n:] * (1.0 - fade) + next_frame[:n] * fade
         return out
 
-    def run(self, *, pace_realtime: bool = True, max_ticks: int | None = None) -> LiveTakeRecord:
+    def run(
+        self,
+        *,
+        pace_realtime: bool = True,
+        max_ticks: int | None = None,
+        rollover_soft_ticks: int = LIVE_ROLLOVER_SOFT_TICKS,
+        rollover_hard_ticks: int = LIVE_ROLLOVER_HARD_TICKS,
+    ) -> LiveTakeRecord:
         """Main synchronous 7.5 Hz live loop (intended to run in a worker thread)."""
         audio_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
         cap_ticks = max_ticks if max_ticks is not None else int(LIVE_MAX_DURATION_S / LIVE_FRAME_PERIOD_S)
+        soft_rollover = max(2, int(rollover_soft_ticks))
+        hard_rollover = max(soft_rollover, int(rollover_hard_ticks))
         encoder: LiveMp3Encoder | None = None
         actual_format = "pcm16"
         if self.requested_audio_mode == "mp3":
@@ -642,17 +654,100 @@ class LiveSimulatorRunner:
 
             pending_pivot: tuple[LiveDirection, bool, int] | None = None
             tick = 0
+            session_ticks = 0
+            consecutive_ctx_rollovers = 0
             next_wall = time.monotonic()
+
+            def _swap_session(cand_dir: LiveDirection, *, cur_tick: int, cur_elapsed: float, is_auto_rollover: bool) -> tuple[np.ndarray, np.ndarray]:
+                if not is_auto_rollover:
+                    with self._lock:
+                        self.direction = cand_dir
+                    next_lang = self._resolve_direction_language(cand_dir)
+                    self.on_event({
+                        "type": "pivoting",
+                        "elapsed_s": cur_elapsed,
+                        "language": next_lang,
+                        "topic": cand_dir.topic,
+                        "twist": cand_dir.twist,
+                    })
+                new_a, new_b, p_txt_a, p_txt_b = self._open_pair(cand_dir, is_pivot=True)
+                new_a = self._apply_crossfade(last_a, new_a)
+                new_b = self._apply_crossfade(last_b, new_b)
+                if is_auto_rollover:
+                    print(
+                        f"[podcast:live] Rolled over live KV sessions seamlessly at {cur_elapsed:.1f}s (tick {cur_tick})",
+                        flush=True,
+                    )
+                    self.on_event({
+                        "type": "rollover",
+                        "tick": cur_tick,
+                        "elapsed_s": cur_elapsed,
+                        "language": self._active_lang,
+                    })
+                else:
+                    pivot_meta = {
+                        "tick": cur_tick,
+                        "elapsed_s": cur_elapsed,
+                        "language": self._active_lang,
+                        "topic": cand_dir.topic,
+                        "background": cand_dir.background,
+                        "twist": cand_dir.twist,
+                        "first_speaker": cand_dir.first_speaker,
+                    }
+                    self.record.pivots.append(pivot_meta)
+                    self.on_event({"type": "pivoted", **pivot_meta})
+
+                self.ring_a.append(new_a)
+                self.ring_b.append(new_b)
+                self.record.frames_a.append(new_a)
+                self.record.frames_b.append(new_b)
+                if p_txt_a or p_txt_b:
+                    self.record.transcript_log.append({
+                        "tick": cur_tick,
+                        "elapsed_s": round((cur_tick + 1) * LIVE_FRAME_PERIOD_S, 2),
+                        "text_a": p_txt_a,
+                        "text_b": p_txt_b,
+                    })
+                _emit_frame(
+                    cur_tick,
+                    round((cur_tick + 1) * LIVE_FRAME_PERIOD_S, 2),
+                    new_a,
+                    new_b,
+                    p_txt_a,
+                    p_txt_b,
+                    float(np.sqrt(np.mean(new_a ** 2))),
+                    float(np.sqrt(np.mean(new_b ** 2))),
+                )
+                return new_a, new_b
 
             while not self.stop_event.is_set() and tick < cap_ticks:
                 if tick > 0:
                     assert self._ws_a is not None and self._ws_b is not None
-                    self._ws_a.send(haru_serving._vllm_append_payload(last_b))
-                    self._ws_b.send(haru_serving._vllm_append_payload(last_a))
-                    msg_a, txt_a = haru_serving._ws_read_audio_tick(self._ws_a, audio_types, label=f"live_a {tick}")
-                    msg_b, txt_b = haru_serving._ws_read_audio_tick(self._ws_b, audio_types, label=f"live_b {tick}")
-                    out_a = haru_serving._pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
-                    out_b = haru_serving._pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+                    try:
+                        self._ws_a.send(haru_serving._vllm_append_payload(last_b))
+                        self._ws_b.send(haru_serving._vllm_append_payload(last_a))
+                        msg_a, txt_a = haru_serving._ws_read_audio_tick(self._ws_a, audio_types, label=f"live_a {tick}")
+                        msg_b, txt_b = haru_serving._ws_read_audio_tick(self._ws_b, audio_types, label=f"live_b {tick}")
+                        out_a = haru_serving._pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
+                        out_b = haru_serving._pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
+                        consecutive_ctx_rollovers = 0
+                    except H3Error as exc:
+                        err_low = str(exc).lower()
+                        if ("context_length_exceeded" in err_low or "max_model_len" in err_low) and consecutive_ctx_rollovers < 2:
+                            consecutive_ctx_rollovers += 1
+                            with self._lock:
+                                cur_dir = self.direction
+                            last_a, last_b = _swap_session(
+                                cur_dir,
+                                cur_tick=tick,
+                                cur_elapsed=round(tick * LIVE_FRAME_PERIOD_S, 2),
+                                is_auto_rollover=True,
+                            )
+                            tick += 1
+                            session_ticks = 1
+                            next_wall = time.monotonic()
+                            continue
+                        raise
                 else:
                     out_a, out_b = last_a, last_b
 
@@ -684,6 +779,7 @@ class LiveSimulatorRunner:
 
                 last_a, last_b = out_a, out_b
                 tick += 1
+                session_ticks += 1
 
                 # Drain any queued runtime direction update (keep latest if user clicked multiple times).
                 while not self.pivot_queue.empty():
@@ -693,62 +789,44 @@ class LiveSimulatorRunner:
                     except queue.Empty:
                         break
 
+                both_quiet = (
+                    not txt_a.strip()
+                    and not txt_b.strip()
+                    and rms_a < haru_serving.PAD_RMS_THRESHOLD
+                    and rms_b < haru_serving.PAD_RMS_THRESHOLD
+                )
+
                 if pending_pivot is not None:
                     cand_dir, imm, requested_at = pending_pivot
-                    both_quiet = (
-                        not txt_a.strip()
-                        and not txt_b.strip()
-                        and rms_a < haru_serving.PAD_RMS_THRESHOLD
-                        and rms_b < haru_serving.PAD_RMS_THRESHOLD
-                    )
                     waited_ticks = tick - requested_at
                     # Pivot on the next brief natural pause, or after at most ~1.3 s (10 ticks), or immediately.
                     if imm or both_quiet or waited_ticks >= 10:
                         pending_pivot = None
-                        with self._lock:
-                            self.direction = cand_dir
-                        next_lang = self._resolve_direction_language(cand_dir)
-                        self.on_event({
-                            "type": "pivoting",
-                            "elapsed_s": elapsed_s,
-                            "language": next_lang,
-                            "topic": cand_dir.topic,
-                            "twist": cand_dir.twist,
-                        })
-                        new_a, new_b, p_txt_a, p_txt_b = self._open_pair(cand_dir, is_pivot=True)
-                        new_a = self._apply_crossfade(last_a, new_a)
-                        new_b = self._apply_crossfade(last_b, new_b)
-                        pivot_meta = {
-                            "tick": tick,
-                            "elapsed_s": elapsed_s,
-                            "language": self._active_lang,
-                            "topic": cand_dir.topic,
-                            "background": cand_dir.background,
-                            "twist": cand_dir.twist,
-                            "first_speaker": cand_dir.first_speaker,
-                        }
-                        self.record.pivots.append(pivot_meta)
-                        self.on_event({"type": "pivoted", **pivot_meta})
-
-                        # Emit the seamless hot-swapped frame immediately.
-                        self.ring_a.append(new_a)
-                        self.ring_b.append(new_b)
-                        self.record.frames_a.append(new_a)
-                        self.record.frames_b.append(new_b)
-                        last_a, last_b = new_a, new_b
-                        _emit_frame(
-                            tick,
-                            round((tick + 1) * LIVE_FRAME_PERIOD_S, 2),
-                            new_a,
-                            new_b,
-                            p_txt_a,
-                            p_txt_b,
-                            float(np.sqrt(np.mean(new_a ** 2))),
-                            float(np.sqrt(np.mean(new_b ** 2))),
+                        last_a, last_b = _swap_session(
+                            cand_dir,
+                            cur_tick=tick,
+                            cur_elapsed=elapsed_s,
+                            is_auto_rollover=False,
                         )
                         tick += 1
+                        session_ticks = 1
                         next_wall = time.monotonic()
                         continue
+                elif tick < cap_ticks and (
+                    session_ticks >= hard_rollover or (session_ticks >= soft_rollover and both_quiet)
+                ):
+                    with self._lock:
+                        cur_dir = self.direction
+                    last_a, last_b = _swap_session(
+                        cur_dir,
+                        cur_tick=tick,
+                        cur_elapsed=elapsed_s,
+                        is_auto_rollover=True,
+                    )
+                    tick += 1
+                    session_ticks = 1
+                    next_wall = time.monotonic()
+                    continue
 
                 if pace_realtime:
                     next_wall += LIVE_FRAME_PERIOD_S
