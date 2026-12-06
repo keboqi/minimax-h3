@@ -428,6 +428,39 @@
     }
   }
 
+  function populateLanguageSelect(sel, { includeAuto = false, includeInherit = false, projectLang = "" } = {}) {
+    if (!sel) return;
+    const langs = state.boot?.languages || [
+      { code: "en", label: "English" },
+      { code: "zh", label: "中文 (Chinese)" },
+      { code: "ja", label: "日本語 (Japanese)" },
+      { code: "ko", label: "한국어 (Korean)" },
+      { code: "es", label: "Español (Spanish)" },
+      { code: "fr", label: "Français (French)" },
+      { code: "de", label: "Deutsch (German)" },
+      { code: "pt", label: "Português (Portuguese)" },
+      { code: "ru", label: "Русский (Russian)" },
+    ];
+    const opts = [];
+    if (includeAuto) opts.push(h("option", { value: "auto", text: "Auto-detect" }));
+    if (includeInherit) {
+      const tag = projectLang && projectLang !== "auto" ? projectLang.toUpperCase() : "Auto";
+      opts.push(h("option", { value: "", text: `Inherit (${tag})` }));
+    }
+    for (const item of langs) {
+      opts.push(h("option", { value: item.code, text: item.label }));
+    }
+    sel.replaceChildren(...opts);
+  }
+
+  function effectiveSceneLangCode(sc) {
+    const scLang = (sc?.language || "").trim().toLowerCase();
+    if (scLang) return scLang;
+    const pLang = (state.project?.language || "auto").trim().toLowerCase();
+    if (pLang && pLang !== "auto") return pLang;
+    return state.scriptLanguage || "en";
+  }
+
   function renderStep1Script() {
     if (!state.project) return;
     const scenes = state.project.scenes || [];
@@ -435,6 +468,11 @@
 
     $("episode-title").value = state.project.title || "";
     $("topic-or-draft").value = state.project.topic_or_draft || "";
+    const projLangSel = $("project-language");
+    if (projLangSel) {
+      populateLanguageSelect(projLangSel, { includeAuto: true });
+      projLangSel.value = state.project.language || "auto";
+    }
     document.querySelectorAll("#input-mode-seg button").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.mode === (state.project.input_mode || "topic")));
     });
@@ -474,6 +512,11 @@
     $("edit-scene-id").textContent = sc.scene_id;
     $("edit-scene-title").value = sc.title;
     $("edit-scene-duration").value = String(sc.target_duration_s || 60);
+    const scLangSel = $("edit-scene-language");
+    if (scLangSel) {
+      populateLanguageSelect(scLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
+      scLangSel.value = sc.language || "";
+    }
     $("cue-label-a").textContent = nameA;
     $("cue-label-b").textContent = nameB;
     $("cue-role-a").textContent = sc.first_speaker === "host_a" ? "Opens conversation" : "Listens & responds";
@@ -695,12 +738,19 @@
         h("option", { value: m.id, selected: m.id === curModel, text: m.label }),
       ));
     }
+    const parSel = $("render-parallel-select");
+    if (parSel) {
+      const curPar = String(state.project.serving?.parallel_scenes || 2);
+      parSel.value = curPar;
+      parSel.disabled = state.project.serving?.backend !== "haru_vllm";
+    }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [] };
     const strip = $("render-scene-strip");
 
     strip.replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
+      const effLang = effectiveSceneLangCode(sc).toUpperCase();
       return h("button", {
         type: "button",
         class: "strip-tile",
@@ -708,7 +758,7 @@
         onclick: () => { state.sceneIdx = idx; renderStep3Render(); },
       },
         h("div", { class: "row-between" },
-          h("span", { class: "mono small", text: sc.scene_id }),
+          h("span", { class: "mono small", text: `${sc.scene_id} · ${effLang}` }),
           h("span", { class: "mono small muted", text: fmtTime(row.start_ms || 0) }),
         ),
         h("strong", { text: sc.title }),
@@ -725,14 +775,23 @@
       $("render-inspector-title").textContent = "No scenes planned yet";
       return;
     }
-    $("render-inspector-title").textContent = `${sc.scene_id} · ${sc.title}`;
+    const effLang = effectiveSceneLangCode(sc).toUpperCase();
+    $("render-inspector-title").textContent = `${sc.scene_id} · ${sc.title} [${effLang}]`;
     $("render-inspector-meta").textContent = `${row.frames || 0} frames · ${(row.duration_samples || 0).toLocaleString()} smp @ 24 kHz`;
     const prevId = state.sceneIdx > 0 ? scenes[state.sceneIdx - 1].scene_id : null;
-    $("render-chain-strip").textContent = prevId
-      ? `[20 s Shared Preset Anchor] + [3.5 s tail of ${prevId}] → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`
-      : `[20 s Shared Preset Anchor] (Cold start) → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`;
+    const parCount = Number(state.project.serving?.parallel_scenes || 2);
+    $("render-chain-strip").textContent = parCount > 1 && state.project.serving?.backend === "haru_vllm"
+      ? `vLLM-Omni ${parCount}× parallel (${parCount * 2} duplex sessions · 0 extra VRAM) → [20 s Preset Anchor] → ${sc.scene_id} [${effLang}] → 5 PAD + 30 ms fade`
+      : prevId
+        ? `[20 s Shared Preset Anchor] + [3.5 s tail of ${prevId}] → ${sc.scene_id} [${effLang}] → 5 mutual PAD frames + 30 ms cosine fade`
+        : `[20 s Shared Preset Anchor] (Cold start) → ${sc.scene_id} [${effLang}] → 5 mutual PAD frames + 30 ms cosine fade`;
 
     $("retry-duration-s").value = String(sc.target_duration_s || 60);
+    const retryLangSel = $("retry-scene-language");
+    if (retryLangSel) {
+      populateLanguageSelect(retryLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
+      retryLangSel.value = sc.language || "";
+    }
     $("retry-cfg").value = String(sc.guidance_scale || 1.7);
     $("retry-cfg-val").textContent = Number(sc.guidance_scale || 1.7).toFixed(2);
     $("retry-tweak").value = sc.director_tweak || "";
@@ -1235,6 +1294,11 @@
     $("live-persona-a").value = spks.host_a.speaking_style || "";
     $("live-persona-b").value = spks.host_b.speaking_style || "";
     $("live-twist").value = "";
+    const liveLangSel = $("live-language");
+    if (liveLangSel) {
+      populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
+      liveLangSel.value = (state.project.language && state.project.language !== "auto") ? state.project.language : "";
+    }
     liveSim.firstSpeaker = sc?.first_speaker || "host_a";
   }
 
@@ -1242,6 +1306,11 @@
     if (!state.project) return;
     renderLanguageWarnings();
     seedLiveFieldsFromProject(false);
+    const liveLangSel = $("live-language");
+    if (liveLangSel && !liveLangSel.options.length) {
+      populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
+      liveLangSel.value = (state.project.language && state.project.language !== "auto") ? state.project.language : "";
+    }
     const nameA = state.project.speakers.host_a.name || "Host A";
     const nameB = state.project.speakers.host_b.name || "Host B";
     $("live-name-a").textContent = `Host A · ${nameA}`;
@@ -1263,6 +1332,7 @@
       persona_a: $("live-persona-a").value.trim(),
       persona_b: $("live-persona-b").value.trim(),
       twist: $("live-twist").value.trim(),
+      language: $("live-language")?.value || "",
       first_speaker: liveSim.firstSpeaker,
       guidance_scale: Number($("live-cfg").value || 1.7),
     };
@@ -1497,6 +1567,19 @@
 
   // Step 1 controls
   $("episode-title").addEventListener("input", (e) => { if (state.project) state.project.title = e.target.value; });
+  $("project-language").addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.language = e.target.value || "auto";
+    await persistProject({ language: state.project.language });
+    toast(`Project language set to ${e.target.selectedOptions[0]?.textContent || state.project.language}.`);
+  }));
+  $("edit-scene-language").addEventListener("change", guard(async (e) => {
+    const sc = activeScene();
+    if (!sc || !state.project) return;
+    sc.language = e.target.value || "";
+    await persistProject({ scenes: state.project.scenes });
+    toast(`${sc.scene_id} language set to ${e.target.selectedOptions[0]?.textContent || "Inherit"}.`);
+  }));
   $("topic-or-draft").addEventListener("input", (e) => { if (state.project) state.project.topic_or_draft = e.target.value; });
   $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.title = e.target.value; });
   $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_a = e.target.value; });
@@ -1603,7 +1686,8 @@
     const res = await api.post(`/project/script/prompt?id=${encodeURIComponent(state.project.project_id)}`, {
       topic_or_draft: $("topic-or-draft").value,
       input_mode: state.project.input_mode,
-      scene_count: Number($("plan-scene-count").value || 5),
+      language: $("project-language")?.value || state.project.language || "auto",
+      scene_count: Number($("plan-scene-count").value || 4),
       target_seconds: $("plan-target-sec").value,
     });
     await copyText(res.prompt);
@@ -1632,7 +1716,8 @@
       const res = await api.post(`/project/script/generate?id=${encodeURIComponent(state.project.project_id)}`, {
         topic_or_draft: $("topic-or-draft").value,
         input_mode: state.project.input_mode,
-        scene_count: Number($("plan-scene-count").value || 5),
+        language: $("project-language")?.value || state.project.language || "auto",
+        scene_count: Number($("plan-scene-count").value || 4),
         target_seconds: $("plan-target-sec").value,
         writer: currentWriterPayload(),
       });
@@ -1735,6 +1820,22 @@
     toast(`Switched Haru model to ${e.target.value}.`);
   }));
 
+  $("render-parallel-select").addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.serving.parallel_scenes = Math.max(1, Math.min(4, Number(e.target.value || 2)));
+    renderStep3Render();
+    await persistProject({ serving: state.project.serving });
+    toast(`Batch concurrency set to ${state.project.serving.parallel_scenes}× chapter(s) (${state.project.serving.parallel_scenes * 2} vLLM sessions).`);
+  }));
+
+  $("retry-scene-language").addEventListener("change", guard(async (e) => {
+    const sc = activeScene();
+    if (!sc || !state.project) return;
+    sc.language = e.target.value || "";
+    await persistProject({ scenes: state.project.scenes });
+    toast(`${sc.scene_id} language set to ${e.target.selectedOptions[0]?.textContent || "Inherit"}.`);
+  }));
+
   $("edit-scene-duration").addEventListener("input", (e) => {
     const sc = activeScene();
     const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
@@ -1760,9 +1861,12 @@
 
   $("btn-render-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {});
+    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
+    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
+      parallel_scenes: par,
+    });
     startPollingRun(res.run.id);
-    toast("Started batch dual-stem Haru render.");
+    toast(par > 1 ? `Started ${par}× parallel vLLM-Omni batch render (${par * 2} duplex sessions).` : "Started sequential batch dual-stem Haru render.");
   }));
 
   $("btn-render-one").addEventListener("click", guard(async () => {
@@ -1770,6 +1874,7 @@
     if (!state.project || !sc) return;
     const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
       scene_id: sc.scene_id,
+      language: $("retry-scene-language")?.value ?? (sc.language || ""),
       target_duration_s: Math.max(20, Math.min(300, Math.round(Number($("retry-duration-s").value || sc.target_duration_s || 60)))),
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
@@ -1981,6 +2086,9 @@
     $("live-persona-a").value = sc.persona_a;
     $("live-persona-b").value = sc.persona_b;
     $("live-twist").value = "";
+    if ($("live-language")) {
+      $("live-language").value = key.startsWith("zh_") ? "zh" : "en";
+    }
     liveSim.firstSpeaker = sc.first_speaker || "host_a";
     renderLiveStudio();
     toast("Loaded scenario into Live Director Console.");

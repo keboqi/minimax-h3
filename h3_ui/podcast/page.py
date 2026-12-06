@@ -121,7 +121,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "timeline": tl,
             "exports": exports,
             "vram": haru_serving.vram_lifecycle_status(proj),
-            "script_language": podcast_speakers.detect_project_language(proj),
+            "script_language": podcast_speakers.resolve_project_language(proj),
             "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
             "active_run": active.public(project_id) if active else None,
         }
@@ -150,6 +150,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 {"id": "higurashi-ai/Haru-122B-A10B-Preview", "label": "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)"},
             ],
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
+            "languages": [{"code": c, "label": label} for c, label in podcast_schema.PODCAST_LANGUAGES],
+            "max_parallel_scenes": podcast_schema.MAX_PARALLEL_SCENES,
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
@@ -189,7 +191,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         st = store()
 
         def mutate(proj: dict[str, Any]) -> None:
-            for key in ("title", "topic_or_draft", "input_mode", "export_sample_rate"):
+            for key in ("title", "language", "topic_or_draft", "input_mode", "export_sample_rate"):
                 if key in body:
                     proj[key] = body[key]
             if isinstance(body.get("serving"), dict):
@@ -231,6 +233,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = store().load(id)
         source = str(body.get("topic_or_draft") if "topic_or_draft" in body else proj.get("topic_or_draft") or "")
         input_mode = str(body.get("input_mode") or proj.get("input_mode") or "topic")
+        lang = str(body.get("language") or proj.get("language") or "auto")
         prompt = planner.build_script_prompt(
             source,
             input_mode=input_mode,
@@ -238,6 +241,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             host_b=proj["speakers"]["host_b"],
             scene_count=int(body.get("scene_count") or 4),
             target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
+            language=lang,
         )
         return {"prompt": prompt}
 
@@ -301,6 +305,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         snap = st.load(id)
         source = str(body.get("topic_or_draft") if "topic_or_draft" in body else snap.get("topic_or_draft") or "")
         input_mode = str(body.get("input_mode") or snap.get("input_mode") or "topic")
+        lang = str(body.get("language") or snap.get("language") or "auto")
         with owner_context(owner):
             res = planner.generate_script_scenes(
                 source,
@@ -309,6 +314,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 host_b=snap["speakers"]["host_b"],
                 scene_count=int(body.get("scene_count") or 4),
                 target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
+                language=lang,
                 **_writer_kwargs(body),
             )
 
@@ -318,6 +324,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             nonlocal speakers_updated
             if res.get("title") and body.get("apply_title", True):
                 proj["title"] = res["title"]
+            if "language" in body:
+                proj["language"] = body["language"]
             speakers_updated = _apply_parsed_speakers(proj, res.get("speakers"))
             proj["topic_or_draft"] = source
             proj["input_mode"] = input_mode
@@ -437,7 +445,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 nm = str(cfg.get("name") or "").strip()
                 desc = str(cfg.get("voice_description") or cfg.get("speaking_style") or "").strip()
                 prev = str(cfg.get("preview_text") or "").strip()
-                lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+                req_lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+                lang = podcast_speakers.voice_design_language_for_text(
+                    prev, req_lang, project_language=str(proj_snap.get("language") or "")
+                )
                 if not nm or not desc or not prev:
                     label = "Host A" if r == "host_a" else "Host B"
                     raise H3Error(f"{label} needs a speaker name, voice description, and preview speech before Voice Design.")
@@ -447,7 +458,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             nm = str(body.get("name") if "name" in body else cfg.get("name") or "").strip()
             desc = str(body.get("description") if "description" in body else cfg.get("voice_description") or "").strip()
             prev = str(body.get("preview_text") if "preview_text" in body else cfg.get("preview_text") or "").strip()
-            lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+            req_lang = str(body.get("language") or cfg.get("voice_language") or "Auto")
+            lang = podcast_speakers.voice_design_language_for_text(
+                prev, req_lang, project_language=str(proj_snap.get("language") or "")
+            )
             if not nm or not desc or not prev:
                 raise H3Error("Enter a speaker name, voice description, and preview text.")
             targets.append({"role": role, "name": nm, "description": desc, "preview_text": prev, "language": lang})
@@ -540,6 +554,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         guidance_override = body.get("guidance_scale")
         tweak_override = body.get("director_tweak")
         duration_override = body.get("target_duration_s")
+        language_override = (
+            podcast_schema.normalize_language_code(body.get("language"), allow_auto=False, allow_inherit=True)
+            if "language" in body
+            else None
+        )
+        parallel_override = int(body["parallel_scenes"]) if body.get("parallel_scenes") is not None else None
+        if parallel_override is not None:
+            parallel_override = max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override))
 
         if scene_id:
             indices = [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
@@ -548,46 +570,59 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         else:
             indices = list(range(len(proj["scenes"])))
 
+        eff_par = (
+            1
+            if len(indices) <= 1 or proj["serving"].get("backend") != "haru_vllm"
+            else max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override or int(proj["serving"].get("parallel_scenes") or 2), len(indices)))
+        )
+        mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"
         run = PageRun(
             owner=owner,
             storyboard_id=id,
             kind="render",
-            status=f"Preparing Haru dual-stem render ({len(indices)} scene(s))…",
+            status=f"Preparing Haru dual-stem render ({len(indices)} chapter(s) · {mode_note})…",
         )
 
         def work(active_run: PageRun) -> None:
             def _do(*_args):
                 cur = st.load(id)
                 pdir = st.project_dir(id)
-                for step_num, idx in enumerate(indices, start=1):
-                    sid = cur["scenes"][idx]["scene_id"]
-                    active_run.status = f"Rendering {sid} ({step_num}/{len(indices)})…"
-                    yield active_run.status
-                    res = haru_serving.render_dual_stem_scene(
-                        cur,
-                        pdir,
-                        idx,
-                        services.runtime(),
-                        free_gpu=services.free_gpu,
-                        hf_token=services.hf_token(),
-                        guidance_scale=float(guidance_override) if guidance_override is not None else None,
-                        director_tweak=str(tweak_override) if tweak_override is not None else None,
-                        target_duration_s=int(duration_override) if duration_override is not None else None,
-                        report=lambda m: setattr(active_run, "status", m),
-                    )
+                yield active_run.status
+
+                def _on_done(idx: int, res: dict[str, Any]) -> None:
+                    sid = res["scene_id"]
                     rendered_scene = cur["scenes"][idx]
 
                     def apply_rendered(latest: dict[str, Any]) -> None:
                         target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
                         if target is not None:
                             target["duration_samples"] = res["duration_samples"]
+                            target["target_duration_s"] = rendered_scene["target_duration_s"]
                             target["guidance_scale"] = rendered_scene["guidance_scale"]
                             target["director_tweak"] = rendered_scene["director_tweak"]
+                            if language_override is not None:
+                                target["language"] = language_override
 
                     st.edit(id, apply_rendered)
                     active_run.revision += 1
+
+                haru_serving.render_dual_stem_scenes_batch(
+                    cur,
+                    pdir,
+                    indices,
+                    services.runtime(),
+                    free_gpu=services.free_gpu,
+                    hf_token=services.hf_token(),
+                    parallel_scenes=parallel_override,
+                    guidance_scale=float(guidance_override) if guidance_override is not None else None,
+                    director_tweak=str(tweak_override) if tweak_override is not None else None,
+                    target_duration_s=int(duration_override) if duration_override is not None else None,
+                    language_override=language_override,
+                    on_scene_done=_on_done,
+                    report=lambda m: setattr(active_run, "status", m),
+                )
                 active_run.message = (
-                    f"Rendered {len(indices)} dual-stem scene(s). Downstream offsets rippled automatically."
+                    f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
                 )
                 active_run.status = "Done."
                 yield active_run.status

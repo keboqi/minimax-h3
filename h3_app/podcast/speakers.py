@@ -18,14 +18,20 @@ from h3_app.audio import voice_design as shared_voice_design
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 
-from .schema import ANCHOR_SECONDS, PREV_TAIL_SECONDS, SAMPLE_RATE_NATIVE
+from .schema import (
+    ANCHOR_SECONDS,
+    PODCAST_LANGUAGE_CODES,
+    PREV_TAIL_SECONDS,
+    SAMPLE_RATE_NATIVE,
+    normalize_language_code,
+)
 
 MIN_REFERENCE_SECONDS = 3.0
 MAX_REFERENCE_SECONDS = 180.0  # 3 minutes
 MIN_TAIL_VOICED_SECONDS = 1.0
 TAIL_VOICED_RMS = 0.012
 
-# Exact trained character-card templates from higurashi-ai/Haru (`haru/assets/card_templates.json`).
+# Exact trained character-card templates from higurashi-ai/Haru (`haru/haru/assets/card_templates.json`).
 # Using non-standard headers causes Haru to stay silent or drift off-topic.
 HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
     "en": {
@@ -42,6 +48,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "gender": {"female": "female", "male": "male"},
         "backchannel": {"low": "sparse", "mid": "moderate", "high": "frequent"},
         "relationship_default": "{name} and {partner} are friendly co-hosts recording a conversational podcast together.",
+        "persona_fallback": "{name} is an engaging, articulate podcast co-host who reacts naturally and keeps the conversation flowing.",
+        "language_rule": "Language rule: Speak strictly in natural English throughout the entire conversation. Do not switch to another language.",
+        "key_points_prefix": "Key points you want to bring up naturally: ",
     },
     "zh": {
         "lead": "你是下面描述的人物，正在和对方进行语音对话。",
@@ -57,6 +66,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "gender": {"female": "女性", "male": "男性"},
         "backchannel": {"low": "少", "mid": "适量", "high": "多"},
         "relationship_default": "{name}和{partner}是默契的播客搭档，正在一起录制对谈节目。",
+        "persona_fallback": "{name}是一位思路清晰、表达自然的播客主持人，善于倾听并接住搭档的话题。",
+        "language_rule": "语言要求：全程只使用自然流畅的中文对话，不要夹杂或切换到英文或其他语言。",
+        "key_points_prefix": "你这一段重点想聊的内容：",
     },
     "ja": {
         "lead": "あなたは以下の人物として、相手と音声で会話します。",
@@ -72,6 +84,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "gender": {"female": "女性", "male": "男性"},
         "backchannel": {"low": "少なめ", "mid": "普通", "high": "多め"},
         "relationship_default": "{name}と{partner}はポッドキャストの共同ホストです。",
+        "persona_fallback": "{name}は自然なテンポで会話を楽しむポッドキャストのホストです。",
+        "language_rule": "言語ルール：会話全体を通して自然な日本語のみで話してください。他の言語に切り替えないでください。",
+        "key_points_prefix": "自然に話したいポイント：",
     },
     "ko": {
         "lead": "당신은 아래에 설명된 인물이며, 상대방과 음성으로 대화합니다.",
@@ -87,12 +102,106 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "gender": {"female": "여성", "male": "남성"},
         "backchannel": {"low": "적음", "mid": "보통", "high": "많음"},
         "relationship_default": "{name}와 {partner}는 함께 팟캐스트를 진행하는 공동 호스트입니다.",
+        "persona_fallback": "{name}는 자연스럽게 대화를 이끌고 공감하는 팟캐스트 진행자입니다.",
+        "language_rule": "언어 규칙: 대화 전체를 자연스러운 한국어로만 진행하세요. 다른 언어로 전환하지 마세요.",
+        "key_points_prefix": "자연스럽게 이야기하고 싶은 핵심 내용: ",
+    },
+    "es": {
+        "lead": "Eres la persona descrita a continuación y conversas de viva voz con la otra persona.",
+        "headers": {
+            "persona": "[Tu perfil]",
+            "name": "[Tu nombre]",
+            "gender": "[Tu género]",
+            "backchannel": "[Tus respuestas breves]",
+            "other_name": "[Nombre de la otra persona]",
+            "relationship": "[Relación]",
+            "situation": "[Situación]",
+        },
+        "gender": {"female": "mujer", "male": "hombre"},
+        "backchannel": {"low": "pocas", "mid": "moderadas", "high": "muchas"},
+        "relationship_default": "{name} y {partner} son copresentadores de un pódcast conversacional.",
+        "persona_fallback": "{name} es un presentador de pódcast cercano y expresivo que conversa con naturalidad.",
+        "language_rule": "Regla de idioma: Habla únicamente en español natural durante toda la conversación. No cambies de idioma.",
+        "key_points_prefix": "Puntos clave que quieres comentar con naturalidad: ",
+    },
+    "fr": {
+        "lead": "Vous êtes la personne décrite ci-dessous et vous parlez de vive voix avec l'autre personne.",
+        "headers": {
+            "persona": "[Votre profil]",
+            "name": "[Votre nom]",
+            "gender": "[Votre genre]",
+            "backchannel": "[Vos réactions d'écoute]",
+            "other_name": "[Nom de l'autre personne]",
+            "relationship": "[Relation]",
+            "situation": "[Situation]",
+        },
+        "gender": {"female": "femme", "male": "homme"},
+        "backchannel": {"low": "peu", "mid": "modérées", "high": "fréquentes"},
+        "relationship_default": "{name} et {partner} coaniment un podcast conversationnel ensemble.",
+        "persona_fallback": "{name} est un animateur de podcast chaleureux et vif qui réagit naturellement.",
+        "language_rule": "Règle de langue : Parlez uniquement en français naturel tout au long de la conversation. Ne changez pas de langue.",
+        "key_points_prefix": "Points clés à aborder naturellement : ",
+    },
+    "de": {
+        "lead": "Du bist die unten beschriebene Person und sprichst mit der anderen Person.",
+        "headers": {
+            "persona": "[Deine Persona]",
+            "name": "[Dein Name]",
+            "gender": "[Dein Geschlecht]",
+            "backchannel": "[Deine kurzen Rückmeldungen]",
+            "other_name": "[Name der anderen Person]",
+            "relationship": "[Beziehung]",
+            "situation": "[Situation]",
+        },
+        "gender": {"female": "weiblich", "male": "männlich"},
+        "backchannel": {"low": "wenige", "mid": "mittel", "high": "häufig"},
+        "relationship_default": "{name} und {partner} moderieren gemeinsam einen lockeren Podcast.",
+        "persona_fallback": "{name} ist ein lebendiger, aufmerksamer Podcast-Moderator mit natürlichem Gesprächsstil.",
+        "language_rule": "Sprachregel: Sprich während des gesamten Gesprächs ausschließlich natürliches Deutsch. Wechsle nicht die Sprache.",
+        "key_points_prefix": "Punkte, die du natürlich einbringen möchtest: ",
+    },
+    "pt": {
+        "lead": "Você é a pessoa descrita abaixo e conversa por voz com a outra pessoa.",
+        "headers": {
+            "persona": "[Seu perfil]",
+            "name": "[Seu nome]",
+            "gender": "[Seu gênero]",
+            "backchannel": "[Suas respostas curtas]",
+            "other_name": "[Nome da outra pessoa]",
+            "relationship": "[Relação]",
+            "situation": "[Situação]",
+        },
+        "gender": {"female": "mulher", "male": "homem"},
+        "backchannel": {"low": "poucas", "mid": "moderadas", "high": "muitas"},
+        "relationship_default": "{name} e {partner} apresentam juntos um podcast descontraído.",
+        "persona_fallback": "{name} é um apresentador de podcast expressivo que conversa com naturalidade.",
+        "language_rule": "Regra de idioma: Fale exclusivamente em português natural durante toda a conversa. Não mude de idioma.",
+        "key_points_prefix": "Pontos principais que você quer trazer naturalmente: ",
+    },
+    "ru": {
+        "lead": "Вы — человек, описанный ниже, и разговариваете вслух с собеседником.",
+        "headers": {
+            "persona": "[Ваш образ]",
+            "name": "[Ваше имя]",
+            "gender": "[Ваш пол]",
+            "backchannel": "[Ваши короткие реплики]",
+            "other_name": "[Имя собеседника]",
+            "relationship": "[Отношения]",
+            "situation": "[Ситуация]",
+        },
+        "gender": {"female": "женщина", "male": "мужчина"},
+        "backchannel": {"low": "мало", "mid": "умеренно", "high": "много"},
+        "relationship_default": "{name} и {partner} — соведущие разговорного подкаста.",
+        "persona_fallback": "{name} — живой и внимательный ведущий подкаста, говорящий естественно и увлечённо.",
+        "language_rule": "Языковое правило: Говорите исключительно на естественном русском языке на протяжении всей беседы. Не переключайтесь на другие языки.",
+        "key_points_prefix": "Ключевые мысли, которые стоит естественно обсудить: ",
     },
 }
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _KANA_RE = re.compile(r"[\u3040-\u30ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _FEMALE_RE = re.compile(r"\b(?:female|woman|girl|soprano|alto|mezzo|she|her)\b|女", re.IGNORECASE)
 _MALE_RE = re.compile(r"\b(?:male|man|boy|baritone|tenor|bass|he|him)\b|男", re.IGNORECASE)
@@ -103,38 +212,56 @@ _CODE_TO_VD_LANGUAGE = {
     "zh": "Chinese",
     "ja": "Japanese",
     "ko": "Korean",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "ru": "Russian",
 }
+_CODE_TO_DISPLAY_NAME = dict(_CODE_TO_VD_LANGUAGE)
 
 
 def detect_language_code(text: str) -> str:
-    """Detect primary language code (`en`, `zh`, `ja`, `ko`) from spoken/script text."""
+    """Detect primary Haru language code (`en`, `zh`, `ja`, `ko`, `ru`, ...) from spoken/script text."""
     s = str(text or "").strip()
     if not s:
         return "en"
     kana = len(_KANA_RE.findall(s))
     hangul = len(_HANGUL_RE.findall(s))
+    cyrillic = len(_CYRILLIC_RE.findall(s))
     cjk = len(_CJK_RE.findall(s))
     latin = len(_LATIN_RE.findall(s))
     if kana >= 2:
         return "ja"
     if hangul >= 2:
         return "ko"
+    if cyrillic >= 3 and cyrillic >= latin:
+        return "ru"
     if cjk >= 3 and cjk * 2 >= latin:
         return "zh"
     return "en"
 
 
-def voice_design_language_for_text(preview_text: str, requested: str = "Auto") -> str:
-    """Resolve `Auto` to an explicit Voice Design language matching `preview_text`."""
+def voice_design_language_for_code(code: str) -> str:
+    """Map a Haru language code (`en`, `zh`, ...) to its Voice Design language name (`English`, `Chinese`, ...)."""
+    norm = normalize_language_code(code, allow_auto=True)
+    return _CODE_TO_VD_LANGUAGE.get(norm, "Auto")
+
+
+def voice_design_language_for_text(preview_text: str, requested: str = "Auto", *, project_language: str = "") -> str:
+    """Resolve `Auto` to an explicit Voice Design language using explicit project language or `preview_text`."""
     req = str(requested or "Auto").strip()
     if req and req.lower() != "auto":
         return req
+    proj_norm = normalize_language_code(project_language, allow_auto=True)
+    if proj_norm in PODCAST_LANGUAGE_CODES:
+        return _CODE_TO_VD_LANGUAGE.get(proj_norm, "Auto")
     code = detect_language_code(preview_text)
     return _CODE_TO_VD_LANGUAGE.get(code, "Auto")
 
 
 def detect_project_language(project: dict[str, Any]) -> str:
-    """Detect the dominant spoken language (`en`, `zh`, `ja`, `ko`) of a podcast project."""
+    """Detect the dominant spoken language from a podcast project's text (ignoring explicit override)."""
     chunks: list[str] = []
     for sc in project.get("scenes") or []:
         for turn in sc.get("display_script") or []:
@@ -152,6 +279,23 @@ def detect_project_language(project: dict[str, Any]) -> str:
     return detect_language_code("\n".join(chunks))
 
 
+def resolve_project_language(project: dict[str, Any]) -> str:
+    """Return the project's explicit Haru language code (`en`, `zh`, ...), or auto-detected fallback."""
+    explicit = normalize_language_code(project.get("language"), allow_auto=True)
+    if explicit in PODCAST_LANGUAGE_CODES:
+        return explicit
+    return detect_project_language(project)
+
+
+def resolve_scene_language(project: dict[str, Any], scene: dict[str, Any] | None) -> str:
+    """Return a scene's explicit Haru language override, else the project's resolved language."""
+    if isinstance(scene, dict):
+        scene_lang = normalize_language_code(scene.get("language"), allow_auto=False, allow_inherit=True)
+        if scene_lang in PODCAST_LANGUAGE_CODES:
+            return scene_lang
+    return resolve_project_language(project)
+
+
 def _preset_language_code(transcript: str) -> str:
     txt = str(transcript or "").strip()
     if not txt or _AUTO_PLACEHOLDER_RE.match(txt):
@@ -160,9 +304,14 @@ def _preset_language_code(transcript: str) -> str:
 
 
 def check_language_mismatches(project: dict[str, Any], runtime: RuntimeConfig) -> list[str]:
-    """Warn if a bound speaker preset's language disagrees with the episode's script language."""
-    script_lang = detect_project_language(project)
-    lang_names = {"en": "English", "zh": "Chinese", "ja": "Japanese", "ko": "Korean"}
+    """Warn if a bound speaker preset's language disagrees with the episode's or a chapter's target language."""
+    proj_lang = resolve_project_language(project)
+    scene_overrides = {
+        resolve_scene_language(project, sc)
+        for sc in (project.get("scenes") or [])
+        if normalize_language_code(sc.get("language"), allow_auto=False, allow_inherit=True) in PODCAST_LANGUAGE_CODES
+    }
+    target_langs = [proj_lang, *sorted(scene_overrides - {proj_lang})]
     warnings: list[str] = []
     for role, label in (("host_a", "Host A"), ("host_b", "Host B")):
         spk = (project.get("speakers") or {}).get(role) or {}
@@ -174,13 +323,18 @@ def check_language_mismatches(project: dict[str, Any], runtime: RuntimeConfig) -
         except Exception:
             continue
         preset_lang = _preset_language_code(preset.transcript)
-        if preset_lang and preset_lang != script_lang:
-            warnings.append(
-                f"{label} ({preset.name}) uses a {lang_names.get(preset_lang, preset_lang)} voice clip, "
-                f"but the script/cues are {lang_names.get(script_lang, script_lang)}. "
-                f"Haru's reference clip sets its spoken language — bind a {lang_names.get(script_lang, script_lang)} voice "
-                f"or rewrite the script in {lang_names.get(preset_lang, preset_lang)} to avoid random language switching."
-            )
+        if not preset_lang:
+            continue
+        for target_lang in target_langs:
+            if preset_lang != target_lang:
+                p_name = _CODE_TO_DISPLAY_NAME.get(preset_lang, preset_lang)
+                t_name = _CODE_TO_DISPLAY_NAME.get(target_lang, target_lang)
+                warnings.append(
+                    f"{label} ({preset.name}) uses a {p_name} voice clip, "
+                    f"but the target podcast language is {t_name}. "
+                    f"Haru's reference audio strongly drives spoken language — bind or synthesize a {t_name} voice "
+                    f"in Step 2, or switch the Language setting to {p_name} to prevent random language switching."
+                )
     return warnings
 
 
@@ -457,11 +611,17 @@ def compile_render_card(
     tmpl = HARU_CARD_TEMPLATES.get(lang, HARU_CARD_TEMPLATES["en"])
     headers = tmpl["headers"]
 
-    # Persona: natural description in the matching language (avoid mixing English style notes into a Chinese card).
-    if lang == "zh" and not _CJK_RE.search(style):
-        persona = f"{name}是一位思路清晰、表达自然的播客主持人，善于倾听并接住搭档的话题。"
+    # Persona: natural description in the matching language (avoid mixing foreign-script default persona text).
+    script_mismatch = (
+        (lang == "zh" and not _CJK_RE.search(style))
+        or (lang == "ja" and not (_KANA_RE.search(style) or _CJK_RE.search(style)))
+        or (lang == "ko" and not _HANGUL_RE.search(style))
+        or (lang == "ru" and not _CYRILLIC_RE.search(style))
+    )
+    if not style or script_mismatch:
+        persona = tmpl["persona_fallback"].format(name=name)
     else:
-        persona = style or f"{name} is an engaging, articulate podcast co-host who reacts naturally and keeps the conversation flowing."
+        persona = style
 
     gender_key = _infer_haru_gender_key(host_cfg)
     gender_val = tmpl["gender"].get(gender_key, "")
@@ -469,16 +629,13 @@ def compile_render_card(
     bc_val = tmpl["backchannel"].get(bc_key, tmpl["backchannel"]["mid"])
     relationship = tmpl["relationship_default"].format(name=name, partner=partner_name)
 
-    # Situation: pure natural conversational brief (no meta "frame 0" jargon — `speak_first` handles turn start).
-    sit_parts: list[str] = []
+    # Situation: pure natural conversational brief + explicit native-language lock so Haru stays strictly on-language.
+    sit_parts: list[str] = [tmpl["language_rule"]]
     if situation.strip():
         sit_parts.append(situation.strip())
     clean_lines = [ln.strip() for ln in (key_lines or []) if ln.strip()]
     if clean_lines:
-        if lang == "zh":
-            sit_parts.append("你这一段重点想聊的内容：" + " ".join(clean_lines))
-        else:
-            sit_parts.append("Key points you want to bring up naturally: " + " ".join(clean_lines))
+        sit_parts.append(tmpl["key_points_prefix"] + " ".join(clean_lines))
     if director_tweak.strip():
         sit_parts.append(director_tweak.strip())
     situation_text = "\n".join(sit_parts).strip()

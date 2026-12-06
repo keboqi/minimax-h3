@@ -199,7 +199,11 @@
             <span class="eyebrow">Episode</span>
             <input type="text" id="episode-title" maxlength="160" placeholder="Episode title">
           </label>
-          <div class="row-gap">
+          <div class="row-gap wrap-gap">
+            <label class="inline-field">
+              <span class="small muted">Language</span>
+              <select id="project-language" aria-label="Project language"></select>
+            </label>
             <button type="button" class="btn btn-small" id="btn-toggle-json" aria-pressed="false">JSON</button>
             <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save changes</button>
           </div>
@@ -221,6 +225,10 @@
               <input type="text" id="edit-scene-title" class="scene-title-input" placeholder="Chapter title">
             </div>
             <div class="row-gap wrap-gap">
+              <label class="inline-field">
+                <span class="small muted">Lang</span>
+                <select id="edit-scene-language" aria-label="Chapter language override"></select>
+              </label>
               <label class="inline-field">
                 <span class="small muted">Window (s)</span>
                 <input type="number" id="edit-scene-duration" min="20" max="300" step="5" value="60" style="width:74px">
@@ -453,6 +461,12 @@
           </div>
           <div class="row-gap wrap-gap">
             <select id="render-model-select" class="btn btn-small" aria-label="Haru model"></select>
+            <select id="render-parallel-select" class="btn btn-small" aria-label="Parallel vLLM-Omni chapters">
+              <option value="1">1× Sequential (3.5s tail chain)</option>
+              <option value="2">2× Parallel (4 vLLM sessions)</option>
+              <option value="3">3× Parallel (6 vLLM sessions)</option>
+              <option value="4">4× Parallel (8 vLLM sessions)</option>
+            </select>
             <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Step 4</button>
             <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Scenes</button>
           </div>
@@ -495,10 +509,16 @@
             <span class="mono small muted">~3–5 s on NVFP4</span>
           </div>
           <div class="card-body stack-sm">
-            <label class="field">
-              <span class="label">Conversation window (seconds, 20–300)</span>
-              <input type="number" id="retry-duration-s" min="20" max="300" step="5" value="60">
-            </label>
+            <div class="grid-2">
+              <label class="field">
+                <span class="label">Window (s, 20–300)</span>
+                <input type="number" id="retry-duration-s" min="20" max="300" step="5" value="60">
+              </label>
+              <label class="field">
+                <span class="label">Chapter Language</span>
+                <select id="retry-scene-language" aria-label="Retry chapter language"></select>
+              </label>
+            </div>
             <label class="field">
               <span class="row-between"><span class="label">guidance_scale (1.5–1.9)</span><strong class="mono" id="retry-cfg-val">1.7</strong></span>
               <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
@@ -817,10 +837,16 @@
             <span class="mono small muted">Hot-pivot live</span>
           </div>
           <div class="card-body stack-sm scroll-y">
-            <label class="field">
-              <span class="label">Topic</span>
-              <input type="text" id="live-topic" placeholder="What are they discussing right now?">
-            </label>
+            <div class="grid-2">
+              <label class="field">
+                <span class="label">Topic</span>
+                <input type="text" id="live-topic" placeholder="What are they discussing right now?">
+              </label>
+              <label class="field">
+                <span class="label">Spoken Language</span>
+                <select id="live-language" aria-label="Live spoken language"></select>
+              </label>
+            </div>
             <label class="field">
               <span class="label">Shared Background Information &amp; Facts</span>
               <textarea id="live-background" rows="4" placeholder="Facts, context, stakes, or setting both speakers know..."></textarea>

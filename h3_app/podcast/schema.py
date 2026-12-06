@@ -27,11 +27,53 @@ PREV_TAIL_SECONDS = 3.5
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
 SERVING_BACKENDS = ("haru_vllm", "haru_llama")
+DEFAULT_PARALLEL_SCENES = 2
+MAX_PARALLEL_SCENES = 4
 DEFAULT_GUIDANCE_SCALE = 1.7
 GUIDANCE_RANGE = (1.5, 1.9)
 DEFAULT_SCENE_DURATION_S = 60
 SCENE_DURATION_RANGE_S = (20, 300)
 SFX_GAIN_RANGE_DB = (-14.0, -8.0)
+
+# Exact 9 spoken languages supported by higurashi-ai/Haru (`card_templates.json`).
+PODCAST_LANGUAGES: tuple[tuple[str, str], ...] = (
+    ("en", "English"),
+    ("zh", "中文 (Chinese)"),
+    ("ja", "日本語 (Japanese)"),
+    ("ko", "한국어 (Korean)"),
+    ("es", "Español (Spanish)"),
+    ("fr", "Français (French)"),
+    ("de", "Deutsch (German)"),
+    ("pt", "Português (Portuguese)"),
+    ("ru", "Русский (Russian)"),
+)
+PODCAST_LANGUAGE_CODES: frozenset[str] = frozenset(code for code, _ in PODCAST_LANGUAGES)
+
+
+def normalize_language_code(raw: Any, *, allow_auto: bool = True, allow_inherit: bool = False) -> str:
+    val = str(raw or "").strip().lower()
+    aliases = {
+        "english": "en",
+        "chinese": "zh",
+        "mandarin": "zh",
+        "zh-cn": "zh",
+        "zh-tw": "zh",
+        "japanese": "ja",
+        "korean": "ko",
+        "spanish": "es",
+        "french": "fr",
+        "german": "de",
+        "portuguese": "pt",
+        "russian": "ru",
+    }
+    val = aliases.get(val, val)
+    if val in PODCAST_LANGUAGE_CODES:
+        return val
+    if allow_inherit and val in {"", "inherit", "default", "project"}:
+        return ""
+    if allow_auto and val in {"", "auto"}:
+        return "auto"
+    return "" if allow_inherit else ("auto" if allow_auto else "en")
 
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 _SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
@@ -134,12 +176,20 @@ def default_host(role: str) -> dict[str, Any]:
 
 
 def default_serving() -> dict[str, Any]:
+    backend = os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND)
+    default_par = DEFAULT_PARALLEL_SCENES if backend == "haru_vllm" else 1
+    raw_par = os.getenv("H3_PODCAST_HARU_PARALLEL", str(default_par))
+    try:
+        par = max(1, min(MAX_PARALLEL_SCENES, int(raw_par)))
+    except ValueError:
+        par = default_par
     return {
-        "backend": os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND),
+        "backend": backend,
         "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
         "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
         "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"),
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
+        "parallel_scenes": par,
     }
 
 
@@ -148,6 +198,7 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
     return {
         "project_id": pid,
         "title": " ".join(str(title or "Untitled Podcast").split())[:160] or "Untitled Podcast",
+        "language": "auto",
         "topic_or_draft": "",
         "input_mode": "topic",
         "sample_rate_native": SAMPLE_RATE_NATIVE,
@@ -169,6 +220,7 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
 def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
     """Seed a full-length 4-segment (~4 minute) conversational podcast episode with rich Haru personas & scene briefs."""
     proj = new_project_payload("Ep. 14 · Why 122B MoE Runs Live", project_id=project_id)
+    proj["language"] = "en"
     proj["topic_or_draft"] = (
         "A full-length conversational tech podcast episode exploring how Haru-122B-A10B-Preview achieves natural "
         "full-duplex conversation on a single workstation GPU: (1) why 122B total parameters stays fast when sparse MoE "
@@ -439,6 +491,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "scene_id": scene_id,
         "order": index,
         "title": " ".join(str(raw.get("title") or f"Scene {index + 1}").split())[:120],
+        "language": normalize_language_code(raw.get("language"), allow_auto=False, allow_inherit=True),
         "target_duration_s": target_duration_s,
         "duration_samples": duration_samples,
         "first_speaker": first_speaker,
@@ -500,6 +553,12 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     serving["port"] = max(1024, min(65535, int(serving.get("port") or 8098)))
     serving["model_path"] = str(serving.get("model_path") or default_serving()["model_path"]).strip()
     serving["sleep_mode"] = "off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto"
+    raw_par = serving.get("parallel_scenes")
+    try:
+        par_val = int(raw_par) if raw_par is not None else default_serving()["parallel_scenes"]
+    except (TypeError, ValueError):
+        par_val = DEFAULT_PARALLEL_SCENES
+    serving["parallel_scenes"] = max(1, min(MAX_PARALLEL_SCENES, par_val))
 
     raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}
     sfx_bus = {
@@ -528,6 +587,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "project_id": pid,
         "title": " ".join(str(raw.get("title") or "Untitled Podcast").split())[:160] or "Untitled Podcast",
+        "language": normalize_language_code(raw.get("language"), allow_auto=True),
         "topic_or_draft": str(raw.get("topic_or_draft") or ""),
         "input_mode": "draft" if str(raw.get("input_mode") or "topic") == "draft" else "topic",
         "sample_rate_native": SAMPLE_RATE_NATIVE,

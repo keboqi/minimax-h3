@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import atexit
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 from dataclasses import dataclass
 import json
 import math
@@ -21,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 import numpy as np
 import requests
 import websocket
+import yaml
 
 from h3_app import audio_tools, gpu_runtime
 from h3_app.audio import pcm
@@ -33,11 +36,13 @@ from h3_requirements import TORCH_INDEX
 
 from .schema import (
     DEFAULT_GUIDANCE_SCALE,
+    DEFAULT_PARALLEL_SCENES,
     DEFAULT_SCENE_DURATION_S,
     DEFAULT_SERVING_BACKEND,
     FADE_MS,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
+    MAX_PARALLEL_SCENES,
     MUTUAL_PAD_FRAMES,
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
@@ -48,7 +53,7 @@ from .speakers import (
     build_scene_reference_chain,
     check_language_mismatches,
     compile_render_card,
-    detect_project_language,
+    resolve_scene_language,
     resolve_preset_audio,
 )
 
@@ -144,7 +149,48 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
     return venv
 
 
-def _resolve_deploy_config_path(venv: Path, model_path: str) -> Path:
+def build_parallel_deploy_config(
+    base_yaml: Path,
+    target_yaml: Path,
+    *,
+    max_parallel_scenes: int = MAX_PARALLEL_SCENES,
+) -> Path:
+    """Tune a bundled `haru_vllm` deploy YAML so up to `max_parallel_scenes` chapters (2× sessions) run in one GPU batch.
+
+    Proportionally scales `max_model_len` so `max_num_seqs * max_model_len` stays within the exact same
+    `kv_cache_memory_bytes` budget (0 extra VRAM; e.g. 8 sessions × 8,192 tokens ≈ 17 min/session at 7.5 Hz).
+    """
+    par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
+    if par <= 1:
+        return base_yaml
+    data = yaml.safe_load(Path(base_yaml).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return base_yaml
+
+    target_sessions = par * 2
+    duplex = data.setdefault("duplex_session", {})
+    if isinstance(duplex, dict):
+        duplex["max_sessions"] = max(int(duplex.get("max_sessions") or 2), target_sessions)
+
+    stages = data.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, dict):
+                continue
+            orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
+            orig_len = max(4096, int(stage.get("max_model_len") or 32768))
+            if target_sessions > orig_seqs:
+                stage["max_num_seqs"] = target_sessions
+                scaled_len = max(4096, (orig_len * orig_seqs) // target_sessions)
+                stage["max_model_len"] = scaled_len
+
+    target_yaml = Path(target_yaml)
+    target_yaml.parent.mkdir(parents=True, exist_ok=True)
+    target_yaml.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return target_yaml
+
+
+def _resolve_deploy_config_path(venv: Path, model_path: str, *, logs_dir: Path | None = None) -> Path:
     override = os.getenv("H3_PODCAST_HARU_DEPLOY_CONFIG", "").strip()
     if override:
         path = Path(override)
@@ -165,6 +211,15 @@ def _resolve_deploy_config_path(venv: Path, model_path: str) -> Path:
     path = Path(out)
     if not path.is_file():
         raise H3Error(f"haru_vllm deploy config not found at {path}")
+
+    raw_max_par = os.getenv("H3_PODCAST_HARU_MAX_PARALLEL", str(MAX_PARALLEL_SCENES)).strip()
+    try:
+        max_par = max(1, min(MAX_PARALLEL_SCENES, int(raw_max_par)))
+    except ValueError:
+        max_par = MAX_PARALLEL_SCENES
+    if max_par > 1 and logs_dir is not None:
+        tuned = logs_dir / f"{path.stem}_parallel{max_par}.yaml"
+        return build_parallel_deploy_config(path, tuned, max_parallel_scenes=max_par)
     return path
 
 
@@ -384,7 +439,7 @@ class ManagedHaruServer:
             if not vllm_bin.is_file():
                 raise H3Error(f"vLLM CLI not found at {vllm_bin}.")
 
-            deploy_yaml = _resolve_deploy_config_path(venv, self.config.model_path)
+            deploy_yaml = _resolve_deploy_config_path(venv, self.config.model_path, logs_dir=logs_dir)
             download_log = logs_dir / f"haru-download-{time.strftime('%Y%m%d-%H%M%S')}.log"
             resolved_model = _ensure_haru_checkpoint(
                 venv,
@@ -1011,6 +1066,9 @@ def render_dual_stem_scene(
     guidance_scale: float | None = None,
     director_tweak: str | None = None,
     target_duration_s: int | None = None,
+    language_override: str | None = None,
+    chain_prev_scene: bool = True,
+    ensure_server_ready: bool = True,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
@@ -1021,8 +1079,9 @@ def render_dual_stem_scene(
     sid = scene["scene_id"]
 
     cfg = HaruServerConfig.from_project(project)
-    server = shared_haru_server(runtime, cfg)
-    server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
+    if ensure_server_ready:
+        server = shared_haru_server(runtime, cfg)
+        server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
 
     host_a_cfg = project["speakers"]["host_a"]
     host_b_cfg = project["speakers"]["host_b"]
@@ -1031,12 +1090,12 @@ def render_dual_stem_scene(
 
     prev_a = (
         resolve_project_file(project_dir, scenes[scene_index - 1]["stems"]["host_a_wav"])
-        if scene_index > 0
+        if chain_prev_scene and scene_index > 0
         else None
     )
     prev_b = (
         resolve_project_file(project_dir, scenes[scene_index - 1]["stems"]["host_b_wav"])
-        if scene_index > 0
+        if chain_prev_scene and scene_index > 0
         else None
     )
 
@@ -1061,7 +1120,8 @@ def render_dual_stem_scene(
 
     first_speaker = scene.get("first_speaker") or "host_a"
     cues = scene.get("haru_cues") or {}
-    script_lang = detect_project_language(project)
+    scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
+    script_lang = resolve_scene_language(project, scene_for_lang)
     display_lines = scene.get("display_script") or []
     a_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_a"]
     b_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_b"]
@@ -1090,7 +1150,7 @@ def render_dual_stem_scene(
         ref_a_b64 = base64.b64encode(ref_a_chain.read_bytes()).decode("ascii")
         ref_b_b64 = base64.b64encode(ref_b_chain.read_bytes()).decode("ascii")
 
-        report(f"Rendering {sid} via {cfg.backend} ({cfg.base_url}) · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
+        report(f"Rendering {sid} [{script_lang.upper()}] via {cfg.backend} · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
         http_pair = _try_http_dual_scene(
             cfg,
             ref_a_b64=ref_a_b64,
@@ -1124,6 +1184,8 @@ def render_dual_stem_scene(
     scene["target_duration_s"] = eff_duration_s
     scene["guidance_scale"] = round(eff_guidance, 2)
     scene["director_tweak"] = eff_tweak
+    if language_override is not None:
+        scene["language"] = language_override
 
     # If Track 3 SFX cues already exist on disk for this scene, keep sfx.wav length sample-locked.
     if any(resolve_project_file(project_dir, c["file"]).is_file() for c in scene.get("sfx_cues") or []):
@@ -1132,9 +1194,144 @@ def render_dual_stem_scene(
         post.composite_scene_sfx(project, project_dir, scene_index)
     return {
         "scene_id": sid,
+        "language": script_lang,
         "duration_samples": int(len(stem_a)),
         "frames": int(len(stem_a) // FRAME_SAMPLES),
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 3),
         "host_a_wav": str(out_a),
         "host_b_wav": str(out_b),
     }
+
+
+def render_dual_stem_scenes_batch(
+    project: dict[str, Any],
+    project_dir: Path,
+    scene_indices: list[int],
+    runtime: RuntimeConfig,
+    *,
+    free_gpu: Callable[[], None],
+    hf_token: str | None = None,
+    parallel_scenes: int | None = None,
+    guidance_scale: float | None = None,
+    director_tweak: str | None = None,
+    target_duration_s: int | None = None,
+    language_override: str | None = None,
+    on_scene_done: Callable[[int, dict[str, Any]], None] | None = None,
+    report: Callable[[str], None] = lambda _m: None,
+) -> list[dict[str, Any]]:
+    """Render 1 or more podcast chapters, running up to `parallel_scenes` concurrently on vLLM-Omni (`haru_vllm`)."""
+    if not scene_indices:
+        return []
+    cfg = HaruServerConfig.from_project(project)
+    serving_cfg = project.get("serving") if isinstance(project.get("serving"), dict) else {}
+    req_par = parallel_scenes if parallel_scenes is not None else int(serving_cfg.get("parallel_scenes") or DEFAULT_PARALLEL_SCENES)
+    eff_parallel = (
+        1
+        if len(scene_indices) <= 1 or cfg.backend != "haru_vllm"
+        else max(1, min(MAX_PARALLEL_SCENES, int(req_par), len(scene_indices)))
+    )
+
+    if eff_parallel == 1:
+        results: list[dict[str, Any]] = []
+        for step_num, idx in enumerate(scene_indices, start=1):
+            sid = project["scenes"][idx]["scene_id"]
+            report(f"Rendering {sid} ({step_num}/{len(scene_indices)})…")
+            res = render_dual_stem_scene(
+                project,
+                project_dir,
+                idx,
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                guidance_scale=guidance_scale,
+                director_tweak=director_tweak,
+                target_duration_s=target_duration_s,
+                language_override=language_override,
+                chain_prev_scene=True,
+                ensure_server_ready=(step_num == 1),
+                report=report,
+            )
+            results.append(res)
+            if on_scene_done is not None:
+                on_scene_done(idx, res)
+        return results
+
+    # Warm the shared vLLM-Omni server ONCE before launching concurrent duplex chapter workers.
+    server = shared_haru_server(runtime, cfg)
+    server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
+
+    # Snapshot which predecessors already exist on disk before the parallel batch starts so concurrent
+    # workers never read a half-written neighbor stem.
+    preexisting_stems = {
+        idx
+        for idx, sc in enumerate(project.get("scenes") or [])
+        if resolve_project_file(project_dir, sc["stems"]["host_a_wav"]).is_file()
+        and resolve_project_file(project_dir, sc["stems"]["host_b_wav"]).is_file()
+    }
+
+    progress_lock = threading.Lock()
+    active_status: dict[str, str] = {}
+    done_count = 0
+    total = len(scene_indices)
+    results_by_idx: dict[int, dict[str, Any]] = {}
+
+    def _emit_batch_status() -> None:
+        running_bits = [f"{sid}: {st}" for sid, st in sorted(active_status.items())]
+        tail = " | ".join(running_bits[:eff_parallel])
+        if tail:
+            report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done) · {tail}")
+        else:
+            report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done)")
+
+    def _worker(idx: int) -> tuple[int, dict[str, Any]]:
+        sid = project["scenes"][idx]["scene_id"]
+        with progress_lock:
+            active_status[sid] = "starting…"
+            _emit_batch_status()
+
+        def _scene_report(msg: str) -> None:
+            short = msg.replace("Streaming 7.5 Hz dual stems · ", "").strip()
+            with progress_lock:
+                active_status[sid] = short
+                _emit_batch_status()
+
+        res = render_dual_stem_scene(
+            project,
+            project_dir,
+            idx,
+            runtime,
+            free_gpu=free_gpu,
+            hf_token=hf_token,
+            guidance_scale=guidance_scale,
+            director_tweak=director_tweak,
+            target_duration_s=target_duration_s,
+            language_override=language_override,
+            chain_prev_scene=((idx - 1) in preexisting_stems and (idx - 1) not in scene_indices),
+            ensure_server_ready=False,
+            report=_scene_report,
+        )
+        return idx, res
+
+    report(f"Launching {total} chapters in {eff_parallel}× parallel ({eff_parallel * 2} vLLM-Omni duplex sessions)…")
+    with ThreadPoolExecutor(max_workers=eff_parallel, thread_name_prefix="haru-scene") as pool:
+        futures = {
+            pool.submit(contextvars.copy_context().run, _worker, idx): idx
+            for idx in scene_indices
+        }
+        try:
+            for fut in as_completed(futures):
+                idx, res = fut.result()
+                sid = project["scenes"][idx]["scene_id"]
+                with progress_lock:
+                    active_status.pop(sid, None)
+                    done_count += 1
+                    results_by_idx[idx] = res
+                    _emit_batch_status()
+                if on_scene_done is not None:
+                    on_scene_done(idx, res)
+        except Exception:
+            for pending_fut in futures:
+                pending_fut.cancel()
+            raise
+
+    return [results_by_idx[idx] for idx in scene_indices if idx in results_by_idx]

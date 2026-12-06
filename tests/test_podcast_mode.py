@@ -663,20 +663,25 @@ class PodcastFastApiTests(unittest.TestCase):
             sc["duration_samples"] = len(samples)
             return {"scene_id": sc["scene_id"], "duration_samples": len(samples)}
 
-        with mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scene", side_effect=fake_render):
-            started = self.client.post(f"/podcast/api/project/render?id={pid}", json={})
-            self.assertEqual(started.status_code, 200, started.text)
-            run_id = started.json()["run"]["id"]
-            deadline = time.monotonic() + 5.0
-            run_state = None
-            while time.monotonic() < deadline:
-                run_state = self.client.get(f"/podcast/api/runs/{run_id}").json()["run"]
-                if not run_state["active"]:
-                    break
-                time.sleep(0.05)
-            self.assertIsNotNone(run_state)
-            self.assertFalse(run_state["active"])
-            self.assertIsNone(run_state["error"], f"Render run failed: {run_state}")
+        class _FakeReadyServer:
+            def ensure_ready(self, *_args, **_kwargs):
+                pass
+
+        with mock.patch("h3_app.podcast.haru_serving.shared_haru_server", return_value=_FakeReadyServer()):
+            with mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scene", side_effect=fake_render):
+                started = self.client.post(f"/podcast/api/project/render?id={pid}", json={})
+                self.assertEqual(started.status_code, 200, started.text)
+                run_id = started.json()["run"]["id"]
+                deadline = time.monotonic() + 5.0
+                run_state = None
+                while time.monotonic() < deadline:
+                    run_state = self.client.get(f"/podcast/api/runs/{run_id}").json()["run"]
+                    if not run_state["active"]:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(run_state)
+                self.assertFalse(run_state["active"])
+                self.assertIsNone(run_state["error"], f"Render run failed: {run_state}")
 
     def test_podcast_frontend_assets_and_browser_copy_prompt_and_gemini_models(self) -> None:
         import re
@@ -795,14 +800,23 @@ class PodcastFastApiTests(unittest.TestCase):
                 self.assertIn("A female voice:", page.input_value("#design-spk-desc"))
                 self.assertIn("Voice Design tab", page.input_value("#design-spk-text"))
 
-                # Verify all 6 screens (Steps 1–5 + Live Studio) + Step 4 SFX Copy Prompt tab render with zero JS errors.
+                # Verify all 6 screens (Steps 1–5 + Live Studio) + language & parallel controls render with zero JS errors.
                 for step in ("speakers", "render", "align", "mix", "live", "script"):
                     page.click(f".step[data-step='{step}']")
                     self.assertTrue(page.is_visible(f"#screen-{step}"))
+                page.select_option("#project-language", "zh")
+                page.select_option("#edit-scene-language", "en")
+                page.click(".step[data-step='render']")
+                page.select_option("#render-parallel-select", "4")
+                page.wait_for_function("(document.getElementById('render-chain-strip').textContent || '').includes('4× parallel')")
+                self.assertIn("4× parallel", page.text_content("#render-chain-strip") or "")
                 page.click(".step[data-step='live']")
                 self.assertIn("MP3", page.text_content("#live-stream-meta") or "")
                 page.select_option("#live-scenario-select", "ai_coders")
                 self.assertIn("software engineers", page.input_value("#live-topic"))
+                self.assertEqual(page.input_value("#live-language"), "en")
+                page.select_option("#live-scenario-select", "zh_ai_creators")
+                self.assertEqual(page.input_value("#live-language"), "zh")
                 page.click(".step[data-step='align']")
                 page.click("#tab-sfx-llm")
                 self.assertTrue(page.is_visible("#panel-sfx-llm"))
@@ -1005,6 +1019,124 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertGreaterEqual(len(http_mp3), 1024)
         self.assertEqual(http_mp3[0], 0xFF)
         self.assertEqual(http_mp3[1] & 0xE0, 0xE0)
+
+    def test_parallel_vllm_deploy_config_multi_scene_batch_and_language_overrides(self) -> None:
+        import threading
+        import time
+        import yaml
+
+        # 1) Verify deploy YAML tuning scales 2 -> 8 sessions (4 parallel scenes) with 0 extra KV-cache VRAM.
+        base_yaml = self.root / "haru_122b_nvfp4.yaml"
+        base_yaml.write_text(
+            yaml.safe_dump({
+                "pipeline": "haru",
+                "session_mode": "duplex",
+                "duplex_session": {"max_sessions": 2, "warmup_frames": 8},
+                "stages": [{
+                    "stage_id": 0,
+                    "max_num_seqs": 2,
+                    "max_model_len": 32768,
+                    "kv_cache_memory_bytes": 8589934592,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        tuned_path = haru_serving.build_parallel_deploy_config(
+            base_yaml, self.root / "haru_122b_nvfp4_parallel4.yaml", max_parallel_scenes=4
+        )
+        tuned = yaml.safe_load(tuned_path.read_text(encoding="utf-8"))
+        self.assertEqual(tuned["duplex_session"]["max_sessions"], 8)
+        self.assertEqual(tuned["stages"][0]["max_num_seqs"], 8)
+        self.assertEqual(tuned["stages"][0]["max_model_len"], 8192)
+        self.assertEqual(tuned["stages"][0]["kv_cache_memory_bytes"], 8589934592)
+
+        # 2) Verify project + scene language settings persist, drive planner prompt, and drive native Haru cards.
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        proj = created["project"]
+        proj["scenes"][0]["language"] = "en"
+        proj["scenes"][1]["language"] = "zh"
+        proj["scenes"][2]["language"] = "ja"
+        proj["scenes"][3]["language"] = ""  # inherits project language ("zh")
+
+        patched = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={"language": "zh", "serving": {**proj["serving"], "parallel_scenes": 4}, "scenes": proj["scenes"]},
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        updated = patched.json()["project"]
+        self.assertEqual(updated["language"], "zh")
+        self.assertEqual(updated["serving"]["parallel_scenes"], 4)
+        self.assertEqual([s["language"] for s in updated["scenes"]], ["en", "zh", "ja", ""])
+
+        prompt_res = self.client.post(
+            f"/podcast/api/project/script/prompt?id={pid}",
+            json={"topic_or_draft": "AI hardware podcast", "language": "zh"},
+        )
+        self.assertEqual(prompt_res.status_code, 200)
+        self.assertIn("中文", prompt_res.json()["prompt"])
+
+        # Verify card compilation for explicit zh/ja/en injects official Haru headers AND strict language rule.
+        for code, expected_header, expected_rule_frag in (
+            ("en", "[Your Persona]", "strictly in natural English"),
+            ("zh", "【你的人物设定】", "只使用自然流畅的中文"),
+            ("ja", "【あなたの人物設定】", "自然な日本語のみ"),
+            ("fr", "[Votre profil]", "français naturel"),
+        ):
+            card = speakers.compile_render_card(
+                updated["speakers"]["host_a"],
+                partner_name="Maya",
+                situation="Discuss the topic.",
+                is_first_speaker=True,
+                language=code,
+            )
+            self.assertEqual(card["language"], code)
+            self.assertIn(expected_header, card["instructions"])
+            self.assertIn(expected_rule_frag, card["instructions"])
+
+        # 3) Verify parallel multi-scene batch execution runs concurrent chapters and warms server only once.
+        pdir = schema.PodcastStore.for_runtime(self.runtime).project_dir(pid)
+        in_flight = {"cur": 0, "peak": 0}
+        seen_langs: dict[str, str] = {}
+        seen_chains: dict[str, bool] = {}
+        guard_lock = threading.Lock()
+        ensure_calls = {"n": 0}
+
+        class _FakeSrv:
+            def ensure_ready(self, *_args, **_kwargs):
+                ensure_calls["n"] += 1
+
+        def _fake_render_scene(project, project_dir, scene_index, _runtime, **kwargs):
+            sc = project["scenes"][scene_index]
+            sid = sc["scene_id"]
+            with guard_lock:
+                in_flight["cur"] += 1
+                in_flight["peak"] = max(in_flight["peak"], in_flight["cur"])
+                seen_langs[sid] = speakers.resolve_scene_language(project, sc)
+                seen_chains[sid] = bool(kwargs.get("chain_prev_scene"))
+            time.sleep(0.08)
+            with guard_lock:
+                in_flight["cur"] -= 1
+            return {"scene_id": sid, "duration_samples": 12 * schema.FRAME_SAMPLES, "language": seen_langs[sid]}
+
+        done_ids: list[str] = []
+        with mock.patch("h3_app.podcast.haru_serving.shared_haru_server", return_value=_FakeSrv()):
+            with mock.patch("h3_app.podcast.haru_serving.render_dual_stem_scene", side_effect=_fake_render_scene):
+                results = haru_serving.render_dual_stem_scenes_batch(
+                    updated,
+                    pdir,
+                    [0, 1, 2, 3],
+                    self.runtime,
+                    free_gpu=lambda: None,
+                    parallel_scenes=4,
+                    on_scene_done=lambda _idx, res: done_ids.append(res["scene_id"]),
+                )
+        self.assertEqual(ensure_calls["n"], 1, "Shared vLLM-Omni server must be warmed once per parallel batch")
+        self.assertEqual(len(results), 4)
+        self.assertEqual(sorted(done_ids), ["sc_01", "sc_02", "sc_03", "sc_04"])
+        self.assertGreaterEqual(in_flight["peak"], 2, "Expected concurrent multi-scene workers in parallel batch mode")
+        self.assertEqual(seen_langs, {"sc_01": "en", "sc_02": "zh", "sc_03": "ja", "sc_04": "zh"})
+        self.assertTrue(all(not chained for chained in seen_chains.values()))
 
 
 if __name__ == "__main__":

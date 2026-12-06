@@ -12,7 +12,14 @@ from h3_app.errors import H3Error
 from h3_app.llm import strip_code_fence
 from h3_app.prompt_writers import common as writer_common
 
-from .schema import DEFAULT_SCENE_DURATION_S, SCENE_DURATION_RANGE_S, SFX_GAIN_RANGE_DB, normalize_scene
+from .schema import (
+    DEFAULT_SCENE_DURATION_S,
+    PODCAST_LANGUAGES,
+    SCENE_DURATION_RANGE_S,
+    SFX_GAIN_RANGE_DB,
+    normalize_language_code,
+    normalize_scene,
+)
 
 _VOICE_SEX_RE = re.compile(
     r"\b(?:fe)?male\b|\bwom[ae]n\b|\bm[ae]n\b|\bgirl|\bboy|\bfeminine\b|\bmasculine\b"
@@ -154,6 +161,7 @@ def build_script_prompt(
     host_b: dict[str, Any] | None = None,
     scene_count: int = 4,
     target_seconds: str | int = DEFAULT_SCENE_DURATION_S,
+    language: str = "auto",
 ) -> str:
     """Build the full copy-pasteable prompt for external chat models or the built-in LLM."""
     source = str(topic_or_draft or "").strip()
@@ -171,13 +179,28 @@ def build_script_prompt(
     note_b = " (saved voice preset already bound — keep this host name)" if bound_b else " (needs Voice Design — tailor name, persona, voice_description, and preview_text to fit the topic)"
     count = max(1, min(30, int(scene_count or 4)))
     dur_s = _parse_target_duration_s(target_seconds, DEFAULT_SCENE_DURATION_S)
+    lang_code = normalize_language_code(language, allow_auto=True)
+    lang_labels = dict(PODCAST_LANGUAGES)
+    if lang_code in lang_labels:
+        lang_line = (
+            f"Target spoken language: {lang_labels[lang_code]} (`{lang_code}`). "
+            f"Write ALL host names, `speaking_style` personas, `backchannels`, `preview_text`, chapter titles, "
+            f"`display_script`, and `haru_cues` (`situation_a`, `situation_b`) STRICTLY in {lang_labels[lang_code]} — "
+            "do NOT mix in other languages. Keep ONLY `voice_description` in English for Voice Design.\n\n"
+        )
+    else:
+        lang_line = (
+            "Language: Match the language of the source material below for title, persona (`speaking_style`), "
+            "chapters (`display_script`, `situation_a`, `situation_b`), backchannels, and `preview_text`; "
+            "keep `voice_description` in English.\n\n"
+        )
     mode_label = "FULL DRAFT MANUSCRIPT (organize into full conversational podcast chapters)" if input_mode == "draft" else "TOPIC PROMPT (write an original full-length conversational podcast)"
     user_block = (
         f"Mode: {mode_label}\n"
         f"Target structure: {count} conversational chapters, ~{dur_s} seconds each (`target_duration_s`: {dur_s}). Give each chapter rich background facts and talking angles so both hosts can talk organically for the full {dur_s}-second window.\n"
         f"Host A (`host_a`): {name_a} — {style_a}{note_a}\n"
         f"Host B (`host_b`): {name_b} — {style_b}{note_b}\n"
-        "Language: Match the language of the source material below for title, persona (`speaking_style`), chapters (`display_script`, `situation_a`, `situation_b`), backchannels, and `preview_text`; keep `voice_description` in English.\n\n"
+        f"{lang_line}"
         "SOURCE MATERIAL:\n"
         f"{source}"
     )
@@ -354,6 +377,7 @@ def parse_script_reply(
                 "scene_id": candidate_id,
                 "order": len(scenes),
                 "title": item.get("title") or f"Scene {len(scenes) + 1}",
+                "language": item.get("language") or "",
                 "target_duration_s": dur_s,
                 "first_speaker": first,
                 "display_script": lines,
@@ -382,6 +406,7 @@ def generate_script_scenes(
     host_b: dict[str, Any] | None = None,
     scene_count: int = 4,
     target_seconds: str | int = DEFAULT_SCENE_DURATION_S,
+    language: str = "auto",
     writer_backend: str = "Gemini",
     gemini_model: str = DEFAULT_GEMINI_PROMPT_MODEL,
     gemini_api_key: str = "",
@@ -398,6 +423,7 @@ def generate_script_scenes(
         host_b=host_b,
         scene_count=scene_count,
         target_seconds=dur_s,
+        language=language,
     )
     user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
     raw_reply, status = writer_common.write_prompt(

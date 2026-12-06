@@ -30,9 +30,11 @@ from .schema import (
     FADE_MS,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
+    PODCAST_LANGUAGE_CODES,
     PREV_TAIL_SECONDS,
     PodcastStore,
     SAMPLE_RATE_NATIVE,
+    normalize_language_code,
     normalize_scene,
     resolve_project_file,
 )
@@ -40,6 +42,7 @@ from .speakers import (
     compile_render_card,
     detect_language_code,
     resolve_preset_audio,
+    resolve_project_language,
 )
 
 LIVE_CROSSFADE_MS = 30
@@ -230,6 +233,7 @@ class LiveDirection:
     persona_a: str = ""
     persona_b: str = ""
     twist: str = ""
+    language: str = ""  # "" / "auto" or explicit Haru language code ("en", "zh", ...)
     first_speaker: str = "host_a"  # "host_a" | "host_b"
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE
 
@@ -242,12 +246,15 @@ class LiveDirection:
         raw_cfg = data.get("guidance_scale")
         cfg = float(raw_cfg) if raw_cfg is not None else base.guidance_scale
         cfg = max(GUIDANCE_RANGE[0], min(GUIDANCE_RANGE[1], cfg))
+        raw_lang = data.get("language") if "language" in data else base.language
+        lang = normalize_language_code(raw_lang, allow_auto=False, allow_inherit=True)
         return cls(
             topic=str(data.get("topic") if "topic" in data else base.topic).strip(),
             background=str(data.get("background") if "background" in data else base.background).strip(),
             persona_a=str(data.get("persona_a") if "persona_a" in data else base.persona_a).strip(),
             persona_b=str(data.get("persona_b") if "persona_b" in data else base.persona_b).strip(),
             twist=str(data.get("twist") if "twist" in data else "").strip(),
+            language=lang,
             first_speaker=first,
             guidance_scale=round(cfg, 2),
         )
@@ -424,8 +431,14 @@ class LiveSimulatorRunner:
         return f"Just moments ago in this conversation: {joined}. React naturally from where you just left off."
 
     def _compile_pair_cards(self, direction: LiveDirection, *, include_recent: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-        probe = f"{direction.topic}\n{direction.background}\n{direction.twist}\n{direction.persona_a}\n{direction.persona_b}"
-        lang = detect_language_code(probe)
+        if direction.language in PODCAST_LANGUAGE_CODES:
+            lang = direction.language
+        else:
+            probe = f"{direction.topic}\n{direction.background}\n{direction.twist}\n{direction.persona_a}\n{direction.persona_b}"
+            proj_explicit = normalize_language_code(self.project.get("language"), allow_auto=True)
+            lang = proj_explicit if proj_explicit in PODCAST_LANGUAGE_CODES else (
+                detect_language_code(probe) if probe.strip() else resolve_project_language(self.project)
+            )
 
         cfg_a = {**self.host_a_cfg}
         cfg_b = {**self.host_b_cfg}
@@ -761,6 +774,7 @@ def save_live_take_to_project(
                 "scene_id": sid,
                 "order": len(proj.get("scenes") or []),
                 "title": title,
+                "language": record.direction.language,
                 "target_duration_s": dur_s,
                 "duration_samples": int(len(stem_a)),
                 "first_speaker": record.direction.first_speaker,
