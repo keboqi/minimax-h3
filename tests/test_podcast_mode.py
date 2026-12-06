@@ -1822,6 +1822,199 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(resolved, str(ready_dir.resolve()))
         self.assertEqual(seen_scripts, [])
 
+    def test_beat_driven_haru_cards_transcript_capture_and_compact_sfx_pipeline(self) -> None:
+        # 1) Ordered two-speaker beats, chapter continuity, and turn-opening lock in compile_scene_cards (EN & ZH).
+        en_proj = schema.example_project_payload(language="en")
+        en_proj["scenes"][0]["render_transcript"] = {
+            "host_a": "So NVFP4 really keeps 122B on one Blackwell card.",
+            "host_b": "Right, zero multi-node overhead.",
+        }
+        card_a0, card_b0, lang0 = speakers.compile_scene_cards(en_proj, 0)
+        self.assertEqual(lang0, "en")
+        self.assertIn("You speak first immediately", card_a0["instructions"])
+        self.assertIn("Let Alex speak first", card_b0["instructions"])
+        self.assertIn("Chapter 1/4", card_a0["instructions"])
+        self.assertIn("1. [YOU · Warm show intro", card_a0["instructions"])
+        self.assertIn("2. [Maya · Chuckle + 10B active MoE reveal]", card_a0["instructions"])
+        self.assertIn("1. [Alex · Warm show intro", card_b0["instructions"])
+        self.assertIn("2. [YOU · Chuckle + 10B active MoE reveal]", card_b0["instructions"])
+
+        # Middle chapter forbids re-introducing the podcast and carries previous chapter summary.
+        card_a1, card_b1, _ = speakers.compile_scene_cards(en_proj, 1)
+        self.assertIn("do NOT re-introduce", card_a1["instructions"])
+        self.assertIn("NVFP4 really keeps 122B", card_a1["instructions"])
+        self.assertIn("You speak first immediately", card_b1["instructions"])
+
+        # Closing chapter instructs wrap-up / sign-off; Chinese cards localize all new direction blocks.
+        card_a3, _, _ = speakers.compile_scene_cards(en_proj, 3)
+        self.assertIn("Final chapter", card_a3["instructions"])
+        zh_proj = schema.example_project_payload(language="zh")
+        zh_a1, zh_b1, zh_lang = speakers.compile_scene_cards(zh_proj, 1)
+        self.assertEqual(zh_lang, "zh")
+        self.assertIn("绝对不要重新欢迎听众", zh_a1["instructions"])
+        self.assertIn("由你率先开口", zh_b1["instructions"])
+
+        # 2) CFG-calibrated sampling tightens temperature as guidance increases.
+        t_lo, _, _ = haru_serving._sampling_for_guidance(1.5)
+        t_hi, _, _ = haru_serving._sampling_for_guidance(1.9)
+        self.assertGreater(t_lo, t_hi)
+
+        # 3) Compact turn-and-gap SFX prompt slashes token overhead by >65% vs per-word format and surfaces real gaps.
+        words: list[dict] = []
+        cursor = 200
+        for i in range(160):
+            spk = "host_a" if (i // 16) % 2 == 0 else "host_b"
+            if i == 80:
+                cursor += 700  # real mutual silence gap
+            words.append({
+                "id": f"w_{i}",
+                "speaker": spk,
+                "word": f"token{i}",
+                "start_ms": cursor,
+                "end_ms": cursor + 180,
+            })
+            cursor += 200
+        en_proj["scenes"][0]["words"] = words
+        compact_prompt = planner.build_sfx_prompt(en_proj, scene_id="sc_01")
+        self.assertIn("w_0[host_a@200ms]:", compact_prompt)
+        self.assertIn("[GAP 720ms]", compact_prompt)
+        self.assertIn("[END_ANCHOR: w_159[", compact_prompt)
+        self.assertIn("NO desk taps, paper rustles", compact_prompt)
+        legacy_word_dump = " ".join(f"{w['id']}[{w['speaker']}@{w['start_ms']}-{w['end_ms']}ms]:{w['word']}" for w in words)
+        compact_body = compact_prompt.split("\n\n---\n\n", 1)[-1]
+        self.assertLess(len(compact_body), len(legacy_word_dump) * 0.45)
+
+        # 4) Dialogue-aware ducking attenuates SFX under active speech while leaving silent pockets untouched.
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pdir = store.project_dir(proj["project_id"])
+        proj["scenes"] = proj["scenes"][:1]
+        sc = proj["scenes"][0]
+        n = 48000  # 2.0 s @ 24 kHz
+        t = np.linspace(0.0, 2.0, n, endpoint=False, dtype=np.float32)
+        # Host A silent for first 1.0 s, active tone for second 1.0 s.
+        stem_a = np.zeros(n, dtype=np.float32)
+        stem_a[24000:] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t[24000:])
+        stem_b = np.zeros(n, dtype=np.float32)
+        pcm.write_wav(stem_a, 24000, pdir / sc["stems"]["host_a_wav"])
+        pcm.write_wav(stem_b, 24000, pdir / sc["stems"]["host_b_wav"])
+        sc["duration_samples"] = n
+        sc["sfx_cues"] = [{
+            "cue_id": "sfx_01",
+            "role": "intro_stinger",
+            "reason": "Opening chord",
+            "anchor_word_id": "",
+            "offset_ms": 0,
+            "prompt": "Warm chime",
+            "duration_s": 2.0,
+            "gain_db": -10.0,
+            "muted": False,
+            "file": "scenes/sc_01/sfx_01.wav",
+        }]
+        pcm.write_wav((0.4 * np.sin(2.0 * np.pi * 500.0 * t)).astype(np.float32), 24000, pdir / "scenes/sc_01/sfx_01.wav")
+        out_sfx = post.composite_scene_sfx(proj, pdir, 0)
+        comp, _ = pcm.decode_wav(out_sfx.read_bytes())
+        rms_quiet_half = speakers.rms(comp[4800:19200])
+        rms_speech_half = speakers.rms(comp[28800:40000])
+        self.assertGreater(rms_quiet_half, rms_speech_half * 1.35)
+
+    def test_cards_preview_sfx_presets_scoped_prompt_and_interactive_ui_states(self) -> None:
+        boot = self.client.get("/podcast/api/boot").json()
+        self.assertGreaterEqual(len(boot.get("sfx_presets") or []), 4)
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+
+        # Live Haru card preview endpoint reflects unsaved beat cue edits immediately.
+        sc0 = dict(created["project"]["scenes"][0])
+        sc0["display_script"] = [
+            {"speaker": "host_a", "cue": "Deadpan hook", "text": "Why do benchmarks lie about latency?"},
+            {"speaker": "host_b", "cue": "Laugh + counter", "text": "Because nobody measures full-duplex jitter!"},
+        ]
+        prev = self.client.post(f"/podcast/api/project/cards/preview?id={pid}", json={"scene_id": "sc_01", "scene": sc0})
+        self.assertEqual(prev.status_code, 200, prev.text)
+        pdata = prev.json()
+        self.assertIn("1. [YOU · Deadpan hook] Why do benchmarks lie about latency?", pdata["card_a"])
+        self.assertIn("2. [YOU · Laugh + counter] Because nobody measures full-duplex jitter!", pdata["card_b"])
+
+        # Scoped SFX prompt returns estimated_tokens and is strictly smaller than whole-episode prompt.
+        all_sfx = self.client.post(f"/podcast/api/project/sfx/prompt?id={pid}", json={}).json()
+        one_sfx = self.client.post(f"/podcast/api/project/sfx/prompt?id={pid}", json={"scene_id": "sc_01"}).json()
+        self.assertGreater(all_sfx["estimated_tokens"], one_sfx["estimated_tokens"])
+        self.assertIn("sc_01", one_sfx["prompt"])
+        self.assertNotIn("## sc_02", one_sfx["prompt"])
+
+        # Browser verification of new interactive controls: card preview, Step 3 cast prereq gating, Step 4 quick presets.
+        try:
+            from playwright.sync_api import sync_playwright
+            import threading
+            import uvicorn
+        except ImportError:
+            self.skipTest("Browser verification requires Playwright and Uvicorn")
+
+        def _launch_browser(pw):
+            for opts in ({}, {"channel": "msedge"}, {"channel": "chrome"}):
+                try:
+                    return pw.chromium.launch(**opts)
+                except Exception:
+                    continue
+            return None
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        while not server.started:
+            pass
+        port = server.servers[0].sockets[0].getsockname()[1]
+        errors: list[str] = []
+        try:
+            with sync_playwright() as p:
+                browser = _launch_browser(p)
+                if browser is None:
+                    self.skipTest("No Chromium browser available")
+                page = browser.new_page()
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(f"http://127.0.0.1:{port}/podcast/", wait_until="networkidle")
+                page.wait_for_selector("#display-turns .beat-cue-input")
+
+                # Step 1: Preview Haru Card loads compiled beats live.
+                page.click("#btn-preview-haru-cards")
+                page.wait_for_function("(document.getElementById('haru-card-preview-a').textContent || '').includes('1. [YOU')")
+                self.assertIn("1. [YOU", page.text_content("#haru-card-preview-a") or "")
+
+                # Step 3: Unbound cast shows prereq banner & disables Render All; Go to Step 2 works.
+                page.click(".step[data-step='render']")
+                self.assertTrue(page.is_visible("#render-prereq-banner"))
+                self.assertTrue(page.is_disabled("#btn-render-all"))
+                self.assertTrue(page.is_visible("#render-beats-compare"))
+                page.click("#btn-goto-speakers")
+                self.assertTrue(page.is_visible("#screen-speakers"))
+
+                # Step 4: Quick Broadcast SFX Preset adds a cue with role pill; Align All disabled with 0 rendered stems.
+                page.click(".step[data-step='align']")
+                self.assertTrue(page.is_disabled("#btn-align-all"))
+                self.assertTrue(page.is_visible("#sfx-presets-bar button"))
+                with page.expect_response(lambda r: r.request.method == "PATCH"):
+                    page.click("#sfx-presets-bar button:first-child")
+                page.wait_for_selector("#sfx-cue-list .cue-row")
+                self.assertTrue(page.is_visible("#cue-edit-role-badge"))
+                page.click("#tab-sfx-llm")
+                all_tok_text = page.text_content("#sfx-token-estimate") or ""
+                page.select_option("#sfx-propose-scope", "scene")
+                one_tok_text = page.text_content("#sfx-token-estimate") or ""
+                self.assertNotEqual(all_tok_text, one_tok_text)
+                browser.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=3)
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

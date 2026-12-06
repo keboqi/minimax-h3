@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import signal
 import subprocess
@@ -56,6 +57,7 @@ from .speakers import (
     chain_reference_samples,
     check_language_mismatches,
     compile_render_card,
+    compile_scene_cards,
     load_mono_24k,
     resolve_preset_audio,
     resolve_scene_language,
@@ -1111,6 +1113,14 @@ class HaruDuplexPair:
         self.close()
 
 
+def _sampling_for_guidance(guidance_scale: float) -> tuple[float, int, float]:
+    """Map Haru guidance_scale (1.5–1.9) to paired sampling controls so higher CFG tracks beats tightly."""
+    g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
+    # 1.50 -> temp 0.74 (freer banter), 1.70 -> temp 0.68 (balanced), 1.90 -> temp 0.62 (disciplined beats)
+    temp = round(0.74 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.12, 2)
+    return temp, 30, 0.92
+
+
 def _run_crosswired_websocket_scene(
     config: HaruServerConfig,
     *,
@@ -1121,6 +1131,8 @@ def _run_crosswired_websocket_scene(
     guidance_scale: float,
     target_duration_s: float = DEFAULT_SCENE_DURATION_S,
     max_frames: int | None = None,
+    transcript_out: dict[str, str] | None = None,
+    on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
@@ -1135,6 +1147,9 @@ def _run_crosswired_websocket_scene(
     min_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * 0.85))))
 
     speak_first_a = bool(card_a.get("is_first_speaker", True))
+    temp, top_k, top_p = _sampling_for_guidance(guidance_scale)
+    seed_a = random.randint(1, 2_147_483_000)
+    seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
     pair, tick0 = HaruDuplexPair.open(
         config,
         card_a=card_a,
@@ -1143,6 +1158,11 @@ def _run_crosswired_websocket_scene(
         ref_b_b64=ref_b_b64,
         guidance_scale=guidance_scale,
         speak_first_a=speak_first_a,
+        temperature=temp,
+        top_k=top_k,
+        top_p=top_p,
+        seed_a=seed_a,
+        seed_b=seed_b,
         timeout=120.0,
         label_prefix="host",
     )
@@ -1180,6 +1200,8 @@ def _run_crosswired_websocket_scene(
 
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+                if on_frame_progress is not None:
+                    on_frame_progress(elapsed_audio_s, eff_target_s)
                 report(
                     f"Streaming 7.5 Hz dual stems · {elapsed_audio_s:.1f}s / {eff_target_s:.0f}s "
                     f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
@@ -1194,11 +1216,14 @@ def _run_crosswired_websocket_scene(
             if tick >= target_frames and mutual_pad_run >= max(4, MUTUAL_PAD_FRAMES - 1):
                 break
 
-        summary_a = "".join(a_transcript).strip().replace("\n", " ")[:120]
-        summary_b = "".join(b_transcript).strip().replace("\n", " ")[:120]
+        full_a = " ".join("".join(a_transcript).split()).strip()
+        full_b = " ".join("".join(b_transcript).split()).strip()
+        if transcript_out is not None:
+            transcript_out["host_a"] = full_a[:4000]
+            transcript_out["host_b"] = full_b[:4000]
         print(
             f"[podcast:haru] Streamed {len(frames_a)} frames ({len(frames_a) * FRAME_SAMPLES / SAMPLE_RATE_NATIVE:.1f}s) | "
-            f"A({a_spoke_frames}f): {summary_a!r} | B({b_spoke_frames}f): {summary_b!r}",
+            f"A({a_spoke_frames}f): {full_a[:120]!r} | B({b_spoke_frames}f): {full_b[:120]!r}",
             flush=True,
         )
         return np.concatenate(frames_a), np.concatenate(frames_b)
@@ -1218,6 +1243,7 @@ def render_dual_stem_scene(
     language_override: str | None = None,
     chain_prev_scene: bool = True,
     ensure_server_ready: bool = True,
+    on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
     """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
@@ -1265,30 +1291,12 @@ def render_dual_stem_scene(
     for w in lang_warnings:
         print(f"[podcast:haru] WARNING: {w}", flush=True)
 
-    first_speaker = scene.get("first_speaker") or "host_a"
-    cues = scene.get("haru_cues") or {}
-    scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
-    script_lang = resolve_scene_language(project, scene_for_lang)
-    display_lines = scene.get("display_script") or []
-    a_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_a"]
-    b_lines = [str(turn.get("text") or "") for turn in display_lines if turn.get("speaker") == "host_b"]
-    card_a = compile_render_card(
-        host_a_cfg,
-        partner_name=host_b_cfg.get("name") or "Maya",
-        situation=str(cues.get("situation_a") or ""),
-        is_first_speaker=(first_speaker == "host_a"),
+    card_a, card_b, script_lang = compile_scene_cards(
+        project,
+        scene_index,
         director_tweak=eff_tweak,
-        language=script_lang,
-        key_lines=a_lines,
-    )
-    card_b = compile_render_card(
-        host_b_cfg,
-        partner_name=host_a_cfg.get("name") or "Alex",
-        situation=str(cues.get("situation_b") or ""),
-        is_first_speaker=(first_speaker == "host_b"),
-        director_tweak=eff_tweak,
-        language=script_lang,
-        key_lines=b_lines,
+        target_duration_s=eff_duration_s,
+        language_override=language_override,
     )
 
     prev_a_samples = load_mono_24k(prev_a) if prev_a is not None and prev_a.is_file() else None
@@ -1297,6 +1305,7 @@ def render_dual_stem_scene(
     ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
 
     report(f"Rendering {sid} [{script_lang.upper()}] via {cfg.backend} · {eff_duration_s}s window · cfg {eff_guidance:.1f}")
+    captured_tx: dict[str, str] = {"host_a": "", "host_b": ""}
     raw_a, raw_b = _run_crosswired_websocket_scene(
         cfg,
         ref_a_b64=ref_a_b64,
@@ -1305,6 +1314,8 @@ def render_dual_stem_scene(
         card_b=card_b,
         guidance_scale=eff_guidance,
         target_duration_s=eff_duration_s,
+        transcript_out=captured_tx,
+        on_frame_progress=on_frame_progress,
         report=report,
     )
 
@@ -1318,6 +1329,7 @@ def render_dual_stem_scene(
     scene["target_duration_s"] = eff_duration_s
     scene["guidance_scale"] = round(eff_guidance, 2)
     scene["director_tweak"] = eff_tweak
+    scene["render_transcript"] = captured_tx
     if language_override is not None:
         scene["language"] = language_override
 
@@ -1333,6 +1345,7 @@ def render_dual_stem_scene(
         "target_duration_s": eff_duration_s,
         "guidance_scale": round(eff_guidance, 2),
         "director_tweak": eff_tweak,
+        "render_transcript": captured_tx,
         "frames": int(len(stem_a) // FRAME_SAMPLES),
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 3),
         "host_a_wav": str(out_a),
@@ -1354,6 +1367,7 @@ def render_dual_stem_scenes_batch(
     target_duration_s: int | None = None,
     language_override: str | None = None,
     on_scene_done: Callable[[int, dict[str, Any]], None] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> list[dict[str, Any]]:
     """Render 1 or more podcast chapters, running up to `parallel_scenes` concurrently on vLLM-Omni (`haru_vllm`)."""
@@ -1367,12 +1381,32 @@ def render_dual_stem_scenes_batch(
         if len(scene_indices) <= 1 or cfg.backend != "haru_vllm"
         else max(1, min(MAX_PARALLEL_SCENES, int(req_par), len(scene_indices)))
     )
+    total = len(scene_indices)
+
+    def _push_progress(done_n: int, active_fracs: dict[str, float], stage: str = "Rendering chapters") -> None:
+        if on_progress is None:
+            return
+        in_flight_sum = sum(max(0.0, min(0.98, f)) for f in active_fracs.values())
+        pct = int(round(min(99.0, max(0.0, ((done_n + in_flight_sum) / float(total)) * 100.0)))) if done_n < total else 100
+        on_progress({
+            "stage": stage,
+            "current": done_n,
+            "total": total,
+            "percent": pct,
+            "active_scenes": sorted(active_fracs.keys()),
+        })
 
     if eff_parallel == 1:
         results: list[dict[str, Any]] = []
         for step_num, idx in enumerate(scene_indices, start=1):
             sid = project["scenes"][idx]["scene_id"]
-            report(f"Rendering {sid} ({step_num}/{len(scene_indices)})…")
+            _push_progress(step_num - 1, {sid: 0.02}, stage=f"Rendering {sid}")
+            report(f"Rendering {sid} ({step_num}/{total})…")
+
+            def _seq_frame_prog(elapsed_s: float, target_s: float, _sid=sid, _done=step_num - 1) -> None:
+                frac = min(0.96, elapsed_s / max(1.0, target_s))
+                _push_progress(_done, {_sid: frac}, stage=f"Rendering {_sid}")
+
             res = render_dual_stem_scene(
                 project,
                 project_dir,
@@ -1386,14 +1420,17 @@ def render_dual_stem_scenes_batch(
                 language_override=language_override,
                 chain_prev_scene=True,
                 ensure_server_ready=(step_num == 1),
+                on_frame_progress=_seq_frame_prog,
                 report=report,
             )
             results.append(res)
+            _push_progress(step_num, {}, stage=f"Finished {sid}")
             if on_scene_done is not None:
                 on_scene_done(idx, res)
         return results
 
     # Warm the shared vLLM-Omni server ONCE before launching concurrent duplex chapter workers.
+    _push_progress(0, {}, stage="Warming Haru server")
     server = shared_haru_server(runtime, cfg)
     server.ensure_ready(free_gpu, hf_token=hf_token, report=report)
 
@@ -1408,8 +1445,8 @@ def render_dual_stem_scenes_batch(
 
     progress_lock = threading.Lock()
     active_status: dict[str, str] = {}
+    active_fracs: dict[str, float] = {}
     done_count = 0
-    total = len(scene_indices)
     results_by_idx: dict[int, dict[str, Any]] = {}
 
     def _emit_batch_status() -> None:
@@ -1419,11 +1456,13 @@ def render_dual_stem_scenes_batch(
             report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done) · {tail}")
         else:
             report(f"vLLM-Omni {eff_parallel}× parallel ({done_count}/{total} done)")
+        _push_progress(done_count, dict(active_fracs), stage=f"Rendering {eff_parallel}× parallel")
 
     def _worker(idx: int) -> tuple[int, dict[str, Any]]:
         sid = project["scenes"][idx]["scene_id"]
         with progress_lock:
             active_status[sid] = "starting…"
+            active_fracs[sid] = 0.02
             _emit_batch_status()
 
         def _scene_report(msg: str) -> None:
@@ -1431,6 +1470,11 @@ def render_dual_stem_scenes_batch(
             with progress_lock:
                 active_status[sid] = short
                 _emit_batch_status()
+
+        def _par_frame_prog(elapsed_s: float, target_s: float) -> None:
+            with progress_lock:
+                active_fracs[sid] = min(0.96, elapsed_s / max(1.0, target_s))
+                _push_progress(done_count, dict(active_fracs), stage=f"Rendering {eff_parallel}× parallel")
 
         res = render_dual_stem_scene(
             project,
@@ -1445,6 +1489,7 @@ def render_dual_stem_scenes_batch(
             language_override=language_override,
             chain_prev_scene=((idx - 1) in preexisting_stems and (idx - 1) not in scene_indices),
             ensure_server_ready=False,
+            on_frame_progress=_par_frame_prog,
             report=_scene_report,
         )
         return idx, res
@@ -1461,6 +1506,7 @@ def render_dual_stem_scenes_batch(
                 sid = project["scenes"][idx]["scene_id"]
                 with progress_lock:
                     active_status.pop(sid, None)
+                    active_fracs.pop(sid, None)
                     done_count += 1
                     results_by_idx[idx] = res
                     _emit_batch_status()

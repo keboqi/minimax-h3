@@ -119,16 +119,58 @@
     subView: "live",
     subViewReqId: 0,
     showJson: false,
+    showCardPreview: false,
+    sfxScope: "all",
+    dirty: false,
+    busyOps: new Set(),
     activeRun: null,
+    lastRunRevision: -1,
     pollTimer: null,
+    elapsedTimer: null,
+    progressStartedAt: 0,
   };
 
   const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
   const hasGpu = () => Boolean(state.boot?.gpu);
   const hasRemoteHaru = () => Boolean((state.project?.serving?.endpoint_url || "").trim());
   const canRunHaru = () => hasGpu() || hasRemoteHaru();
+  const isJobActive = () => Boolean(state.activeRun?.active);
+  const isBusy = (op = null) => (op ? state.busyOps.has(op) : state.busyOps.size > 0);
   const NO_GPU_TIP = "Requires Studio (GPU). Save your changes here in Workshop, then open or push this project in Studio.";
   const NO_HARU_TIP = "Requires Studio (GPU) or a configured remote Haru Server URL. Save your notes here in Workshop, then render in Studio.";
+  const JOB_BUSY_TIP = "Wait for the active background job to finish (or click Interrupt).";
+
+  const SFX_ROLE_LABELS = {
+    intro_stinger: "Intro",
+    chapter_transition: "Transition",
+    reveal_accent: "Reveal",
+    outro_stinger: "Outro",
+  };
+
+  function markDirty() {
+    state.dirty = true;
+    const el = $("save-state");
+    if (el) el.textContent = "Unsaved edits";
+    $("btn-save-script")?.classList.add("is-dirty");
+  }
+
+  function clearDirty() {
+    state.dirty = false;
+    $("btn-save-script")?.classList.remove("is-dirty");
+  }
+
+  async function flushDirty() {
+    if (state.dirty && state.project) {
+      await persistProject();
+    }
+  }
+
+  function fmtElapsed(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${m}:${rem < 10 ? "0" : ""}${rem}`;
+  }
 
   function activeScene() {
     const scenes = state.project?.scenes || [];
@@ -138,15 +180,55 @@
     return scenes[state.sceneIdx];
   }
 
-  function showRunProgress(status, logText = "", meta = "") {
+  function stopElapsedClock() {
+    clearInterval(state.elapsedTimer);
+    state.elapsedTimer = null;
+    state.progressStartedAt = 0;
+  }
+
+  function showRunProgress(status, logText = "", meta = "", opts = {}) {
     const banner = $("run-progress-banner");
     const title = $("run-progress-title");
+    const stageEl = $("run-progress-stage");
     const metaEl = $("run-progress-meta");
+    const elapsedEl = $("run-progress-elapsed");
+    const barEl = $("run-progress-bar");
+    const trackEl = $("run-progress-track");
+    const intBtn = $("btn-banner-interrupt");
     const logEl = $("run-progress-log");
     if (!banner || !title || !logEl) return;
     if (status) {
       title.textContent = String(status);
-      if (metaEl) metaEl.textContent = String(meta || "");
+      if (stageEl) stageEl.textContent = String(opts.stage || state.activeRun?.progress?.stage || state.activeRun?.kind || "Working");
+      const pct = typeof opts.percent === "number" ? Math.max(0, Math.min(100, Math.round(opts.percent))) : null;
+      const countText = opts.current !== undefined && opts.total ? `${opts.current}/${opts.total}` : "";
+      const metaBits = [meta, countText, pct !== null ? `${pct}%` : ""].filter(Boolean);
+      if (metaEl) metaEl.textContent = metaBits.join(" · ");
+      if (barEl && trackEl) {
+        if (pct !== null) {
+          barEl.classList.remove("is-indeterminate");
+          barEl.style.width = `${Math.max(4, pct)}%`;
+          trackEl.setAttribute("aria-valuenow", String(pct));
+        } else {
+          barEl.classList.add("is-indeterminate");
+          barEl.style.width = "";
+          trackEl.removeAttribute("aria-valuenow");
+        }
+      }
+      if (intBtn) intBtn.hidden = !isJobActive();
+      const started = Number(opts.startedAt || state.activeRun?.progress?.started_at || 0);
+      if (!state.progressStartedAt || (started > 0 && Math.abs(state.progressStartedAt - started * 1000) > 2000)) {
+        state.progressStartedAt = started > 0 ? started * 1000 : Date.now();
+      }
+      if (elapsedEl) {
+        const tickElapsed = () => {
+          elapsedEl.textContent = fmtElapsed((Date.now() - state.progressStartedAt) / 1000);
+        };
+        tickElapsed();
+        if (!state.elapsedTimer) {
+          state.elapsedTimer = setInterval(tickElapsed, 1000);
+        }
+      }
       banner.hidden = false;
       if (logText) {
         logEl.textContent = String(logText);
@@ -156,9 +238,37 @@
         logEl.hidden = true;
       }
     } else {
+      stopElapsedClock();
       banner.hidden = true;
+      if (elapsedEl) elapsedEl.textContent = "";
+      if (intBtn) intBtn.hidden = true;
       logEl.textContent = "";
       logEl.hidden = true;
+    }
+  }
+
+  async function withBusyOp(opName, btnId, workingLabel, fn, { bannerStage = "", bannerText = "" } = {}) {
+    if (state.busyOps.has(opName)) return undefined;
+    state.busyOps.add(opName);
+    const btn = btnId ? $(btnId) : null;
+    const origText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      if (workingLabel) btn.textContent = workingLabel;
+    }
+    if (bannerText && !isJobActive()) {
+      showRunProgress(bannerText, "", "", { stage: bannerStage || "Working", percent: null });
+    }
+    renderAll();
+    try {
+      return await fn();
+    } finally {
+      state.busyOps.delete(opName);
+      if (btn && origText) btn.textContent = origText;
+      if (bannerText && !isJobActive()) {
+        showRunProgress("");
+      }
+      renderAll();
     }
   }
 
@@ -180,11 +290,23 @@
     state.pollTimer = null;
   }
 
+  function _progressOptsFromRun(run, fallbackStage = "") {
+    const p = run?.progress || {};
+    return {
+      stage: p.stage || fallbackStage || run?.kind || "Working",
+      percent: typeof p.percent === "number" ? p.percent : null,
+      current: p.current,
+      total: p.total,
+      startedAt: p.started_at,
+    };
+  }
+
   async function waitForRun(runId, { initialStatus = "Working…", metaLabel = "", isCancelled = () => false } = {}) {
     state.activeRun = { id: runId, active: true };
     $("run-pill").hidden = false;
     $("run-status-text").textContent = initialStatus;
-    showRunProgress(initialStatus, "", metaLabel);
+    showRunProgress(initialStatus, "", metaLabel, { stage: metaLabel || "Working" });
+    renderAll();
     while (!isCancelled()) {
       await new Promise((resolve) => setTimeout(resolve, 900));
       if (isCancelled()) return null;
@@ -193,12 +315,16 @@
       if (isCancelled()) return null;
       if (run.error) {
         showRunError(run.error);
+        renderAll();
         throw new Error(run.error);
       }
-      if (!run.active) return run;
+      if (!run.active) {
+        renderAll();
+        return run;
+      }
       const statusText = run.status || "Working…";
       $("run-status-text").textContent = statusText;
-      showRunProgress(statusText, run.log || "", metaLabel || (run.kind ? `stage · ${run.kind}` : ""));
+      showRunProgress(statusText, run.log || "", metaLabel || "", _progressOptsFromRun(run, metaLabel));
     }
     return null;
   }
@@ -206,20 +332,42 @@
   function startPollingRun(runId) {
     stopPollingRun();
     showRunError("");
-    state.activeRun = { id: runId, active: true };
+    state.activeRun = { ...(state.activeRun || {}), id: runId, active: true };
+    state.lastRunRevision = Number(state.activeRun?.revision ?? -1);
     $("run-pill").hidden = false;
-    showRunProgress("Starting job…");
+    showRunProgress(state.activeRun?.status || "Starting job…", "", "", _progressOptsFromRun(state.activeRun));
+    renderAll();
+    let refreshing = false;
     state.pollTimer = setInterval(async () => {
       try {
         const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
         const run = res.run;
+        const prevActiveScenes = JSON.stringify(state.activeRun?.progress?.active_scenes || []);
         state.activeRun = run;
         const statusText = run.status || "Working…";
         $("run-status-text").textContent = statusText;
         if (run.active) {
-          showRunProgress(statusText, run.log || "", run.kind ? `stage · ${run.kind}` : "");
+          showRunProgress(statusText, run.log || "", "", _progressOptsFromRun(run));
+          const nextActiveScenes = JSON.stringify(run.progress?.active_scenes || []);
+          const revChanged = typeof run.revision === "number" && run.revision > state.lastRunRevision;
+          if (revChanged && state.project && !refreshing) {
+            state.lastRunRevision = run.revision;
+            refreshing = true;
+            api.request("GET", projectUrl("/project"))
+              .then((fresh) => {
+                if (state.project?.project_id === fresh.project?.project_id) {
+                  setProjectPayload(fresh, { keepPolling: true });
+                }
+              })
+              .catch(() => {})
+              .finally(() => { refreshing = false; });
+          } else if (prevActiveScenes !== nextActiveScenes) {
+            if (state.step === "render") renderStep3Render();
+            if (state.step === "align") renderStep4Align();
+          }
         } else {
           stopPollingRun();
+          state.activeRun = run;
           $("run-pill").hidden = true;
           showRunProgress("");
           if (run.error) {
@@ -236,12 +384,16 @@
             ]);
             if (state.boot) state.boot.speakers = spk.speakers;
             setProjectPayload(fresh);
+          } else {
+            renderAll();
           }
         }
       } catch {
         stopPollingRun();
+        state.activeRun = null;
         $("run-pill").hidden = true;
         showRunProgress("");
+        renderAll();
       }
     }, 900);
   }
@@ -318,10 +470,12 @@
     waitForRun,
   });
 
-  function setProjectPayload(data) {
+  function setProjectPayload(data, { keepPolling = false } = {}) {
     const switched = data.project && data.project.project_id !== state.project?.project_id;
     if (switched) {
       stopPollingRun();
+      clearDirty();
+      state.showCardPreview = false;
       $("run-pill").hidden = true;
       showRunProgress("");
       mixer.stop(true);
@@ -338,7 +492,7 @@
     if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
     if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
     if ("active_run" in data) state.activeRun = data.active_run;
-    if (state.activeRun?.active) startPollingRun(state.activeRun.id);
+    if (state.activeRun?.active && !keepPolling && !state.pollTimer) startPollingRun(state.activeRun.id);
     renderAll();
   }
 
@@ -370,6 +524,8 @@
         }
       }
       $("save-state").textContent = pending ? "Unsaved edits" : "Saved";
+      if (pending) markDirty();
+      else clearDirty();
       setProjectPayload(data);
     }, (err) => {
       if (state.project?.project_id === submitted.project_id) {
@@ -570,6 +726,30 @@
     const sc = activeScene();
     $("scene-editor-empty").hidden = Boolean(sc);
     $("scene-editor-body").hidden = !sc;
+
+    const jobBusy = isJobActive();
+    const genBusy = isBusy("script_gen");
+    const parseBusy = isBusy("script_parse");
+    const genBtn = $("btn-generate-script");
+    if (genBtn) {
+      genBtn.disabled = jobBusy || genBusy || parseBusy;
+      genBtn.title = jobBusy ? JOB_BUSY_TIP : "";
+    }
+    const genStatus = $("script-gen-status");
+    if (genStatus) genStatus.hidden = !genBusy;
+    const parseBtn = $("btn-parse-script-reply");
+    if (parseBtn) {
+      parseBtn.disabled = jobBusy || genBusy || parseBusy;
+      parseBtn.title = jobBusy ? JOB_BUSY_TIP : "";
+    }
+    const copyPromptBtn = $("btn-copy-script-prompt");
+    if (copyPromptBtn) copyPromptBtn.disabled = isBusy("script_prompt") || genBusy;
+    const saveScriptBtn = $("btn-save-script");
+    if (saveScriptBtn) {
+      saveScriptBtn.disabled = isBusy("save_script") || jobBusy;
+      saveScriptBtn.classList.toggle("is-dirty", state.dirty);
+    }
+
     if (!sc) return;
 
     const nameA = state.project.speakers.host_a.name;
@@ -595,28 +775,75 @@
     $("edit-situation-a").value = sc.haru_cues?.situation_a || "";
     $("edit-situation-b").value = sc.haru_cues?.situation_b || "";
 
+    const previewBtn = $("btn-preview-haru-cards");
+    const previewBox = $("haru-card-preview-box");
+    if (previewBtn) previewBtn.setAttribute("aria-pressed", String(state.showCardPreview));
+    if (previewBox) previewBox.hidden = !state.showCardPreview;
+
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
-        onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; renderStep1Script(); },
+        onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; markDirty(); renderStep1Script(); },
       },
         h("option", { value: "host_a", selected: turn.speaker === "host_a", text: `Host A · ${nameA}` }),
         h("option", { value: "host_b", selected: turn.speaker === "host_b", text: `Host B · ${nameB}` }),
       );
+      const cueInput = h("input", {
+        type: "text",
+        class: "beat-cue-input",
+        value: turn.cue || "",
+        placeholder: "Beat intent / delivery cue (e.g. skeptical hook, concrete stat, playful pushback)…",
+        "aria-label": `Beat ${tIdx + 1} delivery cue`,
+        oninput: (e) => { sc.display_script[tIdx].cue = e.target.value; markDirty(); },
+      });
       const ta = h("textarea", {
         rows: 2,
         value: turn.text,
-        oninput: (e) => { sc.display_script[tIdx].text = e.target.value; },
+        placeholder: "Concrete point, question, or punchline for this beat…",
+        oninput: (e) => { sc.display_script[tIdx].text = e.target.value; markDirty(); },
+      });
+      const moveUp = h("button", {
+        type: "button",
+        class: "btn btn-xs",
+        text: "↑",
+        title: "Move beat up",
+        disabled: tIdx === 0,
+        onclick: () => {
+          const [moved] = sc.display_script.splice(tIdx, 1);
+          sc.display_script.splice(tIdx - 1, 0, moved);
+          markDirty();
+          renderStep1Script();
+        },
+      });
+      const moveDown = h("button", {
+        type: "button",
+        class: "btn btn-xs",
+        text: "↓",
+        title: "Move beat down",
+        disabled: tIdx === sc.display_script.length - 1,
+        onclick: () => {
+          const [moved] = sc.display_script.splice(tIdx, 1);
+          sc.display_script.splice(tIdx + 1, 0, moved);
+          markDirty();
+          renderStep1Script();
+        },
       });
       const del = h("button", {
         type: "button",
         class: "btn btn-xs danger-btn",
         text: "×",
         "aria-label": "Remove turn",
-        onclick: () => { sc.display_script.splice(tIdx, 1); renderStep1Script(); },
+        onclick: () => { sc.display_script.splice(tIdx, 1); markDirty(); renderStep1Script(); },
       });
       return h("div", { class: `turn-card ${turn.speaker === "host_b" ? "is-b" : "is-a"}` },
-        h("div", { class: "row-between" }, sel, del),
+        h("div", { class: "row-between wrap-gap" },
+          h("div", { class: "row-gap-sm" },
+            h("span", { class: "beat-num mono", text: String(tIdx + 1) }),
+            sel,
+          ),
+          h("div", { class: "row-gap-sm" }, moveUp, moveDown, del),
+        ),
+        cueInput,
         ta,
       );
     }));
@@ -626,6 +853,21 @@
     if (state.showJson) {
       jsonBox.textContent = JSON.stringify(state.project, null, 2);
     }
+  }
+
+  async function refreshCardPreview() {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    $("haru-card-preview-a").textContent = "Compiling Host A card…";
+    $("haru-card-preview-b").textContent = "Compiling Host B card…";
+    const res = await api.post(projectUrl("/project/cards/preview"), {
+      scene_id: sc.scene_id,
+      language: state.project.language,
+      speakers: state.project.speakers,
+      scene: sc,
+    });
+    $("haru-card-preview-a").textContent = res.card_a || "";
+    $("haru-card-preview-b").textContent = res.card_b || "";
   }
 
   function renderStep2Speakers() {
@@ -643,13 +885,19 @@
     }
     const designOneBtn = $("btn-design-speaker");
     const designBothBtn = $("btn-design-both");
+    const uploadBtn = $("btn-upload-speaker");
+    const jobBusy = isJobActive();
     if (designOneBtn) {
-      designOneBtn.disabled = !gpuAvail;
-      designOneBtn.title = gpuAvail ? "" : NO_GPU_TIP;
+      designOneBtn.disabled = !gpuAvail || jobBusy;
+      designOneBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : "");
     }
     if (designBothBtn) {
-      designBothBtn.disabled = !gpuAvail;
-      designBothBtn.title = gpuAvail ? "" : NO_GPU_TIP;
+      designBothBtn.disabled = !gpuAvail || jobBusy;
+      designBothBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : "");
+    }
+    if (uploadBtn) {
+      uploadBtn.disabled = isBusy("speaker_upload") || jobBusy;
+      uploadBtn.title = jobBusy ? JOB_BUSY_TIP : "";
     }
     const spks = state.project.speakers;
     const presets = state.boot?.speakers || [];
@@ -828,31 +1076,69 @@
     }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [] };
+    const jobBusy = isJobActive();
+    const activeSceneIds = new Set(state.activeRun?.progress?.active_scenes || []);
+    const spkA = state.project.speakers?.host_a;
+    const spkB = state.project.speakers?.host_b;
+    const missingCast = [];
+    if (!spkA?.preset_id) missingCast.push(`Host A (${spkA?.name || "Alex"})`);
+    if (!spkB?.preset_id) missingCast.push(`Host B (${spkB?.name || "Maya"})`);
+    const castReady = missingCast.length === 0;
+    const prereqBanner = $("render-prereq-banner");
+    if (prereqBanner) {
+      if (!castReady) {
+        $("render-prereq-text").textContent = `Bind voice presets for ${missingCast.join(" and ")} in Step 2 before rendering.`;
+        prereqBanner.hidden = false;
+      } else {
+        prereqBanner.hidden = true;
+      }
+    }
+    const canStartRender = haruReady && castReady && scenes.length > 0 && !jobBusy;
+    const renderBlockTip = !haruReady
+      ? NO_HARU_TIP
+      : (!castReady ? `Bind voice presets for ${missingCast.join(" and ")} in Step 2 first.`
+        : (!scenes.length ? "Plan at least one chapter in Step 1 first."
+          : (jobBusy ? JOB_BUSY_TIP : "")));
+
     const pendingCount = scenes.filter((sc, idx) => !tl.scenes[idx]?.rendered_stems || Boolean(sc.needs_retake)).length;
     const pendingBtn = $("btn-render-pending");
     if (pendingBtn) {
       pendingBtn.textContent = pendingCount ? `Render Pending (${pendingCount})` : "Render Pending (0)";
-      pendingBtn.disabled = !haruReady || pendingCount === 0;
-      pendingBtn.title = haruReady
-        ? "Render only unrendered chapters and chapters flagged for retake"
-        : NO_HARU_TIP;
+      pendingBtn.disabled = !canStartRender || pendingCount === 0;
+      pendingBtn.title = renderBlockTip || (pendingCount === 0 ? "All chapters are already rendered and none are flagged for retake." : "Render only unrendered chapters and chapters flagged for retake");
     }
-    for (const id of ["btn-render-all", "btn-render-one", "btn-render-evict"]) {
-      const btn = $(id);
-      if (btn) {
-        btn.disabled = !haruReady;
-        btn.title = haruReady ? "" : NO_HARU_TIP;
-      }
+    const renderAllBtn = $("btn-render-all");
+    if (renderAllBtn) {
+      renderAllBtn.disabled = !canStartRender;
+      renderAllBtn.title = renderBlockTip;
+    }
+    const renderOneBtn = $("btn-render-one");
+    if (renderOneBtn) {
+      renderOneBtn.disabled = !canStartRender;
+      renderOneBtn.title = renderBlockTip;
+    }
+    const evictRenderBtn = $("btn-render-evict");
+    if (evictRenderBtn) {
+      evictRenderBtn.disabled = !haruReady || jobBusy;
+      evictRenderBtn.title = !haruReady ? NO_HARU_TIP : (jobBusy ? JOB_BUSY_TIP : "");
     }
     $("render-scene-strip").replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
       const effLang = effectiveSceneLangCode(sc).toUpperCase();
-      const statusText = sc.needs_retake
-        ? "Flagged for Retake"
-        : (row.rendered_stems ? "Stems Ready" : "Unrendered");
+      const isRendering = jobBusy && activeSceneIds.has(sc.scene_id);
+      const statusText = isRendering
+        ? "Rendering…"
+        : sc.needs_retake
+          ? "Flagged for Retake"
+          : (row.rendered_stems ? "Stems Ready" : "Unrendered");
+      const badgeCls = isRendering
+        ? "chip"
+        : sc.needs_retake
+          ? "chip chip-warn"
+          : (row.rendered_stems ? "chip chip-ok" : "");
       return h("button", {
         type: "button",
-        class: "strip-tile",
+        class: `strip-tile ${isRendering ? "is-rendering" : ""}`,
         "aria-pressed": String(idx === state.sceneIdx),
         onclick: () => { state.sceneIdx = idx; renderStep3Render(); },
       },
@@ -863,7 +1149,7 @@
         h("strong", { text: sc.title }),
         h("div", { class: "row-between small muted" },
           h("span", { class: "mono", text: `${row.frames || 0}f · ${((row.duration_ms || 0) / 1000).toFixed(2)}s` }),
-          h("span", { class: sc.needs_retake ? "chip chip-warn" : "", text: statusText }),
+          h("span", { class: badgeCls, text: statusText }),
         ),
       );
     }));
@@ -900,6 +1186,8 @@
     const pid = encodeURIComponent(state.project.project_id);
     const sid = encodeURIComponent(sc.scene_id);
     const stamp = Date.now();
+    const playDualBtn = $("btn-play-dual-scene");
+    if (playDualBtn) playDualBtn.disabled = !row.rendered_stems;
     if (row.rendered_stems) {
       $("stem-a-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
       $("stem-b-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
@@ -911,15 +1199,71 @@
       $("audio-scene-a").removeAttribute("src");
       $("audio-scene-b").removeAttribute("src");
     }
+
+    // Guided beats vs Actual spoken transcript check
+    const nameA = state.project.speakers.host_a.name;
+    const nameB = state.project.speakers.host_b.name;
+    const beatsEl = $("render-guided-beats");
+    if (beatsEl) {
+      const beats = sc.display_script || [];
+      if (!beats.length) {
+        beatsEl.replaceChildren(h("span", { class: "muted", text: "No beats defined for this chapter." }));
+      } else {
+        beatsEl.replaceChildren(...beats.map((b, i) => {
+          const isB = b.speaker === "host_b";
+          return h("div", { class: "compare-line" },
+            h("strong", { class: isB ? "host-b-text" : "host-a-text", text: `${i + 1}. ${isB ? nameB : nameA}${b.cue ? ` (${b.cue})` : ""}: ` }),
+            h("span", { text: b.text }),
+          );
+        }));
+      }
+    }
+    const actualEl = $("render-actual-transcript");
+    if (actualEl) {
+      const rtx = sc.render_transcript || {};
+      const ta = (rtx.host_a || "").trim();
+      const tb = (rtx.host_b || "").trim();
+      if (ta || tb) {
+        actualEl.replaceChildren(
+          ta ? h("div", { class: "compare-line" }, h("strong", { class: "host-a-text", text: `${nameA}: ` }), h("span", { text: ta })) : null,
+          tb ? h("div", { class: "compare-line" }, h("strong", { class: "host-b-text", text: `${nameB}: ` }), h("span", { text: tb })) : null,
+        );
+      } else if ((sc.words || []).length) {
+        const wA = sc.words.filter((w) => w.speaker === "host_a").map((w) => w.word).join(" ");
+        const wB = sc.words.filter((w) => w.speaker === "host_b").map((w) => w.word).join(" ");
+        actualEl.replaceChildren(
+          wA ? h("div", { class: "compare-line" }, h("strong", { class: "host-a-text", text: `${nameA}: ` }), h("span", { text: wA })) : null,
+          wB ? h("div", { class: "compare-line" }, h("strong", { class: "host-b-text", text: `${nameB}: ` }), h("span", { text: wB })) : null,
+        );
+      } else {
+        actualEl.replaceChildren(h("span", { text: row.rendered_stems ? "Rendered stems ready — align in Step 4 or re-render to capture live Haru transcript here." : "Render this chapter to see what Haru actually spoke compared to your guided beats." }));
+      }
+    }
+  }
+
+  function _estimateCompactSfxTokens(scenes) {
+    // Mirrors backend compact turn-and-gap serialization (~340 sys tokens + ~1.35 tokens/word).
+    let wordsTotal = 0;
+    for (const sc of scenes) {
+      if ((sc.words || []).length) {
+        wordsTotal += sc.words.length;
+      } else {
+        for (const t of sc.display_script || []) {
+          wordsTotal += String(t.text || "").split(/\s+/).filter(Boolean).length;
+        }
+      }
+    }
+    return Math.max(280, Math.round(320 + scenes.length * 24 + wordsTotal * 1.35));
   }
 
   function renderStep4Align() {
     if (!state.project) return;
     const gpuAvail = hasGpu();
+    const jobBusy = isJobActive();
     const alignBanner = $("workshop-banner-align");
     if (alignBanner) {
       if (!gpuAvail) {
-        alignBanner.textContent = "Workshop CPU Mode: Inspect aligned words, propose or edit Track 3 SFX cues, nudge offsets & gains, and Recomposite Track 3 on CPU. Run Stem Alignment and Stable Audio SFX synthesis in Studio (GPU).";
+        alignBanner.textContent = "Workshop CPU Mode: Inspect aligned words, add quick presets or propose/edit Track 3 SFX cues, nudge offsets & gains, and Recomposite Track 3 on CPU. Run Stem Alignment and Stable Audio SFX synthesis in Studio (GPU).";
         alignBanner.hidden = false;
       } else {
         alignBanner.hidden = true;
@@ -927,38 +1271,117 @@
     }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [], words: [], sfx_cues: [] };
+    const renderedCount = tl.scenes.filter((s) => s.rendered_stems).length;
     const missingAlignCount = scenes.filter((sc, idx) => tl.scenes[idx]?.rendered_stems && !(sc.words || []).length).length;
+    const totalSfxCount = (tl.sfx_cues || []).length;
     const missingSfxCount = (tl.sfx_cues || []).filter((c) => !c.rendered).length;
+
+    const alignPrereq = $("align-prereq-banner");
+    if (alignPrereq) {
+      alignPrereq.hidden = renderedCount > 0;
+    }
+
     const alignMissBtn = $("btn-align-missing");
     if (alignMissBtn) {
       alignMissBtn.textContent = `Align Missing (${missingAlignCount})`;
-      alignMissBtn.disabled = !gpuAvail || missingAlignCount === 0;
-      alignMissBtn.title = gpuAvail ? "Align only rendered chapters that have no word timestamps yet" : NO_GPU_TIP;
+      alignMissBtn.disabled = !gpuAvail || missingAlignCount === 0 || jobBusy;
+      alignMissBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (missingAlignCount === 0 ? "All rendered chapters already have aligned words." : "Align only rendered chapters that have no word timestamps yet"));
+    }
+    const alignAllBtn = $("btn-align-all");
+    if (alignAllBtn) {
+      alignAllBtn.disabled = !gpuAvail || renderedCount === 0 || jobBusy;
+      alignAllBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (renderedCount === 0 ? "Render at least one chapter in Step 3 first." : ""));
     }
     const sfxMissBtn = $("btn-render-sfx-missing");
     if (sfxMissBtn) {
       sfxMissBtn.textContent = `Render Missing SFX (${missingSfxCount})`;
-      sfxMissBtn.disabled = !gpuAvail || missingSfxCount === 0;
-      sfxMissBtn.title = gpuAvail ? "Synthesize only SFX cues that do not have audio files yet" : NO_GPU_TIP;
+      sfxMissBtn.disabled = !gpuAvail || missingSfxCount === 0 || jobBusy;
+      sfxMissBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (missingSfxCount === 0 ? "No pending SFX cues to render." : "Synthesize only SFX cues that do not have audio files yet"));
     }
-    for (const id of ["btn-align-all", "btn-render-sfx-all"]) {
-      const btn = $(id);
-      if (btn) {
-        btn.disabled = !gpuAvail;
-        btn.title = gpuAvail ? "" : NO_GPU_TIP;
-      }
+    const sfxAllBtn = $("btn-render-sfx-all");
+    if (sfxAllBtn) {
+      sfxAllBtn.disabled = !gpuAvail || totalSfxCount === 0 || jobBusy;
+      sfxAllBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (totalSfxCount === 0 ? "Add a preset or propose SFX cues first." : ""));
     }
-    $("align-scene-tabs").replaceChildren(...scenes.map((sc, idx) =>
-      h("button", {
+    const compBtn = $("btn-composite-sfx");
+    if (compBtn) {
+      compBtn.disabled = totalSfxCount === 0 || jobBusy || isBusy("sfx_composite");
+      compBtn.title = jobBusy ? JOB_BUSY_TIP : (totalSfxCount === 0 ? "Add at least one SFX cue first." : "");
+    }
+    const proposeBusy = isBusy("sfx_propose");
+    const parseSfxBusy = isBusy("sfx_parse");
+    const proposeBtn = $("btn-propose-sfx");
+    if (proposeBtn) {
+      proposeBtn.disabled = !scenes.length || jobBusy || proposeBusy || parseSfxBusy;
+      proposeBtn.title = jobBusy ? JOB_BUSY_TIP : (!scenes.length ? "Plan chapters in Step 1 first." : "");
+    }
+    const copySfxBtn = $("btn-copy-sfx-prompt");
+    if (copySfxBtn) copySfxBtn.disabled = !scenes.length || proposeBusy;
+    const parseSfxBtn = $("btn-parse-sfx-reply");
+    if (parseSfxBtn) parseSfxBtn.disabled = !scenes.length || jobBusy || proposeBusy || parseSfxBusy;
+    const proposeStatus = $("sfx-propose-status");
+    if (proposeStatus) proposeStatus.hidden = !proposeBusy;
+
+    const activeSceneIds = new Set(state.activeRun?.progress?.active_scenes || []);
+    $("align-scene-tabs").replaceChildren(...scenes.map((sc, idx) => {
+      const isActiveJob = jobBusy && activeSceneIds.has(sc.scene_id);
+      return h("button", {
         type: "button",
         class: "btn btn-xs",
         "aria-pressed": String(idx === state.sceneIdx),
-        text: `${sc.scene_id} (${(sc.sfx_cues || []).length} SFX)`,
+        text: `${sc.scene_id} (${(sc.sfx_cues || []).length} SFX)${isActiveJob ? " · …" : ""}`,
         onclick: () => { state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
-      }),
-    ));
+      });
+    }));
 
     const sc = activeScene();
+    const scopeSel = $("sfx-propose-scope");
+    if (scopeSel) scopeSel.value = state.sfxScope || "all";
+    const tokChip = $("sfx-token-estimate");
+    if (tokChip) {
+      const scoped = (state.sfxScope === "scene" && sc) ? [sc] : scenes;
+      tokChip.textContent = `~${_estimateCompactSfxTokens(scoped)} tokens (compact)`;
+    }
+
+    // Quick-add zero-token broadcast SFX presets
+    const presetBar = $("sfx-presets-bar");
+    if (presetBar) {
+      const presets = state.boot?.sfx_presets || [];
+      presetBar.replaceChildren(...presets.map((preset) =>
+        h("button", {
+          type: "button",
+          class: "btn btn-xs",
+          disabled: !sc || jobBusy,
+          title: `${preset.reason} (${preset.duration_s}s, ${preset.gain_db} dB)`,
+          text: `+ ${preset.label}`,
+          onclick: guard(async () => {
+            if (!state.project || !sc) return;
+            const words = sc.words || [];
+            let anchorId = state.selectedWordId || (words[0]?.id || "");
+            if (preset.anchor_hint === "start" && words.length) anchorId = words[0].id;
+            else if (preset.anchor_hint === "end" && words.length) anchorId = words[words.length - 1].id;
+            const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
+            sc.sfx_cues.push({
+              cue_id: cid,
+              role: preset.role,
+              reason: preset.reason,
+              anchor_word_id: anchorId,
+              offset_ms: preset.offset_ms,
+              prompt: preset.prompt,
+              duration_s: preset.duration_s,
+              gain_db: preset.gain_db,
+              muted: false,
+              file: `scenes/${sc.scene_id}/${cid}.wav`,
+            });
+            state.selectedCueIdx = sc.sfx_cues.length - 1;
+            activateSfxTab("tab-sfx-cues");
+            await persistProject();
+            toast(`Added "${preset.label}" (${cid}) to ${sc.scene_id}.`);
+          }),
+        }),
+      ));
+    }
+
     if (!sc) return;
     const sceneWords = (tl.words || []).filter((w) => w.scene_id === sc.scene_id);
     const wordsA = sceneWords.filter((w) => w.speaker === "host_a");
@@ -999,22 +1422,30 @@
     }
 
     const cues = sc.sfx_cues || [];
+    const tlCueMap = new Map((tl.sfx_cues || []).filter((c) => c.scene_id === sc.scene_id).map((c) => [c.cue_id, c]));
     if (state.selectedCueIdx >= cues.length) state.selectedCueIdx = Math.max(0, cues.length - 1);
     const listEl = $("sfx-cue-list");
     if (!cues.length) {
-      listEl.replaceChildren(h("p", { class: "small muted", text: "No Track 3 SFX cues in this scene. Pin a cue to a word or use LLM / Copy Prompt." }));
+      listEl.replaceChildren(h("p", { class: "small muted", text: "No Track 3 SFX cues in this scene. Pick a 0-token Broadcast Preset above, pin to a word, or use AI Propose." }));
       $("sfx-cue-editor").hidden = true;
       return;
     }
-    listEl.replaceChildren(...cues.map((c, idx) =>
-      h("div", { class: `cue-row ${idx === state.selectedCueIdx ? "is-active" : ""} ${c.muted ? "is-muted" : ""}` },
+    listEl.replaceChildren(...cues.map((c, idx) => {
+      const tlCue = tlCueMap.get(c.cue_id);
+      const roleLabel = SFX_ROLE_LABELS[c.role] || "";
+      return h("div", { class: `cue-row ${idx === state.selectedCueIdx ? "is-active" : ""} ${c.muted ? "is-muted" : ""}` },
         h("button", {
           type: "button",
-          style: "flex:1;border:0;background:transparent;text-align:left;padding:0",
+          style: "flex:1;border:0;background:transparent;text-align:left;padding:0;min-width:0",
           onclick: () => { state.selectedCueIdx = idx; renderStep4Align(); },
         },
-          h("strong", { class: "small", text: `${c.cue_id} · ${c.prompt.slice(0, 32)}` }),
-          h("div", { class: "mono small muted", text: `${c.anchor_word_id || "start"} (${c.offset_ms >= 0 ? "+" : ""}${c.offset_ms}ms) · ${c.gain_db} dB` }),
+          h("div", { class: "row-gap-sm wrap-gap" },
+            h("strong", { class: "small", text: c.cue_id }),
+            roleLabel ? h("span", { class: "chip", text: roleLabel }) : null,
+            h("span", { class: `chip ${tlCue?.rendered ? "chip-ok" : "chip-outline"}`, text: tlCue?.rendered ? "Ready" : "Pending" }),
+          ),
+          h("div", { class: "small", text: c.reason || c.prompt.slice(0, 48) }),
+          h("div", { class: "mono small muted", text: `${c.anchor_word_id || "start"} (${c.offset_ms >= 0 ? "+" : ""}${c.offset_ms}ms) · ${c.duration_s}s · ${c.gain_db} dB` }),
         ),
         h("button", {
           type: "button",
@@ -1028,13 +1459,40 @@
             renderStep4Align();
           }),
         }),
-      ),
-    ));
+      );
+    }));
 
     const cue = cues[state.selectedCueIdx];
     $("sfx-cue-editor").hidden = !cue;
     if (cue) {
+      const tlCue = tlCueMap.get(cue.cue_id);
       $("cue-edit-id").textContent = cue.cue_id;
+      const roleBadge = $("cue-edit-role-badge");
+      if (roleBadge) {
+        const lbl = SFX_ROLE_LABELS[cue.role] || "";
+        roleBadge.textContent = lbl;
+        roleBadge.hidden = !lbl;
+      }
+      const reasonEl = $("cue-edit-reason");
+      if (reasonEl) {
+        reasonEl.textContent = cue.reason || "";
+        reasonEl.hidden = !cue.reason;
+      }
+      const cueAudio = $("cue-edit-audio");
+      if (cueAudio) {
+        if (tlCue?.rendered) {
+          cueAudio.src = `/podcast/api/project/audio/cue?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&cue_id=${encodeURIComponent(cue.cue_id)}&t=${Date.now()}`;
+          cueAudio.hidden = false;
+        } else {
+          cueAudio.removeAttribute("src");
+          cueAudio.hidden = true;
+        }
+      }
+      const oneCueBtn = $("btn-render-one-cue");
+      if (oneCueBtn) {
+        oneCueBtn.disabled = !gpuAvail || jobBusy;
+        oneCueBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : "Synthesize or re-roll only this SFX cue");
+      }
       $("cue-edit-anchor").textContent = `Anchor: ${sc.scene_id} · ${cue.anchor_word_id || "0ms"}`;
       $("cue-edit-prompt").value = cue.prompt;
       $("cue-edit-offset").value = String(cue.offset_ms || 0);
@@ -1059,6 +1517,20 @@
     $("mix-total").textContent = fmtTime(state.timeline?.total_ms || 0);
 
     const tlScenes = state.timeline?.scenes || [];
+    const allRendered = tlScenes.length > 0 && tlScenes.every((s) => s.rendered_stems);
+    const mixPrereq = $("mix-prereq-banner");
+    if (mixPrereq) mixPrereq.hidden = allRendered;
+    const buildMixBtn = $("btn-build-mix");
+    if (buildMixBtn) {
+      buildMixBtn.disabled = !allRendered || isJobActive() || isBusy("mix_build");
+      buildMixBtn.title = !allRendered ? "Render all chapters in Step 3 before building the 3-bus master mix." : (isJobActive() ? JOB_BUSY_TIP : "");
+    }
+    const playMixBtn = $("btn-mix-play");
+    if (playMixBtn) {
+      const hasBuilt = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
+      playMixBtn.disabled = !hasBuilt || isBusy("mix_build");
+      playMixBtn.title = hasBuilt ? "Play or pause 3-bus mix" : "Click 'Build 3-Bus Stems & Master' first.";
+    }
     const activeSceneId = mixer._renderedSceneId || tlScenes[0]?.scene_id || "";
     $("mix-chapter-markers").replaceChildren(...(state.project.scenes || []).map((sc, idx) => {
       const row = tlScenes[idx] || {};
@@ -1300,11 +1772,26 @@
     toast("Episode deleted.");
   }));
 
-  $("btn-interrupt").addEventListener("click", guard(async () => {
+  const requestInterrupt = guard(async () => {
     if (!state.activeRun) return;
     await api.post(`/runs/${encodeURIComponent(state.activeRun.id)}/interrupt`, {});
     toast("Interrupt requested.");
-  }));
+  });
+  $("btn-interrupt").addEventListener("click", requestInterrupt);
+  $("btn-banner-interrupt")?.addEventListener("click", requestInterrupt);
+
+  $("btn-goto-speakers")?.addEventListener("click", () => {
+    state.lastEpisodeStep = "speakers";
+    state.step = "speakers";
+    renderAll();
+  });
+  const gotoRenderStep = () => {
+    state.lastEpisodeStep = "render";
+    state.step = "render";
+    renderAll();
+  };
+  $("btn-goto-render")?.addEventListener("click", gotoRenderStep);
+  $("btn-mix-goto-render")?.addEventListener("click", gotoRenderStep);
 
   $("btn-evict-haru").addEventListener("click", guard(async () => {
     const res = await api.post(`/vram/evict${state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : ""}`, {});
@@ -1344,7 +1831,7 @@
   }));
 
   // Step 1 controls
-  $("episode-title").addEventListener("input", (e) => { if (state.project) state.project.title = e.target.value; });
+  $("episode-title").addEventListener("input", (e) => { if (state.project) { state.project.title = e.target.value; markDirty(); } });
   $("project-language").addEventListener("change", guard(async (e) => {
     if (!state.project) return;
     state.project.language = e.target.value || "auto";
@@ -1361,10 +1848,19 @@
   $("edit-scene-language").addEventListener("change", onSceneLanguageChange);
   $("retry-scene-language").addEventListener("change", onSceneLanguageChange);
 
-  $("topic-or-draft").addEventListener("input", (e) => { if (state.project) state.project.topic_or_draft = e.target.value; });
-  $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.title = e.target.value; });
-  $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_a = e.target.value; });
-  $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_b = e.target.value; });
+  $("topic-or-draft").addEventListener("input", (e) => { if (state.project) { state.project.topic_or_draft = e.target.value; markDirty(); } });
+  $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.title = e.target.value; markDirty(); } });
+  $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues.situation_a = e.target.value; markDirty(); } });
+  $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues.situation_b = e.target.value; markDirty(); } });
+
+  $("btn-preview-haru-cards")?.addEventListener("click", guard(async () => {
+    state.showCardPreview = !state.showCardPreview;
+    renderStep1Script();
+    if (state.showCardPreview) await refreshCardPreview();
+  }));
+  $("btn-refresh-card-preview")?.addEventListener("click", guard(async () => {
+    await refreshCardPreview();
+  }));
 
   document.querySelectorAll("#input-mode-seg button").forEach((b) => {
     b.addEventListener("click", () => {
@@ -1379,6 +1875,7 @@
       const sc = activeScene();
       if (!sc) return;
       sc.first_speaker = b.dataset.first;
+      markDirty();
       renderStep1Script();
     });
   });
@@ -1391,20 +1888,23 @@
       scene_id: sid,
       order: idx,
       title: `Scene ${idx + 1}`,
+      target_duration_s: 60,
       duration_samples: 0,
       first_speaker: "host_a",
       guidance_scale: 1.7,
       director_tweak: "",
       display_script: [
-        { speaker: "host_a", text: "" },
-        { speaker: "host_b", text: "" },
+        { speaker: "host_a", cue: "", text: "" },
+        { speaker: "host_b", cue: "", text: "" },
       ],
       haru_cues: { situation_a: "", situation_b: "" },
+      render_transcript: { host_a: "", host_b: "" },
       stems: { host_a_wav: `scenes/${sid}/host_a.wav`, host_b_wav: `scenes/${sid}/host_b.wav`, sfx_wav: `scenes/${sid}/sfx.wav` },
       words: [],
       sfx_cues: [],
     });
     state.sceneIdx = idx;
+    markDirty();
     renderAll();
   };
   $("btn-add-scene").addEventListener("click", addBlankScene);
@@ -1415,13 +1915,15 @@
     state.project.scenes.splice(state.sceneIdx, 1);
     state.project.scenes.forEach((s, i) => { s.order = i; });
     state.sceneIdx = Math.max(0, state.sceneIdx - 1);
+    markDirty();
     renderAll();
   });
 
   $("btn-add-turn").addEventListener("click", () => {
     const sc = activeScene();
     if (!sc) return;
-    sc.display_script.push({ speaker: sc.display_script.length % 2 === 0 ? "host_a" : "host_b", text: "" });
+    sc.display_script.push({ speaker: sc.display_script.length % 2 === 0 ? "host_a" : "host_b", cue: "", text: "" });
+    markDirty();
     renderStep1Script();
   });
 
@@ -1432,8 +1934,10 @@
   });
 
   $("btn-save-script").addEventListener("click", guard(async () => {
-    await persistProject();
-    toast("Episode script saved.");
+    await withBusyOp("save_script", "btn-save-script", "Saving…", async () => {
+      await persistProject();
+      toast("Episode script saved.");
+    });
   }));
 
   bindTabs([
@@ -1449,51 +1953,62 @@
 
   $("btn-copy-script-prompt").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/script/prompt"), {
-      topic_or_draft: $("topic-or-draft").value,
-      input_mode: state.project.input_mode,
-      language: $("project-language")?.value || state.project.language || "auto",
-      scene_count: Number($("plan-scene-count").value || 4),
-      target_seconds: $("plan-target-sec").value,
-    });
-    await copyText(res.prompt);
-    toast("Full planner prompt copied. Paste it into any chat model, then paste the JSON reply below.");
-  }));
-
-  $("btn-parse-script-reply").addEventListener("click", guard(async () => {
-    if (!state.project) return;
-    const res = await api.post(projectUrl("/project/script/parse"), {
-      reply: $("script-paste-reply").value,
-      topic_or_draft: $("topic-or-draft").value,
-      input_mode: state.project.input_mode,
-    });
-    $("script-paste-reply").value = "";
-    state.sceneIdx = 0;
-    setProjectPayload(res);
-    const warn = (res.warnings || []).join(" ");
-    toast(warn ? `${res.status || "Parsed pasted scenes."} Note: ${warn}` : (res.status || "Parsed pasted scenes."));
-  }));
-
-  $("btn-generate-script").addEventListener("click", guard(async () => {
-    if (!state.project) return;
-    const btn = $("btn-generate-script");
-    btn.disabled = true;
-    try {
-      const res = await api.post(projectUrl("/project/script/generate"), {
+    await withBusyOp("script_prompt", "btn-copy-script-prompt", "Building Prompt…", async () => {
+      const res = await api.post(projectUrl("/project/script/prompt"), {
         topic_or_draft: $("topic-or-draft").value,
         input_mode: state.project.input_mode,
         language: $("project-language")?.value || state.project.language || "auto",
         scene_count: Number($("plan-scene-count").value || 4),
         target_seconds: $("plan-target-sec").value,
-        writer: currentWriterPayload(),
       });
+      await copyText(res.prompt);
+      toast("Full planner prompt copied. Paste it into any chat model, then paste the JSON reply below.");
+    });
+  }));
+
+  $("btn-parse-script-reply").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    await withBusyOp("script_parse", "btn-parse-script-reply", "Parsing Chapters…", async () => {
+      const res = await api.post(projectUrl("/project/script/parse"), {
+        reply: $("script-paste-reply").value,
+        topic_or_draft: $("topic-or-draft").value,
+        input_mode: state.project.input_mode,
+      });
+      $("script-paste-reply").value = "";
       state.sceneIdx = 0;
+      clearDirty();
       setProjectPayload(res);
       const warn = (res.warnings || []).join(" ");
-      toast(warn ? `${res.status || "Generated scene plan."} Note: ${warn}` : (res.status || "Generated scene plan."));
-    } finally {
-      btn.disabled = false;
-    }
+      toast(warn ? `${res.status || "Parsed pasted scenes."} Note: ${warn}` : (res.status || "Parsed pasted scenes."));
+    });
+  }));
+
+  $("btn-generate-script").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const count = Number($("plan-scene-count").value || 4);
+    const statusText = $("script-gen-status-text");
+    if (statusText) statusText.textContent = `Planning ${count} chapters, beats & host voice briefs…`;
+    await withBusyOp(
+      "script_gen",
+      "btn-generate-script",
+      `Generating ${count} Chapters…`,
+      async () => {
+        const res = await api.post(projectUrl("/project/script/generate"), {
+          topic_or_draft: $("topic-or-draft").value,
+          input_mode: state.project.input_mode,
+          language: $("project-language")?.value || state.project.language || "auto",
+          scene_count: count,
+          target_seconds: $("plan-target-sec").value,
+          writer: currentWriterPayload(),
+        });
+        state.sceneIdx = 0;
+        clearDirty();
+        setProjectPayload(res);
+        const warn = (res.warnings || []).join(" ");
+        toast(warn ? `${res.status || "Generated scene plan."} Note: ${warn}` : (res.status || "Generated scene plan."));
+      },
+      { bannerStage: "AI Script Planner", bannerText: `Generating ${count} conversational chapters, ordered beats & host voice briefs…` },
+    );
   }));
 
   // Step 2 Speaker controls
@@ -1521,21 +2036,23 @@
     if (!state.project) return;
     const file = $("upload-spk-file").files?.[0];
     if (!file) { toast("Choose an audio file first.", true); return; }
-    const name = $("upload-spk-name").value.trim() || state.project.speakers[state.hostSlot].name;
-    const form = new FormData();
-    form.append("id", state.project.project_id);
-    form.append("role", state.hostSlot);
-    form.append("name", name);
-    form.append("group", $("upload-spk-group").value.trim() || "Podcast");
-    form.append("description", $("upload-spk-desc").value.trim());
-    form.append("transcript", $("upload-spk-transcript").value.trim());
-    form.append("file", file);
-    const res = await api.post("/project/speakers/upload", form, { form: true });
-    if (res.prepared) {
-      $("upload-prep-summary").textContent = `${res.prepared.trimmed_seconds}s @ 24 kHz mono (trimmed ${res.prepared.lead_trimmed_s}s / ${res.prepared.trail_trimmed_s}s)`;
-    }
-    setProjectPayload(res);
-    toast(res.status);
+    await withBusyOp("speaker_upload", "btn-upload-speaker", "Trimming & Uploading…", async () => {
+      const name = $("upload-spk-name").value.trim() || state.project.speakers[state.hostSlot].name;
+      const form = new FormData();
+      form.append("id", state.project.project_id);
+      form.append("role", state.hostSlot);
+      form.append("name", name);
+      form.append("group", $("upload-spk-group").value.trim() || "Podcast");
+      form.append("description", $("upload-spk-desc").value.trim());
+      form.append("transcript", $("upload-spk-transcript").value.trim());
+      form.append("file", file);
+      const res = await api.post("/project/speakers/upload", form, { form: true });
+      if (res.prepared) {
+        $("upload-prep-summary").textContent = `${res.prepared.trimmed_seconds}s @ 24 kHz mono (trimmed ${res.prepared.lead_trimmed_s}s / ${res.prepared.trail_trimmed_s}s)`;
+      }
+      setProjectPayload(res);
+      toast(res.status);
+    });
   }));
 
   $("design-spk-name").addEventListener("input", (e) => { if (state.project) state.project.speakers[state.hostSlot].name = e.target.value; });
@@ -1576,6 +2093,7 @@
       only_missing: true,
       engine: $("design-spk-engine").value,
     });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Synthesizing missing host voices (worker will auto-unload once all WAVs are cached)…");
   }));
@@ -1600,7 +2118,7 @@
   const onDurationInput = (e) => {
     const sc = activeScene();
     const val = Math.max(20, Math.min(300, Math.round(Number(e.target.value || 60))));
-    if (sc) sc.target_duration_s = val;
+    if (sc) { sc.target_duration_s = val; markDirty(); }
   };
   $("edit-scene-duration").addEventListener("input", onDurationInput);
   $("retry-duration-s").addEventListener("input", onDurationInput);
@@ -1609,15 +2127,15 @@
     const val = Number(e.target.value);
     $("retry-cfg-val").textContent = val.toFixed(2);
     const sc = activeScene();
-    if (sc) sc.guidance_scale = val;
+    if (sc) { sc.guidance_scale = val; markDirty(); }
   });
   $("retry-tweak").addEventListener("input", (e) => {
     const sc = activeScene();
-    if (sc) sc.director_tweak = e.target.value;
+    if (sc) { sc.director_tweak = e.target.value; markDirty(); }
   });
   $("retry-needs-retake")?.addEventListener("change", (e) => {
     const sc = activeScene();
-    if (sc) sc.needs_retake = Boolean(e.target.checked);
+    if (sc) { sc.needs_retake = Boolean(e.target.checked); markDirty(); }
   });
 
   $("btn-save-retake")?.addEventListener("click", guard(async () => {
@@ -1634,16 +2152,20 @@
 
   $("btn-render-pending")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
+    await flushDirty();
     const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
     const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, only_pending: true });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Started rendering pending & flagged chapters.");
   }));
 
   $("btn-render-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
+    await flushDirty();
     const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
     const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast(par > 1 ? `Started ${par}× parallel vLLM-Omni batch render (${par * 2} duplex sessions).` : "Started sequential batch dual-stem Haru render.");
   }));
@@ -1651,6 +2173,7 @@
   $("btn-render-one").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
+    await flushDirty();
     const res = await api.post(projectUrl("/project/render"), {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
@@ -1658,6 +2181,7 @@
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
     });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast(`Regenerating ${sc.scene_id} (${$("retry-duration-s").value || 60}s window; downstream offsets will ripple automatically).`);
   }));
@@ -1678,9 +2202,15 @@
     ["tab-sfx-llm", "panel-sfx-llm"],
   ]);
 
+  $("sfx-propose-scope")?.addEventListener("change", (e) => {
+    state.sfxScope = e.target.value === "scene" ? "scene" : "all";
+    renderStep4Align();
+  });
+
   $("btn-align-missing")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
     const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value, only_missing: true });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Aligning unaligned rendered chapters…");
   }));
@@ -1688,32 +2218,54 @@
   $("btn-align-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
     const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Evicting Haru & aligning isolated Host A / Host B stems…");
   }));
 
   $("btn-propose-sfx").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/propose"), { writer: currentWriterPayload() });
-    setProjectPayload(res);
-    activateSfxTab("tab-sfx-cues");
-    toast(res.status);
+    const sc = activeScene();
+    const scopedId = state.sfxScope === "scene" && sc ? sc.scene_id : null;
+    const statusText = $("sfx-propose-status-text");
+    if (statusText) statusText.textContent = scopedId ? `Analyzing ${scopedId} pauses & proposing SFX…` : "Analyzing episode pauses & proposing broadcast SFX…";
+    await withBusyOp(
+      "sfx_propose",
+      "btn-propose-sfx",
+      "Proposing SFX…",
+      async () => {
+        await flushDirty();
+        const res = await api.post(projectUrl("/project/sfx/propose"), {
+          scene_id: scopedId,
+          writer: currentWriterPayload(),
+        });
+        setProjectPayload(res);
+        activateSfxTab("tab-sfx-cues");
+        toast(res.status);
+      },
+      { bannerStage: "SFX Planner", bannerText: scopedId ? `Proposing sparse broadcast SFX for ${scopedId}…` : "Proposing sparse broadcast SFX from compact turn/gap transcript…" },
+    );
   }));
 
   $("btn-copy-sfx-prompt").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/prompt"), {});
+    const sc = activeScene();
+    const scopedId = state.sfxScope === "scene" && sc ? sc.scene_id : null;
+    const res = await api.post(projectUrl("/project/sfx/prompt"), { scene_id: scopedId });
     await copyText(res.prompt);
-    toast("SFX planner prompt copied. Paste into any chat model and paste its JSON reply below.");
+    const tok = res.estimated_tokens ? ` (~${res.estimated_tokens} tokens)` : "";
+    toast(`Compact SFX planner prompt copied${tok}. Paste into any chat model and paste its JSON reply below.`);
   }));
 
   $("btn-parse-sfx-reply").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/parse"), { reply: $("sfx-paste-reply").value });
-    $("sfx-paste-reply").value = "";
-    setProjectPayload(res);
-    activateSfxTab("tab-sfx-cues");
-    toast(res.status);
+    await withBusyOp("sfx_parse", "btn-parse-sfx-reply", "Applying Cues…", async () => {
+      const res = await api.post(projectUrl("/project/sfx/parse"), { reply: $("sfx-paste-reply").value });
+      $("sfx-paste-reply").value = "";
+      setProjectPayload(res);
+      activateSfxTab("tab-sfx-cues");
+      toast(res.status);
+    });
   }));
 
   $("btn-add-sfx-cue").addEventListener("click", guard(async () => {
@@ -1722,11 +2274,13 @@
     const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
     sc.sfx_cues.push({
       cue_id: cid,
+      role: "reveal_accent",
+      reason: "Subtle tonal accent pinned to selected word",
       anchor_word_id: state.selectedWordId || (sc.words?.[0]?.id || ""),
       offset_ms: -150,
-      prompt: "Subtle podcast studio transition cue",
-      duration_s: 1.5,
-      gain_db: -10.0,
+      prompt: "Tasteful minimal podcast reveal accent, soft warm harmonic bell shimmer with gentle decay, clean dry studio mix, no speech, no vocals",
+      duration_s: 1.8,
+      gain_db: -11.0,
       muted: false,
       file: `scenes/${sc.scene_id}/${cid}.wav`,
     });
@@ -1740,18 +2294,35 @@
   $("btn-nudge-minus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) - 50); });
   $("btn-nudge-plus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) + 50); });
 
+  $("btn-render-one-cue")?.addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    const cue = sc?.sfx_cues?.[state.selectedCueIdx];
+    if (!state.project || !sc || !cue) return;
+    cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
+    cue.offset_ms = Number($("cue-edit-offset").value || 0);
+    cue.duration_s = Number($("cue-edit-dur").value || 2.0);
+    cue.gain_db = Number($("cue-edit-gain").value || -10.5);
+    await persistProject();
+    const res = await api.post(projectUrl("/project/sfx/render"), { scene_id: sc.scene_id, cue_id: cue.cue_id });
+    state.activeRun = res.run;
+    startPollingRun(res.run.id);
+    toast(`Synthesizing ${sc.scene_id}/${cue.cue_id}…`);
+  }));
+
   $("btn-save-cue").addEventListener("click", guard(async () => {
     const sc = activeScene();
     const cue = sc?.sfx_cues?.[state.selectedCueIdx];
     if (!cue) return;
-    cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
-    cue.offset_ms = Number($("cue-edit-offset").value || 0);
-    cue.duration_s = Number($("cue-edit-dur").value || 1.5);
-    cue.gain_db = Number($("cue-edit-gain").value || -10.0);
-    await persistProject();
-    const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
-    setProjectPayload(res);
-    toast("Updated cue and recomposited Track 3 stem.");
+    await withBusyOp("save_cue", "btn-save-cue", "Saving…", async () => {
+      cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
+      cue.offset_ms = Number($("cue-edit-offset").value || 0);
+      cue.duration_s = Number($("cue-edit-dur").value || 1.8);
+      cue.gain_db = Number($("cue-edit-gain").value || -10.5);
+      await persistProject();
+      const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
+      setProjectPayload(res);
+      toast("Updated cue and recomposited Track 3 stem.");
+    });
   }));
 
   $("btn-delete-cue").addEventListener("click", guard(async () => {
@@ -1768,6 +2339,7 @@
   $("btn-render-sfx-missing")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
     const res = await api.post(projectUrl("/project/sfx/render"), { only_missing: true });
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Synthesizing missing Track 3 SFX cues…");
   }));
@@ -1775,15 +2347,18 @@
   $("btn-render-sfx-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
     const res = await api.post(projectUrl("/project/sfx/render"), {});
+    state.activeRun = res.run;
     startPollingRun(res.run.id);
     toast("Synthesizing Track 3 SFX cues…");
   }));
 
   $("btn-composite-sfx").addEventListener("click", guard(async () => {
     if (!state.project) return;
-    const res = await api.post(projectUrl("/project/sfx/composite"), {});
-    setProjectPayload(res);
-    toast(res.status);
+    await withBusyOp("sfx_composite", "btn-composite-sfx", "Compositing…", async () => {
+      const res = await api.post(projectUrl("/project/sfx/composite"), {});
+      setProjectPayload(res);
+      toast(res.status);
+    });
   }));
 
   // Step 5 Mix & Export controls
@@ -1845,17 +2420,25 @@
   $("btn-build-mix").addEventListener("click", guard(async () => {
     if (!state.project) return;
     mixer.stop(true);
-    const res = await api.post(projectUrl("/project/mix"), {
-      export_sample_rate: state.project.export_sample_rate,
-      speakers: {
-        host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
-        host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
+    await withBusyOp(
+      "mix_build",
+      "btn-build-mix",
+      "Building 3-Bus Master…",
+      async () => {
+        const res = await api.post(projectUrl("/project/mix"), {
+          export_sample_rate: state.project.export_sample_rate,
+          speakers: {
+            host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
+            host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
+          },
+          sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
+        });
+        mixer.invalidateCache();
+        setProjectPayload(res);
+        toast(res.status);
       },
-      sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
-    });
-    mixer.invalidateCache();
-    setProjectPayload(res);
-    toast(res.status);
+      { bannerStage: "3-Bus Mixdown", bannerText: "Assembling sample-locked stems & mastering stereo output…" },
+    );
   }));
 
   // Live Studio event bindings (delegated to live.js)

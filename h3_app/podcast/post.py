@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import tempfile
@@ -94,17 +95,66 @@ def ensure_mp3_preview(
         return target
 
 
-def _apply_edge_fade(samples: np.ndarray, *, fade_s: float = 0.015) -> np.ndarray:
-    """Apply a gentle symmetric fade-in/out to prevent clicks on isolated SFX hits."""
+def _apply_edge_fade(
+    samples: np.ndarray,
+    *,
+    fade_in_s: float = 0.02,
+    fade_out_s: float = 0.22,
+) -> np.ndarray:
+    """Apply a smooth cosine attack and musical release fade so SFX never click or chop abruptly."""
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
-    fade = min(len(arr) // 4, max(1, int(fade_s * SAMPLE_RATE_NATIVE)))
-    if fade <= 1:
+    n = len(arr)
+    if n <= 4:
         return arr
-    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
     out = arr.copy()
-    out[:fade] *= ramp
-    out[-fade:] *= ramp[::-1]
+    fin = min(n // 5, max(1, int(round(fade_in_s * SAMPLE_RATE_NATIVE))))
+    if fin > 1:
+        ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fin, dtype=np.float32)))
+        out[:fin] *= ramp_in
+    fout = min(n // 2, max(1, int(round(fade_out_s * SAMPLE_RATE_NATIVE))))
+    if fout > 1:
+        ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fout, dtype=np.float32)))
+        out[-fout:] *= ramp_out
     return out
+
+
+def _dialogue_duck_envelope(
+    project_dir: Path,
+    scene: dict[str, Any],
+    total_samples: int,
+    *,
+    duck_db: float = -4.5,
+) -> np.ndarray:
+    """Build a smooth per-sample ducking multiplier (1.0 in pauses, ~-4.5 dB under active dialogue)."""
+    if total_samples <= 0:
+        return np.ones(0, dtype=np.float32)
+    speech_energy = np.zeros(total_samples, dtype=np.float32)
+    has_dialogue = False
+    for key in ("host_a_wav", "host_b_wav"):
+        path = resolve_project_file(project_dir, scene["stems"][key])
+        if path.is_file():
+            clip = load_mono_24k(path)
+            m = min(total_samples, len(clip))
+            if m > 0:
+                speech_energy[:m] = np.maximum(speech_energy[:m], np.abs(clip[:m]))
+                has_dialogue = True
+    if not has_dialogue:
+        return np.ones(total_samples, dtype=np.float32)
+
+    # Frame-level activity detection at 50 ms hops, smoothed so ducking glides naturally.
+    hop = max(1, int(round(0.05 * SAMPLE_RATE_NATIVE)))
+    n_frames = int(math.ceil(total_samples / float(hop)))
+    padded = np.pad(speech_energy, (0, n_frames * hop - total_samples))
+    frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1))
+    duck_lin = float(10.0 ** (duck_db / 20.0))
+    target = np.where(frame_rms >= 0.015, duck_lin, 1.0).astype(np.float32)
+    # 3-frame moving average (~150 ms) for smooth attack/release without pumping.
+    if n_frames >= 3:
+        kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
+        target = np.convolve(np.pad(target, (1, 1), mode="edge"), kernel, mode="valid")
+    centers = (np.arange(n_frames, dtype=np.float32) + 0.5) * hop
+    sample_idx = np.arange(total_samples, dtype=np.float32)
+    return np.interp(sample_idx, centers, target).astype(np.float32)
 
 
 def align_scene_stems(
@@ -224,6 +274,7 @@ def render_scene_sfx_cues(
     only_missing: bool = False,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
+    on_cue_done: Callable[[int, int, dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> Path:
     """Synthesize Track 3 SFX cues via Stable Audio 3 Medium, save clean 24 kHz hits, and composite."""
@@ -238,11 +289,14 @@ def render_scene_sfx_cues(
     # Step 4 VRAM lifecycle: ensure Haru is evicted before Stable Audio 3 Medium loads.
     haru_serving.evict_haru_server(config=haru_serving.HaruServerConfig.from_project(project), report=report)
 
-    for cue in targets:
-        report(f"Synthesizing Track 3 SFX {scene['scene_id']}/{cue['cue_id']}: {cue['prompt']}")
+    for idx, cue in enumerate(targets, start=1):
+        req_dur = float(cue.get("duration_s") or 2.0)
+        # Stable Audio rounds to integer seconds; give >= 2s generation headroom so decay tails form naturally.
+        gen_dur = max(2, int(math.ceil(req_dur)))
+        report(f"Synthesizing Track 3 SFX {scene['scene_id']}/{cue['cue_id']} ({idx}/{len(targets)}): {cue['prompt'][:60]}")
         takes = audio_sfx.generate_sfx_takes(
             cue["prompt"],
-            cue.get("duration_s") or 2.0,
+            gen_dur,
             variations=1,
             role="cue",
             publish_to_gallery=False,
@@ -254,14 +308,16 @@ def render_scene_sfx_cues(
         if src_path is None or not src_path.is_file():
             raise H3Error(f"SFX generation returned no file for {cue['cue_id']}.")
         raw_samples = load_mono_24k(src_path)
-        max_len = int(round(float(cue.get("duration_s") or 2.0) * SAMPLE_RATE_NATIVE))
+        max_len = int(round(req_dur * SAMPLE_RATE_NATIVE))
         if len(raw_samples) > max_len:
             raw_samples = raw_samples[:max_len]
-        # Store raw full-scale hit cleanly; dialogue-relative gain + fade are applied non-destructively in composite_scene_sfx.
+        # Store raw full-scale hit cleanly; dialogue-relative gain + smooth envelope are applied non-destructively in composite_scene_sfx.
         peak = float(np.max(np.abs(raw_samples))) if len(raw_samples) else 0.0
         clean = (raw_samples * (0.9 / peak)) if peak > 1e-6 else raw_samples
         dst = resolve_project_file(project_dir, cue["file"])
         pcm.write_wav(np.clip(clean, -0.98, 0.98), SAMPLE_RATE_NATIVE, dst)
+        if on_cue_done is not None:
+            on_cue_done(idx, len(targets), cue)
 
     return composite_scene_sfx(project, project_dir, scene_index)
 
@@ -303,6 +359,8 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
         end_idx = min(total_samples, start_idx + len(hit))
         canvas[start_idx:end_idx] += hit[: end_idx - start_idx]
 
+    if np.any(canvas != 0.0):
+        canvas *= _dialogue_duck_envelope(project_dir, scene, total_samples)
     canvas = np.clip(canvas, -0.98, 0.98)
     out_sfx = resolve_project_file(project_dir, scene["stems"]["sfx_wav"])
     return pcm.write_wav(canvas, SAMPLE_RATE_NATIVE, out_sfx)

@@ -17,6 +17,7 @@ from .schema import (
     PODCAST_LANGUAGE_LABELS,
     SCENE_DURATION_RANGE_S,
     SFX_GAIN_RANGE_DB,
+    SFX_ROLES,
     next_scene_id,
     normalize_language_code,
     normalize_scene,
@@ -31,27 +32,33 @@ _PREVIEW_CONTROL_RE = re.compile(r"[<>\[\]{}]")
 
 SCRIPT_SYSTEM_PROMPT = """You are a senior conversational podcast showrunner and Haru full-duplex audio director.
 
-Your job is to turn either a rough topic prompt or a full draft manuscript into a full-length, natural two-host conversational podcast episode:
-1. Rich host personas + Soundstage voice design briefs (`speakers.host_a` and `speakers.host_b`) so the user can synthesize distinct studio voices directly in Step 2 AND condition Haru with deep, lifelike character cards.
-2. An ordered list of full conversational podcast chapters (`scenes[]`), each running for a configured time window (typically 45–120 seconds per chapter) where the two hosts talk organically instead of reading clipped 2-line snippets.
+Your job is to turn either a rough topic prompt or a full draft manuscript into a tight, natural, high-signal two-host conversational podcast episode:
+1. Distinct host personas + Soundstage voice design briefs (`speakers.host_a` and `speakers.host_b`) with genuine contrast in viewpoint, pacing, and humor so the hosts create real chemistry instead of polite generic agreement.
+2. An ordered list of conversational podcast chapters (`scenes[]`), each engineered to keep Haru on-topic, on-beat, and grounded in concrete facts for the configured window (`target_duration_s`).
 
 CRITICAL PERSONA & VOICE DESIGN GUIDELINES:
 For BOTH `host_a` and `host_b` inside `speakers`, emit:
 - `name`: Canonical short host name (1–40 chars, matching the episode's language and topic).
 - `gender`: Short vocal register tag (e.g., "Warm baritone", "Bright mezzo-soprano").
-- `speaking_style`: A RICH 3-to-5-sentence Haru character persona written in the episode's language (describing their background/role, vocal rhythm, curiosity, humor, how they interrupt or react to ideas, and how they contrast with their co-host).
-- `backchannels`: 2–5 short natural listener interjections in the episode's language (e.g., ["right", "mm-hmm", "interesting"] or ["对", "真的吗", "确实"]).
-- `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:" (voice design models cannot infer sex from a role alone). Follow with perceived age range, pitch/register, distinctive timbre/resonance, articulation, natural pacing, accent if justified, and baseline temperament. Contrast Host A and Host B through timbre, pitch, and rhythm so they stay unmistakably distinct in overlap. Describe audible traits only (never clothing or appearance) and end with "Clean dry studio speech, no music or noise."
-- `preview_text`: Two to four complete, calm spoken sentences in the episode's language, roughly 10–20 seconds aloud (~30–50 English words or ~50–90 Chinese characters), in that host's everyday baseline voice at a steady volume and pace. This clip becomes both the Voice Design preview and Haru's acoustic reference anchor, so NEVER include shouting, whispering, crying, laughing, exclamation runs, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
+- `speaking_style`: A RICH 3-to-5-sentence Haru character persona written in the episode's language (background/role, vocal rhythm, curiosity or skepticism, humor, how they interrupt/challenge ideas, and how they contrast with their co-host).
+- `backchannels`: 2–5 short natural listener interjections in the episode's language (e.g., ["right", "mm-hmm", "wait, really?"] or ["对", "真的吗", "确实"]).
+- `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:". Follow with perceived age range, pitch/register, timbre/resonance, articulation, natural pacing, and baseline temperament. Contrast Host A and Host B clearly in pitch, timbre, and rhythm so they stay unmistakably distinct in overlap. End with "Clean dry studio speech, no music or noise."
+- `preview_text`: Two to four complete, calm spoken sentences in the episode's language, roughly 10–20 seconds aloud (~30–50 English words or ~50–90 Chinese characters), in that host's baseline voice. NEVER include shouting, whispering, laughing, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
 
-CRITICAL HARU CONVERSATIONAL BRIEF RULE:
-Haru is a spontaneous full-duplex conversational model, NOT a literal word-for-word TTS reader. Its spoken dialogue is driven by rich character personas and per-chapter background briefs (`situation_a` and `situation_b`) over the chapter's time window (`target_duration_s`).
+CRITICAL BEAT-DRIVEN HARU DIRECTION RULE:
+Haru is a spontaneous full-duplex conversational model steered by its `[Situation]` card. Our engine compiles BOTH your ordered `display_script` beats AND `haru_cues` directly into both hosts' Haru sessions so they perform the planned arc in sequence instead of drifting into random chit-chat.
 Therefore, for EVERY chapter in `scenes[]` you MUST emit:
-1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length, e.g. 60).
-2. `display_script`: 3–6 concise outline beats / sample exchanges (`host_a` / `host_b`) showing the chapter's key talking points for UI review.
-3. `haru_cues`: Rich paragraph-length `situation_a` and `situation_b` background & direction briefs written in the **EXACT SAME LANGUAGE as `display_script`** (never mix English cues with a Chinese episode or vice versa), with NO technical jargon like "frame 0":
-   - Shared chapter background facts, concrete examples, numbers, or stories so both hosts stay deeply informed and never run out of things to say during the time window.
-   - Each host's specific viewpoint, curiosity, follow-up angles, and emotional arc (who kicks off the chapter via `first_speaker`, how the co-host reacts, and how they build momentum together).
+1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length).
+2. `first_speaker`: `"host_a"` or `"host_b"` — MUST match the speaker of beat 1 in `display_script`.
+3. `display_script`: An ORDERED beat sheet (3–4 beats for 30–45s, 4–6 beats for 60–90s, 6–8 beats for 120s+) that drives the real conversation arc from setup → pushback/evidence → reveal/payoff → handoff/landing:
+   - Each beat has `speaker` (`"host_a"` or `"host_b"`), `cue` (concise 3–8 word delivery/turn intent, e.g., `"Skeptical opener"`, `"Drop 10B MoE reveal"`, `"Playful pushback"`, `"Warm sign-off"`), and `text` (the concrete question, stat, analogy, claim, or punchline that host must land on that beat).
+   - Every beat must advance the conversation with a NEW angle, fact, example, or challenge — never filler agreement.
+4. `haru_cues`: Concise, concrete `situation_a` and `situation_b` briefs written in the **EXACT SAME LANGUAGE as `display_script`**, with NO technical jargon like "frame 0":
+   - Concrete shared facts, numbers, examples, or stories both hosts know so neither host hallucinates vague filler.
+   - Each host's distinct stance, reaction cues, and chapter-position continuity:
+     * Chapter 1: brief warm welcome + immediate hook.
+     * Middle chapters: pick up directly from the prior chapter's thread — NEVER re-introduce the podcast or repeat "welcome back".
+     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off.
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {
@@ -60,7 +67,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     "host_a": {
       "name": "Alex",
       "gender": "Warm baritone",
-      "speaking_style": "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. He speaks in a warm, grounded voice with an easygoing studio rhythm. Curious and friendly—he loves asking how engineering ideas actually work in practice, uses vivid everyday analogies, and laughs easily when teased.",
+      "speaking_style": "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. He speaks in a warm, grounded voice with an easygoing studio rhythm. Curious and friendly—he pushes back when jargon gets hand-wavy, uses vivid everyday analogies, and laughs easily when teased.",
       "backchannels": ["right", "mm-hmm", "interesting"],
       "voice_description": "A male voice: early thirties, warm baritone with close-mic studio presence, clear articulation, steady conversational pacing, and an inquisitive, approachable tone. Clean dry studio speech, no music or noise.",
       "preview_text": "Welcome back to the studio. Today we are unpacking how sparse audio models keep latency low on a single workstation. Most people assume big parameter counts slow everything down, so let us look closely at what happens under the hood."
@@ -68,7 +75,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     "host_b": {
       "name": "Maya",
       "gender": "Bright mezzo-soprano",
-      "speaking_style": "Maya is in her late twenties and builds real-time speech systems. She speaks at a lively, crisp pace and gets visibly animated when breaking down clever architecture details. Quick-witted and candid—she jumps in with spontaneous reactions, pushes back playfully on hype, and grounds claims in real hardware numbers.",
+      "speaking_style": "Maya is in her late twenties and builds real-time speech systems. She speaks at a lively, crisp pace and gets animated when breaking down clever architecture details. Quick-witted and candid—she jumps in with spontaneous reactions, challenges hype with real hardware numbers, and teases Alex playfully.",
       "backchannels": ["haha", "wait, really?", "totally"],
       "voice_description": "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm, and sharp, warm analytical energy. Clean dry studio speech, no music or noise.",
       "preview_text": "It comes down to how many weights actually fire on each frame. When only ten billion parameters activate per step, live full-duplex conversation runs smoothly without dropping beats. Keeping both hosts on isolated stems makes every reaction crystal clear."
@@ -81,24 +88,33 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
       "target_duration_s": 60,
       "first_speaker": "host_a",
       "display_script": [
-        {"speaker": "host_a", "text": "..."},
-        {"speaker": "host_b", "text": "..."}
+        {"speaker": "host_a", "cue": "Warm intro + skeptical hook", "text": "..."},
+        {"speaker": "host_b", "cue": "Chuckle + concrete counter-stat", "text": "..."}
       ],
       "haru_cues": {
-        "situation_a": "Shared background facts and concrete examples for this chapter, plus Alex's opening question, viewpoint, and follow-up curiosities...",
-        "situation_b": "Shared background facts and concrete examples for this chapter, plus Maya's reactive stance, concrete stories, and banter with Alex..."
+        "situation_a": "Concrete shared facts/numbers for this chapter, plus Alex's opening stance, skepticism, and follow-up questions...",
+        "situation_b": "Concrete shared facts/numbers for this chapter, plus Maya's reactive angle, real-world proof, and playful banter..."
       }
     }
   ]
 }"""
 
-SFX_SYSTEM_PROMPT = """You are a minimalist podcast sound designer.
-You receive an episode's merged word-level transcript (aligned independently per stem so overlapping words have exact `[start_ms, end_ms]`).
-Propose SPARSE, tasteful, context-matched SFX cues (e.g. subtle intro/outro stinger, soft desk tap, paper rustle, subtle airy transition whoosh). Do NOT clutter dialogue — usually 0 to 2 cues per scene.
+SFX_SYSTEM_PROMPT = """You are a broadcast podcast audio producer designing SPARSE, high-impact sound cues for Stable Audio 3 Medium.
 
-CRITICAL ANCHOR RULE:
-Anchor EVERY cue to `(scene_id, anchor_word_id, offset_ms)` rather than global timeline seconds so upstream scene regenerations never drift downstream SFX.
-Keep `gain_db` between -14.0 and -8.0 (dB relative to dialogue LUFS) and `duration_s` between 0.5 and 4.0 seconds.
+You receive a compact turn-and-gap transcript of each chapter. Each speaker turn starts with `w_<id>[<speaker>@<ms>ms]: <text>`, and real silence pockets appear as `[GAP <ms>ms]`.
+
+WHAT ACTUALLY IMPROVES A PODCAST (use ONLY these 4 roles):
+1. `intro_stinger`: One warm, polished opening musical chime/chord at the start of the OPENING chapter (anchor to its first word with `offset_ms` around -250 to 0, duration 2.0–3.5s).
+2. `chapter_transition`: One subtle airy whoosh/marimba/synth bridge at the start of a MIDDLE/CLOSING chapter or inside a real `[GAP >= 400ms]` marking a major topic pivot (duration 1.5–2.5s).
+3. `reveal_accent`: A restrained tonal chime/harmonic swell ONLY for a genuine plot twist, big surprising stat, or comic punchline — placed at a `[GAP]` or -150ms lead-in, never over routine sentences (duration 1.5–2.2s).
+4. `outro_stinger`: One warm musical sign-off swell anchored to the CLOSING chapter's final `[END_ANCHOR]` word (offset_ms +100 to +300, duration 2.5–4.5s).
+
+STRICT QUALITY GUARDRAILS:
+- NEVER propose noisy or distracting foley over speech: NO desk taps, paper rustles, chair creaks, keyboard clicks, coughs, applause, laugh tracks, crowds, or spoken vocals.
+- Less is MORE: emit 0 cues for an ordinary chapter that flows better clean; 2–5 total cues across a 4-chapter episode is ideal.
+- Write every `prompt` in concise, vivid English tailored for Stable Audio 3 Medium: specify instrument/timbre, mood, gentle envelope/decay, and end with `"clean dry studio mix, no speech, no vocals"`.
+- Anchor EVERY cue to an EXACT `w_<id>` present in that scene's transcript (`anchor_word_id`).
+- Keep `duration_s` between 1.5 and 4.5 (Stable Audio cuts off clips shorter than 1.5s) and `gain_db` between -14.0 and -9.0.
 
 Respond with ONLY valid JSON matching this schema:
 {
@@ -106,14 +122,26 @@ Respond with ONLY valid JSON matching this schema:
     {
       "scene_id": "sc_01",
       "cue_id": "sfx_01",
+      "role": "intro_stinger",
       "anchor_word_id": "w_0",
-      "offset_ms": -250,
-      "prompt": "Warm subtle podcast intro synth chime",
-      "duration_s": 2.0,
-      "gain_db": -10.0
+      "offset_ms": -200,
+      "reason": "Sets warm studio tone at episode opening",
+      "prompt": "Warm minimalist podcast intro stinger, soft Rhodes electric piano chord with gentle airy shimmer and smooth decay, clean dry studio mix, no speech, no vocals",
+      "duration_s": 2.5,
+      "gain_db": -10.5
     }
   ]
 }"""
+
+
+def estimate_prompt_tokens(text: str) -> int:
+    """Fast heuristic token estimate (handles both Latin prose and CJK characters)."""
+    s = str(text or "")
+    if not s:
+        return 0
+    cjk = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", s))
+    non_cjk = max(0, len(s) - cjk)
+    return max(1, int(round(cjk * 1.2 + non_cjk / 3.8)))
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -325,8 +353,12 @@ def parse_script_reply(
                 if isinstance(ln, dict):
                     spk = _speaker_key(ln.get("speaker"), effective_a, effective_b)
                     txt = " ".join(str(ln.get("text") or "").split()).strip()
+                    cue_txt = " ".join(str(ln.get("cue") or ln.get("intent") or "").split()).strip()[:160]
                     if txt:
-                        lines.append({"speaker": spk, "text": txt})
+                        entry = {"speaker": spk, "text": txt}
+                        if cue_txt:
+                            entry["cue"] = cue_txt
+                        lines.append(entry)
                 elif isinstance(ln, str) and ":" in ln:
                     who, txt = ln.split(":", 1)
                     txt = " ".join(txt.split()).strip()
@@ -475,25 +507,85 @@ def generate_script_scenes(
     return {**parsed, "status": status}
 
 
-def build_sfx_prompt(project: dict[str, Any]) -> str:
-    """Build the copy-pasteable SFX planner prompt from aligned scene word transcripts."""
-    scenes = project.get("scenes") or []
-    if not scenes:
+def _compact_scene_words_for_sfx(words: list[dict[str, Any]], *, gap_threshold_ms: int = 350, max_words_per_turn: int = 20) -> list[str]:
+    """Compress word-level transcripts into speaker turns + real silence gaps (~80% fewer LLM tokens).
+
+    Each turn begins with `w_<id>[<speaker>@<start_ms>ms]: <text>` so the LLM has exact valid
+    `anchor_word_id` targets at every turn onset, real silence gap, and scene end without
+    paying per-word token overhead.
+    """
+    ordered = sorted(words, key=lambda w: (int(w.get("start_ms") or 0), 0 if w.get("speaker") == "host_a" else 1))
+    if not ordered:
+        return []
+
+    lines: list[str] = []
+    bucket: list[dict[str, Any]] = []
+    max_end_ms = 0
+
+    def _flush() -> None:
+        if not bucket:
+            return
+        first = bucket[0]
+        body = " ".join(str(w.get("word") or "").strip() for w in bucket if str(w.get("word") or "").strip())
+        lines.append(f"{first['id']}[{first['speaker']}@{int(first['start_ms'])}ms]: {body}")
+
+    for w in ordered:
+        s_ms = int(w.get("start_ms") or 0)
+        e_ms = int(w.get("end_ms") or (s_ms + 150))
+        if bucket:
+            gap_ms = s_ms - max_end_ms
+            speaker_changed = w.get("speaker") != bucket[-1].get("speaker")
+            too_long = len(bucket) >= max_words_per_turn
+            if gap_ms >= gap_threshold_ms:
+                _flush()
+                bucket = []
+                lines.append(f"[GAP {gap_ms}ms]")
+            elif speaker_changed or too_long:
+                _flush()
+                bucket = []
+        bucket.append(w)
+        if e_ms > max_end_ms:
+            max_end_ms = e_ms
+
+    _flush()
+    last = ordered[-1]
+    lines.append(f"[END_ANCHOR: {last['id']}[{last['speaker']}@{int(last.get('end_ms') or last.get('start_ms') or 0)}ms]]")
+    return lines
+
+
+def build_sfx_prompt(project: dict[str, Any], *, scene_id: str | None = None) -> str:
+    """Build a token-efficient SFX planner prompt grouped into turns and real silence gaps."""
+    all_scenes = project.get("scenes") or []
+    if not all_scenes:
         raise H3Error("Create or plan scenes before proposing Track 3 SFX cues.")
-    lines: list[str] = [f"Episode: {project.get('title') or 'Untitled Podcast'}", ""]
-    for sc in scenes:
+    target_scenes = [sc for sc in all_scenes if not scene_id or sc["scene_id"] == scene_id]
+    if not target_scenes:
+        raise H3Error(f'Scene "{scene_id}" was not found.')
+
+    total_scenes = len(all_scenes)
+    pos_map = {sc["scene_id"]: idx for idx, sc in enumerate(all_scenes)}
+    lines: list[str] = [f"Episode: {project.get('title') or 'Untitled Podcast'} ({total_scenes} chapters)", ""]
+
+    for sc in target_scenes:
         sid = sc["scene_id"]
-        lines.append(f"## {sid} — {sc.get('title') or sid}")
+        idx = pos_map.get(sid, 0)
+        if total_scenes == 1:
+            pos_tag = "OPENING+CLOSING"
+        elif idx == 0:
+            pos_tag = "OPENING"
+        elif idx == total_scenes - 1:
+            pos_tag = "CLOSING"
+        else:
+            pos_tag = "MIDDLE"
+        dur_s = round(int(sc.get("duration_samples") or 0) / 24000.0, 1) if sc.get("duration_samples") else sc.get("target_duration_s", 60)
+        lines.append(f"## {sid} [{pos_tag} · {dur_s}s] — {sc.get('title') or sid}")
         words = sc.get("words") or []
         if words:
-            tokens = [
-                f"{w['id']}[{w['speaker']}@{w['start_ms']}-{w['end_ms']}ms]:{w['word']}"
-                for w in words
-            ]
-            lines.append("Words: " + " ".join(tokens))
+            lines.extend(_compact_scene_words_for_sfx(words))
         else:
-            for turn in sc.get("display_script") or []:
-                lines.append(f"- {turn['speaker']}: {turn['text']}")
+            for b_idx, turn in enumerate(sc.get("display_script") or []):
+                cue_note = f" ({turn['cue']})" if turn.get("cue") else ""
+                lines.append(f"b_{b_idx}[{turn['speaker']}]{cue_note}: {turn['text']}")
         lines.append("")
     user_block = "\n".join(lines).strip()
     return f"{SFX_SYSTEM_PROMPT}\n\n---\n\n{user_block}"
@@ -531,11 +623,14 @@ def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[di
             cue_id = f"sfx_{counter:02d}"
         seen_per_scene[sid].add(cue_id)
         counter += 1
-        gain = float(item.get("gain_db") if item.get("gain_db") is not None else -10.0)
+        gain = float(item.get("gain_db") if item.get("gain_db") is not None else -10.5)
         gain = max(SFX_GAIN_RANGE_DB[0], min(SFX_GAIN_RANGE_DB[1], gain))
-        dur = max(0.4, min(6.0, float(item.get("duration_s") or 1.8)))
+        dur = max(0.5, min(6.0, float(item.get("duration_s") or 2.0)))
         offset = int(round(float(item.get("offset_ms") or 0)))
-        by_scene[sid].append({
+        raw_role = str(item.get("role") or "").strip().lower()
+        role = raw_role if raw_role in SFX_ROLES else ""
+        reason = " ".join(str(item.get("reason") or "").split()).strip()[:200]
+        cue_entry: dict[str, Any] = {
             "cue_id": cue_id,
             "anchor_word_id": anchor_id,
             "offset_ms": offset,
@@ -544,13 +639,19 @@ def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[di
             "gain_db": round(gain, 1),
             "muted": False,
             "file": f"scenes/{sid}/{cue_id}.wav",
-        })
+        }
+        if role:
+            cue_entry["role"] = role
+        if reason:
+            cue_entry["reason"] = reason
+        by_scene[sid].append(cue_entry)
     return by_scene
 
 
 def propose_sfx_cues(
     project: dict[str, Any],
     *,
+    scene_id: str | None = None,
     writer_backend: str = "Gemini",
     gemini_model: str = DEFAULT_GEMINI_PROMPT_MODEL,
     gemini_api_key: str = "",
@@ -558,13 +659,14 @@ def propose_sfx_cues(
     openai_api_key: str = "",
     openai_base_url: str = "",
 ) -> dict[str, Any]:
-    """Use the built-in LLM to propose sparse scene-relative SFX cues."""
-    full_prompt = build_sfx_prompt(project)
+    """Use the built-in LLM to propose sparse scene-relative SFX cues (episode-wide or single-chapter)."""
+    full_prompt = build_sfx_prompt(project, scene_id=scene_id)
+    est_tokens = estimate_prompt_tokens(full_prompt)
     raw_reply, status = _request_plan(
         full_prompt,
         target="Podcast SFX Planner",
         system_prompt=SFX_SYSTEM_PROMPT,
-        temperature=0.5,
+        temperature=0.45,
         writer_backend=writer_backend,
         gemini_model=gemini_model,
         gemini_api_key=gemini_api_key,
@@ -573,8 +675,10 @@ def propose_sfx_cues(
         openai_base_url=openai_base_url,
     )
     by_scene = parse_sfx_reply(raw_reply, project)
+    if scene_id:
+        by_scene = {scene_id: by_scene.get(scene_id, [])}
     total = sum(len(v) for v in by_scene.values())
-    return {"by_scene": by_scene, "count": total, "status": status}
+    return {"by_scene": by_scene, "count": total, "estimated_tokens": est_tokens, "status": status}
 
 
 # ---------------------------------------------------------------------------

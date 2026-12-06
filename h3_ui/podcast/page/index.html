@@ -173,9 +173,20 @@
   </header>
 
   <div id="run-progress-banner" class="progress-banner" role="status" aria-live="polite" hidden>
-    <div class="row-between">
-      <span class="row-gap"><span class="spinner" aria-hidden="true"></span><strong id="run-progress-title">Working…</strong></span>
-      <span class="mono small muted" id="run-progress-meta"></span>
+    <div class="row-between wrap-gap">
+      <span class="row-gap">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="chip mono" id="run-progress-stage">Working</span>
+        <strong id="run-progress-title">Working…</strong>
+      </span>
+      <span class="row-gap">
+        <span class="mono small muted" id="run-progress-meta"></span>
+        <span class="mono small muted" id="run-progress-elapsed"></span>
+        <button type="button" class="btn btn-xs danger-btn" id="btn-banner-interrupt" hidden>Interrupt</button>
+      </span>
+    </div>
+    <div class="progress-track" id="run-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+      <div class="progress-fill is-indeterminate" id="run-progress-bar"></div>
     </div>
     <pre id="run-progress-log" class="progress-banner-log mono" hidden></pre>
   </div>
@@ -337,10 +348,10 @@
               <div class="dual-grid" id="script-dual-grid">
                 <!-- Layer 1: Talking Points Outline -->
                 <div class="layer-box" id="layer-talking-points">
-                  <div class="row-between">
+                  <div class="row-between wrap-gap">
                     <div>
-                      <span class="eyebrow">Layer 1 · Talking Points</span>
-                      <div class="small muted">Beat outline guiding natural improvisation</div>
+                      <span class="eyebrow">Layer 1 · Ordered Beats</span>
+                      <div class="small muted">Compiled in sequence into Haru&apos;s [Situation] to steer both hosts</div>
                     </div>
                     <button type="button" class="btn btn-xs" id="btn-add-turn">+ Add beat</button>
                   </div>
@@ -349,12 +360,31 @@
 
                 <!-- Layer 2: Host Direction Briefs -->
                 <div class="layer-box" id="layer-direction-briefs">
-                  <div class="row-between">
+                  <div class="row-between wrap-gap">
                     <div>
                       <span class="eyebrow">Layer 2 · Haru Direction Briefs</span>
-                      <div class="small muted">Shared facts &amp; stance fed into 7.5 Hz sessions</div>
+                      <div class="small muted">Shared facts &amp; stance merged with Layer 1 beats</div>
                     </div>
-                    <span class="chip-outline mono">[Situation]</span>
+                    <div class="row-gap-sm">
+                      <button type="button" class="btn btn-xs" id="btn-preview-haru-cards" aria-pressed="false">Preview Haru Card</button>
+                      <span class="chip-outline mono">[Situation]</span>
+                    </div>
+                  </div>
+                  <div id="haru-card-preview-box" class="card-preview-box stack-xs" hidden>
+                    <div class="row-between">
+                      <span class="eyebrow">Exact compiled Haru instructions sent at render</span>
+                      <button type="button" class="btn btn-xs" id="btn-refresh-card-preview">Refresh</button>
+                    </div>
+                    <div class="grid-2">
+                      <div class="stack-xs">
+                        <strong class="small host-a-text">Host A Card</strong>
+                        <pre id="haru-card-preview-a" class="code-box code-box-compact mono"></pre>
+                      </div>
+                      <div class="stack-xs">
+                        <strong class="small host-b-text">Host B Card</strong>
+                        <pre id="haru-card-preview-b" class="code-box code-box-compact mono"></pre>
+                      </div>
+                    </div>
                   </div>
                   <label class="field cue-card cue-a">
                     <span class="row-between">
@@ -458,6 +488,10 @@
                   </div>
                 </details>
                 <button type="button" class="btn btn-primary btn-block" id="btn-generate-script">Generate Chapter Plan</button>
+                <div id="script-gen-status" class="inline-busy small muted" hidden>
+                  <span class="spinner" aria-hidden="true"></span>
+                  <span id="script-gen-status-text">Generating chapters &amp; speaker briefs…</span>
+                </div>
               </div>
 
               <div id="panel-writer-paste" class="stack-sm" hidden>
@@ -573,6 +607,10 @@
         <div class="stack-md">
           <div id="workshop-banner-render" class="info-banner" role="status" hidden></div>
           <div id="render-lang-warning" class="warn-banner" role="status" hidden></div>
+          <div id="render-prereq-banner" class="warn-banner row-between wrap-gap" role="status" hidden>
+            <span id="render-prereq-text">Bind voices for both Host A and Host B in Step 2 before rendering.</span>
+            <button type="button" class="btn btn-xs" id="btn-goto-speakers">Go to Step 2 · Cast &amp; Voices</button>
+          </div>
           <section class="card card-pad">
             <div class="row-between wrap-gap">
               <div>
@@ -644,6 +682,18 @@
                     <span class="small stage-muted">Sample-locked isolated stems — zero acoustic cross-talk between hosts.</span>
                   </div>
                 </div>
+
+                <!-- Guided Beats vs Actual Spoken Transcript Check -->
+                <div class="compare-grid" id="render-beats-compare">
+                  <div class="compare-box">
+                    <span class="eyebrow">Guided Beats Sent to Haru</span>
+                    <div id="render-guided-beats" class="stack-xs small"></div>
+                  </div>
+                  <div class="compare-box">
+                    <span class="eyebrow">What Haru Actually Spoke</span>
+                    <div id="render-actual-transcript" class="stack-xs small muted"></div>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -664,7 +714,7 @@
                   </label>
                 </div>
                 <label class="field">
-                  <span class="row-between"><span class="label">Guidance scale (1.50 – 1.90)</span><strong class="mono" id="retry-cfg-val">1.70</strong></span>
+                  <span class="row-between"><span class="label">Beat adherence / Guidance scale (1.50 freer – 1.90 stricter)</span><strong class="mono" id="retry-cfg-val">1.70</strong></span>
                   <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
                 </label>
                 <label class="field">
@@ -692,6 +742,10 @@
       <main class="screen" id="screen-align" hidden>
         <div class="stack-md">
           <div id="workshop-banner-align" class="info-banner" role="status" hidden></div>
+          <div id="align-prereq-banner" class="info-banner row-between wrap-gap" role="status" hidden>
+            <span id="align-prereq-text">Render chapter stems in Step 3 before running isolated word alignment.</span>
+            <button type="button" class="btn btn-xs" id="btn-goto-render">Go to Step 3 · Render</button>
+          </div>
           <section class="card card-pad row-between wrap-gap">
             <div class="row-gap wrap-gap">
               <label class="inline-field">
@@ -764,16 +818,28 @@
                 </div>
 
                 <div id="panel-sfx-cues" class="stack-sm">
+                  <div class="preset-strip stack-xs">
+                    <div class="row-between">
+                      <span class="eyebrow">Quick Broadcast Presets</span>
+                      <span class="mono small muted">0 LLM tokens</span>
+                    </div>
+                    <div id="sfx-presets-bar" class="row-gap wrap-gap"></div>
+                  </div>
                   <div id="sfx-cue-list" class="stack-xs"></div>
                   <div id="sfx-cue-editor" class="cue-editor-box stack-sm" hidden>
-                    <div class="row-between">
-                      <strong class="mono sfx-text" id="cue-edit-id">sfx_01</strong>
+                    <div class="row-between wrap-gap">
+                      <span class="row-gap-sm">
+                        <strong class="mono sfx-text" id="cue-edit-id">sfx_01</strong>
+                        <span class="chip" id="cue-edit-role-badge" hidden></span>
+                      </span>
                       <span class="chip-outline mono" id="cue-edit-anchor">w_0</span>
                     </div>
+                    <div id="cue-edit-reason" class="small muted" hidden></div>
+                    <audio id="cue-edit-audio" controls class="audio-bar" hidden></audio>
                     <label class="field"><span class="label">Stable Audio SFX prompt</span><textarea id="cue-edit-prompt" rows="2"></textarea></label>
                     <div class="grid-2">
                       <label class="field"><span class="label">Offset (ms)</span><input type="number" id="cue-edit-offset" step="50"></label>
-                      <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.4" max="6"></label>
+                      <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.5" max="6"></label>
                     </div>
                     <label class="field">
                       <span class="row-between"><span class="label">Gain rel. dialogue LUFS (−14 to −8 dB)</span><strong class="mono" id="cue-edit-gain-val">−10.0 dB</strong></span>
@@ -782,6 +848,7 @@
                     <div class="row-gap wrap-gap">
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-minus">−50 ms</button>
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-plus">+50 ms</button>
+                      <button type="button" class="btn btn-xs" id="btn-render-one-cue">Render Cue</button>
                       <button type="button" class="btn btn-xs btn-primary" id="btn-save-cue">Save &amp; Composite</button>
                       <button type="button" class="btn btn-xs danger-btn" id="btn-delete-cue">Delete</button>
                     </div>
@@ -789,14 +856,28 @@
                 </div>
 
                 <div id="panel-sfx-llm" class="stack-sm" hidden>
-                  <p class="small muted">Propose sparse, word-anchored SFX cues with the built-in LLM, or copy the prompt into any chat model and paste back its JSON.</p>
+                  <p class="small muted">Uses compact turn &amp; pause-gap transcripts (~80% fewer tokens) to propose only useful broadcast cues (intro/outro stingers, chapter bridges, reveal accents) — no distracting foley.</p>
+                  <div class="row-between wrap-gap">
+                    <label class="inline-field">
+                      <span class="small muted">Scope</span>
+                      <select id="sfx-propose-scope">
+                        <option value="all">Whole episode</option>
+                        <option value="scene">Selected chapter only</option>
+                      </select>
+                    </label>
+                    <span class="chip-outline mono" id="sfx-token-estimate">~0 tokens</span>
+                  </div>
                   <div class="row-gap">
                     <button type="button" class="btn btn-small btn-primary" id="btn-propose-sfx">Propose with LLM</button>
                     <button type="button" class="btn btn-small" id="btn-copy-sfx-prompt">Copy SFX Prompt</button>
                   </div>
+                  <div id="sfx-propose-status" class="inline-busy small muted" hidden>
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span id="sfx-propose-status-text">Analyzing pauses &amp; proposing broadcast SFX…</span>
+                  </div>
                   <label class="field">
                     <span class="label">Pasted SFX JSON reply</span>
-                    <textarea id="sfx-paste-reply" rows="5" placeholder='{"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "anchor_word_id": "w_0", "offset_ms": -250, "prompt": "...", "duration_s": 2.0, "gain_db": -10.0}]}'></textarea>
+                    <textarea id="sfx-paste-reply" rows="5" placeholder='{"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "role": "intro_stinger", "anchor_word_id": "w_0", "offset_ms": -200, "prompt": "...", "duration_s": 2.5, "gain_db": -10.5}]}'></textarea>
                   </label>
                   <button type="button" class="btn btn-primary btn-block" id="btn-parse-sfx-reply">Parse &amp; Apply SFX Cues</button>
                 </div>
@@ -809,6 +890,10 @@
       <!-- ================= STEP 5: 3-BUS CONSOLE & EXPORT BUNDLE ================= -->
       <main class="screen" id="screen-mix" hidden>
         <div class="stack-md">
+          <div id="mix-prereq-banner" class="info-banner row-between wrap-gap" role="status" hidden>
+            <span id="mix-prereq-text">Render all chapters in Step 3 before building the 3-bus master mix.</span>
+            <button type="button" class="btn btn-xs" id="btn-mix-goto-render">Go to Step 3 · Render</button>
+          </div>
           <!-- Locked 3-Bus WebAudio Mastering Console -->
           <section class="card card-pad stack-sm">
             <div class="row-between wrap-gap">

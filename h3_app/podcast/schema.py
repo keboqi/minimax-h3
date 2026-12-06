@@ -36,6 +36,61 @@ DEFAULT_SCENE_DURATION_S = 60
 SCENE_DURATION_RANGE_S = (20, 300)
 SFX_GAIN_RANGE_DB = (-14.0, -8.0)
 
+SFX_ROLES: tuple[str, ...] = (
+    "intro_stinger",
+    "chapter_transition",
+    "reveal_accent",
+    "outro_stinger",
+)
+
+# Curated zero-token broadcast presets engineered specifically for Stable Audio 3 Medium.
+PODCAST_SFX_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "intro_warm_chime",
+        "label": "Intro · Warm Studio Chime",
+        "role": "intro_stinger",
+        "anchor_hint": "start",
+        "offset_ms": -200,
+        "duration_s": 2.5,
+        "gain_db": -10.5,
+        "reason": "Clean show-opening signature chime that sets studio tone",
+        "prompt": "Warm minimalist podcast intro stinger, soft Rhodes electric piano chord with gentle airy shimmer, smooth fade out, clean dry studio mix, no speech, no vocals",
+    },
+    {
+        "id": "chapter_soft_whoosh",
+        "label": "Transition · Airy Chapter Bridge",
+        "role": "chapter_transition",
+        "anchor_hint": "start",
+        "offset_ms": -180,
+        "duration_s": 1.8,
+        "gain_db": -11.5,
+        "reason": "Smooth chapter-change audio bridge without masking speech",
+        "prompt": "Subtle broadcast podcast chapter transition, soft filtered airy whoosh into a muted warm marimba harmonic tap, gentle decay, clean dry studio mix, no speech, no vocals",
+    },
+    {
+        "id": "reveal_subtle_ping",
+        "label": "Accent · Insight / Reveal Ping",
+        "role": "reveal_accent",
+        "anchor_hint": "selected",
+        "offset_ms": -120,
+        "duration_s": 1.5,
+        "gain_db": -12.0,
+        "reason": "Restrained tonal accent highlighting a key insight or twist",
+        "prompt": "Tasteful minimal documentary podcast reveal accent, soft resonant glass bell harmonic with warm low-mid bloom and smooth natural decay, clean studio mix, no speech, no vocals",
+    },
+    {
+        "id": "outro_warm_swell",
+        "label": "Outro · Warm Closing Swell",
+        "role": "outro_stinger",
+        "anchor_hint": "end",
+        "offset_ms": 150,
+        "duration_s": 3.5,
+        "gain_db": -10.0,
+        "reason": "Polished musical sign-off bed trailing cleanly after goodbye",
+        "prompt": "Warm modern podcast outro stinger, gentle acoustic guitar harmonic and soft analog synth pad resolving into a calm major chord with smooth fade out, clean studio mix, no speech, no vocals",
+    },
+)
+
 # Exact 9 spoken languages supported by higurashi-ai/Haru (`card_templates.json`).
 PODCAST_LANGUAGES: tuple[tuple[str, str], ...] = (
     ("en", "English"),
@@ -287,10 +342,10 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "Welcome back to the show—everyone thinks bigger models kill live audio latency, right?"},
-                {"speaker": "host_b", "text": "Right—until sparse MoE keeps active parameters at ten billion per frame."},
-                {"speaker": "host_a", "text": "So you can really fit a 122B full-duplex voice model on a single workstation GPU?"},
-                {"speaker": "host_b", "text": "With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead."},
+                {"speaker": "host_a", "cue": "Warm show intro + playful skepticism", "text": "Welcome back to the show—everyone thinks bigger models kill live audio latency, right?"},
+                {"speaker": "host_b", "cue": "Chuckle + 10B active MoE reveal", "text": "Right—until sparse MoE keeps active parameters at ten billion per frame."},
+                {"speaker": "host_a", "cue": "Curious hardware follow-up", "text": "So you can really fit a 122B full-duplex voice model on a single workstation GPU?"},
+                {"speaker": "host_b", "cue": "Concrete NVFP4 proof (~80 GB on one Blackwell)", "text": "With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -330,9 +385,9 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "text": "At 7.5 Hz, every tick is 133 milliseconds—3,200 samples at 24 kHz."},
-                {"speaker": "host_a", "text": "And you cross-wire both sessions on every single tick?"},
-                {"speaker": "host_b", "text": "Frame A feeds session B directly, so laughs and interruptions stay on completely isolated stems."},
+                {"speaker": "host_b", "cue": "Energetic pivot into 7.5 Hz architecture", "text": "At 7.5 Hz, every tick is 133 milliseconds—3,200 samples at 24 kHz."},
+                {"speaker": "host_a", "cue": "Clarify cross-wiring + compare to studio mic bleed", "text": "And you cross-wire both sessions on every single tick?"},
+                {"speaker": "host_b", "cue": "Payoff: live overlap with zero-bleed stems", "text": "Frame A feeds session B directly, so laughs and interruptions stay on completely isolated stems."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -369,9 +424,9 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "So you don't actually hand the model a word-for-word teleprompter script?"},
-                {"speaker": "host_b", "text": "No—giving each host a persona and scene background produces way more natural timing and reactions."},
-                {"speaker": "host_a", "text": "It's more like briefing two real hosts before you hit record."},
+                {"speaker": "host_a", "cue": "Surprised realization about teleprompters", "text": "So you don't actually hand the model a word-for-word teleprompter script?"},
+                {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "No—giving each host a persona and clear beat sheet produces way more natural timing and reactions."},
+                {"speaker": "host_a", "cue": "Relatable radio analogy + wrap into production", "text": "It's more like briefing two real hosts with show notes before you hit record."},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -408,9 +463,9 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "text": "And if one chapter drifts, you only re-roll that chapter—not the whole episode."},
-                {"speaker": "host_a", "text": "Plus transcribing each stem separately keeps overlapping subtitles and sound effects locked."},
-                {"speaker": "host_a", "text": "That wraps up episode 14—thanks for listening everyone!"},
+                {"speaker": "host_b", "cue": "Highlight single-chapter retakes", "text": "And if one chapter drifts, you only re-roll that chapter—not the whole episode."},
+                {"speaker": "host_a", "cue": "Appreciate isolated alignment + 3-bus stereo mix", "text": "Plus transcribing each stem separately keeps overlapping subtitles and sound effects locked."},
+                {"speaker": "host_a", "cue": "Warm episode sign-off & tease next week", "text": "That wraps up episode 14—thanks for listening everyone!"},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -509,10 +564,10 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "text": "欢迎回到第18期，今天咱们聊个创作者最头疼的老问题——录双人播客到底有多费劲。"},
-                {"speaker": "host_b", "text": "哈哈，光是一人笑场把另一人的麦也串进去，后期剪辑师就能当场崩溃。"},
-                {"speaker": "host_a", "text": "而且传统语音合成总像两个人各念各的稿子，完全没有你一句我一句的火花。"},
-                {"speaker": "host_b", "text": "全双工双轨最爽的地方就是一边实时听着对方接话，一边还给你留出两道零串音的干净人声轨。"},
+                {"speaker": "host_a", "cue": "热情开场 + 抛出双人播客痛点", "text": "欢迎回到第18期，今天咱们聊个创作者最头疼的老问题——录双人播客到底有多费劲。"},
+                {"speaker": "host_b", "cue": "笑着接梗吐槽串音崩溃", "text": "哈哈，光是一人笑场把另一人的麦也串进去，后期剪辑师就能当场崩溃。"},
+                {"speaker": "host_a", "cue": "对比传统单句合成的机械感", "text": "而且传统语音合成总像两个人各念各的稿子，完全没有你一句我一句的火花。"},
+                {"speaker": "host_b", "cue": "点出全双工零串音双轨的爽点", "text": "全双工双轨最爽的地方就是一边实时听着对方接话，一边还给你留出两道零串音的干净人声轨。"},
             ],
             "haru_cues": {
                 "situation_a": (
@@ -663,8 +718,12 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         if spk not in {"host_a", "host_b"}:
             spk = "host_b" if spk in {"b", "speaker_b", "maya", "cohost", "co-host"} else "host_a"
         text = " ".join(str(item.get("text") or "").split()).strip()
+        cue = " ".join(str(item.get("cue") or item.get("intent") or "").split()).strip()[:160]
         if text:
-            display_script.append({"speaker": spk, "text": text})
+            entry: dict[str, str] = {"speaker": spk, "text": text}
+            if cue:
+                entry["cue"] = cue
+            display_script.append(entry)
 
     cues_raw = raw.get("haru_cues") if isinstance(raw.get("haru_cues"), dict) else {}
     situation_a = str(cues_raw.get("situation_a") or "").strip()
@@ -731,7 +790,10 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         prompt = " ".join(str(cue.get("prompt") or "").split()).strip()
         if not prompt:
             continue
-        sfx_cues.append({
+        raw_role = str(cue.get("role") or "").strip().lower()
+        role = raw_role if raw_role in SFX_ROLES else ""
+        reason = " ".join(str(cue.get("reason") or "").split()).strip()[:200]
+        cue_out: dict[str, Any] = {
             "cue_id": cue_id,
             "anchor_word_id": str(cue.get("anchor_word_id") or (words[0]["id"] if words else "")),
             "offset_ms": int(round(float(cue.get("offset_ms") or 0))),
@@ -740,7 +802,18 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             "gain_db": round(_clamp(float(cue.get("gain_db") if cue.get("gain_db") is not None else -10.0), -24.0, 0.0), 1),
             "muted": bool(cue.get("muted", False)),
             "file": f"scenes/{scene_id}/{cue_id}.wav",
-        })
+        }
+        if role:
+            cue_out["role"] = role
+        if reason:
+            cue_out["reason"] = reason
+        sfx_cues.append(cue_out)
+
+    raw_tx = raw.get("render_transcript") if isinstance(raw.get("render_transcript"), dict) else {}
+    render_transcript = {
+        "host_a": str(raw_tx.get("host_a") or "").strip()[:4000],
+        "host_b": str(raw_tx.get("host_b") or "").strip()[:4000],
+    }
 
     return {
         "scene_id": scene_id,
@@ -758,6 +831,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             "situation_a": situation_a,
             "situation_b": situation_b,
         },
+        "render_transcript": render_transcript,
         "stems": stems,
         "words": words,
         "sfx_cues": sfx_cues,

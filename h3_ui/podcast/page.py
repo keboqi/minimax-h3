@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
+import time
 from typing import Any, Callable, Iterator
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -178,7 +179,38 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     runs = Runs(busy="A Podcast job is already running for this project.")
+    run_meta: dict[str, dict[str, Any]] = {}
     live_manager = LiveSessionManager()
+
+    def _set_run_progress(
+        run_id: str,
+        *,
+        stage: str | None = None,
+        current: int | None = None,
+        total: int | None = None,
+        percent: int | None = None,
+        active_scenes: list[str] | None = None,
+    ) -> None:
+        with runs.lock:
+            entry = run_meta.setdefault(run_id, {"started_at": time.time()})
+            if stage is not None:
+                entry["stage"] = stage
+            if current is not None:
+                entry["current"] = int(current)
+            if total is not None:
+                entry["total"] = int(total)
+            if percent is not None:
+                entry["percent"] = max(0, min(100, int(percent)))
+            if active_scenes is not None:
+                entry["active_scenes"] = list(active_scenes)
+
+    def _public_run(run: PageRun, project_id: str) -> dict[str, Any]:
+        data = run.public(project_id)
+        with runs.lock:
+            meta = dict(run_meta.get(run.id) or {})
+        if meta:
+            data["progress"] = meta
+        return data
 
     def _podcast_busy_reason(project_id: str) -> str | None:
         with runs.lock:
@@ -208,6 +240,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         work_gen: Callable[[PageRun], Iterator[str]],
     ) -> PageRun:
         run = PageRun(owner=owner, storyboard_id=project_id, kind=kind, status=status)
+        with runs.lock:
+            # Prune stale progress metadata alongside finished runs.
+            live_ids = set(runs.items.keys())
+            for old_id in list(run_meta):
+                if old_id not in live_ids:
+                    run_meta.pop(old_id, None)
+            run_meta[run.id] = {"started_at": time.time(), "stage": kind, "percent": None, "active_scenes": []}
 
         def _work(active_run: PageRun) -> None:
             try:
@@ -241,7 +280,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "vram": haru_serving.vram_lifecycle_status(proj),
             "script_language": podcast_speakers.resolve_project_language(proj),
             "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
-            "active_run": active.public(project_id) if active else None,
+            "active_run": _public_run(active, project_id) if active else None,
         }
 
     def _require_local_gpu(action: str) -> None:
@@ -288,6 +327,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
             "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
+            "sfx_presets": list(podcast_schema.PODCAST_SFX_PRESETS),
             "writer": {
                 "gemini_models": list(GEMINI_PROMPT_MODELS),
                 "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
@@ -445,6 +485,36 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "warnings": res.get("warnings") or [],
         }
 
+    @app.post(f"{API}/project/cards/preview", include_in_schema=False)
+    @guarded
+    def preview_cards_route(id: str, request: Request, body: dict = Body(default={})):
+        """Return the exact compiled Haru `[Situation]` cards for a chapter (supports live unsaved edits)."""
+        owner_of(request)
+        proj = store().load(id)
+        if isinstance(body.get("speakers"), dict):
+            for role in ("host_a", "host_b"):
+                if isinstance(body["speakers"].get(role), dict):
+                    proj["speakers"][role] = {**proj["speakers"][role], **body["speakers"][role]}
+        if "language" in body:
+            proj["language"] = podcast_schema.normalize_language_code(body.get("language"), allow_auto=True)
+        scenes = proj.get("scenes") or []
+        if not scenes:
+            raise H3Error("Add a chapter before previewing compiled Haru cards.")
+        scene_id = str(body.get("scene_id") or "").strip()
+        scene_index = next((i for i, sc in enumerate(scenes) if sc["scene_id"] == scene_id), 0)
+        if isinstance(body.get("scene"), dict):
+            merged_sc = podcast_schema.normalize_scene({**scenes[scene_index], **body["scene"]}, scene_index)
+            proj["scenes"][scene_index] = merged_sc
+        card_a, card_b, lang = podcast_speakers.compile_scene_cards(proj, scene_index)
+        return {
+            "scene_id": proj["scenes"][scene_index]["scene_id"],
+            "language": lang,
+            "card_a": card_a["instructions"],
+            "card_b": card_b["instructions"],
+            "situation_a": card_a["situation"],
+            "situation_b": card_b["situation"],
+        }
+
     # --- Step 2: Shared Speaker Preset Registry, Upload 24 kHz Trim, Voice Design ---
 
     @app.get(f"{API}/speakers", include_in_schema=False)
@@ -571,8 +641,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         def _do(active_run: PageRun):
             summaries: list[str] = []
             try:
+                total_targets = len(targets)
                 for idx, item in enumerate(targets, start=1):
-                    prefix = f"[{idx}/{len(targets)}] " if len(targets) > 1 else ""
+                    prefix = f"[{idx}/{total_targets}] " if total_targets > 1 else ""
+                    _set_run_progress(
+                        active_run.id,
+                        stage=f"Voice Design ({idx}/{total_targets})",
+                        current=idx - 1,
+                        total=total_targets,
+                        percent=int(round(((idx - 1) / float(max(1, total_targets))) * 100)),
+                    )
                     active_run.status = f"{prefix}Designing {item['name']}…"
                     yield active_run.status
                     preset, prepared = podcast_speakers.design_and_save_preset(
@@ -600,6 +678,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                             spk["speaking_style"] = target_item["description"][:400]
 
                     st.edit(id, bind_designed)
+                    active_run.revision += 1
+                    _set_run_progress(
+                        active_run.id,
+                        stage=f"Voice Design ({idx}/{total_targets})",
+                        current=idx,
+                        total=total_targets,
+                        percent=int(round((idx / float(max(1, total_targets))) * 100)),
+                    )
                     summaries.append(f"{preset.name} ({prepared.trimmed_seconds:.1f}s)")
             finally:
                 audio_tools.stop()
@@ -620,7 +706,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             status=f"Synthesizing voice preset ({label_summary})…",
             work_gen=_do,
         )
-        return {"run": run.public(id)}
+        return {"run": _public_run(run, id)}
 
     # --- Step 3: Dual-Stem Haru Render & VRAM Lifecycle ---
 
@@ -713,6 +799,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         target["guidance_scale"] = res.get("guidance_scale", fallback_sc["guidance_scale"])
                         target["director_tweak"] = res.get("director_tweak", fallback_sc["director_tweak"])
                         target["needs_retake"] = False
+                        if isinstance(res.get("render_transcript"), dict):
+                            target["render_transcript"] = res["render_transcript"]
                         if language_override is not None:
                             target["language"] = language_override
 
@@ -732,8 +820,17 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 target_duration_s=int(duration_override) if duration_override is not None else None,
                 language_override=language_override,
                 on_scene_done=_on_done,
+                on_progress=lambda info: _set_run_progress(
+                    active_run.id,
+                    stage=info.get("stage"),
+                    current=info.get("current"),
+                    total=info.get("total"),
+                    percent=info.get("percent"),
+                    active_scenes=info.get("active_scenes"),
+                ),
                 report=lambda m: setattr(active_run, "status", m),
             )
+            _set_run_progress(active_run.id, stage="Render complete", current=len(indices), total=len(indices), percent=100, active_scenes=[])
             active_run.message = (
                 f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
             )
@@ -750,7 +847,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             status=f"Preparing Haru dual-stem render ({len(indices)} chapter(s) · {mode_note})…",
             work_gen=_do,
         )
-        return {"run": run.public(id)}
+        return {"run": _public_run(run, id)}
 
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
 
@@ -784,9 +881,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             cur = st.load(id)
             pdir = st.project_dir(id)
             total_words = 0
+            total_scenes = len(indices)
             for step_num, idx in enumerate(indices, start=1):
                 sid = cur["scenes"][idx]["scene_id"]
-                active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{len(indices)})…"
+                _set_run_progress(
+                    active_run.id,
+                    stage=f"Aligning {sid} ({step_num}/{total_scenes})",
+                    current=step_num - 1,
+                    total=total_scenes,
+                    percent=int(round(((step_num - 1) / float(max(1, total_scenes))) * 100)),
+                    active_scenes=[sid],
+                )
+                active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{total_scenes})…"
                 yield active_run.status
                 words = post.align_scene_stems(
                     cur,
@@ -808,7 +914,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
                 st.edit(id, apply_words)
                 active_run.revision += 1
-            active_run.message = f"Aligned {total_words} words across {len(indices)} isolated dual-stem scene(s)."
+                _set_run_progress(
+                    active_run.id,
+                    stage=f"Aligned {sid} ({step_num}/{total_scenes})",
+                    current=step_num,
+                    total=total_scenes,
+                    percent=int(round((step_num / float(max(1, total_scenes))) * 100)),
+                    active_scenes=[],
+                )
+            active_run.message = f"Aligned {total_words} words across {total_scenes} isolated dual-stem scene(s)."
             active_run.status = "Done."
             yield active_run.status
 
@@ -822,13 +936,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             status="Evicting Haru and aligning isolated stems…",
             work_gen=_do,
         )
-        return {"run": run.public(id)}
+        return {"run": _public_run(run, id)}
 
     @app.post(f"{API}/project/sfx/prompt", include_in_schema=False)
     @guarded
-    def sfx_prompt_route(id: str, request: Request):
+    def sfx_prompt_route(id: str, request: Request, body: dict = Body(default={})):
         owner_of(request)
-        return {"prompt": planner.build_sfx_prompt(store().load(id))}
+        scene_id = str(body.get("scene_id") or "").strip() or None
+        prompt = planner.build_sfx_prompt(store().load(id), scene_id=scene_id)
+        return {"prompt": prompt, "estimated_tokens": planner.estimate_prompt_tokens(prompt)}
 
     @app.post(f"{API}/project/sfx/parse", include_in_schema=False)
     @guarded
@@ -845,10 +961,17 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def sfx_propose_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         st = store()
+        scene_id = str(body.get("scene_id") or "").strip() or None
         with owner_context(owner):
-            res = planner.propose_sfx_cues(st.load(id), **_writer_kwargs(body))
+            res = planner.propose_sfx_cues(st.load(id), scene_id=scene_id, **_writer_kwargs(body))
         st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, res["by_scene"]))
-        return {**project_payload(owner, id), "status": f"Proposed {res['count']} sparse scene-relative SFX cue(s)."}
+        scope_note = f" for {scene_id}" if scene_id else ""
+        tok_note = f" (~{res.get('estimated_tokens', 0)} prompt tokens)" if res.get("estimated_tokens") else ""
+        return {
+            **project_payload(owner, id),
+            "estimated_tokens": res.get("estimated_tokens", 0),
+            "status": f"Proposed {res['count']} broadcast SFX cue(s){scope_note}{tok_note}.",
+        }
 
     @app.post(f"{API}/project/sfx/render", include_in_schema=False)
     @guarded
@@ -878,7 +1001,39 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         def _do(active_run: PageRun):
             cur = st.load(id)
             pdir = st.project_dir(id)
+            total_cues = 0
             for idx in indices:
+                cues = cur["scenes"][idx].get("sfx_cues") or []
+                for c in cues:
+                    if cue_id and c["cue_id"] != str(cue_id):
+                        continue
+                    if only_missing and not cue_id and podcast_schema.resolve_project_file(pdir, c["file"]).is_file():
+                        continue
+                    total_cues += 1
+            done_cues = 0
+            for idx in indices:
+                sid = cur["scenes"][idx]["scene_id"]
+                _set_run_progress(
+                    active_run.id,
+                    stage=f"Synthesizing SFX · {sid}",
+                    current=done_cues,
+                    total=max(1, total_cues),
+                    percent=int(round((done_cues / float(max(1, total_cues))) * 100)),
+                    active_scenes=[sid],
+                )
+
+                def _cue_tick(_i: int, _n: int, _c: dict[str, Any], _sid=sid) -> None:
+                    nonlocal done_cues
+                    done_cues += 1
+                    _set_run_progress(
+                        active_run.id,
+                        stage=f"Synthesizing SFX ({done_cues}/{max(1, total_cues)})",
+                        current=done_cues,
+                        total=max(1, total_cues),
+                        percent=int(round((done_cues / float(max(1, total_cues))) * 100)),
+                        active_scenes=[_sid],
+                    )
+
                 post.render_scene_sfx_cues(
                     cur,
                     pdir,
@@ -888,9 +1043,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     only_missing=only_missing,
                     free_gpu=services.free_gpu,
                     hf_token=services.hf_token(),
+                    on_cue_done=_cue_tick,
                     report=lambda m: setattr(active_run, "status", m),
                 )
                 active_run.revision += 1
+            _set_run_progress(active_run.id, stage="SFX complete", current=total_cues, total=max(1, total_cues), percent=100, active_scenes=[])
             active_run.message = "Track 3 SFX stem(s) synthesized and composited."
             active_run.status = "Done."
             yield active_run.status
@@ -905,7 +1062,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             status="Synthesizing Track 3 SFX cues…",
             work_gen=_do,
         )
-        return {"run": run.public(id)}
+        return {"run": _public_run(run, id)}
 
     @app.post(f"{API}/project/sfx/composite", include_in_schema=False)
     @guarded
@@ -1071,7 +1228,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             run = runs.items.get(run_id)
             if run is None or run.owner != owner:
                 raise HTTPException(status_code=404, detail="Run not found")
-            data = run.public(run.storyboard_id)
+            data = _public_run(run, run.storyboard_id)
             is_active_render = run.kind == "render" and run.finished_at is None
         if is_active_render:
             log = haru_serving.active_server_log_tail(10)

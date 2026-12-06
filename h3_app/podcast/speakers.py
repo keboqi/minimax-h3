@@ -52,6 +52,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name} is an engaging, articulate podcast co-host who reacts naturally and keeps the conversation flowing.",
         "language_rule": "Language rule: Speak strictly in natural English throughout the entire conversation. Do not switch to another language.",
         "key_points_prefix": "Key points you want to bring up naturally: ",
+        "open_first": "Turn opening: You speak first immediately to kick off this chapter.",
+        "open_second": "Turn opening: Let {partner} speak first, listen closely, react naturally, then jump in.",
+        "chapter_opening": "Chapter 1/{total} (Opening · {title}): Welcome listeners briefly and hook them into the core premise.",
+        "chapter_middle": "Chapter {num}/{total} (Continuing mid-episode · {title}): Pick up right after {prev}—do NOT re-introduce the podcast or repeat welcome greetings.",
+        "chapter_closing": "Chapter {num}/{total} (Final chapter · {title}): Continue smoothly from {prev}, land the main takeaway, and close with a warm sign-off.",
+        "prev_context_prefix": "Previous chapter just ended on: ",
+        "beats_header": "Ordered beats to perform in sequence (hit each beat in order; do not ramble off-topic or repeat earlier points):",
+        "self_tag": "YOU",
+        "pacing_rule": "Pacing & focus: Cover all beats naturally within ~{dur}s using the concrete facts above, react directly to {partner}, and land cleanly on the final beat.",
+        "director_prefix": "Director override: ",
     },
     "zh": {
         "lead": "你是下面描述的人物，正在和对方进行语音对话。",
@@ -70,6 +80,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name}是一位思路清晰、表达自然的播客主持人，善于倾听并接住搭档的话题。",
         "language_rule": "语言要求：全程只使用自然流畅的中文对话，不要夹杂或切换到英文或其他语言。",
         "key_points_prefix": "你这一段重点想聊的内容：",
+        "open_first": "开场顺序：由你率先开口，直接切入这一章的核心话题。",
+        "open_second": "开场顺序：先让{partner}开口，认真倾听并自然附和回应后再展开你的观点。",
+        "chapter_opening": "第 1/{total} 章（开场 · {title}）：自然问候听众并迅速抛出本期核心看点。",
+        "chapter_middle": "第 {num}/{total} 章（中段衔接 · {title}）：紧接上一章（{prev}）自然推进，绝对不要重新欢迎听众或重复自我介绍。",
+        "chapter_closing": "第 {num}/{total} 章（收尾 · {title}）：承接上一章（{prev}），收束核心结论并自然温暖地向听众道别。",
+        "prev_context_prefix": "上一章刚聊到的结尾：",
+        "beats_header": "请按以下顺序自然推进对话节拍（紧扣每个节拍展开，不要跑题闲聊或原地重复）：",
+        "self_tag": "你",
+        "pacing_rule": "节奏与聚焦：在约 {dur} 秒内用上述具体事实依次完成这些节拍，紧扣{partner}的话实时互动，并平稳落在最后一个节拍上。",
+        "director_prefix": "导演重点要求：",
     },
     "ja": {
         "lead": "あなたは以下の人物として、相手と音声で会話します。",
@@ -88,6 +108,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name}は自然なテンポで会話を楽しむポッドキャストのホストです。",
         "language_rule": "言語ルール：会話全体を通して自然な日本語のみで話してください。他の言語に切り替えないでください。",
         "key_points_prefix": "自然に話したいポイント：",
+        "open_first": "話し始め：あなたから先に話し始めてこのチャプターを切り出してください。",
+        "open_second": "話し始め：まず{partner}の話を聞き、自然に反応してから返してください。",
+        "chapter_opening": "第1/{total}章（オープニング・{title}）：リスナーに挨拶し、テーマへ引き込みます。",
+        "chapter_middle": "第{num}/{total}章（中盤・{title}）：前のチャプター（{prev}）からそのまま続けてください。番組紹介や挨拶をやり直さないでください。",
+        "chapter_closing": "第{num}/{total}章（エンディング・{title}）：{prev}を受けて要点をまとめ、温かく締めくくってください。",
+        "prev_context_prefix": "直前のチャプターの終わり：",
+        "beats_header": "以下のビート順に会話を進めてください（脱線や同じ話の繰り返しを避けて）：",
+        "self_tag": "あなた",
+        "pacing_rule": "ペース配分：約{dur}秒で具体的な事実を交えつつ全ビートを自然に進め、{partner}の発言に反応して最後にきれいに着地してください。",
+        "director_prefix": "ディレクター指示：",
     },
     "ko": {
         "lead": "당신은 아래에 설명된 인물이며, 상대방과 음성으로 대화합니다.",
@@ -106,6 +136,16 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "persona_fallback": "{name}는 자연스럽게 대화를 이끌고 공감하는 팟캐스트 진행자입니다.",
         "language_rule": "언어 규칙: 대화 전체를 자연스러운 한국어로만 진행하세요. 다른 언어로 전환하지 마세요.",
         "key_points_prefix": "자연스럽게 이야기하고 싶은 핵심 내용: ",
+        "open_first": "시작 순서: 당신이 먼저 말문을 열어 이 챕터를 시작하세요.",
+        "open_second": "시작 순서: {partner}가 먼저 말하도록 듣고 자연스럽게 반응한 뒤 이어가세요.",
+        "chapter_opening": "챕터 1/{total} (오프닝 · {title}): 청취자에게 인사하고 핵심 주제로 자연스럽게 들어가세요.",
+        "chapter_middle": "챕터 {num}/{total} (중간 전개 · {title}): 이전 챕터({prev})에서 바로 이어가세요. 인사나 프로그램 소개를 다시 하지 마세요.",
+        "chapter_closing": "챕터 {num}/{total} (마무리 · {title}): {prev}에 이어 핵심을 정리하고 따뜻하게 마무리 인사하세요.",
+        "prev_context_prefix": "직전 챕터 마무리: ",
+        "beats_header": "다음 비트 순서대로 대화를 자연스럽게 전개하세요 (주제 이탈 및 반복 금지):",
+        "self_tag": "당신",
+        "pacing_rule": "호흡과 집중: 약 {dur}초 안에 위 사실들을 활용해 모든 비트를 자연스럽게 소화하고 마지막 비트에서 깔끔하게 마무리하세요.",
+        "director_prefix": "디렉터 지시: ",
     },
     "es": {
         "lead": "Eres la persona descrita a continuación y conversas de viva voz con la otra persona.",
@@ -622,6 +662,33 @@ def _infer_backchannel_level(backchannels: list[str]) -> str:
     return "mid"
 
 
+def _tmpl_str(tmpl: dict[str, Any], key: str) -> str:
+    return str(tmpl.get(key) or HARU_CARD_TEMPLATES["en"].get(key) or "")
+
+
+def _format_ordered_beats(
+    beats: list[dict[str, Any]],
+    *,
+    self_role: str,
+    self_tag: str,
+    partner_name: str,
+) -> list[str]:
+    """Format full two-speaker beat sequence so both Haru sessions follow the same arc on cue."""
+    lines: list[str] = []
+    for idx, beat in enumerate(beats, start=1):
+        if not isinstance(beat, dict):
+            continue
+        txt = " ".join(str(beat.get("text") or "").split()).strip()
+        if not txt:
+            continue
+        spk = str(beat.get("speaker") or "host_a").strip().lower()
+        who = self_tag if spk == self_role else partner_name
+        cue = " ".join(str(beat.get("cue") or beat.get("intent") or "").split()).strip()
+        header = f"{who} · {cue}" if cue else who
+        lines.append(f"{idx}. [{header}] {txt}")
+    return lines
+
+
 def compile_render_card(
     host_cfg: dict[str, Any],
     *,
@@ -631,14 +698,28 @@ def compile_render_card(
     director_tweak: str = "",
     language: str = "",
     key_lines: list[str] | None = None,
+    beats: list[dict[str, Any]] | None = None,
+    self_role: str = "host_a",
+    chapter_index: int | None = None,
+    chapter_count: int | None = None,
+    chapter_title: str = "",
+    prev_chapter_title: str = "",
+    prev_chapter_summary: str = "",
+    target_duration_s: int | None = None,
 ) -> dict[str, Any]:
-    """Build Haru's official trained character card matching `haru/assets/card_templates.json`."""
+    """Build Haru's official trained character card matching `haru/assets/card_templates.json`.
+
+    Compiles ordered two-speaker beats, chapter-position continuity, turn-opening ownership,
+    shared facts, and director tweaks directly into `[Situation]` so Haru performs the planned
+    conversation arc rather than drifting into random banter.
+    """
     name = str(host_cfg.get("name") or "Host").strip()
     style = str(host_cfg.get("speaking_style") or "").strip()
     backchannels = [str(b).strip() for b in (host_cfg.get("backchannels") or []) if str(b).strip()]
 
+    beat_texts = [str(b.get("text") or "") for b in (beats or []) if isinstance(b, dict)]
     lang = language if language in HARU_CARD_TEMPLATES else detect_language_code(
-        f"{situation}\n{' '.join(key_lines or [])}\n{style}"
+        f"{situation}\n{' '.join(beat_texts or key_lines or [])}\n{style}"
     )
     tmpl = HARU_CARD_TEMPLATES.get(lang, HARU_CARD_TEMPLATES["en"])
     headers = tmpl["headers"]
@@ -661,15 +742,57 @@ def compile_render_card(
     bc_val = tmpl["backchannel"].get(bc_key, tmpl["backchannel"]["mid"])
     relationship = tmpl["relationship_default"].format(name=name, partner=partner_name)
 
-    # Situation: pure natural conversational brief + explicit native-language lock so Haru stays strictly on-language.
+    # Situation: language lock -> chapter continuity -> turn opener -> facts/brief -> ordered beat plan -> pacing -> tweak.
     sit_parts: list[str] = [tmpl["language_rule"]]
+
+    if chapter_index is not None and chapter_count is not None and chapter_count > 0:
+        title_clean = str(chapter_title or f"Chapter {chapter_index + 1}").strip()
+        prev_clean = str(prev_chapter_title or f"Chapter {chapter_index}").strip()
+        if chapter_index == 0:
+            sit_parts.append(_tmpl_str(tmpl, "chapter_opening").format(total=chapter_count, title=title_clean))
+        elif chapter_index >= chapter_count - 1 and chapter_count > 1:
+            sit_parts.append(
+                _tmpl_str(tmpl, "chapter_closing").format(
+                    num=chapter_index + 1, total=chapter_count, title=title_clean, prev=prev_clean
+                )
+            )
+        else:
+            sit_parts.append(
+                _tmpl_str(tmpl, "chapter_middle").format(
+                    num=chapter_index + 1, total=chapter_count, title=title_clean, prev=prev_clean
+                )
+            )
+        if chapter_index > 0 and str(prev_chapter_summary or "").strip():
+            sit_parts.append(_tmpl_str(tmpl, "prev_context_prefix") + str(prev_chapter_summary).strip()[:280])
+
+    # Explicit opening-speaker cue (paired with Haru's `speak_first` / `eop_bias` session flag).
+    opener_tpl = _tmpl_str(tmpl, "open_first" if is_first_speaker else "open_second")
+    if opener_tpl:
+        sit_parts.append(opener_tpl.format(name=name, partner=partner_name))
+
     if situation.strip():
         sit_parts.append(situation.strip())
-    clean_lines = [ln.strip() for ln in (key_lines or []) if ln.strip()]
-    if clean_lines:
-        sit_parts.append(tmpl["key_points_prefix"] + " ".join(clean_lines))
+
+    formatted_beats = _format_ordered_beats(
+        beats or [],
+        self_role=self_role,
+        self_tag=_tmpl_str(tmpl, "self_tag"),
+        partner_name=partner_name,
+    )
+    if formatted_beats:
+        sit_parts.append(_tmpl_str(tmpl, "beats_header") + "\n" + "\n".join(formatted_beats))
+        if target_duration_s:
+            sit_parts.append(
+                _tmpl_str(tmpl, "pacing_rule").format(dur=int(target_duration_s), partner=partner_name)
+            )
+    else:
+        clean_lines = [ln.strip() for ln in (key_lines or []) if ln.strip()]
+        if clean_lines:
+            sit_parts.append(tmpl["key_points_prefix"] + " ".join(clean_lines))
+
     if director_tweak.strip():
-        sit_parts.append(director_tweak.strip())
+        sit_parts.append(_tmpl_str(tmpl, "director_prefix") + director_tweak.strip())
+
     situation_text = "\n".join(sit_parts).strip()
 
     card_lines = [tmpl["lead"]]
@@ -696,3 +819,88 @@ def compile_render_card(
         "is_first_speaker": is_first_speaker,
         "backchannels": backchannels,
     }
+
+
+def _summarize_prev_chapter(prev_scene: dict[str, Any] | None, name_a: str, name_b: str) -> str:
+    """Build a short closing summary of Chapter k-1 from its rendered transcript or final beats."""
+    if not isinstance(prev_scene, dict):
+        return ""
+    rtx = prev_scene.get("render_transcript") if isinstance(prev_scene.get("render_transcript"), dict) else {}
+    ta = str(rtx.get("host_a") or "").strip()
+    tb = str(rtx.get("host_b") or "").strip()
+    if ta or tb:
+        bits: list[str] = []
+        if ta:
+            bits.append(f"{name_a}: ...{ta[-110:]}" if len(ta) > 110 else f"{name_a}: {ta}")
+        if tb:
+            bits.append(f"{name_b}: ...{tb[-110:]}" if len(tb) > 110 else f"{name_b}: {tb}")
+        return " / ".join(bits)
+    beats = prev_scene.get("display_script") or []
+    if beats:
+        tail = beats[-2:]
+        return " / ".join(
+            f"{name_b if b.get('speaker') == 'host_b' else name_a}: {str(b.get('text') or '').strip()}"
+            for b in tail
+            if str(b.get("text") or "").strip()
+        )
+    return ""
+
+
+def compile_scene_cards(
+    project: dict[str, Any],
+    scene_index: int,
+    *,
+    director_tweak: str | None = None,
+    target_duration_s: int | None = None,
+    language_override: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Compile the exact pair of Haru cards (`card_a`, `card_b`, `lang`) for `project['scenes'][scene_index]`."""
+    scenes = project.get("scenes") or []
+    if scene_index < 0 or scene_index >= len(scenes):
+        raise H3Error("Scene index out of range.")
+    scene = scenes[scene_index]
+    host_a_cfg = project["speakers"]["host_a"]
+    host_b_cfg = project["speakers"]["host_b"]
+    name_a = host_a_cfg.get("name") or "Alex"
+    name_b = host_b_cfg.get("name") or "Maya"
+
+    first_speaker = scene.get("first_speaker") or "host_a"
+    cues = scene.get("haru_cues") or {}
+    scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
+    script_lang = resolve_scene_language(project, scene_for_lang)
+    eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
+    eff_duration_s = int(target_duration_s if target_duration_s is not None else (scene.get("target_duration_s") or 60))
+
+    prev_scene = scenes[scene_index - 1] if scene_index > 0 else None
+    prev_title = str(prev_scene.get("title") or prev_scene.get("scene_id") or "") if prev_scene else ""
+    prev_summary = _summarize_prev_chapter(prev_scene, name_a, name_b) if prev_scene else ""
+    beats = list(scene.get("display_script") or [])
+
+    common_kwargs = {
+        "director_tweak": eff_tweak,
+        "language": script_lang,
+        "beats": beats,
+        "chapter_index": scene_index,
+        "chapter_count": len(scenes),
+        "chapter_title": str(scene.get("title") or scene.get("scene_id") or ""),
+        "prev_chapter_title": prev_title,
+        "prev_chapter_summary": prev_summary,
+        "target_duration_s": eff_duration_s,
+    }
+    card_a = compile_render_card(
+        host_a_cfg,
+        partner_name=name_b,
+        situation=str(cues.get("situation_a") or ""),
+        is_first_speaker=(first_speaker == "host_a"),
+        self_role="host_a",
+        **common_kwargs,
+    )
+    card_b = compile_render_card(
+        host_b_cfg,
+        partner_name=name_a,
+        situation=str(cues.get("situation_b") or ""),
+        is_first_speaker=(first_speaker == "host_b"),
+        self_role="host_b",
+        **common_kwargs,
+    )
+    return card_a, card_b, script_lang
