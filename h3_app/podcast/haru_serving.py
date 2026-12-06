@@ -516,17 +516,25 @@ class ManagedHaruServer:
             raise H3Error(f"Timed out waiting for haru_vllm {model_label} server.\n{self.log_tail(30)}")
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
-        """Ask vLLM-Omni to sleep weights to host RAM; falls back to stop() if local."""
+        """Stop managed local `haru_vllm` cleanly to free 100% VRAM (avoids vLLM-Omni 0.32 CuMem sleep/wake crashes).
+
+        Only calls remote `/sleep` endpoints when talking to an external `endpoint_url`.
+        """
         with self._lock:
-            for endpoint in ("/sleep", "/v1/sleep"):
-                try:
-                    resp = requests.post(f"{self.config.base_url}{endpoint}", json={"level": 1}, timeout=15.0)
-                    if resp.ok:
-                        self.sleeping = True
-                        report("Haru weights offloaded to host RAM (sleep mode)")
-                        return True
-                except requests.RequestException:
-                    continue
+            if self.running() and not self.config.endpoint_url:
+                self.stop()
+                report("Stopped managed haru_vllm server and freed VRAM (weights stay cached on disk)")
+                return True
+            if self.config.endpoint_url and self.config.sleep_mode != "off":
+                for endpoint in ("/sleep", "/v1/sleep"):
+                    try:
+                        resp = requests.post(f"{self.config.base_url}{endpoint}", json={"level": 1}, timeout=15.0)
+                        if resp.ok:
+                            self.sleeping = True
+                            report("Remote Haru server offloaded to host RAM (sleep mode)")
+                            return True
+                    except requests.RequestException:
+                        continue
             if self.running():
                 self.stop()
                 report("Stopped managed haru_vllm server and freed VRAM")
@@ -781,6 +789,35 @@ def _open_duplex_ws(config: HaruServerConfig, timeout: float = 60.0) -> websocke
     raise H3Error(f"Could not connect to Haru full-duplex WebSocket ({config.base_url}): {last_error}")
 
 
+def _format_realtime_error(label: str, msg: str) -> str:
+    """Detect crashed vLLM-Omni Stage-0 replicas, stop the orphaned frontend, and include the server log tail."""
+    low = str(msg or "").lower()
+    is_dead_replica = (
+        "no live replica" in low
+        or "enginedead" in low
+        or "engine dead" in low
+        or ("stage-0" in low and ("died" in low or "terminated" in low))
+    )
+    if not is_dead_replica:
+        return f"Haru realtime error ({label}): {msg}"
+
+    log_tail = active_server_log_tail(20)
+    stopped = False
+    with _HARU_LOCK:
+        if _HARU_SERVER is not None and _HARU_SERVER.running():
+            _HARU_SERVER.stop()
+            stopped = True
+    parts = [f"Haru realtime error ({label}): {msg}"]
+    if stopped:
+        parts.append(
+            "Stopped the orphaned haru_vllm frontend process automatically — retry Render or Go Live to spawn a fresh Stage-0 worker "
+            "(if the log below shows CUDA OOM, lower Parallel Chapters to 1× or 2×)."
+        )
+    if log_tail:
+        parts.append(f"Stage-0 server log tail:\n{log_tail}")
+    return "\n".join(parts)
+
+
 def _ws_read_until(
     ws: websocket.WebSocket,
     target_types: set[str],
@@ -798,7 +835,7 @@ def _ws_read_until(
         if etype == "error":
             err = event.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or event)
-            raise H3Error(f"Haru realtime error ({label}): {msg}")
+            raise H3Error(_format_realtime_error(label, msg))
         if etype == "session.closed" and "session.closed" not in target_types:
             raise H3Error(f"Haru session closed early ({label}): {event}")
         if etype in target_types:
@@ -824,7 +861,7 @@ def _ws_read_audio_tick(
         if etype == "error":
             err = event.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or event)
-            raise H3Error(f"Haru realtime error ({label}): {msg}")
+            raise H3Error(_format_realtime_error(label, msg))
         if etype == "session.closed":
             raise H3Error(f"Haru session closed early ({label}): {event}")
         if etype in {"response.output_audio_transcript.delta", "response.output_text.delta"}:

@@ -400,6 +400,30 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertLess(abs(float(a[-1])), 1e-4)
         self.assertLess(abs(float(b[-1])), 1e-4)
 
+        # Managed local haru_vllm sleep() must stop() directly (never hit vLLM-Omni 0.32's broken /sleep endpoint),
+        # and dead Stage-0 replica errors must stop the orphaned server and attach the log tail.
+        log_file = self.root / "haru-stage0-crash.log"
+        log_file.write_text("INFO starting\nCUDA out of memory in stage 0\n", encoding="utf-8")
+        srv = haru_serving.ManagedHaruServer(self.runtime, cfg)
+        srv.log_path = log_file
+        stopped_calls = {"n": 0}
+        srv.running = lambda: True  # type: ignore[method-assign]
+        srv.stop = lambda: stopped_calls.__setitem__("n", stopped_calls["n"] + 1)  # type: ignore[method-assign]
+        with mock.patch("h3_app.podcast.haru_serving.requests.post") as mock_post:
+            self.assertTrue(srv.sleep())
+            mock_post.assert_not_called()
+        self.assertEqual(stopped_calls["n"], 1)
+
+        prev_srv = haru_serving._HARU_SERVER
+        try:
+            haru_serving._HARU_SERVER = srv
+            err_text = haru_serving._format_realtime_error("host_a", "stage 0 has no live replica")
+        finally:
+            haru_serving._HARU_SERVER = prev_srv
+        self.assertEqual(stopped_calls["n"], 2)
+        self.assertIn("Stopped the orphaned haru_vllm frontend", err_text)
+        self.assertIn("CUDA out of memory in stage 0", err_text)
+
     def test_isolated_alignment_sfx_mix_overlap_ass_and_export_zip(self) -> None:
         store = schema.PodcastStore.for_runtime(self.runtime)
         proj = store.create(example=True)
