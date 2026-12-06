@@ -109,6 +109,7 @@
     step: "script",
     lastEpisodeStep: "script",
     plannerOpen: true,
+    scriptLayout: "split",
     sceneIdx: 0,
     hostSlot: "host_a",
     speakerPath: "preset",
@@ -435,6 +436,17 @@
     $("step-sub-align").textContent = `${tl.words.length}w · ${tl.sfx_cues.length} SFX`;
     $("step-sub-mix").textContent = `${Math.round((state.project?.export_sample_rate || 32000) / 1000)} kHz`;
 
+    const spkA = state.project?.speakers?.host_a;
+    const spkB = state.project?.speakers?.host_b;
+    if (spkA) {
+      $("rail-host-a-name").textContent = spkA.name || "Host A";
+      $("rail-host-a-meta").textContent = spkA.preset_id ? fmtPan(spkA.pan) : "Unbound";
+    }
+    if (spkB) {
+      $("rail-host-b-name").textContent = spkB.name || "Host B";
+      $("rail-host-b-meta").textContent = spkB.preset_id ? fmtPan(spkB.pan) : "Unbound";
+    }
+
     const doneMap = {
       script: scenes.length > 0,
       speakers: bound === 2,
@@ -512,6 +524,31 @@
     $("stat-scenes").textContent = String(scenes.length);
     $("stat-avg").textContent = scenes.length ? `${(tl.total_seconds / scenes.length).toFixed(1)}s` : "0s";
 
+    const pacingBar = $("episode-pacing-bar");
+    if (pacingBar) {
+      pacingBar.replaceChildren(...scenes.map((sc, idx) => {
+        const dur = Math.max(15, Number(sc.target_duration_s || 60));
+        return h("span", {
+          class: `pacing-seg ${idx === state.sceneIdx ? "is-active" : ""}`,
+          style: `flex:${dur} 1 0`,
+          title: `${sc.scene_id} · ${sc.title} (${dur}s)`,
+        });
+      }));
+    }
+
+    const layout = state.scriptLayout || "split";
+    document.querySelectorAll("#script-layout-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.layout === layout));
+    });
+    const dualGrid = $("script-dual-grid");
+    const layerBeats = $("layer-talking-points");
+    const layerBriefs = $("layer-direction-briefs");
+    if (dualGrid && layerBeats && layerBriefs) {
+      layerBeats.hidden = layout === "briefs";
+      layerBriefs.hidden = layout === "beats";
+      dualGrid.classList.toggle("is-single", layout !== "split");
+    }
+
     const listEl = $("scene-list");
     listEl.replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
@@ -561,7 +598,7 @@
     $("display-turns").replaceChildren(...sc.display_script.map((turn, tIdx) => {
       const sel = h("select", {
         "aria-label": "Turn speaker",
-        onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; },
+        onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; renderStep1Script(); },
       },
         h("option", { value: "host_a", selected: turn.speaker === "host_a", text: `Host A · ${nameA}` }),
         h("option", { value: "host_b", selected: turn.speaker === "host_b", text: `Host B · ${nameB}` }),
@@ -578,7 +615,7 @@
         "aria-label": "Remove turn",
         onclick: () => { sc.display_script.splice(tIdx, 1); renderStep1Script(); },
       });
-      return h("div", { class: "turn-card" },
+      return h("div", { class: `turn-card ${turn.speaker === "host_b" ? "is-b" : "is-a"}` },
         h("div", { class: "row-between" }, sel, del),
         ta,
       );
@@ -1068,6 +1105,8 @@
       $(`bus-pan-${k}`).value = String(mixer.pan[k]);
       $(`bus-vol-${k}`).value = String(mixer.vol[k]);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
+      const dbVal = linearToDb(mixer.vol[k]);
+      $(`bus-db-${k}`).textContent = `${dbVal >= 0 ? "+" : ""}${dbVal.toFixed(1)} dB`;
     }
     mixer.applyBusRouting();
 
@@ -1151,6 +1190,19 @@
   $("btn-mode-episode").addEventListener("click", () => {
     state.step = state.lastEpisodeStep || "script";
     renderAll();
+  });
+
+  $("btn-rail-edit-cast").addEventListener("click", () => {
+    state.lastEpisodeStep = "speakers";
+    state.step = "speakers";
+    renderAll();
+  });
+
+  document.querySelectorAll("#script-layout-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.scriptLayout = b.dataset.layout || "split";
+      renderStep1Script();
+    });
   });
 
   $("btn-step-next").addEventListener("click", (e) => {
@@ -1748,7 +1800,12 @@
   });
 
   for (const k of ["a", "b", "sfx"]) {
-    $(`bus-vol-${k}`).addEventListener("input", (e) => { mixer.vol[k] = Number(e.target.value); mixer.applyBusRouting(); });
+    $(`bus-vol-${k}`).addEventListener("input", (e) => {
+      mixer.vol[k] = Number(e.target.value);
+      const dbVal = linearToDb(mixer.vol[k]);
+      $(`bus-db-${k}`).textContent = `${dbVal >= 0 ? "+" : ""}${dbVal.toFixed(1)} dB`;
+      mixer.applyBusRouting();
+    });
     $(`bus-pan-${k}`).addEventListener("input", (e) => {
       mixer.pan[k] = Number(e.target.value);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);

@@ -8,12 +8,12 @@
 </head>
 <body>
 <div id="app" class="app">
-  <!-- Tier 1: Unified Studio Command Bar -->
+  <!-- Single-Tier Unified Studio Command Bar -->
   <header class="topbar">
     <div class="topbar-group">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
             <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
             <path d="M12 18v4"></path>
@@ -46,7 +46,7 @@
       <!-- Episode Switcher -->
       <label class="sr-only" for="project-select">Active episode</label>
       <select id="project-select" class="select-compact" aria-label="Active episode"></select>
-      <button type="button" class="btn btn-small" id="btn-new-project">New</button>
+      <button type="button" class="btn btn-small" id="btn-new-project">+ New</button>
       <details class="menu" id="example-menu">
         <summary class="btn btn-small" title="Load a sample episode">Examples</summary>
         <div class="menu-items">
@@ -67,7 +67,7 @@
           <button type="button" id="btn-delete-project" class="danger-item">Delete episode</button>
         </div>
       </details>
-      <span id="save-state" class="muted small" role="status"></span>
+      <span id="save-state" class="muted small mono" role="status"></span>
     </div>
 
     <div class="topbar-spacer"></div>
@@ -79,16 +79,9 @@
       <button type="button" class="btn btn-xs" id="btn-interrupt">Interrupt</button>
     </div>
 
-    <!-- VRAM Stage-Offload Pill + Serving Config + Planner Toggle -->
+    <!-- VRAM Stage-Offload Pill + Serving Config + Planner Toggle + Next Stage CTA -->
     <div class="topbar-group">
       <button type="button" class="btn btn-small" id="btn-reload-volume" hidden title="Reload shared volume to pick up new renders from Studio">Reload from Studio</button>
-      <button type="button" class="btn btn-small" id="btn-toggle-planner" aria-pressed="true" title="Show or hide the AI Episode Planner sidebar">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-          <path d="M15 3v18"></path>
-        </svg>
-        <span>AI Planner</span>
-      </button>
 
       <details class="menu" id="vram-menu">
         <summary class="vram-pill" id="vram-pill">
@@ -114,7 +107,14 @@
       </details>
 
       <details class="menu" id="serving-menu">
-        <summary class="btn btn-small">Haru Server</summary>
+        <summary class="btn btn-small">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="4" width="20" height="6" rx="2"></rect>
+            <rect x="2" y="14" width="20" height="6" rx="2"></rect>
+            <path d="M6 7h.01M6 17h.01"></path>
+          </svg>
+          <span>Haru Server</span>
+        </summary>
         <div class="popover popover-wide">
           <div class="popover-head">
             <strong>Haru-122B Serving Engine</strong>
@@ -155,6 +155,20 @@
           </div>
         </div>
       </details>
+
+      <button type="button" class="btn btn-small" id="btn-toggle-planner" aria-pressed="true" title="Show or hide the AI Episode Planner sidebar">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path>
+        </svg>
+        <span>AI Planner</span>
+      </button>
+
+      <button type="button" class="btn btn-small btn-primary stepper-next-btn" id="btn-step-next">
+        <span id="step-next-label">Next: Cast &amp; Voices</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12h14M13 6l6 6-6 6"></path>
+        </svg>
+      </button>
     </div>
   </header>
 
@@ -174,925 +188,978 @@
     <pre id="run-error-text" class="error-banner-log mono"></pre>
   </div>
 
-  <!-- Tier 2: Clean 5-Stage Production Pipeline Stepper -->
-  <nav class="stepper" id="pipeline-stepper" aria-label="Podcast production stages">
-    <div class="stepper-track">
-      <button type="button" class="step" data-step="script" aria-current="step">
-        <span class="step-num mono">1</span>
-        <span class="step-meta"><strong>Script</strong><span class="step-sub mono" id="step-sub-script">0 ch</span></span>
-      </button>
-      <span class="step-line" aria-hidden="true"></span>
-      <button type="button" class="step" data-step="speakers">
-        <span class="step-num mono">2</span>
-        <span class="step-meta"><strong>Cast &amp; Voices</strong><span class="step-sub mono" id="step-sub-speakers">0/2 bound</span></span>
-      </button>
-      <span class="step-line" aria-hidden="true"></span>
-      <button type="button" class="step" data-step="render">
-        <span class="step-num mono">3</span>
-        <span class="step-meta"><strong>Render</strong><span class="step-sub mono" id="step-sub-render">0/0 stems</span></span>
-      </button>
-      <span class="step-line" aria-hidden="true"></span>
-      <button type="button" class="step" data-step="align">
-        <span class="step-num mono">4</span>
-        <span class="step-meta"><strong>Align &amp; SFX</strong><span class="step-sub mono" id="step-sub-align">0w · 0 SFX</span></span>
-      </button>
-      <span class="step-line" aria-hidden="true"></span>
-      <button type="button" class="step" data-step="mix">
-        <span class="step-num mono">5</span>
-        <span class="step-meta"><strong>Mix &amp; Export</strong><span class="step-sub mono" id="step-sub-mix">32 kHz</span></span>
-      </button>
-    </div>
-
-    <div class="stepper-right">
-      <button type="button" class="btn btn-small stepper-next-btn" id="btn-step-next">
-        <span id="step-next-label">Next: Cast &amp; Voices</span>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M5 12h14M13 6l6 6-6 6"></path>
-        </svg>
-      </button>
-    </div>
-  </nav>
-
-  <!-- ================= STEP 1: SCRIPT & DIRECTION ================= -->
-  <main class="screen" id="screen-script">
-    <div class="cols-3">
-      <!-- Left: Episode Pacing & Chapter Sequence -->
-      <aside class="card side-col" aria-label="Chapters outline">
-        <div class="card-section">
-          <div class="row-between">
-            <span class="eyebrow">Episode Pacing</span>
-            <span class="chip chip-ok">Full-Length Chapters</span>
-          </div>
-          <div class="stats-3">
-            <div class="stat-box"><strong class="mono" id="stat-duration">0:00</strong><span>Est. length</span></div>
-            <div class="stat-box"><strong class="mono" id="stat-scenes">0</strong><span>Chapters</span></div>
-            <div class="stat-box"><strong class="mono" id="stat-avg">0s</strong><span>Avg window</span></div>
-          </div>
-        </div>
-        <div class="card-section scroll-y flex-1">
-          <div class="row-between">
-            <span class="eyebrow">Chapter Sequence</span>
-            <button type="button" class="btn btn-xs" id="btn-add-scene">+ Chapter</button>
-          </div>
-          <div id="scene-list" class="stack-sm"></div>
-        </div>
-      </aside>
-
-      <!-- Center: Dual-Layer Chapter Script & Direction Editor -->
-      <section class="card main-col" aria-label="Dual-layer chapter editor">
-        <div class="card-head">
-          <label class="title-inline">
-            <span class="eyebrow">Episode</span>
-            <input type="text" id="episode-title" maxlength="160" placeholder="Episode title">
-          </label>
-          <div class="row-gap wrap-gap">
-            <label class="inline-field">
-              <span class="small muted">Language</span>
-              <select id="project-language" aria-label="Project language"></select>
-            </label>
-            <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">JSON</button>
-            <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save Changes</button>
-          </div>
-        </div>
-
-        <div id="scene-editor-empty" class="empty-state" hidden>
-          <h2>No chapters yet</h2>
-          <p class="muted">Enter a topic or draft on the right to plan full conversational podcast chapters with rich host personas and scene backgrounds, or use <strong>Copy &amp; Parse</strong> with any chat model.</p>
-          <div class="row-gap wrap-gap">
-            <button type="button" class="btn btn-primary" id="btn-empty-example">Load English Example</button>
-            <button type="button" class="btn" id="btn-empty-example-zh">加载中文示例</button>
-            <button type="button" class="btn" id="btn-empty-add">Create Blank Chapter</button>
-          </div>
-        </div>
-
-        <div id="scene-editor-body" class="card-body scroll-y">
-          <div class="guard-bar">
-            <div class="row-gap flex-1-min">
-              <span class="mono chip" id="edit-scene-id">sc_01</span>
-              <input type="text" id="edit-scene-title" class="scene-title-input" placeholder="Chapter title">
-            </div>
-            <div class="row-gap wrap-gap">
-              <label class="inline-field">
-                <span class="small muted">Lang</span>
-                <select id="edit-scene-language" aria-label="Chapter language override"></select>
-              </label>
-              <label class="inline-field">
-                <span class="small muted">Window (s)</span>
-                <input type="number" id="edit-scene-duration" min="20" max="300" step="5" value="60" style="width:74px">
-              </label>
-              <div class="seg" role="group" aria-label="First speaker lock" id="first-speaker-seg">
-                <button type="button" data-first="host_a" aria-pressed="true">Host A opens</button>
-                <button type="button" data-first="host_b" aria-pressed="false">Host B opens</button>
-              </div>
-              <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
-            </div>
-          </div>
-
-          <div class="dual-grid">
-            <!-- Layer 1: Talking Points Outline -->
-            <div class="layer-box">
-              <div class="row-between">
-                <div>
-                  <span class="eyebrow">Layer 1 · Talking Points</span>
-                  <div class="small muted">Beat outline guiding conversational flow</div>
-                </div>
-                <button type="button" class="btn btn-xs" id="btn-add-turn">+ Add beat</button>
-              </div>
-              <div id="display-turns" class="stack-sm"></div>
-            </div>
-
-            <!-- Layer 2: Host Direction Briefs -->
-            <div class="layer-box">
-              <div class="row-between">
-                <div>
-                  <span class="eyebrow">Layer 2 · Direction Briefs</span>
-                  <div class="small muted">Shared facts &amp; stance fed into Haru sessions</div>
-                </div>
-                <span class="chip-outline mono">[Situation]</span>
-              </div>
-              <label class="field cue-card cue-a">
-                <span class="row-between">
-                  <span class="row-gap-sm">
-                    <span class="host-dot is-a" aria-hidden="true"></span>
-                    <strong class="host-a-text">Host A · <span id="cue-label-a">Alex</span></strong>
-                  </span>
-                  <span class="role-badge is-a" id="cue-role-a">Opens chapter</span>
-                </span>
-                <textarea id="edit-situation-a" rows="6" placeholder="Shared scene background facts, Host A's viewpoint, questions, and angles to explore during this time window..."></textarea>
-              </label>
-              <label class="field cue-card cue-b">
-                <span class="row-between">
-                  <span class="row-gap-sm">
-                    <span class="host-dot is-b" aria-hidden="true"></span>
-                    <strong class="host-b-text">Host B · <span id="cue-label-b">Maya</span></strong>
-                  </span>
-                  <span class="role-badge is-b" id="cue-role-b">Listens &amp; responds</span>
-                </span>
-                <textarea id="edit-situation-b" rows="6" placeholder="Shared scene background facts, Host B's reactive stance, stories, and banter with Host A..."></textarea>
-              </label>
-            </div>
-          </div>
-
-          <pre id="project-json-preview" class="code-box mono" hidden></pre>
-        </div>
-      </section>
-
-      <!-- Collapsible Right Rail: AI Episode Planner -->
-      <aside class="card planner-col" id="script-planner-rail" aria-label="AI Episode Planner">
-        <div class="card-head">
-          <strong class="section-title">AI Episode Planner</strong>
-          <button type="button" class="btn btn-xs btn-icon" id="btn-close-planner" aria-label="Collapse AI planner" title="Collapse AI planner">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18 6L6 18M6 6l12 12"></path>
-            </svg>
+  <!-- Redesigned Unified Studio Shell: Left Production Rail + Main Stage -->
+  <div class="studio-shell">
+    <!-- Left Production Rail (Replaces Tier 2 Horizontal Stepper) -->
+    <aside class="studio-rail" id="pipeline-stepper" aria-label="Podcast production stages">
+      <nav class="rail-card rail-nav" aria-label="Production pipeline">
+        <div class="rail-heading">Production Pipeline</div>
+        <div class="stepper-track">
+          <button type="button" class="step" data-step="script" aria-current="step">
+            <span class="step-num mono">1</span>
+            <span class="step-meta"><strong>Script</strong><span class="step-sub mono" id="step-sub-script">0 ch</span></span>
+          </button>
+          <button type="button" class="step" data-step="speakers">
+            <span class="step-num mono">2</span>
+            <span class="step-meta"><strong>Cast &amp; Voices</strong><span class="step-sub mono" id="step-sub-speakers">0/2 bound</span></span>
+          </button>
+          <button type="button" class="step" data-step="render">
+            <span class="step-num mono">3</span>
+            <span class="step-meta"><strong>Render</strong><span class="step-sub mono" id="step-sub-render">0/0 stems</span></span>
+          </button>
+          <button type="button" class="step" data-step="align">
+            <span class="step-num mono">4</span>
+            <span class="step-meta"><strong>Align &amp; SFX</strong><span class="step-sub mono" id="step-sub-align">0w · 0 SFX</span></span>
+          </button>
+          <button type="button" class="step" data-step="mix">
+            <span class="step-num mono">5</span>
+            <span class="step-meta"><strong>Mix &amp; Export</strong><span class="step-sub mono" id="step-sub-mix">32 kHz</span></span>
           </button>
         </div>
+      </nav>
 
-        <div class="card-section">
-          <div class="seg seg-fill" role="group" aria-label="Planner input mode" id="input-mode-seg">
-            <button type="button" data-mode="topic" aria-pressed="true">Topic Brief</button>
-            <button type="button" data-mode="draft" aria-pressed="false">Draft Script</button>
-          </div>
-          <label class="field">
-            <span class="label" id="source-input-label">Episode topic &amp; background notes</span>
-            <textarea id="topic-or-draft" rows="5" placeholder="Describe the podcast topic, key arguments, or paste a full draft manuscript to structure into conversational chapters..."></textarea>
-          </label>
-          <div class="grid-2">
-            <label class="field">
-              <span class="label">Chapters</span>
-              <input type="number" id="plan-scene-count" min="1" max="30" value="4">
-            </label>
-            <label class="field">
-              <span class="label">Window / chapter</span>
-              <select id="plan-target-sec">
-                <option value="30">30 s · brief</option>
-                <option value="45">45 s · compact</option>
-                <option value="60" selected>60 s · standard</option>
-                <option value="90">90 s · deep banter</option>
-                <option value="120">120 s · long form</option>
-                <option value="180">180 s · extended</option>
-              </select>
-            </label>
-          </div>
+      <!-- Always-visible Bound Cast Readiness Card -->
+      <section class="rail-card rail-cast" aria-label="Bound host cast">
+        <div class="row-between">
+          <span class="rail-heading">Bound Cast</span>
+          <button type="button" class="rail-link" id="btn-rail-edit-cast">Edit</button>
         </div>
-
-        <!-- Built-in LLM vs Copy & Parse Tabs -->
-        <div class="card-section scroll-y flex-1">
-          <div class="tabs-bar" role="tablist" aria-label="Script writer mode">
-            <button type="button" role="tab" id="tab-writer-built" aria-selected="true">Built-in LLM</button>
-            <button type="button" role="tab" id="tab-writer-paste" aria-selected="false">Copy prompt &amp; Parse</button>
+        <div class="rail-cast-list" id="rail-cast-status">
+          <div class="rail-host-pill is-a">
+            <span class="host-dot is-a" aria-hidden="true"></span>
+            <span class="rail-host-name" id="rail-host-a-name">Alex</span>
+            <span class="mono rail-host-meta" id="rail-host-a-meta">Unbound</span>
           </div>
-
-          <div id="panel-writer-built" class="stack-sm">
-            <label class="field">
-              <span class="label">Provider</span>
-              <select id="writer-backend">
-                <option value="Gemini">Gemini</option>
-                <option value="OpenAI-compatible">OpenAI-compatible</option>
-              </select>
-            </label>
-            <label class="field" id="writer-gemini-wrap">
-              <span class="label">Gemini model</span>
-              <select id="writer-gemini-model"></select>
-            </label>
-            <label class="field" id="writer-openai-wrap" hidden>
-              <span class="label">OpenAI-compatible model</span>
-              <input type="text" id="writer-openai-model" placeholder="gpt-4.1">
-            </label>
-            <details class="more">
-              <summary>Session API key / base URL</summary>
-              <div class="stack-sm more-body">
-                <label class="field"><span class="label">API key (optional override)</span><input type="password" id="writer-api-key" autocomplete="off"></label>
-                <label class="field"><span class="label">OpenAI base URL</span><input type="url" id="writer-base-url" placeholder="https://api.openai.com/v1"></label>
-              </div>
-            </details>
-            <button type="button" class="btn btn-primary btn-block" id="btn-generate-script">Generate Chapter Plan</button>
+          <div class="rail-host-pill is-b">
+            <span class="host-dot is-b" aria-hidden="true"></span>
+            <span class="rail-host-name" id="rail-host-b-name">Maya</span>
+            <span class="mono rail-host-meta" id="rail-host-b-meta">Unbound</span>
           </div>
-
-          <div id="panel-writer-paste" class="stack-sm" hidden>
-            <p class="small muted">Copy the full dual-layer planner prompt (including Soundstage-style voice design briefs for Host A &amp; Host B) into any external chat model, then paste its JSON reply below.</p>
-            <button type="button" class="btn btn-block" id="btn-copy-script-prompt">Copy Full Planner Prompt</button>
-            <label class="field">
-              <span class="label">Pasted JSON reply</span>
-              <textarea id="script-paste-reply" rows="6" placeholder='{"title": "...", "speakers": {"host_a": {"name": "...", "voice_description": "A male voice: ...", "preview_text": "..."}, "host_b": {...}}, "scenes": [{"scene_id": "sc_01", "first_speaker": "host_a", "display_script": [...], "haru_cues": {...}}]}'></textarea>
-            </label>
-            <button type="button" class="btn btn-primary btn-block" id="btn-parse-script-reply">Parse &amp; Apply Chapters</button>
-          </div>
-        </div>
-      </aside>
-    </div>
-  </main>
-
-  <!-- ================= STEP 2: CAST & VOICES ================= -->
-  <main class="screen" id="screen-speakers" hidden>
-    <div class="stack-md">
-      <div id="workshop-banner-speakers" class="info-banner" role="status" hidden></div>
-      <div id="speakers-lang-warning" class="warn-banner" role="status" hidden></div>
-      <!-- Dual Host Acoustic Stage Cards -->
-      <div class="grid-2-wide" id="host-slots"></div>
-
-      <div class="cols-2-wide">
-        <!-- Left: 3 Unified Voice Input Paths -->
-        <section class="card main-col">
-          <div class="card-head">
-            <strong class="section-title" id="bind-slot-heading">Bind Voice for Host A</strong>
-            <div class="seg" role="group" aria-label="Voice input path" id="speaker-path-seg">
-              <button type="button" data-path="preset" aria-pressed="true">Shared Presets</button>
-              <button type="button" data-path="upload" aria-pressed="false">Upload Clip</button>
-              <button type="button" data-path="design" aria-pressed="false">Voice Design</button>
-            </div>
-          </div>
-
-          <div class="card-body scroll-y">
-            <!-- Path 1: Shared Preset Registry -->
-            <div id="path-preset" class="stack-sm">
-              <div class="row-between wrap-gap">
-                <div class="row-gap wrap-gap" id="preset-group-filters"></div>
-                <span class="small muted">Shared across Drama 3 · Soundstage · Podcast</span>
-              </div>
-              <div id="preset-grid" class="preset-grid"></div>
-            </div>
-
-            <!-- Path 2: Upload Reference -->
-            <div id="path-upload" class="stack-sm" hidden>
-              <div class="upload-callout">
-                <strong>Clean single-speaker reference clip (3 s – 3 min)</strong>
-                <span class="small muted">Auto-strips leading/trailing silence, validates single-speaker clarity, and resamples to <strong>24 kHz mono WAV</strong> for Haru&apos;s causal acoustic tokenizer.</span>
-              </div>
-              <div class="grid-2">
-                <label class="field"><span class="label">Speaker name</span><input type="text" id="upload-spk-name" placeholder="e.g. Alex"></label>
-                <label class="field"><span class="label">Preset group</span><input type="text" id="upload-spk-group" value="Podcast"></label>
-              </div>
-              <label class="field"><span class="label">Audio clip (WAV, MP3, M4A, FLAC, OGG)</span><input type="file" id="upload-spk-file" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm"></label>
-              <label class="field"><span class="label">Voice style note (optional)</span><input type="text" id="upload-spk-desc" placeholder="Warm studio host, close-mic clarity"></label>
-              <label class="field"><span class="label">Transcript (optional — auto-labeled if blank)</span><input type="text" id="upload-spk-transcript" placeholder="Exact spoken transcript for Drama 3 / Soundstage reuse"></label>
-              <div class="row-between wrap-gap">
-                <span id="upload-prep-summary" class="mono small muted"></span>
-                <button type="button" class="btn btn-primary" id="btn-upload-speaker">Trim, Resample 24 kHz &amp; Bind</button>
-              </div>
-            </div>
-
-            <!-- Path 3: Voice Design -->
-            <div id="path-design" class="stack-sm" hidden>
-              <p class="small muted">Pre-filled from the example or AI episode planner. Synthesize a new voice via the repo&apos;s Voice Design engine, cache the 24 kHz mono WAV into Shared Presets, and auto-unload VRAM.</p>
-              <div class="grid-2">
-                <label class="field"><span class="label">Speaker name</span><input type="text" id="design-spk-name" placeholder="e.g. Maya"></label>
-                <label class="field"><span class="label">Voice Design engine</span><select id="design-spk-engine"></select></label>
-              </div>
-              <label class="field"><span class="label">Language</span><select id="design-spk-lang"></select></label>
-              <label class="field"><span class="label">Voice description (English; start with &ldquo;A male voice:&rdquo; / &ldquo;A female voice:&rdquo;)</span><textarea id="design-spk-desc" rows="3" placeholder="A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm. Clean dry studio speech, no music or noise."></textarea></label>
-              <label class="field"><span class="label">Anchor preview speech (2–4 calm sentences, 10–20 s for Haru anchor)</span><textarea id="design-spk-text" rows="3" placeholder="Welcome back to the studio. Today we are unpacking how full-duplex audio models keep latency razor sharp on a single workstation."></textarea></label>
-              <div class="row-between wrap-gap">
-                <span class="small muted">Worker unloads VRAM automatically after caching WAV.</span>
-                <div class="row-gap wrap-gap">
-                  <button type="button" class="btn" id="btn-save-design-brief">Save Brief</button>
-                  <button type="button" class="btn" id="btn-design-both">Synthesize Both Missing</button>
-                  <button type="button" class="btn btn-primary" id="btn-design-speaker">Synthesize, Save &amp; Bind</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Right: Host Persona & Continuity Card -->
-        <aside class="card side-wide">
-          <div class="card-head">
-            <strong class="section-title" id="card-heading">Persona Card · Host A</strong>
-            <button type="button" class="btn btn-small btn-primary" id="btn-save-host-card">Save Card</button>
-          </div>
-          <div class="card-body stack-sm">
-            <div class="grid-2">
-              <label class="field"><span class="label">Display name</span><input type="text" id="card-name"></label>
-              <label class="field"><span class="label">Stereo pan (−1 L .. +1 R)</span><input type="number" id="card-pan" step="0.05" min="-1" max="1"></label>
-            </div>
-            <label class="field"><span class="label">Gender / Vocal register</span><input type="text" id="card-gender"></label>
-            <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6"></textarea></label>
-            <label class="field"><span class="label">Natural backchannels (comma-separated)</span><input type="text" id="card-backchannels"></label>
-            <div class="info-callout small">
-              <strong>20 s Continuity Anchor:</strong> The first 20 s of each bound preset stays locked as the acoustic prefix across every chapter, joined with a 3.5 s tail of Chapter k−1.
-            </div>
-          </div>
-        </aside>
-      </div>
-    </div>
-  </main>
-
-  <!-- ================= STEP 3: DUAL-STEM HARU RENDER ================= -->
-  <main class="screen" id="screen-render" hidden>
-    <div class="stack-md">
-      <div id="workshop-banner-render" class="info-banner" role="status" hidden></div>
-      <div id="render-lang-warning" class="warn-banner" role="status" hidden></div>
-      <section class="card card-pad">
-        <div class="row-between wrap-gap">
-          <div>
-            <div class="row-gap wrap-gap">
-              <h2 class="section-title">Ripple-Safe Master Sequence</h2>
-              <span class="chip-outline mono">7.5 Hz · 3,200 smp/frame</span>
-            </div>
-            <p class="small muted">Cross-wires two full-duplex sessions per chapter with 5 mutual PAD frames + 30 ms cosine fades so single-chapter retakes ripple cleanly.</p>
-          </div>
-          <div class="row-gap wrap-gap">
-            <select id="render-model-select" class="btn btn-small" aria-label="Haru model"></select>
-            <select id="render-parallel-select" class="btn btn-small" aria-label="Parallel vLLM-Omni chapters">
-              <option value="1">1× Sequential (3.5s tail chain)</option>
-              <option value="2">2× Parallel (4 vLLM sessions)</option>
-              <option value="3">3× Parallel (6 vLLM sessions)</option>
-              <option value="4">4× Parallel (8 vLLM sessions)</option>
-            </select>
-            <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Align</button>
-            <button type="button" class="btn btn-small" id="btn-render-pending">Render Pending</button>
-            <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Chapters</button>
-          </div>
-        </div>
-        <div id="render-scene-strip" class="scene-strip"></div>
-      </section>
-
-      <div class="cols-2-wide">
-        <section class="card main-col">
-          <div class="card-head">
-            <strong class="section-title" id="render-inspector-title">Select a chapter</strong>
-            <span class="mono small muted" id="render-inspector-meta"></span>
-          </div>
-          <div class="card-body stack-md">
-            <div class="chain-strip mono small row-between wrap-gap">
-              <span id="render-chain-strip">20 s Preset Anchor + 3.5 s Prev Tail → Scene Stem → 5 Mutual PAD + 30 ms fade</span>
-              <span class="ok-text">Zero Acoustic Bleed</span>
-            </div>
-
-            <!-- Dark Broadcast Dual-Stem Stage -->
-            <div class="broadcast-stage">
-              <div class="stage-stem-lane" id="render-lane-a">
-                <div class="row-between wrap-gap">
-                  <span class="row-gap-sm">
-                    <span class="host-dot is-a" aria-hidden="true"></span>
-                    <strong class="stage-host-a">Track 1 · Host A Isolated Stem</strong>
-                    <span class="mono small stage-muted">host_a.wav · 24 kHz mono</span>
-                  </span>
-                  <span class="mono small stage-muted" id="stem-a-status">Not rendered</span>
-                </div>
-                <audio id="audio-scene-a" controls class="audio-bar audio-bar-dark"></audio>
-              </div>
-
-              <div class="stage-stem-lane" id="render-lane-b">
-                <div class="row-between wrap-gap">
-                  <span class="row-gap-sm">
-                    <span class="host-dot is-b" aria-hidden="true"></span>
-                    <strong class="stage-host-b">Track 2 · Host B Isolated Stem</strong>
-                    <span class="mono small stage-muted">host_b.wav · 24 kHz mono</span>
-                  </span>
-                  <span class="mono small stage-muted" id="stem-b-status">Not rendered</span>
-                </div>
-                <audio id="audio-scene-b" controls class="audio-bar audio-bar-dark"></audio>
-              </div>
-
-              <div class="stage-transport">
-                <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
-                  <span>Play Both Stems Together</span>
-                </button>
-                <span class="small stage-muted">Sample-locked isolated stems — zero acoustic cross-talk between hosts.</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <aside class="card side-wide">
-          <div class="card-head">
-            <strong class="section-title">Selective Chapter Retake</strong>
-            <span class="chip-outline mono">~3–5 s NVFP4</span>
-          </div>
-          <div class="card-body stack-sm">
-            <div class="grid-2">
-              <label class="field">
-                <span class="label">Window (s, 20–300)</span>
-                <input type="number" id="retry-duration-s" min="20" max="300" step="5" value="60">
-              </label>
-              <label class="field">
-                <span class="label">Chapter Language</span>
-                <select id="retry-scene-language" aria-label="Retry chapter language"></select>
-              </label>
-            </div>
-            <label class="field">
-              <span class="row-between"><span class="label">Guidance scale (1.50 – 1.90)</span><strong class="mono" id="retry-cfg-val">1.70</strong></span>
-              <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
-            </label>
-            <label class="field">
-              <span class="label">One-line director tweak (optional on retry)</span>
-              <textarea id="retry-tweak" rows="3" placeholder="e.g. Dig deeper into the real-world benchmark numbers and keep the banter lively"></textarea>
-            </label>
-            <label class="inline-field small">
-              <input type="checkbox" id="retry-needs-retake">
-              <span>Flag chapter for next Studio GPU pass</span>
-            </label>
-            <div class="row-gap wrap-gap">
-              <button type="button" class="btn" id="btn-save-retake">Save Retake Notes</button>
-              <button type="button" class="btn btn-primary flex-1-min" id="btn-render-one">Regenerate Selected Chapter</button>
-            </div>
-            <div class="info-callout small">
-              <strong>Ripple-Safe Offsets:</strong> Regenerating Chapter <em>k</em> automatically ripple-shifts downstream offsets in <span class="mono">podcast_project.json</span> without re-rendering Chapter <em>k+1</em>.
-            </div>
-          </div>
-        </aside>
-      </div>
-    </div>
-  </main>
-
-  <!-- ================= STEP 4: ISOLATED ALIGNMENT & TRACK 3 SFX ================= -->
-  <main class="screen" id="screen-align" hidden>
-    <div class="stack-md">
-      <div id="workshop-banner-align" class="info-banner" role="status" hidden></div>
-      <section class="card card-pad row-between wrap-gap">
-        <div class="row-gap wrap-gap">
-          <label class="inline-field">
-            <span class="small muted">Stem Aligner</span>
-            <select id="asr-engine"></select>
-          </label>
-          <span class="chip chip-ok">Pre-mix isolated pass: host_a.wav + host_b.wav</span>
-        </div>
-        <div class="row-gap wrap-gap">
-          <button type="button" class="btn btn-small" id="btn-align-missing">Align Missing</button>
-          <button type="button" class="btn btn-small" id="btn-align-all">Align All Stems (Evicts Haru)</button>
-          <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite Track 3 (CPU)</button>
-          <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
-          <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
         </div>
       </section>
 
-      <div class="cols-2-wide">
-        <!-- Left: Dual-Stem Word Timeline & Anchor Picker -->
-        <section class="card main-col">
-          <div class="card-head">
-            <div class="row-gap wrap-gap" id="align-scene-tabs"></div>
-            <span class="small muted">Click any word chip to pin an SFX anchor</span>
-          </div>
-          <div class="card-body stack-md scroll-y">
-            <div class="lane-card lane-a">
+      <!-- Acoustic Architecture Telemetry Card -->
+      <section class="rail-card rail-specs" aria-label="Acoustic pipeline specs">
+        <div class="rail-heading">Acoustic Lock</div>
+        <div class="rail-spec-stage mono">
+          <div class="rail-spec-row"><span>Anchor prefix</span><span class="stage-host-a">20.0 s</span></div>
+          <div class="rail-spec-row"><span>Prev tail chain</span><span class="stage-mint">3.5 s</span></div>
+          <div class="rail-spec-row"><span>Stem bleed</span><span>0.0 dB</span></div>
+          <div class="rail-spec-row"><span>Duplex tick</span><span>7.5 Hz</span></div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Stage Container -->
+    <div class="studio-stage">
+
+      <!-- ================= STEP 1: SCRIPT & DIRECTION ================= -->
+      <main class="screen" id="screen-script">
+        <div class="cols-3">
+          <!-- Left: Episode Pacing & Chapter Sequence -->
+          <aside class="card side-col" aria-label="Chapters outline">
+            <div class="card-section">
               <div class="row-between">
-                <span class="row-gap-sm">
-                  <span class="host-dot is-a" aria-hidden="true"></span>
-                  <strong class="host-a-text">Stem 1 · host_a.wav aligned words</strong>
-                </span>
-                <span class="mono small muted" id="align-count-a">0 words</span>
+                <span class="eyebrow">Episode Pacing</span>
+                <span class="chip chip-ok">Ripple-Safe</span>
               </div>
-              <div id="words-lane-a" class="word-chips"></div>
-            </div>
-            <div class="lane-card lane-b">
-              <div class="row-between wrap-gap">
-                <span class="row-gap-sm">
-                  <span class="host-dot is-b" aria-hidden="true"></span>
-                  <strong class="host-b-text">Stem 2 · host_b.wav aligned words</strong>
-                  <span class="chip chip-warn">Overlaps preserved</span>
-                </span>
-                <span class="mono small muted" id="align-count-b">0 words</span>
+              <div class="pacing-bar" id="episode-pacing-bar" aria-hidden="true"></div>
+              <div class="stats-3">
+                <div class="stat-box"><strong class="mono" id="stat-duration">0:00</strong><span>Est. length</span></div>
+                <div class="stat-box"><strong class="mono" id="stat-scenes">0</strong><span>Chapters</span></div>
+                <div class="stat-box"><strong class="mono" id="stat-avg">0s</strong><span>Avg window</span></div>
               </div>
-              <div id="words-lane-b" class="word-chips"></div>
             </div>
-            <div class="broadcast-stage broadcast-stage-sfx">
-              <div class="row-between wrap-gap">
-                <span class="row-gap-sm">
-                  <span class="host-dot is-sfx" aria-hidden="true"></span>
-                  <strong class="stage-sfx">Track 3 · Isolated Scene SFX Stem (<span class="mono">sfx.wav</span>)</strong>
-                </span>
-                <span class="mono small stage-muted">Anchored to (scene_id, word_id, offset_ms)</span>
+            <div class="card-section scroll-y flex-1">
+              <div class="row-between">
+                <span class="eyebrow">Chapter Sequence</span>
+                <button type="button" class="btn btn-xs" id="btn-add-scene">+ Chapter</button>
               </div>
-              <audio id="audio-scene-sfx" controls class="audio-bar audio-bar-dark"></audio>
+              <div id="scene-list" class="stack-sm"></div>
             </div>
-          </div>
-        </section>
+          </aside>
 
-        <!-- Right: Track 3 SFX Planner (Cue Editor + AI Propose / Copy & Parse) -->
-        <aside class="card side-wide">
-          <div class="card-head">
-            <strong class="section-title">Track 3 SFX Cues</strong>
-            <button type="button" class="btn btn-xs" id="btn-add-sfx-cue">+ Pin to word</button>
-          </div>
-          <div class="card-body stack-sm scroll-y">
-            <div class="tabs-bar" role="tablist" aria-label="SFX planner mode">
-              <button type="button" role="tab" id="tab-sfx-cues" aria-selected="true">Cue Editor</button>
-              <button type="button" role="tab" id="tab-sfx-llm" aria-selected="false">AI Propose / Copy</button>
-            </div>
-
-            <div id="panel-sfx-cues" class="stack-sm">
-              <div id="sfx-cue-list" class="stack-xs"></div>
-              <div id="sfx-cue-editor" class="cue-editor-box stack-sm" hidden>
-                <div class="row-between">
-                  <strong class="mono sfx-text" id="cue-edit-id">sfx_01</strong>
-                  <span class="chip-outline mono" id="cue-edit-anchor">w_0</span>
+          <!-- Center: Dual-Layer Chapter Script & Direction Editor -->
+          <section class="card main-col" aria-label="Dual-layer chapter editor">
+            <div class="card-head">
+              <label class="title-inline">
+                <span class="eyebrow">Episode</span>
+                <input type="text" id="episode-title" maxlength="160" placeholder="Episode title">
+              </label>
+              <div class="row-gap wrap-gap">
+                <div class="seg" role="group" aria-label="Script editor layout" id="script-layout-seg">
+                  <button type="button" data-layout="split" aria-pressed="true">Split</button>
+                  <button type="button" data-layout="beats" aria-pressed="false">Beats</button>
+                  <button type="button" data-layout="briefs" aria-pressed="false">Briefs</button>
                 </div>
-                <label class="field"><span class="label">Stable Audio SFX prompt</span><textarea id="cue-edit-prompt" rows="2"></textarea></label>
+                <label class="inline-field">
+                  <span class="small muted">Lang</span>
+                  <select id="project-language" aria-label="Project language"></select>
+                </label>
+                <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">JSON</button>
+                <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save Changes</button>
+              </div>
+            </div>
+
+            <div id="scene-editor-empty" class="empty-state" hidden>
+              <h2>No chapters yet</h2>
+              <p class="muted">Enter a topic or draft on the right to plan full conversational podcast chapters with rich host personas and scene backgrounds, or use <strong>Copy &amp; Parse</strong> with any chat model.</p>
+              <div class="row-gap wrap-gap">
+                <button type="button" class="btn btn-primary" id="btn-empty-example">Load English Example</button>
+                <button type="button" class="btn" id="btn-empty-example-zh">加载中文示例</button>
+                <button type="button" class="btn" id="btn-empty-add">Create Blank Chapter</button>
+              </div>
+            </div>
+
+            <div id="scene-editor-body" class="card-body scroll-y">
+              <div class="guard-bar">
+                <div class="row-gap flex-1-min">
+                  <span class="mono chip" id="edit-scene-id">sc_01</span>
+                  <input type="text" id="edit-scene-title" class="scene-title-input" placeholder="Chapter title">
+                </div>
+                <div class="row-gap wrap-gap">
+                  <label class="inline-field">
+                    <span class="small muted">Lang</span>
+                    <select id="edit-scene-language" aria-label="Chapter language override"></select>
+                  </label>
+                  <label class="inline-field">
+                    <span class="small muted">Window (s)</span>
+                    <input type="number" id="edit-scene-duration" min="20" max="300" step="5" value="60" style="width:74px">
+                  </label>
+                  <div class="seg" role="group" aria-label="First speaker lock" id="first-speaker-seg">
+                    <button type="button" data-first="host_a" aria-pressed="true">Host A opens</button>
+                    <button type="button" data-first="host_b" aria-pressed="false">Host B opens</button>
+                  </div>
+                  <button type="button" class="btn btn-xs danger-btn" id="btn-delete-scene">Remove</button>
+                </div>
+              </div>
+
+              <div class="dual-grid" id="script-dual-grid">
+                <!-- Layer 1: Talking Points Outline -->
+                <div class="layer-box" id="layer-talking-points">
+                  <div class="row-between">
+                    <div>
+                      <span class="eyebrow">Layer 1 · Talking Points</span>
+                      <div class="small muted">Beat outline guiding natural improvisation</div>
+                    </div>
+                    <button type="button" class="btn btn-xs" id="btn-add-turn">+ Add beat</button>
+                  </div>
+                  <div id="display-turns" class="stack-sm"></div>
+                </div>
+
+                <!-- Layer 2: Host Direction Briefs -->
+                <div class="layer-box" id="layer-direction-briefs">
+                  <div class="row-between">
+                    <div>
+                      <span class="eyebrow">Layer 2 · Haru Direction Briefs</span>
+                      <div class="small muted">Shared facts &amp; stance fed into 7.5 Hz sessions</div>
+                    </div>
+                    <span class="chip-outline mono">[Situation]</span>
+                  </div>
+                  <label class="field cue-card cue-a">
+                    <span class="row-between">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-a" aria-hidden="true"></span>
+                        <strong class="host-a-text">Host A · <span id="cue-label-a">Alex</span></strong>
+                      </span>
+                      <span class="role-badge is-a" id="cue-role-a">Opens chapter</span>
+                    </span>
+                    <textarea id="edit-situation-a" rows="6" placeholder="Shared scene background facts, Host A's viewpoint, questions, and angles to explore during this time window..."></textarea>
+                  </label>
+                  <label class="field cue-card cue-b">
+                    <span class="row-between">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-b" aria-hidden="true"></span>
+                        <strong class="host-b-text">Host B · <span id="cue-label-b">Maya</span></strong>
+                      </span>
+                      <span class="role-badge is-b" id="cue-role-b">Listens &amp; responds</span>
+                    </span>
+                    <textarea id="edit-situation-b" rows="6" placeholder="Shared scene background facts, Host B's reactive stance, stories, and banter with Host A..."></textarea>
+                  </label>
+                </div>
+              </div>
+
+              <pre id="project-json-preview" class="code-box mono" hidden></pre>
+            </div>
+          </section>
+
+          <!-- Collapsible Right Rail: AI Episode Planner -->
+          <aside class="card planner-col" id="script-planner-rail" aria-label="AI Episode Planner">
+            <div class="card-head">
+              <span class="row-gap-sm">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="accent-icon" aria-hidden="true">
+                  <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path>
+                </svg>
+                <strong class="section-title">AI Episode Planner</strong>
+              </span>
+              <button type="button" class="btn btn-xs btn-icon" id="btn-close-planner" aria-label="Collapse AI planner" title="Collapse AI planner">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 6L6 18M6 6l12 12"></path>
+                </svg>
+              </button>
+            </div>
+
+            <div class="card-section">
+              <div class="seg seg-fill" role="group" aria-label="Planner input mode" id="input-mode-seg">
+                <button type="button" data-mode="topic" aria-pressed="true">Topic Brief</button>
+                <button type="button" data-mode="draft" aria-pressed="false">Draft Script</button>
+              </div>
+              <label class="field">
+                <span class="label" id="source-input-label">Episode topic &amp; background notes</span>
+                <textarea id="topic-or-draft" rows="5" placeholder="Describe the podcast topic, key arguments, or paste a full draft manuscript to structure into conversational chapters..."></textarea>
+              </label>
+              <div class="grid-2">
+                <label class="field">
+                  <span class="label">Chapters</span>
+                  <input type="number" id="plan-scene-count" min="1" max="30" value="4">
+                </label>
+                <label class="field">
+                  <span class="label">Window / chapter</span>
+                  <select id="plan-target-sec">
+                    <option value="30">30 s · brief</option>
+                    <option value="45">45 s · compact</option>
+                    <option value="60" selected>60 s · standard</option>
+                    <option value="90">90 s · deep banter</option>
+                    <option value="120">120 s · long form</option>
+                    <option value="180">180 s · extended</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <!-- Built-in LLM vs Copy & Parse Tabs -->
+            <div class="card-section scroll-y flex-1">
+              <div class="tabs-bar" role="tablist" aria-label="Script writer mode">
+                <button type="button" role="tab" id="tab-writer-built" aria-selected="true">Built-in LLM</button>
+                <button type="button" role="tab" id="tab-writer-paste" aria-selected="false">Copy prompt &amp; Parse</button>
+              </div>
+
+              <div id="panel-writer-built" class="stack-sm">
+                <label class="field">
+                  <span class="label">Provider</span>
+                  <select id="writer-backend">
+                    <option value="Gemini">Gemini</option>
+                    <option value="OpenAI-compatible">OpenAI-compatible</option>
+                  </select>
+                </label>
+                <label class="field" id="writer-gemini-wrap">
+                  <span class="label">Gemini model</span>
+                  <select id="writer-gemini-model"></select>
+                </label>
+                <label class="field" id="writer-openai-wrap" hidden>
+                  <span class="label">OpenAI-compatible model</span>
+                  <input type="text" id="writer-openai-model" placeholder="gpt-4.1">
+                </label>
+                <details class="more">
+                  <summary>Session API key / base URL</summary>
+                  <div class="stack-sm more-body">
+                    <label class="field"><span class="label">API key (optional override)</span><input type="password" id="writer-api-key" autocomplete="off"></label>
+                    <label class="field"><span class="label">OpenAI base URL</span><input type="url" id="writer-base-url" placeholder="https://api.openai.com/v1"></label>
+                  </div>
+                </details>
+                <button type="button" class="btn btn-primary btn-block" id="btn-generate-script">Generate Chapter Plan</button>
+              </div>
+
+              <div id="panel-writer-paste" class="stack-sm" hidden>
+                <p class="small muted">Copy the full dual-layer planner prompt (including Soundstage-style voice design briefs for Host A &amp; Host B) into any external chat model, then paste its JSON reply below.</p>
+                <button type="button" class="btn btn-block" id="btn-copy-script-prompt">Copy Full Planner Prompt</button>
+                <label class="field">
+                  <span class="label">Pasted JSON reply</span>
+                  <textarea id="script-paste-reply" rows="6" placeholder='{"title": "...", "speakers": {"host_a": {"name": "...", "voice_description": "A male voice: ...", "preview_text": "..."}, "host_b": {...}}, "scenes": [{"scene_id": "sc_01", "first_speaker": "host_a", "display_script": [...], "haru_cues": {...}}]}'></textarea>
+                </label>
+                <button type="button" class="btn btn-primary btn-block" id="btn-parse-script-reply">Parse &amp; Apply Chapters</button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </main>
+
+      <!-- ================= STEP 2: CAST & VOICES ================= -->
+      <main class="screen" id="screen-speakers" hidden>
+        <div class="stack-md">
+          <div id="workshop-banner-speakers" class="info-banner" role="status" hidden></div>
+          <div id="speakers-lang-warning" class="warn-banner" role="status" hidden></div>
+          <!-- Dual Host Acoustic Stage Cards -->
+          <div class="grid-2-wide" id="host-slots"></div>
+
+          <div class="cols-2-wide">
+            <!-- Left: 3 Unified Voice Input Paths -->
+            <section class="card main-col">
+              <div class="card-head">
+                <strong class="section-title" id="bind-slot-heading">Bind Voice for Host A</strong>
+                <div class="seg" role="group" aria-label="Voice input path" id="speaker-path-seg">
+                  <button type="button" data-path="preset" aria-pressed="true">Shared Presets</button>
+                  <button type="button" data-path="upload" aria-pressed="false">Upload Clip</button>
+                  <button type="button" data-path="design" aria-pressed="false">Voice Design</button>
+                </div>
+              </div>
+
+              <div class="card-body scroll-y">
+                <!-- Path 1: Shared Preset Registry -->
+                <div id="path-preset" class="stack-sm">
+                  <div class="row-between wrap-gap">
+                    <div class="row-gap wrap-gap" id="preset-group-filters"></div>
+                    <span class="small muted">Shared across Drama 3 · Soundstage · Podcast</span>
+                  </div>
+                  <div id="preset-grid" class="preset-grid"></div>
+                </div>
+
+                <!-- Path 2: Upload Reference -->
+                <div id="path-upload" class="stack-sm" hidden>
+                  <div class="upload-callout">
+                    <strong>Clean single-speaker reference clip (3 s – 3 min)</strong>
+                    <span class="small muted">Auto-strips leading/trailing silence, validates single-speaker clarity, and resamples to <strong>24 kHz mono WAV</strong> for Haru&apos;s causal acoustic tokenizer.</span>
+                  </div>
+                  <div class="grid-2">
+                    <label class="field"><span class="label">Speaker name</span><input type="text" id="upload-spk-name" placeholder="e.g. Alex"></label>
+                    <label class="field"><span class="label">Preset group</span><input type="text" id="upload-spk-group" value="Podcast"></label>
+                  </div>
+                  <label class="field"><span class="label">Audio clip (WAV, MP3, M4A, FLAC, OGG)</span><input type="file" id="upload-spk-file" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm"></label>
+                  <label class="field"><span class="label">Voice style note (optional)</span><input type="text" id="upload-spk-desc" placeholder="Warm studio host, close-mic clarity"></label>
+                  <label class="field"><span class="label">Transcript (optional — auto-labeled if blank)</span><input type="text" id="upload-spk-transcript" placeholder="Exact spoken transcript for Drama 3 / Soundstage reuse"></label>
+                  <div class="row-between wrap-gap">
+                    <span id="upload-prep-summary" class="mono small muted"></span>
+                    <button type="button" class="btn btn-primary" id="btn-upload-speaker">Trim, Resample 24 kHz &amp; Bind</button>
+                  </div>
+                </div>
+
+                <!-- Path 3: Voice Design -->
+                <div id="path-design" class="stack-sm" hidden>
+                  <p class="small muted">Pre-filled from the example or AI episode planner. Synthesize a new voice via the repo&apos;s Voice Design engine, cache the 24 kHz mono WAV into Shared Presets, and auto-unload VRAM.</p>
+                  <div class="grid-2">
+                    <label class="field"><span class="label">Speaker name</span><input type="text" id="design-spk-name" placeholder="e.g. Maya"></label>
+                    <label class="field"><span class="label">Voice Design engine</span><select id="design-spk-engine"></select></label>
+                  </div>
+                  <label class="field"><span class="label">Language</span><select id="design-spk-lang"></select></label>
+                  <label class="field"><span class="label">Voice description (English; start with &ldquo;A male voice:&rdquo; / &ldquo;A female voice:&rdquo;)</span><textarea id="design-spk-desc" rows="3" placeholder="A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm. Clean dry studio speech, no music or noise."></textarea></label>
+                  <label class="field"><span class="label">Anchor preview speech (2–4 calm sentences, 10–20 s for Haru anchor)</span><textarea id="design-spk-text" rows="3" placeholder="Welcome back to the studio. Today we are unpacking how full-duplex audio models keep latency razor sharp on a single workstation."></textarea></label>
+                  <div class="row-between wrap-gap">
+                    <span class="small muted">Worker unloads VRAM automatically after caching WAV.</span>
+                    <div class="row-gap wrap-gap">
+                      <button type="button" class="btn" id="btn-save-design-brief">Save Brief</button>
+                      <button type="button" class="btn" id="btn-design-both">Synthesize Both Missing</button>
+                      <button type="button" class="btn btn-primary" id="btn-design-speaker">Synthesize, Save &amp; Bind</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- Right: Host Persona & Continuity Card -->
+            <aside class="card side-wide">
+              <div class="card-head">
+                <strong class="section-title" id="card-heading">Persona Card · Host A</strong>
+                <button type="button" class="btn btn-small btn-primary" id="btn-save-host-card">Save Card</button>
+              </div>
+              <div class="card-body stack-sm">
                 <div class="grid-2">
-                  <label class="field"><span class="label">Offset (ms)</span><input type="number" id="cue-edit-offset" step="50"></label>
-                  <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.4" max="6"></label>
+                  <label class="field"><span class="label">Display name</span><input type="text" id="card-name"></label>
+                  <label class="field"><span class="label">Stereo pan (−1 L .. +1 R)</span><input type="number" id="card-pan" step="0.05" min="-1" max="1"></label>
+                </div>
+                <label class="field"><span class="label">Gender / Vocal register</span><input type="text" id="card-gender"></label>
+                <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6"></textarea></label>
+                <label class="field"><span class="label">Natural backchannels (comma-separated)</span><input type="text" id="card-backchannels"></label>
+                <div class="info-callout small">
+                  <strong>20 s Continuity Anchor:</strong> The first 20 s of each bound preset stays locked as the acoustic prefix across every chapter, joined with a 3.5 s tail of Chapter k−1.
+                </div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </main>
+
+      <!-- ================= STEP 3: DUAL-STEM HARU RENDER ================= -->
+      <main class="screen" id="screen-render" hidden>
+        <div class="stack-md">
+          <div id="workshop-banner-render" class="info-banner" role="status" hidden></div>
+          <div id="render-lang-warning" class="warn-banner" role="status" hidden></div>
+          <section class="card card-pad">
+            <div class="row-between wrap-gap">
+              <div>
+                <div class="row-gap wrap-gap">
+                  <h2 class="section-title">Ripple-Safe Master Sequence</h2>
+                  <span class="chip-outline mono">7.5 Hz · 3,200 smp/frame</span>
+                </div>
+                <p class="small muted">Cross-wires two full-duplex sessions per chapter with 5 mutual PAD frames + 30 ms cosine fades so single-chapter retakes ripple cleanly.</p>
+              </div>
+              <div class="row-gap wrap-gap">
+                <select id="render-model-select" class="btn btn-small" aria-label="Haru model"></select>
+                <select id="render-parallel-select" class="btn btn-small" aria-label="Parallel vLLM-Omni chapters">
+                  <option value="1">1× Sequential (3.5s tail chain)</option>
+                  <option value="2">2× Parallel (4 vLLM sessions)</option>
+                  <option value="3">3× Parallel (6 vLLM sessions)</option>
+                  <option value="4">4× Parallel (8 vLLM sessions)</option>
+                </select>
+                <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Align</button>
+                <button type="button" class="btn btn-small" id="btn-render-pending">Render Pending</button>
+                <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Chapters</button>
+              </div>
+            </div>
+            <div id="render-scene-strip" class="scene-strip"></div>
+          </section>
+
+          <div class="cols-2-wide">
+            <section class="card main-col">
+              <div class="card-head">
+                <strong class="section-title" id="render-inspector-title">Select a chapter</strong>
+                <span class="mono small muted" id="render-inspector-meta"></span>
+              </div>
+              <div class="card-body stack-md">
+                <div class="chain-strip mono small row-between wrap-gap">
+                  <span id="render-chain-strip">20 s Preset Anchor + 3.5 s Prev Tail → Scene Stem → 5 Mutual PAD + 30 ms fade</span>
+                  <span class="ok-text">Zero Acoustic Bleed</span>
+                </div>
+
+                <!-- Dark Broadcast Dual-Stem Stage -->
+                <div class="broadcast-stage">
+                  <div class="stage-stem-lane" id="render-lane-a">
+                    <div class="row-between wrap-gap">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-a" aria-hidden="true"></span>
+                        <strong class="stage-host-a">Track 1 · Host A Isolated Stem</strong>
+                        <span class="mono small stage-muted">host_a.wav · 24 kHz mono</span>
+                      </span>
+                      <span class="mono small stage-muted" id="stem-a-status">Not rendered</span>
+                    </div>
+                    <audio id="audio-scene-a" controls class="audio-bar audio-bar-dark"></audio>
+                  </div>
+
+                  <div class="stage-stem-lane" id="render-lane-b">
+                    <div class="row-between wrap-gap">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-b" aria-hidden="true"></span>
+                        <strong class="stage-host-b">Track 2 · Host B Isolated Stem</strong>
+                        <span class="mono small stage-muted">host_b.wav · 24 kHz mono</span>
+                      </span>
+                      <span class="mono small stage-muted" id="stem-b-status">Not rendered</span>
+                    </div>
+                    <audio id="audio-scene-b" controls class="audio-bar audio-bar-dark"></audio>
+                  </div>
+
+                  <div class="stage-transport">
+                    <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                      <span>Play Both Stems Together</span>
+                    </button>
+                    <span class="small stage-muted">Sample-locked isolated stems — zero acoustic cross-talk between hosts.</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <aside class="card side-wide">
+              <div class="card-head">
+                <strong class="section-title">Selective Chapter Retake</strong>
+                <span class="chip-outline mono">~3–5 s NVFP4</span>
+              </div>
+              <div class="card-body stack-sm">
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="label">Window (s, 20–300)</span>
+                    <input type="number" id="retry-duration-s" min="20" max="300" step="5" value="60">
+                  </label>
+                  <label class="field">
+                    <span class="label">Chapter Language</span>
+                    <select id="retry-scene-language" aria-label="Retry chapter language"></select>
+                  </label>
                 </div>
                 <label class="field">
-                  <span class="row-between"><span class="label">Gain rel. dialogue LUFS (−14 to −8 dB)</span><strong class="mono" id="cue-edit-gain-val">−10.0 dB</strong></span>
-                  <input type="range" id="cue-edit-gain" min="-14" max="-8" step="0.5" value="-10">
+                  <span class="row-between"><span class="label">Guidance scale (1.50 – 1.90)</span><strong class="mono" id="retry-cfg-val">1.70</strong></span>
+                  <input type="range" id="retry-cfg" min="1.5" max="1.9" step="0.05" value="1.7">
+                </label>
+                <label class="field">
+                  <span class="label">One-line director tweak (optional on retry)</span>
+                  <textarea id="retry-tweak" rows="3" placeholder="e.g. Dig deeper into the real-world benchmark numbers and keep the banter lively"></textarea>
+                </label>
+                <label class="inline-field small">
+                  <input type="checkbox" id="retry-needs-retake">
+                  <span>Flag chapter for next Studio GPU pass</span>
                 </label>
                 <div class="row-gap wrap-gap">
-                  <button type="button" class="btn btn-xs mono" id="btn-nudge-minus">−50 ms</button>
-                  <button type="button" class="btn btn-xs mono" id="btn-nudge-plus">+50 ms</button>
-                  <button type="button" class="btn btn-xs btn-primary" id="btn-save-cue">Save &amp; Composite</button>
-                  <button type="button" class="btn btn-xs danger-btn" id="btn-delete-cue">Delete</button>
+                  <button type="button" class="btn" id="btn-save-retake">Save Retake Notes</button>
+                  <button type="button" class="btn btn-primary flex-1-min" id="btn-render-one">Regenerate Selected Chapter</button>
+                </div>
+                <div class="info-callout small">
+                  <strong>Ripple-Safe Offsets:</strong> Regenerating Chapter <em>k</em> automatically ripple-shifts downstream offsets in <span class="mono">podcast_project.json</span> without re-rendering Chapter <em>k+1</em>.
                 </div>
               </div>
-            </div>
+            </aside>
+          </div>
+        </div>
+      </main>
 
-            <div id="panel-sfx-llm" class="stack-sm" hidden>
-              <p class="small muted">Propose sparse, word-anchored SFX cues with the built-in LLM, or copy the prompt into any chat model and paste back its JSON.</p>
-              <div class="row-gap">
-                <button type="button" class="btn btn-small btn-primary" id="btn-propose-sfx">Propose with LLM</button>
-                <button type="button" class="btn btn-small" id="btn-copy-sfx-prompt">Copy SFX Prompt</button>
-              </div>
-              <label class="field">
-                <span class="label">Pasted SFX JSON reply</span>
-                <textarea id="sfx-paste-reply" rows="5" placeholder='{"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "anchor_word_id": "w_0", "offset_ms": -250, "prompt": "...", "duration_s": 2.0, "gain_db": -10.0}]}'></textarea>
+      <!-- ================= STEP 4: ISOLATED ALIGNMENT & TRACK 3 SFX ================= -->
+      <main class="screen" id="screen-align" hidden>
+        <div class="stack-md">
+          <div id="workshop-banner-align" class="info-banner" role="status" hidden></div>
+          <section class="card card-pad row-between wrap-gap">
+            <div class="row-gap wrap-gap">
+              <label class="inline-field">
+                <span class="small muted">Stem Aligner</span>
+                <select id="asr-engine"></select>
               </label>
-              <button type="button" class="btn btn-primary btn-block" id="btn-parse-sfx-reply">Parse &amp; Apply SFX Cues</button>
+              <span class="chip chip-ok">Pre-mix isolated pass: host_a.wav + host_b.wav</span>
             </div>
-          </div>
-        </aside>
-      </div>
-    </div>
-  </main>
-
-  <!-- ================= STEP 5: 3-BUS CONSOLE & EXPORT BUNDLE ================= -->
-  <main class="screen" id="screen-mix" hidden>
-    <div class="stack-md">
-      <!-- Locked 3-Bus WebAudio Mastering Console -->
-      <section class="card card-pad stack-sm">
-        <div class="row-between wrap-gap">
-          <div class="row-gap">
-            <button type="button" class="btn-play" id="btn-mix-play" aria-label="Play or pause 3-bus mix">▶</button>
-            <div>
-              <h2 class="section-title">Synchronized 3-Bus WebAudio Console</h2>
-              <div class="mono small muted"><strong id="mix-clock" class="clock-strong">0:00.00</strong> / <span id="mix-total">0:00.00</span> · CPU 0 GB VRAM</div>
+            <div class="row-gap wrap-gap">
+              <button type="button" class="btn btn-small" id="btn-align-missing">Align Missing</button>
+              <button type="button" class="btn btn-small" id="btn-align-all">Align All Stems (Evicts Haru)</button>
+              <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite Track 3 (CPU)</button>
+              <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
+              <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
             </div>
-          </div>
-          <div class="row-gap wrap-gap">
-            <div class="seg" role="group" aria-label="Export sample rate" id="export-rate-seg">
-              <button type="button" data-rate="32000" aria-pressed="true">32 kHz WAV</button>
-              <button type="button" data-rate="48000" aria-pressed="false">48 kHz WAV</button>
-            </div>
-            <button type="button" class="btn btn-primary" id="btn-build-mix">Build 3-Bus Stems &amp; Master</button>
-          </div>
-        </div>
+          </section>
 
-        <div class="master-scrub-stage">
-          <input type="range" id="mix-scrub" min="0" max="1000" value="0" aria-label="Episode playback position" class="scrub-range">
-          <div id="mix-chapter-markers" class="mix-chapter-markers mono"></div>
-        </div>
-
-        <div class="bus-grid">
-          <!-- Bus 1 -->
-          <div class="bus-row bus-a" id="bus-row-a">
-            <div class="bus-head">
-              <span class="row-gap-sm">
-                <span class="host-dot is-a" aria-hidden="true"></span>
-                <strong class="host-a-text">Track 1 · Host A (<span id="bus-name-a">Alex</span>)</strong>
-              </span>
-              <div class="row-gap-sm">
-                <button type="button" class="btn btn-xs mono" data-bus="a" data-ctl="mute" aria-pressed="false">M</button>
-                <button type="button" class="btn btn-xs mono" data-bus="a" data-ctl="solo" aria-pressed="false">S</button>
+          <div class="cols-2-wide">
+            <!-- Left: Dual-Stem Word Timeline & Anchor Picker -->
+            <section class="card main-col">
+              <div class="card-head">
+                <div class="row-gap wrap-gap" id="align-scene-tabs"></div>
+                <span class="small muted">Click any word chip to pin an SFX anchor</span>
               </div>
-            </div>
-            <div class="bus-sliders">
-              <label class="small muted">Vol <input type="range" id="bus-vol-a" min="0" max="2" step="0.001" value="0.95"></label>
-              <label class="small muted">Pan <input type="range" id="bus-pan-a" min="-1" max="1" step="0.05" value="-0.2"></label>
-              <span class="mono small" id="bus-pan-label-a">L20%</span>
-            </div>
-          </div>
-          <!-- Bus 2 -->
-          <div class="bus-row bus-b" id="bus-row-b">
-            <div class="bus-head">
-              <span class="row-gap-sm">
-                <span class="host-dot is-b" aria-hidden="true"></span>
-                <strong class="host-b-text">Track 2 · Host B (<span id="bus-name-b">Maya</span>)</strong>
-              </span>
-              <div class="row-gap-sm">
-                <button type="button" class="btn btn-xs mono" data-bus="b" data-ctl="mute" aria-pressed="false">M</button>
-                <button type="button" class="btn btn-xs mono" data-bus="b" data-ctl="solo" aria-pressed="false">S</button>
+              <div class="card-body stack-md scroll-y">
+                <div class="lane-card lane-a">
+                  <div class="row-between">
+                    <span class="row-gap-sm">
+                      <span class="host-dot is-a" aria-hidden="true"></span>
+                      <strong class="host-a-text">Stem 1 · host_a.wav aligned words</strong>
+                    </span>
+                    <span class="mono small muted" id="align-count-a">0 words</span>
+                  </div>
+                  <div id="words-lane-a" class="word-chips"></div>
+                </div>
+                <div class="lane-card lane-b">
+                  <div class="row-between wrap-gap">
+                    <span class="row-gap-sm">
+                      <span class="host-dot is-b" aria-hidden="true"></span>
+                      <strong class="host-b-text">Stem 2 · host_b.wav aligned words</strong>
+                      <span class="chip chip-warn">Overlaps preserved</span>
+                    </span>
+                    <span class="mono small muted" id="align-count-b">0 words</span>
+                  </div>
+                  <div id="words-lane-b" class="word-chips"></div>
+                </div>
+                <div class="broadcast-stage broadcast-stage-sfx">
+                  <div class="row-between wrap-gap">
+                    <span class="row-gap-sm">
+                      <span class="host-dot is-sfx" aria-hidden="true"></span>
+                      <strong class="stage-sfx">Track 3 · Isolated Scene SFX Stem (<span class="mono">sfx.wav</span>)</strong>
+                    </span>
+                    <span class="mono small stage-muted">Anchored to (scene_id, word_id, offset_ms)</span>
+                  </div>
+                  <audio id="audio-scene-sfx" controls class="audio-bar audio-bar-dark"></audio>
+                </div>
               </div>
-            </div>
-            <div class="bus-sliders">
-              <label class="small muted">Vol <input type="range" id="bus-vol-b" min="0" max="2" step="0.001" value="0.95"></label>
-              <label class="small muted">Pan <input type="range" id="bus-pan-b" min="-1" max="1" step="0.05" value="0.2"></label>
-              <span class="mono small" id="bus-pan-label-b">R20%</span>
-            </div>
-          </div>
-          <!-- Bus 3 -->
-          <div class="bus-row bus-sfx" id="bus-row-sfx">
-            <div class="bus-head">
-              <span class="row-gap-sm">
-                <span class="host-dot is-sfx" aria-hidden="true"></span>
-                <strong class="sfx-text">Track 3 · SFX Bus</strong>
-              </span>
-              <div class="row-gap-sm">
-                <button type="button" class="btn btn-xs mono" data-bus="sfx" data-ctl="mute" aria-pressed="false">M</button>
-                <button type="button" class="btn btn-xs mono" data-bus="sfx" data-ctl="solo" aria-pressed="false">S</button>
+            </section>
+
+            <!-- Right: Track 3 SFX Planner (Cue Editor + AI Propose / Copy & Parse) -->
+            <aside class="card side-wide">
+              <div class="card-head">
+                <strong class="section-title">Track 3 SFX Cues</strong>
+                <button type="button" class="btn btn-xs" id="btn-add-sfx-cue">+ Pin to word</button>
               </div>
-            </div>
-            <div class="bus-sliders">
-              <label class="small muted">Vol <input type="range" id="bus-vol-sfx" min="0" max="2" step="0.001" value="1.0"></label>
-              <label class="small muted">Pan <input type="range" id="bus-pan-sfx" min="-1" max="1" step="0.05" value="0"></label>
-              <span class="mono small" id="bus-pan-label-sfx">Center</span>
-            </div>
+              <div class="card-body stack-sm scroll-y">
+                <div class="tabs-bar" role="tablist" aria-label="SFX planner mode">
+                  <button type="button" role="tab" id="tab-sfx-cues" aria-selected="true">Cue Editor</button>
+                  <button type="button" role="tab" id="tab-sfx-llm" aria-selected="false">AI Propose / Copy</button>
+                </div>
+
+                <div id="panel-sfx-cues" class="stack-sm">
+                  <div id="sfx-cue-list" class="stack-xs"></div>
+                  <div id="sfx-cue-editor" class="cue-editor-box stack-sm" hidden>
+                    <div class="row-between">
+                      <strong class="mono sfx-text" id="cue-edit-id">sfx_01</strong>
+                      <span class="chip-outline mono" id="cue-edit-anchor">w_0</span>
+                    </div>
+                    <label class="field"><span class="label">Stable Audio SFX prompt</span><textarea id="cue-edit-prompt" rows="2"></textarea></label>
+                    <div class="grid-2">
+                      <label class="field"><span class="label">Offset (ms)</span><input type="number" id="cue-edit-offset" step="50"></label>
+                      <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.4" max="6"></label>
+                    </div>
+                    <label class="field">
+                      <span class="row-between"><span class="label">Gain rel. dialogue LUFS (−14 to −8 dB)</span><strong class="mono" id="cue-edit-gain-val">−10.0 dB</strong></span>
+                      <input type="range" id="cue-edit-gain" min="-14" max="-8" step="0.5" value="-10">
+                    </label>
+                    <div class="row-gap wrap-gap">
+                      <button type="button" class="btn btn-xs mono" id="btn-nudge-minus">−50 ms</button>
+                      <button type="button" class="btn btn-xs mono" id="btn-nudge-plus">+50 ms</button>
+                      <button type="button" class="btn btn-xs btn-primary" id="btn-save-cue">Save &amp; Composite</button>
+                      <button type="button" class="btn btn-xs danger-btn" id="btn-delete-cue">Delete</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div id="panel-sfx-llm" class="stack-sm" hidden>
+                  <p class="small muted">Propose sparse, word-anchored SFX cues with the built-in LLM, or copy the prompt into any chat model and paste back its JSON.</p>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-small btn-primary" id="btn-propose-sfx">Propose with LLM</button>
+                    <button type="button" class="btn btn-small" id="btn-copy-sfx-prompt">Copy SFX Prompt</button>
+                  </div>
+                  <label class="field">
+                    <span class="label">Pasted SFX JSON reply</span>
+                    <textarea id="sfx-paste-reply" rows="5" placeholder='{"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "anchor_word_id": "w_0", "offset_ms": -250, "prompt": "...", "duration_s": 2.0, "gain_db": -10.0}]}'></textarea>
+                  </label>
+                  <button type="button" class="btn btn-primary btn-block" id="btn-parse-sfx-reply">Parse &amp; Apply SFX Cues</button>
+                </div>
+              </div>
+            </aside>
           </div>
         </div>
-      </section>
+      </main>
 
-      <div class="cols-2-wide">
-        <!-- Left: Live Karaoke & Overlap-Aware ASS Preview -->
-        <section class="card main-col">
-          <div class="card-head">
-            <strong class="section-title">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
-            <div class="seg" role="group" aria-label="Subtitle view" id="sub-view-seg">
-              <button type="button" data-sub="live" aria-pressed="true">Live Karaoke</button>
-              <button type="button" data-sub="ass" aria-pressed="false">.ass (\kf)</button>
-              <button type="button" data-sub="json" aria-pressed="false">words.json</button>
-            </div>
-          </div>
-          <div class="card-body stack-sm scroll-y">
-            <div class="karaoke-stage" id="karaoke-stage">
-              <div class="karaoke-line karaoke-a"><span class="karaoke-spk" id="k-spk-a">Alex</span><span id="k-text-a" class="karaoke-words">Press Play after building the 3-bus mix to watch synchronized word highlighting.</span></div>
-              <div class="karaoke-line karaoke-b"><span class="karaoke-spk" id="k-spk-b">Maya</span><span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span></div>
-            </div>
-            <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
-            <div id="live-transcript-box" class="word-chips live-transcript-scroll"></div>
-            <pre id="sub-code-box" class="code-box mono" hidden></pre>
-          </div>
-        </section>
-
-        <!-- Right: Production Export Bundle -->
-        <aside class="card side-wide">
-          <div class="card-head">
-            <strong class="section-title">Production Export Bundle</strong>
-            <span class="chip mono" id="export-rate-badge">32 kHz WAV</span>
-          </div>
-          <div class="card-body stack-sm">
-            <div class="export-group">
-              <strong>Full-Episode Stems + Stereo Master</strong>
-              <div class="export-links" id="export-audio-links"></div>
-            </div>
-            <div class="export-group">
-              <strong>Word-Level Subtitles</strong>
-              <div class="export-links" id="export-sub-links"></div>
-            </div>
-            <div class="export-group">
-              <strong>Per-Chapter Isolated Stems</strong>
-              <p class="small muted">Included in the zip bundle under <span class="mono">scenes/scene_XX/</span> for external DAW editing or chapter-level remixing.</p>
-            </div>
-            <a id="btn-download-bundle" class="btn btn-primary btn-block" href="#" download>Download Production Bundle (.zip)</a>
-          </div>
-        </aside>
-      </div>
-    </div>
-  </main>
-
-  <!-- ================= LIVE STUDIO: REAL-TIME CONVERSATION SIMULATOR ================= -->
-  <main class="screen" id="screen-live" hidden>
-    <div class="stack-md">
-      <div id="workshop-banner-live" class="info-banner" role="status" hidden></div>
-      <div id="live-lang-warning" class="warn-banner" role="status" hidden></div>
-
-      <!-- Broadcast On-Air Control Strip -->
-      <section class="card card-pad live-transport-bar" aria-label="Broadcast transport bar">
-        <div class="row-between wrap-gap">
-          <div class="row-gap wrap-gap">
-            <span class="chip mono" id="live-badge">Standby</span>
-            <strong class="mono live-clock-readout" id="live-clock">0:00.00</strong>
-            <span class="divider" aria-hidden="true"></span>
-            <select id="live-scenario-select" class="select-compact" aria-label="Live scenario preset">
-              <option value="project">Current Project Topic &amp; Personas</option>
-            </select>
-            <button type="button" class="btn btn-small" id="btn-live-scn-save" title="Save edits to the selected scenario">Save</button>
-            <button type="button" class="btn btn-small" id="btn-live-scn-save-as" title="Save current Director Console as a new scenario">Save As…</button>
-            <button type="button" class="btn btn-small" id="btn-live-scn-toggle" aria-expanded="false">Scenarios &amp; AI</button>
-          </div>
-          <div class="row-gap wrap-gap">
-            <button type="button" class="btn btn-primary" id="btn-live-start">Go Live</button>
-            <button type="button" class="btn danger-btn" id="btn-live-stop" disabled>Stop</button>
-            <button type="button" class="btn" id="btn-live-save" disabled>Save Take as Chapter</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Collapsible Scenario Manager & LLM Creator Drawer -->
-      <section class="card card-pad" id="live-scenario-drawer" hidden>
-        <div class="live-even-grid">
-          <div class="stack-sm">
+      <!-- ================= STEP 5: 3-BUS CONSOLE & EXPORT BUNDLE ================= -->
+      <main class="screen" id="screen-mix" hidden>
+        <div class="stack-md">
+          <!-- Locked 3-Bus WebAudio Mastering Console -->
+          <section class="card card-pad stack-sm">
             <div class="row-between wrap-gap">
               <div class="row-gap">
-                <strong class="section-title">Saved Live Scenarios</strong>
-                <span class="chip mono" id="live-scenario-count">0</span>
+                <button type="button" class="btn-play" id="btn-mix-play" aria-label="Play or pause 3-bus mix">▶</button>
+                <div>
+                  <h2 class="section-title">Synchronized 3-Bus WebAudio Console</h2>
+                  <div class="mono small muted"><strong id="mix-clock" class="clock-strong">0:00.00</strong> / <span id="mix-total">0:00.00</span> · CPU 0 GB VRAM</div>
+                </div>
               </div>
-              <div class="row-gap">
-                <button type="button" class="btn btn-xs" id="btn-live-scn-blank">+ New Blank</button>
-                <button type="button" class="btn btn-xs" id="btn-live-scn-reset">Restore Built-ins</button>
+              <div class="row-gap wrap-gap">
+                <div class="seg" role="group" aria-label="Export sample rate" id="export-rate-seg">
+                  <button type="button" data-rate="32000" aria-pressed="true">32 kHz WAV</button>
+                  <button type="button" data-rate="48000" aria-pressed="false">48 kHz WAV</button>
+                </div>
+                <button type="button" class="btn btn-primary" id="btn-build-mix">Build 3-Bus Stems &amp; Master</button>
               </div>
             </div>
-            <div id="live-scenario-list" class="live-scenario-list"></div>
-          </div>
 
-          <div class="stack-sm live-llm-box">
-            <div class="row-between wrap-gap">
-              <strong class="section-title">Create Scenario with LLM</strong>
-              <span class="small muted">Uses Step 1 LLM backend / key</span>
+            <div class="master-scrub-stage">
+              <input type="range" id="mix-scrub" min="0" max="1000" value="0" aria-label="Episode playback position" class="scrub-range">
+              <div id="mix-chapter-markers" class="mix-chapter-markers mono"></div>
             </div>
-            <div class="grid-2">
-              <label class="field">
-                <span class="label">Topic / Premise</span>
-                <input type="text" id="live-llm-topic" placeholder="e.g. Two time-traveling chefs argue over street food">
-              </label>
-              <label class="field">
-                <span class="label">Target Language</span>
-                <select id="live-llm-lang" aria-label="Generated scenario language"></select>
-              </label>
-            </div>
-            <label class="field">
-              <span class="label">Personas Idea (optional)</span>
-              <textarea id="live-llm-personas" rows="2" placeholder="e.g. Host A is a dramatic Michelin purist; Host B is a chaotic street-food fanatic who loves teasing A"></textarea>
-            </label>
-            <label class="field">
-              <span class="label">Background Info / Facts (optional)</span>
-              <textarea id="live-llm-bg" rows="2" placeholder="Optional setting, facts, stakes, or constraints to weave into their talk..."></textarea>
-            </label>
 
-            <div class="tabs-bar" role="tablist" aria-label="Live scenario LLM mode">
-              <button type="button" role="tab" id="tab-live-llm-built" aria-selected="true">Built-in LLM</button>
-              <button type="button" role="tab" id="tab-live-llm-paste" aria-selected="false">Copy prompt &amp; Parse</button>
-            </div>
-            <div id="panel-live-llm-built" class="stack-sm">
-              <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-generate">Generate, Save &amp; Load Scenario</button>
-            </div>
-            <div id="panel-live-llm-paste" class="stack-sm" hidden>
-              <button type="button" class="btn btn-block" id="btn-live-llm-copy">Copy Scenario Generator Prompt</button>
-              <textarea id="live-llm-paste-reply" rows="3" placeholder='{"name": "...", "language": "en", "topic": "...", "background": "...", "persona_a": "...", "persona_b": "..."}'></textarea>
-              <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-parse">Parse, Save &amp; Load Scenario</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Even 50/50 Live Studio Split -->
-      <div class="live-even-grid flex-1">
-        <!-- Left (50%): On-Air Broadcast Monitor & Live Transcript -->
-        <section class="card">
-          <div class="card-head">
-            <strong class="section-title">On-Air Broadcast Monitor &amp; Live Transcript</strong>
-            <span class="mono small muted" id="live-stream-meta">24 kHz Stereo MP3 · 96 kbps</span>
-          </div>
-          <div class="card-body stack-md scroll-y">
-            <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
-
-            <!-- Dark Broadcast VU Meter Deck -->
-            <div class="broadcast-stage live-vu-deck">
-              <div class="live-host-box is-a">
-                <div class="row-between">
+            <div class="bus-grid">
+              <!-- Bus 1 -->
+              <div class="bus-row bus-a" id="bus-row-a">
+                <div class="bus-head">
                   <span class="row-gap-sm">
                     <span class="host-dot is-a" aria-hidden="true"></span>
-                    <strong class="stage-host-a" id="live-name-a">Host A</strong>
-                    <span class="mono small stage-muted">L20%</span>
+                    <strong class="host-a-text">Track 1 · Host A (<span id="bus-name-a">Alex</span>)</strong>
                   </span>
-                  <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-a" aria-pressed="false">Mute</button>
+                  <div class="row-gap-sm">
+                    <button type="button" class="btn btn-xs mono bus-ctl-mute" data-bus="a" data-ctl="mute" aria-pressed="false">M</button>
+                    <button type="button" class="btn btn-xs mono bus-ctl-solo" data-bus="a" data-ctl="solo" aria-pressed="false">S</button>
+                  </div>
                 </div>
-                <div class="meter-track"><div class="meter-fill is-a" id="live-meter-a"></div></div>
-                <label class="row-between small stage-muted">
-                  <span>Monitor gain</span>
-                  <input type="range" id="live-vol-a" min="0" max="1.5" step="0.05" value="1.0">
-                </label>
+                <div class="bus-vu-track" id="bus-vu-a" aria-hidden="true"></div>
+                <div class="bus-sliders">
+                  <label class="small muted">Vol <input type="range" id="bus-vol-a" min="0" max="2" step="0.001" value="0.95"></label>
+                  <span class="mono small bus-db" id="bus-db-a">−0.4 dB</span>
+                  <label class="small muted">Pan <input type="range" id="bus-pan-a" min="-1" max="1" step="0.05" value="-0.2"></label>
+                  <span class="mono small" id="bus-pan-label-a">L20%</span>
+                </div>
               </div>
-              <div class="live-host-box is-b">
-                <div class="row-between">
+              <!-- Bus 2 -->
+              <div class="bus-row bus-b" id="bus-row-b">
+                <div class="bus-head">
                   <span class="row-gap-sm">
                     <span class="host-dot is-b" aria-hidden="true"></span>
-                    <strong class="stage-host-b" id="live-name-b">Host B</strong>
-                    <span class="mono small stage-muted">R20%</span>
+                    <strong class="host-b-text">Track 2 · Host B (<span id="bus-name-b">Maya</span>)</strong>
                   </span>
-                  <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-b" aria-pressed="false">Mute</button>
+                  <div class="row-gap-sm">
+                    <button type="button" class="btn btn-xs mono bus-ctl-mute" data-bus="b" data-ctl="mute" aria-pressed="false">M</button>
+                    <button type="button" class="btn btn-xs mono bus-ctl-solo" data-bus="b" data-ctl="solo" aria-pressed="false">S</button>
+                  </div>
                 </div>
-                <div class="meter-track"><div class="meter-fill is-b" id="live-meter-b"></div></div>
-                <label class="row-between small stage-muted">
-                  <span>Monitor gain</span>
-                  <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
-                </label>
+                <div class="bus-vu-track" id="bus-vu-b" aria-hidden="true"></div>
+                <div class="bus-sliders">
+                  <label class="small muted">Vol <input type="range" id="bus-vol-b" min="0" max="2" step="0.001" value="0.95"></label>
+                  <span class="mono small bus-db" id="bus-db-b">−0.4 dB</span>
+                  <label class="small muted">Pan <input type="range" id="bus-pan-b" min="-1" max="1" step="0.05" value="0.2"></label>
+                  <span class="mono small" id="bus-pan-label-b">R20%</span>
+                </div>
+              </div>
+              <!-- Bus 3 -->
+              <div class="bus-row bus-sfx" id="bus-row-sfx">
+                <div class="bus-head">
+                  <span class="row-gap-sm">
+                    <span class="host-dot is-sfx" aria-hidden="true"></span>
+                    <strong class="sfx-text">Track 3 · SFX Bus</strong>
+                  </span>
+                  <div class="row-gap-sm">
+                    <button type="button" class="btn btn-xs mono bus-ctl-mute" data-bus="sfx" data-ctl="mute" aria-pressed="false">M</button>
+                    <button type="button" class="btn btn-xs mono bus-ctl-solo" data-bus="sfx" data-ctl="solo" aria-pressed="false">S</button>
+                  </div>
+                </div>
+                <div class="bus-vu-track" id="bus-vu-sfx" aria-hidden="true"></div>
+                <div class="bus-sliders">
+                  <label class="small muted">Vol <input type="range" id="bus-vol-sfx" min="0" max="2" step="0.001" value="1.0"></label>
+                  <span class="mono small bus-db" id="bus-db-sfx">0.0 dB</span>
+                  <label class="small muted">Pan <input type="range" id="bus-pan-sfx" min="-1" max="1" step="0.05" value="0"></label>
+                  <span class="mono small" id="bus-pan-label-sfx">Center</span>
+                </div>
               </div>
             </div>
+          </section>
 
-            <div class="live-feed" id="live-transcript" aria-live="polite">
-              <p class="small muted">Bind voices for Host A &amp; Host B in Step 2, configure a topic &amp; background on the right, then click <strong>Go Live</strong> to listen in real time.</p>
-            </div>
-          </div>
-        </section>
-
-        <!-- Right (50%): Runtime Director Console (Hot-Pivot Live) -->
-        <aside class="card">
-          <div class="card-head">
-            <strong class="section-title">Runtime Director Console</strong>
-            <span class="chip mono">Hot-Pivot Live</span>
-          </div>
-          <div class="card-body stack-sm scroll-y">
-            <div class="grid-2">
-              <label class="field">
-                <span class="label">Current Topic</span>
-                <input type="text" id="live-topic" placeholder="What are they discussing right now?">
-              </label>
-              <label class="field">
-                <span class="label">Spoken Language</span>
-                <select id="live-language" aria-label="Live spoken language"></select>
-              </label>
-            </div>
-            <label class="field">
-              <span class="label">Shared Background Information &amp; Facts</span>
-              <textarea id="live-background" rows="3" placeholder="Facts, context, stakes, or setting both speakers know..."></textarea>
-            </label>
-            <div class="grid-2">
-              <label class="field">
-                <span class="label host-a-text">Host A Persona (<span id="live-persona-label-a">Alex</span>)</span>
-                <textarea id="live-persona-a" rows="3" placeholder="Personality, attitude, speaking rhythm, biases..."></textarea>
-              </label>
-              <label class="field">
-                <span class="label host-b-text">Host B Persona (<span id="live-persona-label-b">Maya</span>)</span>
-                <textarea id="live-persona-b" rows="3" placeholder="Personality, attitude, speaking rhythm, humor..."></textarea>
-              </label>
-            </div>
-
-            <div class="twist-box stack-xs">
-              <label class="field">
-                <span class="label">Producer Twist / Live Reaction Cue</span>
-                <input type="text" id="live-twist" placeholder="e.g. Suddenly reveal a surprising twist or shift to a new angle...">
-              </label>
-              <div class="row-gap wrap-gap" id="live-twist-chips">
-                <button type="button" class="btn btn-xs twist-pill" data-twist="Move to a completely fresh angle with a concrete real-world example neither of you has mentioned yet.">Fresh angle</button>
-                <button type="button" class="btn btn-xs twist-pill" data-twist="Introduce a playful, sharp disagreement and challenge each other's assumptions.">Disagreement</button>
-                <button type="button" class="btn btn-xs twist-pill" data-twist="Share a hilarious personal anecdote related to this topic.">Funny story</button>
-                <button type="button" class="btn btn-xs twist-pill" data-twist="Breaking plot twist: reveal a shocking new piece of evidence that flips the debate.">Plot twist</button>
-                <button type="button" class="btn btn-xs twist-pill" data-twist="Start wrapping up the discussion with a memorable punchline and warm sign-off.">Wrap up</button>
+          <div class="cols-2-wide">
+            <!-- Left: Live Karaoke & Overlap-Aware ASS Preview -->
+            <section class="card main-col">
+              <div class="card-head">
+                <strong class="section-title">Live Word Highlight &amp; Overlap-Aware Subtitles</strong>
+                <div class="seg" role="group" aria-label="Subtitle view" id="sub-view-seg">
+                  <button type="button" data-sub="live" aria-pressed="true">Live Karaoke</button>
+                  <button type="button" data-sub="ass" aria-pressed="false">.ass (\kf)</button>
+                  <button type="button" data-sub="json" aria-pressed="false">words.json</button>
+                </div>
               </div>
-            </div>
+              <div class="card-body stack-sm scroll-y">
+                <div class="karaoke-stage" id="karaoke-stage">
+                  <div class="karaoke-line karaoke-a"><span class="karaoke-spk" id="k-spk-a">Alex</span><span id="k-text-a" class="karaoke-words">Press Play after building the 3-bus mix to watch synchronized word highlighting.</span></div>
+                  <div class="karaoke-line karaoke-b"><span class="karaoke-spk" id="k-spk-b">Maya</span><span id="k-text-b" class="karaoke-words">Overlapping lines stack cleanly without colliding.</span></div>
+                </div>
+                <div id="mix-transcript-scenes" class="row-gap wrap-gap"></div>
+                <div id="live-transcript-box" class="word-chips live-transcript-scroll"></div>
+                <pre id="sub-code-box" class="code-box mono" hidden></pre>
+              </div>
+            </section>
 
+            <!-- Right: Production Export Bundle -->
+            <aside class="card side-wide">
+              <div class="card-head">
+                <strong class="section-title">Production Export Bundle</strong>
+                <span class="chip mono" id="export-rate-badge">32 kHz WAV</span>
+              </div>
+              <div class="card-body stack-sm">
+                <div class="export-group">
+                  <strong>Full-Episode Stems + Stereo Master</strong>
+                  <div class="export-links" id="export-audio-links"></div>
+                </div>
+                <div class="export-group">
+                  <strong>Word-Level Subtitles</strong>
+                  <div class="export-links" id="export-sub-links"></div>
+                </div>
+                <div class="export-group">
+                  <strong>Per-Chapter Isolated Stems</strong>
+                  <p class="small muted">Included in the zip bundle under <span class="mono">scenes/scene_XX/</span> for external DAW editing or chapter-level remixing.</p>
+                </div>
+                <a id="btn-download-bundle" class="btn btn-primary btn-block" href="#" download>Download Production Bundle (.zip)</a>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </main>
+
+      <!-- ================= LIVE STUDIO: REAL-TIME CONVERSATION SIMULATOR ================= -->
+      <main class="screen" id="screen-live" hidden>
+        <div class="stack-md">
+          <div id="workshop-banner-live" class="info-banner" role="status" hidden></div>
+          <div id="live-lang-warning" class="warn-banner" role="status" hidden></div>
+
+          <!-- Dark Broadcast On-Air Control Strip -->
+          <section class="live-transport-stage" aria-label="Broadcast transport bar">
             <div class="row-between wrap-gap">
-              <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
-                <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
-                <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
+              <div class="row-gap wrap-gap">
+                <span class="chip mono" id="live-badge">Standby</span>
+                <strong class="mono live-clock-readout" id="live-clock">0:00.00</strong>
+                <span class="stage-divider" aria-hidden="true"></span>
+                <select id="live-scenario-select" class="select-compact select-stage" aria-label="Live scenario preset">
+                  <option value="project">Current Project Topic &amp; Personas</option>
+                </select>
+                <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-save" title="Save edits to the selected scenario">Save</button>
+                <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-save-as" title="Save current Director Console as a new scenario">Save As…</button>
+                <button type="button" class="btn btn-small btn-stage-ghost" id="btn-live-scn-toggle" aria-expanded="false">Scenarios &amp; AI</button>
               </div>
-              <label class="inline-field small" title="Automatically detect repetition spirals and pivot to a fresh angle">
-                <input type="checkbox" id="live-anti-loop" checked>
-                <span>Auto anti-loop</span>
-              </label>
-              <label class="inline-field small">
-                <span>CFG <strong class="mono" id="live-cfg-val">1.70</strong></span>
-                <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:88px">
-              </label>
+              <div class="row-gap wrap-gap">
+                <button type="button" class="btn btn-stage-primary" id="btn-live-start">Go Live</button>
+                <button type="button" class="btn btn-stage-danger" id="btn-live-stop" disabled>Stop</button>
+                <button type="button" class="btn btn-stage-ghost" id="btn-live-save" disabled>Save Take as Chapter</button>
+              </div>
             </div>
-            <div class="row-gap">
-              <button type="button" class="btn btn-primary btn-block" id="btn-live-pivot" disabled>Apply Live Pivot (On Next Pause)</button>
+          </section>
+
+          <!-- Collapsible Scenario Manager & LLM Creator Drawer -->
+          <section class="card card-pad" id="live-scenario-drawer" hidden>
+            <div class="live-even-grid">
+              <div class="stack-sm">
+                <div class="row-between wrap-gap">
+                  <div class="row-gap">
+                    <strong class="section-title">Saved Live Scenarios</strong>
+                    <span class="chip mono" id="live-scenario-count">0</span>
+                  </div>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-xs" id="btn-live-scn-blank">+ New Blank</button>
+                    <button type="button" class="btn btn-xs" id="btn-live-scn-reset">Restore Built-ins</button>
+                  </div>
+                </div>
+                <div id="live-scenario-list" class="live-scenario-list"></div>
+              </div>
+
+              <div class="stack-sm live-llm-box">
+                <div class="row-between wrap-gap">
+                  <strong class="section-title">Create Scenario with LLM</strong>
+                  <span class="small muted">Uses Step 1 LLM backend / key</span>
+                </div>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="label">Topic / Premise</span>
+                    <input type="text" id="live-llm-topic" placeholder="e.g. Two time-traveling chefs argue over street food">
+                  </label>
+                  <label class="field">
+                    <span class="label">Target Language</span>
+                    <select id="live-llm-lang" aria-label="Generated scenario language"></select>
+                  </label>
+                </div>
+                <label class="field">
+                  <span class="label">Personas Idea (optional)</span>
+                  <textarea id="live-llm-personas" rows="2" placeholder="e.g. Host A is a dramatic Michelin purist; Host B is a chaotic street-food fanatic who loves teasing A"></textarea>
+                </label>
+                <label class="field">
+                  <span class="label">Background Info / Facts (optional)</span>
+                  <textarea id="live-llm-bg" rows="2" placeholder="Optional setting, facts, stakes, or constraints to weave into their talk..."></textarea>
+                </label>
+
+                <div class="tabs-bar" role="tablist" aria-label="Live scenario LLM mode">
+                  <button type="button" role="tab" id="tab-live-llm-built" aria-selected="true">Built-in LLM</button>
+                  <button type="button" role="tab" id="tab-live-llm-paste" aria-selected="false">Copy prompt &amp; Parse</button>
+                </div>
+                <div id="panel-live-llm-built" class="stack-sm">
+                  <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-generate">Generate, Save &amp; Load Scenario</button>
+                </div>
+                <div id="panel-live-llm-paste" class="stack-sm" hidden>
+                  <button type="button" class="btn btn-block" id="btn-live-llm-copy">Copy Scenario Generator Prompt</button>
+                  <textarea id="live-llm-paste-reply" rows="3" placeholder='{"name": "...", "language": "en", "topic": "...", "background": "...", "persona_a": "...", "persona_b": "..."}'></textarea>
+                  <button type="button" class="btn btn-primary btn-block" id="btn-live-llm-parse">Parse, Save &amp; Load Scenario</button>
+                </div>
+              </div>
             </div>
-            <p class="small muted">While live, edit any field above and click <strong>Apply Live Pivot</strong> — both sessions hot-swap seamlessly with their recent 3.5 s vocal tail + conversation memory and react in real time.</p>
+          </section>
+
+          <!-- Even 50/50 Live Studio Split -->
+          <div class="live-even-grid flex-1">
+            <!-- Left (50%): On-Air Broadcast Monitor & Live Transcript -->
+            <section class="card">
+              <div class="card-head">
+                <strong class="section-title">On-Air Broadcast Monitor &amp; Live Transcript</strong>
+                <span class="mono small muted" id="live-stream-meta">24 kHz Stereo MP3 · 96 kbps</span>
+              </div>
+              <div class="card-body stack-md scroll-y">
+                <audio id="live-audio-player" class="audio-bar" controls playsinline hidden></audio>
+
+                <!-- Dark Broadcast VU Meter Deck -->
+                <div class="broadcast-stage live-vu-deck">
+                  <div class="live-host-box is-a">
+                    <div class="row-between">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-a" aria-hidden="true"></span>
+                        <strong class="stage-host-a" id="live-name-a">Host A</strong>
+                        <span class="mono small stage-muted">L20%</span>
+                      </span>
+                      <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-a" aria-pressed="false">Mute</button>
+                    </div>
+                    <div class="meter-track"><div class="meter-fill is-a" id="live-meter-a"></div></div>
+                    <label class="row-between small stage-muted">
+                      <span>Monitor gain</span>
+                      <input type="range" id="live-vol-a" min="0" max="1.5" step="0.05" value="1.0">
+                    </label>
+                  </div>
+                  <div class="live-host-box is-b">
+                    <div class="row-between">
+                      <span class="row-gap-sm">
+                        <span class="host-dot is-b" aria-hidden="true"></span>
+                        <strong class="stage-host-b" id="live-name-b">Host B</strong>
+                        <span class="mono small stage-muted">R20%</span>
+                      </span>
+                      <button type="button" class="btn btn-xs btn-stage-ghost" id="btn-live-mute-b" aria-pressed="false">Mute</button>
+                    </div>
+                    <div class="meter-track"><div class="meter-fill is-b" id="live-meter-b"></div></div>
+                    <label class="row-between small stage-muted">
+                      <span>Monitor gain</span>
+                      <input type="range" id="live-vol-b" min="0" max="1.5" step="0.05" value="1.0">
+                    </label>
+                  </div>
+                </div>
+
+                <div class="live-feed" id="live-transcript" aria-live="polite">
+                  <p class="small muted">Bind voices for Host A &amp; Host B in Step 2, configure a topic &amp; background on the right, then click <strong>Go Live</strong> to listen in real time.</p>
+                </div>
+              </div>
+            </section>
+
+            <!-- Right (50%): Urgency-First Runtime Director Console (Hot-Pivot Live) -->
+            <aside class="card">
+              <div class="card-head">
+                <strong class="section-title">Runtime Director Console</strong>
+                <span class="chip mono">Hot-Pivot Live</span>
+              </div>
+              <div class="card-body stack-sm scroll-y">
+                <!-- Priority 1: Live Producer Twist Deck at Top -->
+                <div class="twist-box twist-box-featured stack-xs">
+                  <div class="row-between">
+                    <span class="eyebrow twist-eyebrow">Live Producer Twist / Reaction Cue</span>
+                    <span class="mono small muted">3.5s tail hot-swap</span>
+                  </div>
+                  <label class="field">
+                    <span class="sr-only">Producer Twist / Live Reaction Cue</span>
+                    <input type="text" id="live-twist" placeholder="e.g. Suddenly reveal a surprising twist or shift to a new angle...">
+                  </label>
+                  <div class="row-gap wrap-gap" id="live-twist-chips">
+                    <button type="button" class="btn btn-xs twist-pill" data-twist="Move to a completely fresh angle with a concrete real-world example neither of you has mentioned yet.">Fresh angle</button>
+                    <button type="button" class="btn btn-xs twist-pill" data-twist="Introduce a playful, sharp disagreement and challenge each other's assumptions.">Disagreement</button>
+                    <button type="button" class="btn btn-xs twist-pill" data-twist="Share a hilarious personal anecdote related to this topic.">Funny story</button>
+                    <button type="button" class="btn btn-xs twist-pill" data-twist="Breaking plot twist: reveal a shocking new piece of evidence that flips the debate.">Plot twist</button>
+                    <button type="button" class="btn btn-xs twist-pill" data-twist="Start wrapping up the discussion with a memorable punchline and warm sign-off.">Wrap up</button>
+                  </div>
+                </div>
+
+                <!-- Priority 2: Topic & Language -->
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="label">Current Topic</span>
+                    <input type="text" id="live-topic" placeholder="What are they discussing right now?">
+                  </label>
+                  <label class="field">
+                    <span class="label">Spoken Language</span>
+                    <select id="live-language" aria-label="Live spoken language"></select>
+                  </label>
+                </div>
+
+                <!-- Priority 3: Shared Background & Compact Host Personas -->
+                <label class="field">
+                  <span class="label">Shared Background Information &amp; Facts</span>
+                  <textarea id="live-background" rows="3" placeholder="Facts, context, stakes, or setting both speakers know..."></textarea>
+                </label>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="label host-a-text">Host A Persona (<span id="live-persona-label-a">Alex</span>)</span>
+                    <textarea id="live-persona-a" rows="3" placeholder="Personality, attitude, speaking rhythm, biases..."></textarea>
+                  </label>
+                  <label class="field">
+                    <span class="label host-b-text">Host B Persona (<span id="live-persona-label-b">Maya</span>)</span>
+                    <textarea id="live-persona-b" rows="3" placeholder="Personality, attitude, speaking rhythm, humor..."></textarea>
+                  </label>
+                </div>
+
+                <div class="row-between wrap-gap live-controls-bar">
+                  <div class="seg" role="group" aria-label="Who opens or reacts first" id="live-first-seg">
+                    <button type="button" data-first="host_a" aria-pressed="true">Host A leads</button>
+                    <button type="button" data-first="host_b" aria-pressed="false">Host B leads</button>
+                  </div>
+                  <label class="inline-field small" title="Automatically detect repetition spirals and pivot to a fresh angle">
+                    <input type="checkbox" id="live-anti-loop" checked>
+                    <span>Auto anti-loop</span>
+                  </label>
+                  <label class="inline-field small">
+                    <span>CFG <strong class="mono" id="live-cfg-val">1.70</strong></span>
+                    <input type="range" id="live-cfg" min="1.5" max="1.9" step="0.05" value="1.7" style="width:88px">
+                  </label>
+                </div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-primary btn-block" id="btn-live-pivot" disabled>Apply Live Pivot (On Next Pause)</button>
+                </div>
+                <p class="small muted">While live, edit any field above and click <strong>Apply Live Pivot</strong> — both sessions hot-swap seamlessly with their recent 3.5 s vocal tail + conversation memory and react in real time.</p>
+              </div>
+            </aside>
           </div>
-        </aside>
-      </div>
+        </div>
+      </main>
     </div>
-  </main>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </div>

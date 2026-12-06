@@ -9,6 +9,8 @@ window.H3PodcastMixer = (() => {
       sources: { a: null, b: null, sfx: null },
       gains: { a: null, b: null, sfx: null },
       panners: { a: null, b: null, sfx: null },
+      analysers: { a: null, b: null, sfx: null },
+      vuData: null,
       vol: { a: 0.95, b: 0.95, sfx: 1.0 },
       pan: { a: -0.2, b: 0.2, sfx: 0.0 },
       mute: { a: false, b: false, sfx: false },
@@ -53,7 +55,57 @@ window.H3PodcastMixer = (() => {
       mixer._activeSceneId = "";
     }
 
+    const VU_SEGS = 14;
+    function ensureVuMeters() {
+      for (const k of ["a", "b", "sfx"]) {
+        const track = $(`bus-vu-${k}`);
+        if (!track || track.children.length === VU_SEGS) continue;
+        const segs = [];
+        for (let i = 0; i < VU_SEGS; i++) {
+          segs.push(h("span", { class: `bus-vu-seg ${i >= VU_SEGS - 2 ? "is-peak" : ""}` }));
+        }
+        track.replaceChildren(...segs);
+      }
+    }
+
+    function clearVuMeters() {
+      ensureVuMeters();
+      for (const k of ["a", "b", "sfx"]) {
+        const track = $(`bus-vu-${k}`);
+        if (!track) continue;
+        for (const seg of track.children) seg.classList.remove("is-lit");
+      }
+    }
+
+    function updateVuMeters() {
+      ensureVuMeters();
+      if (!mixer.playing) return;
+      if (!mixer.vuData) mixer.vuData = new Uint8Array(128);
+      const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
+      for (const k of ["a", "b", "sfx"]) {
+        const track = $(`bus-vu-${k}`);
+        const analyser = mixer.analysers[k];
+        if (!track) continue;
+        const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
+        let litCount = 0;
+        if (analyser && !silenced) {
+          analyser.getByteTimeDomainData(mixer.vuData);
+          let sumSq = 0;
+          for (let i = 0; i < mixer.vuData.length; i++) {
+            const v = (mixer.vuData[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / mixer.vuData.length);
+          litCount = Math.min(VU_SEGS, Math.round(rms * 36));
+        }
+        for (let i = 0; i < track.children.length; i++) {
+          track.children[i].classList.toggle("is-lit", i < litCount);
+        }
+      }
+    }
+
     function applyBusRouting() {
+      ensureVuMeters();
       const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
       for (const k of ["a", "b", "sfx"]) {
         const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
@@ -77,7 +129,9 @@ window.H3PodcastMixer = (() => {
           mixer.sources[k].disconnect();
           mixer.sources[k] = null;
         }
+        mixer.analysers[k] = null;
       }
+      clearVuMeters();
       if (mixer.playing && mixer.ctx) {
         mixer.offsetSec = Math.min(mixer.durationSec, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
       }
@@ -272,12 +326,16 @@ window.H3PodcastMixer = (() => {
         const src = mixer.ctx.createBufferSource();
         src.buffer = buf;
         const gain = mixer.ctx.createGain();
+        const analyser = mixer.ctx.createAnalyser();
+        analyser.fftSize = 256;
         const panner = mixer.ctx.createStereoPanner();
         src.connect(gain);
-        gain.connect(panner);
+        gain.connect(analyser);
+        analyser.connect(panner);
         panner.connect(mixer.ctx.destination);
         mixer.sources[k] = src;
         mixer.gains[k] = gain;
+        mixer.analysers[k] = analyser;
         mixer.panners[k] = panner;
         src.start(startAtTime, mixer.offsetSec);
       }
@@ -294,6 +352,7 @@ window.H3PodcastMixer = (() => {
           return;
         }
         updateKaraokeAt(nowSec);
+        updateVuMeters();
         mixer.raf = requestAnimationFrame(tick);
       };
       mixer.raf = requestAnimationFrame(tick);
