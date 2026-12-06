@@ -352,3 +352,15 @@ textarea { resize: vertical; line-height: 1.45; }
   font-size: 13px; font-weight: 600; box-shadow: var(--shadow-pop); max-width: 90vw;
 }
 .toast.error { background: var(--danger); color: #ffffff; }
+
+.error-banner {
+  margin: 0 20px 8px; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.12);
+  color: var(--text); display: flex; flex-direction: column; gap: 6px;
+}
+.error-banner-log {
+  margin: 0; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  font-size: 12px; line-height: 1.4; padding: 8px 10px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.18);
+}

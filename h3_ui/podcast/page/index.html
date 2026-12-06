@@ -101,7 +101,12 @@
           </div>
           <label class="field">
             <span class="label">Model path / HF repo</span>
-            <input type="text" id="serving-model" placeholder="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">
+            <input type="text" id="serving-model" list="haru-model-presets" placeholder="higurashi-ai/Haru-4B">
+            <datalist id="haru-model-presets">
+              <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · SGLang-Omni native)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell GPU · haru_vllm)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · SGLang-Omni)</option>
+            </datalist>
           </label>
           <div class="popover-actions">
             <button type="button" class="btn btn-small btn-primary" id="btn-save-serving">Save serving config</button>
@@ -110,6 +115,14 @@
       </details>
     </div>
   </header>
+
+  <div id="run-error-banner" class="error-banner" role="alert" hidden>
+    <div class="row-between">
+      <strong>Last job failed</strong>
+      <button type="button" class="btn btn-xs" id="btn-dismiss-error">Dismiss</button>
+    </div>
+    <pre id="run-error-text" class="error-banner-log mono"></pre>
+  </div>
 
   <!-- Tier 2: 5-Stage Pipeline Stepper -->
   <nav class="stepper" aria-label="Podcast production stages">

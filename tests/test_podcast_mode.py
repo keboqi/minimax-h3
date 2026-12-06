@@ -222,6 +222,64 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(cfg.backend, "sglang_omni")
         self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8098/v1/realtime")
 
+        # Install commands must include the [haru] extra and Haru session config must set max_sessions: 2.
+        cmds = haru_serving._haru_sglang_install_commands(self.root / "venv")
+        joined = " ".join(" ".join(c) for c in cmds)
+        self.assertIn("sglang-omni[haru]", joined)
+        yaml_path = haru_serving._write_haru_session_config(self.root / "haru.yaml", "higurashi-ai/Haru-4B")
+        yaml_text = yaml_path.read_text(encoding="utf-8")
+        self.assertIn("config_cls: HaruPipelineConfig", yaml_text)
+        self.assertIn("max_sessions: 2", yaml_text)
+
+        # Verify SGLang-Omni /v1/realtime cross-wired WebSocket handshake & streaming protocol.
+        import base64
+
+        frame_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
+
+        class _FakeRealtimeWS:
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self.queue: list[dict] = [{"type": "session.created"}]
+                self.closed = False
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                self.sent.append(msg)
+                t = msg.get("type")
+                if t == "session.update":
+                    self.queue.append({"type": "session.updated"})
+                    if msg.get("session", {}).get("sglang", {}).get("sampling", {}).get("speak_first"):
+                        self.queue.append({"type": "response.output_audio.delta", "delta": frame_b64})
+                elif t == "input_audio_buffer.append":
+                    self.queue.append({"type": "response.output_text.delta", "delta": "hi"})
+                    self.queue.append({"type": "response.output_audio.delta", "delta": frame_b64, "done": True})
+
+            def recv(self) -> str:
+                return json.dumps(self.queue.pop(0))
+
+            def close(self) -> None:
+                self.closed = True
+
+        socks = [_FakeRealtimeWS(), _FakeRealtimeWS()]
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=socks):
+            out_a, out_b = haru_serving._run_crosswired_websocket_scene(
+                cfg,
+                ref_a_b64=frame_b64,
+                ref_b_b64=frame_b64,
+                card_a={"instructions": "Card A", "is_first_speaker": True},
+                card_b={"instructions": "Card B", "is_first_speaker": False},
+                guidance_scale=1.7,
+                max_frames=3,
+            )
+        self.assertEqual(len(out_a), len(out_b))
+        self.assertEqual(len(out_a) % schema.FRAME_SAMPLES, 0)
+        self.assertEqual(socks[0].sent[0]["type"], "session.update")
+        self.assertTrue(socks[0].sent[0]["session"]["sglang"]["sampling"]["speak_first"])
+        self.assertFalse(socks[1].sent[0]["session"]["sglang"]["sampling"]["speak_first"])
+        self.assertEqual(socks[0].sent[1]["type"], "input_audio_buffer.append")
+        self.assertEqual(socks[0].sent[1]["sglang"]["seq"], 0)
+        self.assertTrue(socks[0].closed and socks[1].closed)
+
         # Unequal lengths get padded to identical N * 3200 + 5 mutual PAD frames + 30ms cosine fade.
         raw_a = np.full(10000, 0.2, dtype=np.float32)
         raw_b = np.full(13000, -0.2, dtype=np.float32)

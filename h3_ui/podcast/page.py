@@ -82,6 +82,16 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
     runs = Runs(busy="A Podcast job is already running for this project.")
 
+    def _start_run(run: PageRun, work_fn: Callable[[PageRun], None]) -> PageRun:
+        def _logged(active_run: PageRun) -> None:
+            try:
+                work_fn(active_run)
+            except Exception as exc:
+                print(f"[podcast:{active_run.kind}] ERROR: {exc}", flush=True)
+                raise
+
+        return runs.start(run, _logged)
+
     def store() -> podcast_schema.PodcastStore:
         return podcast_schema.PodcastStore.for_runtime(services.runtime())
 
@@ -477,7 +487,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             for msg in run_job(active_run, owner, session, "podcast_voice_design", [id, role, label_summary], _do):
                 active_run.status = str(msg)
 
-        runs.start(run, work)
+        _start_run(run, work)
         return {"run": run.public(id)}
 
     # --- Step 3: Dual-Stem Haru Render & VRAM Lifecycle ---
@@ -569,7 +579,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             for msg in run_job(active_run, owner, session, "podcast_render", [id, scene_id or "all"], _do):
                 active_run.status = str(msg)
 
-        runs.start(run, work)
+        _start_run(run, work)
         return {"run": run.public(id)}
 
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
@@ -635,7 +645,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             for msg in run_job(active_run, owner, session, "podcast_align", [id, scene_id or "all"], _do):
                 active_run.status = str(msg)
 
-        runs.start(run, work)
+        _start_run(run, work)
         return {"run": run.public(id)}
 
     @app.post(f"{API}/project/sfx/prompt", include_in_schema=False)
@@ -720,7 +730,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             for msg in run_job(active_run, owner, session, "podcast_sfx", [id, scene_id or "all"], _do):
                 active_run.status = str(msg)
 
-        runs.start(run, work)
+        _start_run(run, work)
         return {"run": run.public(id)}
 
     @app.post(f"{API}/project/sfx/composite", include_in_schema=False)

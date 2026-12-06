@@ -280,11 +280,23 @@ def compile_render_card(
     if backchannels:
         persona += f" Natural backchannels: {', '.join(backchannels)}."
 
+    situation_text = f"{turn_directive}\n{situation.strip()}{tweak_line}".strip()
+    instructions = (
+        f"You are the speaker described below having a live spoken podcast conversation with {partner_name}.\n"
+        f"[Persona]\n{persona}\n"
+        f"[Name]\n{name}\n"
+        + (f"[Voice]\n{gender}\n" if gender else "")
+        + (f"[Backchannels]\n{', '.join(backchannels)}\n" if backchannels else "")
+        + f"[Relationship]\nCo-host on a conversational podcast with {partner_name}.\n"
+        + f"[Situation]\n{situation_text}"
+    )
+
     return {
         "name": name,
         "partner": partner_name,
         "persona": persona,
-        "situation": f"{turn_directive}\n{situation.strip()}{tweak_line}".strip(),
+        "situation": situation_text,
+        "instructions": instructions,
         "is_first_speaker": is_first_speaker,
         "backchannels": list(backchannels),
     }

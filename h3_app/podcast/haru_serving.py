@@ -72,8 +72,9 @@ def _haru_sglang_install_commands(venv: Path, uv: str | list[str] = "uv") -> lis
             f"--torch-backend={DRAMA3_SGLANG_TORCH_BACKEND}",
             "--overrides",
             overrides,
-            f"sglang-omni @ git+{DRAMA3_SGLANG_OMNI_REPO}@{ref}",
+            f"sglang-omni[haru] @ git+{DRAMA3_SGLANG_OMNI_REPO}@{ref}",
         ],
+        [python, "-c", "import haru, sglang_omni, torch; assert torch.version.cuda, 'CUDA Torch required'"],
     ]
 
 
@@ -85,8 +86,8 @@ def _prepare_haru_sglang_venv(runtime: RuntimeConfig, log_path: Path, *, report:
         venv,
         log_path,
         name="Haru SGLang-Omni",
-        label="SGLang-Omni (Haru-122B)",
-        fingerprint=f"haru-sglang-omni|{DRAMA3_SGLANG_PYTHON}|{DRAMA3_SGLANG_OMNI_REPO}|{ref}|{DRAMA3_SGLANG_TORCH_BACKEND}",
+        label="SGLang-Omni (Haru)",
+        fingerprint=f"haru-sglang-omni[haru]|{DRAMA3_SGLANG_PYTHON}|{DRAMA3_SGLANG_OMNI_REPO}|{ref}|{DRAMA3_SGLANG_TORCH_BACKEND}",
         ready_marker=HARU_SGLANG_READY_MARKER,
         install_commands=_haru_sglang_install_commands,
         timeout=2400,
@@ -94,6 +95,29 @@ def _prepare_haru_sglang_venv(runtime: RuntimeConfig, log_path: Path, *, report:
         report=report,
     )
     return venv
+
+
+def _write_haru_session_config(config_path: Path, model_path: str) -> Path:
+    """Write a `HaruPipelineConfig` YAML with `max_sessions: 2` so Host A and Host B run concurrently."""
+    tp_size = max(1, int(os.getenv("H3_PODCAST_HARU_TP_SIZE", "1") or "1"))
+    gpu_val = "0" if tp_size == 1 else f"[{', '.join(str(i) for i in range(tp_size))}]"
+    mem_frac = os.getenv("H3_PODCAST_HARU_MEM_FRACTION", "").strip()
+    lines = [
+        "config_cls: HaruPipelineConfig",
+        f"model_path: {json.dumps(model_path)}",
+        "max_sessions: 2",
+        "stages:",
+        "  haru:",
+        f"    gpu: {gpu_val}",
+        f"    tp_size: {tp_size}",
+    ]
+    if mem_frac:
+        lines.extend([
+            "    engine:",
+            f"      mem_fraction_static: {float(mem_frac):.2f}",
+        ])
+    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return config_path
 
 COEXISTING_FAMILIES = frozenset({"podcast_render", "podcast_haru"})
 
@@ -155,7 +179,7 @@ class ManagedHaruServer:
         return self.process is not None and self.process.poll() is None
 
     def healthy(self, timeout: float = 2.0) -> bool:
-        for path in ("/health", "/v1/models"):
+        for path in ("/v1/realtime/capabilities", "/health", "/v1/models"):
             try:
                 resp = requests.get(f"{self.config.base_url}{path}", timeout=timeout)
                 if resp.status_code == 200:
@@ -223,12 +247,16 @@ class ManagedHaruServer:
 
             self.log_path = logs_dir / f"haru-sglang-omni-{time.strftime('%Y%m%d-%H%M%S')}.log"
             self._log = self.log_path.open("ab", buffering=0)
+            cfg_yaml = _write_haru_session_config(logs_dir / "haru-session.yaml", self.config.model_path)
 
             cmd = [
                 str(sgl_bin),
                 "serve",
+                "--config",
+                str(cfg_yaml),
                 "--model-path",
                 self.config.model_path,
+                "--enable-realtime",
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -245,7 +273,9 @@ class ManagedHaruServer:
             if hf_token:
                 env["HF_TOKEN"] = hf_token
 
-            report(f"Starting SGLang-Omni Haru server on port {self.config.port}…")
+            print(f"[podcast:haru] Launching: {' '.join(cmd)}", flush=True)
+            print(f"[podcast:haru] Server log: {self.log_path}", flush=True)
+            report(f"Starting SGLang-Omni Haru server on port {self.config.port} (max_sessions=2)…")
             self.process = subprocess.Popen(
                 cmd,
                 env=env,
@@ -259,17 +289,27 @@ class ManagedHaruServer:
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
+                    tail = self.log_tail(30)
+                    hint = ""
+                    if "nvfp4" in self.config.model_path.lower() or "weight_scale" in tail or "Unexpected Haru checkpoint weights" in tail:
+                        hint = (
+                            "\nHint: Upstream SGLang-Omni currently loads BF16 Haru checkpoints "
+                            "(`higurashi-ai/Haru-4B` on 1 GPU, or `higurashi-ai/Haru-122B-A10B-Preview` on 4x80 GB). "
+                            "For `Haru-122B-A10B-Preview-NVFP4` on a single Blackwell GPU, use the `haru_vllm` backend "
+                            "or switch the model in Serving settings to `higurashi-ai/Haru-4B`."
+                        )
                     raise H3Error(
-                        f"SGLang-Omni Haru server exited early (code {self.process.returncode}).\n"
-                        f"Log ({self.log_path}):\n{self.log_tail()}"
+                        f"SGLang-Omni Haru server exited early (code {self.process.returncode}).{hint}\n"
+                        f"Log ({self.log_path}):\n{tail}"
                     )
                 if self.healthy(timeout=1.5):
                     self.sleeping = False
-                    report("SGLang-Omni Haru-122B server is warm and ready")
+                    print(f"[podcast:haru] Server ready at {self.config.base_url}/v1/realtime", flush=True)
+                    report("SGLang-Omni Haru server is warm and ready")
                     return
                 time.sleep(1.5)
             self.stop()
-            raise H3Error(f"Timed out waiting for SGLang-Omni Haru-122B server.\n{self.log_tail()}")
+            raise H3Error(f"Timed out waiting for SGLang-Omni Haru server.\n{self.log_tail(30)}")
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         """Ask SGLang-Omni / vLLM-Omni to sleep weights to host RAM; falls back to stop() if local."""
@@ -517,6 +557,62 @@ def _open_duplex_ws(config: HaruServerConfig, timeout: float = 30.0) -> websocke
     raise H3Error(f"Could not connect to Haru full-duplex WebSocket ({config.base_url}): {last_error}")
 
 
+def _ws_read_until(
+    ws: websocket.WebSocket,
+    target_types: set[str],
+    *,
+    label: str,
+) -> dict[str, Any]:
+    """Read JSON events from a Haru `/v1/realtime` socket until one of `target_types` arrives."""
+    for _ in range(128):
+        check_cancelled()
+        raw = ws.recv()
+        if not raw:
+            raise H3Error(f"Haru WebSocket closed unexpectedly ({label}).")
+        event = json.loads(raw)
+        etype = str(event.get("type") or "")
+        if etype == "error":
+            err = event.get("error")
+            msg = err.get("message") if isinstance(err, dict) else str(err or event)
+            raise H3Error(f"Haru realtime error ({label}): {msg}")
+        if etype == "session.closed" and "session.closed" not in target_types:
+            raise H3Error(f"Haru session closed early ({label}): {event}")
+        if etype in target_types:
+            return event
+    raise H3Error(f"Timed out waiting for {sorted(target_types)} from Haru ({label}).")
+
+
+def _session_update_payload(
+    card: dict[str, Any],
+    ref_b64: str,
+    *,
+    guidance_scale: float,
+    speak_first: bool,
+) -> dict[str, Any]:
+    instructions = str(card.get("instructions") or f"{card.get('persona', '')}\n{card.get('situation', '')}").strip()
+    return {
+        "type": "session.update",
+        "event_id": "configure",
+        "session": {
+            "type": "realtime",
+            "instructions": instructions,
+            "output_modalities": ["audio", "text"],
+            "sglang": {
+                "reference_audio": {
+                    "media_type": "audio/wav",
+                    "data": ref_b64,
+                },
+                "sampling": {
+                    "temperature": 0.7,
+                    "guidance_scale": float(guidance_scale),
+                    "speak_first": bool(speak_first),
+                    "dry": True,
+                },
+            },
+        },
+    }
+
+
 def _run_crosswired_websocket_scene(
     config: HaruServerConfig,
     *,
@@ -528,44 +624,71 @@ def _run_crosswired_websocket_scene(
     max_frames: int = MAX_SCENE_FRAMES,
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross-wire two concurrent Haru sessions at 7.5 Hz (3,200 samples/tick) for zero-bleed isolation."""
-    ws_a = _open_duplex_ws(config)
+    """Cross-wire two concurrent Haru `/v1/realtime` sessions at 7.5 Hz (3,200 samples/tick)."""
+    ws_a = _open_duplex_ws(config, timeout=60.0)
     try:
-        ws_b = _open_duplex_ws(config)
+        ws_b = _open_duplex_ws(config, timeout=60.0)
     except Exception:
         ws_a.close()
         raise
 
+    audio_event_types = {"response.output_audio.delta", "response.audio.delta", "output_audio_frame"}
     try:
-        init_common = {
-            "type": "session.update",
-            "model": config.model_path,
-            "sample_rate": SAMPLE_RATE_NATIVE,
-            "frame_samples": FRAME_SAMPLES,
-            "guidance_scale": float(guidance_scale),
-            "audio_format": "pcm16",
-        }
-        ws_a.send(json.dumps({**init_common, "role": "host_a", "render_card": card_a, "reference_audio_wav_b64": ref_a_b64}))
-        ws_b.send(json.dumps({**init_common, "role": "host_b", "render_card": card_b, "reference_audio_wav_b64": ref_b_b64}))
+        _ws_read_until(ws_a, {"session.created"}, label="host_a")
+        _ws_read_until(ws_b, {"session.created"}, label="host_b")
+
+        speak_first_a = bool(card_a.get("is_first_speaker", True))
+        speak_first_b = bool(card_b.get("is_first_speaker", not speak_first_a))
+        if speak_first_a and speak_first_b:
+            speak_first_b = False
+
+        ws_a.send(json.dumps(_session_update_payload(card_a, ref_a_b64, guidance_scale=guidance_scale, speak_first=speak_first_a)))
+        ws_b.send(json.dumps(_session_update_payload(card_b, ref_b_b64, guidance_scale=guidance_scale, speak_first=speak_first_b)))
+
+        _ws_read_until(ws_a, {"session.updated"}, label="host_a")
+        _ws_read_until(ws_b, {"session.updated"}, label="host_b")
 
         frames_a: list[np.ndarray] = []
         frames_b: list[np.ndarray] = []
         last_a = np.zeros(FRAME_SAMPLES, dtype=np.float32)
         last_b = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+
+        # With speak_first=True, SGLang-Omni Haru emits frame 0 immediately after session.updated.
+        if speak_first_a:
+            ev0 = _ws_read_until(ws_a, audio_event_types, label="host_a frame 0")
+            last_a = _pcm16_b64_to_float(str(ev0.get("delta") or ev0.get("audio") or ""))
+            frames_a.append(last_a)
+            frames_b.append(np.zeros(FRAME_SAMPLES, dtype=np.float32))
+        elif speak_first_b:
+            ev0 = _ws_read_until(ws_b, audio_event_types, label="host_b frame 0")
+            last_b = _pcm16_b64_to_float(str(ev0.get("delta") or ev0.get("audio") or ""))
+            frames_a.append(np.zeros(FRAME_SAMPLES, dtype=np.float32))
+            frames_b.append(last_b)
+
         mutual_pad_run = 0
         heard_speech = False
 
         for tick in range(max_frames):
             check_cancelled()
             # Cross-wire: feed Host B's previous 133 ms frame into session A, and Host A's into session B.
-            ws_a.send(json.dumps({"type": "input_audio_frame", "tick": tick, "audio": _float_to_pcm16_b64(last_b)}))
-            ws_b.send(json.dumps({"type": "input_audio_frame", "tick": tick, "audio": _float_to_pcm16_b64(last_a)}))
+            ws_a.send(json.dumps({
+                "type": "input_audio_buffer.append",
+                "event_id": f"a_{tick}",
+                "sglang": {"seq": tick},
+                "audio": _float_to_pcm16_b64(last_b),
+            }))
+            ws_b.send(json.dumps({
+                "type": "input_audio_buffer.append",
+                "event_id": f"b_{tick}",
+                "sglang": {"seq": tick},
+                "audio": _float_to_pcm16_b64(last_a),
+            }))
 
-            msg_a = json.loads(ws_a.recv())
-            msg_b = json.loads(ws_b.recv())
+            msg_a = _ws_read_until(ws_a, audio_event_types, label=f"host_a tick {tick}")
+            msg_b = _ws_read_until(ws_b, audio_event_types, label=f"host_b tick {tick}")
 
-            out_a = _pcm16_b64_to_float(str(msg_a.get("audio") or msg_a.get("delta") or ""))
-            out_b = _pcm16_b64_to_float(str(msg_b.get("audio") or msg_b.get("delta") or ""))
+            out_a = _pcm16_b64_to_float(str(msg_a.get("delta") or msg_a.get("audio") or ""))
+            out_b = _pcm16_b64_to_float(str(msg_b.get("delta") or msg_b.get("audio") or ""))
             frames_a.append(out_a)
             frames_b.append(out_b)
             last_a, last_b = out_a, out_b
@@ -585,6 +708,13 @@ def _run_crosswired_websocket_scene(
                 break
             if heard_speech and tick >= MIN_SCENE_FRAMES and mutual_pad_run >= MUTUAL_PAD_FRAMES:
                 break
+
+        for sock in (ws_a, ws_b):
+            try:
+                sock.send(json.dumps({"type": "sglang.input_audio.end", "event_id": "end"}))
+                sock.send(json.dumps({"type": "session.close", "event_id": "close"}))
+            except Exception:
+                pass
 
         return np.concatenate(frames_a), np.concatenate(frames_b)
     finally:

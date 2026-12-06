@@ -275,8 +275,22 @@
     renderAll();
   }
 
+  function showRunError(message) {
+    const banner = $("run-error-banner");
+    const pre = $("run-error-text");
+    if (!banner || !pre) return;
+    if (message) {
+      pre.textContent = String(message);
+      banner.hidden = false;
+    } else {
+      pre.textContent = "";
+      banner.hidden = true;
+    }
+  }
+
   function startPollingRun(runId) {
     clearInterval(state.pollTimer);
+    showRunError("");
     $("run-pill").hidden = false;
     state.pollTimer = setInterval(async () => {
       try {
@@ -288,8 +302,13 @@
           clearInterval(state.pollTimer);
           state.pollTimer = null;
           $("run-pill").hidden = true;
-          if (run.error) toast(run.error, true);
-          else if (run.message) toast(run.message);
+          if (run.error) {
+            showRunError(run.error);
+            toast(run.error.split("\n")[0], true);
+          } else if (run.message) {
+            showRunError("");
+            toast(run.message);
+          }
           if (state.project) {
             const fresh = await api.request("GET", `/project?id=${encodeURIComponent(state.project.project_id)}`);
             const spk = await api.request("GET", "/speakers");
@@ -1408,6 +1427,8 @@
   }));
 
   // --- Boot ---
+  $("btn-dismiss-error").addEventListener("click", () => showRunError(""));
+
   const init = guard(async () => {
     const boot = await api.request("GET", "/boot");
     state.boot = boot;
