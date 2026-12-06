@@ -69,6 +69,29 @@ class PodcastPageServices:
         )
 
 
+def _script_options(body: dict[str, Any], project: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "topic_or_draft": str(body.get("topic_or_draft", project.get("topic_or_draft") or "")),
+        "input_mode": str(body.get("input_mode") or project.get("input_mode") or "topic"),
+        "host_a": project["speakers"]["host_a"],
+        "host_b": project["speakers"]["host_b"],
+        "scene_count": int(body.get("scene_count") or 4),
+        "target_seconds": body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
+        "language": str(body.get("language") or project.get("language") or "auto"),
+    }
+
+
+def _scenario_options(body: dict[str, Any], host_a: str, host_b: str) -> dict[str, Any]:
+    return {
+        "topic_idea": str(body.get("topic") or body.get("topic_idea") or ""),
+        "persona_hint": str(body.get("persona_hint") or body.get("personas") or ""),
+        "background_hint": str(body.get("background_hint") or body.get("background") or ""),
+        "language": str(body.get("language") or "auto"),
+        "host_a_name": host_a,
+        "host_b_name": host_b,
+    }
+
+
 def _writer_kwargs(body: dict[str, Any]) -> dict[str, Any]:
     w = body.get("writer") if isinstance(body.get("writer"), dict) else {}
     return {
@@ -253,18 +276,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def script_prompt(id: str, request: Request, body: dict = Body(default={})):
         owner_of(request)
         proj = store().load(id)
-        source = str(body.get("topic_or_draft") if "topic_or_draft" in body else proj.get("topic_or_draft") or "")
-        input_mode = str(body.get("input_mode") or proj.get("input_mode") or "topic")
-        lang = str(body.get("language") or proj.get("language") or "auto")
-        prompt = planner.build_script_prompt(
-            source,
-            input_mode=input_mode,
-            host_a=proj["speakers"]["host_a"],
-            host_b=proj["speakers"]["host_b"],
-            scene_count=int(body.get("scene_count") or 4),
-            target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
-            language=lang,
-        )
+        prompt = planner.build_script_prompt(**_script_options(body, proj))
         return {"prompt": prompt}
 
     def _apply_parsed_speakers(proj: dict[str, Any], parsed_speakers: dict[str, dict[str, Any]] | None) -> int:
@@ -325,20 +337,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         owner = owner_of(request)
         st = store()
         snap = st.load(id)
-        source = str(body.get("topic_or_draft") if "topic_or_draft" in body else snap.get("topic_or_draft") or "")
-        input_mode = str(body.get("input_mode") or snap.get("input_mode") or "topic")
-        lang = str(body.get("language") or snap.get("language") or "auto")
+        options = _script_options(body, snap)
         with owner_context(owner):
-            res = planner.generate_script_scenes(
-                source,
-                input_mode=input_mode,
-                host_a=snap["speakers"]["host_a"],
-                host_b=snap["speakers"]["host_b"],
-                scene_count=int(body.get("scene_count") or 4),
-                target_seconds=body.get("target_seconds") or podcast_schema.DEFAULT_SCENE_DURATION_S,
-                language=lang,
-                **_writer_kwargs(body),
-            )
+            res = planner.generate_script_scenes(**options, **_writer_kwargs(body))
 
         speakers_updated = 0
 
@@ -349,8 +350,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             if "language" in body:
                 proj["language"] = body["language"]
             speakers_updated = _apply_parsed_speakers(proj, res.get("speakers"))
-            proj["topic_or_draft"] = source
-            proj["input_mode"] = input_mode
+            proj["topic_or_draft"] = options["topic_or_draft"]
+            proj["input_mode"] = options["input_mode"]
             proj["scenes"] = res["scenes"]
 
         replace_script(st, id, mutate)
@@ -1035,14 +1036,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def live_scenario_prompt_route(request: Request, id: str | None = None, body: dict = Body(...)):
         owner_of(request)
         name_a, name_b = _host_names_for_project(id)
-        prompt = planner.build_live_scenario_prompt(
-            str(body.get("topic") or body.get("topic_idea") or ""),
-            persona_hint=str(body.get("persona_hint") or body.get("personas") or ""),
-            background_hint=str(body.get("background_hint") or body.get("background") or ""),
-            language=str(body.get("language") or "auto"),
-            host_a_name=name_a,
-            host_b_name=name_b,
-        )
+        prompt = planner.build_live_scenario_prompt(**_scenario_options(body, name_a, name_b))
         return {"prompt": prompt}
 
     @app.post(f"{API}/live/scenarios/parse", include_in_schema=False)
@@ -1071,12 +1065,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         name_a, name_b = _host_names_for_project(id)
         with owner_context(owner):
             generated = planner.generate_live_scenario(
-                str(body.get("topic") or body.get("topic_idea") or ""),
-                persona_hint=str(body.get("persona_hint") or body.get("personas") or ""),
-                background_hint=str(body.get("background_hint") or body.get("background") or ""),
-                language=str(body.get("language") or "auto"),
-                host_a_name=name_a,
-                host_b_name=name_b,
+                **_scenario_options(body, name_a, name_b),
                 **_writer_kwargs(body),
             )
         scn_store = scenario_store()

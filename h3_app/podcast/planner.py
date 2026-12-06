@@ -398,6 +398,42 @@ def parse_script_reply(
     return {"title": title, "speakers": parsed_speakers, "scenes": scenes, "warnings": warnings}
 
 
+def _request_plan(
+    full_prompt: str,
+    *,
+    target: str,
+    system_prompt: str,
+    temperature: float,
+    writer_backend: str,
+    gemini_model: str,
+    gemini_api_key: str,
+    openai_model: str,
+    openai_api_key: str,
+    openai_base_url: str,
+) -> tuple[str, str]:
+    user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
+    raw_reply, status = writer_common.write_prompt(
+        prompt=user_part,
+        request_text=user_part,
+        backend=writer_backend,
+        model=gemini_model,
+        temporary_api_key=gemini_api_key,
+        openai_model=openai_model,
+        openai_api_key=openai_api_key,
+        openai_base_url=openai_base_url,
+        target=target,
+        system_path=Path(__file__),
+        media_values=(),
+        context="",
+        temperature=temperature,
+        json_output=True,
+        system_prompt_override=system_prompt,
+    )
+    if status.startswith("Prompt enhancement failed"):
+        raise H3Error(status)
+    return raw_reply, status
+
+
 def generate_script_scenes(
     topic_or_draft: str,
     *,
@@ -425,26 +461,18 @@ def generate_script_scenes(
         target_seconds=dur_s,
         language=language,
     )
-    user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
-    raw_reply, status = writer_common.write_prompt(
-        prompt=user_part,
-        request_text=user_part,
-        backend=writer_backend,
-        model=gemini_model,
-        temporary_api_key=gemini_api_key,
+    raw_reply, status = _request_plan(
+        full_prompt,
+        target="Podcast Script Planner",
+        system_prompt=SCRIPT_SYSTEM_PROMPT,
+        temperature=0.65,
+        writer_backend=writer_backend,
+        gemini_model=gemini_model,
+        gemini_api_key=gemini_api_key,
         openai_model=openai_model,
         openai_api_key=openai_api_key,
         openai_base_url=openai_base_url,
-        target="Podcast Script Planner",
-        system_path=Path(__file__),
-        media_values=(),
-        context="",
-        temperature=0.65,
-        json_output=True,
-        system_prompt_override=SCRIPT_SYSTEM_PROMPT,
     )
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
     parsed = parse_script_reply(
         raw_reply,
         host_a_name=(host_a or {}).get("name") or "Alex",
@@ -539,26 +567,18 @@ def propose_sfx_cues(
 ) -> dict[str, Any]:
     """Use the built-in LLM to propose sparse scene-relative SFX cues."""
     full_prompt = build_sfx_prompt(project)
-    user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
-    raw_reply, status = writer_common.write_prompt(
-        prompt=user_part,
-        request_text=user_part,
-        backend=writer_backend,
-        model=gemini_model,
-        temporary_api_key=gemini_api_key,
+    raw_reply, status = _request_plan(
+        full_prompt,
+        target="Podcast SFX Planner",
+        system_prompt=SFX_SYSTEM_PROMPT,
+        temperature=0.5,
+        writer_backend=writer_backend,
+        gemini_model=gemini_model,
+        gemini_api_key=gemini_api_key,
         openai_model=openai_model,
         openai_api_key=openai_api_key,
         openai_base_url=openai_base_url,
-        target="Podcast SFX Planner",
-        system_path=Path(__file__),
-        media_values=(),
-        context="",
-        temperature=0.5,
-        json_output=True,
-        system_prompt_override=SFX_SYSTEM_PROMPT,
     )
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
     by_scene = parse_sfx_reply(raw_reply, project)
     total = sum(len(v) for v in by_scene.values())
     return {"by_scene": by_scene, "count": total, "status": status}
@@ -690,26 +710,18 @@ def generate_live_scenario(
         host_a_name=host_a_name,
         host_b_name=host_b_name,
     )
-    user_part = full_prompt.split("\n\n---\n\n", 1)[-1]
-    raw_reply, status = writer_common.write_prompt(
-        prompt=user_part,
-        request_text=user_part,
-        backend=writer_backend,
-        model=gemini_model,
-        temporary_api_key=gemini_api_key,
+    raw_reply, status = _request_plan(
+        full_prompt,
+        target="Live Studio Scenario Generator",
+        system_prompt=LIVE_SCENARIO_SYSTEM_PROMPT,
+        temperature=0.75,
+        writer_backend=writer_backend,
+        gemini_model=gemini_model,
+        gemini_api_key=gemini_api_key,
         openai_model=openai_model,
         openai_api_key=openai_api_key,
         openai_base_url=openai_base_url,
-        target="Live Studio Scenario Generator",
-        system_path=Path(__file__),
-        media_values=(),
-        context="",
-        temperature=0.75,
-        json_output=True,
-        system_prompt_override=LIVE_SCENARIO_SYSTEM_PROMPT,
     )
-    if status.startswith("Prompt enhancement failed"):
-        raise H3Error(status)
     parsed = parse_live_scenario_reply(
         raw_reply,
         fallback_language=language,
