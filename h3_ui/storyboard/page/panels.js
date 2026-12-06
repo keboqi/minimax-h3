@@ -971,8 +971,11 @@
 
     const applyProfileNow = async () => {
       state.confirmProfile = false;
-      const data = await act(() => request("POST", boardUrl("/profile")),
-        "Applied your current MiniMax H3 settings. Scenes made with the old ones are out of date.");
+      const skipResolution = Boolean(state.skipProfileResolution);
+      const data = await act(() => request("POST", boardUrl("/profile"), {skip_resolution: skipResolution}),
+        skipResolution
+          ? "Applied your current MiniMax H3 settings (kept storyboard resolution). Scenes made with the old ones are out of date."
+          : "Applied your current MiniMax H3 settings. Scenes made with the old ones are out of date.");
       if (data) applyBoard(data);
     };
 
@@ -1010,21 +1013,43 @@
             "/score-settings",
             "auto_score",
           )),
-        state.boot.gpu && [
-          button("Use my current MiniMax H3 settings", () => {
-            if (state.board.done > 0 && !state.confirmProfile) {
-              state.confirmProfile = true;
-              renderInspector();
-              return;
-            }
-            applyProfileNow();
-          }),
-          state.confirmProfile ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Apply MiniMax H3 settings"},
-            h("p", {}, `Applying your current MiniMax H3 settings will mark ${state.board.done} generated scene(s) out of date.`),
-            button("Apply settings", applyProfileNow, "btn primary"),
-            button("Cancel", () => { state.confirmProfile = false; renderInspector(); }))
-            : h("p", {className: "small muted"}, "Scenes made with the old settings will need generating again."),
-        ],
+        state.boot.gpu && (() => {
+          const confirmText = () => state.skipProfileResolution
+            ? `Applying your current MiniMax H3 settings (keeping this storyboard's resolution) will mark ${state.board.done} generated scene(s) out of date.`
+            : `Applying your current MiniMax H3 settings will mark ${state.board.done} generated scene(s) out of date.`;
+          const hintText = () => state.skipProfileResolution
+            ? "Keep this storyboard's current resolution. Scenes made with the old settings will need generating again."
+            : "Scenes made with the old settings will need generating again.";
+          const note = state.confirmProfile
+            ? h("p", {}, confirmText())
+            : h("p", {className: "small muted"}, hintText());
+          return [
+            button("Use my current MiniMax H3 settings", () => {
+              if (state.board.done > 0 && !state.confirmProfile) {
+                state.confirmProfile = true;
+                renderInspector();
+                return;
+              }
+              applyProfileNow();
+            }),
+            h("label", {className: "check-label"},
+              h("input", {
+                type: "checkbox",
+                id: "skip-profile-resolution",
+                checked: state.skipProfileResolution,
+                onchange: (event) => {
+                  state.skipProfileResolution = event.target.checked;
+                  note.textContent = state.confirmProfile ? confirmText() : hintText();
+                },
+              }),
+              "Skip resolution"),
+            state.confirmProfile ? h("div", {className: "confirm", role: "alertdialog", "aria-label": "Apply MiniMax H3 settings"},
+              note,
+              button("Apply settings", applyProfileNow, "btn primary"),
+              button("Cancel", () => { state.confirmProfile = false; renderInspector(); }))
+              : note,
+          ];
+        })(),
         h("label", {className: "field"}, "Storyboard name", name),
         button("Rename", async () => {
           const data = await act(() => request("PATCH", boardUrl(), {name: name.value}), "Renamed.");

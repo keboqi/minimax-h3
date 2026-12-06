@@ -239,10 +239,17 @@ class StoryboardPageTests(unittest.TestCase):
         board = self.create()
         owner = self.store.verify_owner(self.client.cookies[COOKIE])
         self.assertEqual(self.client.post(f"{API}/boards/{board['id']}/profile").status_code, 400)
-        self.handlers.capture_settings(owner, {"width": 1234}, {})
+        original = self.service.load(owner, board["id"])["profile"]
+        self.handlers.capture_settings(owner, {"width": 1234, "height": 640, "steps": 14}, {})
+        skipped = self.client.post(f"{API}/boards/{board['id']}/profile", json={"skip_resolution": True})
+        self.assertEqual(skipped.status_code, 200)
+        profile = self.service.load(owner, board["id"])["profile"]
+        self.assertEqual((profile["width"], profile["height"]), (original["width"], original["height"]))
+        self.assertEqual(profile["steps"], 14)
         applied = self.client.post(f"{API}/boards/{board['id']}/profile")
         self.assertEqual(applied.status_code, 200)
-        self.assertEqual(self.service.load(owner, board["id"])["profile"]["width"], 1234)
+        profile = self.service.load(owner, board["id"])["profile"]
+        self.assertEqual((profile["width"], profile["height"]), (1234, 640))
 
     def test_a_run_finishes_in_the_background_and_reports_its_takes(self):
         board = self.create()

@@ -417,9 +417,13 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
 
     @app.post(f"{api}/boards/{{storyboard_id}}/profile", include_in_schema=False)
     @guarded
-    def apply_profile(storyboard_id: str, request: Request):
+    def apply_profile(storyboard_id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
-        handlers.apply_profile(owner, storyboard_id)
+        handlers.apply_profile(
+            owner,
+            storyboard_id,
+            skip_resolution=bool((body or {}).get("skip_resolution", False)),
+        )
         return payload(owner, storyboard_id)
 
     # Scenes ----------------------------------------------------------------

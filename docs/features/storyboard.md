@@ -27,7 +27,8 @@ Either can be changed per scene. In Studio, the storyboard copies your current
 **MiniMax H3** settings, as last saved on the MiniMax H3 page,
 and keeps them, so every scene matches;
 **Settings › Use my current MiniMax H3 settings** replaces them later and
-marks every scene out of date.
+marks every scene out of date (**Skip resolution** is on by default so changing
+settings keeps the storyboard's current width and height).
 
 To turn a full story or short idea into scenes, choose a scene count (2–24), the usual
 scene length and the connection style, then click **Rewrite / extend into scenes**. The

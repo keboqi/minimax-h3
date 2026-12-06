@@ -195,8 +195,13 @@ class StoryboardHandlers(StoryboardApiHandlers):
             raise H3Error("Open MiniMax H3 in Studio first so Storyboard can read your current settings.")
         return self._profile_for(owner)
 
-    def apply_profile(self, owner, storyboard_id):
-        self.service.apply_profile(owner, storyboard_id, self.current_h3_profile(owner))
+    def apply_profile(self, owner, storyboard_id, *, skip_resolution: bool = False):
+        self.service.apply_profile(
+            owner,
+            storyboard_id,
+            self.current_h3_profile(owner),
+            skip_resolution=skip_resolution,
+        )
 
     def enhance(self, owner, storyboard_id, scene_id, writer: dict[str, Any] | None = None) -> str:
         """Improve the scene's prompt with the MiniMax H3 prompt writer and its settings."""

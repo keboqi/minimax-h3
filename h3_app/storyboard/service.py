@@ -289,9 +289,14 @@ class StoryboardService:
             board["auto_score"] = bool(auto_score)
         return self.change(owner, storyboard_id, edit)[0]
 
-    def apply_profile(self, owner, storyboard_id, profile):
+    def apply_profile(self, owner, storyboard_id, profile, *, skip_resolution: bool = False):
         def edit(board):
-            board["profile"] = profile
+            updated = dict(profile)
+            if skip_resolution:
+                for field in ("width", "height"):
+                    if field in board["profile"]:
+                        updated[field] = board["profile"][field]
+            board["profile"] = updated
         return self.change(owner, storyboard_id, edit)[0]
 
     # Scenes ----------------------------------------------------------------

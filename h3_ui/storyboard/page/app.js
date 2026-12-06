@@ -29,7 +29,7 @@
   const state = {
     boot: null, board: null, sceneId: null, previewTake: null, compareTakeId: null, pendingSeekTime: null,
     panel: null, inspectorTab: "prompt", question: null,
-    confirmProfile: false, confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
+    confirmProfile: false, skipProfileResolution: true, confirmClearTakes: false, confirmDeleteBoard: false, confirmDeleteScene: false,
     editingCast: null, confirmVersionAction: null, pendingMove: null, storage: null,
     previousPrompts: new Map(), dragSceneId: null, dragInsertAfter: false, deletingTake: null, addingTake: false,
     manualTakeFit: "resize",

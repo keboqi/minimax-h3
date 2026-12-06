@@ -1605,3 +1605,90 @@ test("refined UI renders collision-free timeline, prompt syntax chips, timing me
   page.renderInspector();
   assert.equal(findAll(nodes.inspector, (n) => n.className === "storage-meter").length, 1);
 });
+
+test("Settings Use my current MiniMax H3 settings defaults Skip resolution on and forwards it", async () => {
+  const find = (root, matches) => matches(root) ? root
+    : root?.children?.map((child) => find(child, matches)).find(Boolean);
+  const h = (tag, props = {}, ...children) => ({
+    tag, props, ...props, style: {}, dataset: {}, classList: {toggle() {}},
+    textTracks: {addEventListener() {}},
+    addEventListener() {},
+    textContent: children.filter((c) => typeof c === "string").join(""),
+    children: children.flat(Infinity).filter(Boolean),
+    replaceChildren(...nodes) { this.children = nodes.filter(Boolean); },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceWith(node) { Object.assign(this, node); },
+    setAttribute(key, value) { this.props[key] = value; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  });
+  const nodes = {inspector: h("aside", {id: "inspector"}), library: h("dialog", {id: "library"})};
+  const $ = (id) => {
+    if (!nodes[id]) nodes[id] = find(nodes.inspector, (node) => node?.id === id) || h("div", {id});
+    return nodes[id];
+  };
+  const requests = [];
+  const context = pageContext({
+    H3PageCommon: {
+      $, h,
+      visibleArea: () => ({top: 0, bottom: 800}),
+      createToast: () => ({toast() {}}),
+      scoreTone: () => "",
+      decisionScoreChips: () => [],
+      llmReviewNodes: () => [],
+      copyToClipboard() {},
+    },
+    document: {
+      addEventListener() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElementNS: () => h("svg"),
+    },
+    setTimeout() {}, clearTimeout() {},
+    fetch: async (url, {method, body}) => {
+      requests.push({url, method, body: body ? JSON.parse(body) : null});
+      return {ok: true, json: async () => page.state.board};
+    },
+  });
+  vm.runInContext(source.replace(/  start\(\);\s*\}\)\(\);\s*$/,
+    "  globalThis.page = {state, renderInspector};\n})();"), context);
+  const page = context.page;
+  const item = {
+    id: "scene-A", number: 1, title: "Opening", mode: "Text to video", prompt: "Shot",
+    seconds: 5, added_seconds: 5, flow: false, kind: "generated", state: "draft", state_label: "Not generated",
+    issues: [], takes: [], in_use: null, cast: [], ref_images: [], ref_audios: [], ref_videos: [],
+  };
+  page.state.boot = {
+    gpu: true, seconds: [5, 15], overlaps: [39], max_takes: 4,
+    boards: [{id: "board-A", name: "Board A", generated: false}],
+    subtitle_languages: ["Spanish"], subtitle_models: ["gemma"],
+    writer: {gemini_models: ["gemini-2.5-flash"], gemini_default: "gemini-2.5-flash", openai_models: ["gpt-4o"]},
+  };
+  page.state.board = {
+    id: "board-A", name: "Board A", total: "0:05", done: 0, pending: 1, queue: [],
+    auto_subtitles: false, auto_score: false, subtitle_language: "Spanish",
+    scenes: [item], cast: [], versions: [],
+  };
+  page.state.sceneId = item.id;
+  page.state.panel = "settings";
+  page.renderInspector();
+
+  const skip = find(nodes.inspector, (node) => node?.id === "skip-profile-resolution");
+  assert.ok(skip);
+  assert.equal(skip.checked, true);
+  assert.equal(page.state.skipProfileResolution, true);
+
+  const applyButton = find(nodes.inspector, (node) => node?.tag === "button" && node.textContent === "Use my current MiniMax H3 settings");
+  assert.ok(applyButton);
+  await applyButton.onclick();
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "/storyboard/api/boards/board-A/profile");
+  assert.deepEqual(requests[0].body, {skip_resolution: true});
+
+  skip.checked = false;
+  skip.onchange({target: skip});
+  assert.equal(page.state.skipProfileResolution, false);
+  await applyButton.onclick();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].body, {skip_resolution: false});
+});
