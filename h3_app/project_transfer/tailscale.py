@@ -70,9 +70,30 @@ def _socks5_available() -> bool:
     return importlib.util.find_spec("socksio") is not None
 
 
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 class Tailscale:
-    def __init__(self, key: str = "", *, state: Path | None = None):
+    def __init__(
+        self,
+        key: str = "",
+        *,
+        state: Path | None = None,
+        hostname: str = "",
+        advertise_exit_node: bool = False,
+    ):
         key = (key or "").strip()
+        hostname = (hostname or "").strip()
+        advertise_exit_node = bool(advertise_exit_node)
+        extra_flags: list[str] = []
+        if hostname:
+            extra_flags.append(f"--hostname={hostname}")
+        if advertise_exit_node:
+            extra_flags.append("--advertise-exit-node")
         self.directory = TemporaryDirectory(prefix="prism-tailscale-")
         root = Path(self.directory.name)
         self.socket = root / "control.sock"
@@ -119,10 +140,12 @@ class Tailscale:
                 daemon_log=daemon_log,
             )
             backend_state = status.get("BackendState")
+            applied_flags = False
             if backend_state != "Running" and has_state and backend_state != "NeedsLogin":
                 # Persisted node state already exists; resume without re-sending a possibly single-use auth key.
                 try:
-                    self.run("up", "--accept-dns=false", "--timeout=12s", timeout=15)
+                    self.run("up", "--accept-dns=false", *extra_flags, "--timeout=12s", timeout=15)
+                    applied_flags = True
                     backend_state = self.status().get("BackendState")
                 except (OSError, ValueError, subprocess.SubprocessError, H3Error) as resume_exc:
                     _logger.warning("Tailscale resume from saved state failed: %s", _redact(str(resume_exc), key))
@@ -140,9 +163,15 @@ class Tailscale:
                 try:
                     with os.fdopen(fd, "w") as handle:
                         handle.write(key)
-                    self.run("up", f"--auth-key=file:{key_path}", "--accept-dns=false", "--timeout=12s", timeout=15)
+                    self.run(
+                        "up", f"--auth-key=file:{key_path}", "--accept-dns=false", *extra_flags, "--timeout=12s",
+                        timeout=15,
+                    )
+                    applied_flags = True
                 finally:
                     key_path.unlink(missing_ok=True)
+            elif extra_flags and not applied_flags:
+                self.run("set", *extra_flags, timeout=15)
         except (OSError, ValueError, subprocess.SubprocessError, H3Error) as exc:
             _logger.warning("Tailscale connection failed: %s", _redact(str(exc), key))
             self.close()
@@ -310,7 +339,14 @@ def peer_target(peer_id: str) -> tuple[Peer, str]:
     raise H3Error("The selected Workshop is no longer reachable on Tailscale.")
 
 
-def start_workshop(app, state: Path, *, on_ready=None):
+def start_workshop(
+    app,
+    state: Path,
+    *,
+    on_ready=None,
+    hostname: str | None = None,
+    advertise_exit_node: bool | None = None,
+):
     """Serve only transfer routes on a loopback listener exposed to the tailnet."""
     from threading import Thread
 
@@ -319,6 +355,14 @@ def start_workshop(app, state: Path, *, on_ready=None):
     key = (os.getenv("tailscale_persistent") or os.getenv("TAILSCALE_PERSISTENT") or "").strip()
     if not key and not _has_state_file(state):
         return
+    resolved_hostname = (
+        os.getenv("H3_TAILSCALE_WORKSHOP_HOSTNAME", "") if hostname is None else hostname
+    ).strip()
+    resolved_exit_node = (
+        _env_truthy("H3_TAILSCALE_WORKSHOP_EXIT_NODE", default=False)
+        if advertise_exit_node is None
+        else bool(advertise_exit_node)
+    )
 
     def commit_ready() -> None:
         if on_ready is None:
@@ -335,7 +379,12 @@ def start_workshop(app, state: Path, *, on_ready=None):
             # Bind before handing the socket to Uvicorn so Serve always targets this listener.
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
-                connection = Tailscale(key, state=state)
+                ts_kwargs: dict[str, object] = {"state": state}
+                if resolved_hostname:
+                    ts_kwargs["hostname"] = resolved_hostname
+                if resolved_exit_node:
+                    ts_kwargs["advertise_exit_node"] = True
+                connection = Tailscale(key, **ts_kwargs)
                 if not had_state and _has_state_file(state):
                     # Persist the freshly enrolled node key immediately so a single-use key is never lost.
                     commit_ready()

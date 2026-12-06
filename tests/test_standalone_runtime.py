@@ -342,6 +342,8 @@ class StandaloneRuntimeTests(unittest.TestCase):
             ):
                 os.environ.pop("tailscale_persistent", None)
                 os.environ.pop("TAILSCALE_PERSISTENT", None)
+                os.environ.pop("H3_TAILSCALE_WORKSHOP_HOSTNAME", None)
+                os.environ.pop("H3_TAILSCALE_WORKSHOP_EXIT_NODE", None)
                 tailscale.start_workshop(object(), state, on_ready=on_ready)
 
             ts_cls.assert_called_once_with("", state=state)
@@ -349,6 +351,133 @@ class StandaloneRuntimeTests(unittest.TestCase):
             on_ready.assert_called_once()
             fake_server.run.assert_called_once()
             fake_conn.close.assert_called_once()
+
+    def test_tailscale_applies_hostname_and_exit_node_on_enroll_and_running_state(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            # 1. Fresh enrollment passes --hostname and --advertise-exit-node to tailscale up.
+            fresh_state = Path(directory) / "fresh.state"
+            proc = Mock()
+            proc.poll.return_value = None
+
+            def fake_popen(cmd, **kwargs):
+                sock = Path(next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--socket=")))
+                sock.write_text("", encoding="utf-8")
+                return proc
+
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(tailscale.Tailscale, "status", return_value={"BackendState": "NeedsLogin"}),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale(
+                    "tskey-auth-fresh",
+                    state=fresh_state,
+                    hostname="persistent",
+                    advertise_exit_node=True,
+                )
+                try:
+                    run_mock.assert_called_once()
+                    args = run_mock.call_args.args
+                    self.assertEqual(args[0], "up")
+                    self.assertTrue(args[1].startswith("--auth-key=file:"))
+                    self.assertIn("--accept-dns=false", args)
+                    self.assertIn("--hostname=persistent", args)
+                    self.assertIn("--advertise-exit-node", args)
+                finally:
+                    conn.close()
+
+            # 2. Already-running persisted node updates hostname and exit node via tailscale set.
+            saved_state = Path(directory) / "saved.state"
+            saved_state.write_text('{"_current-profile": "1"}', encoding="utf-8")
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(tailscale.Tailscale, "status", return_value={"BackendState": "Running"}),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale(
+                    "tskey-auth-old",
+                    state=saved_state,
+                    hostname="persistent",
+                    advertise_exit_node=True,
+                )
+                try:
+                    run_mock.assert_called_once_with(
+                        "set", "--hostname=persistent", "--advertise-exit-node", timeout=15,
+                    )
+                finally:
+                    conn.close()
+
+            # 3. Stopped persisted node passes --hostname and --advertise-exit-node to resume up.
+            with (
+                patch.object(tailscale, "_find_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+                patch.object(tailscale.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(
+                    tailscale.Tailscale,
+                    "status",
+                    side_effect=[{"BackendState": "Stopped"}, {"BackendState": "Running"}],
+                ),
+                patch.object(tailscale.Tailscale, "run") as run_mock,
+                patch.object(tailscale.time, "sleep"),
+            ):
+                conn = tailscale.Tailscale(
+                    "tskey-auth-old",
+                    state=saved_state,
+                    hostname="persistent",
+                    advertise_exit_node=True,
+                )
+                try:
+                    run_mock.assert_called_once_with(
+                        "up", "--accept-dns=false", "--hostname=persistent", "--advertise-exit-node", "--timeout=12s",
+                        timeout=15,
+                    )
+                finally:
+                    conn.close()
+
+    def test_start_workshop_forwards_hostname_and_exit_node_from_env(self):
+        from h3_app.project_transfer import tailscale
+
+        with TemporaryDirectory() as directory:
+            state = Path(directory) / "tailscale-workshop.state"
+            state.write_text('{"_current-profile": "1"}', encoding="utf-8")
+            fake_conn = Mock()
+            fake_server = Mock()
+
+            class SyncThread:
+                def __init__(self, target, **_kwargs):
+                    self._target = target
+
+                def start(self):
+                    self._target()
+
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "H3_TAILSCALE_WORKSHOP_HOSTNAME": "persistent",
+                        "H3_TAILSCALE_WORKSHOP_EXIT_NODE": "1",
+                    },
+                    clear=False,
+                ),
+                patch.object(tailscale, "Tailscale", return_value=fake_conn) as ts_cls,
+                patch("threading.Thread", SyncThread),
+                patch("uvicorn.Server", return_value=fake_server),
+            ):
+                os.environ.pop("tailscale_persistent", None)
+                os.environ.pop("TAILSCALE_PERSISTENT", None)
+                tailscale.start_workshop(object(), state)
+
+            ts_cls.assert_called_once_with(
+                "",
+                state=state,
+                hostname="persistent",
+                advertise_exit_node=True,
+            )
 
 
 if __name__ == "__main__":

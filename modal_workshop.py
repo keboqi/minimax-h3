@@ -36,13 +36,18 @@ APP = os.getenv("H3_MODAL_WORKSHOP_APP_NAME", "minimax-h3-workshop")
 VOL = os.getenv("H3_MODAL_VOLUME", "minimax-h3-data")
 LABEL = os.getenv("H3_MODAL_WORKSHOP_LABEL", "workshop-cpu")
 SCALEDOWN_WINDOW = int(os.getenv("H3_MODAL_SCALEDOWN_WINDOW", "300"))
+MIN_CONTAINERS = int(os.getenv("H3_MODAL_WORKSHOP_MIN_CONTAINERS", "1"))
 PROXY_AUTH = os.getenv("H3_MODAL_PROXY_AUTH", "0") != "0"
 HF_SECRET_NAME = os.getenv("H3_MODAL_HF_SECRET", "custom-secret").strip()
 TAILSCALE_SECRET_NAME = (
     os.getenv("H3_MODAL_WORKSHOP_TAILSCALE_SECRET", "").strip()
     or os.getenv("H3_MODAL_TAILSCALE_SECRET", "").strip()
 )
-PERSISTENT_WORKSHOP = os.getenv("H3_MODAL_TAILSCALE_PERSISTENT", "0") == "1"
+PERSISTENT_WORKSHOP = os.getenv("H3_MODAL_TAILSCALE_PERSISTENT", "1") == "1"
+TAILSCALE_HOSTNAME = os.getenv("H3_TAILSCALE_WORKSHOP_HOSTNAME", "persistent").strip()
+TAILSCALE_EXIT_NODE = os.getenv("H3_TAILSCALE_WORKSHOP_EXIT_NODE", "1").strip().lower() not in (
+    "", "0", "false", "no", "off",
+)
 LOCAL_WORKSPACE = os.getenv("H3_MODAL_WORKSHOP_LOCAL", "0") == "1"
 
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
@@ -78,6 +83,8 @@ if TAILSCALE_SECRET_NAME or PERSISTENT_WORKSHOP:
     tailscale_env = {
         "H3_MODAL_TAILSCALE_PERSISTENT": "1" if PERSISTENT_WORKSHOP else "0",
         "H3_TAILSCALE_WORKSHOP_TAG": os.getenv("H3_TAILSCALE_WORKSHOP_TAG", "tag:persistent"),
+        "H3_TAILSCALE_WORKSHOP_HOSTNAME": TAILSCALE_HOSTNAME,
+        "H3_TAILSCALE_WORKSHOP_EXIT_NODE": "1" if TAILSCALE_EXIT_NODE else "0",
     }
     if TAILSCALE_SECRET_NAME:
         tailscale_env["H3_MODAL_TAILSCALE_SECRET"] = TAILSCALE_SECRET_NAME
@@ -168,6 +175,9 @@ def cpu_studio_env() -> dict[str, str]:
             "H3_CPU_ONLY": "1",
         }
     )
+    if TAILSCALE_SECRET_NAME or PERSISTENT_WORKSHOP:
+        env["H3_TAILSCALE_WORKSHOP_HOSTNAME"] = TAILSCALE_HOSTNAME
+        env["H3_TAILSCALE_WORKSHOP_EXIT_NODE"] = "1" if TAILSCALE_EXIT_NODE else "0"
     for name in ("MAISPEECH_API_KEY", "maispeech_api_key", "MAISPEECH_ENDPOINT", "maispeech_endpoint"):
         value = os.getenv(name, "").strip()
         if value:
@@ -182,9 +192,9 @@ def cpu_studio_env() -> dict[str, str]:
     timeout=21600,
     volumes={DATA.as_posix(): volume},
     secrets=secrets,
+    min_containers=MIN_CONTAINERS,
     max_containers=1,
     scaledown_window=SCALEDOWN_WINDOW,
-    **({"min_containers": 1} if PERSISTENT_WORKSHOP else {}),
 )
 @modal.concurrent(max_inputs=100)
 @modal.web_server(
