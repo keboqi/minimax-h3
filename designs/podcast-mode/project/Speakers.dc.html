@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Podcast Studio — Speaker Binding &amp; Shared Registry</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #097261; text-decoration: none; }
+    a:hover { color: #065a4c; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Slim Studio Topbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 18px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}}">
+    <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+          <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+          <path d="M12 18v4"></path>
+          <path d="M8 22h8"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">Podcast</span>
+      <div role="group" aria-label="Studio mode" style="display: inline-flex; padding: 2px; gap: 2px; border-radius: 8px; background: {{t.lane}}">
+        <span style="display: inline-flex; align-items: center; min-height: 26px; padding: 0 9px; border-radius: 6px; color: {{t.muted}}; font-size: 12px; font-weight: 600">Soundstage</span>
+        <span aria-current="page" style="display: inline-flex; align-items: center; min-height: 26px; padding: 0 9px; border-radius: 6px; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 700; box-shadow: {{t.shadowSm}}">Podcast · 3-Track</span>
+      </div>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <span style="font-weight: 600; font-size: 13px; color: {{t.text}}">Ep. 14 · Why 122B MoE Runs Live</span>
+      <span style="display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: {{t.muted}}">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{t.okDot}}"></span>
+        Shared Registry Synced
+      </span>
+    </div>
+
+    <span style="flex: 1"></span>
+
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+      <span style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; background: {{ vramBg }}; color: {{ vramFg }}; font-size: 12px; font-weight: 600; white-space: nowrap">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ vramDot }}"></span>
+        {{ vramText }}
+      </span>
+      <a href="Render.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid {{t.ink}}; border-radius: 8px; background: {{t.ink}}; color: {{t.inkFg}}; font-size: 12.5px; font-weight: 600">
+        Proceed to Haru Render
+      </a>
+    </div>
+  </header>
+
+  <!-- Tier 2: 5-Stage Pipeline Stepper -->
+  <nav aria-label="Podcast production stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 18px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}}">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">1</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Script</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">5 scenes</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <span aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">2</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Speakers</strong><span style="font-size: 11.5px; color: {{t.accent}}; font-weight: 600">2/2 bound · 24 kHz mono</span></span>
+    </span>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.line}}"></span>
+    <a href="Render.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Render</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">5/5 stems</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.line}}"></span>
+    <a href="AlignAndSFX.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 2px solid {{t.warn}}; color: {{t.warn}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Align &amp; SFX</strong><span style="font-size: 11.5px; color: {{t.warn}}">6 cues</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.line}}"></span>
+    <a href="MixAndExport.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 2px solid {{t.line}}; color: {{t.muted}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">5</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Mix &amp; Export</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">32 kHz</span></span>
+    </a>
+    <span style="flex: 1"></span>
+    <span class="mono" style="font-size: 11px; color: {{t.muted}}">Shared across Drama 3 · Soundstage · Podcast · 3 s–3 min 24 kHz mono</span>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px 18px; min-height: 0">
+
+    <!-- Top Band: Dual-Host Slot Cards -->
+    <section aria-label="Bound podcast hosts" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px">
+      <!-- Host A Slot -->
+      <div style="display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 14px; border: 2px solid {{ slotABorder }}; background: {{t.surface}}">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 10px">
+            <span style="width: 40px; height: 40px; border-radius: 999px; background: {{t.hostASoft}}; color: {{t.hostA}}; font-weight: 700; font-size: 14px; display: inline-flex; align-items: center; justify-content: center">AL</span>
+            <div style="display: flex; flex-direction: column">
+              <div style="display: flex; align-items: center; gap: 7px">
+                <strong class="display" style="font-size: 15px; color: {{t.text}}">Host A · {{ hostA.name }}</strong>
+                <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.hostASoft}}; color: {{t.hostA}}; font-size: 11px; font-weight: 700">{{ hostA.presetId }}</span>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">{{ hostA.style }} · Shared preset</span>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <button type="button" onClick="{{ togglePlayA }}" aria-label="Preview Host A reference audio" style="width: 36px; height: 36px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.hostA}}; display: inline-flex; align-items: center; justify-content: center">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+            </button>
+            <button type="button" onClick="{{ selectSlotA }}" aria-pressed="{{ isSlotAStr }}" style="min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{ slotABtnBorder }}; background: {{ slotABtnBg }}; color: {{ slotABtnFg }}; font-size: 12.5px; font-weight: 700">{{ slotABtnLabel }}</button>
+          </div>
+        </div>
+
+        <!-- Reference Audio Spec & VibeVoice Validation Strip -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: {{t.ok}}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+              24 kHz Mono · Silence-Trimmed
+            </span>
+            <span class="mono" style="font-size: 11.5px; color: {{t.text}}; font-weight: 600">{{ hostA.dur }}</span>
+            <span style="font-size: 11.5px; color: {{t.muted}}">(3 s–3 min valid)</span>
+          </div>
+          <span class="mono" style="padding: 2px 7px; border-radius: 6px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11px; color: {{t.hostA}}; font-weight: 700">Pan L20% (-0.20)</span>
+        </div>
+
+        <!-- Waveform Bar Preview + render_card Tags -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+          <div style="display: flex; flex-wrap: wrap; gap: 5px; font-size: 11.5px">
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.lane}}; color: {{t.text}}; font-weight: 600">Anchor: 20 s prefix</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.lane}}; color: {{t.muted}}">Backchannels: &ldquo;right&rdquo;, &ldquo;mm-hmm&rdquo;, &ldquo;interesting&rdquo;</span>
+          </div>
+          <span style="font-size: 11px; color: {{t.muted}}">Used in Drama 3 · Soundstage</span>
+        </div>
+      </div>
+
+      <!-- Host B Slot -->
+      <div style="display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 14px; border: 2px solid {{ slotBBorder }}; background: {{t.surface}}">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+          <div style="display: flex; align-items: center; gap: 10px">
+            <span style="width: 40px; height: 40px; border-radius: 999px; background: {{t.hostBSoft}}; color: {{t.hostB}}; font-weight: 700; font-size: 14px; display: inline-flex; align-items: center; justify-content: center">MY</span>
+            <div style="display: flex; flex-direction: column">
+              <div style="display: flex; align-items: center; gap: 7px">
+                <strong class="display" style="font-size: 15px; color: {{t.text}}">Host B · {{ hostB.name }}</strong>
+                <span class="mono" style="padding: 1px 6px; border-radius: 5px; background: {{t.hostBSoft}}; color: {{t.hostB}}; font-size: 11px; font-weight: 700">{{ hostB.presetId }}</span>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">{{ hostB.style }} · Shared preset</span>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <button type="button" onClick="{{ togglePlayB }}" aria-label="Preview Host B reference audio" style="width: 36px; height: 36px; border-radius: 999px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.hostB}}; display: inline-flex; align-items: center; justify-content: center">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+            </button>
+            <button type="button" onClick="{{ selectSlotB }}" aria-pressed="{{ isSlotBStr }}" style="min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{ slotBBtnBorder }}; background: {{ slotBBtnBg }}; color: {{ slotBBtnFg }}; font-size: 12.5px; font-weight: 700">{{ slotBBtnLabel }}</button>
+          </div>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.lineSoft}}">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <span style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: {{t.ok}}">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>
+              24 kHz Mono · Silence-Trimmed
+            </span>
+            <span class="mono" style="font-size: 11.5px; color: {{t.text}}; font-weight: 600">{{ hostB.dur }}</span>
+            <span style="font-size: 11.5px; color: {{t.muted}}">(3 s–3 min valid)</span>
+          </div>
+          <span class="mono" style="padding: 2px 7px; border-radius: 6px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-size: 11px; color: {{t.hostB}}; font-weight: 700">Pan R20% (+0.20)</span>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+          <div style="display: flex; flex-wrap: wrap; gap: 5px; font-size: 11.5px">
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.lane}}; color: {{t.text}}; font-weight: 600">Anchor: 20 s prefix</span>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.lane}}; color: {{t.muted}}">Backchannels: &ldquo;haha&rdquo;, &ldquo;wait, really?&rdquo;, &ldquo;totally&rdquo;</span>
+          </div>
+          <span style="font-size: 11px; color: {{t.muted}}">Used in Soundstage · Podcast</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom 2-Column Binding Workbench & render_card Inspector -->
+    <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px; min-height: 0; align-items: stretch">
+
+      <!-- Left: 3 Unified Input Paths -->
+      <section aria-label="Speaker input source" style="flex: 999 1 600px; min-width: 0; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid {{t.lineSoft}}">
+          <div style="display: flex; align-items: center; gap: 8px">
+            <h1 class="display" style="margin: 0; font-size: 15px; font-weight: 700; color: {{t.text}}">Bind Voice for {{ activeSlotLabel }}</h1>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{ activeSlotSoft }}; color: {{ activeSlotColor }}; font-size: 11.5px; font-weight: 700">{{ activeSlotPreset }}</span>
+          </div>
+          <div role="group" aria-label="Speaker input path" style="display: inline-flex; padding: 3px; gap: 3px; border-radius: 9px; background: {{t.lane}}">
+            <sc-for list="{{ inputPaths }}" as="ip" hint-placeholder-count="3">
+              <button type="button" onClick="{{ ip.pick }}" aria-pressed="{{ ip.pressed }}" style="min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: {{ ip.bg }}; color: {{ ip.fg }}; font-size: 12.5px; font-weight: 600; box-shadow: {{ ip.shadow }}">{{ ip.label }}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+
+          <!-- PATH 1: Existing Shared Preset Registry -->
+          <sc-if value="{{ isPathPreset }}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+              <div role="group" aria-label="Registry filter" style="display: inline-flex; gap: 5px; flex-wrap: wrap">
+                <sc-for list="{{ filters }}" as="f" hint-placeholder-count="4">
+                  <button type="button" onClick="{{ f.pick }}" aria-pressed="{{ f.pressed }}" style="min-height: 30px; padding: 0 11px; border-radius: 999px; border: 1px solid {{ f.border }}; background: {{ f.bg }}; color: {{ f.fg }}; font-size: 12px; font-weight: 600">{{ f.label }}</button>
+                </sc-for>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">Zero duplication · points to repo speaker preset store</span>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr)); gap: 10px">
+              <sc-for list="{{ presets }}" as="pr" hint-placeholder-count="4">
+                <div style="display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 11px; border: 1px solid {{ pr.border }}; background: {{ pr.bg }}">
+                  <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 8px">
+                    <div style="display: flex; flex-direction: column; gap: 2px">
+                      <div style="display: flex; align-items: center; gap: 6px">
+                        <strong style="font-size: 13.5px; color: {{t.text}}">{{ pr.name }}</strong>
+                        <span class="mono" style="font-size: 11px; color: {{t.muted}}">{{ pr.id }}</span>
+                      </div>
+                      <span style="font-size: 12px; color: {{t.muted}}">{{ pr.meta }}</span>
+                    </div>
+                    <span class="mono" style="padding: 2px 6px; border-radius: 5px; background: {{t.surface}}; border: 1px solid {{t.lineSoft}}; font-size: 11px; color: {{t.text}}">{{ pr.dur }}</span>
+                  </div>
+                  <div style="font-size: 11.5px; color: {{t.muted}}">Backchannels: {{ pr.backchannels }}</div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 2px">
+                    <span style="font-size: 11px; font-weight: 600; color: {{t.accent}}">{{ pr.origin }}</span>
+                    <button type="button" onClick="{{ pr.bind }}" style="min-height: 30px; padding: 0 11px; border-radius: 7px; border: 1px solid {{ pr.btnBorder }}; background: {{ pr.btnBg }}; color: {{ pr.btnFg }}; font-size: 12px; font-weight: 700">{{ pr.btnLabel }}</button>
+                  </div>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
+
+          <!-- PATH 2: Upload Reference Audio -->
+          <sc-if value="{{ isPathUpload }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 12px; padding: 18px; border-radius: 12px; border: 1.5px dashed {{t.accent}}; background: {{t.raised}}">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px">
+                <div style="display: flex; flex-direction: column; gap: 3px">
+                  <strong style="font-size: 14.5px; color: {{t.text}}">Drop a single-speaker voice recording (3 s to 3 min)</strong>
+                  <span style="font-size: 12.5px; color: {{t.muted}}">Auto-strips leading &amp; trailing silence and resamples to 24 kHz mono for Haru&apos;s causal VibeVoice acoustic tokenizer.</span>
+                </div>
+                <button type="button" style="min-height: 38px; padding: 0 14px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Choose WAV / MP3 / M4A</button>
+              </div>
+
+              <!-- Auto-Preprocess Verification Card -->
+              <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid {{t.line}}; background: {{t.surface}}">
+                <div style="display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: {{t.muted}}">Silence Trim</span>
+                  <strong class="mono" style="font-size: 13px; color: {{t.ok}}">−0.42 s lead · −0.65 s trail</strong>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: {{t.muted}}">Trimmed Length</span>
+                  <strong class="mono" style="font-size: 13px; color: {{t.ok}}">22.4 s · Valid (3–180 s)</strong>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: {{t.muted}}">Resample Target</span>
+                  <strong class="mono" style="font-size: 13px; color: {{t.text}}">24,000 Hz · 1ch PCM</strong>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 2px">
+                  <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; color: {{t.muted}}">Diarization Guard</span>
+                  <strong style="font-size: 13px; color: {{t.ok}}">Single speaker verified</strong>
+                </div>
+              </div>
+
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+                <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer">
+                  <input type="checkbox" checked="checked" style="width: 15px; height: 15px; accent-color: {{t.accent}}">
+                  <span>Save processed 24 kHz WAV into Shared Preset Registry</span>
+                </label>
+                <button type="button" style="min-height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid {{t.ink}}; background: {{t.ink}}; color: {{t.inkFg}}; font-size: 12.5px; font-weight: 700">Save &amp; Bind to {{ activeSlotLabel }}</button>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- PATH 3: Voice Design (Drama 3 / Qwen3 Generator) -->
+          <sc-if value="{{ isPathDesign }}" hint-placeholder-val="{{ false }}">
+            <div style="display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 12px; border: 1px solid {{t.line}}; background: {{t.raised}}">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <strong style="font-size: 14px; color: {{t.text}}">Synthesize New Voice via Repo Voice-Design Engine</strong>
+                  <span style="padding: 2px 8px; border-radius: 999px; background: {{t.warnBg}}; color: {{t.warn}}; font-size: 11px; font-weight: 700">Auto-unloads worker after WAV cache</span>
+                </div>
+                <select aria-label="Voice design engine" style="min-height: 32px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12px; font-weight: 600">
+                  <option selected="selected">Drama 3 Voice Design</option>
+                  <option>Qwen3-TTS VoiceDesign</option>
+                </select>
+              </div>
+              <label style="display: flex; flex-direction: column; gap: 4px">
+                <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Voice timbre &amp; delivery description</span>
+                <textarea rows="2" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">Warm late-30s tech journalist, crisp mid-range baritone, relaxed studio close-mic warmth, natural chuckles on punchlines.</textarea>
+              </label>
+              <label style="display: flex; flex-direction: column; gap: 4px">
+                <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">Reference preview text (15–20 s recommended for Haru anchor)</span>
+                <textarea rows="2" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px">Welcome back to the studio. Today we are unpacking how a 122-billion parameter model runs live full-duplex audio on a single workstation without breaking a sweat.</textarea>
+              </label>
+              <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+                <span style="font-size: 12px; color: {{t.muted}}">Saves WAV + prompt to shared presets, then unloads Voice Design VRAM before Step 3.</span>
+                <div style="display: flex; gap: 8px">
+                  <button type="button" style="min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; font-size: 12.5px; font-weight: 600">Generate 20 s preview</button>
+                  <button type="button" style="min-height: 36px; padding: 0 14px; border-radius: 8px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 12.5px; font-weight: 700">Save to Registry &amp; Bind</button>
+                </div>
+              </div>
+            </div>
+          </sc-if>
+        </div>
+      </section>
+
+      <!-- Right: Haru render_card Metadata & Stereo Placement -->
+      <aside aria-label="Haru render card and stereo placement" style="flex: 0 0 360px; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 11px 14px; border-bottom: 1px solid {{t.lineSoft}}">
+          <strong style="font-size: 13.5px; color: {{t.text}}">Haru <span class="mono">render_card</span> · {{ activeSlotLabel }}</strong>
+          <span class="mono" style="font-size: 11px; color: {{ activeSlotColor }}; font-weight: 700">{{ activeSlotPreset }}</span>
+        </div>
+
+        <div style="flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 12px">
+          <!-- Stereo Placement Stage -->
+          <div style="padding: 11px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 8px">
+            <div style="display: flex; align-items: center; justify-content: space-between">
+              <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}">Podcast Stereo Stage</span>
+              <span class="mono" style="font-size: 11px; color: {{t.text}}">A: −0.20 · SFX: 0.00 · B: +0.20</span>
+            </div>
+            <div style="position: relative; height: 28px; border-radius: 999px; background: {{t.lane}}; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; font-size: 10.5px; color: {{t.muted}}">
+              <span class="mono">L</span>
+              <span style="position: absolute; left: 36%; top: 50%; transform: translate(-50%, -50%); padding: 2px 7px; border-radius: 999px; background: {{t.hostA}}; color: #ffffff; font-size: 10.5px; font-weight: 700">Alex</span>
+              <span style="position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 8px; height: 8px; border-radius: 999px; background: {{t.cue}}" title="SFX Center"></span>
+              <span style="position: absolute; left: 64%; top: 50%; transform: translate(-50%, -50%); padding: 2px 7px; border-radius: 999px; background: {{t.hostB}}; color: #ffffff; font-size: 10.5px; font-weight: 700">Maya</span>
+              <span class="mono">R</span>
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px">
+            <label style="display: flex; flex-direction: column; gap: 4px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Gender / Register</span>
+              <input type="text" value="{{ activeCard.gender }}" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 12.5px">
+            </label>
+            <label style="display: flex; flex-direction: column; gap: 4px">
+              <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Default Pan</span>
+              <input type="text" value="{{ activeCard.pan }}" class="mono" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 12.5px">
+            </label>
+          </div>
+
+          <label style="display: flex; flex-direction: column; gap: 4px">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Speaking style (mapped into Haru persona card)</span>
+            <textarea rows="2" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 12.5px; line-height: 1.45">{{ activeCard.style }}</textarea>
+          </label>
+
+          <label style="display: flex; flex-direction: column; gap: 4px">
+            <span style="font-size: 11.5px; font-weight: 600; color: {{t.muted}}">Default natural backchannels</span>
+            <input type="text" value="{{ activeCard.backchannels }}" style="min-height: 34px; padding: 0 9px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.raised}}; font-size: 12.5px">
+          </label>
+
+          <div style="margin-top: auto; padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}">Scene Continuity Anchor</span>
+            <span style="font-size: 12px; color: {{t.text}}">First 20 s of each bound preset serves as the fixed acoustic anchor across all scenes, preventing timbre drift on retakes.</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Sticky Step Footer -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; background: {{t.surface}}; border-top: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px">
+      <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 5px; min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">← Back to Script</a>
+      <span style="font-size: 12.5px; color: {{t.muted}}"><strong style="color: {{t.ok}}">2/2 hosts valid</strong> · 24 kHz mono anchors ready · Voice Design worker unloaded</span>
+    </div>
+    <a href="Render.dc.html" style="display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 14px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">
+      Next: Dual-Stem Haru Render
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"></path></svg>
+    </a>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"voiceWorkerState":{"editor":"enum","options":["Cached & Unloaded (0 GB)","Voice Design Warm (14.2 GB)"],"default":"Cached & Unloaded (0 GB)","section":"Environment"},"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      activeSlot: 'A',
+      inputPath: 'preset',
+      regFilter: 'All',
+      hostAPreset: 'spk_alex',
+      hostBPreset: 'spk_maya'
+    };
+  }
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const workerWarm = (this.props.voiceWorkerState ?? 'Cached & Unloaded (0 GB)') === 'Voice Design Warm (14.2 GB)';
+    const t = isDark ? {
+      bg: '#0f1815', surface: '#16221f', raised: '#1c2a26', line: '#2d3f39', lineSoft: '#23332e',
+      text: '#eaf2ee', muted: '#9eb5aa', accent: '#5cd6b8', accentInk: '#0a241d', accentSoft: '#1a3830',
+      ink: '#eaf2ee', inkFg: '#0e1714', inkAccent: '#097261',
+      ok: '#8fe0ad', okBg: '#1b3a29', okDot: '#4cd384', warn: '#fdba74', warnBg: '#432010',
+      lane: '#22312c', cue: '#e3a23c',
+      hostA: '#74c0fc', hostASoft: '#182b3f', hostB: '#ffa94d', hostBSoft: '#3b2412',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.4)'
+    } : {
+      bg: '#f3f6f4', surface: '#ffffff', raised: '#f6f9f7', line: '#d6dfdb', lineSoft: '#e6edea',
+      text: '#14201c', muted: '#4b5b55', accent: '#097261', accentInk: '#ffffff', accentSoft: '#e0f2ec',
+      ink: '#14201c', inkFg: '#ffffff', inkAccent: '#6ee7c8',
+      ok: '#176239', okBg: '#e3f4ea', okDot: '#23a35a', warn: '#8c400a', warnBg: '#fdecd9',
+      lane: '#eaeff0', cue: '#e3a23c',
+      hostA: '#1864ab', hostASoft: '#e7f1fb', hostB: '#b84414', hostBSoft: '#fdf0e7',
+      shadowSm: '0 1px 2px rgba(20,32,28,0.14)'
+    };
+
+    const registry = [
+      { id: 'spk_alex', name: 'Alex', gender: 'Male · Warm Baritone', pan: '-0.20 (L20%)', dur: '20.0 s', origin: 'Podcast · Drama 3', tags: ['All', 'Podcast', 'Drama 3'], meta: 'Curious tech host, steady cadence', style: 'Warm close-mic podcast host, articulate and curious, pauses cleanly for co-host.', backchannels: 'right, mm-hmm, wait—really?' },
+      { id: 'spk_maya', name: 'Maya', gender: 'Female · Bright Alto', pan: '+0.20 (R20%)', dur: '21.6 s', origin: 'Podcast · Soundstage', tags: ['All', 'Podcast', 'Soundstage'], meta: 'Quick-witted engineer, expressive laughs', style: 'Crisp conversational ML engineer, energetic pacing, natural short laughs.', backchannels: 'haha, totally, exactly, oh nice' },
+      { id: 'spk_elena', name: 'Elena', gender: 'Female · Clear Mezzo', pan: '+0.20 (R20%)', dur: '18.4 s', origin: 'Soundstage · Drama 3', tags: ['All', 'Soundstage', 'Drama 3'], meta: 'Documentary narrator, calm clarity', style: 'Measured narrative tone, clean consonants, low room noise.', backchannels: 'I see, makes sense, go on' },
+      { id: 'spk_marcus', name: 'Marcus', gender: 'Male · Deep Studio', pan: '-0.20 (L20%)', dur: '24.2 s', origin: 'Soundstage · Drama 3', tags: ['All', 'Soundstage', 'Drama 3'], meta: 'Grounded interviewer, dry humor', style: 'Relaxed studio bass, dry wit, unhurried turn-taking.', backchannels: 'fair point, yeah, sure' }
+    ];
+
+    const byId = (id) => registry.find((r) => r.id === id) || registry[0];
+    const hA = byId(this.state.hostAPreset);
+    const hB = byId(this.state.hostBPreset);
+    const isSlotA = this.state.activeSlot === 'A';
+    const activeObj = isSlotA ? hA : hB;
+
+    const inputPaths = [
+      { id: 'preset', label: 'Existing Preset' },
+      { id: 'upload', label: 'Upload Reference' },
+      { id: 'design', label: 'Voice Design' }
+    ].map((ip) => {
+      const on = this.state.inputPath === ip.id;
+      return {
+        ...ip,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ inputPath: ip.id })
+      };
+    });
+
+    const filters = ['All', 'Podcast', 'Soundstage', 'Drama 3'].map((label) => {
+      const on = this.state.regFilter === label;
+      return {
+        label,
+        pressed: String(on),
+        bg: on ? t.accentSoft : t.surface,
+        fg: on ? t.accent : t.muted,
+        border: on ? t.accent : t.line,
+        pick: () => this.setState({ regFilter: label })
+      };
+    });
+
+    const presets = registry
+      .filter((r) => r.tags.indexOf(this.state.regFilter) >= 0)
+      .map((r) => {
+        const boundHere = (isSlotA ? this.state.hostAPreset : this.state.hostBPreset) === r.id;
+        return {
+          ...r,
+          border: boundHere ? t.accent : t.line,
+          bg: boundHere ? t.accentSoft : t.raised,
+          btnBg: boundHere ? t.accent : t.surface,
+          btnFg: boundHere ? t.accentInk : t.text,
+          btnBorder: boundHere ? t.accent : t.line,
+          btnLabel: boundHere ? ('Bound to Host ' + this.state.activeSlot) : ('Bind to Host ' + this.state.activeSlot),
+          bind: () => this.setState(isSlotA ? { hostAPreset: r.id } : { hostBPreset: r.id })
+        };
+      });
+
+    return {
+      t,
+      hostA: { name: hA.name, presetId: hA.id, style: hA.meta, dur: hA.dur },
+      hostB: { name: hB.name, presetId: hB.id, style: hB.meta, dur: hB.dur },
+      isSlotAStr: String(isSlotA),
+      isSlotBStr: String(!isSlotA),
+      slotABorder: isSlotA ? t.hostA : t.line,
+      slotBBorder: !isSlotA ? t.hostB : t.line,
+      slotABtnBg: isSlotA ? t.hostASoft : t.surface,
+      slotABtnFg: isSlotA ? t.hostA : t.text,
+      slotABtnBorder: isSlotA ? t.hostA : t.line,
+      slotABtnLabel: isSlotA ? 'Editing Host A' : 'Edit Host A',
+      slotBBtnBg: !isSlotA ? t.hostBSoft : t.surface,
+      slotBBtnFg: !isSlotA ? t.hostB : t.text,
+      slotBBtnBorder: !isSlotA ? t.hostB : t.line,
+      slotBBtnLabel: !isSlotA ? 'Editing Host B' : 'Edit Host B',
+      selectSlotA: () => this.setState({ activeSlot: 'A' }),
+      selectSlotB: () => this.setState({ activeSlot: 'B' }),
+      togglePlayA: () => {},
+      togglePlayB: () => {},
+      activeSlotLabel: isSlotA ? 'Host A (Alex)' : 'Host B (Maya)',
+      activeSlotPreset: activeObj.id,
+      activeSlotColor: isSlotA ? t.hostA : t.hostB,
+      activeSlotSoft: isSlotA ? t.hostASoft : t.hostBSoft,
+      activeCard: {
+        gender: activeObj.gender,
+        pan: isSlotA ? '-0.20 (L20%)' : '+0.20 (R20%)',
+        style: activeObj.style,
+        backchannels: activeObj.backchannels
+      },
+      inputPaths,
+      filters,
+      presets,
+      isPathPreset: this.state.inputPath === 'preset',
+      isPathUpload: this.state.inputPath === 'upload',
+      isPathDesign: this.state.inputPath === 'design',
+      vramBg: workerWarm ? t.warnBg : t.okBg,
+      vramFg: workerWarm ? t.warn : t.ok,
+      vramDot: workerWarm ? t.warn : t.okDot,
+      vramText: workerWarm ? 'Voice Design Warm · 14.2 / 96 GB' : 'Presets Cached · Worker Unloaded (0 GB)'
+    };
+  }
+}
+</script>
+</body>
+</html>

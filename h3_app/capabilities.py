@@ -68,11 +68,14 @@ ENGINES += (
     EngineCapability("drama3", "Soundstage (Drama 3)", ("TTS",),
                      "Audio production with scripts, cast voices, sound effects, music, takes and mixing. "
                      "Speech powered by Fish Audio Drama 3."),
+    EngineCapability("podcast", "Podcast (Haru 122B)", ("Podcast",),
+                     "Scene-based 3-track podcast workstation (Host A, Host B, SFX) built around "
+                     "Haru-122B-A10B-Preview's 7.5 Hz full-duplex engine via SGLang-Omni."),
     EngineCapability("dub", "Dubbing", ("Dub",),
                      "Translate a video's speech and dub it with each speaker's cloned voice: transcribe, "
                      "review every line, then dub with Drama 3."),
 )
-TASKS = ("Video", "Image", "Audio / Music", "Remake", "Storyboard", "TTS", "Dub")
+TASKS = ("Video", "Image", "Audio / Music", "Remake", "Storyboard", "TTS", "Podcast", "Dub")
 # Navigation and preference restoration use the first engine as the default.
 DEFAULT_ENGINES = {"Image": "h3", "Audio / Music": "music"}
 

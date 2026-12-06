@@ -70,6 +70,7 @@ class AppViews:
     models: gr.Column | None = None
     models_tab: gr.Tab | None = None
     engine_bar: gr.Column | gr.Row | None = None
+    podcast: gr.Column | None = None
 
 
 @dataclass(frozen=True)
@@ -92,9 +93,9 @@ FORMAT_LAYOUT_OUTPUTS = (
     ("audio_output", 9),
     ("resolution_info", 14),
 )
-# Soundstage and Dubbing have no H3 output; their tasks keep the H3 settings on Video.
+# Soundstage, Podcast and Dubbing have no H3 output; their tasks keep the H3 settings on Video.
 FORMAT_FOR_TASK = {"Video": "Video", "Image": "Image", "Audio / Music": "Audio", "Remake": "Video", "Storyboard": "Video",
-                   "TTS": "Video", "Dub": "Video"}
+                   "TTS": "Video", "Podcast": "Video", "Dub": "Video"}
 TASK_LABELS = {"TTS": "Soundstage", "Audio / Music": "Audio", "Dub": "Dubbing"}
 
 
@@ -214,6 +215,8 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
                     storyboard = gr.Column(elem_classes=["h3-engine-view", "h3-storyboard-shell"])
                 with gr.Tab("Soundstage", id="drama3"):
                     drama3 = gr.Column(elem_classes=["h3-engine-view", "h3-soundstage-shell"])
+                with gr.Tab("Podcast", id="podcast"):
+                    podcast = gr.Column(elem_classes=["h3-engine-view", "h3-podcast-shell"])
                 with gr.Tab("Dubbing", id="dub"):
                     dubbing = gr.Column(elem_classes=["h3-engine-view", "h3-dub-shell"])
         with gr.Tab("Media", id="media") as gallery_tab:
@@ -269,6 +272,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
         models=models,
         models_tab=models_tab,
         engine_bar=engine_bar,
+        podcast=podcast,
     )
 
 

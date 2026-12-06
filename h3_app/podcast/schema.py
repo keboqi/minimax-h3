@@ -1,0 +1,640 @@
+"""Project state schema (`podcast_project.json`), dynamic ripple timeline, and persistence."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import threading
+from typing import Any, Callable
+from urllib.parse import urlsplit
+import uuid
+
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+
+SAMPLE_RATE_NATIVE = 24000
+EXPORT_SAMPLE_RATES = (32000, 48000)
+FRAME_SAMPLES = 3200  # 7.5 Hz tick (133.33 ms @ 24 kHz)
+MUTUAL_PAD_FRAMES = 5  # ~667 ms of natural silence pause at scene end
+FADE_MS = 30  # cosine fade to room tone at scene boundary
+ANCHOR_SECONDS = 20.0
+PREV_TAIL_SECONDS = 3.5
+
+DEFAULT_SERVING_BACKEND = "sglang_omni"
+SERVING_BACKENDS = ("sglang_omni", "haru_vllm", "haru_llama")
+DEFAULT_GUIDANCE_SCALE = 1.7
+GUIDANCE_RANGE = (1.5, 1.9)
+SFX_GAIN_RANGE_DB = (-14.0, -8.0)
+
+_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+_CUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+_STORE_LOCKS: dict[Path, threading.RLock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for_root(root: Path) -> threading.RLock:
+    resolved = root.resolve()
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _STORE_LOCKS[resolved] = lock
+        return lock
+
+
+def resolve_project_file(project_dir: Path, rel_path: str | Path) -> Path:
+    """Resolve a project-relative media path and verify it stays strictly inside `project_dir`."""
+    base = Path(project_dir).resolve()
+    candidate = (base / str(rel_path or "")).resolve()
+    if not candidate.is_relative_to(base) or candidate == base:
+        raise H3Error("Invalid project file path.")
+    return candidate
+
+
+def _validate_endpoint_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise H3Error("Haru endpoint URL must start with http:// or https:// and include a host.")
+    return url.rstrip("/")
+
+
+def _slug_id(prefix: str = "pod") -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+    return f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}"
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, float(value)))
+
+
+def default_host(role: str) -> dict[str, Any]:
+    if role == "host_a":
+        return {
+            "preset_id": "",
+            "name": "Alex",
+            "pan": -0.20,
+            "volume_db": -0.5,
+            "gender": "Warm baritone",
+            "speaking_style": "Curious tech host, articulate close-mic studio warmth, steady pacing.",
+            "backchannels": ["right", "mm-hmm", "interesting"],
+        }
+    return {
+        "preset_id": "",
+        "name": "Maya",
+        "pan": 0.20,
+        "volume_db": -0.5,
+        "gender": "Bright alto",
+        "speaking_style": "Sharp conversational ML engineer, natural chuckles, energetic banter.",
+        "backchannels": ["haha", "wait, really?", "totally", "exactly"],
+    }
+
+
+def default_serving() -> dict[str, Any]:
+    return {
+        "backend": os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND),
+        "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
+        "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
+        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"),
+        "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
+    }
+
+
+def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | None = None) -> dict[str, Any]:
+    pid = project_id or _slug_id("pod")
+    return {
+        "project_id": pid,
+        "title": " ".join(str(title or "Untitled Podcast").split())[:160] or "Untitled Podcast",
+        "topic_or_draft": "",
+        "input_mode": "topic",
+        "sample_rate_native": SAMPLE_RATE_NATIVE,
+        "export_sample_rate": 32000,
+        "serving": default_serving(),
+        "speakers": {
+            "host_a": default_host("host_a"),
+            "host_b": default_host("host_b"),
+        },
+        "sfx_bus": {
+            "gain_db": 0.0,
+            "pan": 0.0,
+        },
+        "scenes": [],
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def example_project_payload(*, project_id: str | None = None) -> dict[str, Any]:
+    """Seed an example episode matching the 5-stage Haru-122B podcast schema."""
+    proj = new_project_payload("Ep. 14 · Why 122B MoE Runs Live", project_id=project_id)
+    proj["topic_or_draft"] = (
+        "Explain why Haru-122B-A10B-Preview runs live at 7.5 Hz despite 122B total parameters: "
+        "MoE keeps active parameters at 10B per token, cross-wired dual sessions eliminate bleed "
+        "across Host A and Host B stems, and 10–15 s modular scenes keep single-scene retries fast."
+    )
+    proj["scenes"] = [
+        {
+            "scene_id": "sc_01",
+            "order": 0,
+            "title": "The 122B Latency Myth",
+            "duration_samples": 297600,
+            "first_speaker": "host_a",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_a", "text": "Everyone thinks bigger models kill latency, right?"},
+                {"speaker": "host_b", "text": "Right—until MoE keeps active params at ten billion."},
+            ],
+            "haru_cues": {
+                "situation_a": "Open the show warmly. Ask Maya why people assume 122B models are too slow for live audio.",
+                "situation_b": "Listen to Alex's opener, give a quick agreement backchannel, then point out only 10B parameters activate per token.",
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_01/host_a.wav",
+                "host_b_wav": "scenes/sc_01/host_b.wav",
+                "sfx_wav": "scenes/sc_01/sfx.wav",
+            },
+            "words": [
+                {"id": "w_0", "speaker": "host_a", "word": "Everyone", "start_ms": 280, "end_ms": 690},
+                {"id": "w_1", "speaker": "host_a", "word": "thinks", "start_ms": 700, "end_ms": 1010},
+                {"id": "w_2", "speaker": "host_a", "word": "bigger", "start_ms": 1040, "end_ms": 1390},
+                {"id": "w_3", "speaker": "host_a", "word": "models", "start_ms": 1410, "end_ms": 1820},
+                {"id": "w_4", "speaker": "host_a", "word": "kill", "start_ms": 1850, "end_ms": 2110},
+                {"id": "w_5", "speaker": "host_a", "word": "latency,", "start_ms": 2140, "end_ms": 2790},
+                {"id": "w_6", "speaker": "host_a", "word": "right?", "start_ms": 2840, "end_ms": 3290},
+                {"id": "w_8", "speaker": "host_b", "word": "Right—", "start_ms": 2910, "end_ms": 3240},
+                {"id": "w_9", "speaker": "host_b", "word": "until", "start_ms": 3300, "end_ms": 3680},
+                {"id": "w_10", "speaker": "host_b", "word": "MoE", "start_ms": 3710, "end_ms": 4120},
+                {"id": "w_11", "speaker": "host_b", "word": "keeps", "start_ms": 4150, "end_ms": 4490},
+                {"id": "w_12", "speaker": "host_b", "word": "active", "start_ms": 4520, "end_ms": 4960},
+                {"id": "w_13", "speaker": "host_b", "word": "params", "start_ms": 4990, "end_ms": 5460},
+                {"id": "w_14", "speaker": "host_b", "word": "at", "start_ms": 5480, "end_ms": 5640},
+                {"id": "w_15", "speaker": "host_b", "word": "ten", "start_ms": 5670, "end_ms": 5920},
+                {"id": "w_16", "speaker": "host_b", "word": "billion.", "start_ms": 5950, "end_ms": 6540},
+            ],
+            "sfx_cues": [
+                {
+                    "cue_id": "sfx_01",
+                    "anchor_word_id": "w_0",
+                    "offset_ms": -250,
+                    "prompt": "Warm subtle podcast intro synth chime",
+                    "duration_s": 2.0,
+                    "gain_db": -10.0,
+                    "muted": False,
+                    "file": "scenes/sc_01/sfx_01.wav",
+                }
+            ],
+        },
+        {
+            "scene_id": "sc_02",
+            "order": 1,
+            "title": "7.5 Hz Cross-Wired Tick",
+            "duration_samples": 345600,
+            "first_speaker": "host_b",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_b", "text": "At seven-point-five hertz, every tick is just 133 milliseconds—3,200 samples."},
+                {"speaker": "host_a", "text": "And you cross-wire both sessions on every single tick?"},
+                {"speaker": "host_b", "text": "Frame A feeds session B, so both hosts react live with zero stem bleed."},
+            ],
+            "haru_cues": {
+                "situation_a": "Listen to Maya explain the 7.5 Hz tick rate, then jump in asking how the two sessions stay sample-locked.",
+                "situation_b": "Open this beat enthusiastically. Explain the 133 ms frame clock (3,200 samples at 24 kHz) and how piping frame_A into session_B keeps tracks isolated.",
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_02/host_a.wav",
+                "host_b_wav": "scenes/sc_02/host_b.wav",
+                "sfx_wav": "scenes/sc_02/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+        {
+            "scene_id": "sc_03",
+            "order": 2,
+            "title": "Ripple-Safe Single-Scene Retakes",
+            "duration_samples": 332800,
+            "first_speaker": "host_a",
+            "guidance_scale": 1.7,
+            "director_tweak": "",
+            "display_script": [
+                {"speaker": "host_a", "text": "What if take three drifts—do we re-render the rest of the episode?"},
+                {"speaker": "host_b", "text": "Never. We chain the twenty-second preset anchor with 3.5 seconds of the previous scene's tail."},
+            ],
+            "haru_cues": {
+                "situation_a": "Open by asking what happens when a mid-episode scene needs a retake.",
+                "situation_b": "Reassure Alex with a brief laugh, then explain the 20s preset anchor + 3.5s tail continuity and automatic downstream ripple.",
+            },
+            "stems": {
+                "host_a_wav": "scenes/sc_03/host_a.wav",
+                "host_b_wav": "scenes/sc_03/host_b.wav",
+                "sfx_wav": "scenes/sc_03/sfx.wav",
+            },
+            "words": [],
+            "sfx_cues": [],
+        },
+    ]
+    return normalize_project(proj)
+
+
+def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
+    scene_id = str(raw.get("scene_id") or f"sc_{index + 1:02d}").strip()
+    if not _SCENE_ID_RE.match(scene_id):
+        scene_id = f"sc_{index + 1:02d}"
+
+    raw_lines = raw.get("display_script") or []
+    display_script: list[dict[str, str]] = []
+    for item in raw_lines:
+        if not isinstance(item, dict):
+            continue
+        spk = str(item.get("speaker") or "host_a").strip().lower()
+        if spk not in {"host_a", "host_b"}:
+            spk = "host_b" if spk in {"b", "speaker_b", "maya", "cohost", "co-host"} else "host_a"
+        text = " ".join(str(item.get("text") or "").split()).strip()
+        if text:
+            display_script.append({"speaker": spk, "text": text})
+
+    cues_raw = raw.get("haru_cues") if isinstance(raw.get("haru_cues"), dict) else {}
+    situation_a = str(cues_raw.get("situation_a") or "").strip()
+    situation_b = str(cues_raw.get("situation_b") or "").strip()
+
+    first_speaker = str(raw.get("first_speaker") or "").strip().lower()
+    if first_speaker not in {"host_a", "host_b"}:
+        first_speaker = display_script[0]["speaker"] if display_script else "host_a"
+
+    raw_samples = int(raw.get("duration_samples") or 0)
+    if raw_samples > 0:
+        # Quantize to Haru 7.5 Hz frame boundaries (N * 3200 samples) when positive.
+        frames = max(1, round(raw_samples / FRAME_SAMPLES))
+        duration_samples = frames * FRAME_SAMPLES
+    else:
+        duration_samples = 0
+
+    guidance = _clamp(float(raw.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE), *GUIDANCE_RANGE)
+
+    # Always derive stem paths canonically from validated `scene_id` to prevent path traversal.
+    stems = {
+        "host_a_wav": f"scenes/{scene_id}/host_a.wav",
+        "host_b_wav": f"scenes/{scene_id}/host_b.wav",
+        "sfx_wav": f"scenes/{scene_id}/sfx.wav",
+    }
+
+    words: list[dict[str, Any]] = []
+    for w_idx, w in enumerate(raw.get("words") or []):
+        if not isinstance(w, dict):
+            continue
+        word_text = str(w.get("word") or "").strip()
+        if not word_text:
+            continue
+        w_spk = "host_b" if str(w.get("speaker") or "").strip().lower() == "host_b" else "host_a"
+        start_ms = max(0, int(round(float(w.get("start_ms") or 0))))
+        end_ms = max(start_ms + 20, int(round(float(w.get("end_ms") or (start_ms + 200)))))
+        words.append({
+            "id": str(w.get("id") or f"w_{w_idx}"),
+            "speaker": w_spk,
+            "word": word_text,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+        })
+
+    sfx_cues: list[dict[str, Any]] = []
+    seen_cues: set[str] = set()
+    for c_idx, cue in enumerate(raw.get("sfx_cues") or []):
+        if not isinstance(cue, dict):
+            continue
+        raw_cid = str(cue.get("cue_id") or f"sfx_{c_idx + 1:02d}").strip()
+        cue_id = raw_cid if _CUE_ID_RE.match(raw_cid) else f"sfx_{c_idx + 1:02d}"
+        while cue_id in seen_cues:
+            cue_id = f"sfx_{len(seen_cues) + 1:02d}"
+        seen_cues.add(cue_id)
+        prompt = " ".join(str(cue.get("prompt") or "").split()).strip()
+        if not prompt:
+            continue
+        sfx_cues.append({
+            "cue_id": cue_id,
+            "anchor_word_id": str(cue.get("anchor_word_id") or (words[0]["id"] if words else "")),
+            "offset_ms": int(round(float(cue.get("offset_ms") or 0))),
+            "prompt": prompt,
+            "duration_s": round(_clamp(float(cue.get("duration_s") or 2.0), 0.3, 15.0), 2),
+            "gain_db": round(_clamp(float(cue.get("gain_db") if cue.get("gain_db") is not None else -10.0), -24.0, 0.0), 1),
+            "muted": bool(cue.get("muted", False)),
+            "file": f"scenes/{scene_id}/{cue_id}.wav",
+        })
+
+    return {
+        "scene_id": scene_id,
+        "order": index,
+        "title": " ".join(str(raw.get("title") or f"Scene {index + 1}").split())[:120],
+        "duration_samples": duration_samples,
+        "first_speaker": first_speaker,
+        "guidance_scale": round(guidance, 2),
+        "director_tweak": str(raw.get("director_tweak") or "").strip()[:500],
+        "display_script": display_script,
+        "haru_cues": {
+            "situation_a": situation_a,
+            "situation_b": situation_b,
+        },
+        "stems": stems,
+        "words": words,
+        "sfx_cues": sfx_cues,
+    }
+
+
+def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
+    pid = str(raw.get("project_id") or _slug_id("pod")).strip()
+    if not _PROJECT_ID_RE.match(pid):
+        raise H3Error("Invalid podcast project ID.")
+    export_sr = int(raw.get("export_sample_rate") or 32000)
+    if export_sr not in EXPORT_SAMPLE_RATES:
+        export_sr = 32000
+
+    raw_speakers = raw.get("speakers") if isinstance(raw.get("speakers"), dict) else {}
+    speakers: dict[str, dict[str, Any]] = {}
+    for role in ("host_a", "host_b"):
+        base = default_host(role)
+        incoming = raw_speakers.get(role) if isinstance(raw_speakers.get(role), dict) else {}
+        merged = {**base, **incoming}
+        merged["preset_id"] = str(merged.get("preset_id") or "").strip()
+        merged["name"] = " ".join(str(merged.get("name") or base["name"]).split())[:60] or base["name"]
+        merged["pan"] = round(_clamp(float(merged.get("pan") if merged.get("pan") is not None else base["pan"]), -1.0, 1.0), 2)
+        merged["volume_db"] = round(_clamp(float(merged.get("volume_db") if merged.get("volume_db") is not None else -0.5), -24.0, 6.0), 1)
+        merged["gender"] = str(merged.get("gender") or base["gender"]).strip()[:80]
+        merged["speaking_style"] = str(merged.get("speaking_style") or base["speaking_style"]).strip()[:400]
+        bc = merged.get("backchannels")
+        if isinstance(bc, str):
+            bc = [item.strip() for item in bc.split(",") if item.strip()]
+        elif isinstance(bc, list):
+            bc = [str(item).strip() for item in bc if str(item).strip()]
+        else:
+            bc = list(base["backchannels"])
+        merged["backchannels"] = bc[:12]
+        speakers[role] = merged
+
+    raw_serving = raw.get("serving") if isinstance(raw.get("serving"), dict) else {}
+    serving = {**default_serving(), **raw_serving}
+    if serving.get("backend") not in SERVING_BACKENDS:
+        serving["backend"] = DEFAULT_SERVING_BACKEND
+    serving["endpoint_url"] = _validate_endpoint_url(str(serving.get("endpoint_url") or ""))
+    serving["port"] = max(1024, min(65535, int(serving.get("port") or 8098)))
+    serving["model_path"] = str(serving.get("model_path") or default_serving()["model_path"]).strip()
+    serving["sleep_mode"] = "off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto"
+
+    raw_sfx_bus = raw.get("sfx_bus") if isinstance(raw.get("sfx_bus"), dict) else {}
+    sfx_bus = {
+        "gain_db": round(_clamp(float(raw_sfx_bus.get("gain_db") or 0.0), -24.0, 6.0), 1),
+        "pan": round(_clamp(float(raw_sfx_bus.get("pan") or 0.0), -1.0, 1.0), 2),
+    }
+
+    raw_scenes = raw.get("scenes") if isinstance(raw.get("scenes"), list) else []
+    sorted_scenes = sorted(
+        [s for s in raw_scenes if isinstance(s, dict)],
+        key=lambda item: int(item.get("order", 0)),
+    )
+    scenes: list[dict[str, Any]] = []
+    seen_scenes: set[str] = set()
+    for idx, sc in enumerate(sorted_scenes):
+        norm = normalize_scene(sc, idx)
+        if norm["scene_id"] in seen_scenes:
+            # Ensure unique scene_id so stems never collide on disk.
+            suffix = idx + 1
+            while f"sc_{suffix:02d}" in seen_scenes:
+                suffix += 1
+            norm = normalize_scene({**sc, "scene_id": f"sc_{suffix:02d}"}, idx)
+        seen_scenes.add(norm["scene_id"])
+        scenes.append(norm)
+
+    return {
+        "project_id": pid,
+        "title": " ".join(str(raw.get("title") or "Untitled Podcast").split())[:160] or "Untitled Podcast",
+        "topic_or_draft": str(raw.get("topic_or_draft") or ""),
+        "input_mode": "draft" if str(raw.get("input_mode") or "topic") == "draft" else "topic",
+        "sample_rate_native": SAMPLE_RATE_NATIVE,
+        "export_sample_rate": export_sr,
+        "serving": serving,
+        "speakers": speakers,
+        "sfx_bus": sfx_bus,
+        "scenes": scenes,
+        "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+    }
+
+
+def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE_NATIVE) -> int:
+    """Fallback duration estimate (quantized to N * 3200 samples) before stems are rendered."""
+    if int(scene.get("duration_samples") or 0) > 0:
+        return int(scene["duration_samples"])
+    words = sum(len(str(line.get("text") or "").split()) for line in (scene.get("display_script") or []))
+    est_sec = max(10.0, min(15.0, words / 2.6 + 1.4)) if words else 12.0
+    frames = max(1, round(est_sec * sample_rate / FRAME_SAMPLES))
+    return frames * FRAME_SAMPLES
+
+
+def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
+    """Dynamically compute ripple-safe global offsets for every scene, word, and SFX cue."""
+    sr = int(project.get("sample_rate_native") or SAMPLE_RATE_NATIVE)
+    cursor_samples = 0
+    scene_rows: list[dict[str, Any]] = []
+    global_words: list[dict[str, Any]] = []
+    global_cues: list[dict[str, Any]] = []
+
+    for scene in project.get("scenes") or []:
+        sid = scene["scene_id"]
+        rendered_a = bool(project_dir and (project_dir / scene["stems"]["host_a_wav"]).is_file())
+        rendered_b = bool(project_dir and (project_dir / scene["stems"]["host_b_wav"]).is_file())
+        rendered_sfx = bool(project_dir and (project_dir / scene["stems"]["sfx_wav"]).is_file())
+
+        dur_samples = int(scene.get("duration_samples") or 0)
+        is_estimated = dur_samples <= 0
+        effective_samples = estimate_scene_samples(scene, sr) if is_estimated else dur_samples
+
+        start_samples = cursor_samples
+        end_samples = cursor_samples + effective_samples
+        start_ms = int(round(start_samples * 1000.0 / sr))
+        end_ms = int(round(end_samples * 1000.0 / sr))
+        dur_ms = end_ms - start_ms
+
+        word_index: dict[str, dict[str, Any]] = {}
+        overlaps: list[tuple[int, int]] = []
+        words_a = [w for w in scene.get("words") or [] if w["speaker"] == "host_a"]
+        words_b = [w for w in scene.get("words") or [] if w["speaker"] == "host_b"]
+        for wa in words_a:
+            for wb in words_b:
+                lo = max(wa["start_ms"], wb["start_ms"])
+                hi = min(wa["end_ms"], wb["end_ms"])
+                if hi > lo + 30:
+                    overlaps.append((lo, hi))
+
+        for w in sorted(scene.get("words") or [], key=lambda item: (item["start_ms"], item["speaker"])):
+            is_ovl = any(min(w["end_ms"], hi) > max(w["start_ms"], lo) + 30 for lo, hi in overlaps)
+            entry = {
+                **w,
+                "scene_id": sid,
+                "global_start_ms": start_ms + w["start_ms"],
+                "global_end_ms": start_ms + w["end_ms"],
+                "overlap": is_ovl,
+            }
+            word_index[w["id"]] = entry
+            global_words.append(entry)
+
+        scene_cues: list[dict[str, Any]] = []
+        for cue in scene.get("sfx_cues") or []:
+            anchor = word_index.get(cue.get("anchor_word_id") or "")
+            anchor_local_ms = anchor["start_ms"] if anchor else 0
+            local_trigger_ms = max(0, anchor_local_ms + int(cue.get("offset_ms") or 0))
+            global_trigger_ms = max(0, start_ms + anchor_local_ms + int(cue.get("offset_ms") or 0))
+            cue_file_ready = bool(project_dir and (project_dir / cue["file"]).is_file())
+            cue_entry = {
+                **cue,
+                "scene_id": sid,
+                "anchor_word": anchor["word"] if anchor else "",
+                "local_trigger_ms": local_trigger_ms,
+                "global_trigger_ms": global_trigger_ms,
+                "rendered": cue_file_ready,
+            }
+            scene_cues.append(cue_entry)
+            global_cues.append(cue_entry)
+
+        scene_rows.append({
+            "scene_id": sid,
+            "order": scene["order"],
+            "title": scene["title"],
+            "start_samples": start_samples,
+            "end_samples": end_samples,
+            "duration_samples": effective_samples,
+            "frames": effective_samples // FRAME_SAMPLES,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_ms": dur_ms,
+            "estimated": is_estimated,
+            "rendered_stems": rendered_a and rendered_b,
+            "rendered_sfx": rendered_sfx,
+            "word_count": len(scene.get("words") or []),
+            "overlap_count": len(overlaps),
+            "sfx_count": len(scene_cues),
+        })
+        cursor_samples = end_samples
+
+    return {
+        "sample_rate_native": sr,
+        "total_samples": cursor_samples,
+        "total_ms": int(round(cursor_samples * 1000.0 / sr)),
+        "total_seconds": round(cursor_samples / float(sr), 3),
+        "scenes": scene_rows,
+        "words": global_words,
+        "sfx_cues": global_cues,
+    }
+
+
+class PodcastStore:
+    """Filesystem store keeping one folder per podcast project (`podcast_project.json` + stems)."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = _lock_for_root(self.root)
+
+    @classmethod
+    def for_runtime(cls, runtime: RuntimeConfig) -> "PodcastStore":
+        workspace = os.getenv("H3_WORKSPACE_DIR")
+        base = Path(workspace) if workspace else runtime.outputs_dir / ".h3-workspace"
+        return cls(base.resolve() / "podcast_projects")
+
+    def project_dir(self, project_id: str) -> Path:
+        pid = str(project_id or "").strip()
+        if not _PROJECT_ID_RE.match(pid):
+            raise H3Error("Invalid podcast project ID.")
+        folder = (self.root / pid).resolve()
+        if folder.parent != self.root:
+            raise H3Error("Invalid podcast project path.")
+        return folder
+
+    def json_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "podcast_project.json"
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            if not self.root.is_dir():
+                return items
+            for folder in sorted(self.root.iterdir()):
+                meta_file = folder / "podcast_project.json"
+                if not folder.is_dir() or not meta_file.is_file():
+                    continue
+                try:
+                    data = normalize_project(json.loads(meta_file.read_text(encoding="utf-8")))
+                except (OSError, ValueError, H3Error):
+                    continue
+                tl = compute_timeline(data, folder)
+                rendered = sum(1 for sc in tl["scenes"] if sc["rendered_stems"])
+                items.append({
+                    "project_id": data["project_id"],
+                    "title": data["title"],
+                    "scene_count": len(data["scenes"]),
+                    "rendered_scenes": rendered,
+                    "total_seconds": tl["total_seconds"],
+                    "updated_at": data["updated_at"],
+                })
+            items.sort(key=lambda item: item["updated_at"], reverse=True)
+            return items
+
+    def load(self, project_id: str) -> dict[str, Any]:
+        with self._lock:
+            path = self.json_path(project_id)
+            if not path.is_file():
+                raise H3Error(f'Podcast project "{project_id}" was not found.')
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise H3Error(f"Could not read podcast project: {exc}") from exc
+            return normalize_project(raw)
+
+    def save(self, project: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            clean = normalize_project(project)
+            clean["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            folder = self.project_dir(clean["project_id"])
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / "podcast_project.json"
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(target)
+            return clean
+
+    def edit(self, project_id: str, mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        """Atomically load, mutate, and save a project under the shared store lock."""
+        with self._lock:
+            project = self.load(project_id)
+            mutator(project)
+            return self.save(project)
+
+    def create(self, title: str = "Untitled Podcast", *, example: bool = False) -> dict[str, Any]:
+        payload = example_project_payload() if example else new_project_payload(title)
+        if not example and title:
+            payload["title"] = " ".join(str(title).split())[:160]
+        return self.save(payload)
+
+    def duplicate(self, project_id: str, new_title: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            src_dir = self.project_dir(project_id)
+            src = self.load(project_id)
+            copy_data = deepcopy(src)
+            new_id = _slug_id("pod")
+            copy_data["project_id"] = new_id
+            copy_data["title"] = (new_title or f"{src['title']} (Copy)").strip()[:160]
+            dst_dir = self.project_dir(new_id)
+            shutil.copytree(src_dir, dst_dir, dirs_exist_ok=True)
+            return self.save(copy_data)
+
+    def delete(self, project_id: str) -> None:
+        with self._lock:
+            folder = self.project_dir(project_id)
+            if not folder.is_dir():
+                raise H3Error(f'Podcast project "{project_id}" does not exist.')
+            shutil.rmtree(folder)

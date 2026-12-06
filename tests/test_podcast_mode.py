@@ -1,0 +1,431 @@
+"""Unit and FastAPI integration tests for standalone Podcast Mode (`/podcast/`)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import numpy as np
+
+from h3_app.audio import pcm
+from h3_app.audio import speakers as shared_speakers
+from h3_app.audio.transcribe import TranscriptionResult
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.jobs import JOBS
+from h3_app.podcast import haru_serving, planner, post, schema, speakers
+from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+from h3_ui.podcast import PodcastPageServices, install_podcast_page
+
+
+def _make_runtime(root: Path) -> RuntimeConfig:
+    with mock.patch.dict(
+        os.environ,
+        {
+            "H3_COMFY_DIR": str(root / "comfy"),
+            "H3_OUTPUTS_DIR": str(root / "outputs"),
+        },
+    ):
+        return RuntimeConfig.from_environment(root)
+
+
+def _tone_wav_bytes(seconds: float, *, rate: int = 24000, freq: float = 220.0, lead_silence_s: float = 0.0, trail_silence_s: float = 0.0) -> bytes:
+    t = np.linspace(0.0, seconds, int(round(seconds * rate)), endpoint=False, dtype=np.float32)
+    body = (0.25 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+    parts = []
+    if lead_silence_s > 0:
+        parts.append(np.zeros(int(round(lead_silence_s * rate)), dtype=np.float32))
+    parts.append(body)
+    if trail_silence_s > 0:
+        parts.append(np.zeros(int(round(trail_silence_s * rate)), dtype=np.float32))
+    return pcm.encode_wav(np.concatenate(parts), rate)
+
+
+class PodcastCoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="podcast-test-")
+        self.root = Path(self._tmp.name)
+        self.runtime = _make_runtime(self.root)
+        self._env_patch = mock.patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(self.root / "ws")})
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_top_level_capability_registers_podcast_beside_soundstage(self) -> None:
+        from h3_app.capabilities import ENGINES, TASKS, engines_for_task
+
+        self.assertIn("Podcast", TASKS)
+        self.assertIn("TTS", TASKS)
+        self.assertEqual(TASKS.index("Podcast"), TASKS.index("TTS") + 1)
+        engines = engines_for_task("Podcast")
+        self.assertEqual([e.id for e in engines], ["podcast"])
+        self.assertTrue(any(e.id == "podcast" for e in ENGINES))
+
+    def test_ripple_safe_timeline_shifts_downstream_scenes_and_preserves_word_sfx_anchors(self) -> None:
+        proj = schema.example_project_payload(project_id="pod_ripple_01")
+        # Add an aligned word and word-anchored SFX cue in sc_02.
+        proj["scenes"][1]["words"] = [
+            {"id": "w_0", "speaker": "host_b", "word": "At", "start_ms": 500, "end_ms": 700},
+        ]
+        proj["scenes"][1]["sfx_cues"] = [
+            {
+                "cue_id": "sfx_02",
+                "anchor_word_id": "w_0",
+                "offset_ms": -100,
+                "prompt": "Soft click",
+                "duration_s": 0.6,
+                "gain_db": -10.0,
+                "muted": False,
+                "file": "scenes/sc_02/sfx_02.wav",
+            }
+        ]
+        tl_before = schema.compute_timeline(proj)
+        self.assertEqual(tl_before["scenes"][0]["duration_samples"], 297600)
+        sc2_start_before = tl_before["scenes"][1]["start_ms"]
+        cue2_before = next(c for c in tl_before["sfx_cues"] if c["cue_id"] == "sfx_02")
+        self.assertEqual(cue2_before["global_trigger_ms"], sc2_start_before + 400)
+
+        # Regenerate sc_01 to be +1.6s longer (+38,400 samples = +12 frames @ 7.5 Hz).
+        proj["scenes"][0]["duration_samples"] += 12 * schema.FRAME_SAMPLES
+        tl_after = schema.compute_timeline(proj)
+        sc2_start_after = tl_after["scenes"][1]["start_ms"]
+        cue2_after = next(c for c in tl_after["sfx_cues"] if c["cue_id"] == "sfx_02")
+        self.assertEqual(sc2_start_after - sc2_start_before, 1600)
+        self.assertEqual(cue2_after["global_trigger_ms"] - cue2_before["global_trigger_ms"], 1600)
+
+    def test_script_planner_copy_prompt_and_parse(self) -> None:
+        prompt = planner.build_script_prompt(
+            "Why SGLang-Omni excels at full-duplex podcast audio.",
+            input_mode="topic",
+            scene_count=3,
+        )
+        self.assertIn("situation_a", prompt)
+        self.assertIn("situation_b", prompt)
+        self.assertIn("display_script", prompt)
+        self.assertIn("first_speaker", prompt)
+
+        fenced_reply = """Here is your plan:
+```json
+{
+  "title": "SGLang-Omni Live Audio",
+  "scenes": [
+    {
+      "scene_id": "sc_01",
+      "title": "Cold Open",
+      "first_speaker": "host_b",
+      "display_script": [
+        {"speaker": "Maya", "text": "SGLang-Omni handles full-duplex Haru natively now."},
+        {"speaker": "Alex", "text": "And we keep both host stems completely isolated."}
+      ],
+      "haru_cues": {
+        "situation_a": "Listen to Maya open, react enthusiastically, then highlight isolated mono stems.",
+        "situation_b": "Open immediately announcing SGLang-Omni support for Haru-122B."
+      }
+    }
+  ]
+}
+```
+"""
+        parsed = planner.parse_script_reply(fenced_reply, host_a_name="Alex", host_b_name="Maya")
+        self.assertEqual(parsed["title"], "SGLang-Omni Live Audio")
+        self.assertEqual(len(parsed["scenes"]), 1)
+        sc = parsed["scenes"][0]
+        self.assertEqual(sc["first_speaker"], "host_b")
+        self.assertEqual(sc["display_script"][0]["speaker"], "host_b")
+        self.assertEqual(sc["display_script"][1]["speaker"], "host_a")
+
+    def test_speaker_reference_trim_resample_and_shared_registry(self) -> None:
+        raw_wav = self.root / "raw_host.wav"
+        raw_wav.write_bytes(_tone_wav_bytes(5.0, rate=48000, lead_silence_s=0.6, trail_silence_s=0.7))
+
+        preset, prep = speakers.save_uploaded_preset(
+            name="Alex Studio",
+            upload_path=raw_wav,
+            runtime=self.runtime,
+            description="Warm podcast baritone",
+            group="Podcast",
+        )
+        self.assertEqual(prep.sample_rate, 24000)
+        self.assertEqual(prep.channels, 1)
+        self.assertGreater(prep.lead_trimmed_s, 0.4)
+        self.assertGreater(prep.trail_trimmed_s, 0.4)
+        self.assertAlmostEqual(prep.trimmed_seconds, 5.0, delta=0.35)
+
+        # Visible in shared speaker registry (same store as Drama 3 / Soundstage).
+        loaded = shared_speakers.load_speaker(preset.key, self.runtime)
+        self.assertEqual(loaded.name, "Alex Studio")
+        listed = speakers.list_shared_presets(self.runtime)
+        self.assertTrue(any(item["key"] == preset.key and item["valid_for_haru"] for item in listed))
+
+        # Clips shorter than 3 seconds after trimming must fail cleanly.
+        short_wav = self.root / "short.wav"
+        short_wav.write_bytes(_tone_wav_bytes(1.5, rate=24000))
+        with self.assertRaises(H3Error):
+            speakers.prepare_haru_reference(short_wav, self.root / "short_out.wav")
+
+        # Verify [<=20 s preset anchor + 3.5 s prev tail] chain builder.
+        prev_wav = self.root / "prev_sc.wav"
+        prev_wav.write_bytes(_tone_wav_bytes(8.0, rate=24000, freq=330.0))
+        chained = speakers.build_scene_reference_chain(loaded.audio, prev_wav, self.root / "chain.wav")
+        chain_samples, chain_sr = pcm.decode_wav(chained.read_bytes())
+        self.assertEqual(chain_sr, 24000)
+        self.assertGreater(len(chain_samples) / 24000.0, 8.0)
+
+    def test_haru_boundary_pad_fade_and_sglang_omni_default_config(self) -> None:
+        proj = schema.new_project_payload("SGLang Default")
+        cfg = haru_serving.HaruServerConfig.from_project(proj)
+        self.assertEqual(cfg.backend, "sglang_omni")
+        self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8098/v1/realtime")
+
+        # Unequal lengths get padded to identical N * 3200 + 5 mutual PAD frames + 30ms cosine fade.
+        raw_a = np.full(10000, 0.2, dtype=np.float32)
+        raw_b = np.full(13000, -0.2, dtype=np.float32)
+        a, b = haru_serving.apply_boundary_pad_and_fade(raw_a, raw_b)
+        self.assertEqual(len(a), len(b))
+        self.assertEqual(len(a) % schema.FRAME_SAMPLES, 0)
+        self.assertGreaterEqual(len(a), 13000 + schema.MUTUAL_PAD_FRAMES * schema.FRAME_SAMPLES)
+        self.assertLess(abs(float(a[-1])), 1e-4)
+        self.assertLess(abs(float(b[-1])), 1e-4)
+
+    def test_isolated_alignment_sfx_mix_overlap_ass_and_export_zip(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pdir = store.project_dir(proj["project_id"])
+        # Keep just sc_01 for fast audio test.
+        proj["scenes"] = proj["scenes"][:1]
+        sc = proj["scenes"][0]
+
+        # Write identical N * 3200 samples isolated mono stems for sc_01.
+        dur_samples = 24 * schema.FRAME_SAMPLES  # 3.2 s
+        t = np.linspace(0.0, dur_samples / 24000.0, dur_samples, endpoint=False, dtype=np.float32)
+        stem_a = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        stem_b = (0.2 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+        pcm.write_wav(stem_a, 24000, pdir / sc["stems"]["host_a_wav"])
+        pcm.write_wav(stem_b, 24000, pdir / sc["stems"]["host_b_wav"])
+        sc["duration_samples"] = dur_samples
+
+        # Test isolated per-stem alignment calls transcribe_audio separately for host_a and host_b.
+        called_paths: list[Path] = []
+
+        def fake_transcribe(src, *_args, **_kwargs):
+            p = Path(src)
+            called_paths.append(p)
+            if "host_a" in p.name:
+                return TranscriptionResult("Everyone right?", "en", [], [
+                    {"word": "Everyone", "start": 0.28, "end": 0.69},
+                    {"word": "right?", "start": 0.80, "end": 1.25},
+                ], "qwen3_asr")
+            return TranscriptionResult("Right— haha", "en", [], [
+                {"word": "Right—", "start": 0.90, "end": 1.20},
+                {"word": "haha", "start": 1.25, "end": 1.60},
+            ], "qwen3_asr")
+
+        with mock.patch("h3_app.audio.transcribe.transcribe_audio", side_effect=fake_transcribe):
+            aligned = post.align_scene_stems(proj, pdir, 0, self.runtime, free_gpu=lambda: None)
+        self.assertEqual(len(called_paths), 2)
+        self.assertTrue(any("host_a.wav" in str(p) for p in called_paths))
+        self.assertTrue(any("host_b.wav" in str(p) for p in called_paths))
+        self.assertEqual(len(aligned), 4)
+
+        # Test SFX Copy Prompt & Parse + Track 3 composite.
+        sfx_prompt = planner.build_sfx_prompt(proj)
+        self.assertIn("w_0[host_a@", sfx_prompt)
+        by_scene = planner.parse_sfx_reply(
+            json.dumps({
+                "sfx_cues": [{
+                    "scene_id": "sc_01",
+                    "cue_id": "sfx_01",
+                    "anchor_word_id": "w_0",
+                    "offset_ms": -100,
+                    "prompt": "Warm chime",
+                    "duration_s": 0.5,
+                    "gain_db": -10.0,
+                }]
+            }),
+            proj,
+        )
+        sc["sfx_cues"] = by_scene["sc_01"]
+        pcm.write_wav(
+            (0.4 * np.sin(2.0 * np.pi * 660.0 * np.linspace(0, 0.4, 9600, dtype=np.float32))).astype(np.float32),
+            24000,
+            pdir / sc["sfx_cues"][0]["file"],
+        )
+        sfx_stem = post.composite_scene_sfx(proj, pdir, 0)
+        self.assertTrue(sfx_stem.is_file())
+
+        # Step 5: 3-Bus Mixdown (32 kHz), overlap ASS (\kf + stacked HostA/HostB), and Zip bundle.
+        mix_info = post.build_episode_stems_and_master(proj, pdir)
+        self.assertEqual(mix_info["export_sample_rate"], 32000)
+        for key in ("track_1_host_a", "track_2_host_b", "track_3_sfx", "podcast_master_stereo"):
+            self.assertTrue(Path(mix_info[key]).is_file())
+
+        ass_text = post.format_overlap_ass(proj, pdir)
+        self.assertIn("Style: HostA", ass_text)
+        self.assertIn("Style: HostB", ass_text)
+        self.assertIn(r"\kf", ass_text)
+        self.assertIn("Dialogue: 0,", ass_text)
+        self.assertIn("Dialogue: 1,", ass_text)
+
+        bundle = post.build_export_bundle_zip(proj, pdir)
+        with zipfile.ZipFile(bundle, "r") as zf:
+            names = set(zf.namelist())
+        for expected in (
+            "track_1_host_a.wav",
+            "track_2_host_b.wav",
+            "track_3_sfx.wav",
+            "podcast_master_stereo.wav",
+            "scenes/scene_01/host_a.wav",
+            "scenes/scene_01/host_b.wav",
+            "scenes/scene_01/sfx.wav",
+            "episode.ass",
+            "episode.srt",
+            "episode.vtt",
+            "words_aligned.json",
+            "podcast_project.json",
+        ):
+            self.assertIn(expected, names)
+
+
+class PodcastFastApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="podcast-api-")
+        self.root = Path(self._tmp.name)
+        self.runtime = _make_runtime(self.root)
+        self._env_patch = mock.patch.dict(os.environ, {"H3_WORKSPACE_DIR": str(self.root / "ws")})
+        self._env_patch.start()
+        self.store = WorkspaceStore(self.root / "ws_store")
+        self._jobs_patch = mock.patch.object(JOBS, "store", self.store)
+        self._jobs_patch.start()
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(
+            app,
+            services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None),
+        )
+        self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        self._jobs_patch.stop()
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def test_podcast_page_and_api_end_to_end(self) -> None:
+        html_resp = self.client.get("/podcast/")
+        self.assertEqual(html_resp.status_code, 200)
+        self.assertIn("Podcast Studio", html_resp.text)
+        self.assertIn("Copy prompt &amp; Parse", html_resp.text)
+
+        boot = self.client.get("/podcast/api/boot").json()
+        self.assertEqual(boot["serving_backends"][0]["id"], "sglang_omni")
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        self.assertEqual(len(created["project"]["scenes"]), 3)
+
+        # Copy script prompt & parse pasted JSON reply.
+        prompt_res = self.client.post(f"/podcast/api/project/script/prompt?id={pid}", json={"scene_count": 2}).json()
+        self.assertIn("haru_cues", prompt_res["prompt"])
+
+        pasted = json.dumps({
+            "title": "Parsed Podcast",
+            "scenes": [{
+                "scene_id": "sc_01",
+                "title": "Beat One",
+                "first_speaker": "host_a",
+                "display_script": [
+                    {"speaker": "host_a", "text": "Hello listeners!"},
+                    {"speaker": "host_b", "text": "Great to be here."},
+                ],
+                "haru_cues": {
+                    "situation_a": "Greet listeners warmly.",
+                    "situation_b": "Respond happily.",
+                },
+            }],
+        })
+        parsed = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": pasted}).json()
+        self.assertEqual(parsed["project"]["title"], "Parsed Podcast")
+        self.assertEqual(len(parsed["project"]["scenes"]), 1)
+
+        # Upload 4s reference clip and bind to Host A.
+        wav_bytes = _tone_wav_bytes(4.2, rate=24000, lead_silence_s=0.3, trail_silence_s=0.3)
+        up = self.client.post(
+            "/podcast/api/project/speakers/upload",
+            data={"id": pid, "role": "host_a", "name": "Alex Mic", "group": "Podcast"},
+            files={"file": ("alex.wav", wav_bytes, "audio/wav")},
+        )
+        self.assertEqual(up.status_code, 200, up.text)
+        self.assertEqual(up.json()["project"]["speakers"]["host_a"]["name"], "Alex Mic")
+
+        # Copy SFX prompt & parse SFX reply.
+        sfx_p = self.client.post(f"/podcast/api/project/sfx/prompt?id={pid}").json()
+        self.assertIn("sfx_cues", sfx_p["prompt"])
+        sfx_applied = self.client.post(
+            f"/podcast/api/project/sfx/parse?id={pid}",
+            json={"reply": json.dumps({"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "offset_ms": 0, "prompt": "Soft intro chime", "duration_s": 1.2, "gain_db": -10.0}]})},
+        ).json()
+        self.assertEqual(len(sfx_applied["project"]["scenes"][0]["sfx_cues"]), 1)
+
+        # Subtitles & VRAM evict endpoints respond cleanly.
+        ass = self.client.get(f"/podcast/api/project/subtitles/ass?id={pid}")
+        self.assertEqual(ass.status_code, 200)
+        self.assertIn("Style: HostA", ass.text)
+
+        evict = self.client.post(f"/podcast/api/vram/evict?id={pid}").json()
+        self.assertIn("vram", evict)
+
+        # Security: malicious stem/cue path traversal in PATCH is canonically rewritten inside scenes/<scene_id>/.
+        patched = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={
+                "scenes": [{
+                    "scene_id": "sc_01",
+                    "order": 0,
+                    "title": "Sanitized",
+                    "stems": {
+                        "host_a_wav": "../../etc/passwd",
+                        "host_b_wav": "../escape.wav",
+                        "sfx_wav": "/abs/path.wav",
+                    },
+                    "sfx_cues": [{
+                        "cue_id": "../bad",
+                        "prompt": "Soft tap",
+                        "file": "../../secret.wav",
+                    }],
+                }]
+            },
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        sanitized_sc = patched.json()["project"]["scenes"][0]
+        self.assertEqual(sanitized_sc["stems"]["host_a_wav"], "scenes/sc_01/host_a.wav")
+        self.assertEqual(sanitized_sc["sfx_cues"][0]["file"], "scenes/sc_01/sfx_01.wav")
+
+        # Security: non-http(s) Haru endpoint URL is rejected cleanly.
+        bad_url = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={"serving": {"endpoint_url": "file:///etc/passwd"}},
+        )
+        self.assertEqual(bad_url.status_code, 400)
+
+        # Duplicate scene_ids from an external LLM reply are deduplicated cleanly.
+        dup_reply = json.dumps({
+            "title": "Dedup Check",
+            "scenes": [
+                {"scene_id": "sc_01", "title": "First", "display_script": [{"speaker": "host_a", "text": "One"}]},
+                {"scene_id": "sc_01", "title": "Second", "display_script": [{"speaker": "host_b", "text": "Two"}]},
+            ],
+        })
+        deduped = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": dup_reply}).json()
+        self.assertEqual([s["scene_id"] for s in deduped["project"]["scenes"]], ["sc_01", "sc_02"])
+
+
+if __name__ == "__main__":
+    unittest.main()

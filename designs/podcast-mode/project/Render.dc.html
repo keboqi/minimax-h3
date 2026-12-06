@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Podcast Studio — Dual-Stem Haru Render Studio</title>
+  <script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;family=Space+Grotesk:wght@600;700&amp;display=swap">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: #097261; text-decoration: none; }
+    a:hover { color: #065a4c; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #097261; outline-offset: 2px; }
+    .mono { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .display { font-family: "Space Grotesk", "Inter", system-ui, sans-serif; }
+  </style>
+</helmet>
+<div style="min-height: 100vh; display: flex; flex-direction: column; background: {{t.bg}}; color: {{t.text}}; font-size: 13.5px; line-height: 1.45">
+
+  <!-- Tier 1: Slim Studio Topbar -->
+  <header style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 9px 18px; background: {{t.surface}}; border-bottom: 1px solid {{t.lineSoft}}">
+    <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap">
+      <div style="width: 30px; height: 30px; border-radius: 8px; background: {{t.ink}}; color: {{t.inkAccent}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+          <path d="M19 10v1a7 7 0 0 1-14 0v-1"></path>
+          <path d="M12 18v4"></path>
+          <path d="M8 22h8"></path>
+        </svg>
+      </div>
+      <span class="display" style="font-size: 15px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}}">Podcast</span>
+      <span style="width: 1px; height: 18px; background: {{t.line}}"></span>
+      <span style="font-weight: 600; font-size: 13px; color: {{t.text}}">Ep. 14 · Why 122B MoE Runs Live</span>
+      <span class="mono" style="padding: 2px 8px; border-radius: 999px; background: {{t.accentSoft}}; color: {{t.accent}}; font-size: 11px; font-weight: 700">7.5 Hz · 133 ms tick</span>
+    </div>
+
+    <span style="flex: 1"></span>
+
+    <!-- Haru Resident VRAM Pill + Evict Control -->
+    <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+      <div style="display: inline-flex; align-items: center; gap: 7px; padding: 4px 11px; border-radius: 999px; background: {{ vramBg }}; color: {{ vramFg }}; border: 1px solid {{ vramBorder }}; font-size: 12px; font-weight: 600">
+        <span style="width: 7px; height: 7px; border-radius: 999px; background: {{ vramDot }}"></span>
+        <span>{{ vramLabel }}</span>
+      </div>
+      <button type="button" onClick="{{ toggleEvict }}" style="min-height: 34px; padding: 0 11px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12px; font-weight: 600">{{ evictBtnLabel }}</button>
+      <button type="button" style="display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid {{t.ink}}; border-radius: 8px; background: {{t.ink}}; color: {{t.inkFg}}; font-size: 12.5px; font-weight: 600">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+        Batch Render All (5)
+      </button>
+    </div>
+  </header>
+
+  <!-- Tier 2: 5-Stage Pipeline Stepper -->
+  <nav aria-label="Podcast production stages" style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 18px; background: {{t.raised}}; border-bottom: 1px solid {{t.line}}">
+    <a href="Main.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">1</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Script</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">5 scenes</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <a href="Speakers.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">2</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Speakers</strong><span style="font-size: 11.5px; color: {{t.muted}}">2/2 bound</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.accent}}"></span>
+    <span aria-current="step" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; background: {{t.accentSoft}}; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">3</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Render</strong><span class="mono" style="font-size: 11.5px; color: {{t.accent}}; font-weight: 600">5/5 dual-stem · {{ totalDur }}</span></span>
+    </span>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.line}}"></span>
+    <a href="AlignAndSFX.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 2px solid {{t.warn}}; color: {{t.warn}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">4</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Align &amp; SFX</strong><span style="font-size: 11.5px; color: {{t.warn}}">Evicts Haru</span></span>
+    </a>
+    <span style="flex: 0 1 20px; min-width: 10px; height: 2px; border-radius: 1px; background: {{t.line}}"></span>
+    <a href="MixAndExport.dc.html" style="display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 12px 4px 7px; border-radius: 8px; color: {{t.text}}">
+      <span class="mono" style="width: 22px; height: 22px; border-radius: 999px; border: 2px solid {{t.line}}; color: {{t.muted}}; font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center">5</span>
+      <span style="display: flex; align-items: baseline; gap: 6px"><strong style="font-size: 13px">Mix &amp; Export</strong><span class="mono" style="font-size: 11.5px; color: {{t.muted}}">32 kHz</span></span>
+    </a>
+    <span style="flex: 1"></span>
+    <span class="mono" style="font-size: 11px; color: {{t.muted}}">Cross-wired: frame_A → session_B · frame_B → session_A · N×3,200 smp</span>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main style="flex: 1; display: flex; flex-direction: column; gap: 12px; padding: 12px 18px; min-height: 0">
+
+    <!-- Top Strip: Ripple-Safe Master Scene Timeline -->
+    <section aria-label="Ripple-safe scene timeline" style="padding: 12px 16px; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; display: flex; flex-direction: column; gap: 9px">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <strong class="display" style="font-size: 14px; color: {{t.text}}">Ripple-Safe Master Sequence</strong>
+          <span class="mono" style="font-size: 11.5px; color: {{t.muted}}">Total {{ totalDur }} · {{ totalSamples }} samples @ 24 kHz</span>
+          <sc-if value="{{ sc4Rerolled }}" hint-placeholder-val="{{ false }}">
+            <span style="padding: 2px 9px; border-radius: 999px; background: {{t.okBg}}; color: {{t.ok}}; font-size: 11.5px; font-weight: 700">sc_04 re-rolled (+0.80 s) → sc_05 auto-shifted, zero re-render</span>
+          </sc-if>
+        </div>
+        <span style="font-size: 11.5px; color: {{t.muted}}">Each boundary closes on 5 mutual PAD frames (665 ms) + 30 ms cosine fade</span>
+      </div>
+
+      <!-- Proportional Scene Blocks -->
+      <div style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px">
+        <sc-for list="{{ timelineScenes }}" as="ts" hint-placeholder-count="5">
+          <button type="button" onClick="{{ ts.pick }}" aria-pressed="{{ ts.pressed }}" style="display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; border-radius: 10px; border: 1.5px solid {{ ts.border }}; background: {{ ts.bg }}; text-align: left">
+            <span style="display: flex; align-items: center; justify-content: space-between; gap: 4px; width: 100%">
+              <span class="mono" style="font-size: 11px; font-weight: 700; color: {{ ts.idColor }}">{{ ts.id }}</span>
+              <span class="mono" style="font-size: 10.5px; color: {{ ts.offsetColor }}">{{ ts.startOffset }}</span>
+            </span>
+            <strong style="font-size: 12px; color: {{t.text}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%">{{ ts.title }}</strong>
+            <!-- Dual-Stem Activity Mini-Strip -->
+            <span style="display: flex; flex-direction: column; gap: 2px; width: 100%">
+              <span style="display: flex; gap: 2px; height: 5px; width: 100%">
+                <span style="width: {{ ts.aW1 }}; background: {{t.hostA}}; border-radius: 2px"></span>
+                <span style="width: {{ ts.aGap }}; background: transparent"></span>
+                <span style="width: {{ ts.aW2 }}; background: {{t.hostA}}; border-radius: 2px"></span>
+                <span style="margin-left: auto; width: 8px; background: {{t.lane}}; border-radius: 2px" title="Mutual PAD tail"></span>
+              </span>
+              <span style="display: flex; gap: 2px; height: 5px; width: 100%">
+                <span style="width: {{ ts.bGap }}; background: transparent"></span>
+                <span style="width: {{ ts.bW1 }}; background: {{t.hostB}}; border-radius: 2px"></span>
+                <span style="margin-left: auto; width: 8px; background: {{t.lane}}; border-radius: 2px" title="Mutual PAD tail"></span>
+              </span>
+            </span>
+            <span style="display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: {{t.muted}}; width: 100%">
+              <span class="mono">{{ ts.dur }}</span>
+              <span style="color: {{ ts.statusColor }}; font-weight: 600">{{ ts.status }}</span>
+            </span>
+          </button>
+        </sc-for>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Split: Dual-Stem Isolation Preview + Selective Retry Controls -->
+    <div style="flex: 1; display: flex; flex-wrap: wrap; gap: 12px; min-height: 0; align-items: stretch">
+
+      <!-- Left Main: Isolated Dual-Stem Waveform & Continuity Inspector -->
+      <section aria-label="Dual-stem isolation preview" style="flex: 999 1 640px; min-width: 0; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden">
+        <!-- Header -->
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid {{t.lineSoft}}">
+          <div style="display: flex; align-items: center; gap: 10px">
+            <button type="button" onClick="{{ togglePlay }}" aria-label="{{ playLabel }}" style="width: 38px; height: 38px; border-radius: 999px; border: 0; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center; flex: none">
+              <sc-if value="{{ playing }}" hint-placeholder-val="{{ false }}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+              </sc-if>
+              <sc-if value="{{ paused }}" hint-placeholder-val="{{ true }}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7 4 20 12 7 20 7 4"></polygon></svg>
+              </sc-if>
+            </button>
+            <div style="display: flex; flex-direction: column">
+              <div style="display: flex; align-items: center; gap: 7px">
+                <h1 class="display" style="margin: 0; font-size: 15.5px; font-weight: 700; color: {{t.text}}">{{ active.id }} · {{ active.title }}</h1>
+                <span class="mono" style="padding: 1px 7px; border-radius: 999px; background: {{t.lane}}; font-size: 11px; color: {{t.text}}; font-weight: 600">{{ active.frames }} frames · {{ active.samples }} smp</span>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}}">Identical sample count across Host A &amp; Host B stems · Zero acoustic bleed</span>
+            </div>
+          </div>
+
+          <div role="group" aria-label="Stem monitor mode" style="display: inline-flex; padding: 3px; gap: 2px; border-radius: 9px; background: {{t.lane}}">
+            <sc-for list="{{ monitorModes }}" as="mm" hint-placeholder-count="3">
+              <button type="button" onClick="{{ mm.pick }}" aria-pressed="{{ mm.pressed }}" style="min-height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: {{ mm.bg }}; color: {{ mm.fg }}; font-size: 12px; font-weight: 600; box-shadow: {{ mm.shadow }}">{{ mm.label }}</button>
+            </sc-for>
+          </div>
+        </div>
+
+        <!-- Isolated Stems Stage -->
+        <div style="flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px">
+
+          <!-- Context Continuity Chain (Preset Anchor + 3.5s Prev Tail) -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 9px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 12px">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}; margin-right: 4px">Voice Reference Chain</span>
+            <span style="padding: 3px 8px; border-radius: 6px; background: {{t.surface}}; border: 1px solid {{t.line}}; font-weight: 600; color: {{t.text}}">20 s Shared Preset Anchor</span>
+            <span class="mono" style="color: {{t.muted}}">+</span>
+            <span style="padding: 3px 8px; border-radius: 6px; background: {{t.accentSoft}}; border: 1px solid {{t.accent}}; font-weight: 600; color: {{t.accent}}">{{ active.tailRef }}</span>
+            <span class="mono" style="color: {{t.muted}}">→</span>
+            <span class="mono" style="padding: 3px 8px; border-radius: 6px; background: {{t.ink}}; color: {{t.inkFg}}; font-weight: 700">{{ active.id }} ({{ active.dur }})</span>
+            <span class="mono" style="color: {{t.muted}}">→</span>
+            <span style="padding: 3px 8px; border-radius: 6px; background: {{t.okBg}}; color: {{t.ok}}; font-weight: 600">5 PAD + 30 ms fade</span>
+          </div>
+
+          <!-- Track 1: Host A Isolated Mono Stem -->
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid {{ stemABorder }}; background: {{t.stageBg}}; color: #eaf2ee; opacity: {{ stemAOpacity }}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span style="width: 9px; height: 9px; border-radius: 999px; background: #74c0fc"></span>
+                <strong style="font-size: 13px">Track 1 · Host A (Alex)</strong>
+                <span class="mono" style="font-size: 11px; color: #9fb8ad">{{ active.wavA }}</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span class="mono" style="font-size: 11px; color: #74c0fc">{{ active.samples }} smp · 24 kHz mono</span>
+                <span style="padding: 2px 7px; border-radius: 999px; background: rgba(116, 192, 252, 0.16); color: #9bd2ff; font-size: 10.5px; font-weight: 700">Zero Bleed</span>
+              </div>
+            </div>
+            <!-- Waveform Bars -->
+            <div style="position: relative; display: grid; grid-template-columns: repeat(32, minmax(0, 1fr)); align-items: center; gap: 3px; height: 52px; padding: 4px 2px">
+              <sc-for list="{{ waveA }}" as="w" hint-placeholder-count="32">
+                <span style="display: block; height: {{ w.h }}; border-radius: 2px; background: {{ w.c }}"></span>
+              </sc-for>
+              <!-- Overlap callout band -->
+              <span style="position: absolute; top: 0; bottom: 0; left: 46%; width: 16%; border: 1px dashed #ffd43b; border-radius: 5px; background: rgba(255, 212, 59, 0.08); pointer-events: none"></span>
+              <!-- Mutual PAD end zone -->
+              <span style="position: absolute; top: 0; bottom: 0; right: 0; width: 10%; border-left: 1px dashed #66d8bb; background: rgba(102, 216, 187, 0.08); pointer-events: none"></span>
+            </div>
+          </div>
+
+          <!-- Cross-Wire Bridge Indicator -->
+          <div style="display: flex; align-items: center; justify-content: center; gap: 12px; font-size: 11.5px; color: {{t.muted}}">
+            <span style="flex: 1; height: 1px; background: {{t.lineSoft}}"></span>
+            <span class="mono" style="padding: 2px 10px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.line}}; color: {{t.text}}; font-weight: 600">frame_A.audio → session_B  ⇄  frame_B.audio → session_A  (every 133 ms)</span>
+            <span style="flex: 1; height: 1px; background: {{t.lineSoft}}"></span>
+          </div>
+
+          <!-- Track 2: Host B Isolated Mono Stem -->
+          <div style="display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; border: 1px solid {{ stemBBorder }}; background: {{t.stageBg}}; color: #eaf2ee; opacity: {{ stemBOpacity }}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px">
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span style="width: 9px; height: 9px; border-radius: 999px; background: #ffa94d"></span>
+                <strong style="font-size: 13px">Track 2 · Host B (Maya)</strong>
+                <span class="mono" style="font-size: 11px; color: #9fb8ad">{{ active.wavB }}</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px">
+                <span class="mono" style="font-size: 11px; color: #ffa94d">{{ active.samples }} smp · 24 kHz mono</span>
+                <span style="padding: 2px 7px; border-radius: 999px; background: rgba(255, 169, 77, 0.18); color: #ffc078; font-size: 10.5px; font-weight: 700">Clean Backchannel</span>
+              </div>
+            </div>
+            <!-- Waveform Bars -->
+            <div style="position: relative; display: grid; grid-template-columns: repeat(32, minmax(0, 1fr)); align-items: center; gap: 3px; height: 52px; padding: 4px 2px">
+              <sc-for list="{{ waveB }}" as="w" hint-placeholder-count="32">
+                <span style="display: block; height: {{ w.h }}; border-radius: 2px; background: {{ w.c }}"></span>
+              </sc-for>
+              <span style="position: absolute; top: 0; bottom: 0; left: 46%; width: 16%; border: 1px dashed #ffd43b; border-radius: 5px; background: rgba(255, 212, 59, 0.08); pointer-events: none"></span>
+              <span style="position: absolute; top: 0; bottom: 0; right: 0; width: 10%; border-left: 1px dashed #66d8bb; background: rgba(102, 216, 187, 0.08); pointer-events: none"></span>
+            </div>
+          </div>
+
+          <!-- Legend for Highlighted Bands -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: {{t.muted}}">
+            <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap">
+              <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 1px dashed #c78b00; background: rgba(255, 212, 59, 0.2)"></span>Simultaneous overlap / laugh (isolated per stem)</span>
+              <span style="display: inline-flex; align-items: center; gap: 6px"><span style="width: 12px; height: 12px; border-radius: 3px; border: 1px dashed {{t.accent}}; background: {{t.accentSoft}}"></span>5 mutual PAD frames (665 ms) + 30 ms fade</span>
+            </div>
+            <span class="mono" style="font-size: 11.5px; color: {{t.ok}}; font-weight: 600">Sync diff: 0 samples</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Selective Scene Regeneration & Director Tweak Panel -->
+      <aside aria-label="Selective scene retry controls" style="flex: 0 0 356px; display: flex; flex-direction: column; border-radius: 14px; border: 1px solid {{t.line}}; background: {{t.surface}}; overflow: hidden">
+        <div style="display: flex; align-items: center; justify-content: space-between; padding: 11px 14px; border-bottom: 1px solid {{t.lineSoft}}">
+          <strong style="font-size: 13.5px; color: {{t.text}}">Selective Retry · {{ active.id }}</strong>
+          <span class="mono" style="font-size: 11px; color: {{t.accent}}; font-weight: 700">~3.8 s on NVFP4</span>
+        </div>
+
+        <div style="flex: 1; padding: 14px; display: flex; flex-direction: column; gap: 13px">
+          <!-- Guidance Scale Control (1.5–1.9) -->
+          <div style="display: flex; flex-direction: column; gap: 6px">
+            <div style="display: flex; align-items: center; justify-content: space-between">
+              <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">guidance_scale (1.5–1.9)</span>
+              <span class="mono" style="font-size: 12.5px; font-weight: 700; color: {{t.accent}}">{{ guidanceVal }}</span>
+            </div>
+            <div role="group" aria-label="Guidance scale presets" style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; padding: 3px; border-radius: 9px; background: {{t.lane}}">
+              <sc-for list="{{ guidanceSteps }}" as="gs" hint-placeholder-count="5">
+                <button type="button" onClick="{{ gs.pick }}" aria-pressed="{{ gs.pressed }}" class="mono" style="min-height: 30px; border: 0; border-radius: 6px; background: {{ gs.bg }}; color: {{ gs.fg }}; font-size: 12px; font-weight: 700; box-shadow: {{ gs.shadow }}">{{ gs.label }}</button>
+              </sc-for>
+            </div>
+            <span style="font-size: 11.5px; color: {{t.muted}}">Lower (1.5) = freer conversational banter; higher (1.9) = tighter beat-card adherence.</span>
+          </div>
+
+          <!-- One-Line Director Tweak -->
+          <label style="display: flex; flex-direction: column; gap: 5px">
+            <span style="font-size: 12px; font-weight: 600; color: {{t.muted}}">One-line director tweak (optional on retry)</span>
+            <textarea rows="3" style="width: 100%; padding: 8px 10px; border-radius: 9px; border: 1px solid {{t.line}}; background: {{t.raised}}; color: {{t.text}}; font-size: 12.5px; line-height: 1.45">Hold half a beat before Maya&apos;s reassurance; keep the delivery lighter and avoid rushing the 3.5-second tail mention.</textarea>
+          </label>
+
+          <!-- Take History Switcher -->
+          <div style="display: flex; flex-direction: column; gap: 6px">
+            <span style="font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}">Scene Takes</span>
+            <div style="display: flex; flex-direction: column; gap: 5px">
+              <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 9px; border: 1px solid {{t.accent}}; background: {{t.accentSoft}}; font-size: 12px">
+                <span><strong>{{ activeTakeLabel }}</strong> · cfg {{ guidanceVal }}</span>
+                <span class="mono" style="color: {{t.accent}}; font-weight: 700">{{ active.dur }}</span>
+              </div>
+              <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 9px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; font-size: 12px; color: {{t.muted}}">
+                <span>Take 1 · initial batch</span>
+                <span class="mono">13.87 s</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Primary Re-roll Button (interactive simulation of ripple-shift!) -->
+          <button type="button" onClick="{{ rerollActive }}" style="min-height: 42px; border: 0; border-radius: 9px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 7px">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>
+            {{ rerollBtnLabel }}
+          </button>
+
+          <!-- VRAM Handoff Callout -->
+          <div style="margin-top: auto; padding: 10px 12px; border-radius: 10px; border: 1px solid {{t.lineSoft}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 4px">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}}">Single-GPU VRAM Handoff</span>
+            <span style="font-size: 12px; color: {{t.text}}">Keep Haru warm while auditing scenes. Clicking <strong>Transcribe &amp; Add SFX</strong> automatically sleeps/evicts Haru (~76.5 GiB freed) before loading Stem ASR + SFX.</span>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Sticky Step Footer -->
+  <footer style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; background: {{t.surface}}; border-top: 1px solid {{t.line}}">
+    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+      <a href="Speakers.dc.html" style="display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid {{t.line}}; background: {{t.surface}}; color: {{t.text}}; font-size: 12.5px; font-weight: 600">← Speakers</a>
+      <span style="font-size: 12.5px; color: {{t.muted}}"><strong style="color: {{t.ok}}">5/5 dual-stem scenes rendered</strong> · All stems sample-locked at N×3,200</span>
+    </div>
+    <a href="AlignAndSFX.dc.html" style="display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 0 14px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; font-size: 13px; font-weight: 700">
+      Evict Haru · Transcribe &amp; Add SFX
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"></path></svg>
+    </a>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light","section":"Appearance"},"haruBackend":{"editor":"enum","options":["haru_vllm (NVFP4 · 76.5 GiB)","haru_llama (GGUF · 18.2 GiB)"],"default":"haru_vllm (NVFP4 · 76.5 GiB)","section":"Environment"},"$preview":{"width":1440,"height":1020}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      picked: 3,
+      monitor: 'stereo',
+      guidance: '1.7',
+      playing: false,
+      evicted: false,
+      sc4Rerolled: false
+    };
+  }
+  renderVals() {
+    const isDark = (this.props.theme ?? 'light') === 'dark';
+    const backend = this.props.haruBackend ?? 'haru_vllm (NVFP4 · 76.5 GiB)';
+    const isGguf = backend.indexOf('GGUF') >= 0;
+    const t = isDark ? {
+      bg: '#0f1815', surface: '#16221f', raised: '#1c2a26', line: '#2d3f39', lineSoft: '#23332e',
+      text: '#eaf2ee', muted: '#9eb5aa', accent: '#5cd6b8', accentInk: '#0a241d', accentSoft: '#1a3830',
+      ink: '#eaf2ee', inkFg: '#0e1714', inkAccent: '#097261',
+      ok: '#8fe0ad', okBg: '#1b3a29', okDot: '#4cd384', warn: '#fdba74', warnBg: '#432010',
+      lane: '#22312c', stageBg: '#0b1210',
+      hostA: '#74c0fc', hostB: '#ffa94d',
+      shadowSm: '0 1px 2px rgba(0,0,0,0.4)'
+    } : {
+      bg: '#f3f6f4', surface: '#ffffff', raised: '#f6f9f7', line: '#d6dfdb', lineSoft: '#e6edea',
+      text: '#14201c', muted: '#4b5b55', accent: '#097261', accentInk: '#ffffff', accentSoft: '#e0f2ec',
+      ink: '#14201c', inkFg: '#ffffff', inkAccent: '#6ee7c8',
+      ok: '#176239', okBg: '#e3f4ea', okDot: '#23a35a', warn: '#8c400a', warnBg: '#fdecd9',
+      lane: '#eaeff0', stageBg: '#0b1210',
+      hostA: '#1864ab', hostB: '#b84414',
+      shadowSm: '0 1px 2px rgba(20,32,28,0.14)'
+    };
+
+    const rerolled = this.state.sc4Rerolled;
+    const baseScenes = [
+      { id: 'sc_01', title: 'The 122B Latency Myth', startOffset: '0:00.0', dur: '12.40 s', frames: 93, samples: '297,600', tailRef: 'Cold start (no prior tail)', status: 'Approved', wavA: 'scenes/sc_01/host_a.wav', wavB: 'scenes/sc_01/host_b.wav', aW1: '38%', aGap: '16%', aW2: '24%', bGap: '34%', bW1: '46%' },
+      { id: 'sc_02', title: '7.5 Hz Cross-Wired Tick', startOffset: '0:12.4', dur: '14.40 s', frames: 108, samples: '345,600', tailRef: '3.5 s tail of sc_01', status: 'Approved', wavA: 'scenes/sc_02/host_a.wav', wavB: 'scenes/sc_02/host_b.wav', aW1: '26%', aGap: '18%', aW2: '34%', bGap: '12%', bW1: '62%' },
+      { id: 'sc_03', title: 'Zero-Bleed Laughs', startOffset: '0:26.8', dur: '12.40 s', frames: 93, samples: '297,600', tailRef: '3.5 s tail of sc_02', status: 'Approved', wavA: 'scenes/sc_03/host_a.wav', wavB: 'scenes/sc_03/host_b.wav', aW1: '44%', aGap: '10%', aW2: '26%', bGap: '40%', bW1: '44%' },
+      { id: 'sc_04', title: 'Ripple-Safe Retakes', startOffset: '0:39.2', dur: rerolled ? '14.67 s' : '13.87 s', frames: rerolled ? 110 : 104, samples: rerolled ? '352,000' : '332,800', tailRef: '3.5 s tail of sc_03', status: rerolled ? 'Re-rolled' : 'Review take', wavA: 'scenes/sc_04/host_a.wav', wavB: 'scenes/sc_04/host_b.wav', aW1: '32%', aGap: '14%', aW2: '36%', bGap: '28%', bW1: '50%' },
+      { id: 'sc_05', title: 'Export & H3 Splices', startOffset: rerolled ? '0:53.9 (+0.8s)' : '0:53.1', dur: '11.20 s', frames: 84, samples: '268,800', tailRef: '3.5 s tail of sc_04', status: rerolled ? 'Rippled' : 'Approved', wavA: 'scenes/sc_05/host_a.wav', wavB: 'scenes/sc_05/host_b.wav', aW1: '24%', aGap: '22%', aW2: '34%', bGap: '8%', bW1: '52%' }
+    ];
+
+    const timelineScenes = baseScenes.map((sc, idx) => {
+      const on = this.state.picked === idx;
+      const isReview = sc.status === 'Review take';
+      const isRipple = sc.status === 'Rippled' || sc.status === 'Re-rolled';
+      return {
+        ...sc,
+        pressed: String(on),
+        border: on ? t.accent : (isRipple ? t.ok : t.line),
+        bg: on ? t.accentSoft : t.raised,
+        idColor: on ? t.accent : t.muted,
+        offsetColor: isRipple ? t.ok : t.muted,
+        statusColor: isReview ? t.warn : t.ok,
+        pick: () => this.setState({ picked: idx })
+      };
+    });
+
+    const active = baseScenes[this.state.picked];
+    const monitorModes = [
+      { id: 'stereo', label: 'Stereo Mix' },
+      { id: 'a', label: 'Solo Host A' },
+      { id: 'b', label: 'Solo Host B' }
+    ].map((mm) => {
+      const on = this.state.monitor === mm.id;
+      return {
+        ...mm,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.text : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ monitor: mm.id })
+      };
+    });
+
+    const guidanceSteps = ['1.5', '1.6', '1.7', '1.8', '1.9'].map((g) => {
+      const on = this.state.guidance === g;
+      return {
+        label: g,
+        pressed: String(on),
+        bg: on ? t.surface : 'transparent',
+        fg: on ? t.accent : t.muted,
+        shadow: on ? t.shadowSm : 'none',
+        pick: () => this.setState({ guidance: g })
+      };
+    });
+
+    const heightsA = [22, 48, 68, 82, 54, 72, 64, 38, 18, 12, 10, 14, 24, 58, 76, 88, 66, 48, 62, 74, 44, 28, 14, 18, 42, 64, 58, 36, 12, 6, 4, 4];
+    const heightsB = [6, 6, 8, 6, 10, 8, 6, 18, 56, 84, 72, 64, 42, 18, 28, 52, 78, 66, 36, 14, 24, 62, 86, 74, 52, 34, 18, 10, 6, 4, 4, 4];
+    const waveA = heightsA.map((v, i) => ({
+      h: v + '%',
+      c: i >= 28 ? '#2c463e' : (i >= 14 && i <= 19 ? '#ffd43b' : '#74c0fc')
+    }));
+    const waveB = heightsB.map((v, i) => ({
+      h: v + '%',
+      c: i >= 28 ? '#2c463e' : (i >= 14 && i <= 19 ? '#ffd43b' : '#ffa94d')
+    }));
+
+    const ev = this.state.evicted;
+    return {
+      t,
+      timelineScenes,
+      active,
+      monitorModes,
+      guidanceSteps,
+      waveA,
+      waveB,
+      guidanceVal: this.state.guidance,
+      sc4Rerolled: rerolled,
+      totalDur: rerolled ? '1:05.07' : '1:04.27',
+      totalSamples: rerolled ? '1,561,600' : '1,542,400',
+      playing: this.state.playing,
+      paused: !this.state.playing,
+      playLabel: this.state.playing ? 'Pause scene preview' : 'Play scene preview',
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      stemABorder: this.state.monitor === 'a' ? '#74c0fc' : '#253b34',
+      stemBBorder: this.state.monitor === 'b' ? '#ffa94d' : '#253b34',
+      stemAOpacity: this.state.monitor === 'b' ? '0.45' : '1',
+      stemBOpacity: this.state.monitor === 'a' ? '0.45' : '1',
+      activeTakeLabel: rerolled ? 'Take 2 · Re-rolled' : 'Take 1 · Active',
+      rerollBtnLabel: rerolled ? ('Revert ' + active.id + ' to Take 1') : ('Regenerate ' + active.id + ' (~3.8 s)'),
+      rerollActive: () => this.setState({ sc4Rerolled: !this.state.sc4Rerolled }),
+      vramLabel: ev ? 'Haru Evicted · 0 / 96 GiB Free' : (isGguf ? 'haru_llama · GGUF Split · 18.2 GiB' : 'haru_vllm · NVFP4 Warm · 76.5 / 96 GiB'),
+      vramBg: ev ? t.okBg : t.warnBg,
+      vramFg: ev ? t.ok : t.warn,
+      vramBorder: ev ? t.okBg : t.warnBg,
+      vramDot: ev ? t.okDot : t.warn,
+      evictBtnLabel: ev ? 'Wake Haru' : 'Sleep / Evict Haru',
+      toggleEvict: () => this.setState({ evicted: !this.state.evicted })
+    };
+  }
+}
+</script>
+</body>
+</html>

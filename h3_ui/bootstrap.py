@@ -52,6 +52,7 @@ TASK_OPENS_CREATE_JS = """
     "Remake": "remake",
     "Storyboard": "storyboard",
     "TTS": "drama3",
+    "Podcast": "podcast",
     "Dub": "dub",
   };
   const VIDEO_TABS = new Set(["h3", "ltx"]);
@@ -375,6 +376,14 @@ def build_ui(
 
         audio_pages = AudioPageState.from_bootstrap(services)
         demo.h3_routes = (*demo.h3_routes, partial(install_audio_page, pages=audio_pages))
+        if app_views.podcast is not None:
+            from .podcast import PodcastPageServices, build_podcast_tab, install_podcast_page
+
+            build_podcast_tab(app_views.podcast)
+            demo.h3_routes = (
+                *demo.h3_routes,
+                partial(install_podcast_page, services=PodcastPageServices.from_bootstrap(services)),
+            )
         ltx_pages = LtxPageState.from_bootstrap(
             services, engine_views["ltx"], engine_handlers["ltx"], library=remake_library,
         )

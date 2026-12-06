@@ -741,7 +741,7 @@ class UiContractTests(unittest.TestCase):
             [self.components[n["id"]]["props"]["label"] for n in children],
             ["MiniMax H3", "Image workspace", "LTX 2.5", "Qwen Image 2.1", "Audio", "MiniMax Music 3", "YuE2",
              "FLUX 3 Image Klein", "MOSS-Image", "Fibo 2.0", "Ming-Image 0.2 Design", "Nemotron-Labs-Image 30B",
-             "Remake", "Storyboard", "Soundstage", "Dubbing"],
+             "Remake", "Storyboard", "Soundstage", "Podcast", "Dubbing"],
         )
         task = next(
             c for c in self.config["components"]
@@ -749,7 +749,7 @@ class UiContractTests(unittest.TestCase):
         )
         self.assertEqual(
             [choice[0] for choice in task["props"]["choices"]],
-            ["Video", "Image", "Audio", "Remake", "Storyboard", "Soundstage", "Dubbing"],
+            ["Video", "Image", "Audio", "Remake", "Storyboard", "Soundstage", "Podcast", "Dubbing"],
         )
 
     def test_engine_switcher_lives_in_header_without_help_and_hides_single_engine_tasks(self) -> None:
@@ -815,7 +815,8 @@ class UiContractTests(unittest.TestCase):
         self.assertEqual([c._id for c in select_task.outputs[:2]], [engine["id"], engine_bar["id"]])
         session = self.restored_session()
         for task_name, expected in (("Image", False), ("Video", True), ("Audio / Music", False),
-                                    ("Remake", False), ("Storyboard", False), ("TTS", False), ("Dub", False)):
+                                    ("Remake", False), ("Storyboard", False), ("TTS", False),
+                                    ("Podcast", False), ("Dub", False)):
             args = [deepcopy(component.value) for component in select_task.inputs]
             args[0] = task_name
             args[2] = False

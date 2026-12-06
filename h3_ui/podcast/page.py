@@ -1,0 +1,807 @@
+"""Standalone Podcast Mode FastAPI page (`/podcast/`) and JSON REST API."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import tempfile
+from typing import Any, Callable
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import PlainTextResponse, Response
+
+from h3_app.audio import preset_files
+from h3_app.audio import speakers as shared_speakers
+from h3_app.audio import transcribe as audio_transcribe
+from h3_app.audio import voice_design as shared_vd
+from h3_app.catalog import DEFAULT_GEMINI_PROMPT_MODEL, GEMINI_PROMPT_MODELS, OPENAI_PROMPT_MODELS
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.llm.gemini import owner_context
+from h3_app.podcast import haru_serving, planner, post
+from h3_app.podcast import schema as podcast_schema
+from h3_app.podcast import speakers as podcast_speakers
+from h3_gpu import is_cpu_only
+
+from ..page_routes import PageRun, file_response, found, install_static_page, owner_of, run_job, session_of
+from ..page_runs import Runs, guarded
+
+STATIC = Path(__file__).with_name("page")
+STATIC_TYPES = {
+    "app.js": "application/javascript",
+    "app.css": "text/css",
+}
+ROUTE = "/podcast"
+API = f"{ROUTE}/api"
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB cap for 3 s–3 min voice reference uploads
+
+
+@dataclass(frozen=True)
+class PodcastPageServices:
+    runtime: Callable[[], RuntimeConfig]
+    free_gpu: Callable[[], None]
+    hf_token: Callable[[], str | None] = lambda: None
+    interrupt: Callable[..., str] | None = None
+
+    @classmethod
+    def from_bootstrap(cls, app_services) -> "PodcastPageServices":
+        runtime_fn = app_services.engine_deps.runtime_config
+        dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
+        free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
+
+        def _hf_token() -> str | None:
+            gen_fn = app_services.engine_deps.generation_services
+            gen = gen_fn() if callable(gen_fn) else None
+            tok = getattr(gen, "hf_token", None)
+            return tok() if callable(tok) else (str(tok) if tok else None)
+
+        return cls(
+            runtime=runtime_fn,
+            free_gpu=free_gpu_fn,
+            hf_token=_hf_token,
+            interrupt=app_services.interrupt,
+        )
+
+
+def _writer_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    w = body.get("writer") if isinstance(body.get("writer"), dict) else {}
+    return {
+        "writer_backend": str(w.get("backend") or w.get("prompt_writer_backend") or "Gemini"),
+        "gemini_model": str(w.get("gemini_model") or w.get("gemini_prompt_model") or DEFAULT_GEMINI_PROMPT_MODEL),
+        "gemini_api_key": str(w.get("gemini_api_key") or ""),
+        "openai_model": str(w.get("openai_model") or OPENAI_PROMPT_MODELS[0]),
+        "openai_api_key": str(w.get("openai_api_key") or ""),
+        "openai_base_url": str(w.get("openai_base_url") or ""),
+    }
+
+
+def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None:
+    """Mount `/podcast/` static assets and `/podcast/api/*` endpoints on the FastAPI app."""
+    install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
+    runs = Runs(busy="A Podcast job is already running for this project.")
+
+    def store() -> podcast_schema.PodcastStore:
+        return podcast_schema.PodcastStore.for_runtime(services.runtime())
+
+    def project_payload(owner: str, project_id: str) -> dict[str, Any]:
+        st = store()
+        proj = st.load(project_id)
+        pdir = st.project_dir(project_id)
+        tl = podcast_schema.compute_timeline(proj, pdir)
+        export_dir = pdir / "export"
+        exports = {
+            "track_1_host_a": (export_dir / "track_1_host_a.wav").is_file(),
+            "track_2_host_b": (export_dir / "track_2_host_b.wav").is_file(),
+            "track_3_sfx": (export_dir / "track_3_sfx.wav").is_file(),
+            "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
+        }
+        active = runs.active(owner, project_id)
+        return {
+            "project": proj,
+            "timeline": tl,
+            "exports": exports,
+            "vram": haru_serving.vram_lifecycle_status(proj),
+            "active_run": active.public(project_id) if active else None,
+        }
+
+    # --- Boot & Project CRUD ---
+
+    @app.get(f"{API}/boot", include_in_schema=False)
+    @guarded
+    def boot(request: Request):
+        owner_of(request)
+        rt = services.runtime()
+        st = store()
+        projects = st.list_projects()
+        return {
+            "gpu": not is_cpu_only(),
+            "projects": projects,
+            "speakers": podcast_speakers.list_shared_presets(rt),
+            "speaker_groups": shared_speakers.list_groups(rt),
+            "serving_backends": [
+                {"id": "sglang_omni", "label": "SGLang-Omni (NVFP4 · ~76.5 GiB)", "default_port": 8098},
+                {"id": "haru_vllm", "label": "vLLM-Omni / haru_vllm (NVFP4 · ~76.5 GiB)", "default_port": 8099},
+                {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
+            ],
+            "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
+            "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
+            "voice_design_engines": list(shared_vd.UNIFIED_VOICE_DESIGN_ENGINES),
+            "writer": {
+                "gemini_models": list(GEMINI_PROMPT_MODELS),
+                "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
+                "openai_models": list(OPENAI_PROMPT_MODELS),
+            },
+            "vram": haru_serving.vram_lifecycle_status(),
+        }
+
+    @app.get(f"{API}/projects", include_in_schema=False)
+    @guarded
+    def list_projects(request: Request):
+        owner_of(request)
+        return {"projects": store().list_projects()}
+
+    @app.post(f"{API}/projects", include_in_schema=False)
+    @guarded
+    def create_project(request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        title = str(body.get("title") or "Untitled Podcast").strip()
+        is_example = bool(body.get("example", False))
+        proj = store().create(title=title, example=is_example)
+        return {**project_payload(owner, proj["project_id"]), "projects": store().list_projects()}
+
+    @app.get(f"{API}/project", include_in_schema=False)
+    @guarded
+    def read_project(id: str, request: Request):
+        owner = owner_of(request)
+        return project_payload(owner, id)
+
+    @app.patch(f"{API}/project", include_in_schema=False)
+    @guarded
+    def save_project(id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        st = store()
+
+        def mutate(proj: dict[str, Any]) -> None:
+            for key in ("title", "topic_or_draft", "input_mode", "export_sample_rate"):
+                if key in body:
+                    proj[key] = body[key]
+            if isinstance(body.get("serving"), dict):
+                proj["serving"] = {**proj["serving"], **body["serving"]}
+            if isinstance(body.get("speakers"), dict):
+                for role in ("host_a", "host_b"):
+                    if isinstance(body["speakers"].get(role), dict):
+                        proj["speakers"][role] = {**proj["speakers"][role], **body["speakers"][role]}
+            if isinstance(body.get("sfx_bus"), dict):
+                proj["sfx_bus"] = {**proj.get("sfx_bus", {}), **body["sfx_bus"]}
+            if isinstance(body.get("scenes"), list):
+                proj["scenes"] = body["scenes"]
+
+        st.edit(id, mutate)
+        return {**project_payload(owner, id), "projects": st.list_projects()}
+
+    @app.post(f"{API}/project/duplicate", include_in_schema=False)
+    @guarded
+    def duplicate_project(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        st = store()
+        copied = st.duplicate(id, new_title=body.get("title"))
+        return {**project_payload(owner, copied["project_id"]), "projects": st.list_projects()}
+
+    @app.delete(f"{API}/project", include_in_schema=False)
+    @guarded
+    def delete_project(id: str, request: Request):
+        owner_of(request)
+        st = store()
+        st.delete(id)
+        return {"deleted": id, "projects": st.list_projects()}
+
+    # --- Step 1: Script Planner (Built-in LLM + Copy Prompt & Paste/Parse) ---
+
+    @app.post(f"{API}/project/script/prompt", include_in_schema=False)
+    @guarded
+    def script_prompt(id: str, request: Request, body: dict = Body(default={})):
+        owner_of(request)
+        proj = store().load(id)
+        source = str(body.get("topic_or_draft") if "topic_or_draft" in body else proj.get("topic_or_draft") or "")
+        input_mode = str(body.get("input_mode") or proj.get("input_mode") or "topic")
+        prompt = planner.build_script_prompt(
+            source,
+            input_mode=input_mode,
+            host_a=proj["speakers"]["host_a"],
+            host_b=proj["speakers"]["host_b"],
+            scene_count=int(body.get("scene_count") or 5),
+            target_seconds=str(body.get("target_seconds") or "10-15"),
+        )
+        return {"prompt": prompt}
+
+    @app.post(f"{API}/project/script/parse", include_in_schema=False)
+    @guarded
+    def script_parse(id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        st = store()
+        snap = st.load(id)
+        parsed = planner.parse_script_reply(
+            str(body.get("reply") or ""),
+            host_a_name=snap["speakers"]["host_a"]["name"],
+            host_b_name=snap["speakers"]["host_b"]["name"],
+        )
+
+        def mutate(proj: dict[str, Any]) -> None:
+            if parsed.get("title") and body.get("apply_title", True):
+                proj["title"] = parsed["title"]
+            proj["scenes"] = parsed["scenes"]
+            if "topic_or_draft" in body:
+                proj["topic_or_draft"] = str(body["topic_or_draft"] or "")
+            if "input_mode" in body:
+                proj["input_mode"] = str(body["input_mode"] or "topic")
+
+        st.edit(id, mutate)
+        return {
+            **project_payload(owner, id),
+            "projects": st.list_projects(),
+            "status": f"Parsed {len(parsed['scenes'])} dual-layer scene(s) from pasted reply.",
+            "warnings": parsed.get("warnings") or [],
+        }
+
+    @app.post(f"{API}/project/script/generate", include_in_schema=False)
+    @guarded
+    def script_generate(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        st = store()
+        snap = st.load(id)
+        source = str(body.get("topic_or_draft") if "topic_or_draft" in body else snap.get("topic_or_draft") or "")
+        input_mode = str(body.get("input_mode") or snap.get("input_mode") or "topic")
+        with owner_context(owner):
+            res = planner.generate_script_scenes(
+                source,
+                input_mode=input_mode,
+                host_a=snap["speakers"]["host_a"],
+                host_b=snap["speakers"]["host_b"],
+                scene_count=int(body.get("scene_count") or 5),
+                target_seconds=str(body.get("target_seconds") or "10-15"),
+                **_writer_kwargs(body),
+            )
+
+        def mutate(proj: dict[str, Any]) -> None:
+            if res.get("title") and body.get("apply_title", True):
+                proj["title"] = res["title"]
+            proj["topic_or_draft"] = source
+            proj["input_mode"] = input_mode
+            proj["scenes"] = res["scenes"]
+
+        st.edit(id, mutate)
+        return {
+            **project_payload(owner, id),
+            "projects": st.list_projects(),
+            "status": f"Planned {len(res['scenes'])} scenes. {res.get('status', '')}".strip(),
+            "warnings": res.get("warnings") or [],
+        }
+
+    # --- Step 2: Shared Speaker Preset Registry, Upload 24 kHz Trim, Voice Design ---
+
+    @app.get(f"{API}/speakers", include_in_schema=False)
+    @guarded
+    def list_speakers_route(request: Request):
+        owner_of(request)
+        rt = services.runtime()
+        return {
+            "speakers": podcast_speakers.list_shared_presets(rt),
+            "groups": shared_speakers.list_groups(rt),
+        }
+
+    @app.get(f"{API}/speakers/audio", include_in_schema=False)
+    @guarded
+    def speaker_audio(key: str, request: Request):
+        owner_of(request)
+        with found():
+            preset = shared_speakers.load_speaker(key, services.runtime())
+            return file_response(preset.audio, cache="no-store")
+
+    @app.post(f"{API}/project/speakers/upload", include_in_schema=False)
+    @guarded
+    async def upload_speaker_route(
+        request: Request,
+        id: str = Form(...),
+        role: str = Form(...),
+        name: str = Form(...),
+        group: str = Form("Podcast"),
+        transcript: str = Form(""),
+        description: str = Form(""),
+        file: UploadFile = File(...),
+    ):
+        owner = owner_of(request)
+        if role not in {"host_a", "host_b"}:
+            raise H3Error("Role must be host_a or host_b.")
+        suffix = Path(file.filename or "clip.wav").suffix.lower() or ".wav"
+        if suffix not in preset_files.AUDIO_SUFFIXES:
+            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus, or WebM audio clip.")
+        with tempfile.TemporaryDirectory(prefix="podcast-up-") as tmp:
+            raw_path = Path(tmp) / f"upload{suffix}"
+            written = 0
+            with raw_path.open("wb") as out:
+                while chunk := file.file.read(1024 * 256):
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise H3Error("Reference audio upload exceeds the 50 MB limit.")
+                    out.write(chunk)
+            preset, prepared = podcast_speakers.save_uploaded_preset(
+                name=name,
+                upload_path=raw_path,
+                runtime=services.runtime(),
+                transcript=transcript,
+                description=description,
+                group=group,
+            )
+        st = store()
+
+        def bind(proj: dict[str, Any]) -> None:
+            proj["speakers"][role]["preset_id"] = preset.key
+            proj["speakers"][role]["name"] = preset.name
+            if description.strip():
+                proj["speakers"][role]["speaking_style"] = description.strip()
+
+        st.edit(id, bind)
+        return {
+            **project_payload(owner, id),
+            "speakers": podcast_speakers.list_shared_presets(services.runtime()),
+            "prepared": {
+                "original_seconds": prepared.original_seconds,
+                "trimmed_seconds": prepared.trimmed_seconds,
+                "lead_trimmed_s": prepared.lead_trimmed_s,
+                "trail_trimmed_s": prepared.trail_trimmed_s,
+                "sample_rate": prepared.sample_rate,
+                "channels": prepared.channels,
+            },
+            "status": (
+                f"Saved {preset.name} to shared registry "
+                f"({prepared.trimmed_seconds:.1f}s @ 24 kHz mono; trimmed {prepared.lead_trimmed_s:.2f}s lead / {prepared.trail_trimmed_s:.2f}s trail)."
+            ),
+        }
+
+    @app.post(f"{API}/project/speakers/design", include_in_schema=False)
+    @guarded
+    def design_speaker_route(id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        session = session_of(request)
+        role = str(body.get("role") or "host_a")
+        if role not in {"host_a", "host_b"}:
+            raise H3Error("Role must be host_a or host_b.")
+        name = str(body.get("name") or "").strip()
+        description = str(body.get("description") or "").strip()
+        preview_text = str(body.get("preview_text") or "").strip()
+        engine = str(body.get("engine") or shared_vd.ENGINE_QWEN)
+        language = str(body.get("language") or "Auto")
+        group = str(body.get("group") or "Podcast")
+        if not name or not description or not preview_text:
+            raise H3Error("Enter a speaker name, voice description, and preview text.")
+
+        run = PageRun(owner=owner, storyboard_id=id, kind="voice_design", status="Synthesizing voice preset…")
+
+        def work(active_run: PageRun) -> None:
+            def _do():
+                preset, prepared = podcast_speakers.design_and_save_preset(
+                    name=name,
+                    description=description,
+                    preview_text=preview_text,
+                    runtime=services.runtime(),
+                    engine=engine,
+                    language=language,
+                    group=group,
+                    free_gpu=services.free_gpu,
+                    hf_token=services.hf_token(),
+                    report=lambda m: setattr(active_run, "status", m),
+                )
+                st = store()
+
+                def bind_designed(proj: dict[str, Any]) -> None:
+                    proj["speakers"][role]["preset_id"] = preset.key
+                    proj["speakers"][role]["name"] = preset.name
+                    proj["speakers"][role]["speaking_style"] = description
+
+                st.edit(id, bind_designed)
+                active_run.message = (
+                    f"Designed & cached {preset.name} ({prepared.trimmed_seconds:.1f}s @ 24 kHz mono); "
+                    "Voice Design worker unloaded."
+                )
+                active_run.status = "Done."
+                yield active_run.status
+
+            for msg in run_job(active_run, owner, session, "podcast_voice_design", [id, role, name], _do):
+                active_run.status = str(msg)
+
+        runs.start(run, work)
+        return {"run": run.public(id)}
+
+    # --- Step 3: Dual-Stem Haru Render & VRAM Lifecycle ---
+
+    @app.get(f"{API}/vram", include_in_schema=False)
+    @guarded
+    def vram_route(request: Request, id: str | None = None):
+        owner_of(request)
+        proj = store().load(id) if id else None
+        return {"vram": haru_serving.vram_lifecycle_status(proj)}
+
+    @app.post(f"{API}/vram/evict", include_in_schema=False)
+    @guarded
+    def vram_evict_route(request: Request, id: str | None = None):
+        owner_of(request)
+        proj = store().load(id) if id else None
+        cfg = haru_serving.HaruServerConfig.from_project(proj) if proj else None
+        evicted = haru_serving.evict_haru_server(config=cfg)
+        return {
+            "evicted": evicted,
+            "vram": haru_serving.vram_lifecycle_status(proj),
+            "status": "Haru-122B evicted / offloaded to host RAM." if evicted else "Haru-122B was already idle.",
+        }
+
+    @app.post(f"{API}/project/render", include_in_schema=False)
+    @guarded
+    def render_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj = st.load(id)
+        if not proj["scenes"]:
+            raise H3Error("Plan at least one scene in Step 1 before rendering.")
+
+        scene_id = body.get("scene_id")
+        guidance_override = body.get("guidance_scale")
+        tweak_override = body.get("director_tweak")
+
+        if scene_id:
+            indices = [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
+            if not indices:
+                raise H3Error(f'Scene "{scene_id}" was not found.')
+        else:
+            indices = list(range(len(proj["scenes"])))
+
+        run = PageRun(
+            owner=owner,
+            storyboard_id=id,
+            kind="render",
+            status=f"Preparing Haru dual-stem render ({len(indices)} scene(s))…",
+        )
+
+        def work(active_run: PageRun) -> None:
+            def _do():
+                cur = st.load(id)
+                pdir = st.project_dir(id)
+                for step_num, idx in enumerate(indices, start=1):
+                    sid = cur["scenes"][idx]["scene_id"]
+                    active_run.status = f"Rendering {sid} ({step_num}/{len(indices)})…"
+                    yield active_run.status
+                    res = haru_serving.render_dual_stem_scene(
+                        cur,
+                        pdir,
+                        idx,
+                        services.runtime(),
+                        free_gpu=services.free_gpu,
+                        guidance_scale=float(guidance_override) if guidance_override is not None else None,
+                        director_tweak=str(tweak_override) if tweak_override is not None else None,
+                        report=lambda m: setattr(active_run, "status", m),
+                    )
+                    rendered_scene = cur["scenes"][idx]
+
+                    def apply_rendered(latest: dict[str, Any]) -> None:
+                        target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
+                        if target is not None:
+                            target["duration_samples"] = res["duration_samples"]
+                            target["guidance_scale"] = rendered_scene["guidance_scale"]
+                            target["director_tweak"] = rendered_scene["director_tweak"]
+
+                    st.edit(id, apply_rendered)
+                    active_run.revision += 1
+                active_run.message = (
+                    f"Rendered {len(indices)} dual-stem scene(s). Downstream offsets rippled automatically."
+                )
+                active_run.status = "Done."
+                yield active_run.status
+
+            for msg in run_job(active_run, owner, session, "podcast_render", [id, scene_id or "all"], _do):
+                active_run.status = str(msg)
+
+        runs.start(run, work)
+        return {"run": run.public(id)}
+
+    # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---
+
+    @app.post(f"{API}/project/align", include_in_schema=False)
+    @guarded
+    def align_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj = st.load(id)
+        engine = str(body.get("engine") or audio_transcribe.ASR_QWEN3)
+        language = str(body.get("language") or "")
+        scene_id = body.get("scene_id")
+        indices = (
+            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
+            if scene_id
+            else list(range(len(proj["scenes"])))
+        )
+        if not indices:
+            raise H3Error("No matching scenes to align.")
+
+        run = PageRun(
+            owner=owner,
+            storyboard_id=id,
+            kind="align",
+            status="Evicting Haru and aligning isolated stems…",
+        )
+
+        def work(active_run: PageRun) -> None:
+            def _do():
+                cur = st.load(id)
+                pdir = st.project_dir(id)
+                total_words = 0
+                for step_num, idx in enumerate(indices, start=1):
+                    sid = cur["scenes"][idx]["scene_id"]
+                    active_run.status = f"Aligning isolated stems for {sid} ({step_num}/{len(indices)})…"
+                    yield active_run.status
+                    words = post.align_scene_stems(
+                        cur,
+                        pdir,
+                        idx,
+                        services.runtime(),
+                        engine=engine,
+                        language=language,
+                        free_gpu=services.free_gpu,
+                        hf_token=services.hf_token(),
+                        report=lambda m: setattr(active_run, "status", m),
+                    )
+                    total_words += len(words)
+
+                    def apply_words(latest: dict[str, Any]) -> None:
+                        target = next((s for s in latest["scenes"] if s["scene_id"] == sid), None)
+                        if target is not None:
+                            target["words"] = words
+
+                    st.edit(id, apply_words)
+                    active_run.revision += 1
+                active_run.message = f"Aligned {total_words} words across {len(indices)} isolated dual-stem scene(s)."
+                active_run.status = "Done."
+                yield active_run.status
+
+            for msg in run_job(active_run, owner, session, "podcast_align", [id, scene_id or "all"], _do):
+                active_run.status = str(msg)
+
+        runs.start(run, work)
+        return {"run": run.public(id)}
+
+    @app.post(f"{API}/project/sfx/prompt", include_in_schema=False)
+    @guarded
+    def sfx_prompt_route(id: str, request: Request):
+        owner_of(request)
+        proj = store().load(id)
+        return {"prompt": planner.build_sfx_prompt(proj)}
+
+    @app.post(f"{API}/project/sfx/parse", include_in_schema=False)
+    @guarded
+    def sfx_parse_route(id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        st = store()
+        snap = st.load(id)
+        by_scene = planner.parse_sfx_reply(str(body.get("reply") or ""), snap)
+        added = sum(len(cues) for cues in by_scene.values())
+
+        def apply_cues(proj: dict[str, Any]) -> None:
+            for sc in proj["scenes"]:
+                cues = by_scene.get(sc["scene_id"])
+                if cues is not None:
+                    sc["sfx_cues"] = cues
+
+        st.edit(id, apply_cues)
+        return {**project_payload(owner, id), "status": f"Parsed {added} scene-relative Track 3 SFX cue(s)."}
+
+    @app.post(f"{API}/project/sfx/propose", include_in_schema=False)
+    @guarded
+    def sfx_propose_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        st = store()
+        snap = st.load(id)
+        with owner_context(owner):
+            res = planner.propose_sfx_cues(snap, **_writer_kwargs(body))
+
+        def apply_cues(proj: dict[str, Any]) -> None:
+            for sc in proj["scenes"]:
+                cues = res["by_scene"].get(sc["scene_id"])
+                if cues is not None:
+                    sc["sfx_cues"] = cues
+
+        st.edit(id, apply_cues)
+        return {**project_payload(owner, id), "status": f"Proposed {res['count']} sparse scene-relative SFX cue(s)."}
+
+    @app.post(f"{API}/project/sfx/render", include_in_schema=False)
+    @guarded
+    def sfx_render_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        session = session_of(request)
+        st = store()
+        proj = st.load(id)
+        scene_id = body.get("scene_id")
+        cue_id = body.get("cue_id")
+        indices = (
+            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
+            if scene_id
+            else list(range(len(proj["scenes"])))
+        )
+        run = PageRun(owner=owner, storyboard_id=id, kind="sfx", status="Synthesizing Track 3 SFX cues…")
+
+        def work(active_run: PageRun) -> None:
+            def _do():
+                cur = st.load(id)
+                pdir = st.project_dir(id)
+                for idx in indices:
+                    post.render_scene_sfx_cues(
+                        cur,
+                        pdir,
+                        idx,
+                        services.runtime(),
+                        cue_id=str(cue_id) if cue_id else None,
+                        free_gpu=services.free_gpu,
+                        hf_token=services.hf_token(),
+                        report=lambda m: setattr(active_run, "status", m),
+                    )
+                    active_run.revision += 1
+                active_run.message = "Track 3 SFX stem(s) synthesized and composited."
+                active_run.status = "Done."
+                yield active_run.status
+
+            for msg in run_job(active_run, owner, session, "podcast_sfx", [id, scene_id or "all"], _do):
+                active_run.status = str(msg)
+
+        runs.start(run, work)
+        return {"run": run.public(id)}
+
+    @app.post(f"{API}/project/sfx/composite", include_in_schema=False)
+    @guarded
+    def sfx_composite_route(id: str, request: Request, body: dict = Body(default={})):
+        """Instant CPU-only Track 3 recomposite after nudging, muting, or deleting SFX hits."""
+        owner = owner_of(request)
+        st = store()
+        proj = st.load(id)
+        pdir = st.project_dir(id)
+        scene_id = body.get("scene_id")
+        indices = (
+            [idx for idx, sc in enumerate(proj["scenes"]) if sc["scene_id"] == scene_id]
+            if scene_id
+            else list(range(len(proj["scenes"])))
+        )
+        for idx in indices:
+            post.composite_scene_sfx(proj, pdir, idx)
+        return {**project_payload(owner, id), "status": "Recomposited isolated Track 3 SFX stem (0 GB VRAM)."}
+
+    # --- Step 5: 3-Bus Mixdown, Audio Streaming, Subtitles & Export Bundle ---
+
+    @app.post(f"{API}/project/mix", include_in_schema=False)
+    @guarded
+    def mix_route(id: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        st = store()
+
+        def apply_mix_settings(proj: dict[str, Any]) -> None:
+            if "export_sample_rate" in body:
+                proj["export_sample_rate"] = int(body["export_sample_rate"])
+            if isinstance(body.get("speakers"), dict):
+                for role in ("host_a", "host_b"):
+                    incoming = body["speakers"].get(role)
+                    if isinstance(incoming, dict):
+                        for field in ("pan", "volume_db"):
+                            if field in incoming:
+                                proj["speakers"][role][field] = incoming[field]
+            if isinstance(body.get("sfx_bus"), dict):
+                for field in ("pan", "gain_db"):
+                    if field in body["sfx_bus"]:
+                        proj["sfx_bus"][field] = body["sfx_bus"][field]
+
+        proj = st.edit(id, apply_mix_settings)
+        pdir = st.project_dir(id)
+        result = post.build_episode_stems_and_master(proj, pdir)
+        st.save(proj)
+        return {
+            **project_payload(owner, id),
+            "mix": result,
+            "status": f"Built 3-bus stems + stereo master at {result['export_sample_rate'] // 1000} kHz ({result['duration_seconds']:.2f}s).",
+        }
+
+    @app.get(f"{API}/project/audio/{{kind}}", include_in_schema=False)
+    @guarded
+    def stream_audio(kind: str, id: str, request: Request, scene_id: str | None = None, cue_id: str | None = None):
+        owner_of(request)
+        st = store()
+        proj = st.load(id)
+        pdir = st.project_dir(id)
+        with found():
+            export_map = {
+                "track_1_host_a": pdir / "export" / "track_1_host_a.wav",
+                "track_2_host_b": pdir / "export" / "track_2_host_b.wav",
+                "track_3_sfx": pdir / "export" / "track_3_sfx.wav",
+                "master": pdir / "export" / "podcast_master_stereo.wav",
+            }
+            if kind in export_map:
+                return file_response(export_map[kind], cache="no-store")
+            if scene_id:
+                sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
+                if sc is None:
+                    raise HTTPException(status_code=404, detail="Scene not found")
+                if kind == "scene_a":
+                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]), cache="no-store")
+                if kind == "scene_b":
+                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]), cache="no-store")
+                if kind == "scene_sfx":
+                    return file_response(podcast_schema.resolve_project_file(pdir, sc["stems"]["sfx_wav"]), cache="no-store")
+                if kind == "cue" and cue_id:
+                    cue = next((c for c in sc["sfx_cues"] if c["cue_id"] == cue_id), None)
+                    if cue:
+                        return file_response(podcast_schema.resolve_project_file(pdir, cue["file"]), cache="no-store")
+            raise HTTPException(status_code=404, detail="Audio stem not found")
+
+    @app.get(f"{API}/project/subtitles/{{fmt}}", include_in_schema=False)
+    @guarded
+    def subtitles_route(fmt: str, id: str, request: Request):
+        owner_of(request)
+        st = store()
+        proj = st.load(id)
+        pdir = st.project_dir(id)
+        fmt_l = fmt.lower()
+        if fmt_l == "ass":
+            return PlainTextResponse(
+                post.format_overlap_ass(proj, pdir),
+                headers={"Content-Disposition": f'attachment; filename="{id}.ass"'},
+            )
+        if fmt_l == "srt":
+            return PlainTextResponse(
+                post.format_podcast_srt(proj, pdir),
+                headers={"Content-Disposition": f'attachment; filename="{id}.srt"'},
+            )
+        if fmt_l == "vtt":
+            return PlainTextResponse(
+                post.format_podcast_vtt(proj, pdir),
+                media_type="text/vtt",
+                headers={"Content-Disposition": f'attachment; filename="{id}.vtt"'},
+            )
+        if fmt_l == "json":
+            return post.build_words_aligned_json(proj, pdir)
+        raise H3Error("Unsupported subtitle format (choose ass, srt, vtt, or json).")
+
+    @app.get(f"{API}/project/export.zip", include_in_schema=False)
+    @guarded
+    def export_zip_route(id: str, request: Request):
+        owner_of(request)
+        st = store()
+        proj = st.load(id)
+        pdir = st.project_dir(id)
+        zip_path = post.build_export_bundle_zip(proj, pdir)
+        return file_response(
+            zip_path,
+            cache="no-store",
+            media_type="application/zip",
+            filename=f"{id}_production_bundle.zip",
+        )
+
+    # --- Run Polling & Interrupt ---
+
+    @app.get(f"{API}/runs/{{run_id}}", include_in_schema=False)
+    @guarded
+    def read_run(run_id: str, request: Request):
+        owner = owner_of(request)
+        with runs.lock:
+            run = runs.items.get(run_id)
+            if run is None or run.owner != owner:
+                raise HTTPException(status_code=404, detail="Run not found")
+            return {"run": run.public(run.storyboard_id)}
+
+    @app.post(f"{API}/runs/{{run_id}}/interrupt", include_in_schema=False)
+    @guarded
+    def interrupt_run(run_id: str, request: Request):
+        owner = owner_of(request)
+        with runs.lock:
+            run = runs.items.get(run_id)
+            if run is None or run.owner != owner:
+                raise HTTPException(status_code=404, detail="Run not found")
+            run.stop_requested = True
+            family = run.family
+        if services.interrupt and family:
+            services.interrupt(family)
+        return Response(status_code=204)

@@ -1,0 +1,1351 @@
+"use strict";
+
+(() => {
+  const { $, h, createToast, createClient } = window.H3Common;
+  const api = createClient("/podcast/api");
+  const { toast, guard } = createToast();
+
+  // Sync light/dark theme cleanly with Prism Studio's top-bar toggle.
+  const syncTheme = () => {
+    try {
+      const parentDark = window.parent && window.parent !== window
+        && window.parent.document.body.classList.contains("dark");
+      const saved = localStorage.getItem("h3_studio_theme") === "dark";
+      const dark = window.parent !== window ? parentDark : saved;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    } catch {
+      /* cross-origin frame fallback */
+    }
+  };
+  syncTheme();
+  try {
+    if (window.parent && window.parent !== window) {
+      new MutationObserver(syncTheme).observe(window.parent.document.body, {
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
+  } catch { /* ignore */ }
+
+  const copyText = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch { /* fallback below */ }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  };
+
+  const fmtTime = (ms) => {
+    const s = Math.max(0, Number(ms || 0) / 1000);
+    const m = Math.floor(s / 60);
+    const rem = s - m * 60;
+    return `${m}:${rem < 10 ? "0" : ""}${rem.toFixed(2)}`;
+  };
+
+  const fmtPan = (v) => {
+    const n = Math.round(Number(v || 0) * 100);
+    if (n === 0) return "Center";
+    return n < 0 ? `L${Math.abs(n)}%` : `R${n}%`;
+  };
+
+  const state = {
+    boot: null,
+    projects: [],
+    project: null,
+    timeline: null,
+    exports: {},
+    vram: null,
+    step: "script",
+    sceneIdx: 0,
+    hostSlot: "host_a",
+    speakerPath: "preset",
+    presetGroup: "All",
+    selectedWordId: "",
+    selectedCueIdx: 0,
+    subView: "live",
+    showJson: false,
+    activeRun: null,
+    pollTimer: null,
+  };
+
+  // --- Locked 3-Bus WebAudio Engine ---
+  const mixer = {
+    ctx: null,
+    buffers: { a: null, b: null, sfx: null },
+    sources: { a: null, b: null, sfx: null },
+    gains: { a: null, b: null, sfx: null },
+    panners: { a: null, b: null, sfx: null },
+    vol: { a: 0.95, b: 0.95, sfx: 1.0 },
+    pan: { a: -0.2, b: 0.2, sfx: 0.0 },
+    mute: { a: false, b: false, sfx: false },
+    solo: { a: false, b: false, sfx: false },
+    playing: false,
+    startCtxTime: 0,
+    offsetSec: 0,
+    durationSec: 0,
+    loadedKey: "",
+    raf: 0,
+  };
+
+  function applyBusRouting() {
+    const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
+    for (const k of ["a", "b", "sfx"]) {
+      const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
+      if (mixer.gains[k]) {
+        mixer.gains[k].gain.value = silenced ? 0 : mixer.vol[k];
+      }
+      if (mixer.panners[k]) {
+        mixer.panners[k].pan.value = mixer.pan[k];
+      }
+      const row = $(`bus-row-${k}`);
+      if (row) row.classList.toggle("is-silenced", silenced);
+      document.querySelectorAll(`[data-bus="${k}"][data-ctl="mute"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.mute[k])));
+      document.querySelectorAll(`[data-bus="${k}"][data-ctl="solo"]`).forEach((b) => b.setAttribute("aria-pressed", String(mixer.solo[k])));
+    }
+  }
+
+  function stopMixer(resetOffset = false) {
+    for (const k of ["a", "b", "sfx"]) {
+      if (mixer.sources[k]) {
+        try { mixer.sources[k].stop(); } catch { /* ended */ }
+        mixer.sources[k].disconnect();
+        mixer.sources[k] = null;
+      }
+    }
+    if (mixer.playing && mixer.ctx) {
+      mixer.offsetSec = Math.min(mixer.durationSec, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
+    }
+    if (resetOffset) mixer.offsetSec = 0;
+    mixer.playing = false;
+    cancelAnimationFrame(mixer.raf);
+    $("btn-mix-play").textContent = "▶";
+  }
+
+  async function ensureMixerBuffers() {
+    if (!state.project) return false;
+    const key = `${state.project.project_id}:${state.project.updated_at}`;
+    if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
+    if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
+      toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
+      return false;
+    }
+    if (!mixer.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      mixer.ctx = new AudioCtx();
+    }
+    const id = encodeURIComponent(state.project.project_id);
+    const loadOne = async (kind) => {
+      const resp = await fetch(`/podcast/api/project/audio/${kind}?id=${id}&t=${Date.now()}`, { credentials: "same-origin" });
+      if (!resp.ok) return null;
+      return mixer.ctx.decodeAudioData(await resp.arrayBuffer());
+    };
+    const [ba, bb, bsfx] = await Promise.all([
+      loadOne("track_1_host_a"),
+      loadOne("track_2_host_b"),
+      loadOne("track_3_sfx"),
+    ]);
+    if (!ba || !bb) {
+      toast("Could not decode episode stems.", true);
+      return false;
+    }
+    mixer.buffers = { a: ba, b: bb, sfx: bsfx };
+    mixer.durationSec = Math.max(ba.duration, bb.duration, bsfx ? bsfx.duration : 0);
+    mixer.loadedKey = key;
+    $("mix-total").textContent = fmtTime(mixer.durationSec * 1000);
+    return true;
+  }
+
+  function updateKaraokeAt(sec) {
+    const ms = sec * 1000;
+    $("mix-clock").textContent = fmtTime(ms);
+    if (mixer.durationSec > 0) {
+      $("mix-scrub").value = String(Math.round((sec / mixer.durationSec) * 1000));
+    }
+    const words = state.timeline?.words || [];
+    for (const [role, elId] of [["host_a", "k-text-a"], ["host_b", "k-text-b"]]) {
+      const spkWords = words.filter((w) => w.speaker === role);
+      const activeIdx = spkWords.findIndex((w) => ms >= w.global_start_ms && ms <= w.global_end_ms + 300);
+      const el = $(elId);
+      if (!el) continue;
+      if (activeIdx < 0) continue;
+      const start = Math.max(0, activeIdx - 5);
+      const windowWords = spkWords.slice(start, start + 12);
+      el.replaceChildren(...windowWords.map((w, i) => {
+        const isNow = ms >= w.global_start_ms && ms <= w.global_end_ms;
+        return h("span", { class: isNow ? "k-hi" : "", text: (i ? " " : "") + w.word });
+      }));
+    }
+    document.querySelectorAll("#live-transcript-box .word-chip").forEach((node) => {
+      const s0 = Number(node.dataset.startMs);
+      const s1 = Number(node.dataset.endMs);
+      node.classList.toggle("is-active-word", ms >= s0 && ms <= s1);
+    });
+  }
+
+  async function startMixerAt(offsetSec) {
+    const ok = await ensureMixerBuffers();
+    if (!ok) return;
+    stopMixer(false);
+    if (mixer.ctx.state === "suspended") await mixer.ctx.resume();
+    mixer.offsetSec = Math.max(0, Math.min(mixer.durationSec, offsetSec));
+    const startAt = mixer.ctx.currentTime + 0.03;
+    mixer.startCtxTime = startAt;
+
+    for (const k of ["a", "b", "sfx"]) {
+      const buf = mixer.buffers[k];
+      if (!buf) continue;
+      const src = mixer.ctx.createBufferSource();
+      src.buffer = buf;
+      const gain = mixer.ctx.createGain();
+      const panner = mixer.ctx.createStereoPanner();
+      src.connect(gain);
+      gain.connect(panner);
+      panner.connect(mixer.ctx.destination);
+      mixer.sources[k] = src;
+      mixer.gains[k] = gain;
+      mixer.panners[k] = panner;
+      src.start(startAt, mixer.offsetSec);
+    }
+    applyBusRouting();
+    mixer.playing = true;
+    $("btn-mix-play").textContent = "❚❚";
+
+    const tick = () => {
+      if (!mixer.playing) return;
+      const nowSec = Math.max(0, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
+      if (nowSec >= mixer.durationSec) {
+        stopMixer(true);
+        updateKaraokeAt(0);
+        return;
+      }
+      updateKaraokeAt(nowSec);
+      mixer.raf = requestAnimationFrame(tick);
+    };
+    mixer.raf = requestAnimationFrame(tick);
+  }
+
+  // --- API & State Helpers ---
+
+  function activeScene() {
+    const scenes = state.project?.scenes || [];
+    if (!scenes.length) return null;
+    if (state.sceneIdx >= scenes.length) state.sceneIdx = scenes.length - 1;
+    if (state.sceneIdx < 0) state.sceneIdx = 0;
+    return scenes[state.sceneIdx];
+  }
+
+  function setProjectPayload(data) {
+    if (data.projects) state.projects = data.projects;
+    if (data.speakers && state.boot) state.boot.speakers = data.speakers;
+    if (data.project) state.project = data.project;
+    if (data.timeline) state.timeline = data.timeline;
+    if (data.exports) state.exports = data.exports;
+    if (data.vram) state.vram = data.vram;
+    if ("active_run" in data) state.activeRun = data.active_run;
+    if (state.activeRun?.active) startPollingRun(state.activeRun.id);
+    renderAll();
+  }
+
+  function startPollingRun(runId) {
+    clearInterval(state.pollTimer);
+    $("run-pill").hidden = false;
+    state.pollTimer = setInterval(async () => {
+      try {
+        const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+        const run = res.run;
+        state.activeRun = run;
+        $("run-status-text").textContent = run.status || "Working…";
+        if (!run.active) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          $("run-pill").hidden = true;
+          if (run.error) toast(run.error, true);
+          else if (run.message) toast(run.message);
+          if (state.project) {
+            const fresh = await api.request("GET", `/project?id=${encodeURIComponent(state.project.project_id)}`);
+            const spk = await api.request("GET", "/speakers");
+            if (state.boot) state.boot.speakers = spk.speakers;
+            setProjectPayload(fresh);
+          }
+        }
+      } catch {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        $("run-pill").hidden = true;
+      }
+    }, 900);
+  }
+
+  function persistProject(patch = null) {
+    if (!state.project) return Promise.resolve();
+    $("save-state").textContent = "Saving…";
+    const body = patch || {
+      title: state.project.title,
+      topic_or_draft: state.project.topic_or_draft,
+      input_mode: state.project.input_mode,
+      export_sample_rate: state.project.export_sample_rate,
+      serving: state.project.serving,
+      speakers: state.project.speakers,
+      sfx_bus: state.project.sfx_bus,
+      scenes: state.project.scenes,
+    };
+    return api.request("PATCH", `/project?id=${encodeURIComponent(state.project.project_id)}`, body).then((data) => {
+      $("save-state").textContent = "Saved";
+      setProjectPayload(data);
+    });
+  }
+
+  // --- Rendering ---
+
+  function renderTopbarAndStepper() {
+    const sel = $("project-select");
+    sel.replaceChildren(
+      ...state.projects.map((p) =>
+        h("option", { value: p.project_id, selected: state.project?.project_id === p.project_id, text: `${p.title} (${p.scene_count} sc)` }),
+      ),
+    );
+
+    const v = state.vram || state.boot?.vram || {};
+    const pill = $("vram-pill");
+    const isWarm = v.haru_state === "warm" || v.haru_state === "starting";
+    pill.classList.toggle("is-warm", isWarm);
+    const vramUsage = v.total_gib ? `${v.used_gib}/${v.total_gib} GiB` : (v.cpu_only ? "CPU mode" : "Ready");
+    $("vram-label").textContent = isWarm
+      ? `${v.backend} · Haru Warm (${vramUsage})`
+      : `${v.backend || "sglang_omni"} · ${v.haru_state || "idle"} (${vramUsage})`;
+    $("vram-usage-detail").textContent = vramUsage;
+    $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 76.5} GiB`;
+
+    // Serving config fields
+    if (state.project?.serving) {
+      const s = state.project.serving;
+      $("serving-backend").value = s.backend;
+      $("serving-url").value = s.endpoint_url || "";
+      $("serving-port").value = String(s.port || 8098);
+      $("serving-sleep").value = s.sleep_mode || "auto";
+      $("serving-model").value = s.model_path || "";
+    }
+
+    // Stepper summaries
+    const scenes = state.project?.scenes || [];
+    const tl = state.timeline || { scenes: [], total_seconds: 0, words: [], sfx_cues: [] };
+    const rendered = tl.scenes.filter((s) => s.rendered_stems).length;
+    const bound = (state.project?.speakers?.host_a?.preset_id ? 1 : 0) + (state.project?.speakers?.host_b?.preset_id ? 1 : 0);
+
+    $("step-sub-script").textContent = `${scenes.length} sc · ${fmtTime(tl.total_ms || 0)}`;
+    $("step-sub-speakers").textContent = `${bound}/2 bound`;
+    $("step-sub-render").textContent = `${rendered}/${scenes.length} stems`;
+    $("step-sub-align").textContent = `${tl.words.length}w · ${tl.sfx_cues.length} SFX`;
+    $("step-sub-mix").textContent = `${Math.round((state.project?.export_sample_rate || 32000) / 1000)} kHz`;
+
+    document.querySelectorAll(".step").forEach((btn) => {
+      const k = btn.dataset.step;
+      if (k === state.step) btn.setAttribute("aria-current", "step");
+      else btn.removeAttribute("aria-current");
+    });
+    for (const k of ["script", "speakers", "render", "align", "mix"]) {
+      $(`screen-${k}`).hidden = state.step !== k;
+    }
+  }
+
+  function renderStep1Script() {
+    if (!state.project) return;
+    const scenes = state.project.scenes || [];
+    const tl = state.timeline || { scenes: [], total_ms: 0 };
+
+    $("episode-title").value = state.project.title || "";
+    $("topic-or-draft").value = state.project.topic_or_draft || "";
+    document.querySelectorAll("#input-mode-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.mode === (state.project.input_mode || "topic")));
+    });
+    $("source-input-label").textContent = state.project.input_mode === "draft"
+      ? "Full draft manuscript to segment into 10–15 s scenes"
+      : "Episode topic & key beats";
+
+    $("stat-duration").textContent = fmtTime(tl.total_ms || 0);
+    $("stat-scenes").textContent = String(scenes.length);
+    $("stat-avg").textContent = scenes.length ? `${(tl.total_seconds / scenes.length).toFixed(1)}s` : "0s";
+
+    const listEl = $("scene-list");
+    listEl.replaceChildren(...scenes.map((sc, idx) => {
+      const row = tl.scenes[idx] || {};
+      const opener = sc.first_speaker === "host_b" ? state.project.speakers.host_b.name : state.project.speakers.host_a.name;
+      return h("button", {
+        type: "button",
+        class: "scene-item",
+        "aria-pressed": String(idx === state.sceneIdx),
+        onclick: () => { state.sceneIdx = idx; renderAll(); },
+      },
+        h("div", { class: "row-between" },
+          h("strong", { text: `${sc.scene_id} · ${sc.title}` }),
+          h("span", { class: "mono small muted", text: `${((row.duration_ms || 0) / 1000).toFixed(1)}s` }),
+        ),
+        h("span", { class: "small muted", text: `${sc.display_script.length} turns · First: ${opener}` }),
+      );
+    }));
+
+    const sc = activeScene();
+    $("scene-editor-empty").hidden = Boolean(sc);
+    $("scene-editor-body").hidden = !sc;
+    if (!sc) return;
+
+    const nameA = state.project.speakers.host_a.name;
+    const nameB = state.project.speakers.host_b.name;
+    $("edit-scene-id").textContent = sc.scene_id;
+    $("edit-scene-title").value = sc.title;
+    $("cue-label-a").textContent = nameA;
+    $("cue-label-b").textContent = nameB;
+    $("cue-role-a").textContent = sc.first_speaker === "host_a" ? "Speaks first · Frame 0" : "Listens first · Reactive";
+    $("cue-role-b").textContent = sc.first_speaker === "host_b" ? "Speaks first · Frame 0" : "Listens first · Reactive";
+    document.querySelectorAll("#first-speaker-seg button").forEach((b) => {
+      const isA = b.dataset.first === "host_a";
+      b.textContent = `${isA ? nameA : nameB} opens`;
+      b.setAttribute("aria-pressed", String(b.dataset.first === sc.first_speaker));
+    });
+
+    $("edit-situation-a").value = sc.haru_cues?.situation_a || "";
+    $("edit-situation-b").value = sc.haru_cues?.situation_b || "";
+
+    const turnsEl = $("display-turns");
+    turnsEl.replaceChildren(...sc.display_script.map((turn, tIdx) => {
+      const sel = h("select", {
+        "aria-label": "Turn speaker",
+        onchange: (e) => { sc.display_script[tIdx].speaker = e.target.value; },
+      },
+        h("option", { value: "host_a", selected: turn.speaker === "host_a", text: `Host A · ${nameA}` }),
+        h("option", { value: "host_b", selected: turn.speaker === "host_b", text: `Host B · ${nameB}` }),
+      );
+      const ta = h("textarea", {
+        rows: 2,
+        value: turn.text,
+        oninput: (e) => { sc.display_script[tIdx].text = e.target.value; },
+      });
+      const del = h("button", {
+        type: "button",
+        class: "btn btn-xs danger-btn",
+        text: "×",
+        "aria-label": "Remove turn",
+        onclick: () => { sc.display_script.splice(tIdx, 1); renderStep1Script(); },
+      });
+      return h("div", { class: "turn-card" },
+        h("div", { class: "row-between" }, sel, del),
+        ta,
+      );
+    }));
+
+    const jsonBox = $("project-json-preview");
+    jsonBox.hidden = !state.showJson;
+    if (state.showJson) {
+      jsonBox.textContent = JSON.stringify(state.project, null, 2);
+    }
+  }
+
+  function renderStep2Speakers() {
+    if (!state.project) return;
+    const spks = state.project.speakers;
+    const presets = state.boot?.speakers || [];
+    const byKey = new Map(presets.map((p) => [p.key, p]));
+
+    const slotsEl = $("host-slots");
+    slotsEl.replaceChildren(...["host_a", "host_b"].map((role) => {
+      const cfg = spks[role];
+      const preset = byKey.get(cfg.preset_id);
+      const isA = role === "host_a";
+      const active = state.hostSlot === role;
+      return h("div", { class: `host-card ${isA ? "is-a" : "is-b"} ${active ? "is-active" : ""}` },
+        h("div", { class: "row-between" },
+          h("div", {},
+            h("strong", { class: isA ? "host-a-text" : "host-b-text", text: `${isA ? "Host A" : "Host B"} · ${cfg.name}` }),
+            h("div", { class: "mono small muted", text: preset ? `${preset.name} (${preset.duration_s || "?"}s · 24 kHz ready)` : "No shared preset bound yet" }),
+          ),
+          h("button", {
+            type: "button",
+            class: `btn btn-small ${active ? "btn-primary" : ""}`,
+            text: active ? "Editing" : "Select",
+            onclick: () => { state.hostSlot = role; renderStep2Speakers(); },
+          }),
+        ),
+        preset
+          ? h("audio", { controls: true, class: "audio-bar", src: `/podcast/api/speakers/audio?key=${encodeURIComponent(preset.key)}` })
+          : h("span", { class: "small muted", text: "Pick a shared preset, upload a 3 s–3 min clip, or synthesize a voice below." }),
+        h("div", { class: "row-between small muted" },
+          h("span", { class: "mono", text: `Pan ${fmtPan(cfg.pan)} (${cfg.pan})` }),
+          h("span", { text: `Backchannels: ${(cfg.backchannels || []).join(", ")}` }),
+        ),
+      );
+    }));
+
+    const activeCfg = spks[state.hostSlot];
+    $("bind-slot-heading").textContent = `Bind Voice for ${state.hostSlot === "host_a" ? "Host A" : "Host B"} (${activeCfg.name})`;
+    $("card-heading").textContent = `Haru render_card · ${state.hostSlot === "host_a" ? "Host A" : "Host B"}`;
+    $("card-name").value = activeCfg.name || "";
+    $("card-pan").value = String(activeCfg.pan ?? (state.hostSlot === "host_a" ? -0.2 : 0.2));
+    $("card-gender").value = activeCfg.gender || "";
+    $("card-style").value = activeCfg.speaking_style || "";
+    $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
+
+    for (const p of ["preset", "upload", "design"]) {
+      $(`path-${p}`).hidden = state.speakerPath !== p;
+    }
+    document.querySelectorAll("#speaker-path-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.path === state.speakerPath));
+    });
+
+    const groups = ["All", ...new Set(presets.map((p) => p.group))];
+    $("preset-group-filters").replaceChildren(...groups.map((g) =>
+      h("button", {
+        type: "button",
+        class: "btn btn-xs",
+        "aria-pressed": String(state.presetGroup === g),
+        text: g,
+        onclick: () => { state.presetGroup = g; renderStep2Speakers(); },
+      }),
+    ));
+
+    const filtered = state.presetGroup === "All" ? presets : presets.filter((p) => p.group === state.presetGroup);
+    const grid = $("preset-grid");
+    if (!filtered.length) {
+      grid.replaceChildren(h("p", { class: "small muted", text: "No saved speaker presets yet. Upload a 3 s–3 min voice clip or generate one via Voice Design." }));
+    } else {
+      grid.replaceChildren(...filtered.map((p) => {
+        const isBound = activeCfg.preset_id === p.key;
+        return h("div", { class: `preset-card ${isBound ? "is-bound" : ""}` },
+          h("div", { class: "row-between" },
+            h("strong", { text: p.name }),
+            h("span", { class: "mono small muted", text: p.duration_s ? `${p.duration_s}s` : p.group }),
+          ),
+          h("span", { class: "small muted", text: p.description || p.transcript || "Shared speaker preset" }),
+          h("div", { class: "row-between" },
+            h("span", { class: "small", text: `${p.group}${p.valid_for_haru ? " · Haru OK" : ""}` }),
+            h("button", {
+              type: "button",
+              class: `btn btn-xs ${isBound ? "btn-primary" : ""}`,
+              text: isBound ? "Bound" : `Bind to ${state.hostSlot === "host_a" ? "Host A" : "Host B"}`,
+              onclick: guard(async () => {
+                state.project.speakers[state.hostSlot].preset_id = p.key;
+                state.project.speakers[state.hostSlot].name = p.name;
+                if (p.description) state.project.speakers[state.hostSlot].speaking_style = p.description;
+                await persistProject();
+                toast(`Bound "${p.name}" to ${state.hostSlot === "host_a" ? "Host A" : "Host B"}.`);
+              }),
+            }),
+          ),
+        );
+      }));
+    }
+  }
+
+  function renderStep3Render() {
+    if (!state.project) return;
+    const scenes = state.project.scenes || [];
+    const tl = state.timeline || { scenes: [] };
+    const strip = $("render-scene-strip");
+
+    strip.replaceChildren(...scenes.map((sc, idx) => {
+      const row = tl.scenes[idx] || {};
+      return h("button", {
+        type: "button",
+        class: "strip-tile",
+        "aria-pressed": String(idx === state.sceneIdx),
+        onclick: () => { state.sceneIdx = idx; renderStep3Render(); },
+      },
+        h("div", { class: "row-between" },
+          h("span", { class: "mono small", text: sc.scene_id }),
+          h("span", { class: "mono small muted", text: fmtTime(row.start_ms || 0) }),
+        ),
+        h("strong", { text: sc.title }),
+        h("div", { class: "row-between small muted" },
+          h("span", { class: "mono", text: `${row.frames || 0}f · ${((row.duration_ms || 0) / 1000).toFixed(2)}s` }),
+          h("span", { text: row.rendered_stems ? "Stems Ready" : "Unrendered" }),
+        ),
+      );
+    }));
+
+    const sc = activeScene();
+    const row = tl.scenes[state.sceneIdx] || {};
+    if (!sc) {
+      $("render-inspector-title").textContent = "No scenes planned yet";
+      return;
+    }
+    $("render-inspector-title").textContent = `${sc.scene_id} · ${sc.title}`;
+    $("render-inspector-meta").textContent = `${row.frames || 0} frames · ${(row.duration_samples || 0).toLocaleString()} smp @ 24 kHz`;
+    const prevId = state.sceneIdx > 0 ? scenes[state.sceneIdx - 1].scene_id : null;
+    $("render-chain-strip").textContent = prevId
+      ? `[20 s Shared Preset Anchor] + [3.5 s tail of ${prevId}] → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`
+      : `[20 s Shared Preset Anchor] (Cold start) → ${sc.scene_id} → 5 mutual PAD frames + 30 ms cosine fade`;
+
+    $("retry-cfg").value = String(sc.guidance_scale || 1.7);
+    $("retry-cfg-val").textContent = Number(sc.guidance_scale || 1.7).toFixed(2);
+    $("retry-tweak").value = sc.director_tweak || "";
+
+    const pid = encodeURIComponent(state.project.project_id);
+    const sid = encodeURIComponent(sc.scene_id);
+    const stamp = Date.now();
+    if (row.rendered_stems) {
+      $("stem-a-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
+      $("stem-b-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
+      $("audio-scene-a").src = `/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&t=${stamp}`;
+      $("audio-scene-b").src = `/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&t=${stamp}`;
+    } else {
+      $("stem-a-status").textContent = "Not rendered yet";
+      $("stem-b-status").textContent = "Not rendered yet";
+      $("audio-scene-a").removeAttribute("src");
+      $("audio-scene-b").removeAttribute("src");
+    }
+  }
+
+  function renderStep4Align() {
+    if (!state.project) return;
+    const scenes = state.project.scenes || [];
+    const tl = state.timeline || { scenes: [], words: [] };
+    $("align-scene-tabs").replaceChildren(...scenes.map((sc, idx) =>
+      h("button", {
+        type: "button",
+        class: "btn btn-xs",
+        "aria-pressed": String(idx === state.sceneIdx),
+        text: `${sc.scene_id} (${(sc.sfx_cues || []).length} SFX)`,
+        onclick: () => { state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
+      }),
+    ));
+
+    const sc = activeScene();
+    if (!sc) return;
+    const sceneWords = (tl.words || []).filter((w) => w.scene_id === sc.scene_id);
+    const wordsA = sceneWords.filter((w) => w.speaker === "host_a");
+    const wordsB = sceneWords.filter((w) => w.speaker === "host_b");
+    if (!sceneWords.some((w) => w.id === state.selectedWordId)) {
+      state.selectedWordId = sceneWords.length ? sceneWords[0].id : "";
+    }
+
+    $("align-count-a").textContent = `${wordsA.length} words`;
+    $("align-count-b").textContent = `${wordsB.length} words`;
+
+    const cueByWord = new Map((sc.sfx_cues || []).map((c) => [c.anchor_word_id, c.cue_id]));
+    const renderLane = (el, list) => {
+      if (!list.length) {
+        el.replaceChildren(h("span", { class: "small muted", text: "No aligned words yet. Run Isolated Stem Alignment after Step 3." }));
+        return;
+      }
+      el.replaceChildren(...list.map((w) => {
+        const tag = cueByWord.get(w.id);
+        return h("button", {
+          type: "button",
+          class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""}`,
+          onclick: () => { state.selectedWordId = w.id; renderStep4Align(); },
+        },
+          h("span", { text: `${w.word}${w.overlap ? " [OVL]" : ""}${tag ? ` [${tag}]` : ""}` }),
+          h("span", { class: "w-ms mono", text: `${w.id} · ${w.start_ms}–${w.end_ms}ms` }),
+        );
+      }));
+    };
+    renderLane($("words-lane-a"), wordsA);
+    renderLane($("words-lane-b"), wordsB);
+
+    const row = tl.scenes[state.sceneIdx] || {};
+    if (row.rendered_sfx) {
+      $("audio-scene-sfx").src = `/podcast/api/project/audio/scene_sfx?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&t=${Date.now()}`;
+    } else {
+      $("audio-scene-sfx").removeAttribute("src");
+    }
+
+    const cues = sc.sfx_cues || [];
+    if (state.selectedCueIdx >= cues.length) state.selectedCueIdx = Math.max(0, cues.length - 1);
+    const listEl = $("sfx-cue-list");
+    if (!cues.length) {
+      listEl.replaceChildren(h("p", { class: "small muted", text: "No Track 3 SFX cues in this scene. Pin a cue to a word or use LLM / Copy Prompt." }));
+      $("sfx-cue-editor").hidden = true;
+      return;
+    }
+    listEl.replaceChildren(...cues.map((c, idx) =>
+      h("div", { class: `cue-row ${idx === state.selectedCueIdx ? "is-active" : ""} ${c.muted ? "is-muted" : ""}` },
+        h("button", {
+          type: "button",
+          style: "flex:1;border:0;background:transparent;text-align:left;padding:0",
+          onclick: () => { state.selectedCueIdx = idx; renderStep4Align(); },
+        },
+          h("strong", { class: "small", text: `${c.cue_id} · ${c.prompt.slice(0, 32)}` }),
+          h("div", { class: "mono small muted", text: `${c.anchor_word_id || "start"} (${c.offset_ms >= 0 ? "+" : ""}${c.offset_ms}ms) · ${c.gain_db} dB` }),
+        ),
+        h("button", {
+          type: "button",
+          class: "btn btn-xs",
+          "aria-pressed": String(Boolean(c.muted)),
+          text: "M",
+          onclick: guard(async () => {
+            c.muted = !c.muted;
+            await persistProject();
+            await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+            renderStep4Align();
+          }),
+        }),
+      ),
+    ));
+
+    const cue = cues[state.selectedCueIdx];
+    $("sfx-cue-editor").hidden = !cue;
+    if (cue) {
+      $("cue-edit-id").textContent = cue.cue_id;
+      $("cue-edit-anchor").textContent = `Anchor: ${sc.scene_id} · ${cue.anchor_word_id || "0ms"}`;
+      $("cue-edit-prompt").value = cue.prompt;
+      $("cue-edit-offset").value = String(cue.offset_ms || 0);
+      $("cue-edit-dur").value = String(cue.duration_s || 2.0);
+      $("cue-edit-gain").value = String(cue.gain_db ?? -10.0);
+      $("cue-edit-gain-val").textContent = `${Number(cue.gain_db ?? -10).toFixed(1)} dB`;
+    }
+  }
+
+  async function renderStep5Mix() {
+    if (!state.project) return;
+    const pid = encodeURIComponent(state.project.project_id);
+    const rate = state.project.export_sample_rate || 32000;
+    const spkA = state.project.speakers.host_a;
+    const spkB = state.project.speakers.host_b;
+
+    $("bus-name-a").textContent = spkA.name;
+    $("bus-name-b").textContent = spkB.name;
+    $("k-spk-a").textContent = spkA.name;
+    $("k-spk-b").textContent = spkB.name;
+    $("export-rate-badge").textContent = `${Math.round(rate / 1000)} kHz WAV`;
+    $("mix-total").textContent = fmtTime(state.timeline?.total_ms || 0);
+
+    document.querySelectorAll("#export-rate-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === rate));
+    });
+
+    mixer.pan.a = spkA.pan ?? -0.2;
+    mixer.pan.b = spkB.pan ?? 0.2;
+    $("bus-pan-a").value = String(mixer.pan.a);
+    $("bus-pan-b").value = String(mixer.pan.b);
+    $("bus-pan-label-a").textContent = fmtPan(mixer.pan.a);
+    $("bus-pan-label-b").textContent = fmtPan(mixer.pan.b);
+    $("bus-pan-label-sfx").textContent = fmtPan(mixer.pan.sfx);
+    applyBusRouting();
+
+    // Live clickable word stream
+    const words = state.timeline?.words || [];
+    const txBox = $("live-transcript-box");
+    const codeBox = $("sub-code-box");
+    document.querySelectorAll("#sub-view-seg button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset.sub === state.subView));
+    });
+    if (state.subView === "live") {
+      txBox.hidden = false;
+      codeBox.hidden = true;
+      txBox.replaceChildren(...words.slice(0, 120).map((w) =>
+        h("button", {
+          type: "button",
+          class: `word-chip ${w.overlap ? "is-ovl" : ""}`,
+          "data-start-ms": String(w.global_start_ms),
+          "data-end-ms": String(w.global_end_ms),
+          onclick: () => startMixerAt(w.global_start_ms / 1000),
+        },
+          h("span", { class: w.speaker === "host_a" ? "host-a-text" : "host-b-text", text: w.word }),
+          h("span", { class: "w-ms mono", text: fmtTime(w.global_start_ms) }),
+        ),
+      ));
+    } else {
+      txBox.hidden = true;
+      codeBox.hidden = false;
+      try {
+        const resp = await fetch(`/podcast/api/project/subtitles/${state.subView}?id=${pid}`, { credentials: "same-origin" });
+        codeBox.textContent = await resp.text();
+      } catch {
+        codeBox.textContent = "Unable to load subtitle preview.";
+      }
+    }
+
+    // Export links
+    const audioLinks = [
+      ["track_1_host_a.wav", "track_1_host_a", state.exports.track_1_host_a],
+      ["track_2_host_b.wav", "track_2_host_b", state.exports.track_2_host_b],
+      ["track_3_sfx.wav", "track_3_sfx", state.exports.track_3_sfx],
+      ["podcast_master_stereo.wav", "master", state.exports.podcast_master_stereo],
+    ];
+    $("export-audio-links").replaceChildren(...audioLinks.map(([label, kind, ok]) =>
+      ok
+        ? h("a", { class: "btn btn-xs mono", href: `/podcast/api/project/audio/${kind}?id=${pid}`, download: label, text: label })
+        : h("span", { class: "btn btn-xs mono muted", text: `${label} (build mix)` }),
+    ));
+
+    const subLinks = [
+      ["episode.ass (\\kf)", "ass"],
+      ["episode.srt", "srt"],
+      ["episode.vtt", "vtt"],
+      ["words_aligned.json", "json"],
+    ];
+    $("export-sub-links").replaceChildren(...subLinks.map(([label, fmt]) =>
+      h("a", { class: "btn btn-xs mono", href: `/podcast/api/project/subtitles/${fmt}?id=${pid}`, download: true, text: label }),
+    ));
+    $("btn-download-bundle").href = `/podcast/api/project/export.zip?id=${pid}`;
+  }
+
+  function renderAll() {
+    renderTopbarAndStepper();
+    if (state.step === "script") renderStep1Script();
+    if (state.step === "speakers") renderStep2Speakers();
+    if (state.step === "render") renderStep3Render();
+    if (state.step === "align") renderStep4Align();
+    if (state.step === "mix") renderStep5Mix();
+  }
+
+  // --- Event Bindings ---
+
+  document.querySelectorAll(".step").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.step = btn.dataset.step;
+      renderAll();
+    });
+  });
+
+  $("project-select").addEventListener("change", guard(async (e) => {
+    stopMixer(true);
+    const data = await api.request("GET", `/project?id=${encodeURIComponent(e.target.value)}`);
+    state.sceneIdx = 0;
+    setProjectPayload(data);
+  }));
+
+  $("btn-new-project").addEventListener("click", guard(async () => {
+    const title = prompt("New podcast episode title:", "New Episode");
+    if (!title) return;
+    stopMixer(true);
+    const data = await api.post("/projects", { title, example: false });
+    state.sceneIdx = 0;
+    setProjectPayload(data);
+    toast(`Created "${data.project.title}".`);
+  }));
+
+  const loadExample = guard(async () => {
+    stopMixer(true);
+    const data = await api.post("/projects", { example: true });
+    state.sceneIdx = 0;
+    setProjectPayload(data);
+    toast("Loaded 122B MoE example episode.");
+  });
+  $("btn-load-example").addEventListener("click", loadExample);
+  $("btn-empty-example").addEventListener("click", loadExample);
+
+  $("btn-duplicate-project").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const data = await api.post(`/project/duplicate?id=${encodeURIComponent(state.project.project_id)}`, {});
+    $("project-menu").open = false;
+    setProjectPayload(data);
+    toast("Episode duplicated.");
+  }));
+
+  $("btn-delete-project").addEventListener("click", guard(async () => {
+    if (!state.project || !confirm(`Delete "${state.project.title}"?`)) return;
+    stopMixer(true);
+    const res = await api.request("DELETE", `/project?id=${encodeURIComponent(state.project.project_id)}`);
+    $("project-menu").open = false;
+    state.projects = res.projects;
+    if (state.projects.length) {
+      const next = await api.request("GET", `/project?id=${encodeURIComponent(state.projects[0].project_id)}`);
+      setProjectPayload(next);
+    } else {
+      const created = await api.post("/projects", { title: "Untitled Podcast" });
+      setProjectPayload(created);
+    }
+    toast("Episode deleted.");
+  }));
+
+  $("btn-interrupt").addEventListener("click", guard(async () => {
+    if (!state.activeRun) return;
+    await api.post(`/runs/${encodeURIComponent(state.activeRun.id)}/interrupt`, {});
+    toast("Interrupt requested.");
+  }));
+
+  $("btn-evict-haru").addEventListener("click", guard(async () => {
+    const res = await api.post(`/vram/evict${state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : ""}`, {});
+    state.vram = res.vram;
+    renderTopbarAndStepper();
+    toast(res.status);
+  }));
+
+  $("btn-render-evict").addEventListener("click", guard(async () => {
+    const res = await api.post(`/vram/evict?id=${encodeURIComponent(state.project.project_id)}`, {});
+    state.vram = res.vram;
+    state.step = "align";
+    renderAll();
+    toast(res.status);
+  }));
+
+  $("btn-refresh-vram").addEventListener("click", guard(async () => {
+    const res = await api.request("GET", `/vram${state.project ? `?id=${encodeURIComponent(state.project.project_id)}` : ""}`);
+    state.vram = res.vram;
+    renderTopbarAndStepper();
+  }));
+
+  $("btn-save-serving").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    state.project.serving = {
+      backend: $("serving-backend").value,
+      endpoint_url: $("serving-url").value.trim(),
+      port: Number($("serving-port").value || 8098),
+      sleep_mode: $("serving-sleep").value,
+      model_path: $("serving-model").value.trim(),
+    };
+    await persistProject();
+    $("serving-menu").open = false;
+    toast(`Saved Haru serving config (${state.project.serving.backend}).`);
+  }));
+
+  // Step 1 controls
+  $("episode-title").addEventListener("input", (e) => { if (state.project) state.project.title = e.target.value; });
+  $("topic-or-draft").addEventListener("input", (e) => { if (state.project) state.project.topic_or_draft = e.target.value; });
+  $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.title = e.target.value; });
+  $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_a = e.target.value; });
+  $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) sc.haru_cues.situation_b = e.target.value; });
+
+  document.querySelectorAll("#input-mode-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (!state.project) return;
+      state.project.input_mode = b.dataset.mode;
+      renderStep1Script();
+    });
+  });
+
+  document.querySelectorAll("#first-speaker-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      const sc = activeScene();
+      if (!sc) return;
+      sc.first_speaker = b.dataset.first;
+      renderStep1Script();
+    });
+  });
+
+  const addBlankScene = () => {
+    if (!state.project) return;
+    const idx = state.project.scenes.length;
+    const sid = `sc_${String(idx + 1).padStart(2, "0")}`;
+    state.project.scenes.push({
+      scene_id: sid,
+      order: idx,
+      title: `Scene ${idx + 1}`,
+      duration_samples: 0,
+      first_speaker: "host_a",
+      guidance_scale: 1.7,
+      director_tweak: "",
+      display_script: [
+        { speaker: "host_a", text: "" },
+        { speaker: "host_b", text: "" },
+      ],
+      haru_cues: { situation_a: "", situation_b: "" },
+      stems: { host_a_wav: `scenes/${sid}/host_a.wav`, host_b_wav: `scenes/${sid}/host_b.wav`, sfx_wav: `scenes/${sid}/sfx.wav` },
+      words: [],
+      sfx_cues: [],
+    });
+    state.sceneIdx = idx;
+    renderAll();
+  };
+  $("btn-add-scene").addEventListener("click", addBlankScene);
+  $("btn-empty-add").addEventListener("click", addBlankScene);
+
+  $("btn-delete-scene").addEventListener("click", () => {
+    if (!state.project || !state.project.scenes.length) return;
+    state.project.scenes.splice(state.sceneIdx, 1);
+    state.project.scenes.forEach((s, i) => { s.order = i; });
+    state.sceneIdx = Math.max(0, state.sceneIdx - 1);
+    renderAll();
+  });
+
+  $("btn-add-turn").addEventListener("click", () => {
+    const sc = activeScene();
+    if (!sc) return;
+    const nextSpk = sc.display_script.length % 2 === 0 ? "host_a" : "host_b";
+    sc.display_script.push({ speaker: nextSpk, text: "" });
+    renderStep1Script();
+  });
+
+  $("btn-toggle-json").addEventListener("click", () => {
+    state.showJson = !state.showJson;
+    $("btn-toggle-json").setAttribute("aria-pressed", String(state.showJson));
+    renderStep1Script();
+  });
+
+  $("btn-save-script").addEventListener("click", guard(async () => {
+    await persistProject();
+    toast("Episode script saved.");
+  }));
+
+  // Writer tabs: Built-in LLM vs Copy prompt & Parse
+  const setWriterTab = (mode) => {
+    $("tab-writer-built").setAttribute("aria-selected", String(mode === "built"));
+    $("tab-writer-paste").setAttribute("aria-selected", String(mode === "paste"));
+    $("panel-writer-built").hidden = mode !== "built";
+    $("panel-writer-paste").hidden = mode !== "paste";
+  };
+  $("tab-writer-built").addEventListener("click", () => setWriterTab("built"));
+  $("tab-writer-paste").addEventListener("click", () => setWriterTab("paste"));
+
+  $("writer-backend").addEventListener("change", (e) => {
+    const isGemini = e.target.value === "Gemini";
+    $("writer-gemini-wrap").hidden = !isGemini;
+    $("writer-openai-wrap").hidden = isGemini;
+  });
+
+  const currentWriterPayload = () => ({
+    backend: $("writer-backend").value,
+    gemini_model: $("writer-gemini-model").value,
+    gemini_api_key: $("writer-backend").value === "Gemini" ? $("writer-api-key").value : "",
+    openai_model: $("writer-openai-model").value,
+    openai_api_key: $("writer-backend").value !== "Gemini" ? $("writer-api-key").value : "",
+    openai_base_url: $("writer-base-url").value,
+  });
+
+  $("btn-copy-script-prompt").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/script/prompt?id=${encodeURIComponent(state.project.project_id)}`, {
+      topic_or_draft: $("topic-or-draft").value,
+      input_mode: state.project.input_mode,
+      scene_count: Number($("plan-scene-count").value || 5),
+      target_seconds: $("plan-target-sec").value,
+    });
+    await copyText(res.prompt);
+    toast("Full planner prompt copied. Paste it into any chat model, then paste the JSON reply below.");
+  }));
+
+  $("btn-parse-script-reply").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/script/parse?id=${encodeURIComponent(state.project.project_id)}`, {
+      reply: $("script-paste-reply").value,
+      topic_or_draft: $("topic-or-draft").value,
+      input_mode: state.project.input_mode,
+    });
+    $("script-paste-reply").value = "";
+    state.sceneIdx = 0;
+    setProjectPayload(res);
+    toast(res.status || "Parsed pasted scenes.");
+  }));
+
+  $("btn-generate-script").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const btn = $("btn-generate-script");
+    btn.disabled = true;
+    try {
+      const res = await api.post(`/project/script/generate?id=${encodeURIComponent(state.project.project_id)}`, {
+        topic_or_draft: $("topic-or-draft").value,
+        input_mode: state.project.input_mode,
+        scene_count: Number($("plan-scene-count").value || 5),
+        target_seconds: $("plan-target-sec").value,
+        writer: currentWriterPayload(),
+      });
+      state.sceneIdx = 0;
+      setProjectPayload(res);
+      toast(res.status || "Generated scene plan.");
+    } finally {
+      btn.disabled = false;
+    }
+  }));
+
+  // Step 2 Speaker controls
+  document.querySelectorAll("#speaker-path-seg button").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.speakerPath = b.dataset.path;
+      renderStep2Speakers();
+    });
+  });
+
+  $("btn-save-host-card").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const cfg = state.project.speakers[state.hostSlot];
+    cfg.name = $("card-name").value.trim() || cfg.name;
+    cfg.pan = Number($("card-pan").value || 0);
+    cfg.gender = $("card-gender").value.trim();
+    cfg.speaking_style = $("card-style").value.trim();
+    cfg.backchannels = $("card-backchannels").value.split(",").map((s) => s.trim()).filter(Boolean);
+    await persistProject();
+    toast(`Saved Haru render_card for ${cfg.name}.`);
+  }));
+
+  $("btn-upload-speaker").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const file = $("upload-spk-file").files?.[0];
+    if (!file) { toast("Choose an audio file first.", true); return; }
+    const name = $("upload-spk-name").value.trim() || state.project.speakers[state.hostSlot].name;
+    const form = new FormData();
+    form.append("id", state.project.project_id);
+    form.append("role", state.hostSlot);
+    form.append("name", name);
+    form.append("group", $("upload-spk-group").value.trim() || "Podcast");
+    form.append("description", $("upload-spk-desc").value.trim());
+    form.append("transcript", $("upload-spk-transcript").value.trim());
+    form.append("file", file);
+    const res = await api.post("/project/speakers/upload", form, { form: true });
+    if (res.prepared) {
+      $("upload-prep-summary").textContent = `${res.prepared.trimmed_seconds}s @ 24 kHz mono (trimmed ${res.prepared.lead_trimmed_s}s / ${res.prepared.trail_trimmed_s}s)`;
+    }
+    setProjectPayload(res);
+    toast(res.status);
+  }));
+
+  $("btn-design-speaker").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/speakers/design?id=${encodeURIComponent(state.project.project_id)}`, {
+      role: state.hostSlot,
+      name: $("design-spk-name").value.trim() || state.project.speakers[state.hostSlot].name,
+      engine: $("design-spk-engine").value,
+      description: $("design-spk-desc").value.trim(),
+      preview_text: $("design-spk-text").value.trim(),
+    });
+    startPollingRun(res.run.id);
+    toast("Synthesizing voice preset (worker will auto-unload after caching WAV)…");
+  }));
+
+  // Step 3 Render controls
+  $("retry-cfg").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    $("retry-cfg-val").textContent = val.toFixed(2);
+    const sc = activeScene();
+    if (sc) sc.guidance_scale = val;
+  });
+  $("retry-tweak").addEventListener("input", (e) => {
+    const sc = activeScene();
+    if (sc) sc.director_tweak = e.target.value;
+  });
+
+  $("btn-render-all").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {});
+    startPollingRun(res.run.id);
+    toast("Started batch dual-stem Haru render.");
+  }));
+
+  $("btn-render-one").addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    const res = await api.post(`/project/render?id=${encodeURIComponent(state.project.project_id)}`, {
+      scene_id: sc.scene_id,
+      guidance_scale: Number($("retry-cfg").value),
+      director_tweak: $("retry-tweak").value.trim(),
+    });
+    startPollingRun(res.run.id);
+    toast(`Regenerating ${sc.scene_id} (downstream offsets will ripple automatically).`);
+  }));
+
+  $("btn-play-dual-scene").addEventListener("click", () => {
+    const a = $("audio-scene-a");
+    const b = $("audio-scene-b");
+    if (!a.src || !b.src) { toast("Render this scene first.", true); return; }
+    a.currentTime = 0;
+    b.currentTime = 0;
+    a.play();
+    b.play();
+  });
+
+  // Step 4 Align & SFX controls
+  const setSfxTab = (tab) => {
+    $("tab-sfx-cues").setAttribute("aria-selected", String(tab === "cues"));
+    $("tab-sfx-llm").setAttribute("aria-selected", String(tab === "llm"));
+    $("panel-sfx-cues").hidden = tab !== "cues";
+    $("panel-sfx-llm").hidden = tab !== "llm";
+  };
+  $("tab-sfx-cues").addEventListener("click", () => setSfxTab("cues"));
+  $("tab-sfx-llm").addEventListener("click", () => setSfxTab("llm"));
+
+  $("btn-align-all").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/align?id=${encodeURIComponent(state.project.project_id)}`, {
+      engine: $("asr-engine").value,
+    });
+    startPollingRun(res.run.id);
+    toast("Evicting Haru & aligning isolated Host A / Host B stems…");
+  }));
+
+  $("btn-propose-sfx").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/sfx/propose?id=${encodeURIComponent(state.project.project_id)}`, {
+      writer: currentWriterPayload(),
+    });
+    setProjectPayload(res);
+    setSfxTab("cues");
+    toast(res.status);
+  }));
+
+  $("btn-copy-sfx-prompt").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/sfx/prompt?id=${encodeURIComponent(state.project.project_id)}`, {});
+    await copyText(res.prompt);
+    toast("SFX planner prompt copied. Paste into any chat model and paste its JSON reply below.");
+  }));
+
+  $("btn-parse-sfx-reply").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/sfx/parse?id=${encodeURIComponent(state.project.project_id)}`, {
+      reply: $("sfx-paste-reply").value,
+    });
+    $("sfx-paste-reply").value = "";
+    setProjectPayload(res);
+    setSfxTab("cues");
+    toast(res.status);
+  }));
+
+  $("btn-add-sfx-cue").addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    const nextNum = (sc.sfx_cues?.length || 0) + 1;
+    const cid = `sfx_${String(nextNum).padStart(2, "0")}`;
+    sc.sfx_cues.push({
+      cue_id: cid,
+      anchor_word_id: state.selectedWordId || (sc.words?.[0]?.id || ""),
+      offset_ms: -150,
+      prompt: "Subtle podcast studio transition cue",
+      duration_s: 1.5,
+      gain_db: -10.0,
+      muted: false,
+      file: `scenes/${sc.scene_id}/${cid}.wav`,
+    });
+    state.selectedCueIdx = sc.sfx_cues.length - 1;
+    setSfxTab("cues");
+    await persistProject();
+    toast(`Pinned ${cid} to ${state.selectedWordId || sc.scene_id}.`);
+  }));
+
+  $("cue-edit-gain").addEventListener("input", (e) => { $("cue-edit-gain-val").textContent = `${Number(e.target.value).toFixed(1)} dB`; });
+  $("btn-nudge-minus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) - 50); });
+  $("btn-nudge-plus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) + 50); });
+
+  $("btn-save-cue").addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    const cue = sc?.sfx_cues?.[state.selectedCueIdx];
+    if (!cue) return;
+    cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
+    cue.offset_ms = Number($("cue-edit-offset").value || 0);
+    cue.duration_s = Number($("cue-edit-dur").value || 1.5);
+    cue.gain_db = Number($("cue-edit-gain").value || -10.0);
+    await persistProject();
+    const res = await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+    setProjectPayload(res);
+    toast("Updated cue and recomposited Track 3 stem.");
+  }));
+
+  $("btn-delete-cue").addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!sc || !sc.sfx_cues?.length) return;
+    sc.sfx_cues.splice(state.selectedCueIdx, 1);
+    state.selectedCueIdx = Math.max(0, state.selectedCueIdx - 1);
+    await persistProject();
+    await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, { scene_id: sc.scene_id });
+    renderStep4Align();
+    toast("Deleted SFX cue.");
+  }));
+
+  $("btn-render-sfx-all").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/sfx/render?id=${encodeURIComponent(state.project.project_id)}`, {});
+    startPollingRun(res.run.id);
+    toast("Synthesizing Track 3 SFX cues…");
+  }));
+
+  $("btn-composite-sfx").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const res = await api.post(`/project/sfx/composite?id=${encodeURIComponent(state.project.project_id)}`, {});
+    setProjectPayload(res);
+    toast(res.status);
+  }));
+
+  // Step 5 Mix & Export controls
+  $("btn-mix-play").addEventListener("click", guard(async () => {
+    if (mixer.playing) stopMixer(false);
+    else await startMixerAt(mixer.offsetSec);
+  }));
+
+  $("mix-scrub").addEventListener("input", (e) => {
+    const frac = Number(e.target.value) / 1000;
+    const targetSec = frac * (mixer.durationSec || (state.timeline?.total_seconds || 0));
+    if (mixer.playing) startMixerAt(targetSec);
+    else { mixer.offsetSec = targetSec; updateKaraokeAt(targetSec); }
+  });
+
+  for (const k of ["a", "b", "sfx"]) {
+    $(`bus-vol-${k}`).addEventListener("input", (e) => { mixer.vol[k] = Number(e.target.value); applyBusRouting(); });
+    $(`bus-pan-${k}`).addEventListener("input", (e) => {
+      mixer.pan[k] = Number(e.target.value);
+      $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
+      applyBusRouting();
+    });
+  }
+  document.querySelectorAll("[data-bus][data-ctl]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.bus;
+      const ctl = btn.dataset.ctl;
+      mixer[ctl][k] = !mixer[ctl][k];
+      applyBusRouting();
+    });
+  });
+
+  document.querySelectorAll("#export-rate-seg button").forEach((btn) => {
+    btn.addEventListener("click", guard(async () => {
+      if (!state.project) return;
+      state.project.export_sample_rate = Number(btn.dataset.rate);
+      await persistProject();
+    }));
+  });
+
+  document.querySelectorAll("#sub-view-seg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.subView = btn.dataset.sub;
+      renderStep5Mix();
+    });
+  });
+
+  const linearToDb = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0.01) return -24.0;
+    return Math.max(-24.0, Math.min(6.0, Number((20 * Math.log10(n)).toFixed(1))));
+  };
+
+  $("btn-build-mix").addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    stopMixer(true);
+    const res = await api.post(`/project/mix?id=${encodeURIComponent(state.project.project_id)}`, {
+      export_sample_rate: state.project.export_sample_rate,
+      speakers: {
+        host_a: { pan: mixer.pan.a, volume_db: linearToDb(mixer.vol.a) },
+        host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
+      },
+      sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
+    });
+    mixer.loadedKey = "";
+    setProjectPayload(res);
+    toast(res.status);
+  }));
+
+  // --- Boot ---
+  const init = guard(async () => {
+    const boot = await api.request("GET", "/boot");
+    state.boot = boot;
+    state.projects = boot.projects || [];
+    state.vram = boot.vram;
+
+    $("serving-backend").replaceChildren(...(boot.serving_backends || []).map((b) =>
+      h("option", { value: b.id, text: b.label }),
+    ));
+    $("writer-gemini-model").replaceChildren(...(boot.writer?.gemini_models || []).map((m) =>
+      h("option", { value: m, selected: m === boot.writer?.gemini_model, text: m }),
+    ));
+    $("writer-openai-model").value = boot.writer?.openai_models?.[0] || "gpt-4.1";
+    $("asr-engine").replaceChildren(...(boot.asr_engines || []).map((e) =>
+      h("option", { value: e.id, text: e.label }),
+    ));
+    $("design-spk-engine").replaceChildren(...(boot.voice_design_engines || []).map((e) =>
+      h("option", { value: e, text: e }),
+    ));
+
+    if (state.projects.length) {
+      const first = await api.request("GET", `/project?id=${encodeURIComponent(state.projects[0].project_id)}`);
+      setProjectPayload(first);
+    } else {
+      const created = await api.post("/projects", { example: true });
+      setProjectPayload(created);
+    }
+  });
+
+  init();
+})();
