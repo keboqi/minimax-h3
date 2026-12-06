@@ -381,7 +381,7 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "in bfloat16, fitting on a single 96 GB Blackwell GPU without multi-GPU network hops. "
                     "Maya reacts warmly to Alex's intro with a chuckle, breaks down why active parameters and local memory bandwidth matter "
                     "far more than headline parameter count, shares her excitement about running a 122B model on one deskside card, "
-                    "and lets Alex land the chapter's closing takeaway and bridge smoothly toward 7.5 Hz dual-track streaming before pausing."
+                    "and lets Alex land the chapter's closing takeaway and bridge smoothly toward 7.5 Hz dual-track streaming."
                 ),
             },
             "stems": {
@@ -494,14 +494,14 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
                     "director tweak if a take drifts, while per-stem forced alignment transcribes Host A and Host B separately so overlapping "
                     "laughs never scramble word timestamps or word-anchored Track 3 sound effects. "
                     "Alex reacts to Maya's recap on post-production, highlights how liberating it is to mix three clean buses (Host A left, "
-                    "Host B right, SFX center), and closes cleanly with a warm sign-off thanking listeners and teasing next week's show before pausing."
+                    "Host B right, SFX center), and closes cleanly with a warm sign-off thanking listeners and teasing next week's show."
                 ),
                 "situation_b": (
                     "Alex and Maya are wrapping up episode 14 in the final chapter. "
                     "Background facts: modular podcast chapters chain each host's shared voice preset anchor with a short tail from the "
                     "previous chapter for seamless vocal continuity, while isolated stems make word-level alignment, subtle SFX placement, "
                     "and stereo mastering effortless. Maya kicks off the wrap-up by sharing her favorite part of the 3-track workflow, "
-                    "sums up the big takeaway, and joins Alex for a cheerful, complete goodbye before letting the episode end in clean silence."
+                    "sums up the big takeaway, and joins Alex for a cheerful, complete goodbye to close the episode."
                 ),
             },
             "stems": {
@@ -596,7 +596,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                     "嘉宾插话盖住主讲人、录完发现某一段节奏不对却很难局部修补；而传统单句语音合成听起来像拼接朗读，缺乏真实对谈的呼吸感。"
                     "新一代全双工播客流程能在两位主播实时互听、自然插话和大笑的同时，分别导出两道完全独立的零串音人声轨道。"
                     "林远热情自然地开场问候听众，分享自己早年剪双人播客时遇到串音和补录的狼狈经历，听完苏晚对全双工零串音双轨的拆解后，"
-                    "用一句完整总结自然收束本章，并顺势引出下一章的成本与算力省钱秘籍，说完平稳停顿。"
+                    "用一句完整总结自然收束本章，并顺势引出下一章的成本与算力省钱秘籍。"
                 ),
                 "situation_b": (
                     "林远和苏晚正在录制第18期中文播客的开场章节。背景信息：全双工双轨对话以每秒7.5次极低延迟互听，"
@@ -641,7 +641,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                     "进入第二章节，苏晚主动把话题转向创作者最关心的成本与效率问题。背景信息：把准备工作和审片混音留在便宜的 CPU Workshop，"
                     "把高算力的声音渲染、词级对齐和音效生成集中到短时 GPU 爆发里完成；审片时用压缩后的 MP3 试听秒开不卡顿，"
                     "改完某章备注再通过增量传输推回 Studio 只补录标记章节。苏晚兴致勃勃地算了一笔账，吐槽以前开着顶级显卡发呆改文案有多肉疼，"
-                    "最后在收尾节拍用一句干脆利落的结论总结这套省钱节奏，并自然引出“工具拉平后什么最稀缺”的下一章话题，随后自然停顿。"
+                    "最后在收尾节拍用一句干脆利落的结论总结这套省钱节奏，并自然引出“工具拉平后什么最稀缺”的下一章话题。"
                 ),
             },
             "stems": {
@@ -678,7 +678,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                     "进入第三章节，林远抛出“AI 工具普及后内容同质化”的问题。背景信息：再聪明的对话模型，如果没有扎实的背景资料、真实的争议点"
                     "和性格迥异的角色设定，聊两分钟也会变空洞；反之，当创作者把自己的调研笔记、亲身踩坑经历和犀利问题放进章节设定，节目立刻就有灵魂。"
                     "苏晚非常认同林远的判断，半开玩笑地说“模型再会捧哏，也替你经历不了凌晨三点改方案的崩溃”，"
-                    "最后用一句干脆温暖的结论收束本章，并自然桥接到最后一章的三轨混音与节目收尾，说完停顿留白。"
+                    "最后用一句干脆温暖的结论收束本章，并自然桥接到最后一章的三轨混音与节目收尾。"
                 ),
             },
             "stems": {
@@ -708,12 +708,12 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
                 "situation_a": (
                     "林远和苏晚进入第18期节目的收尾章节。背景信息：完成各章渲染与独立词级对齐后，创作者可以在工作台里把少量精致音效锚定到具体词上，"
                     "用三轨推子微调左右声像（比如主播A偏左20%、主播B偏右20%、音效居中），一键导出立体声母带、分轨 WAV/MP3 和防重叠卡拉OK字幕。"
-                    "林远接过苏晚对混音收尾的总结，笑着形容戴耳机听微调声像后的临场感，听完苏晚的下期预告后，用完整温暖的告别语感谢听众收听并道晚安，说完自然停顿结束本期节目。"
+                    "林远接过苏晚对混音收尾的总结，笑着形容戴耳机听微调声像后的临场感，听完苏晚的下期预告后，用完整温暖的告别语感谢听众收听并道晚安，圆满结束本期节目。"
                 ),
                 "situation_b": (
                     "林远和苏晚来到第18期节目的尾声。背景信息：三轨独立母带加上词级锚定音效和防重叠字幕，既能直接发播客平台，"
                     "也能无缝接进后续视频剪辑或二次创作。苏晚轻快地盘点最后一步三轨混音与字幕导出的爽点，"
-                    "顺势预告下期想聊有声剧和跨语种配音的幕后玩法，最后配合林远一起元气满满地跟听众说再见，随后安静停顿结束节目。"
+                    "顺势预告下期想聊有声剧和跨语种配音的幕后玩法，最后配合林远一起元气满满地跟听众说再见，温暖收尾。"
                 ),
             },
             "stems": {

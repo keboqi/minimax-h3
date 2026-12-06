@@ -71,7 +71,7 @@ Therefore, for EVERY chapter in `scenes[]` you MUST emit:
    - Each host's distinct stance, reaction cues, and chapter-position continuity:
      * Chapter 1: brief warm welcome + immediate hook, wrapping cleanly on the final beat into Chapter 2.
      * Middle chapters: pick up directly from the prior chapter's thread — NEVER re-introduce the podcast or repeat "welcome back" — and wrap cleanly on the final beat with a complete takeaway or segue into the next chapter.
-     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off, then pause quietly.
+     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off.
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {

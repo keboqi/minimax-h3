@@ -4030,6 +4030,24 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(sa.recv_calls, 1)
         self.assertEqual(sb.recv_calls, 1)
 
+        # 5) Main scene cards omit silence-biasing wording (matching Live Studio),
+        #    and `_trim_trailing_silence` strips dead-air tails before seamless continuation.
+        zh_ex = schema.example_project_payload(language="zh")
+        zh_card_a, zh_card_b, _ = speakers.compile_scene_cards(zh_ex, 1, target_duration_s=180)
+        for card in (zh_card_a, zh_card_b):
+            self.assertNotIn("停顿留白", card["instructions"])
+            self.assertNotIn("自然停顿", card["instructions"])
+        en_card_a, en_card_b, _ = speakers.compile_scene_cards(proj, 0, target_duration_s=180)
+        for card in (en_card_a, en_card_b):
+            self.assertNotIn("pause quietly", card["instructions"])
+            self.assertNotIn("before pausing", card["instructions"])
+
+        long_with_dead_tail_a = np.concatenate([voiced_frame] * 20 + [silent_frame] * 60)
+        long_with_dead_tail_b = np.concatenate([silent_frame] * 80)
+        ta, tb = haru_serving._trim_trailing_silence(long_with_dead_tail_a, long_with_dead_tail_b, keep_pad_frames=2)
+        self.assertEqual(len(ta), 22 * fs)
+        self.assertEqual(len(tb), 22 * fs)
+
 
 if __name__ == "__main__":
     unittest.main()

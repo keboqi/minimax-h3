@@ -1535,11 +1535,11 @@ class HaruDuplexPair:
 
 
 def _sampling_for_guidance(guidance_scale: float) -> tuple[float, int, float]:
-    """Map Haru guidance_scale (1.5–1.9) to paired sampling controls so higher CFG tracks beats tightly."""
+    """Map Haru guidance_scale (1.5–1.9) to lively sampling controls matching Live Studio's energy."""
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
-    # 1.50 -> temp 0.74 (freer banter), 1.70 -> temp 0.68 (balanced), 1.90 -> temp 0.62 (disciplined beats)
-    temp = round(0.74 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.12, 2)
-    return temp, 30, 0.92
+    # 1.50 -> temp 0.82 (freer banter), 1.70 -> temp 0.77 (balanced, close to Live Studio 0.80), 1.90 -> temp 0.72
+    temp = round(0.82 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.10, 2)
+    return temp, 40, 0.92
 
 
 _CLOSING_STRIP_CHARS = " \t\r\n'\"”’」』)）]】》"
@@ -1701,6 +1701,32 @@ def _crossfade_concat(base: np.ndarray, tail: np.ndarray, *, crossfade_ms: int =
     return np.concatenate([a[:-xf], blended, b[xf:]]).astype(np.float32)
 
 
+def _trim_trailing_silence(
+    stem_a: np.ndarray,
+    stem_b: np.ndarray,
+    *,
+    keep_pad_frames: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Trim trailing mutual silence frames before splicing a seamless continuation leg."""
+    a = np.asarray(stem_a, dtype=np.float32).reshape(-1)
+    b = np.asarray(stem_b, dtype=np.float32).reshape(-1)
+    n = min(len(a), len(b))
+    frames = n // FRAME_SAMPLES
+    if frames <= keep_pad_frames:
+        return a[:n], b[:n]
+    last_voiced = -1
+    for idx in range(frames - 1, -1, -1):
+        sl = slice(idx * FRAME_SAMPLES, (idx + 1) * FRAME_SAMPLES)
+        if rms(a[sl]) >= PAD_RMS_THRESHOLD or rms(b[sl]) >= PAD_RMS_THRESHOLD:
+            last_voiced = idx
+            break
+    if last_voiced < 0:
+        return a[:n], b[:n]
+    keep_frames = min(frames, last_voiced + 1 + max(0, int(keep_pad_frames)))
+    end = keep_frames * FRAME_SAMPLES
+    return a[:end], b[:end]
+
+
 def _run_crosswired_websocket_scene(
     config: HaruServerConfig,
     *,
@@ -1715,6 +1741,8 @@ def _run_crosswired_websocket_scene(
     is_final_chapter: bool = False,
     next_chapter_title: str = "",
     allow_early_closing: bool = True,
+    report_offset_s: float = 0.0,
+    report_total_s: float | None = None,
     transcript_out: dict[str, str] | None = None,
     meta_out: dict[str, Any] | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
@@ -1846,10 +1874,12 @@ def _run_crosswired_websocket_scene(
 
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+                shown_elapsed_s = float(report_offset_s) + elapsed_audio_s
+                shown_total_s = float(report_total_s) if report_total_s is not None else eff_target_s
                 if on_frame_progress is not None:
-                    on_frame_progress(elapsed_audio_s, eff_target_s)
+                    on_frame_progress(shown_elapsed_s, shown_total_s)
                 report(
-                    f"Streaming 7.5 Hz dual stems · {elapsed_audio_s:.1f}s / {eff_target_s:.0f}s "
+                    f"Streaming 7.5 Hz dual stems · {shown_elapsed_s:.1f}s / {shown_total_s:.0f}s "
                     f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)"
                 )
 
@@ -2351,28 +2381,20 @@ def render_dual_stem_scene(
     next_chapter_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
 
     def _run_attempt(attempt_tweak: str, attempt_guidance: float, attempt_num: int) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
-        planned_legs = _plan_chapter_legs(eff_duration_s, beats)
-        num_legs = len(planned_legs)
-        leg0_dur, leg0_beats = planned_legs[0]
-        is_multi_leg = num_legs > 1
-
+        # Run a single continuous Haru session for the full target window (just like Live Studio)
+        # so progress always reflects `eff_duration_s` and Haru keeps natural flow without artificial splits.
+        # Only if the session stalls mid-chapter or finishes far short of `eff_duration_s` do we
+        # seamlessly continue on demand with a 3.5 s audio tail and the quieter host taking the lead.
         card_a, card_b, lang_code = compile_scene_cards(
             project,
             scene_index,
             director_tweak=attempt_tweak,
-            target_duration_s=leg0_dur if is_multi_leg else eff_duration_s,
+            target_duration_s=eff_duration_s,
             language_override=language_override,
-            beats_override=leg0_beats if is_multi_leg else None,
-            include_closing=(not is_multi_leg),
+            include_closing=True,
         )
         prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
-        leg_note = f" ({num_legs} seamless legs)" if is_multi_leg else ""
-        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window{leg_note} · cfg {attempt_guidance:.2f}")
-
-        def _leg_progress(offset_s: float) -> Callable[[float, float], None] | None:
-            if on_frame_progress is None:
-                return None
-            return lambda cur_s, _leg_t: on_frame_progress(min(float(eff_duration_s), offset_s + cur_s), float(eff_duration_s))
+        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
 
         tx_buf: dict[str, str] = {"host_a": "", "host_b": ""}
         meta_buf: dict[str, Any] = {}
@@ -2383,96 +2405,119 @@ def render_dual_stem_scene(
             card_a=card_a,
             card_b=card_b,
             guidance_scale=attempt_guidance,
-            target_duration_s=leg0_dur,
-            final_beat_text="" if is_multi_leg else final_beat_text,
+            target_duration_s=eff_duration_s,
+            final_beat_text=final_beat_text,
             is_final_chapter=is_final_chapter,
             next_chapter_title=next_chapter_title,
-            allow_early_closing=(not is_multi_leg),
+            allow_early_closing=True,
+            report_offset_s=0.0,
+            report_total_s=float(eff_duration_s),
             transcript_out=tx_buf,
             meta_out=meta_buf,
-            on_frame_progress=_leg_progress(0.0),
+            on_frame_progress=on_frame_progress,
             report=report,
         )
 
-        # Seamlessly chain subsequent legs for long chapters (>95 s) so Haru hits the full target window.
-        if is_multi_leg and not meta_buf.get("dead_air_stall"):
-            for leg_idx in range(1, num_legs):
-                elapsed_s = len(raw_a) / float(SAMPLE_RATE_NATIVE)
-                remaining_s = max(20.0, float(eff_duration_s) - elapsed_s)
-                legs_left = num_legs - leg_idx
-                is_last_leg = leg_idx == num_legs - 1
-                leg_target_s = int(round(clamp(remaining_s / float(legs_left), 25.0, 95.0)))
-                _, leg_beats = planned_legs[leg_idx]
+        # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
+        # target window (< 65% with >= 25s remaining), trim any trailing silence, hand the mic to the
+        # quieter host, and seamlessly continue until reaching `eff_duration_s` (at most 2 continuations).
+        max_continuations = 2
+        for cont_idx in range(1, max_continuations + 1):
+            voiced_a_total = int(meta_buf.get("a_spoke_frames") or 0)
+            voiced_b_total = int(meta_buf.get("b_spoke_frames") or 0)
+            if (voiced_a_total + voiced_b_total) < 8:
+                # Pure startup silence — don't chain off empty audio; let QC / retry handle cleanly.
+                break
+            trimmed_a, trimmed_b = _trim_trailing_silence(raw_a, raw_b, keep_pad_frames=2)
+            elapsed_s = len(trimmed_a) / float(SAMPLE_RATE_NATIVE)
+            remaining_s = float(eff_duration_s) - elapsed_s
+            stalled_mid = bool(meta_buf.get("dead_air_stall"))
+            short_long_chapter = (
+                eff_duration_s >= 90
+                and elapsed_s < float(eff_duration_s) * 0.65
+                and remaining_s >= 25.0
+            )
+            if not ((stalled_mid and remaining_s >= 15.0) or short_long_chapter):
+                break
+
+            raw_a, raw_b = trimmed_a, trimmed_b
+            leg_target_s = int(round(clamp(remaining_s, 20.0, float(SCENE_DURATION_RANGE_S[1]))))
+            # If one host stayed quiet during the stall (e.g. A:3f vs B:63f), give the floor to the quieter host!
+            if stalled_mid and voiced_a_total != voiced_b_total:
+                next_spk = "host_a" if voiced_a_total < voiced_b_total else "host_b"
+            else:
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
                 next_spk = "host_b" if last_spk == "host_a" else "host_a"
 
-                cont_a, cont_b, _ = compile_continuation_cards(
-                    project,
-                    scene_index,
-                    recent_transcript=tx_buf,
-                    remaining_beats=leg_beats,
-                    target_duration_s=leg_target_s,
-                    is_final_leg=is_last_leg,
-                    next_speaker=next_spk,
-                    director_tweak=attempt_tweak,
-                    language_override=language_override,
+            cont_a, cont_b, _ = compile_continuation_cards(
+                project,
+                scene_index,
+                recent_transcript=tx_buf,
+                remaining_beats=beats[-2:] if len(beats) >= 2 else beats,
+                target_duration_s=leg_target_s,
+                is_final_leg=True,
+                next_speaker=next_spk,
+                director_tweak=attempt_tweak,
+                language_override=language_override,
+            )
+            cont_ref_a = base64.b64encode(
+                pcm.encode_wav(
+                    chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                    SAMPLE_RATE_NATIVE,
                 )
-                cont_ref_a = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_a_path, raw_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
-                cont_ref_b = base64.b64encode(
-                    pcm.encode_wav(
-                        chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
-                        SAMPLE_RATE_NATIVE,
-                    )
-                ).decode("ascii")
+            ).decode("ascii")
+            cont_ref_b = base64.b64encode(
+                pcm.encode_wav(
+                    chain_reference_samples(preset_b_path, raw_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                    SAMPLE_RATE_NATIVE,
+                )
+            ).decode("ascii")
 
-                report(
-                    f"{prefix} · seamless leg {leg_idx + 1}/{num_legs} "
-                    f"({elapsed_s:.0f}s / {eff_duration_s}s)…"
-                )
-                leg_tx: dict[str, str] = {"host_a": "", "host_b": ""}
-                leg_meta: dict[str, Any] = {}
-                seg_a, seg_b = _run_crosswired_websocket_scene(
-                    cfg,
-                    ref_a_b64=cont_ref_a,
-                    ref_b_b64=cont_ref_b,
-                    card_a=cont_a,
-                    card_b=cont_b,
-                    guidance_scale=attempt_guidance,
-                    target_duration_s=leg_target_s,
-                    final_beat_text=final_beat_text if is_last_leg else "",
-                    is_final_chapter=is_final_chapter,
-                    next_chapter_title=next_chapter_title,
-                    allow_early_closing=is_last_leg,
-                    transcript_out=leg_tx,
-                    meta_out=leg_meta,
-                    on_frame_progress=_leg_progress(elapsed_s),
-                    report=report,
-                )
-                leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
-                if not (leg_meta.get("dead_air_stall") and leg_voiced < 4):
-                    raw_a = _crossfade_concat(raw_a, seg_a)
-                    raw_b = _crossfade_concat(raw_b, seg_b)
-                if leg_tx.get("host_a"):
-                    tx_buf["host_a"] = f"{tx_buf.get('host_a', '').strip()} {leg_tx['host_a']}".strip()[:4000]
-                if leg_tx.get("host_b"):
-                    tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {leg_tx['host_b']}".strip()[:4000]
-                meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
-                meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
-                meta_buf["max_gap_s"] = max(float(meta_buf.get("max_gap_s") or 0.0), float(leg_meta.get("max_gap_s") or 0.0))
-                meta_buf["a_spoke_frames"] = int(meta_buf.get("a_spoke_frames") or 0) + int(leg_meta.get("a_spoke_frames") or 0)
-                meta_buf["b_spoke_frames"] = int(meta_buf.get("b_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
-                meta_buf["stop_reason"] = leg_meta.get("stop_reason") or meta_buf.get("stop_reason")
-                meta_buf["ending_state"] = leg_meta.get("ending_state") or meta_buf.get("ending_state")
-                meta_buf["needs_wrap_up"] = bool(leg_meta.get("needs_wrap_up")) if is_last_leg else False
-                meta_buf["last_speaker"] = str(leg_meta.get("last_speaker") or last_spk)
-                meta_buf["legs_rendered"] = leg_idx + 1
-                if meta_buf["dead_air_stall"]:
-                    break
+            reason_lbl = "recovering pause" if stalled_mid else "continuing"
+            report(
+                f"{prefix} · {reason_lbl} ({elapsed_s:.0f}s / {eff_duration_s}s)…"
+            )
+            leg_tx: dict[str, str] = {"host_a": "", "host_b": ""}
+            leg_meta: dict[str, Any] = {}
+            seg_a, seg_b = _run_crosswired_websocket_scene(
+                cfg,
+                ref_a_b64=cont_ref_a,
+                ref_b_b64=cont_ref_b,
+                card_a=cont_a,
+                card_b=cont_b,
+                guidance_scale=attempt_guidance,
+                target_duration_s=leg_target_s,
+                final_beat_text=final_beat_text,
+                is_final_chapter=is_final_chapter,
+                next_chapter_title=next_chapter_title,
+                allow_early_closing=True,
+                report_offset_s=elapsed_s,
+                report_total_s=float(eff_duration_s),
+                transcript_out=leg_tx,
+                meta_out=leg_meta,
+                on_frame_progress=on_frame_progress,
+                report=report,
+            )
+            leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
+            if leg_meta.get("dead_air_stall") and leg_voiced < 4:
+                meta_buf["dead_air_stall"] = True
+                break
+            raw_a = _crossfade_concat(raw_a, seg_a)
+            raw_b = _crossfade_concat(raw_b, seg_b)
+            if leg_tx.get("host_a"):
+                tx_buf["host_a"] = f"{tx_buf.get('host_a', '').strip()} {leg_tx['host_a']}".strip()[:4000]
+            if leg_tx.get("host_b"):
+                tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {leg_tx['host_b']}".strip()[:4000]
+            meta_buf["hit_hard_cap"] = bool(leg_meta.get("hit_hard_cap"))
+            meta_buf["dead_air_stall"] = bool(leg_meta.get("dead_air_stall"))
+            meta_buf["max_gap_s"] = float(leg_meta.get("max_gap_s") or 0.0)
+            meta_buf["a_spoke_frames"] = voiced_a_total + int(leg_meta.get("a_spoke_frames") or 0)
+            meta_buf["b_spoke_frames"] = voiced_b_total + int(leg_meta.get("b_spoke_frames") or 0)
+            meta_buf["stop_reason"] = leg_meta.get("stop_reason") or meta_buf.get("stop_reason")
+            meta_buf["ending_state"] = leg_meta.get("ending_state") or meta_buf.get("ending_state")
+            meta_buf["needs_wrap_up"] = bool(leg_meta.get("needs_wrap_up"))
+            meta_buf["last_speaker"] = str(leg_meta.get("last_speaker") or next_spk)
+            meta_buf["continuations"] = cont_idx
 
         if meta_buf.get("needs_wrap_up") and not meta_buf.get("dead_air_stall"):
             try:
