@@ -216,42 +216,48 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(chain_sr, 24000)
         self.assertGreater(len(chain_samples) / 24000.0, 8.0)
 
-    def test_haru_boundary_pad_fade_and_sglang_omni_default_config(self) -> None:
-        proj = schema.new_project_payload("SGLang Default")
+    def test_haru_boundary_pad_fade_and_vllm_default_config(self) -> None:
+        proj = schema.new_project_payload("vLLM Default")
         cfg = haru_serving.HaruServerConfig.from_project(proj)
-        self.assertEqual(cfg.backend, "sglang_omni")
-        self.assertEqual(cfg.model_path, "higurashi-ai/Haru-4B")
-        self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8098/v1/realtime")
+        self.assertEqual(cfg.backend, "haru_vllm")
+        self.assertEqual(cfg.model_path, "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+        self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8098/v1/realtime?duplex=1")
+
+        # Legacy saved projects referencing removed sglang_omni normalize cleanly to haru_vllm.
+        legacy = schema.normalize_project({**proj, "serving": {"backend": "sglang_omni", "model_path": "higurashi-ai/Haru-4B"}})
+        self.assertEqual(legacy["serving"]["backend"], "haru_vllm")
 
         # Verify ANSI-stripped Drama-3-style startup log line parsing (handles tqdm \r progress updates).
         srv = haru_serving.ManagedHaruServer(self.runtime, cfg)
         srv.log_path = self.root / "haru-startup.log"
         srv.log_path.write_text(
             "\x1b[32mFetching 12 files:  25%\x1b[0m\rFetching 12 files: 100%|####| 12/12\n"
-            "2026-12-06 [INFO] Load weight begin. avail mem=93.73 GB\n",
+            "2026-12-06 [INFO] Loading model weights...\n",
             encoding="utf-8",
         )
-        self.assertIn("Load weight begin", srv.last_log_line())
+        self.assertIn("Loading model weights", srv.last_log_line())
         self.assertNotIn("\x1b", srv.log_tail(5))
 
-        # Install commands must include the [haru] extra and Haru session config must set max_sessions: 2.
-        cmds = haru_serving._haru_sglang_install_commands(self.root / "venv")
+        # Verify haru_vllm install commands & automatic deploy config selection for both NVFP4 and 4B.
+        cmds = haru_serving._haru_vllm_install_commands(self.root / "venv")
         joined = " ".join(" ".join(c) for c in cmds)
-        self.assertIn("sglang-omni[haru]", joined)
-        yaml_path = haru_serving._write_haru_session_config(self.root / "haru.yaml", "higurashi-ai/Haru-4B")
-        yaml_text = yaml_path.read_text(encoding="utf-8")
-        self.assertIn("config_cls: HaruPipelineConfig", yaml_text)
-        self.assertIn("max_sessions: 2", yaml_text)
+        self.assertIn("vllm==0.32.0", joined)
+        self.assertIn("vllm-omni==0.32.0", joined)
+        self.assertIn("#subdirectory=haru", joined)
+        self.assertIn("#subdirectory=haru_vllm", joined)
+        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "haru_122b_nvfp4")
+        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-4B"), "haru")
+        self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview"), "haru_122b")
 
-        # Verify SGLang-Omni /v1/realtime cross-wired WebSocket handshake & streaming protocol.
+        # Verify haru_vllm /v1/realtime?duplex=1 cross-wired WebSocket handshake & pcm_f32le streaming protocol.
         import base64
 
-        frame_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
+        frame_pcm16_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
 
-        class _FakeRealtimeWS:
+        class _FakeVllmRealtimeWS:
             def __init__(self) -> None:
                 self.sent: list[dict] = []
-                self.queue: list[dict] = [{"type": "session.created"}]
+                self.queue: list[dict] = []
                 self.closed = False
 
             def send(self, raw: str) -> None:
@@ -259,12 +265,10 @@ class PodcastCoreTests(unittest.TestCase):
                 self.sent.append(msg)
                 t = msg.get("type")
                 if t == "session.update":
-                    self.queue.append({"type": "session.updated"})
-                    if msg.get("session", {}).get("sglang", {}).get("sampling", {}).get("speak_first"):
-                        self.queue.append({"type": "response.output_audio.delta", "delta": frame_b64})
+                    self.queue.append({"type": "session.created"})
                 elif t == "input_audio_buffer.append":
-                    self.queue.append({"type": "response.output_text.delta", "delta": "hi"})
-                    self.queue.append({"type": "response.output_audio.delta", "delta": frame_b64, "done": True})
+                    self.queue.append({"type": "response.output_audio_transcript.delta", "delta": "hi"})
+                    self.queue.append({"type": "response.output_audio.delta", "delta": frame_pcm16_b64, "done": len(self.sent) >= 3})
 
             def recv(self) -> str:
                 return json.dumps(self.queue.pop(0))
@@ -272,12 +276,12 @@ class PodcastCoreTests(unittest.TestCase):
             def close(self) -> None:
                 self.closed = True
 
-        socks = [_FakeRealtimeWS(), _FakeRealtimeWS()]
+        socks = [_FakeVllmRealtimeWS(), _FakeVllmRealtimeWS()]
         with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=socks):
             out_a, out_b = haru_serving._run_crosswired_websocket_scene(
                 cfg,
-                ref_a_b64=frame_b64,
-                ref_b_b64=frame_b64,
+                ref_a_b64=frame_pcm16_b64,
+                ref_b_b64=frame_pcm16_b64,
                 card_a={"instructions": "Card A", "is_first_speaker": True},
                 card_b={"instructions": "Card B", "is_first_speaker": False},
                 guidance_scale=1.7,
@@ -286,10 +290,13 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(len(out_a), len(out_b))
         self.assertEqual(len(out_a) % schema.FRAME_SAMPLES, 0)
         self.assertEqual(socks[0].sent[0]["type"], "session.update")
-        self.assertTrue(socks[0].sent[0]["session"]["sglang"]["sampling"]["speak_first"])
-        self.assertFalse(socks[1].sent[0]["session"]["sglang"]["sampling"]["speak_first"])
+        self.assertEqual(socks[0].sent[0]["session"]["input_audio_format"], "pcm_f32le")
+        self.assertTrue(socks[0].sent[0]["session"]["ref_audio"].startswith("data:audio/wav;base64,"))
+        self.assertTrue(socks[0].sent[0]["session"]["extra_body"]["speak_first"])
+        self.assertFalse(socks[1].sent[0]["session"]["extra_body"]["speak_first"])
         self.assertEqual(socks[0].sent[1]["type"], "input_audio_buffer.append")
-        self.assertEqual(socks[0].sent[1]["sglang"]["seq"], 0)
+        self.assertEqual(socks[0].sent[1]["format"], "pcm_f32le")
+        self.assertEqual(socks[0].sent[1]["sample_rate_hz"], 24000)
         self.assertTrue(socks[0].closed and socks[1].closed)
 
         # Unequal lengths get padded to identical N * 3200 + 5 mutual PAD frames + 30ms cosine fade.
@@ -431,7 +438,8 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertIn("Copy prompt &amp; Parse", html_resp.text)
 
         boot = self.client.get("/podcast/api/boot").json()
-        self.assertEqual(boot["serving_backends"][0]["id"], "sglang_omni")
+        self.assertEqual(boot["serving_backends"][0]["id"], "haru_vllm")
+        self.assertNotIn("sglang_omni", [b["id"] for b in boot["serving_backends"]])
 
         created = self.client.post("/podcast/api/projects", json={"example": True}).json()
         pid = created["project"]["project_id"]

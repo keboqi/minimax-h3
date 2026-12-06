@@ -25,8 +25,8 @@ FADE_MS = 30  # cosine fade to room tone at scene boundary
 ANCHOR_SECONDS = 20.0
 PREV_TAIL_SECONDS = 3.5
 
-DEFAULT_SERVING_BACKEND = "sglang_omni"
-SERVING_BACKENDS = ("sglang_omni", "haru_vllm", "haru_llama")
+DEFAULT_SERVING_BACKEND = "haru_vllm"
+SERVING_BACKENDS = ("haru_vllm", "haru_llama")
 DEFAULT_GUIDANCE_SCALE = 1.7
 GUIDANCE_RANGE = (1.5, 1.9)
 SFX_GAIN_RANGE_DB = (-14.0, -8.0)
@@ -125,7 +125,7 @@ def default_serving() -> dict[str, Any]:
         "backend": os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND),
         "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
         "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
-        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-4B"),
+        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"),
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
     }
 

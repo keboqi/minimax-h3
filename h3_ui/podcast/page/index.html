@@ -60,7 +60,7 @@
           </div>
           <div class="vram-stages">
             <div class="vram-row"><span>Step 1–2 · LLM + Voice Design</span><span class="mono">0–24 GB · auto-unloads</span></div>
-            <div class="vram-row"><span>Step 3 · Haru-122B (SGLang-Omni)</span><span class="mono" id="vram-haru-state">evicted</span></div>
+            <div class="vram-row"><span>Step 3 · Haru (haru_vllm)</span><span class="mono" id="vram-haru-state">evicted</span></div>
             <div class="vram-row"><span>Step 4 · Stem ASR + Stable Audio SFX</span><span class="mono">6–16 GB · post-evict</span></div>
             <div class="vram-row"><span>Step 5 · 3-Bus Mix &amp; Export</span><span class="mono">CPU · 0 GB</span></div>
           </div>
@@ -83,7 +83,7 @@
             <select id="serving-backend"></select>
           </label>
           <label class="field">
-            <span class="label">Endpoint URL (blank = local managed SGLang-Omni)</span>
+            <span class="label">Endpoint URL (blank = local managed haru_vllm)</span>
             <input type="url" id="serving-url" placeholder="http://127.0.0.1:8098">
           </label>
           <div class="grid-2">
@@ -101,11 +101,11 @@
           </div>
           <label class="field">
             <span class="label">Model path / HF repo</span>
-            <input type="text" id="serving-model" list="haru-model-presets" placeholder="higurashi-ai/Haru-4B">
+            <input type="text" id="serving-model" list="haru-model-presets" placeholder="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">
             <datalist id="haru-model-presets">
-              <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · SGLang-Omni native)</option>
-              <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell GPU · haru_vllm)</option>
-              <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · SGLang-Omni)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview-NVFP4">Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)</option>
+              <option value="higurashi-ai/Haru-4B">Haru-4B (1 GPU · ~10 GiB · haru_vllm)</option>
+              <option value="higurashi-ai/Haru-122B-A10B-Preview">Haru-122B BF16 (4x80 GB · haru_vllm)</option>
             </datalist>
           </label>
           <div class="popover-actions">
@@ -159,7 +159,7 @@
       <span class="step-meta"><strong>Mix &amp; Export</strong><span class="step-sub mono" id="step-sub-mix">3-bus · 32 kHz</span></span>
     </button>
     <span class="topbar-spacer"></span>
-    <span class="mono small muted stepper-note">SGLang-Omni · Haru-122B-A10B · 7.5 Hz · 3-Track Isolated</span>
+    <span class="mono small muted stepper-note">vLLM-Omni (haru_vllm) · Haru 7.5 Hz · 3-Track Isolated</span>
   </nav>
 
   <!-- ================= STEP 1: SCRIPT & HARU BEAT PLANNER ================= -->

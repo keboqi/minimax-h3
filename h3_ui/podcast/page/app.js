@@ -390,7 +390,7 @@
     const vramUsage = v.total_gib ? `${v.used_gib}/${v.total_gib} GiB` : (v.cpu_only ? "CPU mode" : "Ready");
     $("vram-label").textContent = isWarm
       ? `${v.backend} · Haru Warm (${vramUsage})`
-      : `${v.backend || "sglang_omni"} · ${v.haru_state || "idle"} (${vramUsage})`;
+      : `${v.backend || "haru_vllm"} · ${v.haru_state || "idle"} (${vramUsage})`;
     $("vram-usage-detail").textContent = vramUsage;
     $("vram-haru-state").textContent = `${v.haru_state || "evicted"} · ~${v.estimated_haru_gib || 76.5} GiB`;
 
@@ -656,7 +656,7 @@
     if (!state.project) return;
     const modelSel = $("render-model-select");
     if (modelSel) {
-      const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-4B";
+      const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-122B-A10B-Preview-NVFP4";
       const known = (state.boot?.haru_models || []).map((m) => m.id);
       const opts = [...(state.boot?.haru_models || [])];
       if (!known.includes(curModel)) {

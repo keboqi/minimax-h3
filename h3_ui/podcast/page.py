@@ -131,14 +131,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "speakers": podcast_speakers.list_shared_presets(rt),
             "speaker_groups": shared_speakers.list_groups(rt),
             "serving_backends": [
-                {"id": "sglang_omni", "label": "SGLang-Omni (Native Full-Duplex)", "default_port": 8098},
-                {"id": "haru_vllm", "label": "vLLM-Omni / haru_vllm (NVFP4 · ~76.5 GiB)", "default_port": 8099},
+                {"id": "haru_vllm", "label": "vLLM-Omni / haru_vllm (Managed Full-Duplex)", "default_port": 8098},
                 {"id": "haru_llama", "label": "haru_llama (GGUF CPU-Split · ~18 GiB)", "default_port": 8097},
             ],
             "haru_models": [
-                {"id": "higurashi-ai/Haru-4B", "label": "Haru-4B (1 GPU · SGLang-Omni native · ~10 GiB)"},
-                {"id": "higurashi-ai/Haru-122B-A10B-Preview", "label": "Haru-122B BF16 (4×80 GB · SGLang-Omni)"},
-                {"id": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "label": "Haru-122B NVFP4 (1 Blackwell GPU · haru_vllm)"},
+                {"id": "higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "label": "Haru-122B NVFP4 (1 Blackwell 96 GB GPU · haru_vllm)"},
+                {"id": "higurashi-ai/Haru-4B", "label": "Haru-4B (1 GPU · ~10 GiB · haru_vllm)"},
+                {"id": "higurashi-ai/Haru-122B-A10B-Preview", "label": "Haru-122B BF16 (4×80 GB GPUs · haru_vllm)"},
             ],
             "export_rates": list(podcast_schema.EXPORT_SAMPLE_RATES),
             "asr_engines": [{"id": eid, "label": label} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
