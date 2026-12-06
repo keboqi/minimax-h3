@@ -220,7 +220,19 @@ class PodcastCoreTests(unittest.TestCase):
         proj = schema.new_project_payload("SGLang Default")
         cfg = haru_serving.HaruServerConfig.from_project(proj)
         self.assertEqual(cfg.backend, "sglang_omni")
+        self.assertEqual(cfg.model_path, "higurashi-ai/Haru-4B")
         self.assertEqual(cfg.realtime_ws_urls[0], "ws://127.0.0.1:8098/v1/realtime")
+
+        # Verify ANSI-stripped Drama-3-style startup log line parsing (handles tqdm \r progress updates).
+        srv = haru_serving.ManagedHaruServer(self.runtime, cfg)
+        srv.log_path = self.root / "haru-startup.log"
+        srv.log_path.write_text(
+            "\x1b[32mFetching 12 files:  25%\x1b[0m\rFetching 12 files: 100%|####| 12/12\n"
+            "2026-12-06 [INFO] Load weight begin. avail mem=93.73 GB\n",
+            encoding="utf-8",
+        )
+        self.assertIn("Load weight begin", srv.last_log_line())
+        self.assertNotIn("\x1b", srv.log_tail(5))
 
         # Install commands must include the [haru] extra and Haru session config must set max_sessions: 2.
         cmds = haru_serving._haru_sglang_install_commands(self.root / "venv")

@@ -275,6 +275,30 @@
     renderAll();
   }
 
+  function showRunProgress(status, logText = "", meta = "") {
+    const banner = $("run-progress-banner");
+    const title = $("run-progress-title");
+    const metaEl = $("run-progress-meta");
+    const logEl = $("run-progress-log");
+    if (!banner || !title || !logEl) return;
+    if (status) {
+      title.textContent = String(status);
+      if (metaEl) metaEl.textContent = String(meta || "");
+      banner.hidden = false;
+      if (logText) {
+        logEl.textContent = String(logText);
+        logEl.hidden = false;
+        logEl.scrollTop = logEl.scrollHeight;
+      } else {
+        logEl.hidden = true;
+      }
+    } else {
+      banner.hidden = true;
+      logEl.textContent = "";
+      logEl.hidden = true;
+    }
+  }
+
   function showRunError(message) {
     const banner = $("run-error-banner");
     const pre = $("run-error-text");
@@ -292,16 +316,21 @@
     clearInterval(state.pollTimer);
     showRunError("");
     $("run-pill").hidden = false;
+    showRunProgress("Starting job…");
     state.pollTimer = setInterval(async () => {
       try {
         const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
         const run = res.run;
         state.activeRun = run;
-        $("run-status-text").textContent = run.status || "Working…";
-        if (!run.active) {
+        const statusText = run.status || "Working…";
+        $("run-status-text").textContent = statusText;
+        if (run.active) {
+          showRunProgress(statusText, run.log || "", run.kind ? `stage · ${run.kind}` : "");
+        } else {
           clearInterval(state.pollTimer);
           state.pollTimer = null;
           $("run-pill").hidden = true;
+          showRunProgress("");
           if (run.error) {
             showRunError(run.error);
             toast(run.error.split("\n")[0], true);
@@ -320,6 +349,7 @@
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         $("run-pill").hidden = true;
+        showRunProgress("");
       }
     }, 900);
   }
@@ -624,6 +654,18 @@
 
   function renderStep3Render() {
     if (!state.project) return;
+    const modelSel = $("render-model-select");
+    if (modelSel) {
+      const curModel = state.project.serving?.model_path || "higurashi-ai/Haru-4B";
+      const known = (state.boot?.haru_models || []).map((m) => m.id);
+      const opts = [...(state.boot?.haru_models || [])];
+      if (!known.includes(curModel)) {
+        opts.unshift({ id: curModel, label: curModel });
+      }
+      modelSel.replaceChildren(...opts.map((m) =>
+        h("option", { value: m.id, selected: m.id === curModel, text: m.label }),
+      ));
+    }
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [] };
     const strip = $("render-scene-strip");
@@ -1208,6 +1250,14 @@
   }));
 
   // Step 3 Render controls
+  $("render-model-select").addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.serving.model_path = e.target.value;
+    $("serving-model").value = e.target.value;
+    await persistProject({ serving: state.project.serving });
+    toast(`Switched Haru model to ${e.target.value}.`);
+  }));
+
   $("retry-cfg").addEventListener("input", (e) => {
     const val = Number(e.target.value);
     $("retry-cfg-val").textContent = val.toFixed(2);

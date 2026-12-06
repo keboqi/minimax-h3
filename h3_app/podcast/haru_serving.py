@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import tempfile
@@ -45,6 +46,8 @@ from .schema import (
 from .speakers import build_scene_reference_chain, compile_render_card, resolve_preset_audio
 
 HARU_DEFAULT_PORT = 8098
+HARU_DEFAULT_MODEL = "higurashi-ai/Haru-4B"
+HARU_4B_MIB = int(10.0 * 1024)
 HARU_NVFP4_MIB = int(76.5 * 1024)
 HARU_GGUF_MIB = int(18.0 * 1024)
 HARU_SGLANG_READY_MARKER = "h3-haru-sglang-ready.txt"
@@ -52,6 +55,8 @@ HARU_SGLANG_REF = os.getenv("H3_PODCAST_SGLANG_OMNI_REF", "main")
 MIN_SCENE_FRAMES = 30  # ~4.0 s minimum before mutual PAD can end a scene
 MAX_SCENE_FRAMES = 128  # ~17.1 s hard cap per modular scene
 PAD_RMS_THRESHOLD = 0.0045
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_STARTUP_POLL_SECONDS = 1.0
 
 
 def _haru_sglang_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
@@ -127,7 +132,7 @@ class HaruServerConfig:
     backend: str = DEFAULT_SERVING_BACKEND  # "sglang_omni" | "haru_vllm" | "haru_llama"
     endpoint_url: str = ""
     port: int = HARU_DEFAULT_PORT
-    model_path: str = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
+    model_path: str = HARU_DEFAULT_MODEL
     sleep_mode: str = "auto"
 
     @classmethod
@@ -142,7 +147,7 @@ class HaruServerConfig:
             port=int(serving.get("port") or os.getenv("H3_PODCAST_HARU_PORT", str(HARU_DEFAULT_PORT))),
             model_path=str(
                 serving.get("model_path")
-                or os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+                or os.getenv("H3_PODCAST_HARU_MODEL", HARU_DEFAULT_MODEL)
             ).strip(),
             sleep_mode="off" if str(serving.get("sleep_mode") or "auto").lower() == "off" else "auto",
         )
@@ -188,10 +193,24 @@ class ManagedHaruServer:
                 continue
         return False
 
+    def last_log_line(self) -> str:
+        """The latest meaningful server log line (ANSI-stripped), matching Drama 3 startup progress."""
+        try:
+            with self.log_path.open("rb") as stream:  # type: ignore[union-attr]
+                end = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, end - 8192))
+                tail = stream.read().decode("utf-8", errors="replace")
+        except (OSError, AttributeError):
+            return ""
+        lines = [_ANSI_RE.sub("", line).strip() for line in re.split(r"[\r\n]+", tail)]
+        lines = [line for line in lines if line]
+        return lines[-1][-180:] if lines else ""
+
     def log_tail(self, lines: int = 20) -> str:
         try:
-            text = self.log_path.read_text(encoding="utf-8", errors="replace") if self.log_path else ""
-            return "\n".join(text.splitlines()[-lines:]) or "(empty log)"
+            text = _ANSI_RE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace")) if self.log_path else ""
+            cleaned = [ln for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+            return "\n".join(cleaned[-lines:]) or "(empty log)"
         except OSError:
             return "(no log)"
 
@@ -273,9 +292,10 @@ class ManagedHaruServer:
             if hf_token:
                 env["HF_TOKEN"] = hf_token
 
+            model_label = self.config.model_path.rsplit("/", 1)[-1] or "Haru"
             print(f"[podcast:haru] Launching: {' '.join(cmd)}", flush=True)
             print(f"[podcast:haru] Server log: {self.log_path}", flush=True)
-            report(f"Starting SGLang-Omni Haru server on port {self.config.port} (max_sessions=2)…")
+            report(f"Starting SGLang-Omni {model_label} on port {self.config.port} (max_sessions=2)…")
             self.process = subprocess.Popen(
                 cmd,
                 env=env,
@@ -285,31 +305,46 @@ class ManagedHaruServer:
                 start_new_session=True,
             )
 
-            deadline = time.monotonic() + 900.0
+            started = time.monotonic()
+            last_console_report = 0.0
+            deadline = started + 900.0
             while time.monotonic() < deadline:
                 check_cancelled()
                 if self.process.poll() is not None:
                     tail = self.log_tail(30)
                     hint = ""
-                    if "nvfp4" in self.config.model_path.lower() or "weight_scale" in tail or "Unexpected Haru checkpoint weights" in tail:
+                    if (
+                        "nvfp4" in self.config.model_path.lower()
+                        or "weight_scale" in tail
+                        or "Unexpected Haru checkpoint weights" in tail
+                        or ("effective_quantization=None" in tail and "OutOfMemoryError" in tail)
+                    ):
                         hint = (
                             "\nHint: Upstream SGLang-Omni currently loads BF16 Haru checkpoints "
                             "(`higurashi-ai/Haru-4B` on 1 GPU, or `higurashi-ai/Haru-122B-A10B-Preview` on 4x80 GB). "
-                            "For `Haru-122B-A10B-Preview-NVFP4` on a single Blackwell GPU, use the `haru_vllm` backend "
-                            "or switch the model in Serving settings to `higurashi-ai/Haru-4B`."
+                            "Switch the model to `higurashi-ai/Haru-4B` in Step 3 / Haru Server for single-GPU SGLang-Omni, "
+                            "or use `haru_vllm` for `Haru-122B-A10B-Preview-NVFP4`."
                         )
                     raise H3Error(
-                        f"SGLang-Omni Haru server exited early (code {self.process.returncode}).{hint}\n"
+                        f"SGLang-Omni {model_label} server exited early (code {self.process.returncode}).{hint}\n"
                         f"Log ({self.log_path}):\n{tail}"
                     )
                 if self.healthy(timeout=1.5):
                     self.sleeping = False
-                    print(f"[podcast:haru] Server ready at {self.config.base_url}/v1/realtime", flush=True)
-                    report("SGLang-Omni Haru server is warm and ready")
+                    elapsed = time.monotonic() - started
+                    print(f"[podcast:haru] {model_label} ready after {elapsed:.0f}s at {self.config.base_url}/v1/realtime", flush=True)
+                    report(f"SGLang-Omni {model_label} ready after {elapsed:.0f}s")
                     return
-                time.sleep(1.5)
+                elapsed = time.monotonic() - started
+                latest = self.last_log_line()
+                msg = f"Starting SGLang-Omni {model_label} ({elapsed:.0f}s): {latest}" if latest else f"Starting SGLang-Omni {model_label} ({elapsed:.0f}s)…"
+                report(msg)
+                if elapsed - last_console_report >= 15.0:
+                    print(f"[podcast:haru] {msg}", flush=True)
+                    last_console_report = elapsed
+                time.sleep(_STARTUP_POLL_SECONDS)
             self.stop()
-            raise H3Error(f"Timed out waiting for SGLang-Omni Haru server.\n{self.log_tail(30)}")
+            raise H3Error(f"Timed out waiting for SGLang-Omni {model_label} server.\n{self.log_tail(30)}")
 
     def sleep(self, *, report: Callable[[str], None] = lambda _m: None) -> bool:
         """Ask SGLang-Omni / vLLM-Omni to sleep weights to host RAM; falls back to stop() if local."""
@@ -417,6 +452,16 @@ def stop_haru_server() -> None:
             _HARU_SERVER.stop()
 
 
+def active_server_log_tail(lines: int = 10) -> str:
+    """Return the latest ANSI-stripped log lines of the managed Haru server, if running."""
+    with _HARU_LOCK:
+        srv = _HARU_SERVER
+        if srv is None or srv.log_path is None:
+            return ""
+        tail = srv.log_tail(lines)
+        return "" if tail in {"(empty log)", "(no log)"} else tail
+
+
 def vram_lifecycle_status(project: dict[str, Any] | None = None) -> dict[str, Any]:
     """Summarize single-GPU VRAM availability and Haru / Audio Tools residency for the topbar VRAM pill."""
     mem = gpu_runtime.gpu_memory()
@@ -448,6 +493,13 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None) -> dict[str, An
     else:
         haru_state = "evicted"
 
+    if cfg.backend == "haru_llama":
+        est_gib = 18.0
+    elif "4b" in cfg.model_path.lower():
+        est_gib = 10.0
+    else:
+        est_gib = 76.5
+
     return {
         "backend": cfg.backend,
         "endpoint_url": cfg.base_url,
@@ -457,7 +509,7 @@ def vram_lifecycle_status(project: dict[str, Any] | None = None) -> dict[str, An
         "free_gib": free_gib,
         "used_gib": used_gib,
         "total_gib": total_gib,
-        "estimated_haru_gib": 18.0 if cfg.backend == "haru_llama" else 76.5,
+        "estimated_haru_gib": est_gib,
         "cpu_only": is_cpu_only(),
     }
 

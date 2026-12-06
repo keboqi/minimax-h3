@@ -116,6 +116,14 @@
     </div>
   </header>
 
+  <div id="run-progress-banner" class="progress-banner" role="status" aria-live="polite" hidden>
+    <div class="row-between">
+      <span class="row-gap"><span class="spinner" aria-hidden="true"></span><strong id="run-progress-title">Working…</strong></span>
+      <span class="mono small muted" id="run-progress-meta"></span>
+    </div>
+    <pre id="run-progress-log" class="progress-banner-log mono" hidden></pre>
+  </div>
+
   <div id="run-error-banner" class="error-banner" role="alert" hidden>
     <div class="row-between">
       <strong>Last job failed</strong>
@@ -429,7 +437,8 @@
             <h2 class="section-title">Ripple-Safe Master Sequence (7.5 Hz · N × 3,200 samples)</h2>
             <p class="small muted">Cross-wires two concurrent sessions (<span class="mono">frame_A → session_B</span>, <span class="mono">frame_B → session_A</span>) with 5 mutual PAD frames + 30 ms cosine fade so single-scene retries ripple cleanly.</p>
           </div>
-          <div class="row-gap">
+          <div class="row-gap wrap-gap">
+            <select id="render-model-select" class="btn btn-small" aria-label="Haru model"></select>
             <button type="button" class="btn btn-small" id="btn-render-evict">Evict Haru &amp; Go to Step 4</button>
             <button type="button" class="btn btn-primary" id="btn-render-all">Batch Render All Scenes</button>
           </div>

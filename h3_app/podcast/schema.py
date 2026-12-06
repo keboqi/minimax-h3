@@ -125,7 +125,7 @@ def default_serving() -> dict[str, Any]:
         "backend": os.getenv("H3_PODCAST_HARU_BACKEND", DEFAULT_SERVING_BACKEND),
         "endpoint_url": os.getenv("H3_PODCAST_HARU_URL", ""),
         "port": int(os.getenv("H3_PODCAST_HARU_PORT", "8098")),
-        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"),
+        "model_path": os.getenv("H3_PODCAST_HARU_MODEL", "higurashi-ai/Haru-4B"),
         "sleep_mode": os.getenv("H3_PODCAST_HARU_SLEEP", "auto"),
     }
 
