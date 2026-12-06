@@ -212,7 +212,10 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
 
         reqs = h3_requirements.BREEZE_OMNI_REQUIREMENTS
         self.assertTrue(any(r.startswith("vllm==") for r in reqs), reqs)
-        self.assertTrue(any(r.startswith("vllm-omni==") for r in reqs), reqs)
+        self.assertTrue(
+            any(r.startswith("vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@") for r in reqs),
+            reqs,
+        )
         self.assertFalse(any("huggingface-hub<2" in r or "<2" in r for r in reqs if "huggingface-hub" in r), reqs)
 
         root = Path(__file__).resolve().parents[1]
@@ -226,60 +229,23 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
         self.assertIn("H3_VLLM_OMNI_VENV", modal_src)
         self.assertIn("H3_BREEZE_OMNI_VENV", modal_src)
         self.assertIn("vllm_omni_install_commands", modal_src)
+        self.assertIn("VLLM_OMNI_TARGET_DEVICE=cuda", modal_src)
 
-    def test_vllm_omni_haru_compat_patch_is_idempotent(self):
-        import importlib.machinery
+    def test_vllm_omni_install_cleans_legacy_haru_plugin_and_verifies_native_haru(self):
         import h3_requirements
 
-        with TemporaryDirectory() as tmp:
-            pkg = Path(tmp) / "vllm_omni"
-            haru_cfg = pkg / "transformers_utils" / "configs" / "haru.py"
-            arg_utils = pkg / "engine" / "arg_utils.py"
-            mem_utils = pkg / "worker" / "memory_utils.py"
-            wbase = pkg / "worker" / "base.py"
-            haru_cfg.parent.mkdir(parents=True)
-            arg_utils.parent.mkdir(parents=True)
-            mem_utils.parent.mkdir(parents=True)
-            haru_cfg.write_text(
-                'from transformers import AutoConfig\n'
-                'AutoConfig.register("haru", HaruConfig)\n',
-                encoding="utf-8",
-            )
-            arg_utils.write_text(
-                "def register_omni_models_to_vllm():\n"
-                "    for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():\n"
-                "        ModelRegistry.register_model(arch, mod_folder)\n",
-                encoding="utf-8",
-            )
-            mem_utils.write_text(
-                "requested = math.ceil(init.total_memory * cache_config.gpu_memory_utilization)\n"
-                "logger.warning('%.2f', cache_config.gpu_memory_utilization)\n",
-                encoding="utf-8",
-            )
-            wbase.write_text(
-                "current_util = self.cache_config.gpu_memory_utilization\n",
-                encoding="utf-8",
-            )
-            fake_spec = importlib.machinery.ModuleSpec("vllm_omni", loader=None, origin=str(pkg / "__init__.py"))
-            with patch("importlib.util.find_spec", return_value=fake_spec):
-                exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
-                first_haru = haru_cfg.read_text(encoding="utf-8")
-                first_args = arg_utils.read_text(encoding="utf-8")
-                first_mem = mem_utils.read_text(encoding="utf-8")
-                first_base = wbase.read_text(encoding="utf-8")
-                # Running a second time must be a no-op
-                exec(compile(h3_requirements.VLLM_OMNI_HARU_COMPAT_PATCH, "<patch>", "exec"), {})
-            self.assertIn("_hv.register()", first_haru)
-            self.assertIn("except ValueError:", first_haru)
-            self.assertIn('if arch == "HaruForConditionalGeneration":', first_args)
-            self.assertNotIn("cache_config.gpu_memory_utilization", first_mem)
-            self.assertIn("cache_config.resolved_gpu_memory_utilization", first_mem)
-            self.assertNotIn("self.cache_config.gpu_memory_utilization", first_base)
-            self.assertIn("self.cache_config.resolved_gpu_memory_utilization", first_base)
-            self.assertEqual(haru_cfg.read_text(encoding="utf-8"), first_haru)
-            self.assertEqual(arg_utils.read_text(encoding="utf-8"), first_args)
-            self.assertEqual(mem_utils.read_text(encoding="utf-8"), first_mem)
-            self.assertEqual(wbase.read_text(encoding="utf-8"), first_base)
+        cmds = h3_requirements.vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
+        self.assertEqual(cmds[0][:2], ["uv", "venv"])
+        self.assertEqual(cmds[1][:3], ["uv", "pip", "uninstall"])
+        self.assertIn("haru-speech-vllm", cmds[1])
+        self.assertIn("haru-speech", cmds[1])
+        joined = " ".join(" ".join(c) for c in cmds)
+        self.assertIn(f"vllm=={h3_requirements.VLLM_OMNI_VERSION}", joined)
+        self.assertIn(f"vllm-omni @ git+{h3_requirements.VLLM_OMNI_REPO}@{h3_requirements.VLLM_OMNI_REF}", joined)
+        self.assertNotIn("haru-speech-vllm @", joined)
+        self.assertIn("find_spec('haru_vllm') is None", h3_requirements.VLLM_OMNI_SMOKE)
+        self.assertIn("haru_122b_nvfp4.yaml", h3_requirements.VLLM_OMNI_SMOKE)
+        self.assertIn("breeze_tts_2.yaml", h3_requirements.VLLM_OMNI_SMOKE)
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):

@@ -227,6 +227,7 @@ class OmniBreezeServer:
                 ready_marker=VLLM_OMNI_READY_MARKER,
                 install_commands=vllm_omni_install_commands,
                 timeout=2400,
+                env={"VLLM_OMNI_TARGET_DEVICE": "cuda"},
                 report=progress,
             )
             progress("Checking BreezeBlue/Breeze-TTS-2 weights")

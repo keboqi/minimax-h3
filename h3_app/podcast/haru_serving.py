@@ -46,16 +46,16 @@ from h3_gpu import (
     normalize_haru_context_tokens,
 )
 from h3_requirements import (
-    HARU_VLLM_REF as _DEFAULT_HARU_VLLM_REF,
-    HARU_VLLM_REPO,
     TORCH_INDEX,
     VLLM_OMNI_PYTHON,
     VLLM_OMNI_READY_MARKER,
+    VLLM_OMNI_REF as _DEFAULT_VLLM_OMNI_REF,
+    VLLM_OMNI_REPO,
     VLLM_OMNI_SMOKE,
     VLLM_OMNI_VERSION,
-    haru_vllm_ref,
     vllm_omni_fingerprint,
     vllm_omni_install_commands,
+    vllm_omni_ref,
 )
 
 from .schema import (
@@ -195,7 +195,7 @@ def ensure_haru_checkpoint_local(
 
 HARU_VLLM_PYTHON = VLLM_OMNI_PYTHON
 HARU_VLLM_VERSION = VLLM_OMNI_VERSION
-HARU_VLLM_REF = os.getenv("H3_PODCAST_HARU_REF", _DEFAULT_HARU_VLLM_REF)
+HARU_VLLM_REF = os.getenv("H3_VLLM_OMNI_REF", _DEFAULT_VLLM_OMNI_REF)
 HARU_VLLM_READY_MARKER = VLLM_OMNI_READY_MARKER
 HARU_VLLM_SMOKE = VLLM_OMNI_SMOKE
 HARU_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0,))
@@ -224,7 +224,7 @@ _STARTUP_POLL_SECONDS = 1.0
 
 
 def select_deploy_config_name(model_path: str) -> str:
-    """Pick the matching bundled `haru_vllm.deploy` preset for `Haru-122B-NVFP4`, `Haru-122B`, or `Haru-4B`."""
+    """Pick the matching bundled `vllm_omni/deploy` preset for `Haru-122B-NVFP4`, `Haru-122B`, or `Haru-4B`."""
     low = str(model_path or "").lower()
     if "122b" in low and "nvfp4" in low:
         return "haru_122b_nvfp4"
@@ -236,17 +236,18 @@ def select_deploy_config_name(model_path: str) -> str:
 def _haru_vllm_env(venv: Path) -> dict[str, str]:
     env = worker_env.worker_env()
     env["PATH"] = str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", "")
+    env["VLLM_OMNI_TARGET_DEVICE"] = "cuda"
     env.update(worker_env.compiler_env(env))
     return env
 
 
 def _haru_vllm_install_commands(venv: Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    ref = haru_vllm_ref(os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF))
-    return vllm_omni_install_commands(venv, uv=uv, haru_ref=ref)
+    ref = vllm_omni_ref(os.getenv("H3_VLLM_OMNI_REF", HARU_VLLM_REF))
+    return vllm_omni_install_commands(venv, uv=uv, omni_ref=ref)
 
 
 def prepare_haru_vllm_env(runtime: RuntimeConfig, log_path: Path, *, report: Callable[[str], None] = print) -> Path:
-    """Ensure the shared vLLM-Omni 0.34 (`vllm-omni-venv`) environment is installed and ready."""
+    """Ensure the shared vLLM-Omni (`vllm-omni-venv`) environment is installed and ready."""
     return _prepare_haru_vllm_venv(runtime, log_path, report=report)
 
 
@@ -256,13 +257,13 @@ def _prepare_haru_vllm_venv(runtime: RuntimeConfig, log_path: Path, *, report: C
         primary_env="H3_PODCAST_HARU_VENV",
         fallback_env="H3_BREEZE_OMNI_VENV",
     )
-    ref = haru_vllm_ref(os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF))
+    ref = vllm_omni_ref(os.getenv("H3_VLLM_OMNI_REF", HARU_VLLM_REF))
     worker_env.prepare_venv(
         venv,
         log_path,
         name="vllm_omni",
         label="vLLM-Omni (Breeze + Haru)",
-        fingerprint=vllm_omni_fingerprint(haru_ref=ref),
+        fingerprint=vllm_omni_fingerprint(omni_ref=ref),
         ready_marker=HARU_VLLM_READY_MARKER,
         install_commands=_haru_vllm_install_commands,
         timeout=2400,
@@ -383,21 +384,36 @@ def build_parallel_deploy_config(
         return base_yaml
 
     target_sessions = par * 2
-    duplex = data.setdefault("duplex_session", {})
-    if isinstance(duplex, dict):
-        duplex["max_sessions"] = max(int(duplex.get("max_sessions") or 2), target_sessions)
-
     # On large-VRAM GPUs (H200/B200/B300), reserve 2× CFG slots per duplex session so Stage-0 schedules
     # conditional + unconditional passes in lockstep without splitting or preempting active streams.
     target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else target_sessions
 
     stages = data.get("stages")
+    raised_context = False
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, dict):
+                continue
+            orig_max_len = int(stage.get("max_model_len") or 0)
+            if custom_max_len is not None and orig_max_len > 0 and custom_max_len > orig_max_len:
+                raised_context = True
+
+    duplex = data.setdefault("duplex_session", {})
+    if isinstance(duplex, dict):
+        orig_sessions = int(duplex.get("max_sessions") or 2)
+        # Native vllm-omni 122B presets default to 96-128 concurrent 4K-8K sessions; when raising
+        # max_model_len to 32K-256K for Podcast Studio, cap session slots to our active concurrency
+        # so Mamba/GDN states and CUDA graphs stay within VRAM headroom.
+        duplex["max_sessions"] = target_sessions if (raised_context and orig_sessions > target_sessions) else max(orig_sessions, target_sessions)
+
     if isinstance(stages, list):
         for stage in stages:
             if not isinstance(stage, dict):
                 continue
             orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
-            if target_num_seqs > orig_seqs:
+            if raised_context and orig_seqs > target_num_seqs:
+                stage["max_num_seqs"] = target_num_seqs
+            elif target_num_seqs > orig_seqs:
                 stage["max_num_seqs"] = target_num_seqs
             if custom_max_len is not None:
                 stage["max_model_len"] = custom_max_len
@@ -427,18 +443,22 @@ def _resolve_deploy_config_path(
         return path
     deploy_name = select_deploy_config_name(model_path)
     python = str(venv / "bin" / "python")
+    resolve_script = (
+        "import pathlib, vllm_omni; "
+        f"print(pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy' / {deploy_name + '.yaml'!r})"
+    )
     try:
         out = subprocess.check_output(
-            [python, "-m", "haru_vllm.deploy", deploy_name],
+            [python, "-c", resolve_script],
             env=_haru_vllm_env(venv),
             text=True,
             timeout=30,
         ).strip()
     except Exception as exc:
-        raise H3Error(f"Could not resolve haru_vllm deploy config '{deploy_name}': {exc}") from exc
+        raise H3Error(f"Could not resolve vllm_omni deploy config '{deploy_name}': {exc}") from exc
     path = Path(out)
     if not path.is_file():
-        raise H3Error(f"haru_vllm deploy config not found at {path}")
+        raise H3Error(f"vllm_omni deploy config not found at {path}")
 
     raw_max_par = os.getenv("H3_PODCAST_HARU_MAX_PARALLEL", str(MAX_PARALLEL_SCENES)).strip()
     try:
@@ -449,6 +469,7 @@ def _resolve_deploy_config_path(
     eff_ctx = effective_haru_max_model_len(max_model_len, gpu_total_gib=gpu_total_gib, remote=False)
     needs_tuning = (
         max_par > 1
+        or deploy_name != "haru"
         or eff_ctx != HARU_DEFAULT_CONTEXT_TOKENS
         or (gpu_total_gib is not None and gpu_total_gib >= 130.0)
         or bool(os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip())
@@ -700,7 +721,7 @@ class ManagedHaruServer:
             return "(no log)"
 
     def startup_error_excerpt(self, lines: int = 60) -> str:
-        """Return the EngineCore root-cause traceback when present, otherwise the last ``lines`` of the log."""
+        """Return the EngineCore/WorkerProc root-cause traceback when present, otherwise the last ``lines`` of the log."""
         try:
             text = _ANSI_RE.sub("", self.log_path.read_text(encoding="utf-8", errors="replace")) if self.log_path else ""
             cleaned = [ln for ln in re.split(r"[\r\n]+", text) if ln.strip()]
@@ -708,8 +729,14 @@ class ManagedHaruServer:
             return "(no log)"
         if not cleaned:
             return "(empty log)"
+        markers = (
+            "WorkerProc hit an exception",
+            "StageEngineCoreProc failed to start",
+            "EngineCore failed to start",
+            "EngineCore encountered a fatal error",
+        )
         for idx, line in enumerate(cleaned):
-            if "StageEngineCoreProc failed to start" in line or "EngineCore failed to start" in line:
+            if any(m in line for m in markers):
                 end = min(len(cleaned), idx + lines)
                 return "\n".join(cleaned[idx:end])
         return "\n".join(cleaned[-lines:])
@@ -1339,12 +1366,19 @@ def _format_realtime_error(label: str, msg: str) -> str:
     if not is_dead_replica:
         return f"Haru realtime error ({label}): {msg}"
 
-    log_tail = active_server_log_tail(20)
+    log_tail = ""
     stopped = False
     with _HARU_LOCK:
-        if _HARU_SERVER is not None and _HARU_SERVER.running():
-            _HARU_SERVER.stop()
-            stopped = True
+        if _HARU_SERVER is not None:
+            if _HARU_SERVER.log_path is not None:
+                excerpt = _HARU_SERVER.startup_error_excerpt(40)
+                if excerpt not in {"(empty log)", "(no log)"}:
+                    log_tail = excerpt
+            if _HARU_SERVER.running():
+                _HARU_SERVER.stop()
+                stopped = True
+    if not log_tail:
+        log_tail = active_server_log_tail(20)
     parts = [f"Haru realtime error ({label}): {msg}"]
     if stopped:
         parts.append(

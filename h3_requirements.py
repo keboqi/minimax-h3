@@ -138,10 +138,13 @@ DRAMA3_HF_REVISION = "78e5ab79e49aa9a25abe8799eff2c4d73a1c3216"
 # 8% slower per request at the same WER (SGLang-Omni's Drama 3 cookbook).
 DRAMA3_INT4_HF_REPO = "fishaudio/drama-3-int4"
 DRAMA3_INT4_HF_REVISION = "a6f588691a13b6607cb09f9800556487ab7aa0fe"
-# Shared vLLM-Omni 0.34 serving stack for Breeze-TTS-2 and Haru full-duplex Podcast Studio.
+# Shared vLLM-Omni serving stack for Breeze-TTS-2 and Haru full-duplex Podcast Studio.
+# vLLM-Omni main after v0.34.0 on vLLM 0.34.0: adds native Haru-122B / Haru-122B-NVFP4
+# + Haru-4B Model Runner V2 support (#11069, #11685) and resolved_gpu_memory_utilization
+# alongside Breeze-TTS-2, eliminating the external `haru-speech-vllm` plugin (MRv1-only).
 VLLM_OMNI_VERSION = "0.34.0"
-HARU_VLLM_REPO = "https://github.com/higurashi-ai/Haru.git"
-HARU_VLLM_REF = "main"
+VLLM_OMNI_REPO = "https://github.com/vllm-project/vllm-omni.git"
+VLLM_OMNI_REF = "f2fd25ed47e3fff321b753a221d4f2cf4ba28965"
 # Breeze-TTS-2 (BreezeBlue Research & Non-Commercial License): ComfyUI node pack and vLLM-Omni serving.
 BREEZE_TTS2_COMFY_REPO = "https://github.com/Saganaki22/ComfyUI-Breeze-TTS-2.git"
 BREEZE_TTS2_COMFY_REF = "0a7f8db7990439d417f8d04f1629785aa35dd120"
@@ -151,70 +154,31 @@ VLLM_OMNI_READY_MARKER = "h3-vllm-omni-ready.txt"
 VLLM_OMNI_PYTHON = "3.12"
 VLLM_OMNI_REQUIREMENTS = (
     f"vllm=={VLLM_OMNI_VERSION}",
-    f"vllm-omni=={VLLM_OMNI_VERSION}",
+    f"vllm-omni @ git+{VLLM_OMNI_REPO}@{VLLM_OMNI_REF}",
     "hf-xet>=1.1",
     "soundfile>=0.13",
     "requests>=2.32",
 )
-# vLLM-Omni 0.34 bundles a Haru-4B-only HaruConfig / HaruForConditionalGeneration that collides
-# with `haru-speech-vllm` (which supports Haru-4B, Haru-122B, and Haru-122B-NVFP4):
-# 1) `vllm_omni/transformers_utils/configs/haru.py` calls AutoConfig.register("haru", HaruConfig)
-#    without exist_ok=True, raising ValueError if `haru_vllm` registered first.
-# 2) `vllm_omni/engine/arg_utils.py:register_omni_models_to_vllm` unconditionally overwrites
-#    ModelRegistry["HaruForConditionalGeneration"] with the Haru-4B-only class when loaded after
-#    the `haru` plugin ("v" > "h"), breaking Haru-122B MoE/NVFP4 startup.
-# 3) `vllm_omni/worker/memory_utils.py` and `vllm_omni/worker/base.py` read
-#    `cache_config.gpu_memory_utilization` directly instead of vLLM 0.34's
-#    `cache_config.resolved_gpu_memory_utilization`, crashing with
-#    `TypeError: unsupported operand type(s) for *: 'int' and 'NoneType'` whenever a deploy YAML
-#    (such as Haru's) sets `kv_cache_memory_bytes` without `gpu_memory_utilization`.
-# Patch all three in the shared venv so `haru_vllm` owns `haru` / `HaruForConditionalGeneration`
-# regardless of plugin or import order, and `gpu_memory_utilization=None` resolves cleanly.
-VLLM_OMNI_HARU_COMPAT_PATCH = (
-    "import importlib.util, pathlib; "
-    "root = pathlib.Path(importlib.util.find_spec('vllm_omni').origin).parent; "
-    "haru_cfg = root / 'transformers_utils' / 'configs' / 'haru.py'; "
-    "src = haru_cfg.read_text(encoding='utf-8'); "
-    "old = 'AutoConfig.register(\"haru\", HaruConfig)'; "
-    "new = ("
-    "'try:\\n    import haru_vllm as _hv\\n    _hv.register()\\n"
-    "except Exception:\\n    try:\\n        AutoConfig.register(\"haru\", HaruConfig)\\n"
-    "    except ValueError:\\n        pass'"
-    "); "
-    "haru_cfg.write_text(src.replace(old, new, 1), encoding='utf-8') "
-    "if old in src and '_hv.register()' not in src else None; "
-    "arg_utils = root / 'engine' / 'arg_utils.py'; "
-    "asrc = arg_utils.read_text(encoding='utf-8'); "
-    "aold = '    for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():\\n'; "
-    "anew = aold + '        if arch == \"HaruForConditionalGeneration\":\\n            continue\\n'; "
-    "arg_utils.write_text(asrc.replace(aold, anew, 1), encoding='utf-8') "
-    "if aold in asrc and 'if arch == \"HaruForConditionalGeneration\":' not in asrc else None; "
-    "mem_utils = root / 'worker' / 'memory_utils.py'; "
-    "msrc = mem_utils.read_text(encoding='utf-8'); "
-    "mem_utils.write_text("
-    "msrc.replace('cache_config.gpu_memory_utilization', 'cache_config.resolved_gpu_memory_utilization'), "
-    "encoding='utf-8') if 'cache_config.gpu_memory_utilization' in msrc else None; "
-    "wbase = root / 'worker' / 'base.py'; "
-    "bsrc = wbase.read_text(encoding='utf-8'); "
-    "wbase.write_text("
-    "bsrc.replace('self.cache_config.gpu_memory_utilization', 'self.cache_config.resolved_gpu_memory_utilization'), "
-    "encoding='utf-8') if 'self.cache_config.gpu_memory_utilization' in bsrc else None"
-)
 VLLM_OMNI_SMOKE = (
-    "import torch, vllm, vllm_omni, soundfile, hf_xet, haru, haru_vllm; "
+    "import importlib.util, pathlib, torch, vllm, vllm_omni, soundfile, hf_xet; "
     "from vllm.plugins import load_general_plugins; "
     "from vllm.model_executor.models import ModelRegistry; "
     "import vllm_omni.transformers_utils.configs; "
     "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; "
-    "from haru_vllm.configuration import HaruVllmConfig; "
+    "from vllm_omni.model_executor.models.haru.configuration_haru import HaruConfig; "
     "from vllm_omni.config.pipeline_registry import OMNI_PIPELINES; "
     "from vllm_omni.entrypoints.cli.main import main; "
+    "assert importlib.util.find_spec('haru_vllm') is None, 'Stale haru-speech-vllm plugin must be uninstalled'; "
     "load_general_plugins(); "
     "assert torch.version.cuda, 'vLLM-Omni installed CPU-only Torch'; "
-    "assert CONFIG_MAPPING['haru'] is HaruVllmConfig, f'Expected HaruVllmConfig, got {CONFIG_MAPPING[\"haru\"]}'; "
-    "assert 'haru_vllm.model' in str(ModelRegistry.models['HaruForConditionalGeneration']), "
-    "f'Haru model registry clobbered: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
-    "assert 'haru_vllm.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
+    "assert CONFIG_MAPPING['haru'] is HaruConfig, f'Expected native HaruConfig, got {CONFIG_MAPPING[\"haru\"]}'; "
+    "assert 'vllm_omni.model_executor.models.haru' in str(ModelRegistry.models['HaruForConditionalGeneration']), "
+    "f'Haru model registry mismatch: {ModelRegistry.models[\"HaruForConditionalGeneration\"]}'; "
+    "assert 'vllm_omni.model_executor.models.haru.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
+    "assert 'breeze' in OMNI_PIPELINES; "
+    "deploy = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
+    "for name in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', 'breeze_tts_2.yaml'): "
+    "assert (deploy / name).is_file(), f'Missing native deploy config: {deploy / name}'; "
     "assert callable(main)"
 )
 # Backward-compatible aliases
@@ -885,34 +849,35 @@ def unlimited_svg_install_commands(venv: str | Path, uv: str | list[str] = "uv")
     ]
 
 
-def haru_vllm_ref(haru_ref: str | None = None) -> str:
-    """Resolve the git ref used for `haru-speech` / `haru-speech-vllm` in the shared vLLM-Omni env."""
-    raw = haru_ref if haru_ref is not None else os.getenv("H3_PODCAST_HARU_REF", HARU_VLLM_REF)
-    return str(raw or "").strip() or HARU_VLLM_REF
+def vllm_omni_ref(omni_ref: str | None = None) -> str:
+    """Resolve the git ref used for `vllm-omni` in the shared Breeze-TTS-2 + Haru environment."""
+    raw = omni_ref if omni_ref is not None else os.getenv("H3_VLLM_OMNI_REF", VLLM_OMNI_REF)
+    return str(raw or "").strip() or VLLM_OMNI_REF
 
 
-def vllm_omni_requirements(haru_ref: str | None = None) -> tuple[str, ...]:
-    """Full requirement list for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
-    ref = haru_vllm_ref(haru_ref)
+def vllm_omni_requirements(omni_ref: str | None = None) -> tuple[str, ...]:
+    """Full requirement list for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
+    ref = vllm_omni_ref(omni_ref)
     return (
-        *VLLM_OMNI_REQUIREMENTS,
-        f"haru-speech @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru",
-        f"haru-speech-vllm @ git+{HARU_VLLM_REPO}@{ref}#subdirectory=haru_vllm",
+        f"vllm=={VLLM_OMNI_VERSION}",
+        f"vllm-omni @ git+{VLLM_OMNI_REPO}@{ref}",
+        "hf-xet>=1.1",
+        "soundfile>=0.13",
+        "requests>=2.32",
     )
 
 
-def vllm_omni_fingerprint(haru_ref: str | None = None) -> str:
-    """Fingerprint for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
+def vllm_omni_fingerprint(omni_ref: str | None = None) -> str:
+    """Fingerprint for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
     import hashlib
 
-    reqs = vllm_omni_requirements(haru_ref)
+    reqs = vllm_omni_requirements(omni_ref)
     pins = "|".join((
         VLLM_OMNI_PYTHON,
         BREEZE_TTS2_HF_REPO,
         BREEZE_TTS2_HF_REVISION,
         *reqs,
         TORCH_INDEX,
-        VLLM_OMNI_HARU_COMPAT_PATCH,
         VLLM_OMNI_SMOKE,
     ))
     return hashlib.sha256(pins.encode("utf-8")).hexdigest()
@@ -922,18 +887,20 @@ def vllm_omni_install_commands(
     venv: str | Path,
     uv: str | list[str] = "uv",
     *,
-    haru_ref: str | None = None,
+    omni_ref: str | None = None,
 ) -> list[list[str]]:
-    """Install steps for the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru)."""
+    """Install steps for the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru)."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
     uv = [uv] if isinstance(uv, str) else list(uv)
-    reqs = vllm_omni_requirements(haru_ref)
+    reqs = vllm_omni_requirements(omni_ref)
     return [
         [*uv, "venv", "--python", VLLM_OMNI_PYTHON, "--seed", str(base)],
+        # Remove legacy out-of-tree haru-speech-vllm plugin when upgrading an existing venv so it
+        # cannot clobber vLLM-Omni's native MRv2 Haru-4B / Haru-122B / Haru-122B-NVFP4 registration.
+        [*uv, "pip", "uninstall", "--python", python, "haru-speech-vllm", "haru-speech"],
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *reqs],
-        [python, "-c", VLLM_OMNI_HARU_COMPAT_PATCH],
         [python, "-c", VLLM_OMNI_SMOKE],
     ]
 

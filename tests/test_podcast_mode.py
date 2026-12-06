@@ -323,13 +323,13 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("Loading model weights", srv.last_log_line())
         self.assertNotIn("\x1b", srv.log_tail(5))
 
-        # Verify haru_vllm shares the vLLM-Omni 0.34.0 install stack with Breeze-TTS-2 & selects deploy presets.
+        # Verify haru_vllm shares the native vLLM-Omni install stack with Breeze-TTS-2 & selects deploy presets.
         cmds = haru_serving._haru_vllm_install_commands(self.root / "venv")
         joined = " ".join(" ".join(c) for c in cmds)
         self.assertIn("vllm==0.34.0", joined)
-        self.assertIn("vllm-omni==0.34.0", joined)
-        self.assertIn("#subdirectory=haru", joined)
-        self.assertIn("#subdirectory=haru_vllm", joined)
+        self.assertIn("vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@", joined)
+        self.assertIn("uninstall", joined)
+        self.assertNotIn("#subdirectory=haru_vllm", joined)
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview-NVFP4"), "haru_122b_nvfp4")
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-4B"), "haru")
         self.assertEqual(haru_serving.select_deploy_config_name("higurashi-ai/Haru-122B-A10B-Preview"), "haru_122b")
@@ -1220,6 +1220,42 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(tuned["stages"][0]["max_num_seqs"], 8)
         self.assertEqual(tuned["stages"][0]["max_model_len"], 32768)
         self.assertEqual(tuned["stages"][0]["kv_cache_memory_bytes"], 8589934592)
+
+        # 1b) Native vllm-omni haru_122b_nvfp4.yaml defaults to 96 sessions at 4K; raising context to 32K
+        # caps max_sessions/max_num_seqs to our active concurrency while preserving gpu_memory_utilization.
+        native_yaml = self.root / "native_haru_122b_nvfp4.yaml"
+        native_yaml.write_text(
+            yaml.safe_dump({
+                "pipeline": "haru",
+                "session_mode": "duplex",
+                "duplex_session": {"max_sessions": 96, "warmup_frames": 8},
+                "stages": [{
+                    "stage_id": 0,
+                    "moe_backend": "cutlass",
+                    "mamba_ssm_cache_dtype": "bfloat16",
+                    "max_num_seqs": 96,
+                    "max_model_len": 4096,
+                    "gpu_memory_utilization": 0.95,
+                    "async_scheduling": True,
+                }],
+            }),
+            encoding="utf-8",
+        )
+        tuned_native = yaml.safe_load(
+            haru_serving.build_parallel_deploy_config(
+                native_yaml,
+                self.root / "native_haru_122b_nvfp4_parallel4.yaml",
+                max_parallel_scenes=4,
+                gpu_total_gib=96.0,
+                max_model_len=32768,
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(tuned_native["duplex_session"]["max_sessions"], 8)
+        self.assertEqual(tuned_native["stages"][0]["max_num_seqs"], 8)
+        self.assertEqual(tuned_native["stages"][0]["max_model_len"], 32768)
+        self.assertEqual(tuned_native["stages"][0]["gpu_memory_utilization"], 0.95)
+        self.assertEqual(tuned_native["stages"][0]["moe_backend"], "cutlass")
+        self.assertTrue(tuned_native["stages"][0]["async_scheduling"])
 
         # 2) Verify project + scene language settings persist, drive planner prompt, and drive native Haru cards.
         created = self.client.post("/podcast/api/projects", json={"example": True}).json()

@@ -917,9 +917,12 @@ image = image.run_commands(
     f"echo {moss_python_fingerprint()} > {(MOSS_PYTHON_VENV / MOSS_PYTHON_READY_MARKER).as_posix()}",
 )
 
-# Prebuild the shared vLLM-Omni 0.34 environment (Breeze-TTS-2 + Haru) in its own layer; weights download lazily to the volume.
+# Prebuild the shared vLLM-Omni environment (Breeze-TTS-2 + native Haru) in its own layer; weights download lazily to the volume.
 image = image.run_commands(
-    *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in vllm_omni_install_commands(VLLM_OMNI_VENV)),
+    *(
+        f"VLLM_OMNI_TARGET_DEVICE=cuda CC=gcc CXX=g++ {shlex.join(command)}"
+        for command in vllm_omni_install_commands(VLLM_OMNI_VENV)
+    ),
     f"echo {vllm_omni_fingerprint()} > {(VLLM_OMNI_VENV / VLLM_OMNI_READY_MARKER).as_posix()}",
 )
 
