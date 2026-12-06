@@ -1,26 +1,37 @@
 "use strict";
 
-// Synchronized 3-Bus WebAudio playback engine and karaoke word highlighter for Podcast Studio Step 5.
+// Synchronized 3-Bus streaming WebAudio playback engine and karaoke word highlighter for Podcast Studio Step 5.
+// Uses HTMLAudioElement + MediaElementAudioSourceNode so playback starts immediately via HTTP 206 Range streaming
+// instead of downloading and decoding all 3 full-episode tracks before audio begins.
 window.H3PodcastMixer = (() => {
+  const TRACK_KINDS = {
+    a: "track_1_host_a",
+    b: "track_2_host_b",
+    sfx: "track_3_sfx",
+  };
+
   function createMixer({ $, h, toast, fmtTime, getState }) {
     const mixer = {
       ctx: null,
-      buffers: { a: null, b: null, sfx: null },
+      elements: { a: null, b: null, sfx: null },
       sources: { a: null, b: null, sfx: null },
       gains: { a: null, b: null, sfx: null },
       panners: { a: null, b: null, sfx: null },
       analysers: { a: null, b: null, sfx: null },
+      hasTrack: { a: false, b: false, sfx: false },
       vuData: null,
       vol: { a: 0.95, b: 0.95, sfx: 1.0 },
       pan: { a: -0.2, b: 0.2, sfx: 0.0 },
       mute: { a: false, b: false, sfx: false },
       solo: { a: false, b: false, sfx: false },
       playing: false,
-      startCtxTime: 0,
+      buffering: false,
       offsetSec: 0,
       durationSec: 0,
       loadedKey: "",
       raf: 0,
+      _playGen: 0,
+      _lastResyncAt: 0,
       _wordsSource: null,
       _wordsByRole: { host_a: [], host_b: [] },
       _lastActiveWord: { host_a: -2, host_b: -2 },
@@ -28,6 +39,131 @@ window.H3PodcastMixer = (() => {
       _renderedWordsSource: null,
       _activeSceneId: "",
     };
+
+    function _currentStamp(state) {
+      return state.mixStamp || state.project?.updated_at || "";
+    }
+
+    function _currentPlayheadSec() {
+      const elA = mixer.elements.a;
+      const elB = mixer.elements.b;
+      if (elA && elA.readyState >= 1 && Number.isFinite(elA.currentTime)) {
+        if (!elA.ended || !elB || elB.ended) return elA.currentTime;
+      }
+      if (elB && elB.readyState >= 1 && Number.isFinite(elB.currentTime)) {
+        return elB.currentTime;
+      }
+      return mixer.offsetSec;
+    }
+
+    function _refreshDuration() {
+      const state = getState();
+      let maxDur = 0;
+      for (const k of ["a", "b", "sfx"]) {
+        const el = mixer.elements[k];
+        if (el && Number.isFinite(el.duration) && el.duration > 0) {
+          maxDur = Math.max(maxDur, el.duration);
+        }
+      }
+      if (maxDur <= 0) {
+        maxDur = Number(state.timeline?.total_seconds || 0);
+      }
+      if (maxDur > 0) {
+        mixer.durationSec = maxDur;
+        const totalEl = $("mix-total");
+        if (totalEl) totalEl.textContent = fmtTime(mixer.durationSec * 1000);
+      }
+    }
+
+    function _ensureAudioGraph() {
+      if (!mixer.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        mixer.ctx = new AudioCtx();
+      }
+      for (const k of ["a", "b", "sfx"]) {
+        if (mixer.elements[k]) continue;
+        const el = document.createElement("audio");
+        el.preload = "metadata";
+        el.playsInline = true;
+        el.addEventListener("loadedmetadata", _refreshDuration);
+        el.addEventListener("durationchange", _refreshDuration);
+
+        const src = mixer.ctx.createMediaElementSource(el);
+        const gain = mixer.ctx.createGain();
+        const analyser = mixer.ctx.createAnalyser();
+        analyser.fftSize = 256;
+        const panner = mixer.ctx.createStereoPanner();
+        src.connect(gain);
+        gain.connect(analyser);
+        analyser.connect(panner);
+        panner.connect(mixer.ctx.destination);
+
+        mixer.elements[k] = el;
+        mixer.sources[k] = src;
+        mixer.gains[k] = gain;
+        mixer.analysers[k] = analyser;
+        mixer.panners[k] = panner;
+      }
+    }
+
+    function _waitForReady(el, minReadyState = 2, timeoutMs = 15000) {
+      if (!el || !el.getAttribute("src")) return Promise.resolve(false);
+      if (el.readyState >= minReadyState) return Promise.resolve(true);
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          el.removeEventListener("loadeddata", onReady);
+          el.removeEventListener("canplay", onReady);
+          el.removeEventListener("error", onErr);
+          resolve(ok);
+        };
+        const onReady = () => {
+          if (el.readyState >= minReadyState) done(true);
+        };
+        const onErr = () => done(false);
+        const timer = setTimeout(() => done(el.readyState >= minReadyState), timeoutMs);
+        el.addEventListener("loadeddata", onReady);
+        el.addEventListener("canplay", onReady);
+        el.addEventListener("error", onErr);
+      });
+    }
+
+    function _seekElement(el, targetSec, timeoutMs = 5000) {
+      if (!el || !el.getAttribute("src")) return Promise.resolve();
+      const clamped = Number.isFinite(el.duration) && el.duration > 0
+        ? Math.max(0, Math.min(Math.max(0, el.duration - 0.01), targetSec))
+        : Math.max(0, targetSec);
+      if (el.readyState >= 2 && Math.abs(el.currentTime - clamped) <= 0.03) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          el.removeEventListener("seeked", onSeeked);
+          el.removeEventListener("canplay", onSeeked);
+          el.removeEventListener("error", finish);
+          resolve();
+        };
+        const onSeeked = () => {
+          if (el.readyState >= 2) finish();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        el.addEventListener("seeked", onSeeked);
+        el.addEventListener("canplay", onSeeked);
+        el.addEventListener("error", finish);
+        try {
+          el.currentTime = clamped;
+        } catch {
+          finish();
+        }
+      });
+    }
 
     function syncFromProject(project) {
       const { host_a, host_b } = project.speakers;
@@ -40,7 +176,11 @@ window.H3PodcastMixer = (() => {
       };
       mixer.mute = { a: false, b: false, sfx: false };
       mixer.solo = { a: false, b: false, sfx: false };
-      mixer.loadedKey = "";
+      const state = getState();
+      const expectedKey = `${project.project_id}:${_currentStamp(state)}`;
+      if (mixer.loadedKey && mixer.loadedKey !== expectedKey) {
+        mixer.loadedKey = "";
+      }
       mixer._renderedSceneId = "";
       mixer._renderedWordsSource = null;
       mixer._activeSceneId = "";
@@ -48,6 +188,14 @@ window.H3PodcastMixer = (() => {
 
     function invalidateCache() {
       mixer.loadedKey = "";
+      for (const k of ["a", "b", "sfx"]) {
+        const el = mixer.elements[k];
+        if (!el) continue;
+        try { el.pause(); } catch { /* noop */ }
+        el.removeAttribute("src");
+        el.load();
+        mixer.hasTrack[k] = false;
+      }
       mixer._wordsSource = null;
       mixer._lastActiveWord = { host_a: -2, host_b: -2 };
       mixer._renderedSceneId = "";
@@ -88,7 +236,7 @@ window.H3PodcastMixer = (() => {
         if (!track) continue;
         const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
         let litCount = 0;
-        if (analyser && !silenced) {
+        if (analyser && !silenced && mixer.hasTrack[k]) {
           analyser.getByteTimeDomainData(mixer.vuData);
           let sumSq = 0;
           for (let i = 0; i < mixer.vuData.length; i++) {
@@ -123,20 +271,22 @@ window.H3PodcastMixer = (() => {
     }
 
     function stop(resetOffset = false) {
+      mixer._playGen += 1;
+      if (mixer.playing) {
+        mixer.offsetSec = Math.max(0, _currentPlayheadSec());
+      }
       for (const k of ["a", "b", "sfx"]) {
-        if (mixer.sources[k]) {
-          try { mixer.sources[k].stop(); } catch { /* ended */ }
-          mixer.sources[k].disconnect();
-          mixer.sources[k] = null;
+        const el = mixer.elements[k];
+        if (!el) continue;
+        try { el.pause(); } catch { /* noop */ }
+        if (resetOffset && el.readyState >= 1) {
+          try { el.currentTime = 0; } catch { /* noop */ }
         }
-        mixer.analysers[k] = null;
       }
       clearVuMeters();
-      if (mixer.playing && mixer.ctx) {
-        mixer.offsetSec = Math.min(mixer.durationSec, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
-      }
       if (resetOffset) mixer.offsetSec = 0;
       mixer.playing = false;
+      mixer.buffering = false;
       cancelAnimationFrame(mixer.raf);
       const playBtn = $("btn-mix-play");
       if (playBtn) playBtn.textContent = "▶";
@@ -145,35 +295,46 @@ window.H3PodcastMixer = (() => {
     async function ensureBuffers() {
       const state = getState();
       if (!state.project) return false;
-      const key = `${state.project.project_id}:${state.project.updated_at}`;
       if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
         toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
         return false;
       }
-      if (mixer.loadedKey === key && mixer.buffers.a && mixer.buffers.b) return true;
-      if (!mixer.ctx) {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        mixer.ctx = new AudioCtx();
+      const stamp = _currentStamp(state);
+      const key = `${state.project.project_id}:${stamp}`;
+      _ensureAudioGraph();
+
+      if (mixer.loadedKey !== key) {
+        const id = encodeURIComponent(state.project.project_id);
+        const vParam = encodeURIComponent(stamp || String(Date.now()));
+        for (const k of ["a", "b", "sfx"]) {
+          const el = mixer.elements[k];
+          const kind = TRACK_KINDS[k];
+          const present = k === "sfx" ? Boolean(state.exports.track_3_sfx) : true;
+          mixer.hasTrack[k] = present;
+          try { el.pause(); } catch { /* noop */ }
+          if (present) {
+            el.src = `/podcast/api/project/audio/${kind}?id=${id}&v=${vParam}`;
+            el.load();
+          } else {
+            el.removeAttribute("src");
+            el.load();
+          }
+        }
       }
-      const id = encodeURIComponent(state.project.project_id);
-      const loadOne = async (kind) => {
-        const resp = await fetch(`/podcast/api/project/audio/${kind}?id=${id}&t=${Date.now()}`, { credentials: "same-origin" });
-        if (!resp.ok) return null;
-        return mixer.ctx.decodeAudioData(await resp.arrayBuffer());
-      };
-      const [ba, bb, bsfx] = await Promise.all([
-        loadOne("track_1_host_a"),
-        loadOne("track_2_host_b"),
-        loadOne("track_3_sfx"),
+
+      // Stream start: wait only for HAVE_CURRENT_DATA (first frame), never the full file download.
+      const [okA, okB] = await Promise.all([
+        _waitForReady(mixer.elements.a, 2, 20000),
+        _waitForReady(mixer.elements.b, 2, 20000),
+        mixer.hasTrack.sfx ? _waitForReady(mixer.elements.sfx, 2, 1200) : Promise.resolve(false),
       ]);
-      if (!ba || !bb) {
-        toast("Could not decode episode stems.", true);
+      if (!okA || !okB) {
+        mixer.loadedKey = "";
+        toast("Could not stream episode stems.", true);
         return false;
       }
-      mixer.buffers = { a: ba, b: bb, sfx: bsfx };
-      mixer.durationSec = Math.max(ba.duration, bb.duration, bsfx ? bsfx.duration : 0);
       mixer.loadedKey = key;
-      $("mix-total").textContent = fmtTime(mixer.durationSec * 1000);
+      _refreshDuration();
       return true;
     }
 
@@ -312,45 +473,115 @@ window.H3PodcastMixer = (() => {
     }
 
     async function startAt(offsetSec) {
-      const ok = await ensureBuffers();
-      if (!ok) return;
       stop(false);
-      if (mixer.ctx.state === "suspended") await mixer.ctx.resume();
-      mixer.offsetSec = Math.max(0, Math.min(mixer.durationSec, offsetSec));
-      const startAtTime = mixer.ctx.currentTime + 0.03;
-      mixer.startCtxTime = startAtTime;
+      const gen = ++mixer._playGen;
+      const playBtn = $("btn-mix-play");
+      if (playBtn) playBtn.textContent = "…";
 
-      for (const k of ["a", "b", "sfx"]) {
-        const buf = mixer.buffers[k];
-        if (!buf) continue;
-        const src = mixer.ctx.createBufferSource();
-        src.buffer = buf;
-        const gain = mixer.ctx.createGain();
-        const analyser = mixer.ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const panner = mixer.ctx.createStereoPanner();
-        src.connect(gain);
-        gain.connect(analyser);
-        analyser.connect(panner);
-        panner.connect(mixer.ctx.destination);
-        mixer.sources[k] = src;
-        mixer.gains[k] = gain;
-        mixer.analysers[k] = analyser;
-        mixer.panners[k] = panner;
-        src.start(startAtTime, mixer.offsetSec);
+      const ok = await ensureBuffers();
+      if (!ok || gen !== mixer._playGen) {
+        if (playBtn && !mixer.playing) playBtn.textContent = "▶";
+        return;
       }
+      if (mixer.ctx.state === "suspended") await mixer.ctx.resume();
+      if (gen !== mixer._playGen) return;
+
+      const maxDur = mixer.durationSec > 0 ? mixer.durationSec : Number.POSITIVE_INFINITY;
+      mixer.offsetSec = Math.max(0, Math.min(maxDur, offsetSec));
+
+      const seekJobs = [
+        _seekElement(mixer.elements.a, mixer.offsetSec),
+        _seekElement(mixer.elements.b, mixer.offsetSec),
+      ];
+      if (mixer.hasTrack.sfx && mixer.elements.sfx?.readyState >= 1) {
+        seekJobs.push(_seekElement(mixer.elements.sfx, mixer.offsetSec, 1500));
+      }
+      await Promise.all(seekJobs);
+      if (gen !== mixer._playGen) return;
+
       applyBusRouting();
+
+      const startJobs = [mixer.elements.a.play(), mixer.elements.b.play()];
+      if (mixer.hasTrack.sfx && mixer.elements.sfx?.getAttribute("src")) {
+        startJobs.push(mixer.elements.sfx.play().catch(() => {}));
+      }
+      try {
+        await Promise.all(startJobs);
+      } catch (err) {
+        if (gen !== mixer._playGen) return;
+        stop(false);
+        toast(`Audio playback blocked: ${err?.message || err}`, true);
+        return;
+      }
+      if (gen !== mixer._playGen) {
+        for (const k of ["a", "b", "sfx"]) {
+          try { mixer.elements[k]?.pause(); } catch { /* noop */ }
+        }
+        return;
+      }
+
       mixer.playing = true;
-      $("btn-mix-play").textContent = "❚❚";
+      mixer.buffering = false;
+      mixer._lastResyncAt = performance.now();
+      if (playBtn) playBtn.textContent = "❚❚";
 
       const tick = () => {
-        if (!mixer.playing) return;
-        const nowSec = Math.max(0, mixer.offsetSec + (mixer.ctx.currentTime - mixer.startCtxTime));
-        if (nowSec >= mixer.durationSec) {
+        if (!mixer.playing || gen !== mixer._playGen) return;
+        const elA = mixer.elements.a;
+        const elB = mixer.elements.b;
+        const elSfx = mixer.hasTrack.sfx ? mixer.elements.sfx : null;
+
+        if (elA.ended && elB.ended) {
           stop(true);
           updateKaraokeAt(0);
           return;
         }
+
+        // Pause siblings symmetrically while either primary track buffers so stems never drift apart.
+        const aStarved = !elA.ended && elA.readyState < 3;
+        const bStarved = !elB.ended && elB.readyState < 3;
+        if (aStarved || bStarved) {
+          if (!mixer.buffering) {
+            mixer.buffering = true;
+            if (!aStarved && !elA.paused) elA.pause();
+            if (!bStarved && !elB.paused) elB.pause();
+            if (elSfx && !elSfx.paused) elSfx.pause();
+          }
+          mixer.raf = requestAnimationFrame(tick);
+          return;
+        }
+        if (mixer.buffering) {
+          mixer.buffering = false;
+          const anchor = _currentPlayheadSec();
+          if (!elA.ended && Math.abs(elA.currentTime - anchor) > 0.05) elA.currentTime = anchor;
+          if (!elB.ended && Math.abs(elB.currentTime - anchor) > 0.05) elB.currentTime = anchor;
+          if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && Math.abs(elSfx.currentTime - anchor) > 0.06) {
+            elSfx.currentTime = anchor;
+          }
+          if (!elA.ended && elA.paused) elA.play().catch(() => {});
+          if (!elB.ended && elB.paused) elB.play().catch(() => {});
+          if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && elSfx.paused) elSfx.play().catch(() => {});
+          mixer._lastResyncAt = performance.now();
+        }
+
+        const nowSec = Math.max(0, _currentPlayheadSec());
+        mixer.offsetSec = nowSec;
+
+        // Gentle drift guard across streaming HTMLAudioElements.
+        const perfNow = performance.now();
+        if (perfNow - mixer._lastResyncAt > 250) {
+          let adjusted = false;
+          if (!elA.ended && !elB.ended && Math.abs(elB.currentTime - elA.currentTime) > 0.06) {
+            elB.currentTime = elA.currentTime;
+            adjusted = true;
+          }
+          if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && Math.abs(elSfx.currentTime - nowSec) > 0.08) {
+            elSfx.currentTime = nowSec;
+            adjusted = true;
+          }
+          if (adjusted) mixer._lastResyncAt = perfNow;
+        }
+
         updateKaraokeAt(nowSec);
         updateVuMeters();
         mixer.raf = requestAnimationFrame(tick);

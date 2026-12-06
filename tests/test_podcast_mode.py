@@ -2933,6 +2933,305 @@ class PodcastRoadmapTests(unittest.TestCase):
                 self.assertTrue(haru_serving.evict_haru_server())
                 fake_srv.sleep.assert_called_once()
 
+    def test_dead_air_live_abort_and_silence_gap_qc(self) -> None:
+        sr = schema.SAMPLE_RATE_NATIVE
+        fs = schema.FRAME_SAMPLES
+        # 1) Interior 7s dead-air gap inside an otherwise voiced 20s chapter must hard-fail local QC.
+        voiced_6s = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 6) / sr)).astype(np.float32)
+        silent_7s = np.zeros(sr * 7, dtype=np.float32)
+        voiced_7s = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr * 7) / sr)).astype(np.float32)
+        gap_a = np.concatenate([voiced_6s, silent_7s, np.zeros_like(voiced_7s)])
+        gap_b = np.concatenate([np.zeros_like(voiced_6s), silent_7s, voiced_7s])
+
+        qc_gap = podcast_decision.local_chapter_qc(gap_a, gap_b, expected_lang="en")
+        self.assertTrue(qc_gap["hard_fail"])
+        self.assertIn("dead_air", qc_gap["defect_keys"])
+        self.assertGreaterEqual(qc_gap["metrics"]["max_gap_s"], 6.5)
+
+        # Clean 18s alternating dialogue with brief 0.4s pauses passes local QC cleanly.
+        brief_pause = np.zeros(int(sr * 0.4), dtype=np.float32)
+        clean_a = np.concatenate([voiced_6s, brief_pause, np.zeros_like(voiced_6s), brief_pause, voiced_6s[: sr * 4]])
+        clean_b = np.concatenate([np.zeros_like(voiced_6s), brief_pause, voiced_6s, brief_pause, np.zeros(sr * 4, dtype=np.float32)])
+        qc_clean = podcast_decision.local_chapter_qc(clean_a, clean_b, expected_lang="en")
+        self.assertFalse(qc_clean["hard_fail"])
+        self.assertLess(qc_clean["metrics"]["max_gap_s"], 1.0)
+
+        # 2) Live dead-air abort stops `_run_crosswired_websocket_scene` early when both hosts stall silent.
+        silent_frame = np.zeros(fs, dtype=np.float32)
+        voiced_frame = (0.12 * np.sin(2.0 * np.pi * 240.0 * np.arange(fs) / sr)).astype(np.float32)
+
+        class _StallingPair:
+            def __init__(self) -> None:
+                self.ticks = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def step(self, _feed_a, _feed_b, *, tick_label: str = ""):
+                self.ticks += 1
+                # Speak for 3 ticks then stall into continuous silence.
+                if self.ticks <= 3:
+                    return haru_serving.DuplexTick(voiced_frame, silent_frame, "hi", "", {}, {"is_pad": True})
+                return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
+
+        stalling_pair = _StallingPair()
+        tick0 = haru_serving.DuplexTick(voiced_frame, silent_frame, "hello", "", {}, {"is_pad": True})
+        meta_out: dict[str, object] = {}
+        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(stalling_pair, tick0)):
+            out_a, out_b = haru_serving._run_crosswired_websocket_scene(
+                haru_serving.HaruServerConfig(backend="haru_vllm"),
+                ref_a_b64="",
+                ref_b_b64="",
+                card_a={"instructions": "test", "is_first_speaker": True},
+                card_b={"instructions": "test", "is_first_speaker": False},
+                guidance_scale=1.7,
+                target_duration_s=60,
+                meta_out=meta_out,
+            )
+        self.assertTrue(meta_out["dead_air_stall"])
+        self.assertGreaterEqual(meta_out["max_gap_s"], 7.5)
+        self.assertEqual(len(out_a), len(out_b))
+        # Must abort well before the 60s target (60 * 7.5 = 450 frames).
+        self.assertLess(len(out_a) // fs, 120)
+
+    def test_parallel_batch_sequential_recovery_and_big_vram_deploy_config(self) -> None:
+        import yaml
+
+        # 1) B300 / large-VRAM deploy config expands KV cache & CFG sequence headroom.
+        base_yaml = self.root / "haru_b300_base.yaml"
+        base_yaml.write_text(
+            yaml.safe_dump({
+                "duplex_session": {"max_sessions": 2},
+                "stages": [
+                    {"stage_id": 0, "max_num_seqs": 2, "max_model_len": 32768, "kv_cache_memory_bytes": 8589934592},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        b300_path = haru_serving.build_parallel_deploy_config(
+            base_yaml,
+            self.root / "haru_b300_parallel4.yaml",
+            max_parallel_scenes=4,
+            gpu_total_gib=280.0,
+        )
+        b300_cfg = yaml.safe_load(b300_path.read_text(encoding="utf-8"))
+        self.assertEqual(b300_cfg["duplex_session"]["max_sessions"], 8)
+        self.assertEqual(b300_cfg["stages"][0]["max_num_seqs"], 16)
+        self.assertEqual(b300_cfg["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
+
+        # 2) Parallel wave defers QC-failed chapters and recovers them cleanly at 1× sequential.
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create("Parallel Recovery Test", example=True)
+        pdir = store.project_dir(proj["project_id"])
+        call_log: list[tuple[int, int, int | None, bool]] = []
+        active_now = {"n": 0}
+        recovery_concurrency: list[int] = []
+
+        def _fake_render_scene(
+            project,
+            project_dir,
+            scene_index,
+            runtime,
+            *,
+            max_auto_retries=1,
+            min_score_to_replace=None,
+            chain_prev_scene=True,
+            **_kw,
+        ):
+            active_now["n"] += 1
+            try:
+                sid = project["scenes"][scene_index]["scene_id"]
+                call_log.append((scene_index, max_auto_retries, min_score_to_replace, chain_prev_scene))
+                if min_score_to_replace is not None:
+                    recovery_concurrency.append(active_now["n"])
+                    return {
+                        "scene_id": sid,
+                        "language": "en",
+                        "duration_samples": 48000,
+                        "guidance_scale": 1.65,
+                        "director_tweak": "",
+                        "render_transcript": {"host_a": "Recovered A", "host_b": "Recovered B"},
+                        "decision": {"score": 88, "pass": True, "should_retry": False, "flags": []},
+                        "needs_retake": False,
+                        "attempts": 1,
+                    }
+                # Make chapter 1 fail QC with dead-air during the parallel wave.
+                if scene_index == 1:
+                    return {
+                        "scene_id": sid,
+                        "language": "en",
+                        "duration_samples": 48000,
+                        "guidance_scale": 1.7,
+                        "director_tweak": "",
+                        "render_transcript": {"host_a": "", "host_b": ""},
+                        "decision": {
+                            "score": 35,
+                            "pass": False,
+                            "should_retry": True,
+                            "flags": ["Long dead-air silence gap (8.0s)"],
+                            "defect_keys": ["dead_air"],
+                        },
+                        "needs_retake": True,
+                        "attempts": 1,
+                    }
+                return {
+                    "scene_id": sid,
+                    "language": "en",
+                    "duration_samples": 48000,
+                    "guidance_scale": 1.7,
+                    "director_tweak": "",
+                    "render_transcript": {"host_a": "Good A", "host_b": "Good B"},
+                    "decision": {"score": 84, "pass": True, "should_retry": False, "flags": []},
+                    "needs_retake": False,
+                    "attempts": 1,
+                }
+            finally:
+                active_now["n"] -= 1
+
+        fake_srv = mock.MagicMock()
+        with mock.patch.object(haru_serving, "shared_haru_server", return_value=fake_srv), \
+                mock.patch.object(haru_serving, "render_dual_stem_scene", side_effect=_fake_render_scene):
+            results = haru_serving.render_dual_stem_scenes_batch(
+                proj,
+                pdir,
+                [0, 1],
+                self.runtime,
+                free_gpu=lambda: None,
+                parallel_scenes=2,
+                auto_qc=True,
+            )
+
+        self.assertEqual(len(results), 2)
+        # Parallel wave calls must pass max_auto_retries=0.
+        wave_calls = [c for c in call_log if c[2] is None]
+        self.assertEqual(len(wave_calls), 2)
+        self.assertTrue(all(c[1] == 0 for c in wave_calls))
+        # Recovery ran for scene 1 alone (concurrency == 1) with min_score_to_replace == 35 and chain_prev_scene=True.
+        rec_calls = [c for c in call_log if c[2] is not None]
+        self.assertEqual(len(rec_calls), 1)
+        self.assertEqual(rec_calls[0], (1, 0, 35, True))
+        self.assertEqual(recovery_concurrency, [1])
+        self.assertEqual(results[1]["decision"]["score"], 88)
+        self.assertEqual(results[1]["decision"]["recovery"], "sequential_1x")
+        self.assertEqual(results[1]["decision"]["kept_attempt"], 2)
+
+    def test_step5_streaming_mixer_and_mix_stamp_range_headers(self) -> None:
+        # 1) mixer.js must use streaming MediaElementAudioSourceNode, never full-file decodeAudioData.
+        mixer_src = Path("h3_ui/podcast/page/mixer.js").read_text(encoding="utf-8")
+        self.assertIn("createMediaElementSource", mixer_src)
+        self.assertNotIn("decodeAudioData", mixer_src)
+
+        # 2) Mix endpoint returns a stable mix_stamp and Range requests return 206 Partial Content.
+        self.client.get("/podcast/")
+        created = self.client.post("/podcast/api/projects", json={"title": "Stream Mix Test", "example": True})
+        self.assertEqual(created.status_code, 200)
+        proj = created.json()["project"]
+        pid = proj["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        sr = schema.SAMPLE_RATE_NATIVE
+        tone_a = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        tone_b = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        for sc in proj["scenes"]:
+            pcm.write_wav(tone_a, sr, schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]))
+            pcm.write_wav(tone_b, sr, schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]))
+
+        mix_res = self.client.post(f"/podcast/api/project/mix?id={pid}", json={})
+        self.assertEqual(mix_res.status_code, 200, mix_res.text)
+        stamp = mix_res.json().get("mix_stamp") or ""
+        self.assertTrue(len(stamp) > 0)
+
+        range_res = self.client.get(
+            f"/podcast/api/project/audio/track_1_host_a?id={pid}&v={stamp}",
+            headers={"Range": "bytes=0-1023"},
+        )
+        self.assertEqual(range_res.status_code, 206)
+        self.assertEqual(len(range_res.content), 1024)
+        self.assertIn("max-age=300", range_res.headers.get("cache-control", ""))
+
+    def test_regenerated_scene_detected_as_needing_realignment(self) -> None:
+        self.client.get("/podcast/")
+        created = self.client.post("/podcast/api/projects", json={"title": "Realign Detect Test", "example": True})
+        self.assertEqual(created.status_code, 200)
+        proj = created.json()["project"]
+        pid = proj["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        sr = schema.SAMPLE_RATE_NATIVE
+        tone_a = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        tone_b = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr * 2) / sr)).astype(np.float32)
+        for sc in proj["scenes"][:2]:
+            pcm.write_wav(tone_a, sr, schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]))
+            pcm.write_wav(tone_b, sr, schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]))
+
+        # Stamp both rendered scenes as aligned with matching disk stem signatures.
+        def _mark_aligned(p):
+            for sc in p["scenes"][:2]:
+                sc["duration_samples"] = len(tone_a)
+                sc["words"] = [{"id": f"{sc['scene_id']}_a0", "speaker": "host_a", "word": "hello", "start_ms": 0, "end_ms": 400}]
+                sc["aligned_stems_sig"] = schema.scene_stems_signature(pdir, sc)
+
+        store.edit(pid, _mark_aligned)
+        payload1 = self.client.get(f"/podcast/api/project?id={pid}").json()
+        tl1 = {r["scene_id"]: r for r in payload1["timeline"]["scenes"]}
+        sid0, sid1 = proj["scenes"][0]["scene_id"], proj["scenes"][1]["scene_id"]
+        self.assertFalse(tl1[sid0]["needs_align"])
+        self.assertFalse(tl1[sid1]["needs_align"])
+
+        # Regenerate scene 1 stems on disk (longer audio -> new size/mtime signature),
+        # even WITHOUT clearing words yet: timeline must immediately flag stale_alignment & needs_align!
+        longer_a = (0.15 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 3) / sr)).astype(np.float32)
+        longer_b = (0.15 * np.sin(2.0 * np.pi * 330.0 * np.arange(sr * 3) / sr)).astype(np.float32)
+        pcm.write_wav(longer_a, sr, schema.resolve_project_file(pdir, proj["scenes"][1]["stems"]["host_a_wav"]))
+        pcm.write_wav(longer_b, sr, schema.resolve_project_file(pdir, proj["scenes"][1]["stems"]["host_b_wav"]))
+
+        payload2 = self.client.get(f"/podcast/api/project?id={pid}").json()
+        tl2 = {r["scene_id"]: r for r in payload2["timeline"]["scenes"]}
+        self.assertFalse(tl2[sid0]["needs_align"])
+        self.assertTrue(tl2[sid1]["stale_alignment"])
+        self.assertTrue(tl2[sid1]["needs_align"])
+
+        # A stale browser PATCH sending back the old words+sig must NOT resurrect stale alignment.
+        stale_patch_scenes = payload1["project"]["scenes"]
+        patched = self.client.patch(f"/podcast/api/project?id={pid}", json={"scenes": stale_patch_scenes})
+        self.assertEqual(patched.status_code, 200)
+        sc1_after_patch = next(s for s in patched.json()["project"]["scenes"] if s["scene_id"] == sid1)
+        self.assertEqual(sc1_after_patch["words"], [])
+        self.assertEqual(sc1_after_patch["aligned_stems_sig"], "")
+
+        # Align Missing (`only_missing=True`) must detect and align ONLY sid1, then clear needs_align!
+        aligned_indices: list[int] = []
+
+        def _fake_align(p, _pdir, idx, _rt, **_kw):
+            aligned_indices.append(idx)
+            sid = p["scenes"][idx]["scene_id"]
+            return [{"id": f"{sid}_a0", "speaker": "host_a", "word": "fresh", "start_ms": 0, "end_ms": 500}]
+
+        with mock.patch.object(post, "align_scene_stems", side_effect=_fake_align):
+            align_res = self.client.post(f"/podcast/api/project/align?id={pid}", json={"only_missing": True})
+            self.assertEqual(align_res.status_code, 200, align_res.text)
+            run_id = align_res.json()["run"]["id"]
+            for _ in range(50):
+                st_res = self.client.get(f"/podcast/api/runs/{run_id}").json()["run"]
+                if not st_res["active"]:
+                    break
+                import time
+                time.sleep(0.05)
+
+        self.assertEqual(aligned_indices, [1])
+        payload3 = self.client.get(f"/podcast/api/project?id={pid}").json()
+        tl3 = {r["scene_id"]: r for r in payload3["timeline"]["scenes"]}
+        self.assertFalse(tl3[sid1]["needs_align"])
+        self.assertFalse(tl3[sid1]["stale_alignment"])
+        sc1_final = next(s for s in payload3["project"]["scenes"] if s["scene_id"] == sid1)
+        self.assertEqual(sc1_final["words"][0]["word"], "fresh")
+        self.assertEqual(sc1_final["aligned_stems_sig"], tl3[sid1]["stems_sig"])
+
 
 if __name__ == "__main__":
     unittest.main()

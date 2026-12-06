@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterator
 
@@ -268,6 +270,46 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
 
         return runs.start(run, _work)
 
+    def _mix_export_stamp(pdir: Path) -> str:
+        export_dir = pdir / "export"
+        parts: list[str] = []
+        for fname in ("track_1_host_a.wav", "track_2_host_b.wav", "track_3_sfx.wav", "podcast_master_stereo.wav"):
+            p = export_dir / fname
+            try:
+                st_info = p.stat()
+            except OSError:
+                continue
+            parts.append(f"{st_info.st_size}:{st_info.st_mtime_ns}")
+        return "|".join(parts)
+
+    def _prewarm_mix_mp3s_async(pdir: Path) -> None:
+        """Pre-encode Step 5 CBR MP3 stems in the background so the first Play click streams immediately."""
+        export_dir = pdir / "export"
+        cache_dir = pdir / post.MP3_CACHE_DIR
+        targets = [
+            (export_dir / "track_1_host_a.wav", post.MP3_MONO_BITRATE),
+            (export_dir / "track_2_host_b.wav", post.MP3_MONO_BITRATE),
+            (export_dir / "track_3_sfx.wav", post.MP3_MONO_BITRATE),
+            (export_dir / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE),
+        ]
+        existing = [(p, br) for p, br in targets if p.is_file()]
+        if not existing:
+            return
+
+        def _warm() -> None:
+            with ThreadPoolExecutor(max_workers=min(3, len(existing)), thread_name_prefix="podcast-mp3") as pool:
+                futs = [
+                    pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
+                    for src, br in existing
+                ]
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_warm, name="podcast-mp3-warm", daemon=True).start()
+
     def project_payload(owner: str, project_id: str) -> dict[str, Any]:
         st = store()
         proj = st.load(project_id)
@@ -287,6 +329,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "live_take_id": live_manager.take_id_for(owner, project_id),
             "timeline": tl,
             "exports": exports,
+            "mix_stamp": _mix_export_stamp(pdir),
             "vram": haru_serving.vram_lifecycle_status(proj),
             "script_language": podcast_speakers.resolve_project_language(proj),
             "language_warnings": podcast_speakers.check_language_mismatches(proj, rt),
@@ -399,7 +442,35 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             if isinstance(body.get("sfx_bus"), dict):
                 proj["sfx_bus"] = {**proj.get("sfx_bus", {}), **body["sfx_bus"]}
             if isinstance(body.get("scenes"), list):
-                proj["scenes"] = body["scenes"]
+                pdir = st.project_dir(id)
+                prev_by_id = {
+                    str(s.get("scene_id") or ""): s
+                    for s in (proj.get("scenes") or [])
+                    if isinstance(s, dict)
+                }
+                sanitized_scenes: list[dict[str, Any]] = []
+                for raw_sc in body["scenes"]:
+                    if not isinstance(raw_sc, dict):
+                        continue
+                    inc = dict(raw_sc)
+                    sid = str(inc.get("scene_id") or "")
+                    prev = prev_by_id.get(sid)
+                    if prev is not None and (inc.get("words") or []):
+                        disk_sig = podcast_schema.scene_stems_signature(pdir, prev)
+                        inc_sig = str(inc.get("aligned_stems_sig") or "").strip()
+                        # Never let a stale browser auto-save resurrect old word timestamps
+                        # after a chapter's stems were regenerated or restored on the server.
+                        if (
+                            (inc_sig and disk_sig and inc_sig != disk_sig)
+                            or (
+                                not (prev.get("words") or [])
+                                and int(prev.get("duration_samples") or 0) != int(inc.get("duration_samples") or 0)
+                            )
+                        ):
+                            inc["words"] = []
+                            inc["aligned_stems_sig"] = ""
+                    sanitized_scenes.append(inc)
+                proj["scenes"] = sanitized_scenes
 
         st.edit(id, mutate)
         return {**project_payload(owner, id), "projects": st.list_projects()}
@@ -582,6 +653,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         cache_dir: Path | None = None,
         bitrate: str | None = None,
         download_stem: str | None = None,
+        cache: str = "private, no-cache",
     ):
         audio_fmt = str(fmt or "mp3").strip().lower()
         if audio_fmt not in {"mp3", "wav"}:
@@ -595,7 +667,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         is_mp3 = served.suffix.lower() == ".mp3"
         media_type = "audio/mpeg" if is_mp3 else ("audio/wav" if served.suffix.lower() == ".wav" else None)
         filename = f"{download_stem}{'.mp3' if is_mp3 else served.suffix.lower()}" if download_stem else None
-        return file_response(served, cache="no-store", media_type=media_type, filename=filename)
+        return file_response(served, cache=cache, media_type=media_type, filename=filename)
 
     @app.get(f"{API}/speakers/audio", include_in_schema=False)
     @guarded
@@ -827,7 +899,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         eff_par = (
             1
             if len(indices) <= 1 or proj["serving"].get("backend") != "haru_vllm"
-            else max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override or int(proj["serving"].get("parallel_scenes") or 2), len(indices)))
+            else max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override or int(proj["serving"].get("parallel_scenes") or podcast_schema.DEFAULT_PARALLEL_SCENES), len(indices)))
         )
         mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"
 
@@ -850,6 +922,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         target["needs_retake"] = bool(res.get("needs_retake", False))
                         # Clear stale word alignment from previous takes so Step 4 Align Missing re-aligns this chapter.
                         target["words"] = []
+                        target["aligned_stems_sig"] = ""
                         if isinstance(res.get("decision"), dict):
                             target["decision"] = res["decision"]
                         if isinstance(res.get("take_history"), list):
@@ -1024,11 +1097,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             indices = [
                 idx
                 for idx in indices
-                if tl_by_id.get(proj["scenes"][idx]["scene_id"], {}).get("rendered_stems")
-                and not (proj["scenes"][idx].get("words") or [])
+                if tl_by_id.get(proj["scenes"][idx]["scene_id"], {}).get("needs_align")
             ]
             if not indices:
-                raise H3Error("All rendered chapters already have aligned words.")
+                raise H3Error("All rendered chapters already have up-to-date aligned words.")
 
         def _do(active_run: PageRun):
             cur = st.load(id)
@@ -1060,10 +1132,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 )
                 total_words += len(words)
 
-                def apply_words(latest: dict[str, Any], target_sid=sid, aligned_words=words) -> None:
+                aligned_sig = podcast_schema.scene_stems_signature(pdir, cur["scenes"][idx])
+
+                def apply_words(
+                    latest: dict[str, Any],
+                    target_sid=sid,
+                    aligned_words=words,
+                    sig=aligned_sig,
+                ) -> None:
                     target = next((s for s in latest["scenes"] if s["scene_id"] == target_sid), None)
                     if target is not None:
                         target["words"] = aligned_words
+                        target["aligned_stems_sig"] = sig
 
                 st.edit(id, apply_words)
                 active_run.revision += 1
@@ -1266,6 +1346,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         proj = st.edit(id, apply_mix_settings)
         pdir = st.project_dir(id)
         result = post.build_episode_stems_and_master(proj, pdir)
+        _prewarm_mix_mp3s_async(pdir)
         durations = {sc["scene_id"]: sc["duration_samples"] for sc in proj["scenes"]}
 
         def sync_durations(latest: dict[str, Any]) -> None:
@@ -1306,12 +1387,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             }
             if kind in export_map:
                 src_path, br, dl_stem = export_map[kind]
+                has_version = bool(str(request.query_params.get("v") or "").strip())
                 return _serve_audio(
                     src_path,
                     fmt=format,
                     cache_dir=mp3_cache,
                     bitrate=br,
                     download_stem=dl_stem if download else None,
+                    cache="private, max-age=300" if (has_version and not download) else "private, no-cache",
                 )
             if scene_id:
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)

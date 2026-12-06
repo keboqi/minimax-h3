@@ -488,6 +488,7 @@
     if (data.project) state.project = data.project;
     if (data.timeline) state.timeline = data.timeline;
     if (data.exports) state.exports = data.exports;
+    if ("mix_stamp" in data) state.mixStamp = data.mix_stamp || "";
     if (data.vram) state.vram = data.vram;
     if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
     if ("language_warnings" in data) state.languageWarnings = data.language_warnings || [];
@@ -584,12 +585,15 @@
     const scenes = state.project?.scenes || [];
     const tl = state.timeline || { scenes: [], total_seconds: 0, words: [], sfx_cues: [] };
     const rendered = tl.scenes.filter((s) => s.rendered_stems).length;
+    const needsAlignCount = tl.scenes.filter((s) => s.needs_align).length;
     const bound = (state.project?.speakers?.host_a?.preset_id ? 1 : 0) + (state.project?.speakers?.host_b?.preset_id ? 1 : 0);
 
     $("step-sub-script").textContent = `${scenes.length} ch · ${fmtTime(tl.total_ms || 0)}`;
     $("step-sub-speakers").textContent = `${bound}/2 bound`;
     $("step-sub-render").textContent = `${rendered}/${scenes.length} stems`;
-    $("step-sub-align").textContent = `${tl.words.length}w · ${tl.sfx_cues.length} SFX`;
+    $("step-sub-align").textContent = needsAlignCount > 0
+      ? `${needsAlignCount} need align · ${tl.sfx_cues.length} SFX`
+      : `${tl.words.length}w · ${tl.sfx_cues.length} SFX`;
     $("step-sub-mix").textContent = `${Math.round((state.project?.export_sample_rate || 32000) / 1000)} kHz`;
 
     const spkA = state.project?.speakers?.host_a;
@@ -607,7 +611,7 @@
       script: scenes.length > 0,
       speakers: bound === 2,
       render: scenes.length > 0 && rendered === scenes.length,
-      align: (tl.words || []).length > 0,
+      align: rendered > 0 && needsAlignCount === 0 && (tl.words || []).length > 0,
       mix: Boolean(state.exports?.podcast_master_stereo),
     };
     const isLiveMode = state.step === "live";
@@ -1407,7 +1411,11 @@
     const scenes = state.project.scenes || [];
     const tl = state.timeline || { scenes: [], words: [], sfx_cues: [] };
     const renderedCount = tl.scenes.filter((s) => s.rendered_stems).length;
-    const missingAlignCount = scenes.filter((sc, idx) => tl.scenes[idx]?.rendered_stems && !(sc.words || []).length).length;
+    const missingAlignRows = tl.scenes.filter((s, idx) => {
+      if (typeof s.needs_align === "boolean") return s.needs_align;
+      return Boolean(s.rendered_stems && !(scenes[idx]?.words || []).length);
+    });
+    const missingAlignCount = missingAlignRows.length;
     const totalSfxCount = (tl.sfx_cues || []).length;
     const missingSfxCount = (tl.sfx_cues || []).filter((c) => !c.rendered).length;
 
@@ -1415,12 +1423,30 @@
     if (alignPrereq) {
       alignPrereq.hidden = renderedCount > 0;
     }
+    const staleBanner = $("align-stale-banner");
+    if (staleBanner) {
+      const showStale = renderedCount > 0 && missingAlignCount > 0;
+      staleBanner.hidden = !showStale;
+      if (showStale) {
+        const ids = missingAlignRows.map((s) => s.scene_id).join(", ");
+        const staleTxt = $("align-stale-text");
+        if (staleTxt) {
+          staleTxt.textContent = `${missingAlignCount} chapter${missingAlignCount === 1 ? "" : "s"} need${missingAlignCount === 1 ? "s" : ""} word alignment (new or regenerated stems): ${ids}`;
+        }
+        const staleBtn = $("btn-align-stale-now");
+        if (staleBtn) {
+          staleBtn.disabled = !gpuAvail || jobBusy;
+          staleBtn.textContent = `Align Missing (${missingAlignCount})`;
+        }
+      }
+    }
 
     const alignMissBtn = $("btn-align-missing");
     if (alignMissBtn) {
       alignMissBtn.textContent = `Align Missing (${missingAlignCount})`;
+      alignMissBtn.classList.toggle("btn-primary", missingAlignCount > 0);
       alignMissBtn.disabled = !gpuAvail || missingAlignCount === 0 || jobBusy;
-      alignMissBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (missingAlignCount === 0 ? "All rendered chapters already have aligned words." : "Align only rendered chapters that have no word timestamps yet"));
+      alignMissBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (missingAlignCount === 0 ? "All rendered chapters already have up-to-date aligned words." : "Align only rendered chapters whose stems are unaligned or were regenerated"));
     }
     const alignAllBtn = $("btn-align-all");
     if (alignAllBtn) {
@@ -1460,16 +1486,31 @@
     const activeSceneIds = new Set(state.activeRun?.progress?.active_scenes || []);
     $("align-scene-tabs").replaceChildren(...scenes.map((sc, idx) => {
       const isActiveJob = jobBusy && activeSceneIds.has(sc.scene_id);
+      const tlRow = tl.scenes[idx] || {};
+      const needsAlign = typeof tlRow.needs_align === "boolean"
+        ? tlRow.needs_align
+        : Boolean(tlRow.rendered_stems && !(sc.words || []).length);
+      const alignTag = needsAlign ? " · ⚠ align" : "";
       return h("button", {
         type: "button",
         class: "btn btn-xs",
         "aria-pressed": String(idx === state.sceneIdx),
-        text: `${sc.scene_id} (${(sc.sfx_cues || []).length} SFX)${isActiveJob ? " · …" : ""}`,
+        title: needsAlign ? `${sc.scene_id} stems were rendered or regenerated and need alignment` : "",
+        text: `${sc.scene_id}${alignTag} (${(sc.sfx_cues || []).length} SFX)${isActiveJob ? " · …" : ""}`,
         onclick: () => { state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
       });
     }));
 
     const sc = activeScene();
+    const activeRow = tl.scenes[state.sceneIdx] || {};
+    const alignOneBtn = $("btn-align-one");
+    if (alignOneBtn) {
+      const needsOne = Boolean(activeRow.needs_align);
+      alignOneBtn.textContent = needsOne ? `Align ${sc?.scene_id || "Chapter"}` : `Re-align ${sc?.scene_id || "Chapter"}`;
+      alignOneBtn.classList.toggle("btn-primary", needsOne);
+      alignOneBtn.disabled = !sc || !gpuAvail || !activeRow.rendered_stems || jobBusy;
+      alignOneBtn.title = !gpuAvail ? NO_GPU_TIP : (jobBusy ? JOB_BUSY_TIP : (!activeRow.rendered_stems ? "Render this chapter in Step 3 first." : `Run isolated stem alignment for ${sc?.scene_id || "this chapter"}`));
+    }
     const scopeSel = $("sfx-propose-scope");
     if (scopeSel) scopeSel.value = state.sfxScope || "all";
     const tokChip = $("sfx-token-estimate");
@@ -1529,27 +1570,37 @@
     $("align-count-b").textContent = `${wordsB.length} words`;
 
     const cueByWord = new Map((sc.sfx_cues || []).map((c) => [c.anchor_word_id, c.cue_id]));
+    const row = tl.scenes[state.sceneIdx] || {};
     const renderLane = (el, list) => {
       if (!list.length) {
-        el.replaceChildren(h("span", { class: "small muted", text: "No aligned words yet. Run Isolated Stem Alignment after Step 3." }));
+        el.replaceChildren(h("span", {
+          class: "small muted",
+          text: row.rendered_stems
+            ? "Stems were regenerated or not aligned yet — click Align Missing or Align Chapter above."
+            : "No aligned words yet. Run Isolated Stem Alignment after Step 3.",
+        }));
         return;
       }
-      el.replaceChildren(...list.map((w) => {
-        const tag = cueByWord.get(w.id);
-        return h("button", {
-          type: "button",
-          class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""}`,
-          onclick: () => { state.selectedWordId = w.id; renderStep4Align(); },
-        },
-          h("span", { text: `${w.word}${w.overlap ? " [OVL]" : ""}${tag ? ` [${tag}]` : ""}` }),
-          h("span", { class: "w-ms mono", text: `${w.id} · ${w.start_ms}–${w.end_ms}ms` }),
-        );
-      }));
+      el.replaceChildren(
+        ...(row.stale_alignment
+          ? [h("span", { class: "chip chip-warn", text: "Stale words from earlier take — re-align this chapter" })]
+          : []),
+        ...list.map((w) => {
+          const tag = cueByWord.get(w.id);
+          return h("button", {
+            type: "button",
+            class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""}`,
+            onclick: () => { state.selectedWordId = w.id; renderStep4Align(); },
+          },
+            h("span", { text: `${w.word}${w.overlap ? " [OVL]" : ""}${tag ? ` [${tag}]` : ""}` }),
+            h("span", { class: "w-ms mono", text: `${w.id} · ${w.start_ms}–${w.end_ms}ms` }),
+          );
+        }),
+      );
     };
     renderLane($("words-lane-a"), wordsA);
     renderLane($("words-lane-b"), wordsB);
 
-    const row = tl.scenes[state.sceneIdx] || {};
     if (row.rendered_sfx) {
       $("audio-scene-sfx").src = `/podcast/api/project/audio/scene_sfx?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&t=${Date.now()}`;
     } else {
@@ -2331,7 +2382,7 @@
   $("btn-render-pending")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
     await flushDirty();
-    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
+    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 1);
     const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
     const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, only_pending: true, auto_qc: autoQc });
     state.activeRun = res.run;
@@ -2342,7 +2393,7 @@
   $("btn-render-all").addEventListener("click", guard(async () => {
     if (!state.project) return;
     await flushDirty();
-    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 2);
+    const par = Number($("render-parallel-select")?.value || state.project.serving?.parallel_scenes || 1);
     const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
     const res = await api.post(projectUrl("/project/render"), { parallel_scenes: par, auto_qc: autoQc });
     state.activeRun = res.run;
@@ -2389,12 +2440,26 @@
     renderStep4Align();
   });
 
-  $("btn-align-missing")?.addEventListener("click", guard(async () => {
+  const runAlignMissing = guard(async () => {
     if (!state.project) return;
     const res = await api.post(projectUrl("/project/align"), { engine: $("asr-engine").value, only_missing: true });
     state.activeRun = res.run;
     startPollingRun(res.run.id);
-    toast("Aligning unaligned rendered chapters…");
+    toast("Aligning unaligned or regenerated chapters…");
+  });
+  $("btn-align-missing")?.addEventListener("click", runAlignMissing);
+  $("btn-align-stale-now")?.addEventListener("click", runAlignMissing);
+
+  $("btn-align-one")?.addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    const res = await api.post(projectUrl("/project/align"), {
+      engine: $("asr-engine").value,
+      scene_id: sc.scene_id,
+    });
+    state.activeRun = res.run;
+    startPollingRun(res.run.id);
+    toast(`Aligning isolated stems for ${sc.scene_id}…`);
   }));
 
   $("btn-align-all").addEventListener("click", guard(async () => {

@@ -57,11 +57,9 @@ from .schema import (
 from .speakers import (
     chain_reference_samples,
     check_language_mismatches,
-    compile_render_card,
     compile_scene_cards,
     load_mono_24k,
     resolve_preset_audio,
-    resolve_scene_language,
     rms,
 )
 
@@ -69,6 +67,14 @@ HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
 HARU_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", "1800") or "1800")
 HARU_COMPLETE_MARKER = ".h3-complete"
+
+# Live dead-air stall guards inside the 7.5 Hz duplex tick loop (1 frame = 133.3 ms).
+DEAD_AIR_STARTUP_ABORT_FRAMES = 45  # ~6.0 s of zero speech from either host from tick 0
+DEAD_AIR_MID_ABORT_FRAMES = 60  # ~8.0 s of unbroken mutual silence mid-chapter
+
+# Serializes the heavy 20s reference-audio prefill (`session.update` + frame 0) across
+# concurrent parallel workers so Stage-0 is not slammed by 4-8 simultaneous prefills.
+_HARU_PREFILL_LOCK = threading.Lock()
 
 HARU_CHECKPOINTS: dict[str, tuple[str, str, float]] = {
     "nvfp4": ("higurashi-ai/Haru-122B-A10B-Preview-NVFP4", "haru_122b_nvfp4", 76.5),
@@ -258,12 +264,14 @@ def build_parallel_deploy_config(
     target_yaml: Path,
     *,
     max_parallel_scenes: int = MAX_PARALLEL_SCENES,
+    gpu_total_gib: float | None = None,
 ) -> Path:
     """Tune a bundled `haru_vllm` deploy YAML so up to `max_parallel_scenes` chapters (2× sessions) run in one GPU batch.
 
-    Preserves the stock `max_model_len` (32,768 tokens ≈ 60 min/session) on vLLM's shared paged KV pool
-    (`kv_cache_memory_bytes: 8 GiB` holds ~65k tokens across active sessions: 2 long live sessions OR
-    8 shorter parallel podcast chapter sessions with zero extra VRAM).
+    Preserves stock `max_model_len` (32,768 tokens) and `kv_cache_memory_bytes` (8 GiB) on 96 GB GPUs.
+    On high-VRAM GPUs (`gpu_total_gib >= 140`, e.g. H200 / B200 / B300), expands `kv_cache_memory_bytes`
+    (24–32 GiB) and `max_num_seqs` (2× CFG headroom per session) so parallel duplex batches do not suffer
+    KV/DeltaNet preemption or silent PAD stalls.
     """
     par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
     if par <= 1:
@@ -280,16 +288,38 @@ def build_parallel_deploy_config(
     env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
     custom_max_len = int(env_max_len) if env_max_len.isdigit() and int(env_max_len) >= 4096 else None
 
+    env_kv_gib = os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip()
+    custom_kv_bytes: int | None = None
+    if env_kv_gib:
+        try:
+            gib_val = float(env_kv_gib)
+            if gib_val >= 4.0:
+                custom_kv_bytes = int(round(gib_val * (1024 ** 3)))
+        except ValueError:
+            custom_kv_bytes = None
+    elif gpu_total_gib is not None and gpu_total_gib >= 220.0:
+        custom_kv_bytes = 32 * (1024 ** 3)
+    elif gpu_total_gib is not None and gpu_total_gib >= 140.0:
+        custom_kv_bytes = 24 * (1024 ** 3)
+
+    # On large-VRAM GPUs (B200/B300), reserve 2× CFG slots per duplex session so Stage-0 schedules
+    # conditional + unconditional passes in lockstep without splitting or preempting active streams.
+    target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 140.0) else target_sessions
+
     stages = data.get("stages")
     if isinstance(stages, list):
         for stage in stages:
             if not isinstance(stage, dict):
                 continue
             orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
-            if target_sessions > orig_seqs:
-                stage["max_num_seqs"] = target_sessions
+            if target_num_seqs > orig_seqs:
+                stage["max_num_seqs"] = target_num_seqs
             if custom_max_len is not None:
                 stage["max_model_len"] = custom_max_len
+            if custom_kv_bytes is not None and "kv_cache_memory_bytes" in stage:
+                orig_kv = int(stage.get("kv_cache_memory_bytes") or 0)
+                if custom_kv_bytes > orig_kv:
+                    stage["kv_cache_memory_bytes"] = custom_kv_bytes
 
     target_yaml = Path(target_yaml)
     target_yaml.parent.mkdir(parents=True, exist_ok=True)
@@ -325,8 +355,11 @@ def _resolve_deploy_config_path(venv: Path, model_path: str, *, logs_dir: Path |
     except ValueError:
         max_par = MAX_PARALLEL_SCENES
     if max_par > 1 and logs_dir is not None:
-        tuned = logs_dir / f"{path.stem}_parallel{max_par}.yaml"
-        return build_parallel_deploy_config(path, tuned, max_parallel_scenes=max_par)
+        mem = gpu_runtime.gpu_memory()
+        gpu_total_gib = round(mem[1] / 1024.0, 1) if mem else None
+        tier = f"_vram{int(gpu_total_gib)}g" if (gpu_total_gib is not None and gpu_total_gib >= 140.0) else ""
+        tuned = logs_dir / f"{path.stem}_parallel{max_par}{tier}.yaml"
+        return build_parallel_deploy_config(path, tuned, max_parallel_scenes=max_par, gpu_total_gib=gpu_total_gib)
     return path
 
 
@@ -1190,45 +1223,53 @@ class HaruDuplexPair:
         seed_b: int | None = None,
         timeout: float = 120.0,
         label_prefix: str = "host",
+        serialize_prefill: bool = True,
     ) -> tuple["HaruDuplexPair", DuplexTick]:
-        ws_a = _open_duplex_ws(config, timeout=timeout)
-        try:
-            ws_b = _open_duplex_ws(config, timeout=timeout)
-        except Exception:
-            ws_a.close()
-            raise
+        def _open_and_prefill() -> tuple["HaruDuplexPair", DuplexTick]:
+            ws_a = _open_duplex_ws(config, timeout=timeout)
+            try:
+                ws_b = _open_duplex_ws(config, timeout=timeout)
+            except Exception:
+                ws_a.close()
+                raise
 
-        pair = cls(ws_a, ws_b, label_prefix=label_prefix)
-        try:
-            ws_a.send(json.dumps(_vllm_session_update_payload(
-                card_a,
-                ref_a_b64,
-                guidance_scale=guidance_scale,
-                speak_first=speak_first_a,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                seed=seed_a,
-            )))
-            ws_b.send(json.dumps(_vllm_session_update_payload(
-                card_b,
-                ref_b_b64,
-                guidance_scale=guidance_scale,
-                speak_first=not speak_first_a,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                seed=seed_b,
-            )))
-            _ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
-            _ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
+            pair = cls(ws_a, ws_b, label_prefix=label_prefix)
+            try:
+                ws_a.send(json.dumps(_vllm_session_update_payload(
+                    card_a,
+                    ref_a_b64,
+                    guidance_scale=guidance_scale,
+                    speak_first=speak_first_a,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    seed=seed_a,
+                )))
+                ws_b.send(json.dumps(_vllm_session_update_payload(
+                    card_b,
+                    ref_b_b64,
+                    guidance_scale=guidance_scale,
+                    speak_first=not speak_first_a,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    seed=seed_b,
+                )))
+                _ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
+                _ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
 
-            silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
-            tick0 = pair.step(silence, silence, tick_label="frame 0")
-            return pair, tick0
-        except Exception:
-            pair.close()
-            raise
+                silence = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+                tick0 = pair.step(silence, silence, tick_label="frame 0")
+                return pair, tick0
+            except Exception:
+                pair.close()
+                raise
+
+        if serialize_prefill:
+            with _HARU_PREFILL_LOCK:
+                check_cancelled()
+                return _open_and_prefill()
+        return _open_and_prefill()
 
     def step(self, feed_a: np.ndarray, feed_b: np.ndarray, *, tick_label: str = "tick") -> DuplexTick:
         if self._ws_a is None or self._ws_b is None:
@@ -1336,7 +1377,10 @@ def _run_crosswired_websocket_scene(
         b_transcript: list[str] = [tick0.text_b] if tick0.text_b else []
         a_spoke_frames = 1 if (tick0.text_a.strip() or rms(last_a) >= PAD_RMS_THRESHOLD) else 0
         b_spoke_frames = 1 if (tick0.text_b.strip() or rms(last_b) >= PAD_RMS_THRESHOLD) else 0
-        mutual_pad_run = 0
+        mutual_pad_run = 0 if (a_spoke_frames or b_spoke_frames) else 1
+        max_mutual_pad_run = mutual_pad_run
+        total_mutual_pad_frames = mutual_pad_run
+        dead_air_stall = False
 
         stopped_naturally = False
         for tick in range(1, eff_max_frames):
@@ -1359,7 +1403,13 @@ def _run_crosswired_websocket_scene(
             if speaking_b:
                 b_spoke_frames += 1
 
-            mutual_pad_run = 0 if (speaking_a or speaking_b) else (mutual_pad_run + 1)
+            if speaking_a or speaking_b:
+                mutual_pad_run = 0
+            else:
+                mutual_pad_run += 1
+                total_mutual_pad_frames += 1
+                if mutual_pad_run > max_mutual_pad_run:
+                    max_mutual_pad_run = mutual_pad_run
 
             if tick % 15 == 0:
                 elapsed_audio_s = (tick + 1) * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
@@ -1372,6 +1422,18 @@ def _run_crosswired_websocket_scene(
 
             if step.msg_a.get("done") and step.msg_b.get("done"):
                 stopped_naturally = True
+                break
+            # Abort early if both hosts stall into unbroken dead air instead of streaming silent frames to max cap.
+            startup_stalled = (a_spoke_frames == 0 and b_spoke_frames == 0 and mutual_pad_run >= DEAD_AIR_STARTUP_ABORT_FRAMES)
+            mid_stalled = mutual_pad_run >= DEAD_AIR_MID_ABORT_FRAMES
+            if startup_stalled or mid_stalled:
+                dead_air_stall = True
+                gap_s = mutual_pad_run * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+                print(
+                    f"[podcast:haru] Aborting stalled chapter at tick {tick} after {gap_s:.1f}s continuous dead air "
+                    f"(A:{a_spoke_frames}f B:{b_spoke_frames}f)",
+                    flush=True,
+                )
                 break
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
             if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
@@ -1388,7 +1450,10 @@ def _run_crosswired_websocket_scene(
             transcript_out["host_a"] = full_a[:4000]
             transcript_out["host_b"] = full_b[:4000]
         if meta_out is not None:
-            meta_out["hit_hard_cap"] = (not stopped_naturally) and (mutual_pad_run == 0)
+            meta_out["hit_hard_cap"] = (not stopped_naturally) and (not dead_air_stall) and (mutual_pad_run == 0)
+            meta_out["dead_air_stall"] = dead_air_stall
+            meta_out["max_gap_s"] = round(max_mutual_pad_run * FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE), 2)
+            meta_out["dead_air_ratio"] = round(total_mutual_pad_frames / float(max(1, len(frames_a))), 3)
             meta_out["a_spoke_frames"] = a_spoke_frames
             meta_out["b_spoke_frames"] = b_spoke_frames
         print(
@@ -1415,6 +1480,7 @@ def render_dual_stem_scene(
     ensure_server_ready: bool = True,
     auto_qc: bool = True,
     max_auto_retries: int = 1,
+    min_score_to_replace: int | None = None,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
@@ -1514,6 +1580,7 @@ def render_dual_stem_scene(
             stem_b=stem_b,
             transcript=captured_tx,
             hit_hard_cap=bool(run_meta.get("hit_hard_cap")),
+            dead_air_stall=bool(run_meta.get("dead_air_stall")),
             preset_a_path=preset_a_path,
             preset_b_path=preset_b_path,
         )
@@ -1541,6 +1608,7 @@ def render_dual_stem_scene(
                 stem_b=cand_b,
                 transcript=cand_tx,
                 hit_hard_cap=bool(cand_meta.get("hit_hard_cap")),
+                dead_air_stall=bool(cand_meta.get("dead_air_stall")),
                 preset_a_path=preset_a_path,
                 preset_b_path=preset_b_path,
             )
@@ -1556,6 +1624,20 @@ def render_dual_stem_scene(
         elif decision_verdict is not None:
             decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1}
 
+    # If a caller supplied `min_score_to_replace` (e.g. post-wave sequential recovery),
+    # avoid overwriting an existing better-scoring take on disk.
+    if (
+        min_score_to_replace is not None
+        and decision_verdict is not None
+        and int(decision_verdict.get("score") or 0) < int(min_score_to_replace)
+    ):
+        return {
+            "scene_id": sid,
+            "replaced": False,
+            "score": int(decision_verdict.get("score") or 0),
+            "decision": decision_verdict,
+        }
+
     # Archive any previously rendered take for A/B rollback before overwriting active stems.
     archive_current_scene_take(project_dir, scene)
 
@@ -1569,6 +1651,9 @@ def render_dual_stem_scene(
     scene["guidance_scale"] = round(best_guidance, 2)
     scene["director_tweak"] = eff_tweak
     scene["render_transcript"] = captured_tx
+    # Invalidate stale alignment from any prior take of this chapter.
+    scene["words"] = []
+    scene["aligned_stems_sig"] = ""
     if decision_verdict is not None:
         scene["decision"] = decision_verdict
     needs_retake = bool(decision_verdict is not None and not decision_verdict.get("pass", True))
@@ -1728,6 +1813,8 @@ def render_dual_stem_scenes_batch(
                 active_fracs[sid] = min(0.96, elapsed_s / max(1.0, target_s))
                 _push_progress(done_count, dict(active_fracs), stage=f"Rendering {eff_parallel}× parallel")
 
+        # Defer auto-retries out of the concurrent wave (`max_auto_retries=0`) so any
+        # chapter that fails QC is re-rendered cleanly at 1× sequential with zero batch contention.
         res = render_dual_stem_scene(
             project,
             project_dir,
@@ -1742,6 +1829,7 @@ def render_dual_stem_scenes_batch(
             chain_prev_scene=can_chain_prev,
             ensure_server_ready=False,
             auto_qc=auto_qc,
+            max_auto_retries=0,
             on_frame_progress=_par_frame_prog,
             report=_scene_report,
         )
@@ -1773,5 +1861,91 @@ def render_dual_stem_scenes_batch(
             for pending_fut in futures:
                 pending_fut.cancel()
             raise
+
+    # Clean isolated 1× sequential recovery pass for any chapter flagged during the parallel wave.
+    if auto_qc:
+        from . import decision as podcast_decision
+
+        flagged_indices = [
+            idx
+            for idx in scene_indices
+            if idx in results_by_idx
+            and isinstance(results_by_idx[idx].get("decision"), dict)
+            and bool(results_by_idx[idx]["decision"].get("should_retry"))
+        ]
+        for rec_num, idx in enumerate(flagged_indices, start=1):
+            check_cancelled()
+            prev_res = results_by_idx[idx]
+            prev_verdict = prev_res["decision"]
+            prev_score = int(prev_verdict.get("score") or 0)
+            sid = project["scenes"][idx]["scene_id"]
+            base_g = float(prev_res.get("guidance_scale") or guidance_scale or DEFAULT_GUIDANCE_SCALE)
+            base_tw = str(prev_res.get("director_tweak") or director_tweak or "")
+            lang_code = str(prev_res.get("language") or "en")
+            retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
+                prev_verdict,
+                base_guidance=base_g,
+                base_tweak=base_tw,
+                lang=lang_code,
+            )
+            flags_summary = "; ".join(prev_verdict.get("flags") or []) or f"score {prev_score}/100"
+            print(
+                f"[podcast:haru] Sequential 1× recovery for {sid} ({rec_num}/{len(flagged_indices)}): "
+                f"{flags_summary} (cfg {retry_guidance:.2f})",
+                flush=True,
+            )
+            report(f"Recovering {sid} cleanly at 1× ({rec_num}/{len(flagged_indices)}: {flags_summary})…")
+            _push_progress(max(0, total - 1), {sid: 0.05}, stage=f"1× Recovery · {sid}")
+
+            def _rec_prog(elapsed_s: float, target_s: float, _sid=sid) -> None:
+                _push_progress(max(0, total - 1), {_sid: min(0.96, elapsed_s / max(1.0, target_s))}, stage=f"1× Recovery · {_sid}")
+
+            rec_res = render_dual_stem_scene(
+                project,
+                project_dir,
+                idx,
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                guidance_scale=retry_guidance,
+                director_tweak=retry_tweak,
+                target_duration_s=target_duration_s,
+                language_override=language_override,
+                chain_prev_scene=True,
+                ensure_server_ready=False,
+                auto_qc=True,
+                max_auto_retries=0,
+                min_score_to_replace=prev_score,
+                on_frame_progress=_rec_prog,
+                report=report,
+            )
+            if rec_res.get("replaced", True) is False:
+                updated_verdict = {
+                    **prev_verdict,
+                    "attempts": 2,
+                    "kept_attempt": 1,
+                    "retry_score": int(rec_res.get("score") or 0),
+                    "recovery": "sequential_1x",
+                }
+                prev_res["decision"] = updated_verdict
+                prev_res["attempts"] = 2
+                project["scenes"][idx]["decision"] = updated_verdict
+            else:
+                rec_verdict = rec_res.get("decision") if isinstance(rec_res.get("decision"), dict) else {}
+                updated_verdict = {
+                    **rec_verdict,
+                    "attempts": 2,
+                    "kept_attempt": 2,
+                    "previous_score": prev_score,
+                    "recovery": "sequential_1x",
+                }
+                rec_res["decision"] = updated_verdict
+                rec_res["attempts"] = 2
+                project["scenes"][idx]["decision"] = updated_verdict
+                results_by_idx[idx] = rec_res
+            if on_scene_done is not None:
+                on_scene_done(idx, results_by_idx[idx])
+        if flagged_indices:
+            _push_progress(total, {}, stage="Finished with 1× recovery")
 
     return [results_by_idx[idx] for idx in scene_indices if idx in results_by_idx]

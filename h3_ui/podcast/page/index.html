@@ -625,10 +625,10 @@
               <div class="row-gap wrap-gap">
                 <select id="render-model-select" class="btn btn-small" aria-label="Haru model"></select>
                 <select id="render-parallel-select" class="btn btn-small" aria-label="Parallel vLLM-Omni chapters">
-                  <option value="1">1× Sequential (3.5s tail chain)</option>
-                  <option value="2">2× Parallel (4 vLLM sessions)</option>
-                  <option value="3">3× Parallel (6 vLLM sessions)</option>
-                  <option value="4">4× Parallel (8 vLLM sessions)</option>
+                  <option value="1">1× Sequential (Recommended · Best quality &amp; 3.5s tail)</option>
+                  <option value="2">2× Parallel (Faster · auto-recovers bad takes 1×)</option>
+                  <option value="3">3× Parallel (Faster · auto-recovers bad takes 1×)</option>
+                  <option value="4">4× Parallel (Fastest · auto-recovers bad takes 1×)</option>
                 </select>
                 <label class="inline-field small" title="Run local + Gemini Decision QC after each chapter and auto-retry once if a take fails">
                   <input type="checkbox" id="render-auto-qc" checked>
@@ -778,6 +778,10 @@
             <span id="align-prereq-text">Render chapter stems in Step 3 before running isolated word alignment.</span>
             <button type="button" class="btn btn-xs" id="btn-goto-render">Go to Step 3 · Render</button>
           </div>
+          <div id="align-stale-banner" class="info-banner row-between wrap-gap" role="status" hidden>
+            <span id="align-stale-text">One or more regenerated chapters need word re-alignment.</span>
+            <button type="button" class="btn btn-primary btn-xs" id="btn-align-stale-now">Re-align Now</button>
+          </div>
           <section class="card card-pad row-between wrap-gap">
             <div class="row-gap wrap-gap">
               <label class="inline-field">
@@ -800,7 +804,10 @@
             <section class="card main-col">
               <div class="card-head">
                 <div class="row-gap wrap-gap" id="align-scene-tabs"></div>
-                <span class="small muted">Click any word chip to pin an SFX anchor</span>
+                <div class="row-gap-sm wrap-gap">
+                  <button type="button" class="btn btn-xs" id="btn-align-one">Re-align Chapter</button>
+                  <span class="small muted">Click any word chip to pin an SFX anchor</span>
+                </div>
               </div>
               <div class="card-body stack-md scroll-y">
                 <div class="lane-card lane-a">

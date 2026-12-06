@@ -28,7 +28,7 @@ PREV_TAIL_SECONDS = 3.5
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
 SERVING_BACKENDS = ("haru_vllm", "haru_llama")
-DEFAULT_PARALLEL_SCENES = 2
+DEFAULT_PARALLEL_SCENES = 1
 MAX_PARALLEL_SCENES = 4
 DEFAULT_GUIDANCE_SCALE = 1.7
 GUIDANCE_RANGE = (1.5, 1.9)
@@ -878,6 +878,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         },
         "render_transcript": render_transcript,
         "stems": stems,
+        "aligned_stems_sig": str(raw.get("aligned_stems_sig") or "").strip()[:120],
         "words": words,
         "sfx_cues": sfx_cues,
         "take_history": take_history,
@@ -989,6 +990,23 @@ def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE
     return frames * FRAME_SAMPLES
 
 
+def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> str:
+    """Return a size+mtime fingerprint of a scene's on-disk Host A / Host B WAV stems."""
+    if project_dir is None:
+        return ""
+    stems = scene.get("stems") if isinstance(scene.get("stems"), dict) else {}
+    rel_a = str(stems.get("host_a_wav") or "").strip()
+    rel_b = str(stems.get("host_b_wav") or "").strip()
+    if not rel_a or not rel_b:
+        return ""
+    try:
+        st_a = (project_dir / rel_a).stat()
+        st_b = (project_dir / rel_b).stat()
+    except OSError:
+        return ""
+    return f"{st_a.st_size}:{st_a.st_mtime_ns}|{st_b.st_size}:{st_b.st_mtime_ns}"
+
+
 def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
     """Dynamically compute ripple-safe global offsets for every scene, word, and SFX cue."""
     sr = int(project.get("sample_rate_native") or SAMPLE_RATE_NATIVE)
@@ -1065,6 +1083,20 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             scene_cues.append(cue_entry)
             global_cues.append(cue_entry)
 
+        rendered_stems = rendered_a and rendered_b
+        stems_sig = scene_stems_signature(project_dir, scene) if rendered_stems else ""
+        aligned_sig = str(scene.get("aligned_stems_sig") or "").strip()
+        max_word_end_ms = max((int(w.get("end_ms") or 0) for w in sorted_words), default=0)
+        stale_alignment = bool(
+            rendered_stems
+            and sorted_words
+            and (
+                (aligned_sig and stems_sig and aligned_sig != stems_sig)
+                or (not is_estimated and dur_ms > 0 and max_word_end_ms > dur_ms + 750)
+            )
+        )
+        needs_align = bool(rendered_stems and (not sorted_words or stale_alignment))
+
         scene_rows.append({
             "scene_id": sid,
             "order": scene["order"],
@@ -1077,8 +1109,11 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             "end_ms": end_ms,
             "duration_ms": dur_ms,
             "estimated": is_estimated,
-            "rendered_stems": rendered_a and rendered_b,
+            "rendered_stems": rendered_stems,
             "rendered_sfx": rendered_sfx,
+            "stems_sig": stems_sig,
+            "stale_alignment": stale_alignment,
+            "needs_align": needs_align,
             "needs_retake": bool(scene.get("needs_retake", False)),
             "decision_score": (scene.get("decision") or {}).get("score") if isinstance(scene.get("decision"), dict) else None,
             "decision_pass": (scene.get("decision") or {}).get("pass") if isinstance(scene.get("decision"), dict) else None,
@@ -1200,6 +1235,7 @@ def restore_scene_take(
         scene.pop("decision", None)
         scene["needs_retake"] = False
     scene["words"] = []
+    scene["aligned_stems_sig"] = ""
     return target
 
 

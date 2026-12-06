@@ -44,6 +44,7 @@ from .schema import (
     DEFAULT_GUIDANCE_SCALE,
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
+    MUTUAL_PAD_FRAMES,
     PODCAST_LANGUAGE_LABELS,
     SAMPLE_RATE_NATIVE,
     clamp,
@@ -66,6 +67,9 @@ VOICE_CANDIDATE_COUNT = 2
 SFX_CANDIDATE_COUNT = 2
 REF_SNIPPET_SECONDS = 8.0
 VOICE_RMS_THRESHOLD = 0.012
+MAX_SILENCE_GAP_HARD_S = 5.5
+MAX_LEAD_SILENCE_HARD_S = 5.0
+MAX_DEAD_AIR_RATIO_HARD = 0.48
 
 TAKE_LABELS = ("Poor take", "Weak take", "Fair take", "Good take", "Strong take")
 SCRIPT_LABELS = ("Needs work", "Weak brief", "Usable brief", "Strong brief", "Ready to record")
@@ -152,6 +156,7 @@ _RETAKE_HINTS: dict[str, dict[str, str]] = {
         "language_drift": "Speak strictly in natural English for every sentence; never switch to another language.",
         "monologue_imbalance": "Keep each turn crisp (1–3 sentences) so both hosts share the mic evenly with lively back-and-forth.",
         "audio_artifacts": "Speak clearly and steadily in a clean studio tone without trailing murmurs or long dead air.",
+        "dead_air": "Keep brisk, responsive back-and-forth with zero long silences—pick up immediately whenever the other host finishes.",
         "low_beats": "Hit each ordered beat and concrete fact in sequence instead of drifting into generic small talk.",
         "rough_ending": "Pace the conversation to land cleanly on the final beat with a complete closing sentence.",
     },
@@ -160,6 +165,7 @@ _RETAKE_HINTS: dict[str, dict[str, str]] = {
         "language_drift": "全程严格使用自然流畅的中文对谈，不要切换到英文或其他语言。",
         "monologue_imbalance": "每次发言控制在 1–3 句以内，两位主播轮流自然接话互动，避免单人长篇独白。",
         "audio_artifacts": "保持清晰稳定的棚内播音状态，吐字清楚，不要出现长时间空白或含糊杂音。",
+        "dead_air": "保持紧凑自然的接话节奏，杜绝长时间冷场和空白，对方话音刚落立刻接上推进下一节拍。",
         "low_beats": "紧扣本章节的顺序节拍与具体事实逐条展开，不要偏题闲聊。",
         "rough_ending": "合理把控语速，平稳落在最后一个节拍上并用完整的一句话自然收尾。",
     },
@@ -530,39 +536,95 @@ def local_chapter_qc(
     transcript_b: str = "",
     expected_lang: str = "",
     hit_hard_cap: bool = False,
+    dead_air_stall: bool = False,
 ) -> dict[str, Any]:
     """Zero-GPU acoustic & transcript sanity check for a rendered dual-stem chapter."""
     a = np.asarray(stem_a, dtype=np.float32).reshape(-1)
     b = np.asarray(stem_b, dtype=np.float32).reshape(-1)
     n = max(len(a), len(b), 1)
     total_s = n / float(SAMPLE_RATE_NATIVE)
+    frame_sec = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
 
-    def _voiced_seconds(arr: np.ndarray) -> float:
-        frames = len(arr) // FRAME_SAMPLES
-        if frames <= 0:
-            return 0.0
-        reshaped = arr[: frames * FRAME_SAMPLES].reshape(frames, FRAME_SAMPLES)
-        frame_rms = np.sqrt(np.mean(reshaped ** 2, axis=1))
-        active = int(np.sum(frame_rms >= VOICE_RMS_THRESHOLD))
-        return active * (FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE))
+    def _frame_rms(arr: np.ndarray, target_frames: int) -> np.ndarray:
+        if target_frames <= 0:
+            return np.zeros(0, dtype=np.float32)
+        needed = target_frames * FRAME_SAMPLES
+        if len(arr) < needed:
+            arr = np.pad(arr, (0, needed - len(arr)))
+        reshaped = arr[:needed].reshape(target_frames, FRAME_SAMPLES)
+        return np.sqrt(np.mean(reshaped ** 2, axis=1))
 
-    voiced_a_s = _voiced_seconds(a)
-    voiced_b_s = _voiced_seconds(b)
+    n_frames = n // FRAME_SAMPLES
+    rms_a = _frame_rms(a, n_frames)
+    rms_b = _frame_rms(b, n_frames)
+    active_a = rms_a >= VOICE_RMS_THRESHOLD
+    active_b = rms_b >= VOICE_RMS_THRESHOLD
+    active_any = active_a | active_b
+
+    voiced_a_s = int(np.sum(active_a)) * frame_sec
+    voiced_b_s = int(np.sum(active_b)) * frame_sec
     voiced_total = voiced_a_s + voiced_b_s
+
+    # Measure leading silence, longest continuous mutual-silence gap, and dead-air ratio.
+    lead_silence_frames = 0
+    max_gap_frames = 0
+    if n_frames > 0:
+        active_indices = np.flatnonzero(active_any)
+        if len(active_indices) == 0:
+            lead_silence_frames = n_frames
+            max_gap_frames = n_frames
+        else:
+            first_active = int(active_indices[0])
+            lead_silence_frames = first_active
+            run = 0
+            for is_active in active_any[first_active:]:
+                if is_active:
+                    run = 0
+                else:
+                    run += 1
+                    if run > max_gap_frames:
+                        max_gap_frames = run
+
+    lead_silence_s = lead_silence_frames * frame_sec
+    max_gap_s = max_gap_frames * frame_sec
+    # Ignore up to normal boundary tail pad (MUTUAL_PAD_FRAMES) when computing dead-air ratio.
+    silent_frames = int(np.sum(~active_any)) if n_frames > 0 else 0
+    eff_silent = max(0, silent_frames - MUTUAL_PAD_FRAMES)
+    eff_total = max(1, n_frames - MUTUAL_PAD_FRAMES)
+    dead_air_ratio = (eff_silent / float(eff_total)) if n_frames > MUTUAL_PAD_FRAMES else 0.0
 
     flags: list[str] = []
     hard_fail = False
     defect_keys: list[str] = []
 
+    if dead_air_stall:
+        hard_fail = True
+        flags.append(f"Dead-air stall aborted early (max gap {max_gap_s:.1f}s)")
+        defect_keys.append("dead_air")
+
     if voiced_total < 1.5:
         hard_fail = True
         flags.append("Nearly silent chapter take")
-        defect_keys.append("audio_artifacts")
+        defect_keys.append("dead_air")
     elif total_s >= 15.0 and min(voiced_a_s, voiced_b_s) < 0.8:
         hard_fail = True
         quiet_who = "Host A" if voiced_a_s < voiced_b_s else "Host B"
         flags.append(f"{quiet_who} stayed almost completely silent ({min(voiced_a_s, voiced_b_s):.1f}s)")
         defect_keys.append("monologue_imbalance")
+
+    if not dead_air_stall and voiced_total >= 1.5:
+        if max_gap_s >= MAX_SILENCE_GAP_HARD_S:
+            hard_fail = True
+            flags.append(f"Long dead-air silence gap ({max_gap_s:.1f}s)")
+            defect_keys.append("dead_air")
+        elif lead_silence_s >= MAX_LEAD_SILENCE_HARD_S:
+            hard_fail = True
+            flags.append(f"Long leading silence ({lead_silence_s:.1f}s)")
+            defect_keys.append("dead_air")
+        elif total_s >= 15.0 and dead_air_ratio >= MAX_DEAD_AIR_RATIO_HARD:
+            hard_fail = True
+            flags.append(f"Excessive silence ({round(dead_air_ratio * 100)}% dead air)")
+            defect_keys.append("dead_air")
 
     # Reuse Live Studio's repetition detector on batch transcripts.
     combined_tx = f"{transcript_a} {transcript_b}".strip()
@@ -597,6 +659,10 @@ def local_chapter_qc(
             "duration_s": round(total_s, 2),
             "voiced_a_s": round(voiced_a_s, 2),
             "voiced_b_s": round(voiced_b_s, 2),
+            "lead_silence_s": round(lead_silence_s, 2),
+            "max_gap_s": round(max_gap_s, 2),
+            "dead_air_ratio": round(dead_air_ratio, 3),
+            "dead_air_stall": bool(dead_air_stall),
             "hit_hard_cap": bool(hit_hard_cap),
         },
     }
@@ -635,6 +701,7 @@ def evaluate_chapter_take(
     stem_b: np.ndarray | None = None,
     transcript: Mapping[str, str] | None = None,
     hit_hard_cap: bool = False,
+    dead_air_stall: bool = False,
     preset_a_path: Path | None = None,
     preset_b_path: Path | None = None,
     api_key: str = "",
@@ -668,6 +735,7 @@ def evaluate_chapter_take(
         transcript_b=tx_b,
         expected_lang=lang,
         hit_hard_cap=hit_hard_cap,
+        dead_air_stall=dead_air_stall,
     )
 
     key = _require_key(api_key, action="Chapter Decision review") if require_key else decisions.key_or_none(api_key)
@@ -911,7 +979,7 @@ def build_retry_plan(
 
     if "low_beats" in defect_keys or (isinstance(scores.get("beats"), (int, float)) and scores["beats"] < 55):
         guidance += 0.10
-    elif "repetition_loop" in defect_keys:
+    elif "repetition_loop" in defect_keys or "dead_air" in defect_keys:
         guidance -= 0.05
     guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)
 
