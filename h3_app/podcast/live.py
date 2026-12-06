@@ -53,9 +53,10 @@ LIVE_RING_FRAMES = 45  # ~6.0 s rolling audio ring for hot-pivot & rollover voca
 LIVE_TRANSCRIPT_HISTORY = 12  # recent utterance fragments injected on hot-pivot & rollover
 LIVE_FRAME_PERIOD_S = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)  # 0.13333 s (7.5 Hz)
 LIVE_MP3_BITRATE_KBPS = 96
-# Proactively roll over KV sessions before max_model_len (8192 tokens ≈ 17 min including prompt + 20 s ref).
-LIVE_ROLLOVER_SOFT_TICKS = 5400  # ~12.0 min: roll over on the next natural pause
-LIVE_ROLLOVER_HARD_TICKS = 6000  # ~13.3 min: force seamless rollover with ~2,000 tokens headroom
+# Proactively roll over KV sessions before stock max_model_len (32,768 tokens ≈ 72 min at 7.5 Hz).
+# Reactive recovery in run() also handles smaller custom/legacy max_model_len servers seamlessly.
+LIVE_ROLLOVER_SOFT_TICKS = 22500  # ~50.0 min: roll over on the next natural pause
+LIVE_ROLLOVER_HARD_TICKS = 24750  # ~55.0 min: force seamless rollover with ~8,000 tokens headroom
 
 
 def _float_to_pcm16_b64(frame: np.ndarray) -> str:

@@ -1072,7 +1072,7 @@ class PodcastFastApiTests(unittest.TestCase):
         tuned = yaml.safe_load(tuned_path.read_text(encoding="utf-8"))
         self.assertEqual(tuned["duplex_session"]["max_sessions"], 8)
         self.assertEqual(tuned["stages"][0]["max_num_seqs"], 8)
-        self.assertEqual(tuned["stages"][0]["max_model_len"], 8192)
+        self.assertEqual(tuned["stages"][0]["max_model_len"], 32768)
         self.assertEqual(tuned["stages"][0]["kv_cache_memory_bytes"], 8589934592)
 
         # 2) Verify project + scene language settings persist, drive planner prompt, and drive native Haru cards.

@@ -157,8 +157,9 @@ def build_parallel_deploy_config(
 ) -> Path:
     """Tune a bundled `haru_vllm` deploy YAML so up to `max_parallel_scenes` chapters (2× sessions) run in one GPU batch.
 
-    Proportionally scales `max_model_len` so `max_num_seqs * max_model_len` stays within the exact same
-    `kv_cache_memory_bytes` budget (0 extra VRAM; e.g. 8 sessions × 8,192 tokens ≈ 17 min/session at 7.5 Hz).
+    Preserves the stock `max_model_len` (32,768 tokens ≈ 60 min/session) on vLLM's shared paged KV pool
+    (`kv_cache_memory_bytes: 8 GiB` holds ~65k tokens across active sessions: 2 long live sessions OR
+    8 shorter parallel podcast chapter sessions with zero extra VRAM).
     """
     par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
     if par <= 1:
@@ -172,17 +173,19 @@ def build_parallel_deploy_config(
     if isinstance(duplex, dict):
         duplex["max_sessions"] = max(int(duplex.get("max_sessions") or 2), target_sessions)
 
+    env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
+    custom_max_len = int(env_max_len) if env_max_len.isdigit() and int(env_max_len) >= 4096 else None
+
     stages = data.get("stages")
     if isinstance(stages, list):
         for stage in stages:
             if not isinstance(stage, dict):
                 continue
             orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
-            orig_len = max(4096, int(stage.get("max_model_len") or 32768))
             if target_sessions > orig_seqs:
                 stage["max_num_seqs"] = target_sessions
-                scaled_len = max(4096, (orig_len * orig_seqs) // target_sessions)
-                stage["max_model_len"] = scaled_len
+            if custom_max_len is not None:
+                stage["max_model_len"] = custom_max_len
 
     target_yaml = Path(target_yaml)
     target_yaml.parent.mkdir(parents=True, exist_ok=True)
