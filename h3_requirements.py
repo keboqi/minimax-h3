@@ -177,8 +177,9 @@ VLLM_OMNI_SMOKE = (
     "assert 'vllm_omni.model_executor.models.haru.duplex.plugin' in str(OMNI_PIPELINES['haru'].duplex_plugin); "
     "assert 'breeze' in OMNI_PIPELINES; "
     "deploy = pathlib.Path(vllm_omni.__file__).resolve().parent / 'deploy'; "
-    "for name in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', 'breeze_tts_2.yaml'): "
-    "assert (deploy / name).is_file(), f'Missing native deploy config: {deploy / name}'; "
+    "missing = [n for n in ('haru.yaml', 'haru_122b.yaml', 'haru_122b_nvfp4.yaml', 'breeze_tts_2.yaml') "
+    "if not (deploy / n).is_file()]; "
+    "assert not missing, f'Missing native deploy configs in {deploy}: {missing}'; "
     "assert callable(main)"
 )
 # Backward-compatible aliases

@@ -246,6 +246,7 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
         self.assertIn("find_spec('haru_vllm') is None", h3_requirements.VLLM_OMNI_SMOKE)
         self.assertIn("haru_122b_nvfp4.yaml", h3_requirements.VLLM_OMNI_SMOKE)
         self.assertIn("breeze_tts_2.yaml", h3_requirements.VLLM_OMNI_SMOKE)
+        compile(h3_requirements.VLLM_OMNI_SMOKE, "<vllm-omni-smoke>", "exec")
 
 
 class UnifiedAudioPageAndLibraryTests(unittest.TestCase):
