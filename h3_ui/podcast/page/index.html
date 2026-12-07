@@ -161,20 +161,6 @@
           </div>
         </div>
       </details>
-
-      <button type="button" class="btn btn-small" id="btn-toggle-planner" aria-pressed="true" title="Show or hide the AI Episode Planner sidebar">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path>
-        </svg>
-        <span>AI Planner</span>
-      </button>
-
-      <button type="button" class="btn btn-small btn-primary stepper-next-btn" id="btn-step-next">
-        <span id="step-next-label">Next: Cast &amp; Voices</span>
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M5 12h14M13 6l6 6-6 6"></path>
-        </svg>
-      </button>
     </div>
   </header>
 
@@ -205,32 +191,36 @@
     <pre id="run-error-text" class="error-banner-log mono"></pre>
   </div>
 
-  <!-- Slim Horizontal 5-Step Pipeline Bar (Replaces 226px Left Rail) -->
+  <!-- Slim Connected 5-Step Pipeline Bar -->
   <div class="pipeline-bar" id="pipeline-stepper" aria-label="Podcast production stages">
     <nav class="stepper-track" aria-label="Production pipeline">
       <button type="button" class="step" data-step="script" aria-current="step">
         <span class="step-num mono">1</span>
         <span class="step-meta"><strong>Script</strong><span class="step-sub mono" id="step-sub-script">0 ch</span></span>
       </button>
+      <span class="step-chevron" aria-hidden="true">›</span>
       <button type="button" class="step" data-step="speakers">
         <span class="step-num mono">2</span>
         <span class="step-meta"><strong>Cast &amp; Voices</strong><span class="step-sub mono" id="step-sub-speakers">0/2 bound</span></span>
       </button>
+      <span class="step-chevron" aria-hidden="true">›</span>
       <button type="button" class="step" data-step="render">
         <span class="step-num mono">3</span>
         <span class="step-meta"><strong>Render &amp; QC</strong><span class="step-sub mono" id="step-sub-render">0/0 stems</span></span>
       </button>
+      <span class="step-chevron" aria-hidden="true">›</span>
       <button type="button" class="step" data-step="align">
         <span class="step-num mono">4</span>
         <span class="step-meta"><strong>Align &amp; SFX</strong><span class="step-sub mono" id="step-sub-align">0w · 0 SFX</span></span>
       </button>
+      <span class="step-chevron" aria-hidden="true">›</span>
       <button type="button" class="step" data-step="mix">
         <span class="step-num mono">5</span>
         <span class="step-meta"><strong>Mix &amp; Export</strong><span class="step-sub mono" id="step-sub-mix">32 kHz</span></span>
       </button>
     </nav>
 
-    <!-- Compact Inline Bound Cast Pills -->
+    <!-- Compact Inline Bound Cast Pills + Next Stage CTA -->
     <div class="pipeline-cast" id="rail-cast-status" aria-label="Bound host cast">
       <div class="rail-host-pill is-a">
         <span class="host-dot is-a" aria-hidden="true"></span>
@@ -243,6 +233,13 @@
         <span class="mono rail-host-meta" id="rail-host-b-meta">Unbound</span>
       </div>
       <button type="button" class="rail-link" id="btn-rail-edit-cast" title="Edit host cast and voices">Edit Cast</button>
+      <span class="divider" aria-hidden="true"></span>
+      <button type="button" class="btn btn-small btn-primary stepper-next-btn" id="btn-step-next">
+        <span id="step-next-label">Next: Cast &amp; Voices</span>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12h14M13 6l6 6-6 6"></path>
+        </svg>
+      </button>
     </div>
   </div>
 
@@ -294,6 +291,12 @@
                   <span class="small muted">Lang</span>
                   <select id="project-language" aria-label="Project language"></select>
                 </label>
+                <button type="button" class="btn btn-small" id="btn-toggle-planner" aria-pressed="false" title="Show or hide the AI Episode Planner sidebar">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"></path>
+                  </svg>
+                  <span>AI Planner</span>
+                </button>
                 <button type="button" class="btn btn-small" id="btn-check-script" title="Check all chapters with Gemini Decision (gemini-decision-1)">Check Script</button>
                 <button type="button" class="btn btn-small mono" id="btn-toggle-json" aria-pressed="false">JSON</button>
                 <button type="button" class="btn btn-small btn-primary" id="btn-save-script">Save Changes</button>
@@ -338,6 +341,19 @@
                 </div>
               </div>
               <div id="script-decision-bar" class="decision-bar" hidden></div>
+              <div class="flow-strip" id="script-flow-strip">
+                <div class="flow-chain">
+                  <span class="flow-label">How Haru directs this chapter:</span>
+                  <span class="flow-pill">1. Ordered Beats</span>
+                  <span class="muted" aria-hidden="true">+</span>
+                  <span class="flow-pill">2. Shared Facts &amp; Stances</span>
+                  <span class="muted" aria-hidden="true">+</span>
+                  <button type="button" class="flow-pill flow-link" id="btn-script-goto-cast">Step 2 Host Personas</button>
+                  <span class="muted" aria-hidden="true">→</span>
+                  <strong class="flow-target">Live Audio (Step 3)</strong>
+                </div>
+                <button type="button" class="rail-link" id="btn-script-try-live">Test in Live Studio →</button>
+              </div>
 
               <div class="dual-grid" id="script-dual-grid">
                 <!-- Layer 1: Talking Points Outline -->
@@ -411,8 +427,8 @@
             </div>
           </section>
 
-          <!-- Collapsible Right Rail: AI Episode Planner -->
-          <aside class="card planner-col" id="script-planner-rail" aria-label="AI Episode Planner">
+          <!-- Collapsible Right Rail: AI Episode Planner (Hidden by default when episode already has chapters) -->
+          <aside class="card planner-col" id="script-planner-rail" aria-label="AI Episode Planner" hidden>
             <div class="card-head">
               <span class="row-gap-sm">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="accent-icon" aria-hidden="true">
@@ -491,6 +507,26 @@
         <div class="stack-md">
           <div id="workshop-banner-speakers" class="info-banner" role="status" hidden></div>
           <div id="speakers-lang-warning" class="warn-banner" role="status" hidden></div>
+
+          <!-- Shared Host Chemistry & Studio Connection Bar (Applies to Both Hosts) -->
+          <section class="card card-pad stack-xs chemistry-card" id="shared-chemistry-card" aria-label="Shared host relationship and chemistry">
+            <div class="row-between wrap-gap">
+              <div class="row-gap wrap-gap">
+                <span class="eyebrow">Shared Host Chemistry &amp; Studio Link</span>
+                <span class="chip chip-ok">Synced to Steps 1, 3, 5 &amp; Live Studio</span>
+              </div>
+              <div class="row-gap wrap-gap">
+                <span class="small muted">Shared by both hosts (Haru <span class="mono">[Relationship]</span>)</span>
+                <button type="button" class="rail-link" id="btn-speakers-try-live">Audition Cast Live →</button>
+              </div>
+            </div>
+            <div class="row-gap wrap-gap">
+              <label class="sr-only" for="card-relationship">Host relationship and chemistry</label>
+              <input type="text" id="card-relationship" class="flex-1-min" placeholder="Shared dynamic between Host A and Host B (e.g. longtime co-hosts and friendly rivals)...">
+              <button type="button" class="btn btn-small" id="btn-save-relationship">Save Chemistry</button>
+            </div>
+          </section>
+
           <!-- Dual Host Acoustic Stage Cards -->
           <div class="grid-2-wide" id="host-slots"></div>
 
@@ -570,7 +606,6 @@
                 </div>
                 <label class="field"><span class="label">Gender / Vocal register</span><input type="text" id="card-gender"></label>
                 <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6" placeholder="Describe background, vocal rhythm, humor, and perspective — avoid quoted dialogue or catchphrases (Haru will repeat them verbatim)..."></textarea></label>
-                <label class="field"><span class="label">Host relationship &amp; chemistry (Haru [Relationship])</span><input type="text" id="card-relationship" placeholder="Shared dynamic between Host A and Host B (e.g. longtime co-hosts and friendly rivals)..."></label>
                 <div class="grid-2">
                   <label class="field">
                     <span class="label">Backchannel frequency (Haru [Your Backchannels])</span>
@@ -583,8 +618,15 @@
                   </label>
                   <label class="field"><span class="label">Optional backchannel notes</span><input type="text" id="card-backchannels" placeholder="right, mm-hmm, haha"></label>
                 </div>
-                <div class="info-callout small">
-                  <strong>12 s Continuity Anchor:</strong> The first 12 s of each bound preset stays locked as the acoustic prefix across every chapter, joined with the steadiest 3.5 s voiced window from Chapter k−1.
+                <div class="info-callout small stack-xs">
+                  <span class="eyebrow">How Voice Continuity Stays Locked</span>
+                  <div class="flow-chain mono small">
+                    <span class="flow-pill is-accent">12 s Bound Anchor</span>
+                    <span aria-hidden="true">+</span>
+                    <span class="flow-pill">3.5 s Ch k−1 Tail</span>
+                    <span aria-hidden="true">→</span>
+                    <span class="flow-pill">Consistent Ch k Voice</span>
+                  </div>
                 </div>
               </div>
             </aside>
@@ -601,14 +643,12 @@
             <span id="render-prereq-text">Bind voices for both Host A and Host B in Step 2 before rendering.</span>
             <button type="button" class="btn btn-xs" id="btn-goto-speakers">Go to Step 2 · Cast &amp; Voices</button>
           </div>
-          <section class="card card-pad stack-sm">
+          <section class="card card-pad stack-xs">
             <div class="row-between wrap-gap">
-              <div>
-                <div class="row-gap wrap-gap">
-                  <h2 class="section-title">Dual-Stem Master Sequence</h2>
-                  <span class="chip-outline mono">7.5 Hz · Zero Bleed</span>
-                </div>
-                <p class="small muted">Cross-wires two full-duplex sessions per chapter with clean fades so single-chapter retakes ripple safely.</p>
+              <div class="row-gap wrap-gap">
+                <h2 class="section-title">Dual-Stem Master Sequence</h2>
+                <span class="chip-outline mono">7.5 Hz · Zero Bleed</span>
+                <span class="small muted">Sample-locked isolated stems with ripple-safe chapter retakes</span>
               </div>
               <div class="row-gap wrap-gap">
                 <button type="button" class="btn btn-small" id="btn-review-all-chapters" title="Score rendered chapters with Gemini Decision (gemini-decision-1)">Score Chapters</button>
@@ -632,14 +672,30 @@
                 <span>Auto-QC &amp; Retry</span>
               </label>
             </div>
-            <div id="render-scene-strip" class="scene-strip"></div>
           </section>
 
-          <div class="cols-2-wide">
+          <div class="cols-3">
+            <!-- Left Column: Persistent Chapter Cards Rail (Same position as Step 1 & Step 4) -->
+            <aside class="card side-col" aria-label="Chapter render sequence">
+              <div class="card-head">
+                <span class="eyebrow">Chapters · Render QC</span>
+                <span class="mono small muted" id="render-chapters-summary">0/0 done</span>
+              </div>
+              <div class="card-section scroll-y flex-1">
+                <div id="render-scene-strip" class="scene-strip-col"></div>
+              </div>
+            </aside>
+
             <section class="card main-col">
               <div class="card-head">
-                <strong class="section-title" id="render-inspector-title">Select a chapter</strong>
-                <span class="mono small muted" id="render-inspector-meta"></span>
+                <div class="row-gap wrap-gap">
+                  <strong class="section-title" id="render-inspector-title">Select a chapter</strong>
+                  <span class="mono small muted" id="render-inspector-meta"></span>
+                </div>
+                <div class="row-gap-sm wrap-gap">
+                  <button type="button" class="rail-link" id="btn-render-goto-script">← Edit Beats</button>
+                  <button type="button" class="rail-link" id="btn-render-goto-align">Align &amp; SFX →</button>
+                </div>
               </div>
               <div class="card-body stack-md">
                 <div class="chain-strip mono small row-between wrap-gap">
@@ -792,32 +848,43 @@
             <button type="button" class="btn btn-primary btn-xs" id="btn-align-stale-now">Re-align Now</button>
           </div>
           <section class="card card-pad align-action-bar">
-            <div class="row-gap wrap-gap">
+            <div class="phase-group">
+              <span class="phase-tag is-align mono">Phase A · Align Words</span>
               <label class="inline-field">
-                <span class="small muted">Aligner</span>
+                <span class="sr-only">Aligner</span>
                 <select id="asr-engine" class="select-subtle"></select>
               </label>
-              <span class="chip chip-ok">Pre-mix isolated pass: host_a.wav + host_b.wav</span>
+              <button type="button" class="btn btn-small" id="btn-align-missing">Align Missing</button>
+              <button type="button" class="btn btn-small" id="btn-align-all">Align All (Evicts Haru)</button>
             </div>
-            <div class="align-action-groups">
-              <div class="row-gap-sm wrap-gap">
-                <button type="button" class="btn btn-small" id="btn-align-missing">Align Missing</button>
-                <button type="button" class="btn btn-small" id="btn-align-all">Align All (Evicts Haru)</button>
-              </div>
-              <span class="divider" aria-hidden="true"></span>
-              <div class="row-gap-sm wrap-gap">
-                <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite CPU</button>
-                <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
-                <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
-              </div>
+            <span class="phase-arrow" aria-hidden="true">──▶</span>
+            <div class="phase-group">
+              <span class="phase-tag is-sfx mono">Phase B · Track 3 SFX</span>
+              <button type="button" class="btn btn-small" id="btn-composite-sfx">Recomposite CPU</button>
+              <button type="button" class="btn btn-small" id="btn-render-sfx-missing">Render Missing SFX</button>
+              <button type="button" class="btn btn-primary btn-small" id="btn-render-sfx-all">Render All SFX</button>
             </div>
           </section>
 
-          <div class="cols-2-wide">
-            <!-- Left: Dual-Stem Word Timeline & Anchor Picker -->
+          <div class="cols-3">
+            <!-- Left Column: Persistent Chapter Cards Rail (Same position as Step 1 & Step 3) -->
+            <aside class="card side-col" aria-label="Chapters alignment and SFX status">
+              <div class="card-head">
+                <span class="eyebrow">Chapters · Align &amp; SFX</span>
+                <span class="mono small muted" id="align-chapters-summary">0 SFX</span>
+              </div>
+              <div class="card-section scroll-y flex-1">
+                <div id="align-scene-tabs" class="scene-strip-col"></div>
+              </div>
+            </aside>
+
+            <!-- Center: Dual-Stem Word Timeline & Anchor Picker -->
             <section class="card main-col">
               <div class="card-head">
-                <div class="row-gap wrap-gap" id="align-scene-tabs"></div>
+                <div class="row-gap wrap-gap">
+                  <strong class="section-title" id="align-inspector-title">Isolated Word Timeline</strong>
+                  <span class="chip chip-ok">Pre-mix isolated stems</span>
+                </div>
                 <div class="row-gap-sm wrap-gap">
                   <button type="button" class="btn btn-xs" id="btn-align-one">Re-align Chapter</button>
                   <span class="small muted">Click any word chip to pin an SFX anchor</span>
@@ -1100,12 +1167,12 @@
             </div>
           </section>
 
-          <!-- Track 4 Background Music Studio (3 Models + Upload + Shared Library) -->
+          <!-- Track 4 Background Music Drawer (Collapsible — Keeps Console, Karaoke & Export Connected Above the Fold) -->
           <section class="card card-pad stack-sm music-studio-card" id="music-studio-card" aria-label="Track 4 Background Music">
             <div class="row-between wrap-gap">
               <div class="row-gap wrap-gap">
                 <span class="host-dot is-music" aria-hidden="true"></span>
-                <strong class="section-title">Track 4 · Background Music</strong>
+                <strong class="section-title music-text">Track 4 · Background Music</strong>
                 <span class="chip mono" id="music-status-chip">No track</span>
               </div>
               <div class="row-gap wrap-gap">
@@ -1117,9 +1184,11 @@
                   <input type="checkbox" id="music-bus-ducking">
                   <span>Duck under dialogue</span>
                 </label>
+                <button type="button" class="btn btn-xs music-drawer-toggle" id="btn-toggle-music-drawer" aria-expanded="false">Configure Music / Ducking</button>
               </div>
             </div>
 
+            <div id="music-drawer-body" class="stack-sm" hidden>
             <div class="music-mix-controls grid-2">
               <label class="field">
                 <span class="row-between">
@@ -1225,6 +1294,7 @@
               </div>
               <div id="music-lib-list" class="music-lib-list"></div>
             </div>
+            </div>
           </section>
 
           <div class="cols-2-wide">
@@ -1256,6 +1326,10 @@
                 <span class="chip mono" id="export-rate-badge">32 kHz WAV</span>
               </div>
               <div class="card-body stack-sm">
+                <div class="readiness-row" id="export-readiness-row">
+                  <span class="chip mono" id="export-ready-stems">0/0 Stems</span>
+                  <span class="chip mono" id="export-ready-align">0 Words · 0 SFX</span>
+                </div>
                 <div class="export-group">
                   <strong>Full-Episode Stems + Stereo Master</strong>
                   <div class="export-links" id="export-audio-links"></div>
@@ -1280,6 +1354,29 @@
         <div class="stack-md">
           <div id="workshop-banner-live" class="info-banner" role="status" hidden></div>
           <div id="live-lang-warning" class="warn-banner" role="status" hidden></div>
+
+          <!-- Episode <-> Live Studio Connected Bridge Strip -->
+          <section class="live-bridge-bar" id="live-bridge-bar" aria-label="Connected episode context">
+            <div class="row-gap wrap-gap">
+              <span class="eyebrow">Connected to Episode</span>
+              <span class="rail-host-pill is-a">
+                <span class="host-dot is-a" aria-hidden="true"></span>
+                <span class="rail-host-name" id="live-bridge-host-a">Alex</span>
+              </span>
+              <span class="rail-host-pill is-b">
+                <span class="host-dot is-b" aria-hidden="true"></span>
+                <span class="rail-host-name" id="live-bridge-host-b">Maya</span>
+              </span>
+              <button type="button" class="rail-link" id="btn-live-goto-cast">Change Cast</button>
+              <span class="divider" aria-hidden="true"></span>
+              <span class="small muted">Active Chapter: <strong id="live-bridge-chapter">—</strong></span>
+              <button type="button" class="rail-link" id="btn-live-goto-script">Edit Script</button>
+            </div>
+            <div class="row-gap-sm wrap-gap">
+              <span class="small muted">Live takes record isolated zero-bleed stems</span>
+              <button type="button" class="btn btn-xs" id="btn-live-goto-render">View Takes in Render &amp; QC →</button>
+            </div>
+          </section>
 
           <!-- Dark Broadcast On-Air Control Strip -->
           <section class="live-transport-stage" aria-label="Broadcast transport bar">

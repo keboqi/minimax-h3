@@ -10,6 +10,7 @@ function editor() {
   const element = (id) => {
     if (!nodes.has(id)) nodes.set(id, {
       value: "", dataset: {}, classList: { add() {}, remove() {}, toggle() {} },
+      setAttribute() {},
       addEventListener(name, fn) { this[name] = fn; },
     });
     return nodes.get(id);
@@ -437,4 +438,21 @@ test("Step 1 background, Step 2 relationship, and backchannel_level edits persis
   await element("btn-save-script").click();
   assert.equal(server.scenes[0].haru_cues.background, "Shared chapter facts.");
   assert.equal(server.scenes[0].embed_prev_summary, true);
+});
+
+test("AI Planner defaults hidden when chapters exist, opens for blank episodes, and relationship persists", async () => {
+  const { element, state, server } = editor();
+  // Existing episode already has 1 chapter -> planner defaults hidden.
+  assert.equal(state.plannerOpen, false);
+
+  // Toggling planner opens and closes it cleanly.
+  element("btn-toggle-planner").click();
+  assert.equal(state.plannerOpen, true);
+  element("btn-close-planner").click();
+  assert.equal(state.plannerOpen, false);
+
+  // Saving shared host chemistry persists `relationship` on PATCH.
+  element("card-relationship").value = "Longtime co-hosts and friendly rivals";
+  await element("btn-save-relationship").click();
+  assert.equal(server.relationship, "Longtime co-hosts and friendly rivals");
 });

@@ -847,6 +847,11 @@ class PodcastFastApiTests(unittest.TestCase):
                 page.goto(f"http://127.0.0.1:{port}/podcast/?__theme=light", wait_until="networkidle")
                 self.assertEqual(page.evaluate("document.documentElement.dataset.theme"), "light")
 
+                # Planner defaults hidden when an episode already has chapters; toggle it open to re-plan.
+                self.assertFalse(page.is_visible("#script-planner-rail"))
+                page.click("#btn-toggle-planner")
+                self.assertTrue(page.is_visible("#script-planner-rail"))
+
                 # Switch to Copy prompt & Parse tab, copy prompt, and parse pasted JSON reply.
                 page.click("#tab-writer-paste")
                 self.assertTrue(page.is_visible("#panel-writer-paste"))

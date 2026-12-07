@@ -120,7 +120,8 @@
     vram: null,
     step: "script",
     lastEpisodeStep: "script",
-    plannerOpen: true,
+    plannerOpen: false,
+    musicDrawerOpen: false,
     scriptLayout: "split",
     sceneIdx: 0,
     hostSlot: "host_a",
@@ -686,6 +687,7 @@
       syncAudioSrc($("cue-edit-audio"), "", "");
       liveSim.resetForProjectSwitch();
       mixer.syncFromProject(data.project);
+      state.plannerOpen = (data.project.scenes || []).length === 0;
     }
     if ("live_take_id" in data && (switched || !liveSim.active)) liveSim.takeId = data.live_take_id;
     if (data.projects) state.projects = data.projects;
@@ -713,6 +715,7 @@
   const PERSISTED_KEYS = [
     "title",
     "language",
+    "relationship",
     "topic_or_draft",
     "input_mode",
     "export_sample_rate",
@@ -861,10 +864,19 @@
     if (spkA) {
       $("rail-host-a-name").textContent = spkA.name || "Host A";
       $("rail-host-a-meta").textContent = spkA.preset_id ? fmtPan(spkA.pan) : "Unbound";
+      const liveA = $("live-bridge-host-a");
+      if (liveA) liveA.textContent = `${spkA.name || "Host A"} (${spkA.preset_id ? fmtPan(spkA.pan) : "Unbound"})`;
     }
     if (spkB) {
       $("rail-host-b-name").textContent = spkB.name || "Host B";
       $("rail-host-b-meta").textContent = spkB.preset_id ? fmtPan(spkB.pan) : "Unbound";
+      const liveB = $("live-bridge-host-b");
+      if (liveB) liveB.textContent = `${spkB.name || "Host B"} (${spkB.preset_id ? fmtPan(spkB.pan) : "Unbound"})`;
+    }
+    const liveCh = $("live-bridge-chapter");
+    if (liveCh) {
+      const curSc = activeScene();
+      liveCh.textContent = curSc ? `${curSc.scene_id} · ${curSc.title}` : "No chapters yet";
     }
 
     const doneMap = {
@@ -882,9 +894,11 @@
     $("pipeline-stepper").classList.toggle("is-live-mode", isLiveMode);
 
     const plannerBtn = $("btn-toggle-planner");
-    plannerBtn.hidden = state.step !== "script";
-    plannerBtn.setAttribute("aria-pressed", String(state.plannerOpen));
-    $("script-planner-rail").hidden = !state.plannerOpen;
+    if (plannerBtn) {
+      plannerBtn.setAttribute("aria-pressed", String(state.plannerOpen));
+    }
+    const plannerRail = $("script-planner-rail");
+    if (plannerRail) plannerRail.hidden = !state.plannerOpen;
 
     const nextMap = {
       script: ["speakers", "Next: Cast & Voices"],
@@ -971,9 +985,16 @@
     }
 
     const listEl = $("scene-list");
+    const hasMixMaster = Boolean(state.exports?.podcast_master_stereo);
     listEl.replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
-      const opener = sc.first_speaker === "host_b" ? state.project.speakers.host_b.name : state.project.speakers.host_a.name;
+      const isB = sc.first_speaker === "host_b";
+      const opener = isB ? state.project.speakers.host_b.name : state.project.speakers.host_a.name;
+      const scriptOk = (sc.display_script || []).length > 0;
+      const renderOk = Boolean(row.rendered_stems) && !sc.needs_retake;
+      const renderWarn = Boolean(sc.needs_retake);
+      const alignOk = Boolean(row.rendered_stems && !row.needs_align && ((sc.words || []).length > 0 || (row.word_count || 0) > 0));
+      const alignWarn = Boolean(row.needs_align);
       return h("button", {
         type: "button",
         class: "scene-item",
@@ -984,7 +1005,18 @@
           h("strong", { text: `${sc.scene_id} · ${sc.title}` }),
           h("span", { class: "mono small muted", text: `${((row.duration_ms || 0) / 1000).toFixed(1)}s` }),
         ),
-        h("span", { class: "small muted", text: `${sc.display_script.length} turns · First: ${opener}` }),
+        h("div", { class: "row-between small muted" },
+          h("span", { class: "row-gap-sm" },
+            h("span", { class: `host-dot ${isB ? "is-b" : "is-a"}`, "aria-hidden": "true" }),
+            h("span", { text: `${opener} · ${sc.display_script.length} beats` }),
+          ),
+          h("span", { class: "scene-stage-dots", title: "Chapter stage status: Script · Render · Align · Mix" },
+            h("span", { class: `stage-dot ${scriptOk ? "is-ok" : ""}`, text: "S" }),
+            h("span", { class: `stage-dot ${renderOk ? "is-ok" : (renderWarn ? "is-warn" : "")}`, text: "R" }),
+            h("span", { class: `stage-dot ${alignOk ? "is-ok" : (alignWarn ? "is-warn" : "")}`, text: "A" }),
+            h("span", { class: `stage-dot ${hasMixMaster && renderOk ? "is-ok" : ""}`, text: "M" }),
+          ),
+        ),
       );
     }));
 
@@ -1430,6 +1462,11 @@
       evictRenderBtn.disabled = !haruReady || jobBusy;
       evictRenderBtn.title = !haruReady ? NO_HARU_TIP : (jobBusy ? JOB_BUSY_TIP : "");
     }
+    const renderSum = $("render-chapters-summary");
+    if (renderSum) {
+      const doneCnt = tl.scenes.filter((r) => r.rendered_stems).length;
+      renderSum.textContent = `${doneCnt}/${scenes.length} done`;
+    }
     $("render-scene-strip").replaceChildren(...scenes.map((sc, idx) => {
       const row = tl.scenes[idx] || {};
       const effLang = effectiveSceneLangCode(sc).toUpperCase();
@@ -1437,13 +1474,13 @@
       const statusText = isRendering
         ? "Rendering…"
         : sc.needs_retake
-          ? "Flagged for Retake"
-          : (row.rendered_stems ? "Stems Ready" : "Unrendered");
+          ? "Retake"
+          : (row.rendered_stems ? "Stems Ready" : "Pending");
       const badgeCls = isRendering
         ? "chip"
         : sc.needs_retake
           ? "chip chip-warn"
-          : (row.rendered_stems ? "chip chip-ok" : "");
+          : (row.rendered_stems ? "chip chip-ok" : "chip-outline");
       const dec = sc.decision && sc.decision.status === "done" ? sc.decision : null;
       const scoreBadge = dec
         ? h("span", {
@@ -1452,6 +1489,9 @@
           title: `Gemini Decision: ${dec.score}/100 (${dec.label || ""})`,
         })
         : null;
+      const tailHint = idx === 0
+        ? "12 s Cast Anchor"
+        : `↓ 3.5 s ${scenes[idx - 1]?.scene_id || "prev"} tail`;
       return h("button", {
         type: "button",
         class: `strip-tile ${isRendering ? "is-rendering" : ""}`,
@@ -1464,12 +1504,12 @@
       },
         h("div", { class: "row-between" },
           h("span", { class: "mono small", text: `${sc.scene_id} · ${effLang}` }),
-          h("span", { class: "mono small muted", text: fmtTime(row.start_ms || 0) }),
+          h("span", { class: "row-gap-sm" }, scoreBadge, h("span", { class: badgeCls, text: statusText })),
         ),
         h("strong", { text: sc.title }),
         h("div", { class: "row-between small muted" },
-          h("span", { class: "mono", text: `${row.frames || 0}f · ${((row.duration_ms || 0) / 1000).toFixed(2)}s` }),
-          h("span", { class: "row-gap-sm" }, scoreBadge, h("span", { class: badgeCls, text: statusText })),
+          h("span", { text: tailHint }),
+          h("span", { class: "mono", text: `${((row.duration_ms || 0) / 1000).toFixed(1)}s` }),
         ),
       );
     }));
@@ -1856,6 +1896,9 @@
     const proposeStatus = $("sfx-propose-status");
     if (proposeStatus) proposeStatus.hidden = !proposeBusy;
 
+    const alignSum = $("align-chapters-summary");
+    if (alignSum) alignSum.textContent = `${totalSfxCount} SFX`;
+
     const activeSceneIds = new Set(state.activeRun?.progress?.active_scenes || []);
     $("align-scene-tabs").replaceChildren(...scenes.map((sc, idx) => {
       const isActiveJob = jobBusy && activeSceneIds.has(sc.scene_id);
@@ -1863,18 +1906,42 @@
       const needsAlign = typeof tlRow.needs_align === "boolean"
         ? tlRow.needs_align
         : Boolean(tlRow.rendered_stems && !(sc.words || []).length);
-      const alignTag = needsAlign ? " · ⚠ align" : "";
+      const wordCnt = (sc.words || []).length || tlRow.word_count || 0;
+      const sfxCnt = (sc.sfx_cues || []).length;
+      const badgeText = isActiveJob
+        ? "Aligning…"
+        : needsAlign
+          ? "Needs Align"
+          : (tlRow.rendered_stems && wordCnt > 0 ? "Aligned" : (tlRow.rendered_stems ? "Stems Only" : "Pending Step 3"));
+      const badgeCls = isActiveJob
+        ? "chip"
+        : needsAlign
+          ? "chip chip-warn"
+          : (tlRow.rendered_stems && wordCnt > 0 ? "chip chip-ok" : "chip-outline");
       return h("button", {
         type: "button",
-        class: "btn btn-xs",
+        class: `strip-tile ${isActiveJob ? "is-rendering" : ""}`,
         "aria-pressed": String(idx === state.sceneIdx),
         title: needsAlign ? `${sc.scene_id} stems were rendered or regenerated and need alignment` : "",
-        text: `${sc.scene_id}${alignTag} (${(sc.sfx_cues || []).length} SFX)${isActiveJob ? " · …" : ""}`,
         onclick: () => { state.sceneIdx = idx; state.selectedWordId = ""; state.selectedCueIdx = 0; renderStep4Align(); },
-      });
+      },
+        h("div", { class: "row-between" },
+          h("span", { class: "mono small", text: sc.scene_id }),
+          h("span", { class: badgeCls, text: badgeText }),
+        ),
+        h("strong", { text: sc.title }),
+        h("div", { class: "row-between small muted mono" },
+          h("span", { text: `${wordCnt}w` }),
+          h("span", { class: sfxCnt ? "sfx-text" : "", text: `${sfxCnt} SFX` }),
+        ),
+      );
     }));
 
     const sc = activeScene();
+    const alignTitle = $("align-inspector-title");
+    if (alignTitle) {
+      alignTitle.textContent = sc ? `Isolated Word Timeline · ${sc.scene_id} ${sc.title}` : "Isolated Word Timeline";
+    }
     const activeRow = tl.scenes[state.sceneIdx] || {};
     const alignOneBtn = $("btn-align-one");
     if (alignOneBtn) {
@@ -2031,9 +2098,19 @@
           return h("button", {
             type: "button",
             class: `word-chip ${state.selectedWordId === w.id ? "is-picked" : ""} ${w.overlap ? "is-ovl" : ""}`,
-            onclick: () => { state.selectedWordId = w.id; renderStep4Align(); },
+            onclick: () => {
+              state.selectedWordId = w.id;
+              if (tag) {
+                const cIdx = (sc.sfx_cues || []).findIndex((c) => c.cue_id === tag);
+                if (cIdx >= 0) state.selectedCueIdx = cIdx;
+              }
+              renderStep4Align();
+            },
           },
-            h("span", { text: `${w.word}${w.overlap ? " [OVL]" : ""}${tag ? ` [${tag}]` : ""}` }),
+            h("span", { class: "word-chip-top" },
+              h("span", { text: `${w.word}${w.overlap ? " [OVL]" : ""}` }),
+              tag ? h("span", { class: "word-sfx-pin", text: tag }) : null,
+            ),
             h("span", { class: "w-ms mono", text: `${w.id} · ${w.start_ms}–${w.end_ms}ms` }),
           );
         }),
@@ -2298,6 +2375,19 @@
     ));
     const bundle = $("btn-download-bundle");
     const ready = tlScenes.length > 0 && tlScenes.every((scene) => scene.rendered_stems);
+    const readyStems = $("export-ready-stems");
+    if (readyStems) {
+      const doneStems = tlScenes.filter((s) => s.rendered_stems).length;
+      readyStems.textContent = `${doneStems}/${tlScenes.length} Stems`;
+      readyStems.className = `chip mono ${ready ? "chip-ok" : "chip-warn"}`;
+    }
+    const readyAlign = $("export-ready-align");
+    if (readyAlign) {
+      const wCnt = (state.timeline?.words || []).length;
+      const sCnt = (state.timeline?.sfx_cues || []).length;
+      readyAlign.textContent = `${wCnt} Words · ${sCnt} SFX`;
+      readyAlign.className = `chip mono ${wCnt > 0 ? "chip-ok" : ""}`;
+    }
     if (ready) bundle.href = `/podcast/api/project/export.zip?id=${pid}`;
     else bundle.removeAttribute("href");
     bundle.setAttribute("aria-disabled", String(!ready));
@@ -2369,6 +2459,13 @@
 
   function renderTrack4Music() {
     if (!state.project) return;
+    const drawerBody = $("music-drawer-body");
+    const drawerBtn = $("btn-toggle-music-drawer");
+    if (drawerBody) drawerBody.hidden = !state.musicDrawerOpen;
+    if (drawerBtn) {
+      drawerBtn.setAttribute("aria-expanded", String(state.musicDrawerOpen));
+      drawerBtn.textContent = state.musicDrawerOpen ? "Hide Music Controls" : "Configure Music / Ducking";
+    }
     const bus = state.project.music_bus || {};
     const pid = encodeURIComponent(state.project.project_id);
     const hasTrack = Boolean(state.musicReady && bus.file);
@@ -2597,6 +2694,24 @@
     state.lastEpisodeStep = "speakers";
     state.step = "speakers";
     renderAll();
+  });
+
+  const navToStep = (target) => {
+    if (target && target !== "live") state.lastEpisodeStep = target;
+    state.step = target;
+    renderAll();
+  };
+  $("btn-script-goto-cast")?.addEventListener("click", () => navToStep("speakers"));
+  $("btn-script-try-live")?.addEventListener("click", () => navToStep("live"));
+  $("btn-speakers-try-live")?.addEventListener("click", () => navToStep("live"));
+  $("btn-render-goto-script")?.addEventListener("click", () => navToStep("script"));
+  $("btn-render-goto-align")?.addEventListener("click", () => navToStep("align"));
+  $("btn-live-goto-cast")?.addEventListener("click", () => navToStep("speakers"));
+  $("btn-live-goto-script")?.addEventListener("click", () => navToStep("script"));
+  $("btn-live-goto-render")?.addEventListener("click", () => navToStep("render"));
+  $("btn-toggle-music-drawer")?.addEventListener("click", () => {
+    state.musicDrawerOpen = !state.musicDrawerOpen;
+    renderTrack4Music();
   });
 
   document.querySelectorAll("#script-layout-seg button").forEach((b) => {
@@ -2926,6 +3041,7 @@
       });
       $("script-paste-reply").value = "";
       state.sceneIdx = 0;
+      if ((res.project?.scenes || []).length > 0) state.plannerOpen = false;
       clearDirty();
       setProjectPayload(res);
       const warn = (res.warnings || []).join(" ");
@@ -2952,6 +3068,7 @@
           writer: currentWriterPayload(),
         });
         state.sceneIdx = 0;
+        if ((res.project?.scenes || []).length > 0) state.plannerOpen = false;
         clearDirty();
         setProjectPayload(res);
         const warn = (res.warnings || []).join(" ");
@@ -2968,6 +3085,13 @@
       renderStep2Speakers();
     });
   });
+
+  $("btn-save-relationship")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    state.project.relationship = ($("card-relationship")?.value || "").trim();
+    await persistProject({ relationship: state.project.relationship });
+    toast("Saved shared host chemistry.");
+  }));
 
   $("btn-save-host-card").addEventListener("click", guard(async () => {
     if (!state.project) return;
