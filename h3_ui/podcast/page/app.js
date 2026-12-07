@@ -2284,9 +2284,9 @@
       enabledEl.disabled = !hasTrack && !bus.enabled;
     }
     const duckEl = $("music-bus-ducking");
-    if (duckEl) duckEl.checked = bus.ducking !== false;
+    if (duckEl) duckEl.checked = Boolean(bus.ducking);
 
-    const gainDb = Number.isFinite(Number(bus.gain_db)) ? Number(bus.gain_db) : linearToDb(mixer.vol.music);
+    const gainDb = bus.gain_db != null && Number.isFinite(Number(bus.gain_db)) ? Number(bus.gain_db) : linearToDb(mixer.vol.music);
     const gainEl = $("music-bus-gain");
     if (gainEl && document.activeElement !== gainEl) gainEl.value = String(gainDb);
     const gainValEl = $("music-bus-gain-val");
@@ -2295,11 +2295,11 @@
     const duckDepth = Number.isFinite(Number(bus.duck_depth_db)) ? Number(bus.duck_depth_db) : 7.5;
     const duckDepthEl = $("music-bus-duck-depth");
     if (duckDepthEl) {
-      duckDepthEl.disabled = bus.ducking === false;
+      duckDepthEl.disabled = !bus.ducking;
       if (document.activeElement !== duckDepthEl) duckDepthEl.value = String(duckDepth);
     }
     const duckDepthValEl = $("music-bus-duck-depth-val");
-    if (duckDepthValEl) duckDepthValEl.textContent = bus.ducking === false ? "Off" : `−${duckDepth.toFixed(1)} dB`;
+    if (duckDepthValEl) duckDepthValEl.textContent = !bus.ducking ? "Off" : `−${duckDepth.toFixed(1)} dB`;
 
     const chip = $("music-status-chip");
     if (chip) {
@@ -3608,7 +3608,7 @@
           sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
           music_bus: {
             enabled: Boolean(state.project.music_bus?.enabled),
-            ducking: state.project.music_bus?.ducking !== false,
+            ducking: Boolean(state.project.music_bus?.ducking),
             pan: mixer.pan.music,
             gain_db: linearToDb(mixer.vol.music),
           },

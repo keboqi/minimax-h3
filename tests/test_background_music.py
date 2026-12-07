@@ -251,6 +251,9 @@ class PodcastTrack4AndCrossStudioTests(unittest.TestCase):
 
     def test_podcast_generate_all_three_models_and_4bus_mix_export(self):
         pid, pdir = self._create_rendered_podcast()
+        initial = self._ok(self.client.get(f"/podcast/api/project?id={pid}"))
+        self.assertFalse(initial["project"]["music_bus"]["ducking"])
+        self.assertEqual(initial["project"]["music_bus"]["gain_db"], -6.0)
         boot = self._ok(self.client.get("/podcast/api/boot"))
         model_ids = [m["id"] for m in boot["music_models"]]
         self.assertEqual(model_ids, ["music", "yue2", "stable_audio"])

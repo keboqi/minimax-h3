@@ -278,9 +278,9 @@ def default_music_bus() -> dict[str, Any]:
         "preset_name": "",
         "model": MUSIC_MODEL_MUSIC3,
         "prompt": "",
-        "gain_db": 0.0,
+        "gain_db": -6.0,
         "pan": 0.0,
-        "ducking": True,
+        "ducking": False,
         "duck_depth_db": 7.5,
         "duration_s": DEFAULT_LOOP_SECONDS,
     }
@@ -1007,7 +1007,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         "prompt": str(raw_music_bus.get("prompt") or "").strip()[:2000],
         "gain_db": music_gain,
         "pan": music_pan,
-        "ducking": bool(raw_music_bus.get("ducking", True)),
+        "ducking": bool(raw_music_bus.get("ducking", False)),
         "duck_depth_db": music_duck_db,
         "duration_s": music_duration,
     }

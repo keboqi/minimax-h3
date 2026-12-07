@@ -721,7 +721,7 @@ def _build_episode_music_track_24k(
         apply_fade=False,
     )
 
-    if bool(music_bus.get("ducking", True)):
+    if bool(music_bus.get("ducking", False)):
         speech_activity = np.maximum(np.abs(full_a_24[:total_samples]), np.abs(full_b_24[:total_samples]))
         depth_db = max(0.0, min(18.0, float(music_bus.get("duck_depth_db", 7.5))))
         if depth_db > 0.05 and float(np.max(speech_activity)) > 1e-4:
@@ -821,7 +821,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
     spk_a = project["speakers"]["host_a"]
     spk_b = project["speakers"]["host_b"]
     sfx_bus = project.get("sfx_bus") or {"gain_db": 0.0, "pan": 0.0}
-    music_bus = project.get("music_bus") or {"gain_db": 0.0, "pan": 0.0}
+    music_bus = project.get("music_bus") or {"gain_db": -6.0, "pan": 0.0}
 
     gain_a = float(10.0 ** (float(spk_a.get("volume_db", -0.5)) / 20.0))
     gain_b = float(10.0 ** (float(spk_b.get("volume_db", -0.5)) / 20.0))
@@ -833,7 +833,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         + _apply_stereo_pan(track_sfx * gain_sfx, float(sfx_bus.get("pan", 0.0)))
     )
     if track_music is not None:
-        gain_music = float(10.0 ** (float(music_bus.get("gain_db", 0.0)) / 20.0))
+        gain_music = float(10.0 ** (float(music_bus.get("gain_db", -6.0)) / 20.0))
         stereo = stereo + _apply_stereo_pan(track_music * gain_music, float(music_bus.get("pan", 0.0)))
     mastered = pcm.master(stereo, export_sr, target_lufs=-16.0)
     out_master = pcm.write_wav(mastered, export_sr, export_dir / "podcast_master_stereo.wav")

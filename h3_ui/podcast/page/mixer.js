@@ -22,7 +22,7 @@ window.H3PodcastMixer = (() => {
       analysers: { a: null, b: null, sfx: null, music: null },
       hasTrack: { a: false, b: false, sfx: false, music: false },
       vuData: null,
-      vol: { a: 0.95, b: 0.95, sfx: 1.0, music: 1.0 },
+      vol: { a: 0.95, b: 0.95, sfx: 1.0, music: 0.5 },
       pan: { a: -0.2, b: 0.2, sfx: 0.0, music: 0.0 },
       mute: { a: false, b: false, sfx: false, music: false },
       solo: { a: false, b: false, sfx: false, music: false },
@@ -170,13 +170,14 @@ window.H3PodcastMixer = (() => {
     function syncFromProject(project) {
       const { host_a, host_b } = project.speakers;
       const sfx = project.sfx_bus || { pan: 0.0, gain_db: 0.0 };
-      const music = project.music_bus || { pan: 0.0, gain_db: 0.0 };
+      const music = project.music_bus || { pan: 0.0, gain_db: -6.0 };
+      const musicDb = music.gain_db != null ? Number(music.gain_db) : -6.0;
       mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan, music: Number(music.pan || 0) };
       mixer.vol = {
         a: 10 ** (host_a.volume_db / 20),
         b: 10 ** (host_b.volume_db / 20),
         sfx: 10 ** (sfx.gain_db / 20),
-        music: 10 ** (Number(music.gain_db || 0) / 20),
+        music: 10 ** (musicDb / 20),
       };
       mixer.mute = { a: false, b: false, sfx: false, music: false };
       mixer.solo = { a: false, b: false, sfx: false, music: false };

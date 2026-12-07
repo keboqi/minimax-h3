@@ -1089,8 +1089,8 @@
                 </div>
                 <div class="bus-vu-track" id="bus-vu-music" aria-hidden="true"></div>
                 <div class="bus-sliders">
-                  <label class="small muted">Vol <input type="range" id="bus-vol-music" min="0" max="2" step="0.001" value="1.0"></label>
-                  <span class="mono small bus-db" id="bus-db-music">0.0 dB</span>
+                  <label class="small muted">Vol <input type="range" id="bus-vol-music" min="0" max="2" step="0.001" value="0.5"></label>
+                  <span class="mono small bus-db" id="bus-db-music">−6.0 dB</span>
                   <label class="small muted">Pan <input type="range" id="bus-pan-music" min="-1" max="1" step="0.05" value="0"></label>
                   <span class="mono small" id="bus-pan-label-music">Center</span>
                 </div>
@@ -1112,7 +1112,7 @@
                   <span>Enable in mix</span>
                 </label>
                 <label class="inline-field small" title="Smoothly duck Track 4 under Host A &amp; Host B dialogue">
-                  <input type="checkbox" id="music-bus-ducking" checked>
+                  <input type="checkbox" id="music-bus-ducking">
                   <span>Duck under dialogue</span>
                 </label>
               </div>
@@ -1122,16 +1122,16 @@
               <label class="field">
                 <span class="row-between">
                   <span class="label">Music Volume (Track 4 level)</span>
-                  <strong class="mono small" id="music-bus-gain-val">0.0 dB (100%)</strong>
+                  <strong class="mono small" id="music-bus-gain-val">−6.0 dB (50%)</strong>
                 </span>
-                <input type="range" id="music-bus-gain" min="-24" max="6" step="0.5" value="0" aria-label="Track 4 background music volume">
+                <input type="range" id="music-bus-gain" min="-24" max="6" step="0.5" value="-6" aria-label="Track 4 background music volume">
               </label>
               <label class="field">
                 <span class="row-between">
                   <span class="label">Dialogue Ducking Depth</span>
-                  <strong class="mono small" id="music-bus-duck-depth-val">−7.5 dB</strong>
+                  <strong class="mono small" id="music-bus-duck-depth-val">Off</strong>
                 </span>
-                <input type="range" id="music-bus-duck-depth" min="0" max="18" step="0.5" value="7.5" aria-label="Dialogue ducking depth">
+                <input type="range" id="music-bus-duck-depth" min="0" max="18" step="0.5" value="7.5" disabled aria-label="Dialogue ducking depth">
               </label>
             </div>
 
