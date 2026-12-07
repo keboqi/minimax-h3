@@ -1042,6 +1042,10 @@
     $("edit-scene-id").textContent = sc.scene_id;
     $("edit-scene-title").value = sc.title;
     $("edit-scene-duration").value = String(sc.target_duration_s || 60);
+    const embedPrevCb = $("edit-embed-prev-summary");
+    const embedPrevWrap = $("edit-embed-prev-wrap");
+    if (embedPrevCb) embedPrevCb.checked = Boolean(sc.embed_prev_summary);
+    if (embedPrevWrap) embedPrevWrap.hidden = state.sceneIdx <= 0;
     const scLangSel = $("edit-scene-language");
     if (scLangSel) {
       populateLanguageSelect(scLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
@@ -2791,6 +2795,13 @@
 
   $("topic-or-draft").addEventListener("input", (e) => { if (state.project) { state.project.topic_or_draft = e.target.value; markDirty(); } });
   $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.title = e.target.value; markDirty(); } });
+  $("edit-embed-prev-summary")?.addEventListener("change", (e) => {
+    const sc = activeScene();
+    if (!sc) return;
+    sc.embed_prev_summary = Boolean(e.target.checked);
+    markDirty();
+    if (state.showCardPreview) refreshCardPreview();
+  });
   $("edit-background")?.addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.background = e.target.value; markDirty(); } });
   $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.situation_a = e.target.value; markDirty(); } });
   $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.situation_b = e.target.value; markDirty(); } });
@@ -2837,6 +2848,7 @@
       first_speaker: "host_a",
       guidance_scale: 1.7,
       director_tweak: "",
+      embed_prev_summary: false,
       display_script: [
         { speaker: "host_a", cue: "", text: "" },
         { speaker: "host_b", cue: "", text: "" },

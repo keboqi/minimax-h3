@@ -2172,11 +2172,19 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertIn("1. [Alex · Warm show intro", card_b0["instructions"])
         self.assertIn("2. [YOU · Chuckle + 10B active MoE reveal]", card_b0["instructions"])
 
-        # Middle chapter forbids re-introducing the podcast and carries previous chapter summary.
+        # Middle chapter forbids re-introducing the podcast and omits previous chapter summary by default
+        # (so Haru steps straight into the new chapter), embedding it only when embed_prev_summary=True.
+        self.assertFalse(en_proj["scenes"][1]["embed_prev_summary"])
         card_a1, card_b1, _ = speakers.compile_scene_cards(en_proj, 1)
         self.assertIn("without re-introducing the show", card_a1["instructions"])
-        self.assertIn("NVFP4 really keeps 122B", card_a1["instructions"])
+        self.assertNotIn("NVFP4 really keeps 122B", card_a1["instructions"])
+        self.assertNotIn("Cold Open & The 122B Latency Myth", card_a1["instructions"])
         self.assertIn("You speak first to kick off this chapter", card_b1["instructions"])
+
+        en_proj["scenes"][1]["embed_prev_summary"] = True
+        card_a1_prev, _, _ = speakers.compile_scene_cards(en_proj, 1)
+        self.assertIn("NVFP4 really keeps 122B", card_a1_prev["instructions"])
+        self.assertIn("Cold Open & The 122B Latency Myth", card_a1_prev["instructions"])
 
         # Closing chapter instructs wrap-up / sign-off; Chinese cards localize all new direction blocks.
         card_a3, _, _ = speakers.compile_scene_cards(en_proj, 3)

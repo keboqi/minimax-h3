@@ -1051,6 +1051,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "first_speaker": first_speaker,
         "guidance_scale": round(guidance, 2),
         "director_tweak": str(raw.get("director_tweak") or "").strip()[:500],
+        "embed_prev_summary": bool(raw.get("embed_prev_summary", False)),
         "needs_retake": bool(raw.get("needs_retake", False)),
         "take_pinned": bool(raw.get("take_pinned", False)),
         "display_script": display_script,

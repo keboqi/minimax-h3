@@ -59,7 +59,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Let {partner} pick up first off that remark, then jump right back into the banter.",
         "chapter_opening": "Chapter 1/{total} ({title}): Brief warm welcome and jump straight into the hook.",
         "chapter_middle": "Chapter {num}/{total} ({title}): Mid-episode continuing right after {prev}—jump straight into the thread without re-introducing the show.",
+        "chapter_middle_fresh": "Chapter {num}/{total} ({title}): Mid-episode—jump straight into this chapter without re-introducing the show.",
         "chapter_closing": "Chapter {num}/{total} ({title}): Final chapter continuing from {prev}—land the takeaway and close warmly.",
+        "chapter_closing_fresh": "Chapter {num}/{total} ({title}): Final chapter—jump straight into this chapter, land the takeaway, and close warmly.",
         "prev_context_prefix": "Previous chapter just ended on: ",
         "beats_header": "Beats to cover in order (riff naturally—every turn adds a fresh angle, fact, or reaction):",
         "self_tag": "YOU",
@@ -92,7 +94,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "先让{partner}顺着刚才那句话接上，你听完立刻自然接梗互动。",
         "chapter_opening": "第 1/{total} 章（{title}）：简短热情问候并直接切入核心看点。",
         "chapter_middle": "第 {num}/{total} 章（{title}）：中段紧接上一章（{prev}）自然推进，直接往下聊不重新开场。",
+        "chapter_middle_fresh": "第 {num}/{total} 章（{title}）：节目中段，直接切入本章话题，不重新开场或问候听众。",
         "chapter_closing": "第 {num}/{total} 章（{title}）：最终章承接上一章（{prev}），收束核心观点并温暖道别。",
+        "chapter_closing_fresh": "第 {num}/{total} 章（{title}）：最终章，直接切入本章并收束核心观点、温暖道别。",
         "prev_context_prefix": "上一章结尾：",
         "beats_header": "按顺序自然展开以下节拍（用自己的话聊透，每次接话推进新角度或具体事实）：",
         "self_tag": "你",
@@ -125,7 +129,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "まず{partner}に続けてもらい、直後にテンポよく掛け合ってください。",
         "chapter_opening": "第1/{total}章（{title}）：明るく挨拶してすぐテーマに入ります。",
         "chapter_middle": "第{num}/{total}章（{title}）：前のチャプター（{prev}）からそのまま続けてください（番組紹介や挨拶は不要です）。",
+        "chapter_middle_fresh": "第{num}/{total}章（{title}）：番組中盤です。そのまま本章のテーマに入ってください（番組紹介や挨拶は不要です）。",
         "chapter_closing": "第{num}/{total}章（{title}）：{prev}を受けて要点をまとめ、温かく締めくくってください。",
+        "chapter_closing_fresh": "第{num}/{total}章（{title}）：最終章です。そのまま本章に入り、要点をまとめて温かく締めくくってください。",
         "prev_context_prefix": "直前のチャプターの終わり：",
         "beats_header": "以下のビート順に自然に会話を進めてください（毎ターン新しい視点や具体例を添えて）：",
         "self_tag": "あなた",
@@ -158,7 +164,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "{partner}가 먼저 이어가면 바로 호응하며 대화를 주고받으세요.",
         "chapter_opening": "챕터 1/{total} ({title}): 짧게 인사하고 바로 핵심 주제로 들어가세요.",
         "chapter_middle": "챕터 {num}/{total} ({title}): 이전 챕터({prev})에서 바로 이어가며 다시 인사하지 마세요.",
+        "chapter_middle_fresh": "챕터 {num}/{total} ({title}): 방송 중반입니다. 다시 인사하지 말고 바로 이 챕터 주제로 들어가세요.",
         "chapter_closing": "챕터 {num}/{total} ({title}): {prev}에 이어 핵심을 정리하고 따뜻하게 마무리하세요.",
+        "chapter_closing_fresh": "챕터 {num}/{total} ({title}): 마지막 챕터입니다. 바로 이 챕터로 들어가 핵심을 정리하고 따뜻하게 마무리하세요.",
         "prev_context_prefix": "직전 챕터 마무리: ",
         "beats_header": "다음 비트 순서대로 자연스럽게 전개하세요 (매 턴 새 관점이나 구체적 사실 추가):",
         "self_tag": "당신",
@@ -191,7 +199,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Deja que {partner} retome esa idea y responde al instante con naturalidad.",
         "chapter_opening": "Capítulo 1/{total} ({title}): Saludo breve y directo al tema central.",
         "chapter_middle": "Capítulo {num}/{total} ({title}): Continúa justo después de {prev} sin volver a presentar el pódcast.",
+        "chapter_middle_fresh": "Capítulo {num}/{total} ({title}): En medio del episodio—entra directo en este capítulo sin volver a presentar el pódcast.",
         "chapter_closing": "Capítulo {num}/{total} ({title}): Continúa desde {prev}, remata la conclusión y despídete con calidez.",
+        "chapter_closing_fresh": "Capítulo {num}/{total} ({title}): Capítulo final—entra directo en el tema, remata la conclusión y despídete con calidez.",
         "prev_context_prefix": "El capítulo anterior terminó en: ",
         "beats_header": "Puntos en orden para improvisar con naturalidad (cada turno aporta un dato o ángulo nuevo):",
         "self_tag": "TÚ",
@@ -224,7 +234,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Laissez {partner} reprendre puis rebondissez aussitôt avec naturel.",
         "chapter_opening": "Chapitre 1/{total} ({title}) : Bref accueil et entrée directe dans le sujet.",
         "chapter_middle": "Chapitre {num}/{total} ({title}) : Suite directe après {prev}, sans réintroduire l'émission.",
+        "chapter_middle_fresh": "Chapitre {num}/{total} ({title}) : En cours d'épisode—entrez directement dans ce chapitre sans réintroduire l'émission.",
         "chapter_closing": "Chapitre {num}/{total} ({title}) : Poursuivez depuis {prev}, posez la conclusion et dites au revoir chaleureusement.",
+        "chapter_closing_fresh": "Chapitre {num}/{total} ({title}) : Dernier chapitre—entrez directement dans le sujet, posez la conclusion et dites au revoir chaleureusement.",
         "prev_context_prefix": "Le chapitre précédent vient de se terminer sur : ",
         "beats_header": "Temps forts dans l'ordre (improvisez naturellement en apportant un angle neuf à chaque tour) :",
         "self_tag": "VOUS",
@@ -257,7 +269,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Lass {partner} kurz anknüpfen und steige dann direkt wieder ein.",
         "chapter_opening": "Kapitel 1/{total} ({title}): Kurze Begrüßung und direkter Einstieg ins Thema.",
         "chapter_middle": "Kapitel {num}/{total} ({title}): Knüpfe nahtlos an {prev} an, ohne den Podcast neu vorzustellen.",
+        "chapter_middle_fresh": "Kapitel {num}/{total} ({title}): Mitten in der Folge—steige direkt in dieses Kapitel ein, ohne den Podcast neu vorzustellen.",
         "chapter_closing": "Kapitel {num}/{total} ({title}): Knüpfe an {prev} an, ziehe das Fazit und verabschiede dich herzlich.",
+        "chapter_closing_fresh": "Kapitel {num}/{total} ({title}): Abschlusskapitel—steige direkt ein, ziehe das Fazit und verabschiede dich herzlich.",
         "prev_context_prefix": "Das vorherige Kapitel endete mit: ",
         "beats_header": "Gesprächspunkte in Reihenfolge (frei und natürlich entwickeln, jeder Beitrag bringt einen neuen Impuls):",
         "self_tag": "DU",
@@ -290,7 +304,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Deixe {partner} retomar primeiro e responda logo em seguida com naturalidade.",
         "chapter_opening": "Capítulo 1/{total} ({title}): Boas-vindas breves e entrada direta no gancho.",
         "chapter_middle": "Capítulo {num}/{total} ({title}): Continue direto de {prev} sem reapresentar o podcast.",
+        "chapter_middle_fresh": "Capítulo {num}/{total} ({title}): No meio do episódio—entre direto neste capítulo sem reapresentar o podcast.",
         "chapter_closing": "Capítulo {num}/{total} ({title}): Continue a partir de {prev}, entregue a conclusão e despeça-se com carinho.",
+        "chapter_closing_fresh": "Capítulo {num}/{total} ({title}): Capítulo final—entre direto no tema, entregue a conclusão e despeça-se com carinho.",
         "prev_context_prefix": "O capítulo anterior terminou em: ",
         "beats_header": "Tópicos em ordem para desenvolver naturalmente (cada fala traz um fato ou ângulo novo):",
         "self_tag": "VOCÊ",
@@ -323,7 +339,9 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "continue_second": "Дайте {partner} подхватить первым, затем сразу живо откликнитесь.",
         "chapter_opening": "Глава 1/{total} ({title}): Короткое приветствие и сразу к главной теме.",
         "chapter_middle": "Глава {num}/{total} ({title}): Продолжайте прямо после {prev}, не представляя подкаст заново.",
+        "chapter_middle_fresh": "Глава {num}/{total} ({title}): Середина выпуска — сразу переходите к этой главе, не представляя подкаст заново.",
         "chapter_closing": "Глава {num}/{total} ({title}): Плавно продолжите после {prev}, подведите итог и тепло попрощайтесь.",
+        "chapter_closing_fresh": "Глава {num}/{total} ({title}): Финальная глава — сразу переходите к теме, подведите итог и тепло попрощайтесь.",
         "prev_context_prefix": "Предыдущая глава закончилась на: ",
         "beats_header": "Опорные шаги по порядку (развивайте свободно, каждая реплика добавляет новый факт или ракурс):",
         "self_tag": "ВЫ",
@@ -1089,18 +1107,20 @@ def compile_render_card(
 
     if not is_continuation and chapter_index is not None and chapter_count is not None and chapter_count > 0:
         title_clean = str(chapter_title or f"Chapter {chapter_index + 1}").strip()
-        prev_clean = str(prev_chapter_title or f"Chapter {chapter_index}").strip()
+        prev_clean = str(prev_chapter_title or "").strip()
         if chapter_index == 0:
             sit_parts.append(_tmpl_str(tmpl, "chapter_opening").format(total=chapter_count, title=title_clean))
         elif chapter_index >= chapter_count - 1 and chapter_count > 1:
+            tpl_key = "chapter_closing" if prev_clean else "chapter_closing_fresh"
             sit_parts.append(
-                _tmpl_str(tmpl, "chapter_closing").format(
+                _tmpl_str(tmpl, tpl_key).format(
                     num=chapter_index + 1, total=chapter_count, title=title_clean, prev=prev_clean
                 )
             )
         else:
+            tpl_key = "chapter_middle" if prev_clean else "chapter_middle_fresh"
             sit_parts.append(
-                _tmpl_str(tmpl, "chapter_middle").format(
+                _tmpl_str(tmpl, tpl_key).format(
                     num=chapter_index + 1, total=chapter_count, title=title_clean, prev=prev_clean
                 )
             )
@@ -1331,6 +1351,7 @@ def compile_scene_cards(
     asymmetric_beats: bool = True,
     backchannel_level_a: str = "",
     backchannel_level_b: str = "",
+    embed_prev_summary: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Compile the exact pair of Haru cards (`card_a`, `card_b`, `lang`) for `project['scenes'][scene_index]`."""
     scenes = project.get("scenes") or []
@@ -1350,8 +1371,9 @@ def compile_scene_cards(
     eff_duration_s = int(target_duration_s if target_duration_s is not None else (scene.get("target_duration_s") or 60))
 
     prev_scene = scenes[scene_index - 1] if scene_index > 0 else None
-    prev_title = str(prev_scene.get("title") or prev_scene.get("scene_id") or "") if prev_scene else ""
-    prev_summary = _summarize_prev_chapter(prev_scene, name_a, name_b) if prev_scene else ""
+    use_prev_summary = bool(scene.get("embed_prev_summary", False)) if embed_prev_summary is None else bool(embed_prev_summary)
+    prev_title = str(prev_scene.get("title") or prev_scene.get("scene_id") or "") if (prev_scene and use_prev_summary) else ""
+    prev_summary = _summarize_prev_chapter(prev_scene, name_a, name_b) if (prev_scene and use_prev_summary) else ""
     next_scene = scenes[scene_index + 1] if scene_index + 1 < len(scenes) else None
     next_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
     beats = list(beats_override) if beats_override is not None else list(scene.get("display_script") or [])

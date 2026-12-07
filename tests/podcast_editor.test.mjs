@@ -432,6 +432,9 @@ test("Step 1 background, Step 2 relationship, and backchannel_level edits persis
   state.project.scenes[0].haru_cues = { background: "", situation_a: "", situation_b: "" };
   element("edit-background").input({ target: { value: "Shared chapter facts." } });
   assert.equal(state.project.scenes[0].haru_cues.background, "Shared chapter facts.");
+  element("edit-embed-prev-summary").change({ target: { checked: true } });
+  assert.equal(state.project.scenes[0].embed_prev_summary, true);
   await element("btn-save-script").click();
   assert.equal(server.scenes[0].haru_cues.background, "Shared chapter facts.");
+  assert.equal(server.scenes[0].embed_prev_summary, true);
 });
