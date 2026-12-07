@@ -109,6 +109,7 @@
     boot: null,
     projects: [],
     project: null,
+    savedProject: null,
     timeline: null,
     exports: {},
     musicReady: false,
@@ -500,9 +501,11 @@
     showRunProgress(state.activeRun?.status || "Starting job…", "", "", _progressOptsFromRun(state.activeRun));
     renderAll();
     let refreshing = false;
-    state.pollTimer = setInterval(async () => {
+    const projectId = state.project?.project_id;
+    const timer = setInterval(async () => {
       try {
         const res = await api.request("GET", `/runs/${encodeURIComponent(runId)}`);
+        if (state.pollTimer !== timer) return;
         const run = res.run;
         if (res.vram) {
           state.vram = res.vram;
@@ -521,8 +524,8 @@
             refreshing = true;
             api.request("GET", projectUrl("/project"))
               .then((fresh) => {
-                if (state.project?.project_id === fresh.project?.project_id) {
-                  setProjectPayload(fresh, { keepPolling: true });
+                if (state.pollTimer === timer && state.project?.project_id === fresh.project?.project_id) {
+                  setProjectPayload(fresh, { keepPolling: true, preserveEdits: true });
                 }
               })
               .catch(() => {})
@@ -549,15 +552,17 @@
               api.request("GET", "/speakers"),
               api.request("GET", "/music-library").catch(() => null),
             ]);
+            if (state.project?.project_id !== projectId || state.activeRun?.id !== runId) return;
             if (state.boot) state.boot.speakers = spk.speakers;
             if (lib && Array.isArray(lib.music_library)) state.musicLibrary = lib.music_library;
-            setProjectPayload(fresh);
+            setProjectPayload(fresh, { preserveEdits: true });
             if (run.kind === "music") notifyMusicLibraryChanged();
           } else {
             renderAll();
           }
         }
       } catch {
+        if (state.pollTimer !== timer) return;
         stopPollingRun();
         state.activeRun = null;
         $("run-pill").hidden = true;
@@ -565,6 +570,7 @@
         renderAll();
       }
     }, 900);
+    state.pollTimer = timer;
   }
 
   function populateLanguageSelect(sel, { includeAuto = false, includeInherit = false, projectLang = "" } = {}) {
@@ -641,7 +647,7 @@
     waitForRun,
   });
 
-  function setProjectPayload(data, { keepPolling = false } = {}) {
+  function setProjectPayload(data, { keepPolling = false, preserveEdits = false, draft = null } = {}) {
     const switched = data.project && data.project.project_id !== state.project?.project_id;
     if (switched) {
       stopPollingRun();
@@ -657,7 +663,12 @@
     if ("live_take_id" in data && (switched || !liveSim.active)) liveSim.takeId = data.live_take_id;
     if (data.projects) state.projects = data.projects;
     if (data.speakers && state.boot) state.boot.speakers = data.speakers;
-    if (data.project) state.project = data.project;
+    if (data.project) {
+      state.project = draft || (preserveEdits && state.dirty && !switched
+        ? mergeProjectEdits(state.savedProject, state.project, data.project)
+        : structuredClone(data.project));
+      state.savedProject = data.project;
+    }
     if (data.timeline) state.timeline = data.timeline;
     if (data.sfx_resolved) state.sfxResolved = data.sfx_resolved;
     if (data.exports) state.exports = data.exports;
@@ -685,6 +696,34 @@
     "scenes",
   ];
 
+  function mergeProjectEdits(base, local, fresh) {
+    const merged = { ...fresh };
+    const changed = (a, b) => JSON.stringify(a) !== JSON.stringify(b);
+    for (const key of PERSISTED_KEYS) {
+      if (key !== "scenes" && changed(local[key], base[key])) merged[key] = local[key];
+    }
+    const byId = (scenes) => new Map(scenes.map((scene) => [scene.scene_id, scene]));
+    const savedScenes = byId(base.scenes);
+    const localScenes = byId(local.scenes);
+    const freshScenes = byId(fresh.scenes);
+    const idsEdited = changed([...savedScenes.keys()], [...localScenes.keys()]);
+    const addedOnServer = [...freshScenes.keys()].filter((id) => !savedScenes.has(id) && !localScenes.has(id));
+    const ids = idsEdited ? [...localScenes.keys(), ...addedOnServer] : [...freshScenes.keys()];
+    merged.scenes = ids.flatMap((id) => {
+      const before = savedScenes.get(id);
+      const edited = localScenes.get(id);
+      const incoming = freshScenes.get(id);
+      if (!before) return [edited || incoming];
+      if (!incoming) return [];
+      const scene = { ...incoming };
+      for (const key of Object.keys(edited)) {
+        if (changed(edited[key], before[key])) scene[key] = edited[key];
+      }
+      return [scene];
+    });
+    return structuredClone(merged);
+  }
+
   function persistProject(patch = null) {
     if (!state.project) return Promise.resolve();
     $("save-state").textContent = "Saving…";
@@ -692,18 +731,14 @@
     const submitted = structuredClone(state.project);
     return api.request("PATCH", `/project?id=${encodeURIComponent(submitted.project_id)}`, body).then((data) => {
       if (state.project.project_id !== submitted.project_id) return;
-      let pending = false;
-      for (const key of PERSISTED_KEYS) {
-        if (JSON.stringify(state.project[key]) !== JSON.stringify(submitted[key]) ||
-            (!(key in body) && JSON.stringify(state.project[key]) !== JSON.stringify(data.project[key]))) {
-          data.project[key] = state.project[key];
-          pending = true;
-        }
-      }
+      const base = { ...state.savedProject };
+      for (const key of Object.keys(body)) base[key] = submitted[key];
+      const merged = mergeProjectEdits(base, state.project, data.project);
+      const pending = JSON.stringify(merged) !== JSON.stringify(data.project);
       $("save-state").textContent = pending ? "Unsaved edits" : "Saved";
       if (pending) markDirty();
       else clearDirty();
-      setProjectPayload(data);
+      setProjectPayload(data, { draft: merged });
     }, (err) => {
       if (state.project?.project_id === submitted.project_id) {
         $("save-state").textContent = "Save failed";
@@ -2711,6 +2746,7 @@
     b.addEventListener("click", () => {
       if (!state.project) return;
       state.project.input_mode = b.dataset.mode;
+      markDirty();
       renderStep1Script();
     });
   });
@@ -2728,7 +2764,8 @@
   const addBlankScene = () => {
     if (!state.project) return;
     const idx = state.project.scenes.length;
-    const sid = nextUniqueId("sc", state.project.scenes.map((s) => s.scene_id));
+    // The scene ID also names its media directory, which can outlive a deleted chapter.
+    const sid = "sc_" + Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => byte.toString(16).padStart(2, "0")).join("");
     state.project.scenes.push({
       scene_id: sid,
       order: idx,
@@ -3319,8 +3356,9 @@
     const sc = activeScene();
     const cue = sc?.sfx_cues?.[state.selectedCueIdx];
     if (!cue) return;
+    applyCueEditorTo(cue, sc);
+    markDirty();
     await withBusyOp("save_cue", "btn-save-cue", "Saving…", async () => {
-      applyCueEditorTo(cue, sc);
       await persistProject();
       const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
       setProjectPayload(res);
