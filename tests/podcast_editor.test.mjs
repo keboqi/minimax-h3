@@ -91,3 +91,334 @@ test("revision and completion refreshes merge render results with pending script
   assert.equal(p.server.scenes.length, 2);
   assert.equal(p.state.dirty, false);
 });
+
+test("playing a finished chapter is not reset when other chapters finish generating", async () => {
+  const nodes = new Map();
+  const makeAudio = (id) => {
+    let _src = "";
+    const el = {
+      id,
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      srcWrites: 0,
+      pauseCalls: 0,
+      loadCalls: 0,
+      playCalls: 0,
+      currentTime: 0,
+      paused: true,
+      get src() { return _src; },
+      set src(v) {
+        _src = String(v);
+        this.srcWrites += 1;
+        this.currentTime = 0;
+        this.paused = true;
+      },
+      getAttribute(name) { return name === "src" ? (_src || null) : null; },
+      removeAttribute(name) { if (name === "src") _src = ""; },
+      pause() { this.pauseCalls += 1; this.paused = true; },
+      load() { this.loadCalls += 1; },
+      play() { this.playCalls += 1; this.paused = false; return Promise.resolve(); },
+      addEventListener(name, fn) { this[name] = fn; },
+      setAttribute() {},
+      replaceChildren() {},
+    };
+    return el;
+  };
+  const element = (id) => {
+    if (!nodes.has(id)) {
+      if (id === "audio-scene-a" || id === "audio-scene-b" || id === "audio-scene-sfx" || id === "cue-edit-audio") {
+        nodes.set(id, makeAudio(id));
+      } else {
+        nodes.set(id, {
+          id,
+          value: "",
+          textContent: "",
+          hidden: false,
+          disabled: false,
+          checked: false,
+          dataset: {},
+          classList: { add() {}, remove() {}, toggle() {} },
+          options: [],
+          addEventListener(name, fn) { this[name] = fn; },
+          setAttribute() {},
+          replaceChildren(...children) { this._children = children; },
+        });
+      }
+    }
+    return nodes.get(id);
+  };
+  const h = (tag, props = {}, ...children) => ({ tag, props, children });
+  const server = {
+    project_id: "ep_par",
+    title: "Parallel Episode",
+    language: "en",
+    serving: { backend: "haru_vllm", parallel_scenes: 4 },
+    speakers: {
+      host_a: { name: "Alex", preset_id: "p_a" },
+      host_b: { name: "Sam", preset_id: "p_b" },
+    },
+    scenes: [
+      { scene_id: "sc_01", title: "Chapter 1", target_duration_s: 60, duration_samples: 48000, guidance_scale: 1.7, director_tweak: "", display_script: [], take_history: [], sfx_cues: [] },
+      { scene_id: "sc_02", title: "Chapter 2", target_duration_s: 60, duration_samples: 0, guidance_scale: 1.7, director_tweak: "", display_script: [], take_history: [], sfx_cues: [] },
+    ],
+  };
+  let timeline = {
+    scenes: [
+      { scene_id: "sc_01", duration_samples: 48000, duration_ms: 2000, frames: 15, start_ms: 0, rendered_stems: true, stems_sig: "1000:111|1000:112" },
+      { scene_id: "sc_02", duration_samples: 0, duration_ms: 0, frames: 0, start_ms: 2000, rendered_stems: false, stems_sig: "" },
+    ],
+  };
+  let run = { id: "render_par", active: true, revision: 1, status: "Rendering sc_02", progress: { active_scenes: ["sc_02"] } };
+  let tick;
+  const api = {
+    async request(method, path) {
+      if (path.startsWith("/runs/")) return { run };
+      if (path === "/speakers") return { speakers: [] };
+      if (path === "/music-library") return { music_library: [] };
+      return { project: structuredClone(server), timeline: structuredClone(timeline) };
+    },
+    async post() { return { project: structuredClone(server), timeline: structuredClone(timeline) }; },
+  };
+  const context = vm.createContext({
+    crypto,
+    structuredClone,
+    clearInterval() {},
+    setInterval(fn) { tick = fn; return 1; },
+    document: { documentElement: element("html"), querySelectorAll: () => [] },
+    window: {
+      addEventListener() {},
+      H3PageCommon: {
+        $: element,
+        h,
+        createClient: () => api,
+        createToast: () => ({ toast() {}, guard: (fn) => fn }),
+      },
+      H3PodcastMixer: { createMixer: () => ({ stop() {}, syncFromProject() {} }) },
+      H3PodcastLive: { createLiveController: () => ({ bindEvents() {}, render() {}, resetForProjectSwitch() {} }) },
+    },
+  });
+  vm.runInContext(source.replace("  init();", `
+    globalThis.harness = { state, setProjectPayload, startPollingRun, renderStep3Render };
+    showRunProgress = () => {};
+    renderTopbarAndStepper = () => {};
+  `), context);
+
+  const { state, setProjectPayload, startPollingRun } = context.harness;
+  state.boot = { gpu: true, speakers: [{ id: "p_a" }, { id: "p_b" }] };
+  state.step = "render";
+  state.sceneIdx = 0;
+
+  setProjectPayload({ project: structuredClone(server), timeline: structuredClone(timeline) });
+  startPollingRun("render_par");
+
+  const audioA = element("audio-scene-a");
+  const audioB = element("audio-scene-b");
+  assert.equal(element("btn-play-dual-scene").disabled, false);
+  assert.equal(audioA.srcWrites, 1);
+  assert.equal(audioB.srcWrites, 1);
+  assert.match(audioA.src, /scene_id=sc_01&v=1000%3A111%7C1000%3A112/);
+
+  // User starts playing Chapter 1 while Chapter 2 is still generating.
+  element("btn-play-dual-scene").click();
+  audioA.currentTime = 14.5;
+  audioB.currentTime = 14.5;
+  assert.equal(audioA.paused, false);
+  assert.equal(audioB.paused, false);
+
+  // Chapter 2 finishes rendering and bumps revision while the job is still running.
+  server.scenes[1].duration_samples = 72000;
+  timeline.scenes[1] = {
+    scene_id: "sc_02",
+    duration_samples: 72000,
+    duration_ms: 3000,
+    frames: 22,
+    start_ms: 2000,
+    rendered_stems: true,
+    stems_sig: "2000:221|2000:222",
+  };
+  run = { id: "render_par", active: true, revision: 2, status: "Rendering sc_03", progress: { active_scenes: ["sc_03"] } };
+  await tick();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Chapter 1 playback MUST stay untouched (no src rewrite, no pause, no currentTime reset).
+  assert.equal(audioA.srcWrites, 1);
+  assert.equal(audioB.srcWrites, 1);
+  assert.equal(audioA.pauseCalls, 0);
+  assert.equal(audioB.pauseCalls, 0);
+  assert.equal(audioA.currentTime, 14.5);
+  assert.equal(audioB.currentTime, 14.5);
+  assert.equal(audioA.paused, false);
+
+  // Batch render completes -> final refresh still MUST NOT reset Chapter 1 playback.
+  run = { id: "render_par", active: false, revision: 2, status: "Done.", message: "Rendered 2 chapters." };
+  await tick();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(audioA.srcWrites, 1);
+  assert.equal(audioB.srcWrites, 1);
+  assert.equal(audioA.currentTime, 14.5);
+  assert.equal(audioA.paused, false);
+
+  // Switching to Chapter 2 loads Chapter 2's audio cleanly.
+  const tile2 = element("render-scene-strip")._children[1];
+  tile2.props.onclick();
+  assert.equal(audioA.srcWrites, 2);
+  assert.match(audioA.src, /scene_id=sc_02&v=2000%3A221%7C2000%3A222/);
+
+  // Switching back to Chapter 1 and regenerating Chapter 1 with a new stems_sig updates src.
+  const tile1 = element("render-scene-strip")._children[0];
+  tile1.props.onclick();
+  assert.equal(audioA.srcWrites, 3);
+  timeline.scenes[0].stems_sig = "1500:331|1500:332";
+  setProjectPayload({ project: structuredClone(server), timeline: structuredClone(timeline) });
+  assert.equal(audioA.srcWrites, 4);
+  assert.match(audioA.src, /scene_id=sc_01&v=1500%3A331%7C1500%3A332/);
+});
+
+test("Live Studio auto-updates to the selected scene and saves recordings as a take on that scene", async () => {
+  const liveSource = readFileSync(new URL("../h3_ui/podcast/page/live.js", import.meta.url), "utf8");
+  const nodes = new Map();
+  const element = (id) => {
+    if (!nodes.has(id)) {
+      nodes.set(id, {
+        id,
+        value: "",
+        textContent: "",
+        title: "",
+        hidden: false,
+        disabled: false,
+        checked: false,
+        style: {},
+        dataset: {},
+        options: [],
+        classList: { add() {}, remove() {}, toggle() {} },
+        addEventListener(name, fn) { this[`_on_${name}`] = fn; },
+        setAttribute() {},
+        replaceChildren(...children) { this._children = children; },
+        appendChild() {},
+      });
+    }
+    return nodes.get(id);
+  };
+  const h = (tag, props = {}, ...children) => ({ tag, props, children });
+  const state = {
+    boot: { gpu: true },
+    sceneIdx: 0,
+    scriptLanguage: "en",
+    project: {
+      project_id: "ep_live",
+      title: "Show Title",
+      language: "en",
+      relationship: "Co-hosts",
+      serving: { endpoint_url: "" },
+      speakers: {
+        host_a: { name: "Alex", speaking_style: "Warm host A" },
+        host_b: { name: "Sam", speaking_style: "Sharp host B" },
+      },
+      scenes: [
+        {
+          scene_id: "sc_01",
+          title: "Chapter One Hook",
+          language: "en",
+          first_speaker: "host_a",
+          guidance_scale: 1.6,
+          haru_cues: { background: "Scene 1 background facts." },
+          display_script: [{ speaker: "host_a", cue: "hook", text: "Open scene 1" }],
+        },
+        {
+          scene_id: "sc_02",
+          title: "Chapter Two Twist",
+          language: "ja",
+          first_speaker: "host_b",
+          guidance_scale: 1.85,
+          haru_cues: { background: "Scene 2 deep dive facts." },
+          display_script: [{ speaker: "host_b", cue: "challenge", text: "Jump into scene 2" }],
+        },
+      ],
+    },
+  };
+  const posts = [];
+  const api = {
+    async post(path, body) {
+      posts.push({ path, body });
+      return { project: structuredClone(state.project), status: `Saved live take to ${body.target_scene_id || "sc_03"}.` };
+    },
+    async request() { return {}; },
+  };
+  const context = vm.createContext({
+    document: { querySelector: () => null, querySelectorAll: () => [] },
+    window: {},
+    WebSocket: { OPEN: 1 },
+    structuredClone,
+  });
+  vm.runInContext(liveSource, context);
+
+  const live = context.window.H3PodcastLive.createLiveController({
+    $: element,
+    h,
+    api,
+    toast() {},
+    guard: (fn) => fn,
+    fmtTime: () => "0:00.00",
+    copyText: async () => {},
+    getState: () => state,
+    getActiveScene: () => state.project.scenes[state.sceneIdx],
+    setActiveSceneId: (sid) => {
+      const idx = state.project.scenes.findIndex((s) => s.scene_id === sid);
+      if (idx >= 0) state.sceneIdx = idx;
+    },
+    populateLanguageSelect: (sel) => { sel.options = [{ value: "" }, { value: "en" }, { value: "ja" }]; },
+    renderLanguageWarnings() {},
+    setProjectPayload() {},
+    showRunProgress() {},
+    showRunError() {},
+    stopMixer() {},
+    currentWriterPayload: () => ({}),
+    bindTabs() {},
+    waitForRun: async () => {},
+  });
+  live.bindEvents();
+
+  // Initial render seeds from sc_01.
+  live.render();
+  assert.equal(element("live-scenario-select").value, "scene:sc_01");
+  assert.equal(element("live-topic").value, "Chapter One Hook");
+  assert.equal(element("live-background").value, "Scene 1 background facts.");
+  assert.equal(element("live-cfg").value, "1.6");
+  assert.equal(element("btn-live-save").textContent, "Save Take → sc_01");
+
+  // User switches to sc_02 in Episode Studio -> Live Studio auto-updates on render!
+  state.sceneIdx = 1;
+  live.render();
+  assert.equal(element("live-scenario-select").value, "scene:sc_02");
+  assert.equal(element("live-topic").value, "Chapter Two Twist");
+  assert.equal(element("live-background").value, "Scene 2 deep dive facts.");
+  assert.equal(element("live-language").value, "ja");
+  assert.equal(live.firstSpeaker, "host_b");
+  assert.equal(element("live-cfg").value, "1.85");
+  assert.equal(live.beats[0].text, "Jump into scene 2");
+  assert.equal(element("btn-live-save").textContent, "Save Take → sc_02");
+
+  // Local edits in Live Studio are preserved across re-renders of the same scene.
+  element("live-topic").value = "Custom Live Tweak";
+  element("live-topic")._on_input();
+  live.render();
+  assert.equal(element("live-topic").value, "Custom Live Tweak");
+
+  // Switching scene directly from Live Studio dropdown updates both Live Studio and Episode Studio sceneIdx.
+  element("live-scenario-select")._on_change({ target: { value: "scene:sc_01" } });
+  assert.equal(state.sceneIdx, 0);
+  assert.equal(element("live-topic").value, "Chapter One Hook");
+  assert.equal(element("btn-live-save").textContent, "Save Take → sc_01");
+
+  // Saving a recorded Live take targets the recorded scene.
+  live.takeId = "sess_abc";
+  live.takeSceneId = "sc_02";
+  live.render();
+  assert.equal(element("btn-live-save").disabled, false);
+  assert.equal(element("btn-live-save").textContent, "Save Take → sc_02");
+  await element("btn-live-save")._on_click();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path, "/live/save?id=ep_live");
+  assert.equal(posts[0].body.session_id, "sess_abc");
+  assert.equal(posts[0].body.target_scene_id, "sc_02");
+});

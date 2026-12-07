@@ -302,18 +302,28 @@ def install_live_routes(
         owner = owner_of(request)
         sid, snapshot = live_manager.snapshot_take(owner, id, expected_session_id=body.get("session_id"))
         st = store()
+        target_scene_id = str(body.get("target_scene_id") or "").strip()
         saved = podcast_live.save_live_take_to_project(
             st,
             id,
             snapshot,
             chapter_title=str(body.get("title") or "").strip(),
+            target_scene_id=target_scene_id,
         )
         live_manager.consume_take(owner, id, sid)
+        if saved.get("mode") == "take":
+            arch = str(saved.get("archived_take_id") or "")
+            arch_note = f"; previous take archived as {arch}" if arch else ""
+            status_msg = f"Saved live take to {saved['scene_id']} ({saved['duration_s']:.1f}s dual stems{arch_note})."
+        else:
+            status_msg = f"Saved live recording as {saved['scene_id']} ({saved['duration_s']:.1f}s isolated dual stems)."
         return {
             **project_payload(owner, id),
             "projects": st.list_projects(),
             "saved_scene_id": saved["scene_id"],
-            "status": f"Saved live recording as {saved['scene_id']} ({saved['duration_s']:.1f}s isolated dual stems).",
+            "saved_mode": saved.get("mode", "chapter"),
+            "archived_take_id": saved.get("archived_take_id", ""),
+            "status": status_msg,
         }
 
     @app.get(f"{api}/live/stream.mp3", include_in_schema=False)

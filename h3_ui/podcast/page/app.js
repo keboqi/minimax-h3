@@ -149,6 +149,24 @@
   const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
   const hasGpu = () => Boolean(state.boot?.gpu);
 
+  function syncAudioSrc(el, url, key) {
+    if (!el) return;
+    if (!url) {
+      const curSrc = typeof el.getAttribute === "function" ? el.getAttribute("src") : el.src;
+      if (el.dataset?.audioKey || curSrc) {
+        try { el.pause?.(); } catch { /* ignore */ }
+        try { el.removeAttribute?.("src"); } catch { /* ignore */ }
+        if (el.dataset) el.dataset.audioKey = "";
+        try { el.load?.(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    const curSrc = typeof el.getAttribute === "function" ? el.getAttribute("src") : el.src;
+    if (el.dataset?.audioKey === key && curSrc) return;
+    if (el.dataset) el.dataset.audioKey = key;
+    el.src = url;
+  }
+
   function stopTakePreview() {
     const prev = state.takePreview;
     if (!prev) return;
@@ -636,6 +654,11 @@
     copyText,
     getState: () => state,
     getActiveScene: activeScene,
+    setActiveSceneId: (sceneId) => {
+      const scenes = state.project?.scenes || [];
+      const idx = scenes.findIndex((s) => s.scene_id === sceneId);
+      if (idx >= 0) state.sceneIdx = idx;
+    },
     populateLanguageSelect,
     renderLanguageWarnings,
     setProjectPayload,
@@ -657,6 +680,10 @@
       showRunProgress("");
       mixer.stop(true);
       stopTakePreview();
+      syncAudioSrc($("audio-scene-a"), "", "");
+      syncAudioSrc($("audio-scene-b"), "", "");
+      syncAudioSrc($("audio-scene-sfx"), "", "");
+      syncAudioSrc($("cue-edit-audio"), "", "");
       liveSim.resetForProjectSwitch();
       mixer.syncFromProject(data.project);
     }
@@ -1416,7 +1443,11 @@
         type: "button",
         class: `strip-tile ${isRendering ? "is-rendering" : ""}`,
         "aria-pressed": String(idx === state.sceneIdx),
-        onclick: () => { stopTakePreview(); state.sceneIdx = idx; renderStep3Render(); },
+        onclick: () => {
+          if (idx !== state.sceneIdx) stopTakePreview();
+          state.sceneIdx = idx;
+          renderStep3Render();
+        },
       },
         h("div", { class: "row-between" },
           h("span", { class: "mono small", text: `${sc.scene_id} · ${effLang}` }),
@@ -1461,7 +1492,9 @@
 
     const pid = encodeURIComponent(state.project.project_id);
     const sid = encodeURIComponent(sc.scene_id);
-    const stamp = Date.now();
+    const stemsSig = String(row.stems_sig || row.duration_samples || "");
+    const stemsVer = encodeURIComponent(stemsSig);
+    const stemsKey = `${state.project.project_id}:${sc.scene_id}:${stemsSig}`;
     const playDualBtn = $("btn-play-dual-scene");
     if (playDualBtn) playDualBtn.disabled = !row.rendered_stems;
     const pinActiveBtn = $("btn-pin-active-take");
@@ -1478,13 +1511,21 @@
     if (row.rendered_stems) {
       $("stem-a-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
       $("stem-b-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
-      $("audio-scene-a").src = `/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&t=${stamp}`;
-      $("audio-scene-b").src = `/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&t=${stamp}`;
+      syncAudioSrc(
+        $("audio-scene-a"),
+        `/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&v=${stemsVer}`,
+        `${stemsKey}:a`,
+      );
+      syncAudioSrc(
+        $("audio-scene-b"),
+        `/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&v=${stemsVer}`,
+        `${stemsKey}:b`,
+      );
     } else {
       $("stem-a-status").textContent = "Not rendered yet";
       $("stem-b-status").textContent = "Not rendered yet";
-      $("audio-scene-a").removeAttribute("src");
-      $("audio-scene-b").removeAttribute("src");
+      syncAudioSrc($("audio-scene-a"), "", "");
+      syncAudioSrc($("audio-scene-b"), "", "");
     }
 
     const reviewAllBtn = $("btn-review-all-chapters");
@@ -1989,9 +2030,11 @@
     renderLane($("words-lane-b"), wordsB);
 
     if (row.rendered_sfx) {
-      $("audio-scene-sfx").src = `/podcast/api/project/audio/scene_sfx?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&t=${Date.now()}`;
+      const sfxSig = String(row.sfx_sig || "");
+      const sfxUrl = `/podcast/api/project/audio/scene_sfx?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&v=${encodeURIComponent(sfxSig)}`;
+      syncAudioSrc($("audio-scene-sfx"), sfxUrl, `${state.project.project_id}:${sc.scene_id}:${sfxSig}:sfx`);
     } else {
-      $("audio-scene-sfx").removeAttribute("src");
+      syncAudioSrc($("audio-scene-sfx"), "", "");
     }
 
     const cues = sc.sfx_cues || [];
@@ -2067,10 +2110,12 @@
       const cueAudio = $("cue-edit-audio");
       if (cueAudio) {
         if (tlCue?.rendered) {
-          cueAudio.src = `/podcast/api/project/audio/cue?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&cue_id=${encodeURIComponent(cue.cue_id)}&t=${Date.now()}`;
+          const cueSig = String(tlCue.file_sig || "");
+          const cueUrl = `/podcast/api/project/audio/cue?id=${encodeURIComponent(state.project.project_id)}&scene_id=${encodeURIComponent(sc.scene_id)}&cue_id=${encodeURIComponent(cue.cue_id)}&v=${encodeURIComponent(cueSig)}`;
+          syncAudioSrc(cueAudio, cueUrl, `${state.project.project_id}:${sc.scene_id}:${cue.cue_id}:${cueSig}:cue`);
           cueAudio.hidden = false;
         } else {
-          cueAudio.removeAttribute("src");
+          syncAudioSrc(cueAudio, "", "");
           cueAudio.hidden = true;
         }
       }
@@ -3165,8 +3210,8 @@
     if (!a.src || !b.src) { toast("Render this scene first.", true); return; }
     a.currentTime = 0;
     b.currentTime = 0;
-    a.play();
-    b.play();
+    a.play()?.catch?.(() => {});
+    b.play()?.catch?.(() => {});
   });
 
   $("btn-pin-active-take")?.addEventListener("click", guard(async () => {

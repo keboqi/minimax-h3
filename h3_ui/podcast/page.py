@@ -1619,6 +1619,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 sc = next((s for s in proj["scenes"] if s["scene_id"] == scene_id), None)
                 if sc is None:
                     raise HTTPException(status_code=404, detail="Scene not found")
+                has_version = bool(str(request.query_params.get("v") or "").strip())
+                cache_hdr = "private, max-age=300" if (has_version and not download) else "private, no-cache"
                 stem_key = {"scene_a": "host_a_wav", "scene_b": "host_b_wav", "scene_sfx": "sfx_wav"}.get(kind)
                 if stem_key:
                     if take_id and stem_key in {"host_a_wav", "host_b_wav"}:
@@ -1634,6 +1636,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         cache_dir=mp3_cache,
                         bitrate=post.MP3_MONO_BITRATE,
                         download_stem=f"{sc['scene_id']}_{kind}" if download else None,
+                        cache=cache_hdr,
                     )
                 if kind == "cue" and cue_id:
                     cue = next((c for c in sc["sfx_cues"] if c["cue_id"] == cue_id), None)
@@ -1645,6 +1648,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                             cache_dir=mp3_cache,
                             bitrate=post.MP3_MONO_BITRATE,
                             download_stem=f"{sc['scene_id']}_{cue['cue_id']}" if download else None,
+                            cache=cache_hdr,
                         )
             raise HTTPException(status_code=404, detail="Audio stem not found")
 

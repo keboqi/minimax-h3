@@ -1238,6 +1238,17 @@ def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE
     return frames * FRAME_SAMPLES
 
 
+def _file_signature(path: Path | None) -> str:
+    """Return a size+mtime fingerprint for a single on-disk media file, or empty string if absent."""
+    if path is None:
+        return ""
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
 def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> str:
     """Return a size+mtime fingerprint of a scene's on-disk Host A / Host B WAV stems."""
     if project_dir is None:
@@ -1247,12 +1258,11 @@ def scene_stems_signature(project_dir: Path | None, scene: dict[str, Any]) -> st
     rel_b = str(stems.get("host_b_wav") or "").strip()
     if not rel_a or not rel_b:
         return ""
-    try:
-        st_a = (project_dir / rel_a).stat()
-        st_b = (project_dir / rel_b).stat()
-    except OSError:
+    sig_a = _file_signature(project_dir / rel_a)
+    sig_b = _file_signature(project_dir / rel_b)
+    if not sig_a or not sig_b:
         return ""
-    return f"{st_a.st_size}:{st_a.st_mtime_ns}|{st_b.st_size}:{st_b.st_mtime_ns}"
+    return f"{sig_a}|{sig_b}"
 
 
 def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
@@ -1319,7 +1329,8 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
                 anchor_local_ms = 0
             local_trigger_ms = max(0, anchor_local_ms + int(cue.get("offset_ms") or 0))
             global_trigger_ms = max(0, start_ms + anchor_local_ms + int(cue.get("offset_ms") or 0))
-            cue_file_ready = bool(project_dir and (project_dir / cue["file"]).is_file())
+            cue_path = (project_dir / cue["file"]) if project_dir else None
+            cue_file_ready = bool(cue_path and cue_path.is_file())
             cue_entry = {
                 **cue,
                 "scene_id": sid,
@@ -1327,12 +1338,14 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
                 "local_trigger_ms": local_trigger_ms,
                 "global_trigger_ms": global_trigger_ms,
                 "rendered": cue_file_ready,
+                "file_sig": _file_signature(cue_path) if cue_file_ready else "",
             }
             scene_cues.append(cue_entry)
             global_cues.append(cue_entry)
 
         rendered_stems = rendered_a and rendered_b
         stems_sig = scene_stems_signature(project_dir, scene) if rendered_stems else ""
+        sfx_sig = _file_signature(project_dir / scene["stems"]["sfx_wav"]) if (rendered_sfx and project_dir) else ""
         aligned_sig = str(scene.get("aligned_stems_sig") or "").strip()
         max_word_end_ms = max((int(w.get("end_ms") or 0) for w in sorted_words), default=0)
         stale_alignment = bool(
@@ -1360,6 +1373,7 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
             "rendered_stems": rendered_stems,
             "rendered_sfx": rendered_sfx,
             "stems_sig": stems_sig,
+            "sfx_sig": sfx_sig,
             "stale_alignment": stale_alignment,
             "needs_align": needs_align,
             "needs_retake": bool(scene.get("needs_retake", False)),

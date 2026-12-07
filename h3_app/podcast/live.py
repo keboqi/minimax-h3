@@ -35,6 +35,7 @@ from .schema import (
     PREV_TAIL_SECONDS,
     PodcastStore,
     SAMPLE_RATE_NATIVE,
+    archive_current_scene_take,
     clamp,
     next_scene_id,
     normalize_language_code,
@@ -1828,8 +1829,9 @@ def save_live_take_to_project(
     record: LiveTakeRecord,
     *,
     chapter_title: str = "",
+    target_scene_id: str = "",
 ) -> dict[str, Any]:
-    """Persist a recorded Live Simulator conversation as a new dual-stem chapter in `podcast_project.json`."""
+    """Persist a recorded Live Simulator conversation as a take on an existing chapter or as a new chapter."""
     if not record.frames_a or not record.frames_b:
         raise H3Error("No live audio frames were recorded yet.")
 
@@ -1838,14 +1840,46 @@ def save_live_take_to_project(
     stem_a, stem_b = haru_serving.apply_boundary_pad_and_fade(raw_a, raw_b, fade_ms=FADE_MS)
     pdir = store.project_dir(project_id)
 
-    added_scene_id = ""
+    req_scene_id = str(target_scene_id or "").strip()
+    saved_scene_id = ""
+    saved_mode = "chapter"
+    archived_take_id = ""
 
     def mutate(proj: dict[str, Any]) -> None:
-        nonlocal added_scene_id
+        nonlocal saved_scene_id, saved_mode, archived_take_id
         scenes = proj.get("scenes") or []
+
+        a_text = " ".join("".join(item.get("text_a") or "" for item in record.transcript_log).split()).strip()
+        b_text = " ".join("".join(item.get("text_b") or "" for item in record.transcript_log).split()).strip()
+
+        if req_scene_id:
+            target = next((sc for sc in scenes if sc.get("scene_id") == req_scene_id), None)
+            if target is None:
+                raise H3Error(f"Scene '{req_scene_id}' not found in project.")
+            archived = archive_current_scene_take(pdir, target)
+            if isinstance(archived, dict):
+                archived_take_id = str(archived.get("take_id") or "")
+            pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, target["stems"]["host_a_wav"]))
+            pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, resolve_project_file(pdir, target["stems"]["host_b_wav"]))
+            target["duration_samples"] = int(len(stem_a))
+            target["guidance_scale"] = round(float(record.direction.guidance_scale), 2)
+            target["render_transcript"] = {
+                "host_a": a_text[:4000],
+                "host_b": b_text[:4000],
+            }
+            target["needs_retake"] = False
+            target["take_pinned"] = False
+            target["words"] = []
+            target["aligned_stems_sig"] = ""
+            target.pop("decision", None)
+            saved_scene_id = req_scene_id
+            saved_mode = "take"
+            return
+
         existing_ids = {sc["scene_id"] for sc in scenes}
         sid = next_scene_id(existing_ids, start=len(scenes) + 1)
-        added_scene_id = sid
+        saved_scene_id = sid
+        saved_mode = "chapter"
 
         title = " ".join(str(chapter_title or record.direction.topic or f"Live Session {len(scenes) + 1}").split())[:120]
         sit_parts = [p for p in (record.direction.topic, record.direction.background, record.direction.twist) if p]
@@ -1853,8 +1887,6 @@ def save_live_take_to_project(
         dur_s = int(round(clamp(len(stem_a) / float(SAMPLE_RATE_NATIVE), 20.0, 300.0)))
 
         # Build concise outline summary from live transcript deltas if no guided beats were set.
-        a_text = " ".join("".join(item.get("text_a") or "" for item in record.transcript_log).split()).strip()
-        b_text = " ".join("".join(item.get("text_b") or "" for item in record.transcript_log).split()).strip()
         outline: list[dict[str, str]] = [dict(b) for b in (record.direction.beats or []) if b.get("text")]
         if not outline:
             if a_text:
@@ -1891,7 +1923,9 @@ def save_live_take_to_project(
 
     updated = store.edit(project_id, mutate)
     return {
-        "scene_id": added_scene_id,
+        "scene_id": saved_scene_id,
+        "mode": saved_mode,
+        "archived_take_id": archived_take_id,
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 2),
         "project": updated,
     }

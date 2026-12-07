@@ -5024,6 +5024,109 @@ class PodcastRoadmapTests(unittest.TestCase):
         joined_mem = " ".join(txt for _, txt in runner_ja.conversation_memory)
         self.assertIn("ターン1の冒頭発言です。", joined_mem)
 
+    def test_timeline_audio_signatures_stay_isolated_per_scene(self) -> None:
+        proj = schema.example_project_payload(project_id="sig_iso")
+        pdir = self.root / "sig_iso"
+        sc1, sc2 = proj["scenes"][0], proj["scenes"][1]
+        sc1["sfx_cues"] = [
+            {
+                "cue_id": "sfx_01",
+                "prompt": "soft chime",
+                "file": "scenes/sc_01/cues/sfx_01.wav",
+                "anchor_word_id": "",
+                "offset_ms": 0,
+                "duration_s": 1.0,
+                "gain_db": -6.0,
+            }
+        ]
+        wav = np.zeros(2400, dtype=np.float32)
+        pcm.write_wav(wav, schema.SAMPLE_RATE_NATIVE, pdir / sc1["stems"]["host_a_wav"])
+        pcm.write_wav(wav, schema.SAMPLE_RATE_NATIVE, pdir / sc1["stems"]["host_b_wav"])
+        pcm.write_wav(wav, schema.SAMPLE_RATE_NATIVE, pdir / sc1["stems"]["sfx_wav"])
+        pcm.write_wav(wav, schema.SAMPLE_RATE_NATIVE, pdir / sc1["sfx_cues"][0]["file"])
+
+        tl1 = schema.compute_timeline(proj, pdir)
+        r1_before = tl1["scenes"][0]
+        r2_before = tl1["scenes"][1]
+        self.assertTrue(r1_before["rendered_stems"])
+        self.assertTrue(r1_before["stems_sig"])
+        self.assertTrue(r1_before["sfx_sig"])
+        self.assertTrue(tl1["sfx_cues"][0]["file_sig"])
+        self.assertFalse(r2_before["rendered_stems"])
+        self.assertEqual(r2_before["stems_sig"], "")
+
+        # Generating Chapter 2 stems must populate sc_02's signature without changing sc_01's.
+        wav2 = np.zeros(4800, dtype=np.float32)
+        pcm.write_wav(wav2, schema.SAMPLE_RATE_NATIVE, pdir / sc2["stems"]["host_a_wav"])
+        pcm.write_wav(wav2, schema.SAMPLE_RATE_NATIVE, pdir / sc2["stems"]["host_b_wav"])
+        tl2 = schema.compute_timeline(proj, pdir)
+        self.assertEqual(tl2["scenes"][0]["stems_sig"], r1_before["stems_sig"])
+        self.assertEqual(tl2["scenes"][0]["sfx_sig"], r1_before["sfx_sig"])
+        self.assertTrue(tl2["scenes"][1]["rendered_stems"])
+        self.assertTrue(tl2["scenes"][1]["stems_sig"])
+        self.assertNotEqual(tl2["scenes"][1]["stems_sig"], r1_before["stems_sig"])
+
+    def test_save_live_take_to_existing_scene_archives_prior_take(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.save(schema.example_project_payload(project_id="live_take_scene"))
+        pdir = store.project_dir("live_take_scene")
+        sc2 = proj["scenes"][1]
+        self.assertEqual(sc2["scene_id"], "sc_02")
+
+        # Seed an existing rendered take on sc_02 so saving a Live take archives it first.
+        old_a = np.full(schema.FRAME_SAMPLES, 0.1, dtype=np.float32)
+        old_b = np.full(schema.FRAME_SAMPLES, -0.1, dtype=np.float32)
+        pcm.write_wav(old_a, schema.SAMPLE_RATE_NATIVE, pdir / sc2["stems"]["host_a_wav"])
+        pcm.write_wav(old_b, schema.SAMPLE_RATE_NATIVE, pdir / sc2["stems"]["host_b_wav"])
+
+        def _seed_old(p: dict) -> None:
+            t = p["scenes"][1]
+            t["duration_samples"] = len(old_a)
+            t["words"] = [{"id": "w1", "speaker": "host_a", "word": "old", "start_ms": 0, "end_ms": 200}]
+            t["aligned_stems_sig"] = "stale_sig"
+            t["decision"] = {"status": "done", "score": 60, "pass": False}
+            t["needs_retake"] = True
+
+        store.edit("live_take_scene", _seed_old)
+
+        record = live.LiveTakeRecord(
+            project_id="live_take_scene",
+            title=sc2["title"],
+            direction=live.LiveDirection(
+                topic=sc2["title"],
+                background="Live tested angle",
+                guidance_scale=1.65,
+            ),
+            frames_a=[np.full(schema.FRAME_SAMPLES, 0.25, dtype=np.float32) for _ in range(8)],
+            frames_b=[np.full(schema.FRAME_SAMPLES, -0.25, dtype=np.float32) for _ in range(8)],
+            transcript_log=[{"text_a": "Live host A line.", "text_b": "Live host B reply."}],
+        )
+        saved = live.save_live_take_to_project(
+            store,
+            "live_take_scene",
+            record,
+            target_scene_id="sc_02",
+        )
+        self.assertEqual(saved["scene_id"], "sc_02")
+        self.assertEqual(saved["mode"], "take")
+        self.assertTrue(saved["archived_take_id"])
+
+        updated = store.load("live_take_scene")
+        # Must NOT append a duplicate chapter when saving to an existing scene.
+        self.assertEqual(len(updated["scenes"]), len(proj["scenes"]))
+        sc2_after = updated["scenes"][1]
+        self.assertEqual(len(sc2_after["take_history"]), 1)
+        self.assertEqual(sc2_after["take_history"][0]["take_id"], saved["archived_take_id"])
+        self.assertEqual(sc2_after["take_history"][0]["duration_samples"], len(old_a))
+        self.assertGreater(sc2_after["duration_samples"], len(old_a))
+        self.assertEqual(sc2_after["guidance_scale"], 1.65)
+        self.assertFalse(sc2_after["needs_retake"])
+        self.assertEqual(sc2_after["words"], [])
+        self.assertEqual(sc2_after["aligned_stems_sig"], "")
+        self.assertNotIn("decision", sc2_after)
+        self.assertIn("Live host A line.", sc2_after["render_transcript"]["host_a"])
+        self.assertTrue((pdir / sc2_after["take_history"][0]["host_a_wav"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
