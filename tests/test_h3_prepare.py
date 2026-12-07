@@ -233,6 +233,17 @@ class LauncherOptionTests(unittest.TestCase):
             self.assertIn("direct HTTP", logged)
             self.assertIn("100.0%", logged)
 
+    def test_redirected_hub_progress_counts_resumed_and_new_bytes(self):
+        import h3_models
+
+        progress = h3_models._make_console_tqdm_class("[test]", "model", interval_s=0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), progress(total=100, initial=25, unit="B", disable=True) as bar:
+            bar.update(25)
+            bar.update(50)
+        self.assertIn("50.0%", out.getvalue())
+        self.assertIn("100.0%", out.getvalue())
+
     def test_launcher_accepts_haru_and_podcast_prepare_groups(self):
         source = (ROOT / "run_h3.sh").read_text(encoding="utf-8")
         self.assertIn("haru|podcast", source)

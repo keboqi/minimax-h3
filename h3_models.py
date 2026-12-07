@@ -391,7 +391,8 @@ def _make_console_tqdm_class(
             self._h3_started = time.monotonic()
             self._h3_last_log = 0.0
             self._h3_last_logged_n = -1
-            desc = str(getattr(self, "desc", "") or "").lower()
+            self._h3_byte_unit = kwargs.get("unit") == "B"
+            desc = str(kwargs.get("desc") or getattr(self, "desc", "") or "").lower()
             if "reconstruct" in desc:
                 self._h3_phase = "writing"
             elif "download" in desc:
@@ -402,7 +403,7 @@ def _make_console_tqdm_class(
         def _h3_should_track(self) -> bool:
             unit = str(getattr(self, "unit", "") or "")
             total = getattr(self, "total", None) or expected_size or 0
-            return unit == "B" or total >= MIN_VALID_MODEL_BYTES
+            return self._h3_byte_unit or unit == "B" or total >= MIN_VALID_MODEL_BYTES
 
         def _h3_emit(self, *, force: bool = False) -> None:
             if not self._h3_should_track():
@@ -428,6 +429,9 @@ def _make_console_tqdm_class(
             )
 
         def update(self, n=1):
+            # Disabled tqdm bars skip their counter update in redirected consoles.
+            if self.disable:
+                self.n += n
             res = super().update(n)
             self._h3_emit(force=False)
             return res
@@ -1062,6 +1066,12 @@ def _resolve_direct_download_url(
     return url, None
 
 
+def _http_cache_paths(plan: dict[str, Any], cache_dir: Path) -> tuple[Path, Path]:
+    spec = plan["spec"]
+    stem = hashlib.sha256(f"{spec.repo_id}:{plan['revision']}:{spec.filename}".encode()).hexdigest()[:24]
+    return cache_dir / f"{stem}.http.partial", cache_dir / f"{stem}.http.complete"
+
+
 def _download_via_resumable_http(
     plan: dict[str, Any],
     token: str | None,
@@ -1074,9 +1084,7 @@ def _download_via_resumable_http(
     expected = plan.get("size")
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    stem = hashlib.sha256(f"{spec.repo_id}:{plan['revision']}:{spec.filename}".encode()).hexdigest()[:24]
-    partial = cache_dir / f"{stem}.http.partial"
-    complete = cache_dir / f"{stem}.http.complete"
+    partial, complete = _http_cache_paths(plan, cache_dir)
 
     if complete.is_file() and (expected is None or complete.stat().st_size == expected):
         return complete
@@ -1177,12 +1185,17 @@ def _hub_download_accepts_tqdm(func) -> bool:
     return "tqdm_class" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+class _RetryRamReservation(Exception):
+    """The abandoned Hub partial no longer counts toward this RAM transfer."""
+
+
 def _hub_download_file(
     plan: dict[str, Any],
     token: str | None,
     log_prefix: str,
     *,
     cache_dir: Path | None = None,
+    ram_transfer: bool = False,
 ) -> Path:
     """Download a single model file with console progress logging and 429 resilient HTTP fallback."""
     from huggingface_hub import hf_hub_download
@@ -1193,9 +1206,24 @@ def _hub_download_file(
     expected = plan.get("size")
     fallback_cache = cache_dir or plan.get("cache_dir") or (plan["dest"].parent / ".hf-http-fallback")
 
-    if os.getenv("H3_HF_DIRECT_HTTP", "").strip().lower() in {"1", "true", "yes", "on"}:
-        print(f"{log_prefix} {label}: using resumable direct HTTP download (H3_HF_DIRECT_HTTP=1)", flush=True)
-        return _download_via_resumable_http(plan, token, log_prefix, Path(fallback_cache))
+    partial, complete = _http_cache_paths(plan, fallback_cache)
+
+    def direct_http():
+        # Only this destination's private cache is locked and safe to prune.
+        if cache_dir is not None:
+            abandoned = list(cache_dir.rglob("*.incomplete"))
+            for path in abandoned:
+                path.unlink()
+            if abandoned and ram_transfer:
+                partial.parent.mkdir(parents=True, exist_ok=True)
+                partial.touch(exist_ok=True)
+                raise _RetryRamReservation
+        return _download_via_resumable_http(plan, token, log_prefix, fallback_cache)
+
+    if (partial.exists() or complete.exists()
+            or os.getenv("H3_HF_DIRECT_HTTP", "").strip().lower() in {"1", "true", "yes", "on"}):
+        print(f"{log_prefix} {label}: using resumable direct HTTP download", flush=True)
+        return direct_http()
 
     kwargs: dict[str, Any] = {
         "repo_id": spec.repo_id,
@@ -1223,7 +1251,7 @@ def _hub_download_file(
         )
         if wait > 0:
             time.sleep(wait)
-        return _download_via_resumable_http(plan, token, log_prefix, Path(fallback_cache))
+        return direct_http()
 
 
 def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, root: Path) -> str:
@@ -1239,7 +1267,7 @@ def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, r
     size_tag = f" ({_format_bytes(plan['size'])})" if plan.get("size") else ""
     print(f"{log_prefix} downloading {logical_dest.name}{size_tag} into RAM", flush=True)
     try:
-        cached = _hub_download_file(plan, token, log_prefix, cache_dir=cache_dir)
+        cached = _hub_download_file(plan, token, log_prefix, cache_dir=cache_dir, ram_transfer=True)
         try:
             if cached.stat().st_size != plan["size"]:
                 raise RuntimeError(f"Downloaded size mismatch for {spec.filename}: "
@@ -1301,10 +1329,12 @@ def _download_model(
     for cache in (ram_cache, plan.get("cache_dir")):
         if cache is not None:
             _drop_superseded_caches(cache)
-    ram_root = _reserve_ram(plan)
-    if ram_root is not None:
+    while (ram_root := _reserve_ram(plan)) is not None:
         try:
             return _download_to_ram(plan, token, log_prefix, ram_root)
+        except _RetryRamReservation:
+            # Recheck the full HTTP space requirement after releasing the old reservation.
+            continue
         finally:
             _release_ram(plan.get("ram_reserved_bytes", plan["size"]))
     if root is not None and (plan["key"] in _ram_keys or plan["key"].startswith(_RAM_KEY_PREFIXES)):

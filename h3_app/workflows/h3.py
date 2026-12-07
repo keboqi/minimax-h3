@@ -1682,12 +1682,17 @@ def build_remake_graph(
         )
     conditioning_media = [("remake_source", source_video),
                           *((f"remake_picture_{index}", path) for index, path in enumerate(pictures, 1))]
+    timestamp_inputs = {}
+    if context_windows is not None:
+        timestamp_inputs["timestamp_frames"] = context_windows["context_length"]
+        if context_windows["stage2_context_length"]:
+            timestamp_inputs["refinement_timestamp_frames"] = context_windows["stage2_context_length"]
     conditioning_cache_key = h3_conditioning_cache_key(
         "remake", prompt, o.text_encoder_name or o.models.text_encoder, conditioning_media,
         encoder_settings={
             **({"video_encoder": o.video_encoder} if o.video_encoder != "Original" else {}),
             "frames": int(frames),
-            **({"timestamp_frames": int(context_windows["context_length"])} if context_windows is not None else {}),
+            **timestamp_inputs,
             "encoder_small_input": o.encoder_small_input,
         },
     )
@@ -1706,7 +1711,7 @@ def build_remake_graph(
         "pins": (", ".join("-" if pin is None else str(int(pin)) for pin in pins)
                  if any(pin is not None for pin in pins) else ""),
         "frames": int(frames),
-        **({"timestamp_frames": int(context_windows["context_length"])} if context_windows is not None else {}),
+        **timestamp_inputs,
         **{f"ref_{index}": Graph.out(graph.add("LoadImage", image=path))
            for index, path in enumerate(pictures, 1)},
     }
@@ -1728,7 +1733,7 @@ def build_remake_graph(
     finish_sampling(
         graph,
         model_ref=model_ref,
-        conditioning_ref=Graph.out(node),
+        conditioning_ref=Graph.out(node, 2 if "refinement_timestamp_frames" in timestamp_inputs else 0),
         latent_ref=target_ref,
         video_vae_ref=video_vae_ref,
         audio_vae_ref=audio_vae_ref,

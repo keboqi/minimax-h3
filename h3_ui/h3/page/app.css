@@ -71,7 +71,6 @@ a { color: var(--ink); }
 .field { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 13px; }
 .field.num { width: 104px; min-height: 36px; padding: 5px 8px; }
 .field.text { max-width: 340px; min-height: 36px; padding: 5px 8px; }
-.field.prompt { line-height: 1.55; resize: vertical; }
 /* Highlighted Prompt Editor (matches Storyboard & Soundstage syntax colors) */
 .syntax-chips { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .syntax-chip {

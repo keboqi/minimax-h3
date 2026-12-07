@@ -408,6 +408,11 @@ class RemakeLongWindowTests(unittest.TestCase):
         self.assertEqual(stage1["sequential_steps"], 4)
         self.assertEqual(stage2["context_length"], REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES)
         self.assertEqual(stage2["sequential_steps"], 0)
+        (cond_id, cond), = nodes(upscaled, "RemakeConditioning")
+        self.assertEqual(cond["refinement_timestamp_frames"], stage2["context_length"])
+        for _, guider in nodes(upscaled, "BasicGuider"):
+            sequential = cws[guider["model"][0]]["sequential_steps"]
+            self.assertEqual(guider["conditioning"], [cond_id, 0 if sequential else 2])
         self.assertEqual(len(nodes(upscaled, "RemakeHoldFrames")), 2)
 
     def test_remake_ui_text_and_next_run_report_long_windows(self):

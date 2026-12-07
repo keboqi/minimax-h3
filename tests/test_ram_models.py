@@ -479,6 +479,32 @@ class RamResumeTests(RamModelFixture, unittest.TestCase):
         h3_models._release_ram(plan["ram_reserved_bytes"])
         self.assertEqual(h3_models._ram_reserved, 0)
 
+    def test_rate_limited_ram_transfer_reclaims_blob_and_reserves_http_space(self):
+        h3_models.route_to_ram(["h3_model"])
+        payload = b"model weights" * 1024
+        plan = self.plan(payload=payload)
+        cache = h3_models._model_download_cache(self.ram, plan)
+        blob = cache / "models--org--repo" / "blobs" / "model.incomplete"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(payload[:8192])
+
+        def direct(plan, token, log_prefix, cache_dir):
+            self.assertFalse(blob.exists())
+            self.assertEqual(h3_models._ram_reserved, len(payload))
+            partial, _ = h3_models._http_cache_paths(plan, cache_dir)
+            partial.write_bytes(payload)
+            return partial
+
+        hub = types.SimpleNamespace(hf_hub_download=Mock(side_effect=RuntimeError("HTTP 429")))
+        with (patch.dict(sys.modules, {"huggingface_hub": hub}),
+              patch.dict(os.environ, {"H3_HF_RETRY_SLEEP_SCALE": "0", "H3_HF_DIRECT_HTTP": "0"}),
+              patch.object(h3_models, "_download_via_resumable_http", side_effect=direct),
+              patch.object(Path, "symlink_to", lambda path, target: os.link(target, path))):
+            self.run_download(plan)
+        hub.hf_hub_download.assert_called_once()
+        self.assertEqual(plan["dest"].read_bytes(), payload)
+        self.assertEqual(h3_models._ram_reserved, 0)
+
     def test_haru_preload_reserves_ram_links_directory_and_falls_back_on_tight_ram(self):
         from h3_app.podcast import haru_serving
 

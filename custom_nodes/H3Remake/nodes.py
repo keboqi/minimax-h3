@@ -82,16 +82,18 @@ class RemakeConditioning:
                                              "tooltip": "Optional: emit <Video 1> timestamp tokens for this frame length "
                                                         "(used with MiniMaxH3ContextWindows so timestamps match each sliced window; "
                                                         "0 uses the full output length)."}),
+                "refinement_timestamp_frames": ("INT", {"default": 0, "min": 0, "max": 1433,
+                                                       "tooltip": "Timestamp length for refinement. Zero reuses the first pass."}),
             },
         }
 
-    RETURN_TYPES = ("CONDITIONING", "LATENT")
-    RETURN_NAMES = ("positive", "latent")
+    RETURN_TYPES = ("CONDITIONING", "LATENT", "CONDITIONING")
+    RETURN_NAMES = ("positive", "latent", "refinement_positive")
     FUNCTION = "run"
     CATEGORY = "Viggle Remake"
 
     def run(self, clip, vae, audio_vae, source, prompt, ref_1, pins, frames, short_edge,
-            audio=None, ref_2=None, ref_3=None, ref_4=None, timestamp_frames=0):
+            audio=None, ref_2=None, ref_3=None, ref_4=None, timestamp_frames=0, refinement_timestamp_frames=0):
         nf, se = frames, short_edge
         refs = [r[:1, ..., :3] for r in (ref_1, ref_2, ref_3, ref_4) if r is not None]
         # Local change: "-" leaves that reference unpinned.
@@ -114,10 +116,16 @@ class RemakeConditioning:
         # text only: one label per 2 fps block of the source, one per reference, then the prompt, each tokenized on its own
         # Local change: when sampling a long clip via context windows, match timestamps to the sliced window length.
         stamp_frames = int(timestamp_frames) if timestamp_frames and int(timestamp_frames) > 0 else nf
-        segments = ["<Video 1>: ", *["<%.1f seconds>" % s for s in stamps(stamp_frames)],
-                    *["<Picture %d>: " % (i + 1) for i in range(len(refs))], prompt]
-        tokens = {"qwen3vl_32b": [[t for s in segments for t in clip.tokenize(s)["qwen3vl_32b"][0]]]}
-        positive = clip.encode_from_tokens_scheduled(tokens)
+        def encode_text(length):
+            segments = ["<Video 1>: ", *["<%.1f seconds>" % s for s in stamps(length)],
+                        *["<Picture %d>: " % (i + 1) for i in range(len(refs))], prompt]
+            tokens = {"qwen3vl_32b": [[t for s in segments for t in clip.tokenize(s)["qwen3vl_32b"][0]]]}
+            return clip.encode_from_tokens_scheduled(tokens)
+
+        positive = encode_text(stamp_frames)
+        refinement = None
+        if refinement_timestamp_frames and refinement_timestamp_frames != stamp_frames:
+            refinement = encode_text(refinement_timestamp_frames)
 
         # references: the source, then the images at their own short_edge (rounded to 32, no area cap)
         z = vae.encode(source)
@@ -140,6 +148,7 @@ class RemakeConditioning:
             keyframes.append({"resolved_frame_index": p, "latent": vae.encode(r)})
         values = {"minimax_refs": blocks, "minimax_keyframes": keyframes} if keyframes else {"minimax_refs": blocks}
         positive = node_helpers.conditioning_set_values(positive, values)
+        refinement = positive if refinement is None else node_helpers.conditioning_set_values(refinement, values)
 
         # the soundtrack as clean target audio: nf/24 s, padded to (nf+1)/24 s, encoded, cut to the target's length
         n = round((nf + 1) / FPS * AUDIO_SR)
@@ -159,7 +168,7 @@ class RemakeConditioning:
         video = torch.zeros(1, 24, (nf - 5) // 17 * 5 + 2, h // 16, w // 16)
         latent = {"samples": comfy.nested_tensor.NestedTensor((video, za)),
                   "noise_mask": comfy.nested_tensor.NestedTensor((torch.ones_like(video), torch.zeros_like(za)))}
-        return (positive, latent)
+        return (positive, latent, refinement)
 
 
 class RemakeKeyframeUntil:
