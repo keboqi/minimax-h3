@@ -2588,12 +2588,19 @@
     const data = await api.post("/projects", { example: true, example_language: lang });
     state.sceneIdx = 0;
     setProjectPayload(data);
-    toast(lang === "zh" ? "已加载中文播客示例（第18期 · 一个人就是一座声音工作室）。" : "Loaded 122B MoE English example episode.");
+    const msg = lang === "zh"
+      ? `已加载中文播客示例（${data.project.title}）。`
+      : lang === "ja"
+        ? `日本語ポッドキャストのサンプルを読み込みました（${data.project.title}）。`
+        : "Loaded 122B MoE English example episode.";
+    toast(msg);
   });
   $("btn-load-example").addEventListener("click", loadExample("en"));
   $("btn-empty-example").addEventListener("click", loadExample("en"));
   $("btn-load-example-zh")?.addEventListener("click", loadExample("zh"));
   $("btn-empty-example-zh")?.addEventListener("click", loadExample("zh"));
+  $("btn-load-example-ja")?.addEventListener("click", loadExample("ja"));
+  $("btn-empty-example-ja")?.addEventListener("click", loadExample("ja"));
 
   $("btn-reload-volume")?.addEventListener("click", guard(async () => {
     const btn = $("btn-reload-volume");

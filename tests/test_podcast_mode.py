@@ -1873,10 +1873,36 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertTrue(zh["speakers"]["host_a"]["voice_description"].startswith("A male voice:"))
         self.assertTrue(zh["speakers"]["host_b"]["voice_description"].startswith("A female voice:"))
         self.assertEqual(speakers.resolve_project_language(zh), "zh")
-        for sc in zh["scenes"]:
+        for idx, sc in enumerate(zh["scenes"]):
             self.assertTrue(sc["haru_cues"]["situation_a"])
             self.assertTrue(sc["haru_cues"]["situation_b"])
-            self.assertGreaterEqual(len(sc["display_script"]), 3)
+            min_beats, max_beats = planner.beat_budget_for_duration(sc["target_duration_s"])
+            self.assertGreaterEqual(len(sc["display_script"]), min_beats)
+            self.assertLessEqual(len(sc["display_script"]), max_beats)
+            self.assertEqual(sc["first_speaker"], sc["display_script"][0]["speaker"])
+            # Pure spoken Chinese (no Latin acronyms/words that trigger Haru code-switching).
+            spoken_chunks = [
+                sc["title"],
+                sc["haru_cues"]["situation_a"],
+                sc["haru_cues"]["situation_b"],
+                *(b["text"] for b in sc["display_script"]),
+            ]
+            for chunk in spoken_chunks:
+                self.assertNotRegex(chunk, r"[A-Za-z]", f"Unexpected Latin text in ZH example {sc['scene_id']}: {chunk}")
+            next_title = zh["scenes"][idx + 1]["title"] if idx + 1 < len(zh["scenes"]) else ""
+            self.assertTrue(
+                haru_serving._has_closing_cue(
+                    sc["display_script"][-1]["text"],
+                    is_final_chapter=(idx == len(zh["scenes"]) - 1),
+                    next_chapter_title=next_title,
+                ),
+                f"Final beat in {sc['scene_id']} should carry a recognizable Chinese closing/bridge cue",
+            )
+        for role in ("host_a", "host_b"):
+            spk = zh["speakers"][role]
+            self.assertLessEqual(len(spk["backchannels"]), 3)
+            for field in ("name", "speaking_style", "preview_text"):
+                self.assertNotRegex(spk[field], r"[A-Za-z]")
 
         app = FastAPI()
         install_owner_cookie(app, self.store)
@@ -1888,6 +1914,73 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(body["project"]["language"], "zh")
         self.assertEqual(body["script_language"], "zh")
         self.assertEqual(len(body["project"]["scenes"]), 4)
+
+    def test_japanese_example_project_and_api_creation(self) -> None:
+        ja = schema.example_project_payload(language="ja")
+        self.assertEqual(ja["language"], "ja")
+        self.assertEqual(len(ja["scenes"]), 4)
+        self.assertEqual(ja["speakers"]["host_a"]["voice_language"], "Japanese")
+        self.assertEqual(ja["speakers"]["host_b"]["voice_language"], "Japanese")
+        self.assertTrue(ja["speakers"]["host_a"]["voice_description"].startswith("A male voice:"))
+        self.assertTrue(ja["speakers"]["host_b"]["voice_description"].startswith("A female voice:"))
+        self.assertEqual(speakers.resolve_project_language(ja), "ja")
+        for idx, sc in enumerate(ja["scenes"]):
+            self.assertTrue(sc["haru_cues"]["situation_a"])
+            self.assertTrue(sc["haru_cues"]["situation_b"])
+            min_beats, max_beats = planner.beat_budget_for_duration(sc["target_duration_s"])
+            self.assertGreaterEqual(len(sc["display_script"]), min_beats)
+            self.assertLessEqual(len(sc["display_script"]), max_beats)
+            self.assertEqual(sc["first_speaker"], sc["display_script"][0]["speaker"])
+            spoken_chunks = [
+                sc["title"],
+                sc["haru_cues"]["situation_a"],
+                sc["haru_cues"]["situation_b"],
+                *(b["text"] for b in sc["display_script"]),
+            ]
+            for chunk in spoken_chunks:
+                self.assertNotRegex(chunk, r"[A-Za-z]", f"Unexpected Latin text in JA example {sc['scene_id']}: {chunk}")
+            next_title = ja["scenes"][idx + 1]["title"] if idx + 1 < len(ja["scenes"]) else ""
+            self.assertTrue(
+                haru_serving._has_closing_cue(
+                    sc["display_script"][-1]["text"],
+                    is_final_chapter=(idx == len(ja["scenes"]) - 1),
+                    next_chapter_title=next_title,
+                ),
+                f"Final beat in {sc['scene_id']} should carry a recognizable Japanese closing/bridge cue",
+            )
+        for role in ("host_a", "host_b"):
+            spk = ja["speakers"][role]
+            self.assertLessEqual(len(spk["backchannels"]), 3)
+            for field in ("name", "speaking_style", "preview_text"):
+                self.assertNotRegex(spk[field], r"[A-Za-z]")
+
+        ja_a0, ja_b0, ja_lang0 = speakers.compile_scene_cards(ja, 0)
+        self.assertEqual(ja_lang0, "ja")
+        self.assertIn("【あなたの人物設定】", ja_a0["instructions"])
+        self.assertIn("最終ビート・締め", ja_a0["instructions"])
+        self.assertIn("冷めてもふっくら", ja_a0["instructions"])
+        self.assertIn("チャプターの締め：", ja_a0["instructions"])
+        self.assertIn("普通", ja_a0["instructions"])
+        self.assertIn("普通", ja_b0["instructions"])
+        ja_a1, ja_b1, _ = speakers.compile_scene_cards(ja, 1)
+        self.assertIn("番組紹介や挨拶をやり直さない", ja_a1["instructions"])
+        self.assertIn("あなたから先に話し始めて", ja_b1["instructions"])
+        ja_a3, _, _ = speakers.compile_scene_cards(ja, 3)
+        self.assertIn("番組の締め：", ja_a3["instructions"])
+
+        app = FastAPI()
+        install_owner_cookie(app, self.store)
+        install_podcast_page(app, services=PodcastPageServices(runtime=lambda: self.runtime, free_gpu=lambda: None))
+        client = TestClient(app)
+        resp = client.post("/podcast/api/projects", json={"example": True, "example_language": "ja"})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["project"]["language"], "ja")
+        self.assertEqual(body["script_language"], "ja")
+        self.assertEqual(len(body["project"]["scenes"]), 4)
+        resp_shorthand = client.post("/podcast/api/projects", json={"example": "ja"})
+        self.assertEqual(resp_shorthand.status_code, 200)
+        self.assertEqual(resp_shorthand.json()["project"]["language"], "ja")
 
     def test_mp3_audio_serving_and_wav_opt_in(self) -> None:
         import shutil
@@ -3419,12 +3512,13 @@ class PodcastRoadmapTests(unittest.TestCase):
         zh_a0, _, _ = speakers.compile_scene_cards(zh_proj, 0)
         self.assertIn("最终节拍·自然收尾", zh_a0["instructions"])
         self.assertIn("本章收尾：", zh_a0["instructions"])
-        self.assertIn("省钱秘籍", zh_a0["instructions"])
+        self.assertIn("护眼模式救不了你", zh_a0["instructions"])
         zh_a3, _, _ = speakers.compile_scene_cards(zh_proj, 3)
         self.assertIn("本期收尾：", zh_a3["instructions"])
 
-        # Both EN and ZH example episodes ship with explicit cues and complete closing beats on every chapter.
-        for ex in (en_proj, zh_proj):
+        # All EN, ZH, and JA example episodes ship with explicit cues and complete closing beats on every chapter.
+        ja_proj = schema.example_project_payload(language="ja")
+        for ex in (en_proj, zh_proj, ja_proj):
             for sc in ex["scenes"]:
                 beats = sc["display_script"]
                 self.assertGreaterEqual(len(beats), 4)

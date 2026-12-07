@@ -457,7 +457,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         is_example = bool(raw_example)
         example_lang = (
             str(raw_example).strip().lower()
-            if isinstance(raw_example, str) and raw_example.strip().lower() in {"en", "zh"}
+            if isinstance(raw_example, str) and raw_example.strip().lower() in {"en", "zh", "ja"}
             else str(body.get("example_language") or body.get("language") or "en").strip().lower()
         )
         st = store()
