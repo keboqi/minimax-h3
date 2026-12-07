@@ -93,8 +93,8 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "to brown bread to each user's biometric mood. Host B is a skeptical venture partner trying not to laugh while asking basic business questions."
         ),
         "persona_a": (
-            "Hyper-confident startup founder who speaks in grand buzzwords about 'disrupting morning carbs' "
-            "and treats every ridiculous flaw as a revolutionary feature."
+            "Hyper-confident startup founder who speaks in grand Silicon Valley buzzwords about revolutionizing "
+            "everyday breakfast routines and treats every ridiculous flaw as a bold breakthrough."
         ),
         "persona_b": (
             "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, "
@@ -151,7 +151,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         ),
         "persona_a": (
             "落ち着いた低めの声でツッコミ役もこなす食いしん坊の進行役。大のツナマヨ・焼き鮭派で、"
-            "『コンビニのおにぎりなんてどれも同じでしょ』と軽く疑いつつ、裏話を聞くと素直に驚いて盛り上げる。"
+            "工場生産の味には最初どこか半信半疑でいながら、裏話を聞くと素直に驚いて盛り上げる。"
         ),
         "persona_b": (
             "明るく歯切れのいい声のフードライター。塩むすびと紀州梅を愛するこだわり派で、"

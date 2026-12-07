@@ -444,12 +444,13 @@
                 <label class="field">
                   <span class="label">Window / chapter</span>
                   <select id="plan-target-sec">
-                    <option value="30">30 s · brief</option>
-                    <option value="45">45 s · compact</option>
-                    <option value="60" selected>60 s · standard</option>
-                    <option value="90">90 s · deep banter</option>
-                    <option value="120">120 s · long form</option>
-                    <option value="180">180 s · extended</option>
+                    <option value="30">30 s · brief (2 beats)</option>
+                    <option value="45">45 s · compact (2 beats)</option>
+                    <option value="60" selected>60 s · standard (2 beats)</option>
+                    <option value="90">90 s · banter (2–3 beats)</option>
+                    <option value="120">120 s · deep dive (3–4 beats)</option>
+                    <option value="180">180 s · extended (5–6 beats)</option>
+                    <option value="240">240 s · long form (7–8 beats)</option>
                   </select>
                 </label>
               </div>
@@ -568,7 +569,7 @@
                   <label class="field"><span class="label">Stereo pan (−1 L .. +1 R)</span><input type="number" id="card-pan" step="0.05" min="-1" max="1"></label>
                 </div>
                 <label class="field"><span class="label">Gender / Vocal register</span><input type="text" id="card-gender"></label>
-                <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6"></textarea></label>
+                <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6" placeholder="Describe background, vocal rhythm, humor, and perspective — avoid quoted dialogue or catchphrases (Haru will repeat them verbatim)..."></textarea></label>
                 <label class="field"><span class="label">Host relationship &amp; chemistry (Haru [Relationship])</span><input type="text" id="card-relationship" placeholder="Shared dynamic between Host A and Host B (e.g. longtime co-hosts and friendly rivals)..."></label>
                 <div class="grid-2">
                   <label class="field">

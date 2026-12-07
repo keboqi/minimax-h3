@@ -43,7 +43,7 @@ Emit top-level `relationship` (1 vivid sentence in the episode's language captur
 For BOTH `host_a` and `host_b` inside `speakers`, emit:
 - `name`: Canonical short host name (1–40 chars, matching the episode's language and topic).
 - `gender`: Short vocal register tag (e.g., "Warm baritone", "Bright mezzo-soprano").
-- `speaking_style`: A crisp 2-to-4-sentence Haru character persona in the episode's language (background/role, vocal rhythm, curiosity or skepticism, humor, and how they challenge or tease their co-host).
+- `speaking_style`: A crisp 2-to-4-sentence Haru character persona in the episode's language (background/role, vocal rhythm, curiosity or skepticism, humor, and how they challenge or tease their co-host). NEVER include quoted spoken dialogue, sample lines, or verbatim catchphrases—describe traits and demeanor only, because Haru will repeatedly parrot quoted lines across chapters.
 - `backchannels`: 2–3 short natural listener interjections in the episode's language for balanced backchannel frequency (use 4 only for a deliberately very reactive host).
 - `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:". Contrast Host A and Host B clearly in pitch, timbre, and rhythm so they stay unmistakably distinct in overlap. End with "Clean dry studio speech, no music or noise."
 - `preview_text`: Two to four complete, calm spoken sentences in the episode's language (~10–20 s aloud; ~30–50 English words or ~50–90 Chinese characters). NEVER include shouting, whispering, laughing, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
@@ -53,15 +53,16 @@ Our compiler merges `haru_cues` + ordered `display_script` beats + chapter conti
 For EVERY chapter in `scenes[]` emit:
 1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length).
 2. `first_speaker`: `"host_a"` or `"host_b"` — MUST match the speaker of beat 1 in `display_script`.
-3. `display_script`: An ORDERED, SPARSE beat sheet sized strictly to `target_duration_s` (in live full-duplex audio each beat takes ~15–25 seconds of natural back-and-forth):
-   - STRICT BEAT BUDGET BY SCENE DURATION (never exceed the max):
-     * 20–35 s: 2 beats (max 2)
-     * 36–50 s (e.g., 45 s): 2–3 beats (max 3)
-     * 51–75 s (e.g., 60 s): 3–4 beats (max 4)
-     * 76–105 s (e.g., 90 s): 4–5 beats (max 5)
-     * 106–150 s (e.g., 120 s): 5–6 beats (max 6)
-     * 151–210 s (e.g., 180 s): 6–7 beats (max 7)
-     * 211–300 s (e.g., 240–300 s): 7–8 beats (max 8)
+3. `display_script`: An ORDERED, SPARSE beat sheet sized strictly to `target_duration_s` (in live full-duplex audio each beat needs ~30 seconds of natural back-and-forth — i.e., **2 beats per 60 s**, **4 beats = 120 s**, **6 beats = 180 s**):
+   - STRICT BEAT BUDGET BY SCENE DURATION (~30 s per beat; never exceed the max):
+     * 20–75 s (e.g., 45–60 s): 2 beats (max 2)
+     * 76–105 s (e.g., 90 s): 2–3 beats (max 3)
+     * 106–135 s (e.g., 120 s): 3–4 beats (max 4)
+     * 136–165 s (e.g., 150 s): 4–5 beats (max 5)
+     * 166–195 s (e.g., 180 s): 5–6 beats (max 6)
+     * 196–225 s (e.g., 210 s): 6–7 beats (max 7)
+     * 226–255 s (e.g., 240 s): 7–8 beats (max 8)
+     * 256–300 s (e.g., 270–300 s): 8–10 beats (max 10)
    - Write each beat as a concise talking-point note (8–20 words: concrete claim, question, stat, story hook, or punchline—NOT a stiff verbatim teleprompter line) with `speaker`, REQUIRED crisp `cue` (3–8 word high-level intent used to align the partner without spoiling your reveal), and `text`—never filler agreement or micro-dialogue.
    - Single-source-of-truth rule: put shared context facts in `haru_cues.background` OR inside the beat that reveals them—never duplicate the same numbers/facts across `background`, `situation_a`/`situation_b`, and `display_script`.
    - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved declarative takeaway or bridge/segue (final chapter: warm complete sign-off)—never an open-ended question.
@@ -96,7 +97,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     {
       "scene_id": "sc_01",
       "title": "Cold Open & Core Hook",
-      "target_duration_s": 60,
+      "target_duration_s": 120,
       "first_speaker": "host_a",
       "display_script": [
         {"speaker": "host_a", "cue": "Warm intro + skeptical hook", "text": "..."},
@@ -147,21 +148,23 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
 
 
 def beat_budget_for_duration(duration_s: int) -> tuple[int, int]:
-    """Return the recommended ``(min_beats, max_beats)`` budget for a chapter window in seconds."""
+    """Return the recommended ``(min_beats, max_beats)`` budget (~30 s per beat; 2 beats per 60 s)."""
     dur = max(SCENE_DURATION_RANGE_S[0], min(SCENE_DURATION_RANGE_S[1], int(duration_s or DEFAULT_SCENE_DURATION_S)))
-    if dur <= 35:
-        return (2, 2)
-    if dur <= 50:
-        return (2, 3)
     if dur <= 75:
-        return (3, 4)
+        return (2, 2)
     if dur <= 105:
+        return (2, 3)
+    if dur <= 135:
+        return (3, 4)
+    if dur <= 165:
         return (4, 5)
-    if dur <= 150:
+    if dur <= 195:
         return (5, 6)
-    if dur <= 210:
+    if dur <= 225:
         return (6, 7)
-    return (7, 8)
+    if dur <= 255:
+        return (7, 8)
+    return (8, 10)
 
 
 def _format_beat_budget(duration_s: int) -> str:
@@ -227,7 +230,7 @@ def build_script_prompt(
     user_block = (
         f"Mode: {mode_label}\n"
         f"Target structure: {count} conversational chapters, ~{dur_s} seconds each (`target_duration_s`: {dur_s}). "
-        f"Beat budget per chapter: {beat_budget_desc} — leave ~15–25s per beat for natural full-duplex banter and a clean closing landing; "
+        f"Beat budget per chapter: {beat_budget_desc} — leave ~30s per beat (2 beats per 60s) for natural full-duplex banter and a clean closing landing; "
         f"do NOT pack extra micro-beats into `display_script` (put supporting facts in `haru_cues`).\n"
         f"Host A (`host_a`): {name_a} — {style_a}{note_a}\n"
         f"Host B (`host_b`): {name_b} — {style_b}{note_b}\n"
@@ -412,9 +415,10 @@ def parse_script_reply(
         min_beats, max_beats = beat_budget_for_duration(dur_s)
         if len(lines) > max_beats:
             rec_range = f"{min_beats}" if min_beats == max_beats else f"{min_beats}–{max_beats}"
+            rec_window_s = min(SCENE_DURATION_RANGE_S[1], len(lines) * 30)
             warnings.append(
                 f"Chapter {idx + 1} ({item.get('title') or f'sc_{idx + 1:02d}'}) has {len(lines)} beats for a {dur_s}s window "
-                f"(recommended {rec_range}, max {max_beats}); merge tightly related beats or lengthen the chapter window so Haru can land the closing beat."
+                f"(recommended {rec_range}, max {max_beats} at 2 beats/60s); merge tightly related beats or raise the chapter window to ~{rec_window_s}s so Haru can land the closing beat."
             )
 
         # Synthesize sensible fallback Haru cues if an external LLM only provided display_script.
@@ -883,7 +887,7 @@ RULES:
 - Write `name`, `relationship`, `topic`, `background`, `persona_a`, `persona_b`, and `twist` STRICTLY in the target language (never mix languages).
 - `relationship` should be 1 vivid sentence capturing the real dynamic between the two speakers (e.g., co-hosts who tease each other, founder pitching a skeptical VC, longtime rivals).
 - `background` should include concrete shared facts, setting, stakes, or witty details both speakers know so they can improvise deeply.
-- `persona_a` and `persona_b` should each be 2–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host.
+- `persona_a` and `persona_b` should each be 2–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host. NEVER include quoted spoken dialogue, sample lines, or catchphrases (describe traits and attitude only, otherwise Haru will keep repeating those exact words).
 - `twist` should be one optional mid-conversation producer curveball the user can trigger later while listening live.
 - `beats` should be 3–4 optional ordered starter talking-point beats (`speaker`: `"host_a"` or `"host_b"`, crisp 3–8 word `cue`, concise talking-point `text`) that kick off the debate naturally without reading like a teleprompter.
 - `first_speaker` must be `"host_a"` or `"host_b"` (matching beat 1's speaker when `beats` is present).

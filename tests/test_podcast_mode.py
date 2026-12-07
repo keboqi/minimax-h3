@@ -120,10 +120,10 @@ class PodcastCoreTests(unittest.TestCase):
         ]
         tl_before = schema.compute_timeline(proj)
         self.assertEqual(len(proj["scenes"]), 4)
-        self.assertEqual(proj["scenes"][0]["target_duration_s"], 60)
+        self.assertEqual(proj["scenes"][0]["target_duration_s"], 120)
         self.assertEqual(proj["scenes"][0]["sfx_cues"], [])
         self.assertEqual(proj["scenes"][0]["words"], [])
-        self.assertEqual(tl_before["scenes"][0]["duration_samples"], 1440000)
+        self.assertEqual(tl_before["scenes"][0]["duration_samples"], 2880000)
         sc2_start_before = tl_before["scenes"][1]["start_ms"]
         cue2_before = next(c for c in tl_before["sfx_cues"] if c["cue_id"] == "sfx_02")
         self.assertEqual(cue2_before["global_trigger_ms"], sc2_start_before + 400)
@@ -3999,39 +3999,42 @@ class PodcastRoadmapTests(unittest.TestCase):
 
     def test_planner_prompt_and_parser_enforce_duration_scaled_beat_budget(self) -> None:
         self.assertEqual(planner.beat_budget_for_duration(30), (2, 2))
-        self.assertEqual(planner.beat_budget_for_duration(45), (2, 3))
-        self.assertEqual(planner.beat_budget_for_duration(60), (3, 4))
-        self.assertEqual(planner.beat_budget_for_duration(90), (4, 5))
-        self.assertEqual(planner.beat_budget_for_duration(120), (5, 6))
-        self.assertEqual(planner.beat_budget_for_duration(180), (6, 7))
+        self.assertEqual(planner.beat_budget_for_duration(45), (2, 2))
+        self.assertEqual(planner.beat_budget_for_duration(60), (2, 2))
+        self.assertEqual(planner.beat_budget_for_duration(90), (2, 3))
+        self.assertEqual(planner.beat_budget_for_duration(120), (3, 4))
+        self.assertEqual(planner.beat_budget_for_duration(150), (4, 5))
+        self.assertEqual(planner.beat_budget_for_duration(180), (5, 6))
         self.assertEqual(planner.beat_budget_for_duration(240), (7, 8))
+        self.assertEqual(planner.beat_budget_for_duration(300), (8, 10))
 
         prompt_30 = planner.build_script_prompt("Short tech update", scene_count=2, target_seconds=30)
         self.assertIn("STRICT MAX 2 beats for a 30s window", prompt_30)
         prompt_60 = planner.build_script_prompt("Deep dive episode", scene_count=3, target_seconds=60)
-        self.assertIn("STRICT MAX 4 beats for a 60s window", prompt_60)
+        self.assertIn("STRICT MAX 2 beats for a 60s window", prompt_60)
         prompt_120 = planner.build_script_prompt("Long chapter discussion", scene_count=2, target_seconds=120)
-        self.assertIn("STRICT MAX 6 beats for a 120s window", prompt_120)
+        self.assertIn("STRICT MAX 4 beats for a 120s window", prompt_120)
+        prompt_180 = planner.build_script_prompt("Extended deep dive", scene_count=2, target_seconds=180)
+        self.assertIn("STRICT MAX 6 beats for a 180s window", prompt_180)
 
         crowded_reply = json.dumps({
             "title": "Crowded Episode",
             "scenes": [{
                 "scene_id": "sc_01",
                 "title": "Too Many Beats",
-                "target_duration_s": 45,
+                "target_duration_s": 60,
                 "first_speaker": "host_a",
                 "display_script": [
                     {"speaker": "host_a", "text": "Beat one opener."},
                     {"speaker": "host_b", "text": "Beat two reaction."},
                     {"speaker": "host_a", "text": "Beat three follow-up."},
-                    {"speaker": "host_b", "text": "Beat four extra point."},
-                    {"speaker": "host_a", "text": "Beat five closing."},
+                    {"speaker": "host_b", "text": "Beat four closing."},
                 ],
                 "haru_cues": {"situation_a": "Facts A", "situation_b": "Facts B"},
             }],
         })
         parsed = planner.parse_script_reply(crowded_reply)
-        self.assertTrue(any("5 beats for a 45s window" in w and "max 3" in w for w in parsed["warnings"]))
+        self.assertTrue(any("4 beats for a 60s window" in w and "max 2" in w and "~120s" in w for w in parsed["warnings"]))
 
     def test_long_chapter_multi_leg_planning_early_closing_pause_and_clean_ws_close(self) -> None:
         sr = schema.SAMPLE_RATE_NATIVE
@@ -5153,10 +5156,21 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertIn("(FINAL BEAT)", card_a0["instructions"])
         self.assertIn("96 GB Blackwell GPU", card_a0["instructions"])
         self.assertIn("96 GB Blackwell GPU", card_b0["instructions"])
-        # All 5 built-in Live Studio scenarios ship with starter beats and a ready-to-fire twist.
+        # All 5 built-in Live Studio scenarios ship with starter beats and a ready-to-fire twist,
+        # and neither built-in episode personas nor live personas contain quoted sample dialogue.
+        quote_re = r"""["“”『』「」]|(?:^|\s)'[^']+'"""
+        for lang_code in ("en", "zh", "ja"):
+            ex_proj = schema.example_project_payload(language=lang_code)
+            for role in ("host_a", "host_b"):
+                style = ex_proj["speakers"][role]["speaking_style"]
+                self.assertNotRegex(style, quote_re, f"Quoted dialogue in {lang_code}/{role} persona: {style}")
         for scn in live.DEFAULT_LIVE_SCENARIOS:
             self.assertGreaterEqual(len(scn.get("beats") or []), 3, f"Missing starter beats in {scn['scenario_id']}")
             self.assertTrue(str(scn.get("twist") or "").strip(), f"Missing default twist in {scn['scenario_id']}")
+            for pfield in ("persona_a", "persona_b"):
+                self.assertNotRegex(scn[pfield], quote_re, f"Quoted dialogue in {scn['scenario_id']}/{pfield}: {scn[pfield]}")
+        self.assertIn("NEVER include quoted spoken dialogue", planner.SCRIPT_SYSTEM_PROMPT)
+        self.assertIn("NEVER include quoted spoken dialogue", planner.LIVE_SCENARIO_SYSTEM_PROMPT)
 
         # Partner beat without cue falls back to full text so legacy/manual beats never lose context.
         no_cue_lines = speakers._format_ordered_beats(
@@ -5325,6 +5339,7 @@ class PodcastRoadmapTests(unittest.TestCase):
                 1,
                 self.runtime,
                 free_gpu=lambda: None,
+                target_duration_s=60,
                 ensure_server_ready=False,
                 auto_qc=False,
             )

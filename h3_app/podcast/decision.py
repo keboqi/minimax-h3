@@ -334,7 +334,7 @@ def evaluate_script_chapters(
 
         dur_s = int(sc.get("target_duration_s") or 60)
         questions[f"beats_{sid}"] = decisions.score(
-            f"For chapter {sid} ({dur_s}s window, {len(beats)} beats), how strong, concrete, well-paced for the {dur_s}s window "
+            f"For chapter {sid} ({dur_s}s window, {len(beats)} beats; target ~2 beats per 60s / ~30s per beat), how strong, concrete, well-paced for the {dur_s}s window "
             "(not overcrowded with too many beats), and progressively structured is the ordered beat sheet "
             "(setup -> pushback/evidence -> payoff without filler agreement)?",
             SCRIPT_BEATS_LEVELS,

@@ -207,9 +207,9 @@ def default_host(role: str) -> dict[str, Any]:
             "speaking_style": (
                 "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. "
                 "He speaks in a warm, steady, grounded voice with an easygoing studio rhythm. "
-                "Curious and skeptical in a friendly way—he loves asking 'wait, how does that actually work in practice?' "
-                "when someone glosses over an engineering detail, uses concrete everyday analogies, "
-                "and laughs easily when his co-host teases him."
+                "Curious and skeptical in a friendly way—he loves probing how abstract engineering claims "
+                "actually hold up in real-world practice whenever someone glosses over a detail, uses concrete "
+                "everyday analogies, and laughs easily when his co-host teases him."
             ),
             "backchannels": ["right", "mm-hmm", "interesting"],
             "backchannel_level": "mid",
@@ -328,7 +328,7 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
 
 
 def example_project_payload(*, project_id: str | None = None, language: str = "en") -> dict[str, Any]:
-    """Seed a full-length 4-segment (~4 minute) conversational podcast episode (`en`, `zh`, or `ja`)."""
+    """Seed a full-length 4-segment (~8 minute, 4 beats / 120 s per chapter) conversational podcast episode (`en`, `zh`, or `ja`)."""
     norm_lang = normalize_language_code(language, allow_auto=False)
     if norm_lang == "zh":
         return example_project_payload_zh(project_id=project_id)
@@ -353,8 +353,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "scene_id": "sc_01",
             "order": 0,
             "title": "Cold Open & The 122B Latency Myth",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -388,8 +388,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "scene_id": "sc_02",
             "order": 1,
             "title": "7.5 Hz Cross-Wired Dual Tracks",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -422,14 +422,14 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "scene_id": "sc_03",
             "order": 2,
             "title": "Why Character Cards Beat Rigid Scripts",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
                 {"speaker": "host_a", "cue": "Surprised realization about teleprompters", "text": "Question how Haru avoids robotic delivery if you don't hand it a word-for-word teleprompter script."},
-                {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "Explain character cards (persona, relationship, shared context, sparse asymmetric beats) plus reference audio across 45–90 s chapters for genuine reactions."},
+                {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "Explain character cards (persona, relationship, shared context, sparse asymmetric beats) plus reference audio across 60–180 s chapters for genuine reactions."},
                 {"speaker": "host_a", "cue": "Relatable radio show-notes analogy", "text": "Compare it to briefing two radio hosts with bullet-point show notes, and ask where improv shines versus where guardrails matter."},
                 {"speaker": "host_b", "cue": "Closing takeaway + bridge to retakes and mixing", "text": "Summarize why ultra-short clips kill rhythm while modular chapter cards unlock chemistry and painless retakes."},
             ],
@@ -456,8 +456,8 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "scene_id": "sc_04",
             "order": 3,
             "title": "Chapter Retakes, Mixing & Sign-Off",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -491,7 +491,7 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
 
 
 def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, Any]:
-    """Seed a full-length 4-chapter (~4 minute) pure-Chinese conversational podcast engineered for natural Haru banter."""
+    """Seed a full-length 4-chapter (~8 minute, 4 beats / 120 s per chapter) pure-Chinese conversational podcast engineered for natural Haru banter."""
     proj = new_project_payload("第18期 · 为什么越想早睡越熬到凌晨", project_id=project_id)
     proj["language"] = "zh"
     proj["relationship"] = (
@@ -512,10 +512,10 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
         "volume_db": -0.5,
         "gender": "沉稳男中音",
         "speaking_style": (
-            "林远三十二岁，是一位做了多年科普对谈的播客主理人，也是典型的“嘴硬熬夜星人”。"
+            "林远三十二岁，是一位做了多年科普对谈的播客主理人，也是平时嘴硬爱熬夜的普通上班族代表。"
             "他声线沉稳洪亮、节奏从容，表达接地气，擅长讲自己生活里的真实糗事。"
-            "他天生带着温和的怀疑精神，总喜欢替普通人找借口反问搭档“难道开个护眼模式、周末多睡会儿还不够吗”，"
-            "被拆台时会爽朗大笑，顺势把话题推向更深的追问。"
+            "他天生带着温和的怀疑精神，总喜欢站在普通人的立场替常见习惯辩解并追问搭档，"
+            "被拆台时会爽朗大笑，顺势把话题推向更深的讨论。"
         ),
         "backchannels": ["嗯", "真的假的", "有道理"],
         "backchannel_level": "mid",
@@ -562,8 +562,8 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_01",
             "order": 0,
             "title": "凌晨一点的倔强 · 为什么越累越舍不得睡",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -592,8 +592,8 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_02",
             "order": 1,
             "title": "护眼模式救不了你 · 真正让大脑清醒的元凶",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -622,8 +622,8 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_03",
             "order": 2,
             "title": "下午四点的美式与周末补觉 · 两个隐蔽睡眠陷阱",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -652,8 +652,8 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_04",
             "order": 3,
             "title": "不反人性的早睡指南 · 把夜晚还给睡眠",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -683,7 +683,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
 
 
 def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, Any]:
-    """Seed a full-length 4-chapter (~4 minute) pure-Japanese conversational podcast engineered for natural Haru banter."""
+    """Seed a full-length 4-chapter (~8 minute, 4 beats / 120 s per chapter) pure-Japanese conversational podcast engineered for natural Haru banter."""
     proj = new_project_payload("第24回 · コンビニのおにぎりはなぜ毎年おいしくなるのか", project_id=project_id)
     proj["language"] = "ja"
     proj["relationship"] = (
@@ -706,7 +706,7 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
         "speaking_style": (
             "健太は三十二歳で、日常のちょっとした疑問や食文化を面白がるポッドキャスト進行役。"
             "温かみがあり聞き取りやすい低めの声で、落ち着いたテンポながらノリよくツッコミを入れる。"
-            "大のツナマヨ好きで、最初は『工場のおにぎりなんてどれも同じでしょ』と軽く疑ってかかるが、"
+            "大のツナマヨ好きで、最初は大量生産の食品に対して軽く懐疑的な姿勢を見せるが、"
             "具体的な裏話を聞くと素直に驚いて楽しく掘り下げるタイプ。"
         ),
         "backchannels": ["うん", "へえ", "たしかに"],
@@ -752,8 +752,8 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_01",
             "order": 0,
             "title": "パリパリ海苔の魔法 · なぜコンビニおにぎりは飽きないのか",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -782,8 +782,8 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_02",
             "order": 1,
             "title": "冷めてもふっくら · ごはんと温度管理の計算",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -812,8 +812,8 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_03",
             "order": 2,
             "title": "ツナマヨ革命 · 具材が小さな定食になるまで",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_a",
             "guidance_scale": 1.7,
             "director_tweak": "",
@@ -842,8 +842,8 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "scene_id": "sc_04",
             "order": 3,
             "title": "結局どれを選ぶ？ · 二人の推しおにぎりと締め",
-            "target_duration_s": 60,
-            "duration_samples": 1440000,
+            "target_duration_s": 120,
+            "duration_samples": 2880000,
             "first_speaker": "host_b",
             "guidance_scale": 1.7,
             "director_tweak": "",
