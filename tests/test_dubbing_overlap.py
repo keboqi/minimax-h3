@@ -275,3 +275,41 @@ class OverlapTests(unittest.TestCase):
             activity = voices.speaker_activity(saved)
             self.assertIn((1.0, 2.0), activity["speaker2"])
             self.assertIn((1.0, 2.0), activity["speaker1"])
+
+    def test_asr_language_and_worker_transcribe_normalize_iso_codes(self):
+        import sys
+
+        for code, expected in (
+            ("en", "English"), ("En", "English"), ("en-US", "English"),
+            ("zh", "Chinese"), ("zh-CN", "Chinese"), ("zh-HK", "Cantonese"),
+            ("ja", "Japanese"), ("ko", "Korean"), ("es", "Spanish"),
+            ("fr", "French"), ("de", "German"), ("pt", "Portuguese"), ("ru", "Russian"),
+            ("ar", "Arabic"), ("Arabic", "Arabic"), ("fil", "Filipino"),
+        ):
+            self.assertEqual(tools_worker.asr_language(code), expected)
+        for auto in ("", None, "auto", "Auto-detect", "unknown"):
+            self.assertEqual(tools_worker.asr_language(auto), "")
+        self.assertIsNone(tools_worker.asr_language("Klingon"))
+        self.assertEqual(tools_worker.alignment_language("en-US"), "English")
+        self.assertEqual(tools_worker.alignment_language("zh-HK"), "Cantonese")
+        self.assertIsNone(tools_worker.alignment_language("ar"))
+
+        seen_languages = []
+
+        class _FakeASR:
+            def transcribe(self, *, audio, language=None, return_time_stamps=False):
+                seen_languages.append((language, return_time_stamps))
+                return [SimpleNamespace(text="Hello", language=language or "English", time_stamps=[])]
+
+        fake_librosa = SimpleNamespace(
+            load=lambda _path, sr=16000, mono=True: (np.zeros(sr, dtype=np.float32), sr)
+        )
+        with TemporaryDirectory() as tmp:
+            worker = tools_worker.Worker(Path(tmp))
+            with patch.dict(sys.modules, {"librosa": fake_librosa}), \
+                 patch.object(worker, "_speech_spans", return_value=[(0.0, 1.0)]), \
+                 patch.object(worker, "_asr", return_value=_FakeASR()):
+                worker.transcribe({"audio": "clip.wav", "language": "en", "aligner": True})
+                worker.transcribe({"audio": "clip.wav", "language": "zh", "aligner": True})
+                worker.transcribe({"audio": "clip.wav", "language": "auto", "aligner": False})
+        self.assertEqual(seen_languages, [("English", True), ("Chinese", True), (None, False)])

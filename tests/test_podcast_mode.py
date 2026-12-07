@@ -4154,6 +4154,42 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(len(ta), 22 * fs)
         self.assertEqual(len(tb), 22 * fs)
 
+    def test_align_scene_stems_passes_canonical_qwen3_language_name_to_dub_tools(self) -> None:
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True, example_language="en")
+        pdir = store.project_dir(proj["project_id"])
+        sc = proj["scenes"][0]
+        sc["duration_samples"] = 30 * schema.FRAME_SAMPLES  # 4.0 s
+
+        pcm.write_wav(speakers.load_mono_24k(self._write_tone("en_ha.wav", 4.0, 260.0)), 24000, pdir / sc["stems"]["host_a_wav"])
+        pcm.write_wav(np.zeros(4 * 24000, dtype=np.float32), 24000, pdir / sc["stems"]["host_b_wav"])
+
+        seen_payloads: list[dict[str, object]] = []
+
+        def fake_extract(src, target, **_kwargs):
+            samples = speakers.load_mono_24k(Path(src))
+            return pcm.write_wav(samples, 16000, Path(target))
+
+        def fake_dub_run(op, payload, _runtime, **_kwargs):
+            self.assertEqual(op, "transcribe")
+            seen_payloads.append(dict(payload))
+            return {
+                "segments": [{"start": 0.1, "end": 0.8, "text": "Hello world"}],
+                "groups": [{"words": [
+                    {"text": "Hello", "start": 0.1, "end": 0.4},
+                    {"text": "world", "start": 0.45, "end": 0.8},
+                ]}],
+                "language": "English",
+            }
+
+        with mock.patch("h3_app.podcast.haru_serving.evict_haru_server"), \
+                mock.patch("h3_app.audio.pcm.extract_mono_wav", side_effect=fake_extract), \
+                mock.patch("h3_app.audio.transcribe.dub_tools.run", side_effect=fake_dub_run):
+            words = post.align_scene_stems(proj, pdir, 0, self.runtime, free_gpu=lambda: None)
+
+        self.assertEqual([p.get("language") for p in seen_payloads], ["English"])
+        self.assertEqual([w["word"] for w in words], ["Hello", "world"])
+
 
 if __name__ == "__main__":
     unittest.main()

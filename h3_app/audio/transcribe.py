@@ -67,7 +67,9 @@ def transcribe_audio(
     report = report or (lambda _message: None)
     vocals_out: Path | None = None
     bg_out: Path | None = None
-    lang_arg = "" if str(language or "").strip().lower() in {"", "auto", "auto-detect"} else str(language).strip()
+    raw_lang = str(language or "").strip()
+    resolved_lang = dub_tools.layout.asr_language(raw_lang)
+    lang_arg = resolved_lang if resolved_lang is not None else raw_lang
 
     with tempfile.TemporaryDirectory(prefix="unified-asr-") as tmp:
         tmp_dir = Path(tmp)

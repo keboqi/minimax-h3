@@ -837,6 +837,36 @@ class AudioTranscribeBackendTests(unittest.TestCase):
                     self.assertEqual(call.call_args.args[1].name, "vocals_16k.wav")
                     self.assertEqual(call.call_args.kwargs["duration"], 1)
 
+    def test_qwen3_transcribe_normalizes_iso_language_codes(self):
+        from types import SimpleNamespace
+
+        from h3_app.audio import transcribe
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = SimpleNamespace(output_dir=root)
+            source = audio_pcm.write_wav(np.ones(16000, dtype=np.float32), 16000, root / "source.wav")
+            payloads = []
+
+            def extract(_source, target, **_kwargs):
+                target.write_bytes(source.read_bytes())
+                return target
+
+            def fake_run(op, payload, _runtime, **_kwargs):
+                self.assertEqual(op, "transcribe")
+                payloads.append(dict(payload))
+                return {
+                    "segments": [{"start": 0.0, "end": 0.8, "text": "Hello"}],
+                    "groups": [{"words": [{"text": "Hello", "start": 0.0, "end": 0.8}]}],
+                    "language": payload.get("language") or "English",
+                }
+
+            with patch.object(audio_pcm, "extract_mono_wav", side_effect=extract), \
+                 patch.object(transcribe.dub_tools, "run", side_effect=fake_run):
+                for requested in ("en", "En", "zh", "ja", "auto", ""):
+                    transcribe.transcribe_audio(source, runtime, language=requested, free_gpu=lambda: None)
+            self.assertEqual([p["language"] for p in payloads], ["English", "English", "Chinese", "Japanese", None, None])
+
 
 if __name__ == "__main__":
     unittest.main()

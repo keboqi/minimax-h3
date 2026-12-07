@@ -42,6 +42,33 @@ ASR_RATE = 16000
 # ForcedAligner predicts on an 80 ms grid; equal adjacent boundaries are valid.
 ALIGNMENT_TIME_STEP = .08
 ALIGNMENT_TIME_TOLERANCE = ALIGNMENT_TIME_STEP + 1e-6
+# Qwen3-ASR supported languages: https://github.com/QwenLM/Qwen3-ASR#released-models-description-and-download
+ASR_LANGUAGES = dict(zip(
+    ("zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th", "vi", "ja",
+     "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"),
+    ("Chinese", "English", "Cantonese", "Arabic", "German", "French", "Spanish", "Portuguese",
+     "Indonesian", "Italian", "Korean", "Russian", "Thai", "Vietnamese", "Japanese", "Turkish",
+     "Hindi", "Malay", "Dutch", "Swedish", "Danish", "Finnish", "Polish", "Czech", "Filipino",
+     "Persian", "Greek", "Romanian", "Hungarian", "Macedonian")))
+_ASR_ALIASES = {
+    "mandarin": "Chinese", "zho": "Chinese", "zh-cn": "Chinese", "zh-tw": "Chinese",
+    "zh-hans": "Chinese", "zh-hant": "Chinese",
+    "eng": "English",
+    "zh-hk": "Cantonese", "zh-yue": "Cantonese",
+    "ara": "Arabic", "deu": "German", "ger": "German", "fra": "French", "fre": "French",
+    "spa": "Spanish", "por": "Portuguese", "ind": "Indonesian", "ita": "Italian",
+    "kor": "Korean", "rus": "Russian", "tha": "Thai", "vie": "Vietnamese",
+    "jp": "Japanese", "jpn": "Japanese", "tur": "Turkish", "hin": "Hindi",
+    "msa": "Malay", "may": "Malay", "nld": "Dutch", "dut": "Dutch",
+    "swe": "Swedish", "dan": "Danish", "fin": "Finnish", "pol": "Polish",
+    "ces": "Czech", "cze": "Czech", "tl": "Filipino", "tgl": "Filipino", "tagalog": "Filipino",
+    "fas": "Persian", "per": "Persian", "farsi": "Persian",
+    "ell": "Greek", "gre": "Greek", "ron": "Romanian", "rum": "Romanian",
+    "hun": "Hungarian", "mkd": "Macedonian", "mac": "Macedonian",
+}
+_ASR_NAMES = {name.casefold(): name for name in ASR_LANGUAGES.values()}
+_AUTO_LANGUAGES = frozenset({"", "auto", "auto-detect", "unknown"})
+
 # Qwen3-ForcedAligner languages: https://github.com/QwenLM/Qwen3-ASR#released-models-description-and-download
 ALIGNMENT_LANGUAGES = dict(zip(
     ("zh", "en", "yue", "fr", "de", "it", "ja", "ko", "pt", "ru", "es"),
@@ -49,12 +76,24 @@ ALIGNMENT_LANGUAGES = dict(zip(
 _ALIGNMENT_NAMES = {name.casefold(): name for name in ALIGNMENT_LANGUAGES.values()}
 
 
+def asr_language(requested: str | None) -> str | None:
+    """Canonical Qwen3-ASR language name, '' for auto-detect, or None if unsupported."""
+    key = str(requested or "").strip().casefold().replace("_", "-")
+    if key in _AUTO_LANGUAGES:
+        return ""
+    resolved = ASR_LANGUAGES.get(key) or _ASR_ALIASES.get(key) or _ASR_NAMES.get(key)
+    if resolved is None and "-" in key:
+        base = key.split("-", 1)[0]
+        resolved = ASR_LANGUAGES.get(base) or _ASR_ALIASES.get(base)
+    return resolved
+
+
 def alignment_language(requested: str | None) -> str | None:
     """Canonical ForcedAligner language name, '' for auto-detect, or None if unsupported."""
-    key = str(requested or "").strip().casefold()
-    if key in {"", "auto", "auto-detect", "unknown"}:
-        return ""
-    return ALIGNMENT_LANGUAGES.get(key) or _ALIGNMENT_NAMES.get(key)
+    resolved = asr_language(requested)
+    if not resolved:
+        return resolved
+    return _ALIGNMENT_NAMES.get(resolved.casefold())
 # OmniVAD spans closer than this are one utterance; longer ones are cut at aligned sentence ends.
 VAD_MERGE_GAP = 0.35
 MAX_LINE_SECONDS = 12.0
@@ -660,7 +699,9 @@ class Worker:
         samples = np.ascontiguousarray(samples, dtype=np.float32)
         duration = len(samples) / ASR_RATE
         aligner = bool(request.get("aligner", True))
-        language = request.get("language") or None
+        requested_language = str(request.get("language") or "").strip()
+        resolved_language = asr_language(requested_language)
+        language = (resolved_language if resolved_language is not None else requested_language) or None
         self.progress("Detecting speech with OmniVAD")
         spans = merge_spans(self._speech_spans(samples, duration), float(request.get("merge_gap", VAD_MERGE_GAP)))
         spans = [(s, e) for s, e in spans if e - s >= MIN_SPAN_SECONDS]
