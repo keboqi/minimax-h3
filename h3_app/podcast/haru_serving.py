@@ -327,21 +327,32 @@ def effective_haru_max_model_len(
     return clamp_haru_context_tokens(raw_val, gpu_total_gib=total_gib, enforce_gpu_cap=True)
 
 
+DEFAULT_HARU_KV_CACHE_GIB = 8.0
+DEFAULT_HARU_KV_CACHE_BYTES = int(DEFAULT_HARU_KV_CACHE_GIB * (1024 ** 3))
+
+
+def _env_kv_cache_bytes() -> int | None:
+    env_kv_gib = os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip()
+    if not env_kv_gib:
+        return None
+    try:
+        gib_val = float(env_kv_gib)
+        if gib_val >= 4.0:
+            return int(round(gib_val * (1024 ** 3)))
+    except ValueError:
+        return None
+    return None
+
+
 def _kv_cache_bytes_for_gpu(
     gpu_total_gib: float | None,
     *,
     max_model_len: int | None = None,
 ) -> int | None:
     """Select an expanded KV-cache pool on high-VRAM GPUs while preserving stock 8 GiB on 96 GB cards."""
-    env_kv_gib = os.getenv("H3_PODCAST_HARU_KV_CACHE_GIB", "").strip()
-    if env_kv_gib:
-        try:
-            gib_val = float(env_kv_gib)
-            if gib_val >= 4.0:
-                return int(round(gib_val * (1024 ** 3)))
-        except ValueError:
-            return None
-        return None
+    env_bytes = _env_kv_cache_bytes()
+    if env_bytes is not None:
+        return env_bytes
     if gpu_total_gib is None:
         return None
     eff_ctx = int(max_model_len or HARU_DEFAULT_CONTEXT_TOKENS)
@@ -354,6 +365,42 @@ def _kv_cache_bytes_for_gpu(
     return None
 
 
+def _estimate_stage_gpu_memory_utilization(
+    *,
+    model_hint: str,
+    kv_cache_bytes: int,
+    gpu_total_gib: float | None,
+    tensor_parallel_size: int = 1,
+    orig_util: float | None = None,
+) -> float | None:
+    """Compute a realistic startup `gpu_memory_utilization` threshold when `kv_cache_memory_bytes` bounds KV cache.
+
+    In vLLM v1, setting `kv_cache_memory_bytes` allocates only that fixed KV-cache pool (ignoring
+    `gpu_memory_utilization` for KV sizing) and disables extensible KV auto-sizing, while
+    `request_memory()` still verifies `free_memory >= total_memory * gpu_memory_utilization` at
+    worker init (defaulting to 0.92 if omitted). Sizing `gpu_memory_utilization` to Haru's actual
+    per-GPU footprint prevents large-VRAM GPUs (H200/B200/B300) from demanding 92-95% of VRAM to be
+    free on startup.
+    """
+    if gpu_total_gib is None or gpu_total_gib <= 0:
+        return None
+    tp = max(1, int(tensor_parallel_size or 1))
+    low = str(model_hint or "").lower()
+    if "4b" in low or low in {"haru", "haru.yaml"}:
+        weight_gib = 10.0
+        overhead_gib = 3.0
+    elif "122b" in low and "nvfp4" not in low:
+        weight_gib = 244.0
+        overhead_gib = 6.0
+    else:
+        weight_gib = 76.5
+        overhead_gib = 6.0
+    kv_gib = max(0.0, float(kv_cache_bytes) / float(1024 ** 3))
+    needed_gib = (weight_gib / tp) + kv_gib + overhead_gib
+    cap = min(0.92, float(orig_util)) if (orig_util is not None and 0 < orig_util <= 1.0) else 0.92
+    return round(max(0.10, min(cap, needed_gib / float(gpu_total_gib))), 2)
+
+
 def build_parallel_deploy_config(
     base_yaml: Path,
     target_yaml: Path,
@@ -361,14 +408,16 @@ def build_parallel_deploy_config(
     max_parallel_scenes: int = MAX_PARALLEL_SCENES,
     gpu_total_gib: float | None = None,
     max_model_len: int | None = None,
+    model_path: str | None = None,
 ) -> Path:
-    """Tune a bundled `haru_vllm` deploy YAML for parallel sessions, context window, and GPU VRAM tier.
+    """Tune a bundled `vllm_omni` Haru deploy YAML for parallel sessions, context window, and bounded VRAM.
 
-    Preserves stock `max_model_len` (32,768 tokens) and `kv_cache_memory_bytes` (8 GiB) on 96 GB GPUs
-    so Haru-122B NVFP4 stays within its ~86 GiB peak. On high-VRAM GPUs (`H200` / `B200` / `B300`),
-    unlocks larger context windows (up to 128K on H200 and 256K on B200/B300), expands
-    `kv_cache_memory_bytes` (24–48 GiB), and reserves 2× CFG sequence slots so parallel duplex batches
-    do not suffer KV/DeltaNet preemption or silent PAD stalls.
+    Always sets an explicit `kv_cache_memory_bytes` pool (8 GiB on 96 GB GPUs, 24–48 GiB on
+    `H200` / `B200` / `B300`) and sizes `gpu_memory_utilization` to Haru's actual per-GPU footprint
+    so native presets (`haru_122b_nvfp4.yaml` / `haru_122b.yaml` with `gpu_memory_utilization: 0.95`)
+    do not claim all GPU VRAM (e.g. ~170 GiB on a 180 GiB B200). On high-VRAM GPUs, also unlocks
+    larger context windows (up to 128K on H200 and 256K on B200/B300) and reserves 2× CFG sequence
+    slots so parallel duplex batches do not suffer KV/DeltaNet preemption or silent PAD stalls.
     """
     par = max(1, min(MAX_PARALLEL_SCENES, int(max_parallel_scenes)))
     env_max_len = os.getenv("H3_PODCAST_HARU_MAX_MODEL_LEN", "").strip()
@@ -377,12 +426,19 @@ def build_parallel_deploy_config(
         raw_ctx: Any = env_max_len if env_max_len else max_model_len
         custom_max_len = clamp_haru_context_tokens(raw_ctx, gpu_total_gib=gpu_total_gib, enforce_gpu_cap=True)
 
+    env_kv_bytes = _env_kv_cache_bytes()
     custom_kv_bytes = _kv_cache_bytes_for_gpu(gpu_total_gib, max_model_len=custom_max_len)
 
-    if par <= 1 and custom_max_len is None and custom_kv_bytes is None:
-        return base_yaml
     data = yaml.safe_load(Path(base_yaml).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
+        return base_yaml
+
+    stages = data.get("stages")
+    has_unbounded_kv = isinstance(stages, list) and any(
+        isinstance(stage, dict) and not stage.get("kv_cache_memory_bytes")
+        for stage in stages
+    )
+    if par <= 1 and custom_max_len is None and custom_kv_bytes is None and not has_unbounded_kv:
         return base_yaml
 
     target_sessions = par * 2
@@ -390,7 +446,6 @@ def build_parallel_deploy_config(
     # conditional + unconditional passes in lockstep without splitting or preempting active streams.
     target_num_seqs = target_sessions * 2 if (gpu_total_gib is not None and gpu_total_gib >= 130.0) else target_sessions
 
-    stages = data.get("stages")
     raised_context = False
     if isinstance(stages, list):
         for stage in stages:
@@ -403,26 +458,51 @@ def build_parallel_deploy_config(
     duplex = data.setdefault("duplex_session", {})
     if isinstance(duplex, dict):
         orig_sessions = int(duplex.get("max_sessions") or 2)
-        # Native vllm-omni 122B presets default to 96-128 concurrent 4K-8K sessions; when raising
-        # max_model_len to 32K-256K for Podcast Studio, cap session slots to our active concurrency
-        # so Mamba/GDN states and CUDA graphs stay within VRAM headroom.
-        duplex["max_sessions"] = target_sessions if (raised_context and orig_sessions > target_sessions) else max(orig_sessions, target_sessions)
+        # Native vllm-omni 122B presets default to 96-128 concurrent 4K-8K sessions; cap oversized
+        # session slots to our active concurrency so Mamba/GDN states and CUDA graphs stay bounded.
+        cap_sessions = raised_context or orig_sessions > MAX_PARALLEL_SCENES * 2
+        duplex["max_sessions"] = target_sessions if (cap_sessions and orig_sessions > target_sessions) else max(orig_sessions, target_sessions)
 
+    model_hint = str(model_path or Path(base_yaml).stem)
     if isinstance(stages, list):
         for stage in stages:
             if not isinstance(stage, dict):
                 continue
             orig_seqs = max(1, int(stage.get("max_num_seqs") or 2))
-            if raised_context and orig_seqs > target_num_seqs:
+            cap_seqs = raised_context or orig_seqs > MAX_PARALLEL_SCENES * 2
+            if cap_seqs and orig_seqs > target_num_seqs:
                 stage["max_num_seqs"] = target_num_seqs
             elif target_num_seqs > orig_seqs:
                 stage["max_num_seqs"] = target_num_seqs
             if custom_max_len is not None:
                 stage["max_model_len"] = custom_max_len
-            if custom_kv_bytes is not None and "kv_cache_memory_bytes" in stage:
-                orig_kv = int(stage.get("kv_cache_memory_bytes") or 0)
-                if custom_kv_bytes > orig_kv:
-                    stage["kv_cache_memory_bytes"] = custom_kv_bytes
+
+            # Native vllm-omni haru_122b_nvfp4.yaml / haru_122b.yaml omit kv_cache_memory_bytes and
+            # set gpu_memory_utilization=0.95/0.90, which makes vLLM pre-allocate ~95% of total VRAM
+            # (e.g. ~170 GiB on a 180 GiB B200). Always write an explicit kv_cache_memory_bytes cap.
+            orig_kv = int(stage.get("kv_cache_memory_bytes") or 0)
+            if env_kv_bytes is not None:
+                stage["kv_cache_memory_bytes"] = env_kv_bytes
+            elif custom_kv_bytes is not None:
+                stage["kv_cache_memory_bytes"] = max(orig_kv, custom_kv_bytes)
+            elif orig_kv <= 0:
+                stage["kv_cache_memory_bytes"] = DEFAULT_HARU_KV_CACHE_BYTES
+
+            final_kv = int(stage.get("kv_cache_memory_bytes") or 0)
+            if final_kv > 0:
+                raw_util = stage.get("gpu_memory_utilization")
+                orig_util = float(raw_util) if isinstance(raw_util, (int, float)) else None
+                sized_util = _estimate_stage_gpu_memory_utilization(
+                    model_hint=model_hint,
+                    kv_cache_bytes=final_kv,
+                    gpu_total_gib=gpu_total_gib,
+                    tensor_parallel_size=int(stage.get("tensor_parallel_size") or 1),
+                    orig_util=orig_util,
+                )
+                if sized_util is not None:
+                    stage["gpu_memory_utilization"] = sized_util
+                else:
+                    stage.pop("gpu_memory_utilization", None)
 
     target_yaml = Path(target_yaml)
     target_yaml.parent.mkdir(parents=True, exist_ok=True)
@@ -487,6 +567,7 @@ def _resolve_deploy_config_path(
             max_parallel_scenes=max_par,
             gpu_total_gib=gpu_total_gib,
             max_model_len=eff_ctx,
+            model_path=model_path,
         )
     return path
 

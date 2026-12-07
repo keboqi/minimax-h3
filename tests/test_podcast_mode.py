@@ -1221,8 +1221,9 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(tuned["stages"][0]["max_model_len"], 32768)
         self.assertEqual(tuned["stages"][0]["kv_cache_memory_bytes"], 8589934592)
 
-        # 1b) Native vllm-omni haru_122b_nvfp4.yaml defaults to 96 sessions at 4K; raising context to 32K
-        # caps max_sessions/max_num_seqs to our active concurrency while preserving gpu_memory_utilization.
+        # 1b) Native vllm-omni haru_122b_nvfp4.yaml defaults to 96 sessions at 4K with gpu_memory_utilization=0.95
+        # and no kv_cache_memory_bytes. Tuning must cap max_sessions/max_num_seqs AND bind an explicit
+        # kv_cache_memory_bytes + right-sized gpu_memory_utilization so vLLM does not grab 95% of VRAM (e.g. 170 GiB on B200).
         native_yaml = self.root / "native_haru_122b_nvfp4.yaml"
         native_yaml.write_text(
             yaml.safe_dump({
@@ -1253,9 +1254,69 @@ class PodcastFastApiTests(unittest.TestCase):
         self.assertEqual(tuned_native["duplex_session"]["max_sessions"], 8)
         self.assertEqual(tuned_native["stages"][0]["max_num_seqs"], 8)
         self.assertEqual(tuned_native["stages"][0]["max_model_len"], 32768)
-        self.assertEqual(tuned_native["stages"][0]["gpu_memory_utilization"], 0.95)
+        self.assertEqual(tuned_native["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
+        self.assertLessEqual(tuned_native["stages"][0]["gpu_memory_utilization"], 0.92)
         self.assertEqual(tuned_native["stages"][0]["moe_backend"], "cutlass")
         self.assertTrue(tuned_native["stages"][0]["async_scheduling"])
+
+        # 1c) On a 178.4 GiB B200, native haru_122b_nvfp4.yaml must allocate only the needed KV pool
+        # (24 GiB at 32K, 32 GiB at 256K) and lower gpu_memory_utilization instead of taking ~170 GiB.
+        tuned_b200_32k = yaml.safe_load(
+            haru_serving.build_parallel_deploy_config(
+                native_yaml,
+                self.root / "native_haru_122b_nvfp4_b200_32k.yaml",
+                max_parallel_scenes=4,
+                gpu_total_gib=178.4,
+                max_model_len=32768,
+                model_path="higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(tuned_b200_32k["duplex_session"]["max_sessions"], 8)
+        self.assertEqual(tuned_b200_32k["stages"][0]["max_num_seqs"], 16)
+        self.assertEqual(tuned_b200_32k["stages"][0]["max_model_len"], 32768)
+        self.assertEqual(tuned_b200_32k["stages"][0]["kv_cache_memory_bytes"], 24 * (1024 ** 3))
+        self.assertLess(tuned_b200_32k["stages"][0]["gpu_memory_utilization"], 0.70)
+
+        tuned_b200_256k = yaml.safe_load(
+            haru_serving.build_parallel_deploy_config(
+                native_yaml,
+                self.root / "native_haru_122b_nvfp4_b200_256k.yaml",
+                max_parallel_scenes=4,
+                gpu_total_gib=178.4,
+                max_model_len=262144,
+                model_path="higurashi-ai/Haru-122B-A10B-Preview-NVFP4",
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(tuned_b200_256k["stages"][0]["max_model_len"], 262144)
+        self.assertEqual(tuned_b200_256k["stages"][0]["kv_cache_memory_bytes"], 32 * (1024 ** 3))
+        self.assertLess(tuned_b200_256k["stages"][0]["gpu_memory_utilization"], 0.70)
+
+        # 1d) Even at max_parallel_scenes=1 with unknown GPU VRAM, native preset still gets bounded KV cache
+        # and drops unbounded gpu_memory_utilization=0.95; explicit H3_PODCAST_HARU_KV_CACHE_GIB can lower KV.
+        tuned_unknown = yaml.safe_load(
+            haru_serving.build_parallel_deploy_config(
+                native_yaml,
+                self.root / "native_haru_122b_nvfp4_unknown.yaml",
+                max_parallel_scenes=1,
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(tuned_unknown["duplex_session"]["max_sessions"], 2)
+        self.assertEqual(tuned_unknown["stages"][0]["max_num_seqs"], 2)
+        self.assertEqual(tuned_unknown["stages"][0]["kv_cache_memory_bytes"], 8 * (1024 ** 3))
+        self.assertNotIn("gpu_memory_utilization", tuned_unknown["stages"][0])
+
+        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_KV_CACHE_GIB": "6"}, clear=False):
+            tuned_env_kv = yaml.safe_load(
+                haru_serving.build_parallel_deploy_config(
+                    native_yaml,
+                    self.root / "native_haru_122b_nvfp4_env6g.yaml",
+                    max_parallel_scenes=4,
+                    gpu_total_gib=178.4,
+                    max_model_len=32768,
+                ).read_text(encoding="utf-8")
+            )
+            self.assertEqual(tuned_env_kv["stages"][0]["kv_cache_memory_bytes"], 6 * (1024 ** 3))
+            self.assertLess(tuned_env_kv["stages"][0]["gpu_memory_utilization"], 0.60)
 
         # 2) Verify project + scene language settings persist, drive planner prompt, and drive native Haru cards.
         created = self.client.post("/podcast/api/projects", json={"example": True}).json()
