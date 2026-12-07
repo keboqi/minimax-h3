@@ -408,6 +408,7 @@ def install_live_routes(
             default_dir = podcast_live.LiveDirection(
                 topic=str(proj.get("topic_or_draft") or proj.get("title") or ""),
                 background="",
+                relationship=str(proj.get("relationship") or ""),
                 persona_a=str(proj["speakers"]["host_a"].get("speaking_style") or ""),
                 persona_b=str(proj["speakers"]["host_b"].get("speaking_style") or ""),
                 first_speaker="host_a",

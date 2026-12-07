@@ -92,44 +92,168 @@ _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _SENTENCE_END_RE = re.compile(r"[.!?。！？…]['\"”’」』)）]*\s*$")
 
 _LIVE_CONTINUATION_RULES: dict[str, str] = {
-    "en": (
-        "MID-CONVERSATION CONTINUATION ({elapsed} already on air): You are ALREADY in the middle of this live broadcast. "
-        "Pick up straight from the exact line just spoken below—NEVER restart from the beginning, NEVER re-introduce "
-        "the show or topic, and NEVER say 'hello', 'hi', 'hey everyone', 'welcome', 'welcome back', or 'today we are talking about'."
-    ),
-    "zh": (
-        "直播中段无缝衔接（已直播 {elapsed}）：你们已经在直播对谈中段，请紧接下面刚刚说过的那句话自然往下聊——"
-        "绝对不要重新开场、不要再次问候听众（严禁说“大家好/欢迎回来/今天我们来聊聊”），也不要重新介绍节目或把开头重说一遍。"
-    ),
-    "ja": (
-        "会話継続ルール（経過 {elapsed}）：すでにライブ会話の途中です。直前の発言からそのまま続けてください。"
-        "最初からやり直したり、挨拶（「こんにちは」「ようこそ」等）や番組紹介を繰り返したりしないでください。"
-    ),
-    "ko": (
-        "대화 이어가기 ({elapsed} 경과): 이미 생방송 대화 중간입니다. 방금 나온 마지막 말에서 바로 이어가세요. "
-        "처음부터 다시 시작하거나 인사말·프로그램 소개를 절대 반복하지 마세요."
-    ),
-    "es": (
-        "Continuidad en vivo ({elapsed} transcurridos): Ya están en medio de la charla. "
-        "Continúen directo desde la última frase—NUNCA reinicien, saluden de nuevo ni vuelvan a presentar el programa."
-    ),
-    "fr": (
-        "Continuité en direct ({elapsed} écoulées) : Vous êtes déjà au milieu de l'échange. "
-        "Enchaînez directement après la dernière réplique — ne recommencez JAMAIS, ne saluez plus et ne réintroduisez pas l'émission."
-    ),
-    "de": (
-        "Live-Fortsetzung ({elapsed} vergangen): Ihr seid bereits mitten im Gespräch. "
-        "Knüpft direkt am letzten Satz an—startet NIEMALS neu, begrüßt niemanden erneut und stellt das Thema nicht noch einmal vor."
-    ),
-    "pt": (
-        "Continuidade ao vivo ({elapsed} decorridos): Vocês já estão no meio da conversa. "
-        "Sigam direto da última fala—NUNCA recomece do zero nem repita saudações ou a introdução do tema."
-    ),
-    "ru": (
-        "Продолжение эфира (прошло {elapsed}): Вы уже в середине живого разговора. "
-        "Продолжайте прямо с последней реплики — НИКОГДА не начинайте заново, не здоровайтесь снова и не повторяйте вступление."
-    ),
+    "en": "MID-CONVERSATION CONTINUATION ({elapsed} on air): You are already mid-conversation—pick up seamlessly from the latest exchange below without restarting or re-introducing the show.",
+    "zh": "直播中段无缝衔接（已直播 {elapsed}）：你们已经在对谈中段，请紧接下面的最新对话自然往下聊，无需重新开场或问候听众。",
+    "ja": "会話継続（経過 {elapsed}）：すでにライブ会話の途中です。直前の発言からそのまま自然に続けてください（挨拶や番組紹介は不要です）。",
+    "ko": "대화 이어가기 ({elapsed} 경과): 이미 생방송 대화 중간입니다. 직전 발언에서 자연스럽게 바로 이어가세요.",
+    "es": "Continuidad en vivo ({elapsed} transcurridos): Ya están en medio de la charla—continúen con fluidez desde la última frase sin reiniciar.",
+    "fr": "Continuité en direct ({elapsed} écoulées) : Vous êtes déjà au milieu de l'échange — enchaînez directement après la dernière réplique sans recommencer.",
+    "de": "Live-Fortsetzung ({elapsed} vergangen): Ihr seid mitten im Gespräch—knüpft direkt am letzten Satz an, ohne neu zu beginnen.",
+    "pt": "Continuidade ao vivo ({elapsed} decorridos): Vocês já estão no meio da conversa—sigam direto da última fala sem recomeçar.",
+    "ru": "Продолжение эфира (прошло {elapsed}): Вы уже в середине живого разговора — продолжайте прямо с последней реплики, не начиная заново.",
 }
+
+_LIVE_PIVOT_STRINGS: dict[str, dict[str, str]] = {
+    "en": {
+        "covered": "Already covered earlier (move past these): {joined}.",
+        "topic": "Topic: {topic}",
+        "topic_ongoing": "Ongoing topic: {topic}",
+        "topic_segue": 'Live topic shift ("{prev}" → "{topic}"): bounce off the last remark and smoothly steer into "{topic}".',
+        "bg": "Background: {bg}",
+        "bg_updated": "Updated background & facts: {bg}",
+        "twist": "New development right now: {twist}",
+        "persona_shift": "Updated live stance starting right now (embody naturally): {persona}",
+        "lead_beats": "Next line: jump straight off the last remark in 1–3 sentences to launch Beat 1, then leave space for {partner}.",
+        "lead_segue": 'Next line: bounce off the last remark and segue smoothly into "{topic}" in 1–3 sentences, then toss it to {partner}.',
+        "lead_continue": "Next line: respond straight off the last remark incorporating the latest update in 1–3 crisp sentences, then let {partner} reply.",
+        "follow_continue": "Next turn: pause a beat so {partner} bridges off the last remark, then react directly to {partner}.",
+        "anti_lead": "Jump in right now with 1–3 crisp sentences to shift momentum, then leave space for {partner}.",
+        "anti_follow": "Let {partner} jump in first, then reply concisely to keep lively back-and-forth.",
+    },
+    "zh": {
+        "covered": "前面已经聊过的内容（直接往下推进）：{joined}。",
+        "topic": "当前主题：{topic}",
+        "topic_ongoing": "正在进行的主题：{topic}",
+        "topic_segue": "实时换题（从「{prev}」过渡到「{topic}」）：顺着刚才那句话自然接梗，丝滑把话题引向「{topic}」。",
+        "bg": "背景信息：{bg}",
+        "bg_updated": "最新更新的背景信息与事实：{bg}",
+        "twist": "刚刚发生的新变化/导演提示：{twist}",
+        "persona_shift": "你此刻实时更新的人物状态/立场（自然体现）：{persona}",
+        "lead_beats": "下一句：直接承接刚才的话用 1–3 句自然开启第 1 个引导节拍，把话头留给{partner}。",
+        "lead_segue": "下一句：顺着刚才的尾音用 1–3 句自然把话题引向「{topic}」，然后抛给{partner}。",
+        "lead_continue": "下一句：直接顺着刚才最后一句往下聊并带出最新更新（1–3 句），留给{partner}回应。",
+        "follow_continue": "接下来：先让{partner}承接刚才那句话并引出最新变化，你听完立刻自然接梗互动。",
+        "anti_lead": "现在由你立刻用 1–3 句简短回应打破刚才的节奏，把球抛给{partner}。",
+        "anti_follow": "先让{partner}先开口回应，听完后立刻简短接梗，保持一来一回的节奏。",
+    },
+    "ja": {
+        "covered": "すでに話した内容（次に進めてください）：{joined}。",
+        "topic": "テーマ：{topic}",
+        "topic_ongoing": "進行中のテーマ：{topic}",
+        "topic_segue": "ライブ話題転換（「{prev}」→「{topic}」）：直前の発言を受けて自然に「{topic}」へ繋げてください。",
+        "bg": "背景情報：{bg}",
+        "bg_updated": "更新された背景情報と事実：{bg}",
+        "twist": "いま起きた新展開・ディレクター指示：{twist}",
+        "persona_shift": "いま更新されたあなたのスタンス（自然に反映）：{persona}",
+        "lead_beats": "次のひとこと：直前の発言から1〜3文で自然にビート1へ入り、{partner}にパスしてください。",
+        "lead_segue": "次のひとこと：直前の発言を受けて1〜3文で自然に「{topic}」へ話題を移し、{partner}に振ってください。",
+        "lead_continue": "次のひとこと：直前の発言からそのまま最新の内容を1〜3文で織り交ぜ、{partner}に返してもらってください。",
+        "follow_continue": "次のターン：まず{partner}が直前の発言から繋ぐのを聞き、すぐ自然に反応してください。",
+        "anti_lead": "ここで1〜3文のテンポよい返答で流れを変え、{partner}へパスしてください。",
+        "anti_follow": "まず{partner}に口火を切ってもらい、すぐ短く返して掛け合いを弾ませてください。",
+    },
+    "ko": {
+        "covered": "이미 다룬 내용(다음으로 넘어가세요): {joined}.",
+        "topic": "주제: {topic}",
+        "topic_ongoing": "진행 중인 주제: {topic}",
+        "topic_segue": '실시간 주제 전환("{prev}" → "{topic}"): 직전 발언을 받아 자연스럽게 "{topic}"으로 넘어가세요.',
+        "bg": "배경 정보: {bg}",
+        "bg_updated": "새로 업데이트된 배경 및 사실: {bg}",
+        "twist": "방금 생긴 새 전개/디렉터 힌트: {twist}",
+        "persona_shift": "지금 업데이트된 당신의 태도(자연스럽게 반영): {persona}",
+        "lead_beats": "다음 한마디: 직전 발언에서 1–3문장으로 자연스럽게 1번 비트를 열고 {partner}에게 넘기세요.",
+        "lead_segue": '다음 한마디: 직전 발언을 받아 1–3문장으로 "{topic}"으로 매끄럽게 전환한 뒤 {partner}에게 넘기세요.',
+        "lead_continue": "다음 한마디: 직전 발언에서 이어서 새 업데이트를 1–3문장으로 자연스럽게 풀어내고 {partner}의 반응을 받으세요.",
+        "follow_continue": "다음 턴: {partner}가 직전 발언을 이어가도록 잠깐 듣고 바로 자연스럽게 반응하세요.",
+        "anti_lead": "지금 1–3문장으로 경쾌하게 흐름을 바꾼 뒤 {partner}에게 넘기세요.",
+        "anti_follow": "{partner}가 먼저 흐름을 열면 짧고 자연스럽게 맞받아치세요.",
+    },
+    "es": {
+        "covered": "Ya comentado antes (sigan adelante): {joined}.",
+        "topic": "Tema: {topic}",
+        "topic_ongoing": "Tema en curso: {topic}",
+        "topic_segue": 'Cambio de tema en vivo ("{prev}" → "{topic}"): enlaza desde la última frase y lleva la charla hacia "{topic}".',
+        "bg": "Contexto: {bg}",
+        "bg_updated": "Contexto y datos actualizados: {bg}",
+        "twist": "Nuevo giro ahora mismo: {twist}",
+        "persona_shift": "Tu actitud actualizada desde ahora (incorpórala con naturalidad): {persona}",
+        "lead_beats": "Siguiente intervención: responde directo a la última frase en 1–3 frases para abrir el punto 1 y da paso a {partner}.",
+        "lead_segue": 'Siguiente intervención: enlaza con la última frase y gira hacia "{topic}" en 1–3 frases, luego pasa a {partner}.',
+        "lead_continue": "Siguiente intervención: sigue directo desde la última frase integrando la novedad en 1–3 frases y deja responder a {partner}.",
+        "follow_continue": "Siguiente turno: deja que {partner} enlace desde la última frase y reacciona al instante.",
+        "anti_lead": "Interviene ahora en 1–3 frases ágiles para cambiar el ritmo y da espacio a {partner}.",
+        "anti_follow": "Deja que {partner} tome la iniciativa y responde con agilidad.",
+    },
+    "fr": {
+        "covered": "Déjà abordé plus tôt (avancez) : {joined}.",
+        "topic": "Sujet : {topic}",
+        "topic_ongoing": "Sujet en cours : {topic}",
+        "topic_segue": "Transition en direct (« {prev} » → « {topic} ») : rebondissez sur la dernière réplique pour amener « {topic} ».",
+        "bg": "Contexte : {bg}",
+        "bg_updated": "Contexte et faits mis à jour : {bg}",
+        "twist": "Nouveau rebondissement : {twist}",
+        "persona_shift": "Votre posture mise à jour dès maintenant (incarnez-la naturellement) : {persona}",
+        "lead_beats": "Prochaine réplique : rebondissez sur la dernière phrase en 1–3 phrases pour lancer le point 1, puis laissez {partner} répondre.",
+        "lead_segue": "Prochaine réplique : enchaînez depuis la dernière phrase vers « {topic} » en 1–3 phrases, puis passez la parole à {partner}.",
+        "lead_continue": "Prochaine réplique : poursuivez directement en intégrant la nouveauté en 1–3 phrases, puis laissez {partner} réagir.",
+        "follow_continue": "Prochain tour : laissez {partner} faire le lien depuis la dernière phrase, puis réagissez aussitôt.",
+        "anti_lead": "Prenez la parole en 1–3 phrases vives pour relancer l'échange, puis laissez place à {partner}.",
+        "anti_follow": "Laissez {partner} relancer puis répondez brièvement avec naturel.",
+    },
+    "de": {
+        "covered": "Bereits besprochen (weitergehen): {joined}.",
+        "topic": "Thema: {topic}",
+        "topic_ongoing": "Laufendes Thema: {topic}",
+        "topic_segue": "Live-Themenwechsel („{prev}“ → „{topic}“): knüpfe am letzten Satz an und leite locker zu „{topic}“ über.",
+        "bg": "Hintergrund: {bg}",
+        "bg_updated": "Aktualisierter Hintergrund & Fakten: {bg}",
+        "twist": "Neue Wendung gerade jetzt: {twist}",
+        "persona_shift": "Deine aktualisierte Haltung ab sofort (natürlich verkörpern): {persona}",
+        "lead_beats": "Nächster Beitrag: knüpfe in 1–3 Sätzen direkt an den letzten Satz an, starte Punkt 1 und gib an {partner} weiter.",
+        "lead_segue": "Nächster Beitrag: greife den letzten Satz auf, leite in 1–3 Sätzen zu „{topic}“ über und gib an {partner} weiter.",
+        "lead_continue": "Nächster Beitrag: mache direkt nach dem letzten Satz mit dem neuen Impuls in 1–3 Sätzen weiter und lass {partner} antworten.",
+        "follow_continue": "Nächster Zug: lass {partner} kurz anknüpfen und reagiere dann direkt darauf.",
+        "anti_lead": "Steig jetzt mit 1–3 knackigen Sätzen ein, um Schwung zu bringen, und gib an {partner} weiter.",
+        "anti_follow": "Lass {partner} kurz vorlegen und antworte dann schlagfertig.",
+    },
+    "pt": {
+        "covered": "Já comentado antes (sigam em frente): {joined}.",
+        "topic": "Tema: {topic}",
+        "topic_ongoing": "Tema em andamento: {topic}",
+        "topic_segue": 'Mudança de tema ao vivo ("{prev}" → "{topic}"): conecte com a última fala e leve a conversa para "{topic}".',
+        "bg": "Contexto: {bg}",
+        "bg_updated": "Contexto e fatos atualizados: {bg}",
+        "twist": "Nova virada agora: {twist}",
+        "persona_shift": "Sua postura atualizada a partir de agora (incorpore naturalmente): {persona}",
+        "lead_beats": "Próxima fala: responda direto à última frase em 1–3 frases para abrir o ponto 1 e dê espaço a {partner}.",
+        "lead_segue": 'Próxima fala: pegue o gancho da última frase e conduza para "{topic}" em 1–3 frases, passando a bola para {partner}.',
+        "lead_continue": "Próxima fala: siga direto da última frase trazendo a novidade em 1–3 frases e deixe {partner} responder.",
+        "follow_continue": "Próximo turno: deixe {partner} fazer a ponte a partir da última fala e reaja na sequência.",
+        "anti_lead": "Entre agora com 1–3 frases ágeis para renovar o ritmo e dê espaço a {partner}.",
+        "anti_follow": "Deixe {partner} puxar primeiro e responda de forma ágil.",
+    },
+    "ru": {
+        "covered": "Уже обсудили ранее (двигайтесь дальше): {joined}.",
+        "topic": "Тема: {topic}",
+        "topic_ongoing": "Текущая тема: {topic}",
+        "topic_segue": "Смена темы в эфире («{prev}» → «{topic}»): оттолкнитесь от последней реплики и плавно перейдите к «{topic}».",
+        "bg": "Контекст: {bg}",
+        "bg_updated": "Обновлённый контекст и факты: {bg}",
+        "twist": "Новый поворот прямо сейчас: {twist}",
+        "persona_shift": "Ваш обновлённый настрой с этого момента (проявите естественно): {persona}",
+        "lead_beats": "Следующая реплика: оттолкнитесь от последней фразы в 1–3 предложениях, открыв шаг 1, и передайте слово {partner}.",
+        "lead_segue": "Следующая реплика: подхватите последнюю фразу, плавно перейдите к «{topic}» за 1–3 предложения и передайте {partner}.",
+        "lead_continue": "Следующая реплика: продолжите прямо от последней фразы, вплетая обновление в 1–3 фразах, и дайте ответить {partner}.",
+        "follow_continue": "Следующий ход: дайте {partner} подхватить разговор, затем сразу живо отреагируйте.",
+        "anti_lead": "Включитесь сейчас 1–3 короткими фразами, чтобы сменить ритм, и оставьте место для {partner}.",
+        "anti_follow": "Дайте {partner} начать первым, затем коротко и живо откликнитесь.",
+    },
+}
+
+
+def _live_str(lang: str, key: str) -> str:
+    tbl = _LIVE_PIVOT_STRINGS.get(lang) or _LIVE_PIVOT_STRINGS["en"]
+    return tbl.get(key) or _LIVE_PIVOT_STRINGS["en"][key]
 
 _LIVE_SELF_TAGS: dict[str, str] = {
     "en": "YOU",
@@ -182,12 +306,6 @@ _LIVE_BEATS_HEADERS: dict[str, str] = {
     ),
 }
 
-_CJK_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff]")
-_KANA_SCRIPT_RE = re.compile(r"[\u3040-\u30ff]")
-_HANGUL_SCRIPT_RE = re.compile(r"[\uac00-\ud7af]")
-_CYRILLIC_SCRIPT_RE = re.compile(r"[\u0400-\u04ff]")
-
-
 def normalize_live_beats(raw: Any) -> list[dict[str, str]]:
     """Normalize ordered live speaker beats (`speaker`, optional `cue`, `text`)."""
     if not isinstance(raw, (list, tuple)):
@@ -206,17 +324,6 @@ def normalize_live_beats(raw: Any) -> list[dict[str, str]]:
         if len(out) >= 16:
             break
     return out
-
-
-def _persona_script_mismatch(lang: str, style: str) -> bool:
-    if not style:
-        return False
-    return (
-        (lang == "zh" and not _CJK_SCRIPT_RE.search(style))
-        or (lang == "ja" and not (_KANA_SCRIPT_RE.search(style) or _CJK_SCRIPT_RE.search(style)))
-        or (lang == "ko" and not _HANGUL_SCRIPT_RE.search(style))
-        or (lang == "ru" and not _CYRILLIC_SCRIPT_RE.search(style))
-    )
 
 
 def _format_live_beats(
@@ -558,6 +665,7 @@ def _build_live_ref_b64(
 class LiveDirection:
     topic: str = ""
     background: str = ""
+    relationship: str = ""
     persona_a: str = ""
     persona_b: str = ""
     twist: str = ""
@@ -566,6 +674,7 @@ class LiveDirection:
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE
     beats: list[dict[str, str]] = field(default_factory=list)
     explicit_first_speaker: bool = False
+    beats_updated: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], fallback: "LiveDirection | None" = None) -> "LiveDirection":
@@ -590,9 +699,16 @@ class LiveDirection:
             beats = [dict(b) for b in base.beats]
         else:
             beats = []
+        if "beats_updated" in data:
+            beats_updated = bool(data.get("beats_updated"))
+        elif fallback is not None:
+            beats_updated = bool(beats) and (beats != base.beats or topic != base.topic)
+        else:
+            beats_updated = bool(beats)
         return cls(
             topic=topic,
             background=str(data.get("background") if "background" in data else base.background).strip(),
+            relationship=str(data.get("relationship") if "relationship" in data else base.relationship).strip(),
             persona_a=str(data.get("persona_a") if "persona_a" in data else base.persona_a).strip(),
             persona_b=str(data.get("persona_b") if "persona_b" in data else base.persona_b).strip(),
             twist=str(data.get("twist") if "twist" in data else "").strip(),
@@ -601,6 +717,7 @@ class LiveDirection:
             guidance_scale=round(cfg, 2),
             beats=beats,
             explicit_first_speaker=explicit_first,
+            beats_updated=beats_updated,
         )
 
 
@@ -813,9 +930,7 @@ class LiveSimulatorRunner:
         if not picked:
             return ""
         joined = " / ".join(picked[-5:])
-        if lang == "zh":
-            return f"前面已经聊过的内容（不要再重复或重头讲）：{joined}。"
-        return f"Already covered earlier in this show (move past these; do NOT restart): {joined}."
+        return _live_str(lang, "covered").format(joined=joined)
 
     @staticmethod
     def _format_elapsed(seconds: float) -> str:
@@ -835,30 +950,19 @@ class LiveSimulatorRunner:
         if not items:
             return "", None
         latest = items[-1]
-        lines = [f"{who}: {txt}" for who, txt in items]
-        joined = "\n".join(lines)
-        last_who, last_txt = latest
-        last_snip = last_txt[-160:]
-        if lang == "zh":
-            block = (
-                f"刚才这一刻之前的实时对话记录：\n{joined}\n"
-                f"刚才最后一句（{last_who}）：「{last_snip}」"
-            )
-            return block, latest
-        templates = {
-            "ja": f"直前までの会話：\n{joined}\n直前の最後の発言（{last_who}）：「{last_snip}」",
-            "ko": f"방금 직전까지의 대화:\n{joined}\n방금 마지막 발언({last_who}): \"{last_snip}\"",
-            "es": f"Intercambio justo antes de este momento:\n{joined}\nÚltima frase recién dicha ({last_who}): \"{last_snip}\"",
-            "fr": f"Échange juste avant cet instant :\n{joined}\nDernière réplique prononcée ({last_who}) : « {last_snip} »",
-            "de": f"Gespräch unmittelbar vor diesem Moment:\n{joined}\nLetzter Satz ({last_who}): „{last_snip}“",
-            "pt": f"Conversa logo antes deste momento:\n{joined}\nÚltima fala ({last_who}): \"{last_snip}\"",
-            "ru": f"Диалог прямо перед этим моментом:\n{joined}\nПоследняя реплика ({last_who}): «{last_snip}»",
+        joined = "\n".join(f"{who}: {txt}" for who, txt in items)
+        headers = {
+            "en": "Just moments ago in this conversation:",
+            "zh": "刚才这一刻之前的实时对话：",
+            "ja": "直前までの会話：",
+            "ko": "방금 직전까지의 대화:",
+            "es": "Intercambio justo antes de este momento:",
+            "fr": "Échange juste avant cet instant :",
+            "de": "Gespräch unmittelbar vor diesem Moment:",
+            "pt": "Conversa logo antes deste momento:",
+            "ru": "Диалог прямо перед этим моментом:",
         }
-        default_block = (
-            f"Just moments ago in this conversation:\n{joined}\n"
-            f'Last line just spoken ({last_who}): "{last_snip}"'
-        )
-        return templates.get(lang, default_block), latest
+        return f"{headers.get(lang, headers['en'])}\n{joined}", latest
 
     def _resolve_direction_language(self, direction: LiveDirection) -> str:
         if direction.language in PODCAST_LANGUAGE_CODES:
@@ -903,9 +1007,9 @@ class LiveSimulatorRunner:
             changes.append("persona_a")
         if direction.persona_b != prev_direction.persona_b and direction.persona_b:
             changes.append("persona_b")
-        if direction.beats and direction.beats != prev_direction.beats:
+        if direction.beats and (direction.beats_updated or direction.beats != prev_direction.beats):
             changes.append("beats")
-        if direction.twist:
+        if direction.twist and direction.twist != prev_direction.twist:
             changes.append("twist")
         return changes
 
@@ -931,10 +1035,11 @@ class LiveSimulatorRunner:
 
         name_a = cfg_a.get("name") or "Alex"
         name_b = cfg_b.get("name") or "Maya"
+        relationship = str(direction.relationship or self.project.get("relationship") or "").strip()
 
         is_repetition_break = bool(anti_loop_nudge and anti_loop_reason == "repetition")
         is_manual_pivot = bool(include_recent and not anti_loop_nudge and prev_direction is not None)
-        recent_block, latest_utt = (
+        recent_block, _latest_utt = (
             self._recent_context_block(lang) if (include_recent and not is_repetition_break) else ("", None)
         )
         covered_block = (
@@ -968,11 +1073,10 @@ class LiveSimulatorRunner:
             and direction.persona_b
             and direction.persona_b != prev_direction.persona_b
         )
+        active_beats = direction.beats if (not is_manual_pivot or direction.beats_updated) else []
 
         sit_parts: list[str] = []
         if include_recent:
-            # Put mid-conversation continuity + exact last spoken line at the very top so Haru
-            # anchors to the ongoing conversation instead of firing a cold-open greeting.
             cont_tpl = _LIVE_CONTINUATION_RULES.get(lang, _LIVE_CONTINUATION_RULES["en"])
             sit_parts.append(cont_tpl.format(elapsed=self._format_elapsed(self._elapsed_s)))
             if lang_changed:
@@ -983,88 +1087,38 @@ class LiveSimulatorRunner:
                 sit_parts.append(covered_block)
 
             if topic_changed and prev_direction is not None:
-                if lang == "zh":
-                    sit_parts.append(
-                        f"直播中段顺滑换题（从「{prev_direction.topic}」过渡到「{direction.topic}」）："
-                        f"请直接顺着刚才最后一句自然接话，用一句自然的过渡（如“说到这个我突然想到…/顺便聊个相关的…”）"
-                        f"把话题丝滑引向「{direction.topic}」，绝对不要重新开场或自我介绍。"
-                    )
-                else:
-                    sit_parts.append(
-                        f'Live topic segue (mid-conversation shift from "{prev_direction.topic}" → "{direction.topic}"): '
-                        f'Acknowledge or bounce directly off the last line above, then smoothly steer the chat into '
-                        f'"{direction.topic}" with a natural segue ("Speaking of that...", "Wait, shifting gears..."). '
-                        f"NEVER restart the show or greet listeners."
-                    )
+                sit_parts.append(_live_str(lang, "topic_segue").format(prev=prev_direction.topic, topic=direction.topic))
             elif direction.topic:
-                if lang == "zh":
-                    sit_parts.append(f"正在进行的主题（延续同一场对谈，绝不重头开始）：{direction.topic}")
-                else:
-                    sit_parts.append(f"Ongoing topic (continue this exact conversation; do NOT restart): {direction.topic}")
+                sit_parts.append(_live_str(lang, "topic_ongoing").format(topic=direction.topic))
 
             if direction.background:
-                if bg_changed:
-                    if lang == "zh":
-                        sit_parts.append(
-                            f"刚刚更新的背景信息与事实（作为本场直播此刻刚浮现的新信息自然聊进去）：{direction.background}"
-                        )
-                    else:
-                        sit_parts.append(
-                            f"Newly updated live background & facts (weave naturally into the ongoing show right now): {direction.background}"
-                        )
-                else:
-                    sit_parts.append(
-                        f"已知背景信息：{direction.background}"
-                        if lang == "zh"
-                        else f"Shared background (already known to both hosts): {direction.background}"
-                    )
+                key = "bg_updated" if bg_changed else "bg"
+                sit_parts.append(_live_str(lang, key).format(bg=direction.background))
         else:
             sit_parts.append(_LIVE_ANTI_LOOP_RULES.get(lang, _LIVE_ANTI_LOOP_RULES["en"]))
             if direction.topic:
-                sit_parts.append(f"当前主题：{direction.topic}" if lang == "zh" else f"Topic: {direction.topic}")
+                sit_parts.append(_live_str(lang, "topic").format(topic=direction.topic))
             if direction.background:
-                sit_parts.append(f"背景信息：{direction.background}" if lang == "zh" else f"Background: {direction.background}")
+                sit_parts.append(_live_str(lang, "bg").format(bg=direction.background))
 
         if anti_loop_nudge:
-            if avoid_phrase:
-                avoid_line = (
-                    f"禁止再重复刚才循环的内容（例如：「{avoid_phrase}」）。"
-                    if lang == "zh"
-                    else f'Do NOT repeat what was just looped (e.g. "{avoid_phrase}").'
-                )
-                sit_parts.append(avoid_line)
             sit_parts.append(anti_loop_nudge)
         if direction.twist:
-            sit_parts.append(
-                f"刚刚发生的新变化/导演提示：{direction.twist}"
-                if lang == "zh"
-                else f"New development right now: {direction.twist}"
-            )
+            sit_parts.append(_live_str(lang, "twist").format(twist=direction.twist))
         if include_recent:
             sit_parts.append(_LIVE_ANTI_LOOP_RULES.get(lang, _LIVE_ANTI_LOOP_RULES["en"]))
         shared_situation = "\n".join(sit_parts).strip()
-
-        last_who, last_txt = latest_utt if latest_utt else ("", "")
-        last_snip = last_txt[-110:] if last_txt else ""
 
         def _role_situation(role: str, is_lead: bool, partner: str) -> str:
             parts: list[str] = [shared_situation]
             own_persona = direction.persona_a if role == "host_a" else direction.persona_b
             own_persona_changed = persona_a_changed if role == "host_a" else persona_b_changed
-            # Always inject live persona shift cues (and cross-script persona overrides that
-            # compile_render_card's script check would otherwise fall back on) directly into [Situation].
-            if own_persona and (own_persona_changed or _persona_script_mismatch(lang, own_persona)):
-                if lang == "zh":
-                    parts.append(
-                        f"你此刻实时更新的人物状态/人设（从下一句起自然体现，不要生硬解释）：{own_persona}"
-                    )
-                else:
-                    parts.append(
-                        f"Your updated live persona/stance starting right now (embody naturally from your next line): {own_persona}"
-                    )
+            # Note live persona shifts concisely inside [Situation] (in addition to [Your Persona]).
+            if own_persona and own_persona_changed:
+                parts.append(_live_str(lang, "persona_shift").format(persona=own_persona))
 
             beats_block = _format_live_beats(
-                direction.beats,
+                active_beats,
                 self_role=role,
                 lang=lang,
                 partner_name=partner,
@@ -1073,74 +1127,18 @@ class LiveSimulatorRunner:
                 parts.append(beats_block)
 
             if anti_loop_nudge:
-                if lang == "zh":
-                    cue = (
-                        f"现在轮到你立刻接话抢过话筒，用 1–3 句简短回应打破刚才的节奏，再把球抛给{partner}。"
-                        if is_lead
-                        else f"先稍作停顿让{partner}先开口回应，听完后立刻简短接梗，保持双人一来一回的节奏。"
-                    )
-                else:
-                    cue = (
-                        f"Jump in right now with 1–3 crisp sentences to shift the momentum, then leave space for {partner} to reply."
-                        if is_lead
-                        else f"Pause briefly so {partner} jumps in first, then reply concisely to keep lively back-and-forth banter."
-                    )
-                parts.append(cue)
+                cue_key = "anti_lead" if is_lead else "anti_follow"
+                parts.append(_live_str(lang, cue_key).format(partner=partner))
             elif include_recent:
-                # Place the explicit immediate next-turn action at the very end for strongest attention.
                 if is_lead:
-                    ref_line = (
-                        f"（紧接{last_who}刚说的「{last_snip}」）"
-                        if (lang == "zh" and last_snip)
-                        else (f' (right after {last_who} just said "{last_snip}")' if last_snip else "")
-                    )
-                    if direction.beats:
-                        if lang == "zh":
-                            cue = (
-                                f"你现在立刻要说的下一句{ref_line}：不要打招呼、不要重新开场，"
-                                f"直接自然接住刚才的话并用 1–3 句顺势开启第 1 个引导节拍，然后把话头留给{partner}。"
-                            )
-                        else:
-                            cue = (
-                                f"YOUR IMMEDIATE NEXT LINE{ref_line}: Zero greetings and zero show intro—"
-                                f"respond straight off the last line in 1–3 natural sentences to kick off Beat 1, "
-                                f"then leave room for {partner}."
-                            )
+                    if active_beats:
+                        cue = _live_str(lang, "lead_beats").format(partner=partner)
                     elif topic_changed:
-                        if lang == "zh":
-                            cue = (
-                                f"你现在立刻要说的下一句{ref_line}：严禁说你好/欢迎/重新介绍节目，"
-                                f"先用半句话顺势接住刚才的尾音，再用 1–3 句自然把话题转到「{direction.topic}」，然后抛给{partner}。"
-                            )
-                        else:
-                            cue = (
-                                f"YOUR IMMEDIATE NEXT LINE{ref_line}: NO greetings, NO welcome, NO show intro—"
-                                f'bounce briefly off the last line and smoothly segue into "{direction.topic}" '
-                                f"in 1–3 crisp sentences, then toss it to {partner}."
-                            )
+                        cue = _live_str(lang, "lead_segue").format(topic=direction.topic, partner=partner)
                     else:
-                        if lang == "zh":
-                            cue = (
-                                f"你现在立刻要说的下一句{ref_line}：绝不要打招呼或重头讲，"
-                                f"直接顺着刚才最后一句往下聊，自然带出上面更新的内容/态度，保持 1–3 句简短互动后留给{partner}。"
-                            )
-                        else:
-                            cue = (
-                                f"YOUR IMMEDIATE NEXT LINE{ref_line}: NO greetings or restarting—"
-                                f"continue straight from the last remark and react immediately to the latest update "
-                                f"in 1–3 crisp sentences, then let {partner} reply."
-                            )
+                        cue = _live_str(lang, "lead_continue").format(partner=partner)
                 else:
-                    if lang == "zh":
-                        cue = (
-                            f"你接下来的反应：先略微停顿让{partner}承接刚才那句话并引出最新变化/节拍，"
-                            f"听完后直接针对{partner}的话自然接梗互动（绝不重新打招呼或重启话题）。"
-                        )
-                    else:
-                        cue = (
-                            f"YOUR IMMEDIATE NEXT TURN: Pause a beat so {partner} bridges straight off the last line, "
-                            f"then react directly to {partner} following the updated direction/beats—NEVER greet or restart."
-                        )
+                    cue = _live_str(lang, "follow_continue").format(partner=partner)
                 parts.append(cue)
 
             return "\n".join(p for p in parts if p).strip()
@@ -1152,6 +1150,7 @@ class LiveSimulatorRunner:
             situation=_role_situation("host_a", lead_a, name_b),
             is_first_speaker=lead_a,
             language=lang,
+            relationship=relationship,
             include_turn_opener=False,
         )
         card_b = compile_render_card(
@@ -1160,6 +1159,7 @@ class LiveSimulatorRunner:
             situation=_role_situation("host_b", not lead_a, name_a),
             is_first_speaker=(not lead_a),
             language=lang,
+            relationship=relationship,
             include_turn_opener=False,
         )
         return card_a, card_b, lang
@@ -1425,6 +1425,7 @@ class LiveSimulatorRunner:
                     swap_dir = LiveDirection(
                         topic=cand_dir.topic,
                         background=cand_dir.background,
+                        relationship=cand_dir.relationship,
                         persona_a=cand_dir.persona_a,
                         persona_b=cand_dir.persona_b,
                         twist="",
@@ -1432,6 +1433,7 @@ class LiveSimulatorRunner:
                         first_speaker="host_b" if last_active_speaker == "host_a" else "host_a",
                         guidance_scale=cand_dir.guidance_scale,
                         beats=[],
+                        beats_updated=False,
                     )
                 elif not anti_loop_nudge:
                     anti_loop_streak = 0
@@ -1439,34 +1441,77 @@ class LiveSimulatorRunner:
                         prev_dir = self.direction
                     next_lang = self._resolve_direction_language(cand_dir)
                     lang_changed = bool(self._active_lang and next_lang != self._active_lang)
-                    changes = self._describe_pivot_changes(prev_dir, cand_dir, lang_changed=lang_changed)
+                    fresh_beats = bool(cand_dir.beats) and (
+                        cand_dir.beats_updated
+                        or prev_dir is None
+                        or cand_dir.beats != prev_dir.beats
+                        or cand_dir.topic != prev_dir.topic
+                    )
+                    fresh_twist = (
+                        cand_dir.twist
+                        if (cand_dir.twist and (prev_dir is None or cand_dir.twist != prev_dir.twist))
+                        else ""
+                    )
+                    eff_cand = LiveDirection(
+                        topic=cand_dir.topic,
+                        background=cand_dir.background,
+                        relationship=cand_dir.relationship,
+                        persona_a=cand_dir.persona_a,
+                        persona_b=cand_dir.persona_b,
+                        twist=fresh_twist,
+                        language=cand_dir.language,
+                        first_speaker=cand_dir.first_speaker,
+                        guidance_scale=cand_dir.guidance_scale,
+                        beats=[dict(b) for b in cand_dir.beats],
+                        explicit_first_speaker=cand_dir.explicit_first_speaker,
+                        beats_updated=fresh_beats,
+                    )
+                    changes = self._describe_pivot_changes(prev_dir, eff_cand, lang_changed=lang_changed)
                     # Hand the mic naturally on mid-conversation pivots:
                     # 1) Honor explicit user speaker selection
-                    # 2) Else follow Beat #1's speaker when guided beats are supplied
+                    # 2) Else follow Beat #1's speaker ONLY when fresh/updated beats are queued
                     # 3) Else alternate to the host who was NOT just speaking so they reply instead of restarting
-                    if cand_dir.explicit_first_speaker:
-                        eff_first = cand_dir.first_speaker
-                    elif cand_dir.beats:
-                        eff_first = cand_dir.beats[0]["speaker"]
+                    if eff_cand.explicit_first_speaker:
+                        eff_first = eff_cand.first_speaker
+                    elif fresh_beats:
+                        eff_first = eff_cand.beats[0]["speaker"]
                     elif last_active_speaker in {"host_a", "host_b"}:
                         eff_first = "host_b" if last_active_speaker == "host_a" else "host_a"
                     else:
-                        eff_first = cand_dir.first_speaker
+                        eff_first = eff_cand.first_speaker
                     swap_dir = LiveDirection(
-                        topic=cand_dir.topic,
-                        background=cand_dir.background,
-                        persona_a=cand_dir.persona_a,
-                        persona_b=cand_dir.persona_b,
-                        twist=cand_dir.twist,
-                        language=cand_dir.language,
+                        topic=eff_cand.topic,
+                        background=eff_cand.background,
+                        relationship=eff_cand.relationship,
+                        persona_a=eff_cand.persona_a,
+                        persona_b=eff_cand.persona_b,
+                        twist=fresh_twist,
+                        language=eff_cand.language,
                         first_speaker=eff_first,
-                        guidance_scale=cand_dir.guidance_scale,
-                        beats=[dict(b) for b in cand_dir.beats],
+                        guidance_scale=eff_cand.guidance_scale,
+                        beats=[dict(b) for b in eff_cand.beats],
                         explicit_first_speaker=False,
+                        beats_updated=fresh_beats,
+                    )
+                    # Persist direction with one-shot beats_updated=False so unrelated future pivots
+                    # (e.g. twist chip or persona tweak) don't replay Beat 1.
+                    stored_dir = LiveDirection(
+                        topic=swap_dir.topic,
+                        background=swap_dir.background,
+                        relationship=swap_dir.relationship,
+                        persona_a=swap_dir.persona_a,
+                        persona_b=swap_dir.persona_b,
+                        twist=fresh_twist,
+                        language=swap_dir.language,
+                        first_speaker=swap_dir.first_speaker,
+                        guidance_scale=swap_dir.guidance_scale,
+                        beats=[dict(b) for b in swap_dir.beats],
+                        explicit_first_speaker=False,
+                        beats_updated=False,
                     )
                     with self._lock:
-                        self.direction = swap_dir
-                        self.record.direction = swap_dir
+                        self.direction = stored_dir
+                        self.record.direction = stored_dir
                     self.on_event({
                         "type": "pivoting",
                         "elapsed_s": cur_elapsed,
@@ -1474,7 +1519,7 @@ class LiveSimulatorRunner:
                         "topic": swap_dir.topic,
                         "twist": swap_dir.twist,
                         "first_speaker": swap_dir.first_speaker,
-                        "beat_count": len(swap_dir.beats),
+                        "beat_count": len(swap_dir.beats) if fresh_beats else 0,
                         "changes": changes,
                     })
                 new_a, new_b, p_txt_a, p_txt_b = self._open_pair(
@@ -1534,13 +1579,14 @@ class LiveSimulatorRunner:
                         "background": swap_dir.background,
                         "twist": swap_dir.twist,
                         "first_speaker": swap_dir.first_speaker,
-                        "beat_count": len(swap_dir.beats),
+                        "beat_count": len(swap_dir.beats) if swap_dir.beats_updated else 0,
                         "changes": changes,
                     }
                     self.record.pivots.append(pivot_meta)
                     self.on_event({"type": "pivoted", **pivot_meta})
 
-                _record_and_emit(tick, new_a, new_b, p_txt_a, p_txt_b)
+                _swap_elapsed, swap_rms_a, swap_rms_b = _record_and_emit(tick, new_a, new_b, p_txt_a, p_txt_b)
+                self._ingest_utterance_deltas(p_txt_a, p_txt_b, swap_rms_a, swap_rms_b)
                 last_a, last_b = new_a, new_b
                 tick += 1
                 session_ticks = 1
@@ -1658,7 +1704,7 @@ class LiveSimulatorRunner:
                     try:
                         confirmed, sample_str, req_tick = loop_check_result.get_nowait()
                         loop_check_inflight = False
-                        if confirmed is not False and pending_pivot is None and pending_anti_loop is None:
+                        if confirmed is True and pending_pivot is None and pending_anti_loop is None:
                             pending_anti_loop = (sample_str, req_tick, "repetition", "")
                     except queue.Empty:
                         break
@@ -1733,12 +1779,15 @@ class LiveSimulatorRunner:
                         nudged_dir = LiveDirection(
                             topic=cur_dir.topic,
                             background=cur_dir.background,
+                            relationship=cur_dir.relationship,
                             persona_a=cur_dir.persona_a,
                             persona_b=cur_dir.persona_b,
                             twist="",
                             language=cur_dir.language,
                             first_speaker=next_first,
                             guidance_scale=cur_dir.guidance_scale,
+                            beats=[],
+                            beats_updated=False,
                         )
                         nudge = custom_nudge or self._next_anti_loop_nudge(self._resolve_direction_language(nudged_dir))
                         _do_swap(
@@ -1803,14 +1852,15 @@ def save_live_take_to_project(
         situation = "\n".join(sit_parts) or "Live improvised podcast conversation."
         dur_s = int(round(clamp(len(stem_a) / float(SAMPLE_RATE_NATIVE), 20.0, 300.0)))
 
-        # Build concise outline summary from live transcript deltas if available.
-        a_text = "".join(item.get("text_a") or "" for item in record.transcript_log).strip()
-        b_text = "".join(item.get("text_b") or "" for item in record.transcript_log).strip()
-        outline: list[dict[str, str]] = []
-        if a_text:
-            outline.append({"speaker": "host_a", "text": a_text[:300]})
-        if b_text:
-            outline.append({"speaker": "host_b", "text": b_text[:300]})
+        # Build concise outline summary from live transcript deltas if no guided beats were set.
+        a_text = " ".join("".join(item.get("text_a") or "" for item in record.transcript_log).split()).strip()
+        b_text = " ".join("".join(item.get("text_b") or "" for item in record.transcript_log).split()).strip()
+        outline: list[dict[str, str]] = [dict(b) for b in (record.direction.beats or []) if b.get("text")]
+        if not outline:
+            if a_text:
+                outline.append({"speaker": "host_a", "text": a_text[:300]})
+            if b_text:
+                outline.append({"speaker": "host_b", "text": b_text[:300]})
 
         scene = normalize_scene(
             {
@@ -1824,6 +1874,7 @@ def save_live_take_to_project(
                 "guidance_scale": record.direction.guidance_scale,
                 "display_script": outline,
                 "haru_cues": {
+                    "background": record.direction.background,
                     "situation_a": situation,
                     "situation_b": situation,
                 },

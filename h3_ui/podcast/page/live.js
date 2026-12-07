@@ -45,7 +45,9 @@ window.H3PodcastLive = (() => {
       nextTime: 0,
       firstSpeaker: "host_a",
       firstSpeakerExplicit: false,
+      relationship: "",
       beats: [],
+      beatsDirty: false,
       seededProjectId: "",
       lastSpeakerEl: { a: null, b: null },
       lastBubbleSpeaker: "",
@@ -81,10 +83,11 @@ window.H3PodcastLive = (() => {
         .filter((b) => b.text || b.cue);
     }
 
-    function currentDirectionPayload({ includeExplicitFirst = false } = {}) {
+    function currentDirectionPayload({ includeExplicitFirst = false, forPivot = false } = {}) {
       const payload = {
         topic: $("live-topic").value.trim(),
         background: $("live-background").value.trim(),
+        relationship: liveSim.relationship || "",
         persona_a: $("live-persona-a").value.trim(),
         persona_b: $("live-persona-b").value.trim(),
         twist: $("live-twist").value.trim(),
@@ -93,6 +96,9 @@ window.H3PodcastLive = (() => {
         guidance_scale: Number($("live-cfg").value || 1.7),
         beats: currentBeatsPayload(),
       };
+      if (forPivot) {
+        payload.beats_updated = Boolean(liveSim.beatsDirty);
+      }
       if (includeExplicitFirst) {
         payload.first_speaker_explicit = Boolean(liveSim.firstSpeakerExplicit);
       }
@@ -104,8 +110,11 @@ window.H3PodcastLive = (() => {
         if (warnIfIdle) toast("Go Live first before applying a runtime pivot.", true);
         return false;
       }
-      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentDirectionPayload({ includeExplicitFirst: true }) }));
+      liveSim.ws.send(JSON.stringify({ type: "pivot", ...currentDirectionPayload({ includeExplicitFirst: true, forPivot: true }) }));
       liveSim.firstSpeakerExplicit = false;
+      liveSim.beatsDirty = false;
+      // Clear consumed one-shot twist so future unrelated pivots don't re-trigger it.
+      if ($("live-twist")) $("live-twist").value = "";
       if (toastMsg) toast(toastMsg);
       return true;
     }
@@ -136,6 +145,7 @@ window.H3PodcastLive = (() => {
           "aria-label": `Live beat ${idx + 1} speaker`,
           onchange: (e) => {
             liveSim.beats[idx].speaker = e.target.value === "host_b" ? "host_b" : "host_a";
+            liveSim.beatsDirty = true;
             renderLiveBeatsUI();
           },
         },
@@ -150,6 +160,7 @@ window.H3PodcastLive = (() => {
           "aria-label": `Live beat ${idx + 1} delivery cue`,
           oninput: (e) => {
             liveSim.beats[idx].cue = e.target.value;
+            liveSim.beatsDirty = true;
             if (countEl) {
               const n = liveSim.beats.filter((b) => String(b.text || b.cue || "").trim()).length;
               countEl.textContent = `${n} ${n === 1 ? "beat" : "beats"}`;
@@ -163,6 +174,7 @@ window.H3PodcastLive = (() => {
           "aria-label": `Live beat ${idx + 1} guidance`,
           oninput: (e) => {
             liveSim.beats[idx].text = e.target.value;
+            liveSim.beatsDirty = true;
             if (countEl) {
               const n = liveSim.beats.filter((b) => String(b.text || b.cue || "").trim()).length;
               countEl.textContent = `${n} ${n === 1 ? "beat" : "beats"}`;
@@ -178,6 +190,7 @@ window.H3PodcastLive = (() => {
           onclick: () => {
             const [moved] = liveSim.beats.splice(idx, 1);
             liveSim.beats.splice(idx - 1, 0, moved);
+            liveSim.beatsDirty = true;
             renderLiveBeatsUI();
           },
         });
@@ -190,6 +203,7 @@ window.H3PodcastLive = (() => {
           onclick: () => {
             const [moved] = liveSim.beats.splice(idx, 1);
             liveSim.beats.splice(idx + 1, 0, moved);
+            liveSim.beatsDirty = true;
             renderLiveBeatsUI();
           },
         });
@@ -200,6 +214,7 @@ window.H3PodcastLive = (() => {
           "aria-label": `Remove live beat ${idx + 1}`,
           onclick: () => {
             liveSim.beats.splice(idx, 1);
+            liveSim.beatsDirty = true;
             renderLiveBeatsUI();
           },
         });
@@ -226,7 +241,9 @@ window.H3PodcastLive = (() => {
       $("live-persona-a").value = sc.persona_a || "";
       $("live-persona-b").value = sc.persona_b || "";
       $("live-twist").value = sc.twist || "";
+      liveSim.relationship = sc.relationship || "";
       liveSim.beats = normalizeBeatsList(sc.beats);
+      liveSim.beatsDirty = liveSim.beats.length > 0;
       const liveLangSel = $("live-language");
       if (liveLangSel) {
         if (!liveLangSel.options.length) {
@@ -632,10 +649,11 @@ window.H3PodcastLive = (() => {
       const spks = state.project.speakers;
       const sc = getActiveScene();
       $("live-topic").value = state.project.title || "";
-      $("live-background").value = sc?.haru_cues?.situation_a || state.project.topic_or_draft || "";
+      $("live-background").value = sc?.haru_cues?.background || sc?.haru_cues?.situation_a || state.project.topic_or_draft || "";
       $("live-persona-a").value = spks.host_a.speaking_style || "";
       $("live-persona-b").value = spks.host_b.speaking_style || "";
       $("live-twist").value = "";
+      liveSim.relationship = state.project.relationship || "";
       const liveLangSel = $("live-language");
       if (liveLangSel) {
         populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
@@ -644,6 +662,7 @@ window.H3PodcastLive = (() => {
       liveSim.firstSpeaker = sc?.first_speaker || "host_a";
       liveSim.firstSpeakerExplicit = false;
       liveSim.beats = normalizeBeatsList(sc?.display_script || []);
+      liveSim.beatsDirty = false;
     }
 
     function render() {
@@ -981,6 +1000,7 @@ window.H3PodcastLive = (() => {
         const prev = liveSim.beats[liveSim.beats.length - 1];
         const nextSpeaker = prev ? (prev.speaker === "host_a" ? "host_b" : "host_a") : liveSim.firstSpeaker;
         liveSim.beats.push({ speaker: nextSpeaker, cue: "", text: "" });
+        liveSim.beatsDirty = true;
         renderLiveBeatsUI();
       });
 
@@ -992,12 +1012,14 @@ window.H3PodcastLive = (() => {
           return;
         }
         liveSim.beats = imported;
+        liveSim.beatsDirty = true;
         renderLiveBeatsUI();
         toast(`Loaded ${imported.length} guided beats from ${sc.title || sc.scene_id}.`);
       });
 
       $("btn-live-beats-clear")?.addEventListener("click", () => {
         liveSim.beats = [];
+        liveSim.beatsDirty = false;
         renderLiveBeatsUI();
         toast("Cleared live guided beats.");
       });

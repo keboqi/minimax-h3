@@ -51,21 +51,23 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "sparse", "mid": "moderate", "high": "frequent"},
         "relationship_default": "{name} and {partner} are friendly co-hosts recording a conversational podcast together.",
         "persona_fallback": "{name} is an engaging, articulate podcast co-host who reacts naturally and keeps the conversation flowing.",
-        "language_rule": "Language rule: Speak strictly in natural English throughout the entire conversation. Do not switch to another language.",
-        "key_points_prefix": "Key points you want to bring up naturally: ",
-        "open_first": "Turn opening: You speak first immediately to kick off this chapter.",
-        "open_second": "Turn opening: Let {partner} speak first, listen closely, react naturally, then jump in.",
-        "chapter_opening": "Chapter 1/{total} (Opening · {title}): Welcome listeners briefly and hook them into the core premise.",
-        "chapter_middle": "Chapter {num}/{total} (Continuing mid-episode · {title}): Pick up right after {prev}—do NOT re-introduce the podcast or repeat welcome greetings.",
-        "chapter_closing": "Chapter {num}/{total} (Final chapter · {title}): Continue smoothly from {prev}, land the main takeaway, and close with a warm sign-off.",
+        "language_rule": "Speak strictly in natural English.",
+        "key_points_prefix": "Key points to weave in naturally: ",
+        "open_first": "You speak first to kick off this chapter.",
+        "open_second": "Let {partner} open first, react naturally, then jump in.",
+        "continue_first": "Pick up next straight off that remark in 1–3 crisp sentences, then leave space for {partner}.",
+        "continue_second": "Let {partner} pick up first off that remark, then jump right back into the banter.",
+        "chapter_opening": "Chapter 1/{total} ({title}): Brief warm welcome and jump straight into the hook.",
+        "chapter_middle": "Chapter {num}/{total} ({title}): Mid-episode continuing right after {prev}—jump straight into the thread without re-introducing the show.",
+        "chapter_closing": "Chapter {num}/{total} ({title}): Final chapter continuing from {prev}—land the takeaway and close warmly.",
         "prev_context_prefix": "Previous chapter just ended on: ",
-        "beats_header": "Ordered beats to perform in sequence (hit each beat in order; do not ramble off-topic or repeat earlier points):",
+        "beats_header": "Beats to cover in order (riff naturally—every turn adds a fresh angle, fact, or reaction):",
         "self_tag": "YOU",
-        "final_beat_tag": "FINAL BEAT · WRAP UP",
-        "pacing_rule": "Pacing & focus: Cover all beats naturally within ~{dur}s using the concrete facts above, react directly to {partner}, keep turns crisp (1–3 sentences) without repeating earlier points, and land cleanly on the final beat.",
-        "closing_bridge": "Chapter wrap-up: Keep lively two-host back-and-forth through every beat, then finish with a clear declarative takeaway or smooth segue toward \"{next}\" (do NOT end on an open question).",
-        "closing_final": "Episode wrap-up: Keep lively two-host back-and-forth through every beat, then close with a warm, complete sign-off thanking listeners.",
-        "director_prefix": "Director override: ",
+        "final_beat_tag": "FINAL BEAT",
+        "pacing_rule": "Pacing (~{dur}s): Keep turns lively and crisp (1–3 sentences) reacting directly to {partner} through every beat.",
+        "closing_bridge": "Chapter wrap-up (~{dur}s): Move briskly through every beat in lively back-and-forth with {partner}, ending with a clear takeaway or smooth bridge to \"{next}\".",
+        "closing_final": "Episode wrap-up (~{dur}s): Move briskly through every beat in lively back-and-forth with {partner}, closing with a warm sign-off thanking listeners.",
+        "director_prefix": "Director note: ",
     },
     "zh": {
         "lead": "你是下面描述的人物，正在和对方进行语音对话。",
@@ -82,21 +84,23 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "少", "mid": "适量", "high": "多"},
         "relationship_default": "{name}和{partner}是默契的播客搭档，正在一起录制对谈节目。",
         "persona_fallback": "{name}是一位思路清晰、表达自然的播客主持人，善于倾听并接住搭档的话题。",
-        "language_rule": "语言要求：全程只使用自然流畅的中文对话，不要夹杂或切换到英文或其他语言。",
-        "key_points_prefix": "你这一段重点想聊的内容：",
-        "open_first": "开场顺序：由你率先开口，直接切入这一章的核心话题。",
-        "open_second": "开场顺序：先让{partner}开口，认真倾听并自然附和回应后再展开你的观点。",
-        "chapter_opening": "第 1/{total} 章（开场 · {title}）：自然问候听众并迅速抛出本期核心看点。",
-        "chapter_middle": "第 {num}/{total} 章（中段衔接 · {title}）：紧接上一章（{prev}）自然推进，绝对不要重新欢迎听众或重复自我介绍。",
-        "chapter_closing": "第 {num}/{total} 章（收尾 · {title}）：承接上一章（{prev}），收束核心结论并自然温暖地向听众道别。",
-        "prev_context_prefix": "上一章刚聊到的结尾：",
-        "beats_header": "请按以下顺序自然推进对话节拍（紧扣每个节拍展开，不要跑题闲聊或原地重复）：",
+        "language_rule": "全程只使用自然流畅的中文对话。",
+        "key_points_prefix": "重点想聊的内容：",
+        "open_first": "由你率先开口切入本章。",
+        "open_second": "先让{partner}开口，自然回应后展开观点。",
+        "continue_first": "紧接刚才那句话由你先接上（1–3句简短自然），把话头递给{partner}。",
+        "continue_second": "先让{partner}顺着刚才那句话接上，你听完立刻自然接梗互动。",
+        "chapter_opening": "第 1/{total} 章（{title}）：简短热情问候并直接切入核心看点。",
+        "chapter_middle": "第 {num}/{total} 章（{title}）：中段紧接上一章（{prev}）自然推进，直接往下聊不重新开场。",
+        "chapter_closing": "第 {num}/{total} 章（{title}）：最终章承接上一章（{prev}），收束核心观点并温暖道别。",
+        "prev_context_prefix": "上一章结尾：",
+        "beats_header": "按顺序自然展开以下节拍（用自己的话聊透，每次接话推进新角度或具体事实）：",
         "self_tag": "你",
-        "final_beat_tag": "最终节拍·自然收尾",
-        "pacing_rule": "节奏与聚焦：在约 {dur} 秒内用上述具体事实依次完成这些节拍，每次发言简短自然（1–3 句）绝不原地重复，紧扣{partner}的话实时互动，并平稳落在最后一个节拍上。",
-        "closing_bridge": "本章收尾：两位主播围绕全部节拍充分展开自然一来一回的互动讨论，最后用一句完整有力的总结或自然过渡引出下一章「{next}」（不要以开放式提问结尾）。",
-        "closing_final": "本期收尾：两位主播围绕全部节拍充分展开自然互动，最后用完整温暖的告别语感谢听众收听。",
-        "director_prefix": "导演重点要求：",
+        "final_beat_tag": "最终节拍",
+        "pacing_rule": "节奏（约 {dur} 秒）：每次发言简短自然（1–3 句），紧扣{partner}的话实时互动。",
+        "closing_bridge": "本章收尾（约 {dur} 秒）：围绕全部节拍与{partner}保持紧凑自然的一来一回互动，最后用一句完整总结或自然过渡引出下一章「{next}」。",
+        "closing_final": "本期收尾（约 {dur} 秒）：围绕全部节拍与{partner}充分自然互动，最后用温暖完整的告别语感谢听众收听。",
+        "director_prefix": "导演提示：",
     },
     "ja": {
         "lead": "あなたは以下の人物として、相手と音声で会話します。",
@@ -113,20 +117,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "少なめ", "mid": "普通", "high": "多め"},
         "relationship_default": "{name}と{partner}はポッドキャストの共同ホストです。",
         "persona_fallback": "{name}は自然なテンポで会話を楽しむポッドキャストのホストです。",
-        "language_rule": "言語ルール：会話全体を通して自然な日本語のみで話してください。他の言語に切り替えないでください。",
+        "language_rule": "会話全体を通して自然な日本語のみで話してください。",
         "key_points_prefix": "自然に話したいポイント：",
-        "open_first": "話し始め：あなたから先に話し始めてこのチャプターを切り出してください。",
-        "open_second": "話し始め：まず{partner}の話を聞き、自然に反応してから返してください。",
-        "chapter_opening": "第1/{total}章（オープニング・{title}）：リスナーに挨拶し、テーマへ引き込みます。",
-        "chapter_middle": "第{num}/{total}章（中盤・{title}）：前のチャプター（{prev}）からそのまま続けてください。番組紹介や挨拶をやり直さないでください。",
-        "chapter_closing": "第{num}/{total}章（エンディング・{title}）：{prev}を受けて要点をまとめ、温かく締めくくってください。",
+        "open_first": "あなたから先に話し始めてこのチャプターを切り出してください。",
+        "open_second": "まず{partner}の話を聞き、自然に反応してから返してください。",
+        "continue_first": "直前の発言を受けてあなたから1〜3文で自然に続け、{partner}へパスしてください。",
+        "continue_second": "まず{partner}に続けてもらい、直後にテンポよく掛け合ってください。",
+        "chapter_opening": "第1/{total}章（{title}）：明るく挨拶してすぐテーマに入ります。",
+        "chapter_middle": "第{num}/{total}章（{title}）：前のチャプター（{prev}）からそのまま続けてください（番組紹介や挨拶は不要です）。",
+        "chapter_closing": "第{num}/{total}章（{title}）：{prev}を受けて要点をまとめ、温かく締めくくってください。",
         "prev_context_prefix": "直前のチャプターの終わり：",
-        "beats_header": "以下のビート順に会話を進めてください（脱線や同じ話の繰り返しを避けて）：",
+        "beats_header": "以下のビート順に自然に会話を進めてください（毎ターン新しい視点や具体例を添えて）：",
         "self_tag": "あなた",
-        "final_beat_tag": "最終ビート・締め",
-        "pacing_rule": "ペース配分：約{dur}秒で具体的な事実を交えつつ全ビートを自然に進め、{partner}の発言に反応して最後にきれいに着地してください。",
-        "closing_bridge": "チャプターの締め：すべてのビートをテンポよく掛け合いで深掘りした後、明確なまとめや次のチャプター「{next}」への自然な橋渡しで終えてください（開いた質問で終わらないこと）。",
-        "closing_final": "番組の締め：すべてのビートを自然に対話した後、リスナーへの感謝と温かな締めの挨拶で終えてください。",
+        "final_beat_tag": "最終ビート",
+        "pacing_rule": "ペース（約{dur}秒）：{partner}の反応を受けながら1〜3文の軽快な掛け合いで進めてください。",
+        "closing_bridge": "チャプターの締め（約{dur}秒）：全ビートを{partner}とテンポよく語り合った後、明確なまとめや次のチャプター「{next}」への自然な橋渡しで終えてください。",
+        "closing_final": "番組の締め（約{dur}秒）：全ビートを{partner}と自然に対話した後、リスナーへの感謝と温かな締めの挨拶で終えてください。",
         "director_prefix": "ディレクター指示：",
     },
     "ko": {
@@ -144,20 +150,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "적음", "mid": "보통", "high": "많음"},
         "relationship_default": "{name}와 {partner}는 함께 팟캐스트를 진행하는 공동 호스트입니다.",
         "persona_fallback": "{name}는 자연스럽게 대화를 이끌고 공감하는 팟캐스트 진행자입니다.",
-        "language_rule": "언어 규칙: 대화 전체를 자연스러운 한국어로만 진행하세요. 다른 언어로 전환하지 마세요.",
-        "key_points_prefix": "자연스럽게 이야기하고 싶은 핵심 내용: ",
-        "open_first": "시작 순서: 당신이 먼저 말문을 열어 이 챕터를 시작하세요.",
-        "open_second": "시작 순서: {partner}가 먼저 말하도록 듣고 자연스럽게 반응한 뒤 이어가세요.",
-        "chapter_opening": "챕터 1/{total} (오프닝 · {title}): 청취자에게 인사하고 핵심 주제로 자연스럽게 들어가세요.",
-        "chapter_middle": "챕터 {num}/{total} (중간 전개 · {title}): 이전 챕터({prev})에서 바로 이어가세요. 인사나 프로그램 소개를 다시 하지 마세요.",
-        "chapter_closing": "챕터 {num}/{total} (마무리 · {title}): {prev}에 이어 핵심을 정리하고 따뜻하게 마무리 인사하세요.",
+        "language_rule": "대화 전체를 자연스러운 한국어로만 진행하세요.",
+        "key_points_prefix": "자연스럽게 이야기할 핵심 내용: ",
+        "open_first": "당신이 먼저 말문을 열어 이 챕터를 시작하세요.",
+        "open_second": "{partner}가 먼저 말하도록 듣고 자연스럽게 반응한 뒤 이어가세요.",
+        "continue_first": "방금 발언에서 바로 1–3문장으로 자연스럽게 이어 말하고 {partner}에게 넘기세요.",
+        "continue_second": "{partner}가 먼저 이어가면 바로 호응하며 대화를 주고받으세요.",
+        "chapter_opening": "챕터 1/{total} ({title}): 짧게 인사하고 바로 핵심 주제로 들어가세요.",
+        "chapter_middle": "챕터 {num}/{total} ({title}): 이전 챕터({prev})에서 바로 이어가며 다시 인사하지 마세요.",
+        "chapter_closing": "챕터 {num}/{total} ({title}): {prev}에 이어 핵심을 정리하고 따뜻하게 마무리하세요.",
         "prev_context_prefix": "직전 챕터 마무리: ",
-        "beats_header": "다음 비트 순서대로 대화를 자연스럽게 전개하세요 (주제 이탈 및 반복 금지):",
+        "beats_header": "다음 비트 순서대로 자연스럽게 전개하세요 (매 턴 새 관점이나 구체적 사실 추가):",
         "self_tag": "당신",
-        "final_beat_tag": "마지막 비트 · 마무리",
-        "pacing_rule": "호흡과 집중: 약 {dur}초 안에 위 사실들을 활용해 모든 비트를 자연스럽게 소화하고 마지막 비트에서 깔끔하게 마무리하세요.",
-        "closing_bridge": "챕터 마무리: 모든 비트를 자연스러운 티키타카로 충분히 나눈 뒤, 분명한 결론이나 다음 챕터「{next}」로 이어지는 매끄러운 연결로 마무리하세요(열린 질문으로 끝내지 마세요).",
-        "closing_final": "방송 마무리: 모든 비트를 충분히 나눈 뒤 청취자에게 감사하는 따뜻한 끝인사로 마무리하세요.",
+        "final_beat_tag": "마지막 비트",
+        "pacing_rule": "호흡(약 {dur}초): {partner}와 1–3문장씩 경쾌하게 주고받으세요.",
+        "closing_bridge": "챕터 마무리(약 {dur}초): 모든 비트를 {partner}와 경쾌하게 나눈 뒤 분명한 결론이나 다음 챕터「{next}」로의 자연스러운 연결로 마무리하세요.",
+        "closing_final": "방송 마무리(약 {dur}초): 모든 비트를 {partner}와 충분히 나눈 뒤 청취자에게 감사하는 따뜻한 끝인사로 마무리하세요.",
         "director_prefix": "디렉터 지시: ",
     },
     "es": {
@@ -175,21 +183,23 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "pocas", "mid": "moderadas", "high": "muchas"},
         "relationship_default": "{name} y {partner} son copresentadores de un pódcast conversacional.",
         "persona_fallback": "{name} es un presentador de pódcast cercano y expresivo que conversa con naturalidad.",
-        "language_rule": "Regla de idioma: Habla únicamente en español natural durante toda la conversación. No cambies de idioma.",
-        "key_points_prefix": "Puntos clave que quieres comentar con naturalidad: ",
-        "open_first": "Orden de turno: Habla tú primero de inmediato para abrir este capítulo.",
-        "open_second": "Orden de turno: Deja que {partner} hable primero, escucha con atención, reacciona con naturalidad y luego interviene.",
-        "chapter_opening": "Capítulo 1/{total} (Apertura · {title}): Saluda brevemente a los oyentes y engánchalos con el tema central.",
-        "chapter_middle": "Capítulo {num}/{total} (Desarrollo · {title}): Continúa justo después de {prev}; NO vuelvas a presentar el pódcast ni repitas saludos de bienvenida.",
-        "chapter_closing": "Capítulo {num}/{total} (Cierre · {title}): Continúa con fluidez desde {prev}, remata la conclusión principal y despídete con calidez.",
+        "language_rule": "Habla únicamente en español natural.",
+        "key_points_prefix": "Puntos clave para comentar con naturalidad: ",
+        "open_first": "Habla tú primero para abrir este capítulo.",
+        "open_second": "Deja que {partner} abra primero, reacciona con naturalidad e interviene.",
+        "continue_first": "Continúa tú ahora en 1–3 frases ágiles desde esa última idea y da paso a {partner}.",
+        "continue_second": "Deja que {partner} retome esa idea y responde al instante con naturalidad.",
+        "chapter_opening": "Capítulo 1/{total} ({title}): Saludo breve y directo al tema central.",
+        "chapter_middle": "Capítulo {num}/{total} ({title}): Continúa justo después de {prev} sin volver a presentar el pódcast.",
+        "chapter_closing": "Capítulo {num}/{total} ({title}): Continúa desde {prev}, remata la conclusión y despídete con calidez.",
         "prev_context_prefix": "El capítulo anterior terminó en: ",
-        "beats_header": "Puntos ordenados para desarrollar en secuencia (sigue el orden; evita divagar o repetir ideas):",
+        "beats_header": "Puntos en orden para improvisar con naturalidad (cada turno aporta un dato o ángulo nuevo):",
         "self_tag": "TÚ",
-        "final_beat_tag": "PUNTO FINAL · CIERRE",
-        "pacing_rule": "Ritmo y enfoque: Cubre todos los puntos con naturalidad en unos {dur}s usando los datos concretos de arriba, mantén turnos ágiles (1–3 frases) sin repetirte y aterriza limpiamente en el último punto.",
-        "closing_bridge": "Cierre del capítulo: Mantengan un intercambio ágil a lo largo de todos los puntos y cierren con una conclusión clara o un puente hacia \"{next}\" (sin terminar en pregunta abierta).",
-        "closing_final": "Cierre del episodio: Mantengan un diálogo dinámico hasta el último punto y despidan el programa con calidez agradeciendo a los oyentes.",
-        "director_prefix": "Indicación del director: ",
+        "final_beat_tag": "PUNTO FINAL",
+        "pacing_rule": "Ritmo (~{dur}s): Turnos ágiles (1–3 frases) reaccionando directamente a {partner}.",
+        "closing_bridge": "Cierre del capítulo (~{dur}s): Recorran todos los puntos en diálogo ágil con {partner} y cierren con una conclusión clara o un puente hacia \"{next}\".",
+        "closing_final": "Cierre del episodio (~{dur}s): Recorran todos los puntos con {partner} y despidan el programa con calidez agradeciendo a los oyentes.",
+        "director_prefix": "Nota de dirección: ",
     },
     "fr": {
         "lead": "Vous êtes la personne décrite ci-dessous et vous parlez de vive voix avec l'autre personne.",
@@ -206,20 +216,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "peu", "mid": "modérées", "high": "fréquentes"},
         "relationship_default": "{name} et {partner} coaniment un podcast conversationnel ensemble.",
         "persona_fallback": "{name} est un animateur de podcast chaleureux et vif qui réagit naturellement.",
-        "language_rule": "Règle de langue : Parlez uniquement en français naturel tout au long de la conversation. Ne changez pas de langue.",
+        "language_rule": "Parlez uniquement en français naturel.",
         "key_points_prefix": "Points clés à aborder naturellement : ",
-        "open_first": "Prise de parole : Parlez en premier immédiatement pour lancer ce chapitre.",
-        "open_second": "Prise de parole : Laissez {partner} commencer, écoutez attentivement, réagissez naturellement puis rebondissez.",
-        "chapter_opening": "Chapitre 1/{total} (Ouverture · {title}) : Accueillez brièvement les auditeurs et lancez l'accroche principale.",
-        "chapter_middle": "Chapitre {num}/{total} (Suite de l'épisode · {title}) : Enchaînez directement après {prev} — ne réintroduisez PAS le podcast et ne redites pas bonjour.",
-        "chapter_closing": "Chapitre {num}/{total} (Chapitre final · {title}) : Poursuivez naturellement depuis {prev}, posez la conclusion clé et terminez par un au revoir chaleureux.",
+        "open_first": "Parlez en premier pour lancer ce chapitre.",
+        "open_second": "Laissez {partner} commencer, réagissez naturellement puis rebondissez.",
+        "continue_first": "Enchaînez tout de suite en 1–3 phrases vives puis laissez {partner} réagir.",
+        "continue_second": "Laissez {partner} reprendre puis rebondissez aussitôt avec naturel.",
+        "chapter_opening": "Chapitre 1/{total} ({title}) : Bref accueil et entrée directe dans le sujet.",
+        "chapter_middle": "Chapitre {num}/{total} ({title}) : Suite directe après {prev}, sans réintroduire l'émission.",
+        "chapter_closing": "Chapitre {num}/{total} ({title}) : Poursuivez depuis {prev}, posez la conclusion et dites au revoir chaleureusement.",
         "prev_context_prefix": "Le chapitre précédent vient de se terminer sur : ",
-        "beats_header": "Temps forts ordonnés à dérouler dans l'ordre (suivez chaque point sans digresser ni vous répéter) :",
+        "beats_header": "Temps forts dans l'ordre (improvisez naturellement en apportant un angle neuf à chaque tour) :",
         "self_tag": "VOUS",
-        "final_beat_tag": "DERNIER POINT · CONCLUSION",
-        "pacing_rule": "Rythme et précision : Couvrez naturellement tous les points en ~{dur}s avec les faits concrets ci-dessus, gardez des tours vifs (1–3 phrases) sans répétition et concluez nettement sur le dernier point.",
-        "closing_bridge": "Conclusion du chapitre : Gardez un échange vivant sur tous les points puis concluez nettement par une synthèse ou une transition fluide vers « {next} » (sans finir sur une question ouverte).",
-        "closing_final": "Conclusion de l'épisode : Gardez un dialogue vivant jusqu'au dernier point puis remerciez chaleureusement les auditeurs et dites au revoir.",
+        "final_beat_tag": "DERNIER POINT",
+        "pacing_rule": "Rythme (~{dur}s) : Tours vifs (1–3 phrases) en réagissant directement à {partner}.",
+        "closing_bridge": "Conclusion du chapitre (~{dur}s) : Gardez un échange vivant avec {partner} sur tous les points puis concluez nettement ou faites le lien vers « {next} ».",
+        "closing_final": "Conclusion de l'épisode (~{dur}s) : Gardez un dialogue vivant avec {partner} jusqu'au dernier point puis remerciez chaleureusement les auditeurs.",
         "director_prefix": "Note de réalisation : ",
     },
     "de": {
@@ -237,20 +249,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "wenige", "mid": "mittel", "high": "häufig"},
         "relationship_default": "{name} und {partner} moderieren gemeinsam einen lockeren Podcast.",
         "persona_fallback": "{name} ist ein lebendiger, aufmerksamer Podcast-Moderator mit natürlichem Gesprächsstil.",
-        "language_rule": "Sprachregel: Sprich während des gesamten Gesprächs ausschließlich natürliches Deutsch. Wechsle nicht die Sprache.",
-        "key_points_prefix": "Punkte, die du natürlich einbringen möchtest: ",
-        "open_first": "Gesprächsbeginn: Du beginnst sofort und eröffnest dieses Kapitel.",
-        "open_second": "Gesprächsbeginn: Lass {partner} zuerst sprechen, hör aufmerksam zu, reagiere natürlich und steige dann ein.",
-        "chapter_opening": "Kapitel 1/{total} (Einstieg · {title}): Begrüße die Zuhörer kurz und steige direkt in das Kernthema ein.",
-        "chapter_middle": "Kapitel {num}/{total} (Fortsetzung · {title}): Knüpfe nahtlos an {prev} an — stelle den Podcast NICHT erneut vor und wiederhole keine Begrüßung.",
-        "chapter_closing": "Kapitel {num}/{total} (Abschluss · {title}): Knüpfe locker an {prev} an, bringe das Fazit auf den Punkt und verabschiede dich herzlich.",
+        "language_rule": "Sprich ausschließlich natürliches Deutsch.",
+        "key_points_prefix": "Punkte für das Gespräch: ",
+        "open_first": "Du beginnst und eröffnest dieses Kapitel.",
+        "open_second": "Lass {partner} beginnen, reagiere natürlich und steige ein.",
+        "continue_first": "Knüpfe direkt in 1–3 knackigen Sätzen an und gib an {partner} weiter.",
+        "continue_second": "Lass {partner} kurz anknüpfen und steige dann direkt wieder ein.",
+        "chapter_opening": "Kapitel 1/{total} ({title}): Kurze Begrüßung und direkter Einstieg ins Thema.",
+        "chapter_middle": "Kapitel {num}/{total} ({title}): Knüpfe nahtlos an {prev} an, ohne den Podcast neu vorzustellen.",
+        "chapter_closing": "Kapitel {num}/{total} ({title}): Knüpfe an {prev} an, ziehe das Fazit und verabschiede dich herzlich.",
         "prev_context_prefix": "Das vorherige Kapitel endete mit: ",
-        "beats_header": "Geordnete Gesprächspunkte in fester Reihenfolge (gehe jeden Punkt durch, ohne abzuschweifen oder dich zu wiederholen):",
+        "beats_header": "Gesprächspunkte in Reihenfolge (frei und natürlich entwickeln, jeder Beitrag bringt einen neuen Impuls):",
         "self_tag": "DU",
-        "final_beat_tag": "LETZTER PUNKT · ABSCHLUSS",
-        "pacing_rule": "Tempo & Fokus: Behandle alle Punkte natürlich in etwa {dur}s mit den konkreten Fakten oben, halte deine Beiträge knackig (1–3 Sätze) ohne Wiederholungen und lande sauber auf dem letzten Punkt.",
-        "closing_bridge": "Kapitelabschluss: Führt einen lebendigen Dialog durch alle Punkte und rundet am Ende mit einem klaren Fazit oder einer Überleitung zu „{next}“ ab (keine offene Frage am Schluss).",
-        "closing_final": "Episodenabschluss: Führt einen lebendigen Dialog bis zum letzten Punkt und verabschiedet euch herzlich von den Zuhörern.",
+        "final_beat_tag": "LETZTER PUNKT",
+        "pacing_rule": "Tempo (~{dur}s): Knackige Beiträge (1–3 Sätze) im direkten Austausch mit {partner}.",
+        "closing_bridge": "Kapitelabschluss (~{dur}s): Führt einen lebendigen Dialog mit {partner} durch alle Punkte und rundet mit einem klaren Fazit oder einer Überleitung zu „{next}“ ab.",
+        "closing_final": "Episodenabschluss (~{dur}s): Führt einen lebendigen Dialog mit {partner} bis zum letzten Punkt und verabschiedet euch herzlich von den Zuhörern.",
         "director_prefix": "Regieanweisung: ",
     },
     "pt": {
@@ -268,20 +282,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "poucas", "mid": "moderadas", "high": "muitas"},
         "relationship_default": "{name} e {partner} apresentam juntos um podcast descontraído.",
         "persona_fallback": "{name} é um apresentador de podcast expressivo que conversa com naturalidade.",
-        "language_rule": "Regra de idioma: Fale exclusivamente em português natural durante toda a conversa. Não mude de idioma.",
-        "key_points_prefix": "Pontos principais que você quer trazer naturalmente: ",
-        "open_first": "Ordem de fala: Você começa falando imediatamente para abrir este capítulo.",
-        "open_second": "Ordem de fala: Deixe {partner} começar, ouça com atenção, reaja naturalmente e entre na conversa.",
-        "chapter_opening": "Capítulo 1/{total} (Abertura · {title}): Dê boas-vindas breves aos ouvintes e puxe o gancho principal.",
-        "chapter_middle": "Capítulo {num}/{total} (Continuação · {title}): Continue direto de {prev} — NÃO reapresente o podcast nem repita saudações.",
-        "chapter_closing": "Capítulo {num}/{total} (Encerramento · {title}): Continue com fluidez a partir de {prev}, entregue a conclusão principal e faça uma despedida calorosa.",
-        "prev_context_prefix": "O capítulo anterior acabou de terminar em: ",
-        "beats_header": "Tópicos em ordem para desenvolver em sequência (siga a ordem sem divagar ou repetir ideias):",
+        "language_rule": "Fale exclusivamente em português natural.",
+        "key_points_prefix": "Pontos principais para trazer naturalmente: ",
+        "open_first": "Você começa falando para abrir este capítulo.",
+        "open_second": "Deixe {partner} começar, reaja naturalmente e entre na conversa.",
+        "continue_first": "Retome agora em 1–3 frases ágeis a partir dessa fala e passe a bola para {partner}.",
+        "continue_second": "Deixe {partner} retomar primeiro e responda logo em seguida com naturalidade.",
+        "chapter_opening": "Capítulo 1/{total} ({title}): Boas-vindas breves e entrada direta no gancho.",
+        "chapter_middle": "Capítulo {num}/{total} ({title}): Continue direto de {prev} sem reapresentar o podcast.",
+        "chapter_closing": "Capítulo {num}/{total} ({title}): Continue a partir de {prev}, entregue a conclusão e despeça-se com carinho.",
+        "prev_context_prefix": "O capítulo anterior terminou em: ",
+        "beats_header": "Tópicos em ordem para desenvolver naturalmente (cada fala traz um fato ou ângulo novo):",
         "self_tag": "VOCÊ",
-        "final_beat_tag": "ÚLTIMO TÓPICO · FECHAMENTO",
-        "pacing_rule": "Ritmo e foco: Cubra todos os tópicos naturalmente em cerca de {dur}s com os fatos concretos acima, faça falas ágeis (1–3 frases) sem repetições e finalize com precisão no último tópico.",
-        "closing_bridge": "Fechamento do capítulo: Mantenham um diálogo vivo por todos os tópicos e encerrem com uma conclusão clara ou ponte para \"{next}\" (sem terminar com pergunta aberta).",
-        "closing_final": "Encerramento do episódio: Mantenham uma conversa envolvente até o último tópico e despeçam-se com carinho dos ouvintes.",
+        "final_beat_tag": "ÚLTIMO TÓPICO",
+        "pacing_rule": "Ritmo (~{dur}s): Falas ágeis (1–3 frases) reagindo diretamente a {partner}.",
+        "closing_bridge": "Fechamento do capítulo (~{dur}s): Mantenham um diálogo vivo com {partner} por todos os tópicos e encerrem com uma conclusão clara ou ponte para \"{next}\".",
+        "closing_final": "Encerramento do episódio (~{dur}s): Mantenham uma conversa envolvente com {partner} até o último tópico e despeçam-se com carinho dos ouvintes.",
         "director_prefix": "Orientação de direção: ",
     },
     "ru": {
@@ -299,20 +315,22 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "backchannel": {"low": "мало", "mid": "умеренно", "high": "много"},
         "relationship_default": "{name} и {partner} — соведущие разговорного подкаста.",
         "persona_fallback": "{name} — живой и внимательный ведущий подкаста, говорящий естественно и увлечённо.",
-        "language_rule": "Языковое правило: Говорите исключительно на естественном русском языке на протяжении всей беседы. Не переключайтесь на другие языки.",
-        "key_points_prefix": "Ключевые мысли, которые стоит естественно обсудить: ",
-        "open_first": "Очерёдность: Начните говорить первым сразу, чтобы открыть эту главу.",
-        "open_second": "Очерёдность: Дайте {partner} начать первым, внимательно выслушайте, живо отреагируйте и включитесь в диалог.",
-        "chapter_opening": "Глава 1/{total} (Открытие · {title}): Коротко поприветствуйте слушателей и сразу зацепите главной темой.",
-        "chapter_middle": "Глава {num}/{total} (Продолжение · {title}): Продолжайте прямо после {prev} — НЕ представляйте подкаст заново и не повторяйте приветствие.",
-        "chapter_closing": "Глава {num}/{total} (Финал · {title}): Плавно продолжите после {prev}, подведите главный итог и тепло попрощайтесь со слушателями.",
-        "prev_context_prefix": "Предыдущая глава только что закончилась на: ",
-        "beats_header": "Последовательность смысловых шагов (идите по порядку, не уходите от темы и не повторяйтесь):",
+        "language_rule": "Говорите исключительно на естественном русском языке.",
+        "key_points_prefix": "Ключевые мысли для обсуждения: ",
+        "open_first": "Начните говорить первым, чтобы открыть эту главу.",
+        "open_second": "Дайте {partner} начать первым, живо отреагируйте и включитесь.",
+        "continue_first": "Подхватите прямо с этой реплики в 1–3 коротких фразах и передайте слово {partner}.",
+        "continue_second": "Дайте {partner} подхватить первым, затем сразу живо откликнитесь.",
+        "chapter_opening": "Глава 1/{total} ({title}): Короткое приветствие и сразу к главной теме.",
+        "chapter_middle": "Глава {num}/{total} ({title}): Продолжайте прямо после {prev}, не представляя подкаст заново.",
+        "chapter_closing": "Глава {num}/{total} ({title}): Плавно продолжите после {prev}, подведите итог и тепло попрощайтесь.",
+        "prev_context_prefix": "Предыдущая глава закончилась на: ",
+        "beats_header": "Опорные шаги по порядку (развивайте свободно, каждая реплика добавляет новый факт или ракурс):",
         "self_tag": "ВЫ",
-        "final_beat_tag": "ФИНАЛЬНЫЙ ШАГ · ИТОГ",
-        "pacing_rule": "Темп и фокус: Естественно пройдите все шаги примерно за {dur}с, опираясь на факты выше, держите реплики короткими (1–3 фразы) без повторов и чётко завершите на последнем шаге.",
-        "closing_bridge": "Завершение главы: Ведите живой диалог по всем шагам и в конце подведите чёткий итог или сделайте плавный переход к следующей главе «{next}» (без открытого вопроса в финале).",
-        "closing_final": "Финал выпуска: Ведите живой диалог до последнего шага и тепло попрощайтесь со слушателями.",
+        "final_beat_tag": "ФИНАЛЬНЫЙ ШАГ",
+        "pacing_rule": "Темп (~{dur}с): Короткие живые реплики (1–3 фразы) в диалоге с {partner}.",
+        "closing_bridge": "Завершение главы (~{dur}с): Пройдите все шаги в живом диалоге с {partner} и завершите чётким итогом или переходом к следующей главе «{next}».",
+        "closing_final": "Финал выпуска (~{dur}с): Пройдите все шаги в живом диалоге с {partner} и тепло попрощайтесь со слушателями.",
         "director_prefix": "Указание режиссёра: ",
     },
 }
@@ -324,7 +342,22 @@ _CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _FEMALE_RE = re.compile(r"\b(?:female|woman|girl|soprano|alto|mezzo|she|her)\b|女", re.IGNORECASE)
 _MALE_RE = re.compile(r"\b(?:male|man|boy|baritone|tenor|bass|he|him)\b|男", re.IGNORECASE)
-_AUTO_PLACEHOLDER_RE = re.compile(r"^Reference voice sample for .+ \(24 kHz mono\)\.$")
+_AUTO_PLACEHOLDER_RE = re.compile(r"^Reference voice sample for .+ \((?:\d+(?:\.\d+)?s,\s*)?24 kHz mono\)\.$")
+_LATIN_WORD_RE = re.compile(r"[a-zA-ZáéíóúüñàèìòùâêîôûäöüßãõçœÁÉÍÓÚÜÑÀÈÌÒÙÂÊÎÔÛÄÖÜÃÕÇŒ]+")
+
+_LATIN_LANG_STOPWORDS: dict[str, frozenset[str]] = {
+    "en": frozenset({"the", "and", "that", "this", "with", "for", "you", "are", "from", "have", "they", "what", "about", "just", "into", "when", "your"}),
+    "es": frozenset({"que", "los", "las", "una", "para", "pero", "como", "está", "están", "porque", "también", "más", "sobre", "entre", "esto", "todo", "hola", "gracias", "pódcast", "capítulo", "del", "con", "por"}),
+    "fr": frozenset({"les", "des", "une", "dans", "pour", "avec", "mais", "vous", "nous", "sont", "cette", "tout", "plus", "très", "être", "avoir", "donc", "bonjour", "chapitre", "est", "que", "sur"}),
+    "de": frozenset({"der", "die", "das", "und", "nicht", "mit", "ist", "sind", "aber", "auch", "ein", "eine", "noch", "über", "oder", "wenn", "schon", "hallo", "kapitel", "wir", "ihr", "für"}),
+    "pt": frozenset({"não", "você", "para", "com", "uma", "mais", "isso", "como", "mas", "também", "pelo", "pela", "muito", "entre", "sobre", "estão", "olá", "obrigado", "capítulo", "dos", "das", "que"}),
+}
+_LATIN_DIACRITICS: dict[str, re.Pattern[str]] = {
+    "es": re.compile(r"[¿¡ñÑ]"),
+    "fr": re.compile(r"[œŒçÇ]|(?:\b[ldjnstcm]')"),
+    "de": re.compile(r"[ßäöüÄÖÜ]"),
+    "pt": re.compile(r"[ãõÃÕ]"),
+}
 
 _LANGUAGE_NAMES = {
     "en": "English",
@@ -355,7 +388,7 @@ def equal_power_gains(pan: float) -> tuple[float, float]:
 
 
 def detect_language_code(text: str) -> str:
-    """Detect primary Haru language code (`en`, `zh`, `ja`, `ko`, `ru`, ...) from spoken/script text."""
+    """Detect primary Haru language code (`en`, `zh`, `ja`, `ko`, `es`, `fr`, `de`, `pt`, `ru`) from text."""
     s = str(text or "").strip()
     if not s:
         return "en"
@@ -372,6 +405,21 @@ def detect_language_code(text: str) -> str:
         return "ru"
     if cjk >= 3 and cjk * 2 >= latin:
         return "zh"
+
+    words = [w.lower() for w in _LATIN_WORD_RE.findall(s)]
+    if len(words) >= 3:
+        en_score = sum(1 for w in words if w in _LATIN_LANG_STOPWORDS["en"])
+        best_lang = "en"
+        best_score = en_score
+        for code in ("es", "fr", "de", "pt"):
+            stop_hits = sum(1 for w in words if w in _LATIN_LANG_STOPWORDS[code])
+            diac_hits = len(_LATIN_DIACRITICS[code].findall(s))
+            score = stop_hits + min(4, diac_hits * 2)
+            if score >= 3 and score > best_score:
+                best_score = score
+                best_lang = code
+        if best_lang != "en":
+            return best_lang
     return "en"
 
 
@@ -834,13 +882,39 @@ def _infer_haru_gender_key(host_cfg: dict[str, Any]) -> str:
     return ""
 
 
-def _infer_backchannel_level(backchannels: list[str]) -> str:
-    n = len(backchannels or [])
+def _infer_backchannel_level(backchannels: list[str], *, explicit_level: str = "") -> str:
+    raw_lvl = str(explicit_level or "").strip().lower()
+    aliases = {
+        "low": "low", "sparse": "low", "few": "low", "少": "low",
+        "mid": "mid", "moderate": "mid", "medium": "mid", "normal": "mid", "适量": "mid", "普通": "mid",
+        "high": "high", "frequent": "high", "many": "high", "多": "high",
+    }
+    if raw_lvl in aliases:
+        return aliases[raw_lvl]
+    items = [str(b).strip() for b in (backchannels or []) if str(b).strip()]
+    if len(items) == 1 and items[0].lower() in aliases:
+        return aliases[items[0].lower()]
+    n = len(items)
     if n == 0:
         return "low"
     if n >= 4:
         return "high"
     return "mid"
+
+
+def _merge_background_and_situation(shared_bg: str, host_sit: str) -> str:
+    """Combine optional shared chapter background and per-host angle without duplicating overlapping prose."""
+    bg = str(shared_bg or "").strip()
+    sit = str(host_sit or "").strip()
+    if not bg:
+        return sit
+    if not sit:
+        return bg
+    if bg in sit:
+        return sit
+    if sit in bg:
+        return bg
+    return f"{bg}\n{sit}"
 
 
 def _tmpl_str(tmpl: dict[str, Any], key: str) -> str:
@@ -885,6 +959,7 @@ def compile_render_card(
     is_first_speaker: bool,
     director_tweak: str = "",
     language: str = "",
+    relationship: str = "",
     key_lines: list[str] | None = None,
     beats: list[dict[str, Any]] | None = None,
     self_role: str = "host_a",
@@ -897,12 +972,12 @@ def compile_render_card(
     target_duration_s: int | None = None,
     include_turn_opener: bool = True,
     include_closing: bool = True,
+    is_continuation: bool = False,
 ) -> dict[str, Any]:
     """Build Haru's official trained character card matching `haru/assets/card_templates.json`.
 
-    Compiles ordered two-speaker beats, chapter-position continuity, turn-opening ownership,
-    shared facts, closing/bridge landing cues, and director tweaks directly into `[Situation]`
-    so Haru performs the planned conversation arc and resolves each chapter cleanly.
+    Compiles host persona, relationship, concise background/angle, ordered beats, and
+    chapter-position continuity cleanly without redundant rule stacking.
     """
     name = str(host_cfg.get("name") or "Host").strip()
     style = str(host_cfg.get("speaking_style") or "").strip()
@@ -915,28 +990,21 @@ def compile_render_card(
     tmpl = HARU_CARD_TEMPLATES.get(lang, HARU_CARD_TEMPLATES["en"])
     headers = tmpl["headers"]
 
-    # Persona: natural description in the matching language (avoid mixing foreign-script default persona text).
-    script_mismatch = (
-        (lang == "zh" and not _CJK_RE.search(style))
-        or (lang == "ja" and not (_KANA_RE.search(style) or _CJK_RE.search(style)))
-        or (lang == "ko" and not _HANGUL_RE.search(style))
-        or (lang == "ru" and not _CYRILLIC_RE.search(style))
-    )
-    if not style or script_mismatch:
-        persona = tmpl["persona_fallback"].format(name=name)
-    else:
-        persona = style
+    # Always preserve the user/planner persona rather than silently wiping both hosts to an
+    # identical generic fallback when persona notes use another script (Haru is multilingual).
+    persona = style or tmpl["persona_fallback"].format(name=name)
 
     gender_key = _infer_haru_gender_key(host_cfg)
     gender_val = tmpl["gender"].get(gender_key, "")
-    bc_key = _infer_backchannel_level(backchannels)
+    bc_key = _infer_backchannel_level(backchannels, explicit_level=str(host_cfg.get("backchannel_level") or ""))
     bc_val = tmpl["backchannel"].get(bc_key, tmpl["backchannel"]["mid"])
-    relationship = tmpl["relationship_default"].format(name=name, partner=partner_name)
+    rel_clean = str(relationship or "").strip()
+    rel_text = rel_clean if rel_clean else tmpl["relationship_default"].format(name=name, partner=partner_name)
 
-    # Situation: language lock -> chapter continuity -> turn opener -> facts/brief -> ordered beat plan -> pacing & closing -> tweak.
+    # Situation: language lock -> chapter position (only on fresh chapters) -> opener -> background/brief -> beats -> pacing/closing -> director tweak.
     sit_parts: list[str] = [tmpl["language_rule"]]
 
-    if chapter_index is not None and chapter_count is not None and chapter_count > 0:
+    if not is_continuation and chapter_index is not None and chapter_count is not None and chapter_count > 0:
         title_clean = str(chapter_title or f"Chapter {chapter_index + 1}").strip()
         prev_clean = str(prev_chapter_title or f"Chapter {chapter_index}").strip()
         if chapter_index == 0:
@@ -956,9 +1024,13 @@ def compile_render_card(
         if chapter_index > 0 and str(prev_chapter_summary or "").strip():
             sit_parts.append(_tmpl_str(tmpl, "prev_context_prefix") + str(prev_chapter_summary).strip()[:280])
 
-    # Explicit opening-speaker cue (paired with Haru's `speak_first` / `eop_bias` session flag).
+    # Explicit opening / continuation speaker cue (paired with Haru's `speak_first` / `eop_bias`).
     if include_turn_opener:
-        opener_tpl = _tmpl_str(tmpl, "open_first" if is_first_speaker else "open_second")
+        if is_continuation:
+            opener_key = "continue_first" if is_first_speaker else "continue_second"
+        else:
+            opener_key = "open_first" if is_first_speaker else "open_second"
+        opener_tpl = _tmpl_str(tmpl, opener_key)
         if opener_tpl:
             sit_parts.append(opener_tpl.format(name=name, partner=partner_name))
 
@@ -974,27 +1046,28 @@ def compile_render_card(
     )
     if formatted_beats:
         sit_parts.append(_tmpl_str(tmpl, "beats_header") + "\n" + "\n".join(formatted_beats))
-        if target_duration_s:
-            sit_parts.append(
-                _tmpl_str(tmpl, "pacing_rule").format(dur=int(target_duration_s), partner=partner_name)
-            )
     else:
         clean_lines = [ln.strip() for ln in (key_lines or []) if ln.strip()]
         if clean_lines:
             sit_parts.append(tmpl["key_points_prefix"] + " ".join(clean_lines))
 
-    # Explicit chapter closing / bridge instruction on the closing leg, or keep-flowing guard on earlier legs.
+    # Emit ONE concise pacing + wrap-up line (avoiding duplicate pacing + closing paragraphs).
+    eff_dur = int(target_duration_s or 60)
     if chapter_index is not None and chapter_count is not None and chapter_count > 0:
         if include_closing:
             if chapter_index >= chapter_count - 1:
-                closing_line = _tmpl_str(tmpl, "closing_final")
+                closing_line = _tmpl_str(tmpl, "closing_final").format(dur=eff_dur, partner=partner_name)
             else:
                 next_clean = str(next_chapter_title or f"Chapter {chapter_index + 2}").strip()
-                closing_line = _tmpl_str(tmpl, "closing_bridge").format(next=next_clean)
+                closing_line = _tmpl_str(tmpl, "closing_bridge").format(dur=eff_dur, partner=partner_name, next=next_clean)
             if closing_line:
                 sit_parts.append(closing_line)
         else:
+            if formatted_beats and target_duration_s:
+                sit_parts.append(_tmpl_str(tmpl, "pacing_rule").format(dur=eff_dur, partner=partner_name))
             sit_parts.append(_KEEP_FLOWING_RULES.get(lang, _KEEP_FLOWING_RULES["en"]))
+    elif formatted_beats and target_duration_s:
+        sit_parts.append(_tmpl_str(tmpl, "pacing_rule").format(dur=eff_dur, partner=partner_name))
 
     if director_tweak.strip():
         sit_parts.append(_tmpl_str(tmpl, "director_prefix") + director_tweak.strip())
@@ -1008,7 +1081,7 @@ def compile_render_card(
         ("gender", gender_val),
         ("backchannel", bc_val),
         ("other_name", partner_name),
-        ("relationship", relationship),
+        ("relationship", rel_text),
         ("situation", situation_text),
     ):
         if val:
@@ -1020,6 +1093,7 @@ def compile_render_card(
         "partner": partner_name,
         "language": lang,
         "persona": persona,
+        "relationship": rel_text,
         "situation": situation_text,
         "instructions": instructions,
         "is_first_speaker": is_first_speaker,
@@ -1194,10 +1268,13 @@ def compile_scene_cards(
     next_scene = scenes[scene_index + 1] if scene_index + 1 < len(scenes) else None
     next_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
     beats = list(beats_override) if beats_override is not None else list(scene.get("display_script") or [])
+    relationship = str(scene.get("relationship") or project.get("relationship") or "").strip()
+    shared_bg = str(cues.get("background") or "").strip()
 
     common_kwargs = {
         "director_tweak": eff_tweak,
         "language": script_lang,
+        "relationship": relationship,
         "beats": beats,
         "chapter_index": scene_index,
         "chapter_count": len(scenes),
@@ -1211,7 +1288,7 @@ def compile_scene_cards(
     card_a = compile_render_card(
         host_a_cfg,
         partner_name=name_b,
-        situation=str(cues.get("situation_a") or ""),
+        situation=_merge_background_and_situation(shared_bg, str(cues.get("situation_a") or "")),
         is_first_speaker=(first_speaker == "host_a"),
         self_role="host_a",
         **common_kwargs,
@@ -1219,7 +1296,7 @@ def compile_scene_cards(
     card_b = compile_render_card(
         host_b_cfg,
         partner_name=name_a,
-        situation=str(cues.get("situation_b") or ""),
+        situation=_merge_background_and_situation(shared_bg, str(cues.get("situation_b") or "")),
         is_first_speaker=(first_speaker == "host_b"),
         self_role="host_b",
         **common_kwargs,
@@ -1239,7 +1316,7 @@ def compile_continuation_cards(
     director_tweak: str | None = None,
     language_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
-    """Compile seamless mid-chapter continuation cards for multi-leg long chapters (e.g. 120–300 s)."""
+    """Compile seamless mid-chapter continuation cards without re-injecting chapter cold-open cues."""
     scenes = project.get("scenes") or []
     if scene_index < 0 or scene_index >= len(scenes):
         raise H3Error("Scene index out of range.")
@@ -1253,6 +1330,8 @@ def compile_continuation_cards(
     scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
     script_lang = resolve_scene_language(project, scene_for_lang)
     eff_tweak = str(director_tweak if director_tweak is not None else scene.get("director_tweak", "")).strip()
+    relationship = str(scene.get("relationship") or project.get("relationship") or "").strip()
+    shared_bg = str(cues.get("background") or "").strip()
 
     ta = str(recent_transcript.get("host_a") or "").strip()
     tb = str(recent_transcript.get("host_b") or "").strip()
@@ -1273,8 +1352,11 @@ def compile_continuation_cards(
         parts: list[str] = []
         if recent_summary:
             parts.append(prefix + recent_summary)
-        if base_sit.strip():
-            parts.append(base_sit.strip())
+        # Prefer pure shared background facts on continuation so opening stage directions in
+        # legacy situation_a/situation_b don't tempt Haru to restart the chapter.
+        bg_or_sit = shared_bg if shared_bg else base_sit.strip()
+        if bg_or_sit:
+            parts.append(bg_or_sit)
         if not remaining_beats:
             parts.append(deepen)
         return "\n".join(parts).strip()
@@ -1282,14 +1364,16 @@ def compile_continuation_cards(
     common_kwargs = {
         "director_tweak": eff_tweak,
         "language": script_lang,
+        "relationship": relationship,
         "beats": list(remaining_beats),
         "chapter_index": scene_index,
         "chapter_count": len(scenes),
         "chapter_title": str(scene.get("title") or scene.get("scene_id") or ""),
         "next_chapter_title": next_title,
         "target_duration_s": max(20, int(target_duration_s)),
-        "include_turn_opener": False,
+        "include_turn_opener": True,
         "include_closing": is_final_leg,
+        "is_continuation": True,
     }
     card_a = compile_render_card(
         host_a_cfg,

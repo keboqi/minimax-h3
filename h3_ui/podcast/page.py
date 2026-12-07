@@ -159,9 +159,16 @@ def _apply_parsed_speakers(proj: dict[str, Any], parsed_speakers: dict[str, dict
             continue
         target = proj["speakers"][role]
         has_bound_preset = bool(str(target.get("preset_id") or "").strip())
-        if incoming.get("name") and not has_bound_preset:
-            target["name"] = incoming["name"]
-        for field in ("gender", "speaking_style", "voice_description", "preview_text", "voice_language", "backchannels"):
+        # When a voice preset is already bound, preserve its vocal identity (name, gender,
+        # voice_description, preview_text, voice_language) so script re-planning never flips
+        # Haru's [Your Gender] opposite the bound voice audio, while still adapting persona.
+        if has_bound_preset:
+            fields = ("speaking_style", "backchannels")
+        else:
+            if incoming.get("name"):
+                target["name"] = incoming["name"]
+            fields = ("gender", "speaking_style", "voice_description", "preview_text", "voice_language", "backchannels")
+        for field in fields:
             if incoming.get(field):
                 target[field] = incoming[field]
         applied += 1
@@ -477,7 +484,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         st = store()
 
         def mutate(proj: dict[str, Any]) -> None:
-            for key in ("title", "language", "topic_or_draft", "input_mode", "export_sample_rate"):
+            for key in ("title", "language", "relationship", "topic_or_draft", "input_mode", "export_sample_rate"):
                 if key in body:
                     proj[key] = body[key]
             if isinstance(body.get("serving"), dict):
@@ -594,6 +601,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             nonlocal speakers_updated
             if parsed.get("title") and body.get("apply_title", True):
                 proj["title"] = parsed["title"]
+            if parsed.get("relationship"):
+                proj["relationship"] = parsed["relationship"]
             speakers_updated = _apply_parsed_speakers(proj, parsed.get("speakers"))
             proj["scenes"] = parsed["scenes"]
             if "topic_or_draft" in body:
@@ -626,6 +635,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             nonlocal speakers_updated
             if res.get("title") and body.get("apply_title", True):
                 proj["title"] = res["title"]
+            if res.get("relationship"):
+                proj["relationship"] = res["relationship"]
             if "language" in body:
                 proj["language"] = body["language"]
             speakers_updated = _apply_parsed_speakers(proj, res.get("speakers"))
@@ -792,7 +803,9 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             proj["speakers"][role]["preset_id"] = preset.key
             proj["speakers"][role]["name"] = preset.name
             if description.strip():
-                proj["speakers"][role]["speaking_style"] = description.strip()
+                proj["speakers"][role]["voice_description"] = description.strip()
+                if not str(proj["speakers"][role].get("speaking_style") or "").strip():
+                    proj["speakers"][role]["speaking_style"] = description.strip()
 
         store().edit(id, bind)
         return {

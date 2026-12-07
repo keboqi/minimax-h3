@@ -326,8 +326,10 @@ def evaluate_script_chapters(
             who = name_b if b.get("speaker") == "host_b" else name_a
             cue_tag = f" [{b['cue']}]" if b.get("cue") else ""
             context_lines.append(f"  {b_i}. {who}{cue_tag}: {b.get('text', '')}")
-        context_lines.append(f"  situation_a: {str(cues.get('situation_a') or '')[:550]}")
-        context_lines.append(f"  situation_b: {str(cues.get('situation_b') or '')[:550]}")
+        if str(cues.get("background") or "").strip():
+            context_lines.append(f"  background: {str(cues['background'])[:750]}")
+        context_lines.append(f"  situation_a: {str(cues.get('situation_a') or '')[:750]}")
+        context_lines.append(f"  situation_b: {str(cues.get('situation_b') or '')[:750]}")
         context_lines.append("")
 
         dur_s = int(sc.get("target_duration_s") or 60)
@@ -520,15 +522,33 @@ def pick_best_voice_candidate(
 # ---------------------------------------------------------------------------
 
 def _split_utterances_for_loop_check(transcript_a: str, transcript_b: str) -> list[tuple[str, str]]:
-    """Split chapter transcripts into sentence-like chunks so `detect_repetition_loop` works on batch takes."""
+    """Split chapter transcripts into interleaved sentence chunks so both hosts and echoes are checked."""
+    from itertools import zip_longest
+
     splitter = re.compile(r"[.!?。！？\n]+")
+    chunks_a = [("host_a", c.strip()) for c in splitter.split(str(transcript_a or "")) if len(c.strip()) >= 8]
+    chunks_b = [("host_b", c.strip()) for c in splitter.split(str(transcript_b or "")) if len(c.strip()) >= 8]
     out: list[tuple[str, str]] = []
-    for role, text in (("host_a", transcript_a), ("host_b", transcript_b)):
-        for chunk in splitter.split(str(text or "")):
-            cleaned = chunk.strip()
-            if len(cleaned) >= 8:
-                out.append((role, cleaned))
+    for item_a, item_b in zip_longest(chunks_a, chunks_b):
+        if item_a is not None:
+            out.append(item_a)
+        if item_b is not None:
+            out.append(item_b)
     return out
+
+
+def _detect_chapter_repetition_loop(transcript_a: str, transcript_b: str) -> str | None:
+    """Check Host A alone, Host B alone, and interleaved A/B turns so neither host is masked by the other."""
+    from .live import detect_repetition_loop
+
+    splitter = re.compile(r"[.!?。！？\n]+")
+    chunks_a = [("host_a", c.strip()) for c in splitter.split(str(transcript_a or "")) if len(c.strip()) >= 8]
+    chunks_b = [("host_b", c.strip()) for c in splitter.split(str(transcript_b or "")) if len(c.strip()) >= 8]
+    for seq in (chunks_a, chunks_b, _split_utterances_for_loop_check(transcript_a, transcript_b)):
+        hit = detect_repetition_loop(seq)
+        if hit:
+            return hit
+    return None
 
 
 def local_chapter_qc(
@@ -629,13 +649,10 @@ def local_chapter_qc(
             flags.append(f"Excessive silence ({round(dead_air_ratio * 100)}% dead air)")
             defect_keys.append("dead_air")
 
-    # Reuse Live Studio's repetition detector on batch transcripts.
+    # Reuse Live Studio's repetition detector on Host A, Host B, and interleaved turns.
     combined_tx = f"{transcript_a} {transcript_b}".strip()
     if combined_tx:
-        from .live import detect_repetition_loop
-
-        utts = _split_utterances_for_loop_check(transcript_a, transcript_b)
-        loop_sample = detect_repetition_loop(utts)
+        loop_sample = _detect_chapter_repetition_loop(transcript_a, transcript_b)
         if loop_sample:
             hard_fail = True
             flags.append(f"Repetition loop detected ({loop_sample[:48]}…)")
@@ -780,21 +797,29 @@ def evaluate_chapter_take(
     brief_lines = [
         f"Podcast Chapter {sid}: {scene.get('title') or sid}",
         f"Target spoken language: {lang_label} ({lang})",
-        f"Host A (left channel): {name_a} — {str(spk_a.get('speaking_style') or '')[:320]}",
-        f"Host B (right channel): {name_b} — {str(spk_b.get('speaking_style') or '')[:320]}",
+        f"Host A (left channel): {name_a} — {str(spk_a.get('speaking_style') or '')[:500]}",
+        f"Host B (right channel): {name_b} — {str(spk_b.get('speaking_style') or '')[:500]}",
         f"Expected opening speaker: {name_b if scene.get('first_speaker') == 'host_b' else name_a}",
     ]
     if beat_lines:
         brief_lines.append("Planned beats:\n" + "\n".join(beat_lines[:10]))
+    if str(cues.get("background") or "").strip():
+        brief_lines.append(f"Shared background facts: {str(cues['background'])[:900]}")
     if str(cues.get("situation_a") or "").strip():
-        brief_lines.append(f"Background / Host A brief: {str(cues['situation_a'])[:500]}")
+        brief_lines.append(f"Host A brief: {str(cues['situation_a'])[:900]}")
     if str(cues.get("situation_b") or "").strip():
-        brief_lines.append(f"Background / Host B brief: {str(cues['situation_b'])[:500]}")
+        brief_lines.append(f"Host B brief: {str(cues['situation_b'])[:900]}")
     if tweak:
-        brief_lines.append(f"Director tweak: {tweak[:300]}")
+        brief_lines.append(f"Director tweak: {tweak[:400]}")
     if tx_a or tx_b:
+        def _head_tail(s: str, limit: int = 1500) -> str:
+            if len(s) <= limit:
+                return s
+            half = limit // 2 - 10
+            return f"{s[:half]} ... {s[-half:]}"
+
         brief_lines.append(
-            f"Captured live transcript preview:\n- {name_a}: {tx_a[:600]}\n- {name_b}: {tx_b[:600]}"
+            f"Captured live transcript preview:\n- {name_a}: {_head_tail(tx_a)}\n- {name_b}: {_head_tail(tx_b)}"
         )
 
     try:
@@ -995,10 +1020,12 @@ def build_retry_plan(
     scores = verdict.get("scores") if isinstance(verdict.get("scores"), Mapping) else {}
     guidance = float(base_guidance)
 
-    if "low_beats" in defect_keys or (isinstance(scores.get("beats"), (int, float)) and scores["beats"] < 55):
-        guidance += 0.10
-    elif "repetition_loop" in defect_keys or "dead_air" in defect_keys:
+    # Check dead-air / repetition stalls BEFORE low_beats: a stalled take always has low
+    # beat coverage, and tightening guidance on a stall makes dead air / stiffness worse.
+    if "repetition_loop" in defect_keys or "dead_air" in defect_keys:
         guidance -= 0.05
+    elif "low_beats" in defect_keys or (isinstance(scores.get("beats"), (int, float)) and scores["beats"] < 55):
+        guidance += 0.10
     elif "rough_ending" in defect_keys:
         guidance += 0.05
     guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)

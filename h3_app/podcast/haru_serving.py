@@ -202,12 +202,10 @@ HARU_VLLM_SMOKE = VLLM_OMNI_SMOKE
 HARU_SLEEP_STAGE_OVERRIDES = omni_worker.sleep_stage_overrides((0,))
 
 MIN_SCENE_FRAMES = 75  # ~10.0 s absolute floor before checking natural pause
+CHAPTER_END_PAUSE_FRAMES = 10  # ~1.33 s genuine end-of-chapter mutual silence before target_duration_s
 GRACE_WRAP_UP_SECONDS = 10.0  # grace past target_duration_s to wait for a natural pause
 WRAP_UP_ANCHOR_SECONDS = 12.0  # faster anchor prefill for seamless continuation legs
 WRAP_UP_CROSSFADE_MS = 30
-# Long chapters (>95 s, e.g. 120–300 s) can split beats across legs via `_plan_chapter_legs`.
-LONG_CHAPTER_LEG_THRESHOLD_S = 95
-LONG_CHAPTER_TARGET_LEG_S = 75.0
 
 HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + GRACE_WRAP_UP_SECONDS + 5.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
@@ -1720,10 +1718,10 @@ class HaruDuplexPair:
 
 
 def _sampling_for_guidance(guidance_scale: float) -> tuple[float, int, float]:
-    """Map Haru guidance_scale (1.5–1.9) to lively sampling controls matching Live Studio's energy."""
+    """Map Haru guidance_scale (1.5–1.9) to lively sampling without over-sharpening at high CFG."""
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
-    # 1.50 -> temp 0.82 (freer banter), 1.70 -> temp 0.77 (balanced, close to Live Studio 0.80), 1.90 -> temp 0.72
-    temp = round(0.82 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.10, 2)
+    # Gentle span (0.82 -> 0.76) so raising guidance_scale doesn't double-tighten logits into dead air.
+    temp = round(0.82 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.06, 2)
     return temp, 40, 0.92
 
 
@@ -1905,7 +1903,10 @@ def _run_crosswired_websocket_scene(
                 break
 
             both_exchanged = a_spoke_frames >= 4 and b_spoke_frames >= 4
-            if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= MUTUAL_PAD_FRAMES:
+            # Before target_duration_s, require a genuine ~1.33s end-of-chapter pause so a routine
+            # 0.67s turn-taking breath doesn't chop the conversation; inside the grace window, stop on 0.67s.
+            required_pause_frames = MUTUAL_PAD_FRAMES if tick >= target_frames else CHAPTER_END_PAUSE_FRAMES
+            if both_exchanged and tick >= min_stop_frames and mutual_pad_run >= required_pause_frames:
                 stopped_naturally = True
                 stop_reason = "natural_pause"
                 break
@@ -1933,39 +1934,60 @@ def _run_crosswired_websocket_scene(
         return np.concatenate(frames_a), np.concatenate(frames_b)
 
 
-def _plan_chapter_legs(
-    target_duration_s: int,
+def _beat_overlap_ratio(beat_text: str, spoken_norm: str) -> float:
+    """Estimate fraction of a beat's key terms/trigrams already spoken in `spoken_norm`."""
+    if not beat_text or not spoken_norm:
+        return 0.0
+    norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", beat_text.casefold()).strip()
+    if not norm:
+        return 0.0
+    cjk_chars = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", norm)
+    if len(cjk_chars) >= 6:
+        joined = "".join(cjk_chars)
+        grams = {joined[i : i + 2] for i in range(len(joined) - 1)}
+        if not grams:
+            return 0.0
+        hits = sum(1 for g in grams if g in spoken_norm)
+        return hits / float(len(grams))
+    tokens = [tok for tok in norm.split() if len(tok) >= 4]
+    if not tokens:
+        return 0.0
+    hits = sum(1 for tok in tokens if tok in spoken_norm)
+    return hits / float(len(tokens))
+
+
+def _select_remaining_beats(
     beats: list[dict[str, Any]],
-) -> list[tuple[int, list[dict[str, Any]]]]:
-    """Split long chapters (>95 s) into ~60–75 s seamless legs so Haru fills the full target duration."""
-    dur = max(SCENE_DURATION_RANGE_S[0], min(SCENE_DURATION_RANGE_S[1], int(target_duration_s)))
-    if dur <= LONG_CHAPTER_LEG_THRESHOLD_S:
-        return [(dur, list(beats))]
-    num_legs = max(2, min(4, int(math.ceil(dur / LONG_CHAPTER_TARGET_LEG_S))))
-    base_dur = dur // num_legs
-    rem_dur = dur - base_dur * num_legs
-    leg_durs = [base_dur + (1 if i < rem_dur else 0) for i in range(num_legs)]
-
-    if not beats:
-        return [(d, []) for d in leg_durs]
-
-    # Distribute beats in order across legs, always reserving the final beat for the final leg.
-    if len(beats) == 1:
-        chunks: list[list[dict[str, Any]]] = [[] for _ in range(num_legs)]
-        chunks[-1] = [beats[0]]
-        return list(zip(leg_durs, chunks))
-
-    closing_beat = beats[-1]
-    body_beats = beats[:-1]
-    chunks = [[] for _ in range(num_legs)]
-    for i, beat in enumerate(body_beats):
-        leg_idx = min(num_legs - 1, int(i * num_legs / max(1, len(body_beats))))
-        # Keep the final leg focused on closing when body_beats <= num_legs - 1.
-        if len(body_beats) < num_legs:
-            leg_idx = min(num_legs - 2, i)
-        chunks[leg_idx].append(beat)
-    chunks[-1].append(closing_beat)
-    return list(zip(leg_durs, chunks))
+    *,
+    elapsed_s: float,
+    target_duration_s: float,
+    transcript: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Select uncovered remaining beats for an on-demand continuation instead of blindly taking `beats[-2:]`."""
+    if len(beats) <= 1:
+        return list(beats)
+    spoken = ""
+    if isinstance(transcript, dict):
+        spoken = re.sub(
+            r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+",
+            " ",
+            f"{transcript.get('host_a', '')} {transcript.get('host_b', '')}".casefold(),
+        )
+    frac = clamp(float(elapsed_s) / max(1.0, float(target_duration_s)), 0.0, 0.95)
+    # Estimate how many leading beats were likely already covered by time progress, capped before the final beat.
+    by_time = min(len(beats) - 1, int(math.floor(frac * len(beats))))
+    # Also advance past leading beats whose content clearly appears in the captured transcript.
+    by_tx = 0
+    if spoken.strip():
+        for idx, beat in enumerate(beats[:-1]):
+            if _beat_overlap_ratio(str(beat.get("text") or ""), spoken) >= 0.35:
+                by_tx = idx + 1
+            else:
+                break
+    # Be conservative: never skip more than what time OR clear transcript evidence supports.
+    start_idx = max(by_tx, by_time) if spoken.strip() else by_time
+    start_idx = max(0, min(len(beats) - 1, start_idx))
+    return list(beats[start_idx:])
 
 
 def render_dual_stem_scene(
@@ -2120,11 +2142,17 @@ def render_dual_stem_scene(
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
                 next_spk = "host_b" if last_spk == "host_a" else "host_a"
 
+            rem_beats = _select_remaining_beats(
+                beats,
+                elapsed_s=elapsed_s,
+                target_duration_s=float(eff_duration_s),
+                transcript=tx_buf,
+            )
             cont_a, cont_b, _ = compile_continuation_cards(
                 project,
                 scene_index,
                 recent_transcript=tx_buf,
-                remaining_beats=beats[-2:] if len(beats) >= 2 else beats,
+                remaining_beats=rem_beats,
                 target_duration_s=leg_target_s,
                 is_final_leg=True,
                 next_speaker=next_spk,
@@ -2620,9 +2648,12 @@ def render_dual_stem_scenes_batch(
         _push_progress(done_count, dict(active_fracs), stage=f"Rendering {eff_parallel}× parallel")
 
     def _worker(idx: int) -> tuple[int, dict[str, Any]]:
+        from copy import deepcopy
+
         sid = project["scenes"][idx]["scene_id"]
         with progress_lock:
             can_chain_prev = (idx - 1) in completed_stems
+            worker_project = deepcopy(project)
             active_status[sid] = "starting…"
             active_fracs[sid] = 0.02
             _emit_batch_status()
@@ -2641,7 +2672,7 @@ def render_dual_stem_scenes_batch(
         # Defer auto-retries out of the concurrent wave (`max_auto_retries=0`) so any
         # chapter that fails QC is re-rendered cleanly at 1× sequential with zero batch contention.
         res = render_dual_stem_scene(
-            project,
+            worker_project,
             project_dir,
             idx,
             runtime,
@@ -2661,8 +2692,7 @@ def render_dual_stem_scenes_batch(
         )
         with progress_lock:
             completed_stems.add(idx)
-            if isinstance(res.get("render_transcript"), dict):
-                project["scenes"][idx]["render_transcript"] = dict(res["render_transcript"])
+            project["scenes"][idx] = worker_project["scenes"][idx]
         return idx, res
 
     report(f"Launching {total} chapters in {eff_parallel}× parallel ({eff_parallel * 2} vLLM-Omni duplex sessions)…")

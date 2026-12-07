@@ -1673,11 +1673,12 @@ class PodcastFastApiTests(unittest.TestCase):
         # Initial Host A & Host B sessions must get distinct seeds and live sampling parameters.
         self.assertNotEqual(loop_updates[0]["extra_body"]["seed"], loop_updates[1]["extra_body"]["seed"])
         self.assertAlmostEqual(loop_updates[0]["temperature"], live.LIVE_TEMPERATURE, places=2)
-        # Anti-loop pivot must elevate temperature, flip speak_first, and inject avoid/nudge instructions.
+        # Anti-loop pivot must elevate temperature, flip speak_first, and inject positive fresh-angle nudge (without echoing the looped phrase).
         self.assertAlmostEqual(loop_updates[2]["temperature"], live.LIVE_ANTI_LOOP_TEMPERATURE, places=2)
         self.assertFalse(loop_updates[2]["extra_body"]["speak_first"])
         self.assertTrue(loop_updates[3]["extra_body"]["speak_first"])
-        self.assertIn("Do NOT repeat", loop_updates[2]["instructions"])
+        self.assertIn("Break out of agreement", loop_updates[2]["instructions"])
+        self.assertNotIn("Do NOT repeat what was just looped", loop_updates[2]["instructions"])
         # Live Studio cards must not inject chapter-only "kick off this chapter" openers.
         self.assertNotIn("kick off this chapter", loop_updates[0]["instructions"])
 
@@ -1947,16 +1948,16 @@ class PodcastFastApiTests(unittest.TestCase):
         ja_a0, ja_b0, ja_lang0 = speakers.compile_scene_cards(ja, 0)
         self.assertEqual(ja_lang0, "ja")
         self.assertIn("【あなたの人物設定】", ja_a0["instructions"])
-        self.assertIn("最終ビート・締め", ja_a0["instructions"])
+        self.assertIn("最終ビート", ja_a0["instructions"])
         self.assertIn("冷めてもふっくら", ja_a0["instructions"])
-        self.assertIn("チャプターの締め：", ja_a0["instructions"])
+        self.assertIn("チャプターの締め", ja_a0["instructions"])
         self.assertIn("普通", ja_a0["instructions"])
         self.assertIn("普通", ja_b0["instructions"])
         ja_a1, ja_b1, _ = speakers.compile_scene_cards(ja, 1)
-        self.assertIn("番組紹介や挨拶をやり直さない", ja_a1["instructions"])
+        self.assertIn("番組紹介や挨拶は不要", ja_a1["instructions"])
         self.assertIn("あなたから先に話し始めて", ja_b1["instructions"])
         ja_a3, _, _ = speakers.compile_scene_cards(ja, 3)
-        self.assertIn("番組の締め：", ja_a3["instructions"])
+        self.assertIn("番組の締め", ja_a3["instructions"])
 
         app = FastAPI()
         install_owner_cookie(app, self.store)
@@ -2163,8 +2164,8 @@ class PodcastFastApiTests(unittest.TestCase):
         }
         card_a0, card_b0, lang0 = speakers.compile_scene_cards(en_proj, 0)
         self.assertEqual(lang0, "en")
-        self.assertIn("You speak first immediately", card_a0["instructions"])
-        self.assertIn("Let Alex speak first", card_b0["instructions"])
+        self.assertIn("You speak first to kick off this chapter", card_a0["instructions"])
+        self.assertIn("Let Alex open first", card_b0["instructions"])
         self.assertIn("Chapter 1/4", card_a0["instructions"])
         self.assertIn("1. [YOU · Warm show intro", card_a0["instructions"])
         self.assertIn("2. [Maya · Chuckle + 10B active MoE reveal]", card_a0["instructions"])
@@ -2173,9 +2174,9 @@ class PodcastFastApiTests(unittest.TestCase):
 
         # Middle chapter forbids re-introducing the podcast and carries previous chapter summary.
         card_a1, card_b1, _ = speakers.compile_scene_cards(en_proj, 1)
-        self.assertIn("do NOT re-introduce", card_a1["instructions"])
+        self.assertIn("without re-introducing the show", card_a1["instructions"])
         self.assertIn("NVFP4 really keeps 122B", card_a1["instructions"])
-        self.assertIn("You speak first immediately", card_b1["instructions"])
+        self.assertIn("You speak first to kick off this chapter", card_b1["instructions"])
 
         # Closing chapter instructs wrap-up / sign-off; Chinese cards localize all new direction blocks.
         card_a3, _, _ = speakers.compile_scene_cards(en_proj, 3)
@@ -2183,7 +2184,7 @@ class PodcastFastApiTests(unittest.TestCase):
         zh_proj = schema.example_project_payload(language="zh")
         zh_a1, zh_b1, zh_lang = speakers.compile_scene_cards(zh_proj, 1)
         self.assertEqual(zh_lang, "zh")
-        self.assertIn("绝对不要重新欢迎听众", zh_a1["instructions"])
+        self.assertIn("不重新开场", zh_a1["instructions"])
         self.assertIn("由你率先开口", zh_b1["instructions"])
 
         # 2) CFG-calibrated sampling tightens temperature as guidance increases.
@@ -2564,10 +2565,11 @@ class PodcastDecisionTests(unittest.TestCase):
         self.assertTrue(res["decision"]["pass"])
         self.assertFalse(res["needs_retake"])
         self.assertGreaterEqual(res["decision"]["score"], 85)
-        self.assertGreater(seen_guidance[1], seen_guidance[0])  # Raised guidance for low beat coverage
+        # Repetition loop takes priority over low beat coverage -> loosens guidance instead of over-tightening.
+        self.assertLess(seen_guidance[1], seen_guidance[0])
         # Auto-retry must NOT auto-inject retake instructions into Haru's card.
         self.assertEqual(seen_cards_a[1], seen_cards_a[0])
-        self.assertNotIn("Director override:", seen_cards_a[1])
+        self.assertNotIn("Director note:", seen_cards_a[1])
         retry_tweak_empty, retry_cfg = podcast_decision.build_retry_plan(
             {"defect_keys": ["language_drift", "repetition_loop"], "retake_hint": "Speak strictly in natural English."},
             base_guidance=1.7,
@@ -3138,7 +3140,8 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertGreaterEqual(len(captured_updates), 6)
         # Swap #1 (monologue handoff): MUST keep recent conversation context + anti-restart continuity lock!
         swap1_inst = captured_updates[2]["instructions"]
-        self.assertIn("NEVER restart from the beginning", swap1_inst)
+        self.assertIn("MID-CONVERSATION CONTINUATION", swap1_inst)
+        self.assertIn("without restarting", swap1_inst)
         self.assertIn("Just moments ago in this conversation", swap1_inst)
         self.assertIn("NVFP4 kernels", swap1_inst)
         # Swap #2 (`done: True` auto-rollover): seamlessly triggered a rollover with continuity!
@@ -3509,29 +3512,32 @@ class PodcastRoadmapTests(unittest.TestCase):
         voiced_a = (0.14 * np.sin(2.0 * np.pi * 220.0 * np.arange(fs) / sr)).astype(np.float32)
         voiced_b = (0.14 * np.sin(2.0 * np.pi * 330.0 * np.arange(fs) / sr)).astype(np.float32)
 
-        # 1) Character cards & wrap-up cards include explicit closing / bridge guidance (EN & ZH).
+        # 1) Character cards include concise closing / bridge guidance (EN & ZH).
         en_proj = schema.example_project_payload(language="en")
         card_a0, _card_b0, _ = speakers.compile_scene_cards(en_proj, 0)
-        self.assertIn("FINAL BEAT · WRAP UP", card_a0["instructions"])
+        self.assertIn("(FINAL BEAT)", card_a0["instructions"])
         self.assertIn("7.5 Hz Cross-Wired Dual Tracks", card_a0["instructions"])
-        self.assertIn("Chapter wrap-up:", card_a0["instructions"])
+        self.assertIn("Chapter wrap-up", card_a0["instructions"])
         card_a3, _, _ = speakers.compile_scene_cards(en_proj, 3)
-        self.assertIn("Episode wrap-up:", card_a3["instructions"])
+        self.assertIn("Episode wrap-up", card_a3["instructions"])
 
         zh_proj = schema.example_project_payload(language="zh")
         zh_a0, _, _ = speakers.compile_scene_cards(zh_proj, 0)
-        self.assertIn("最终节拍·自然收尾", zh_a0["instructions"])
-        self.assertIn("本章收尾：", zh_a0["instructions"])
+        self.assertIn("(最终节拍)", zh_a0["instructions"])
+        self.assertIn("本章收尾", zh_a0["instructions"])
         self.assertIn("护眼模式救不了你", zh_a0["instructions"])
         zh_a3, _, _ = speakers.compile_scene_cards(zh_proj, 3)
-        self.assertIn("本期收尾：", zh_a3["instructions"])
+        self.assertIn("本期收尾", zh_a3["instructions"])
 
-        # All EN, ZH, and JA example episodes ship with explicit cues and complete closing beats on every chapter.
+        # All EN, ZH, and JA example episodes obey beat budgets and ship with cues + complete closing beats.
         ja_proj = schema.example_project_payload(language="ja")
         for ex in (en_proj, zh_proj, ja_proj):
+            self.assertTrue(ex.get("relationship"))
             for sc in ex["scenes"]:
                 beats = sc["display_script"]
-                self.assertGreaterEqual(len(beats), 4)
+                min_b, max_b = planner.beat_budget_for_duration(sc["target_duration_s"])
+                self.assertGreaterEqual(len(beats), min_b)
+                self.assertLessEqual(len(beats), max_b)
                 for beat in beats:
                     self.assertTrue(beat.get("cue"), f"Missing cue in {sc['scene_id']}: {beat}")
                 self.assertTrue(
@@ -3539,7 +3545,8 @@ class PodcastRoadmapTests(unittest.TestCase):
                     f"Final beat in {sc['scene_id']} should be a resolved closing statement",
                 )
 
-        # 2) Natural acoustic pause past min_stop_frames (85% of target) stops cleanly without text heuristics.
+        # 2) Natural acoustic pause past min_stop_frames (85% of target) requires CHAPTER_END_PAUSE_FRAMES (10 frames ≈ 1.33s)
+        #    so routine 0.67s turn-taking breaths don't prematurely terminate a chapter.
         # target_duration_s=20 -> target_frames=150, min_stop_frames=128.
         class _NaturalPausePair:
             def __init__(self) -> None:
@@ -3576,8 +3583,8 @@ class PodcastRoadmapTests(unittest.TestCase):
                 transcript_out=pause_tx,
                 meta_out=pause_meta,
             )
-        # Stops right after 5 mutual-pad frames past min_stop_frames (130 + 5 = 135).
-        self.assertEqual(pause_pair.tick, 135)
+        # Stops right after CHAPTER_END_PAUSE_FRAMES (10 frames) past min_stop_frames (130 + 10 = 140).
+        self.assertEqual(pause_pair.tick, 130 + haru_serving.CHAPTER_END_PAUSE_FRAMES)
         self.assertEqual(pause_meta["stop_reason"], "natural_pause")
         self.assertFalse(pause_meta["hit_hard_cap"])
         self.assertFalse(pause_meta["dead_air_stall"])
@@ -3785,24 +3792,24 @@ class PodcastRoadmapTests(unittest.TestCase):
         # Beat #1 belongs to host_b -> host_b leads the pivot while host_a pauses and reacts!
         self.assertFalse(pivot_a["extra_body"]["speak_first"])
         self.assertTrue(pivot_b["extra_body"]["speak_first"])
-        # Both prompts anchor directly to the finished sentence, build a segue, and forbid restarting.
+        # Both prompts anchor directly to the finished sentence, build a segue, and continue without restarting.
         for sess in (pivot_a, pivot_b):
             inst = sess["instructions"]
             self.assertIn("MID-CONVERSATION CONTINUATION", inst)
             self.assertIn("better than any textbook.", inst)
             self.assertIn("Will AI replace software engineers?", inst)
             self.assertIn("Junior developer mentorship in the AI era", inst)
-            self.assertIn("Newly updated live background & facts", inst)
+            self.assertIn("Updated background & facts:", inst)
             self.assertIn("entry-level hiring fell 25%", inst)
-            self.assertNotIn("FINAL BEAT · WRAP UP", inst)
-        # Host B gets [YOU · empathetic segue] for Beat 1 and YOUR IMMEDIATE NEXT LINE; Host A gets updated persona A!
+            self.assertNotIn("(FINAL BEAT)", inst)
+        # Host B gets [YOU · empathetic segue] for Beat 1 and lead Next line; Host A gets updated persona A!
         self.assertIn("[YOU · empathetic segue]", pivot_b["instructions"])
         self.assertIn("[Alex · concrete proposal]", pivot_b["instructions"])
-        self.assertIn("YOUR IMMEDIATE NEXT LINE", pivot_b["instructions"])
+        self.assertIn("Next line:", pivot_b["instructions"])
         self.assertIn("Warm, empathetic staff engineer", pivot_b["instructions"])
         self.assertIn("[Maya · empathetic segue]", pivot_a["instructions"])
         self.assertIn("[YOU · concrete proposal]", pivot_a["instructions"])
-        self.assertIn("YOUR IMMEDIATE NEXT TURN", pivot_a["instructions"])
+        self.assertIn("Next turn:", pivot_a["instructions"])
         self.assertIn("Reflective founder who suddenly cares deeply", pivot_a["instructions"])
 
         # 2) Cross-script persona update (English persona edit during a Chinese live show) must NOT be dropped!
@@ -4024,27 +4031,44 @@ class PodcastRoadmapTests(unittest.TestCase):
         voiced_frame = (0.12 * np.sin(2.0 * np.pi * 240.0 * np.arange(fs) / sr)).astype(np.float32)
         silent_frame = np.zeros(fs, dtype=np.float32)
 
-        # 1) Long chapter leg planner keeps <=95s single-leg and splits 180s into 3 seamless ~60s legs.
-        beats_6 = [{"speaker": "host_a" if i % 2 == 0 else "host_b", "text": f"Beat {i + 1}"} for i in range(6)]
-        legs_60 = haru_serving._plan_chapter_legs(60, beats_6)
-        self.assertEqual(len(legs_60), 1)
-        self.assertEqual(legs_60[0][0], 60)
+        # 1) Smart remaining-beat selector adapts to early vs late stalls instead of blindly taking beats[-2:].
+        beats_6 = [
+            {"speaker": "host_a", "text": "Opening sparse mixture architecture overview."},
+            {"speaker": "host_b", "text": "Ten billion active parameters per audio frame."},
+            {"speaker": "host_a", "text": "Single Blackwell workstation memory footprint."},
+            {"speaker": "host_b", "text": "Cross-wired 7.5 Hz isolated stereo stems."},
+            {"speaker": "host_a", "text": "Character cards versus rigid teleprompter scripts."},
+            {"speaker": "host_b", "text": "Closing synthesis and bridge to next chapter."},
+        ]
+        rem_early = haru_serving._select_remaining_beats(
+            beats_6,
+            elapsed_s=15.0,
+            target_duration_s=120.0,
+            transcript={"host_a": "Opening sparse mixture architecture overview.", "host_b": ""},
+        )
+        self.assertEqual(len(rem_early), 5)
+        self.assertEqual(rem_early[0]["text"], beats_6[1]["text"])
+        self.assertEqual(rem_early[-1]["text"], beats_6[-1]["text"])
 
-        legs_180 = haru_serving._plan_chapter_legs(180, beats_6)
-        self.assertEqual(len(legs_180), 3)
-        self.assertEqual(sum(d for d, _ in legs_180), 180)
-        self.assertEqual(legs_180[-1][1][-1]["text"], "Beat 6")
-        self.assertEqual(sum(len(b) for _, b in legs_180), 6)
+        rem_late = haru_serving._select_remaining_beats(
+            beats_6,
+            elapsed_s=95.0,
+            target_duration_s=120.0,
+            transcript={"host_a": "", "host_b": ""},
+        )
+        self.assertLessEqual(len(rem_late), 2)
+        self.assertEqual(rem_late[-1]["text"], beats_6[-1]["text"])
 
-        # 2) Continuation cards withhold closing rules on middle legs and restore closing on final leg.
+        # 2) Continuation cards never re-inject Chapter 1 cold-open cues, include explicit continuation
+        #    turn handoff, withhold closing on middle legs, and restore closing on final leg.
         proj = schema.example_project_payload(language="en")
         card_a1, _card_b1, _ = speakers.compile_scene_cards(
             proj, 0, target_duration_s=60, beats_override=beats_6[:2], include_closing=False
         )
-        self.assertNotIn("FINAL BEAT · WRAP UP", card_a1["instructions"])
+        self.assertNotIn("(FINAL BEAT)", card_a1["instructions"])
         self.assertIn("Mid-chapter pacing", card_a1["instructions"])
 
-        cont_mid_a, _cont_mid_b, _ = speakers.compile_continuation_cards(
+        cont_mid_a, cont_mid_b, _ = speakers.compile_continuation_cards(
             proj, 0,
             recent_transcript={"host_a": "We just unpacked sparse routing.", "host_b": "Right, ten billion active."},
             remaining_beats=beats_6[2:4],
@@ -4053,7 +4077,11 @@ class PodcastRoadmapTests(unittest.TestCase):
             next_speaker="host_b",
         )
         self.assertIn("SEAMLESS MID-CHAPTER CONTINUATION", cont_mid_a["instructions"])
-        self.assertNotIn("FINAL BEAT · WRAP UP", cont_mid_a["instructions"])
+        self.assertNotIn("Chapter 1/4", cont_mid_a["instructions"])
+        self.assertNotIn("Brief warm welcome", cont_mid_a["instructions"])
+        self.assertIn("Pick up next straight off", cont_mid_b["instructions"])
+        self.assertIn("Let Maya pick up first", cont_mid_a["instructions"])
+        self.assertNotIn("(FINAL BEAT)", cont_mid_a["instructions"])
 
         cont_end_a, _cont_end_b, _ = speakers.compile_continuation_cards(
             proj, 0,
@@ -4063,7 +4091,8 @@ class PodcastRoadmapTests(unittest.TestCase):
             is_final_leg=True,
             next_speaker="host_a",
         )
-        self.assertIn("FINAL BEAT · WRAP UP", cont_end_a["instructions"])
+        self.assertIn("(FINAL BEAT)", cont_end_a["instructions"])
+        self.assertNotIn("Chapter 1/4", cont_end_a["instructions"])
 
         # 3) Mid-chapter sustained dead air (8 s) still aborts cleanly as dead_air_stall (no text-based early-closing override).
         class _MidDeadAirPair:
@@ -4805,6 +4834,195 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(res_rich.json()["project"]["sfx_identity"]["mood"], "Playful magical wonder")
         self.assertEqual(res_low.json()["decision"]["kept"], 0)
         self.assertEqual(res_low.json()["decision"]["dropped"], 1)
+
+    def test_smart_direction_fixes_personas_languages_qc_and_live_pivots(self) -> None:
+        import base64
+
+        # 1) Language auto-detection handles es/fr/de/pt accurately while preserving English with loanwords.
+        self.assertEqual(speakers.detect_language_code("¿Por qué los modelos de audio en tiempo real son más rápidos para todo el capítulo?"), "es")
+        self.assertEqual(speakers.detect_language_code("Bonjour, dans ce chapitre nous expliquons pourquoi cette approche est très efficace avec vous."), "fr")
+        self.assertEqual(speakers.detect_language_code("In diesem Kapitel sprechen wir über die Geschwindigkeit und warum das Modell nicht langsam ist."), "de")
+        self.assertEqual(speakers.detect_language_code("Olá, neste capítulo você vai descobrir por que isso não é tão complicado para quem produz."), "pt")
+        self.assertEqual(speakers.detect_language_code("Let us grab coffee at the café and unpack why sparse audio models run fast."), "en")
+
+        # 2) Auto-generated upload placeholder transcript (with duration) must not trigger false EN mismatch on ZH projects.
+        self.assertEqual(speakers._preset_language_code("Reference voice sample for Lin (12.4s, 24 kHz mono)."), "")
+        self.assertEqual(speakers._preset_language_code("Reference voice sample for Lin (24 kHz mono)."), "")
+
+        # 3) Cross-script persona is preserved in [Your Persona] (not silently wiped to generic fallback)
+        #    and dynamic [Relationship] overrides boilerplate podcast co-hosts.
+        card = speakers.compile_render_card(
+            {"name": "林远", "gender": "男", "speaking_style": "Skeptical founder who challenges hype with dry wit."},
+            partner_name="苏晚",
+            situation="讨论最新技术。",
+            is_first_speaker=True,
+            language="zh",
+            relationship="创业者向冷静的投资人路演。",
+        )
+        self.assertIn("Skeptical founder who challenges hype with dry wit.", card["instructions"])
+        self.assertIn("创业者向冷静的投资人路演。", card["instructions"])
+        self.assertNotIn("默契的播客搭档", card["instructions"])
+
+        # 4) Batch local QC detects Host A repetition loop even when Host B has >= 10 clean sentences.
+        tx_a_loop = "We should check latency numbers. We should check latency numbers. We should check latency numbers."
+        tx_b_clean = " ".join(f"Host B adds completely distinct concrete engineering insight number {i}." for i in range(12))
+        self.assertIsNotNone(podcast_decision._detect_chapter_repetition_loop(tx_a_loop, tx_b_clean))
+
+        # 5) Retry plan loosens guidance when dead_air/repetition_loop co-occurs with low_beats,
+        #    and tightens guidance when only low_beats occurred.
+        _, g_stall = podcast_decision.build_retry_plan(
+            {"defect_keys": ["dead_air", "low_beats"], "scores": {"beats": 20}},
+            base_guidance=1.7,
+        )
+        self.assertLess(g_stall, 1.7)
+        _, g_drift = podcast_decision.build_retry_plan(
+            {"defect_keys": ["low_beats"], "scores": {"beats": 35}},
+            base_guidance=1.7,
+        )
+        self.assertGreater(g_drift, 1.7)
+
+        # 6) Japanese Live Studio pivot emits zero leaked English directive strings, and an unrelated
+        #    subsequent pivot (persona tweak) does NOT replay unchanged old beats or stale twists.
+        created = self.client.post("/podcast/api/projects", json={"example": "ja"}).json()
+        pid = created["project"]["project_id"]
+        wav_bytes = _tone_wav_bytes(4.0, rate=24000)
+        for role, name in (("host_a", "健太"), ("host_b", "美咲")):
+            up = self.client.post(
+                "/podcast/api/project/speakers/upload",
+                data={"id": pid, "role": role, "name": name, "group": "Podcast", "description": "A male voice: warm baritone." if role == "host_a" else "A female voice: bright mezzo."},
+                files={"file": (f"{role}.wav", wav_bytes, "audio/wav")},
+            )
+            self.assertEqual(up.status_code, 200, up.text)
+        # Uploading a voice clip with description must NOT clobber existing Japanese speaking_style persona.
+        proj = self.client.get(f"/podcast/api/project?id={pid}").json()["project"]
+        self.assertIn("健太", proj["speakers"]["host_a"]["speaking_style"])
+        # Re-planning script when presets are already bound preserves bound gender/voice_description!
+        replan_reply = json.dumps({
+            "title": "New Episode",
+            "relationship": "健太と美咲の軽快な掛け合い。",
+            "speakers": {
+                "host_a": {"name": "WrongName", "gender": "Female soprano", "voice_description": "A female voice: high pitch.", "speaking_style": "新しい健太のキャラ設定。"},
+                "host_b": {"name": "WrongNameB", "gender": "Male bass", "voice_description": "A male voice: deep bass.", "speaking_style": "新しい美咲のキャラ設定。"},
+            },
+            "scenes": [{
+                "scene_id": "sc_01",
+                "title": "第一章",
+                "target_duration_s": 60,
+                "first_speaker": "host_a",
+                "display_script": [
+                    {"speaker": "host_a", "cue": "導入", "text": "今日は新しいテーマです。"},
+                    {"speaker": "host_b", "cue": "締め", "text": "しっかりまとめました。"},
+                ],
+                "haru_cues": {"background": "共有の背景情報。", "situation_a": "健太の視点。", "situation_b": "美咲の視点。"},
+            }],
+        })
+        parsed_res = self.client.post(f"/podcast/api/project/script/parse?id={pid}", json={"reply": replan_reply})
+        self.assertEqual(parsed_res.status_code, 200, parsed_res.text)
+        updated_proj = parsed_res.json()["project"]
+        self.assertEqual(updated_proj["speakers"]["host_a"]["name"], "健太")
+        self.assertEqual(updated_proj["speakers"]["host_a"]["gender"], "落ち着いた男声バリトン")
+        self.assertEqual(updated_proj["speakers"]["host_a"]["speaking_style"], "新しい健太のキャラ設定。")
+        self.assertEqual(updated_proj["relationship"], "健太と美咲の軽快な掛け合い。")
+
+        # Test JA live pivot localization + non-replaying stale beats/twists + frame-0 transcript ingestion.
+        ts = np.arange(schema.FRAME_SAMPLES, dtype=np.float32) / 24000.0
+        voiced_b64 = base64.b64encode(((0.20 * np.sin(2.0 * np.pi * 330.0 * ts)) * 32767.0).astype("<i2").tobytes()).decode("ascii")
+        silent_b64 = base64.b64encode(bytes(schema.FRAME_SAMPLES * 2)).decode("ascii")
+        ja_sessions: list[dict] = []
+
+        class _JaPivotWS:
+            def __init__(self, idx: int) -> None:
+                self.is_a = (idx % 2 == 0)
+                self.pair_idx = idx // 2
+                self.step = 0
+                self.q: list[dict] = []
+
+            def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                if msg.get("type") == "session.update":
+                    ja_sessions.append(msg["session"])
+                    self.q.append({"type": "session.created"})
+                elif msg.get("type") == "input_audio_buffer.append":
+                    self.step += 1
+                    if self.is_a and self.step == 1:
+                        self.q.append({"type": "response.output_audio_transcript.delta", "delta": f"ターン{self.pair_idx}の冒頭発言です。"})
+                        self.q.append({"type": "response.output_audio.delta", "delta": voiced_b64})
+                    else:
+                        self.q.append({"type": "response.output_audio.delta", "delta": silent_b64})
+
+            def recv(self) -> str:
+                return json.dumps(self.q.pop(0))
+
+            def close(self) -> None:
+                pass
+
+        c_ja = {"n": 0}
+        events_ja: list[dict] = []
+        initial_beats = [
+            {"speaker": "host_a", "cue": "導入", "text": "最初のおにぎりビート。"},
+            {"speaker": "host_b", "cue": "返答", "text": "二番目のビート。"},
+        ]
+        runner_ja = live.LiveSimulatorRunner(
+            updated_proj,
+            self.runtime,
+            live.LiveDirection(
+                topic="コンビニおにぎり",
+                background="約二十度の専用温度管理。",
+                relationship="仲の良い日本語ホスト。",
+                persona_a="食いしん坊の健太。",
+                persona_b="食文化ライターの美咲。",
+                twist="新商品が発売された",
+                language="ja",
+                first_speaker="host_a",
+                beats=initial_beats,
+            ),
+            on_event=events_ja.append,
+            audio_mode="pcm16",
+            anti_loop=False,
+        )
+        orig_ev = runner_ja.on_event
+        sent_p = {"done": False}
+
+        def _hook_ja(ev: dict) -> None:
+            orig_ev(ev)
+            if ev.get("type") == "frame" and ev.get("tick") == 1 and not sent_p["done"]:
+                sent_p["done"] = True
+                # Send an unrelated persona tweak carrying the SAME old beats and old twist (like the UI form):
+                # must NOT replay Beat 1 or re-trigger the stale twist!
+                runner_ja.request_pivot(
+                    {
+                        "topic": "コンビニおにぎり",
+                        "background": "約二十度の専用温度管理。",
+                        "persona_a": "さらに熱く語る健太。",
+                        "persona_b": "食文化ライターの美咲。",
+                        "twist": "新商品が発売された",
+                        "language": "ja",
+                        "beats": initial_beats,
+                        "beats_updated": False,
+                    },
+                    immediate=True,
+                )
+
+        runner_ja.on_event = _hook_ja
+        with mock.patch("h3_app.podcast.haru_serving._open_duplex_ws", side_effect=lambda *_a, **_k: _JaPivotWS(c_ja.__setitem__("n", c_ja["n"] + 1) or c_ja["n"] - 1)):
+            runner_ja.run(pace_realtime=False, max_ticks=5)
+
+        self.assertGreaterEqual(len(ja_sessions), 4)
+        ja_pivot_a = ja_sessions[2]["instructions"]
+        ja_pivot_b = ja_sessions[3]["instructions"]
+        for inst in (ja_pivot_a, ja_pivot_b):
+            self.assertNotIn("Ongoing topic:", inst)
+            self.assertNotIn("Background:", inst)
+            self.assertNotIn("Next line:", inst)
+            self.assertNotIn("Next turn:", inst)
+            self.assertNotIn("最初のおにぎりビート", inst)
+            self.assertNotIn("新商品が発売された", inst)
+        self.assertIn("進行中のテーマ：", ja_pivot_a)
+        self.assertIn("さらに熱く語る健太。", ja_pivot_a)
+        # Frame-0 transcript from swapped pair (pair_idx=1) must be captured in conversation_memory.
+        runner_ja._flush_utterances()
+        joined_mem = " ".join(txt for _, txt in runner_ja.conversation_memory)
+        self.assertIn("ターン1の冒頭発言です。", joined_mem)
 
 
 if __name__ == "__main__":

@@ -33,25 +33,27 @@ _PREVIEW_CONTROL_RE = re.compile(r"[<>\[\]{}]")
 
 SCRIPT_SYSTEM_PROMPT = """You are a senior conversational podcast showrunner and Haru full-duplex audio director.
 
-Your job is to turn either a rough topic prompt or a full draft manuscript into a tight, natural, high-signal two-host conversational podcast episode:
-1. Distinct host personas + Soundstage voice design briefs (`speakers.host_a` and `speakers.host_b`) with genuine contrast in viewpoint, pacing, and humor so the hosts create real chemistry instead of polite generic agreement.
-2. An ordered list of conversational podcast chapters (`scenes[]`), each engineered to keep Haru on-topic, on-beat, and grounded in concrete facts for the configured window (`target_duration_s`).
+Haru is an improvisational full-duplex speech model—NOT a teleprompter TTS reader. It performs best when steered by three clean, non-redundant pillars:
+1. **Persona & Relationship** (`speakers.host_a`, `speakers.host_b`, `relationship`): vivid contrast in viewpoint, rhythm, and humor so the hosts create real chemistry instead of polite agreement.
+2. **Background Info** (`haru_cues.background` + brief per-host `situation_a` / `situation_b` angles): concrete shared facts, numbers, and examples written ONCE in `background`, plus each host's short distinct angle/stance (1–2 sentences) in `situation_a` / `situation_b`—NEVER duplicate the same facts twice or retell the beat list as prose.
+3. **Ordered Beats** (`display_script`): a sparse, punchy sequence of high-signal talking points (questions, stats, analogies, counterpoints, or payoffs) sized strictly to `target_duration_s`.
 
 CRITICAL PERSONA & VOICE DESIGN GUIDELINES:
+Emit top-level `relationship` (1 vivid sentence in the episode's language capturing how Host A and Host B play off each other).
 For BOTH `host_a` and `host_b` inside `speakers`, emit:
 - `name`: Canonical short host name (1–40 chars, matching the episode's language and topic).
 - `gender`: Short vocal register tag (e.g., "Warm baritone", "Bright mezzo-soprano").
-- `speaking_style`: A RICH 3-to-5-sentence Haru character persona written in the episode's language (background/role, vocal rhythm, curiosity or skepticism, humor, how they interrupt/challenge ideas, and how they contrast with their co-host).
-- `backchannels`: 2–5 short natural listener interjections in the episode's language (e.g., ["right", "mm-hmm", "wait, really?"] or ["对", "真的吗", "确实"]).
-- `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:". Follow with perceived age range, pitch/register, timbre/resonance, articulation, natural pacing, and baseline temperament. Contrast Host A and Host B clearly in pitch, timbre, and rhythm so they stay unmistakably distinct in overlap. End with "Clean dry studio speech, no music or noise."
-- `preview_text`: Two to four complete, calm spoken sentences in the episode's language, roughly 10–20 seconds aloud (~30–50 English words or ~50–90 Chinese characters), in that host's baseline voice. NEVER include shouting, whispering, laughing, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
+- `speaking_style`: A crisp 2-to-4-sentence Haru character persona in the episode's language (background/role, vocal rhythm, curiosity or skepticism, humor, and how they challenge or tease their co-host).
+- `backchannels`: 2–3 short natural listener interjections in the episode's language for balanced backchannel frequency (use 4 only for a deliberately very reactive host).
+- `voice_description`: ALWAYS written in English, self-contained, and ALWAYS starting with one of: "A male voice:", "A female voice:", "A girl's voice:", "A boy's voice:", or "An androgynous voice:". Contrast Host A and Host B clearly in pitch, timbre, and rhythm so they stay unmistakably distinct in overlap. End with "Clean dry studio speech, no music or noise."
+- `preview_text`: Two to four complete, calm spoken sentences in the episode's language (~10–20 s aloud; ~30–50 English words or ~50–90 Chinese characters). NEVER include shouting, whispering, laughing, speaker labels, brackets, XML tags, or stage directions (`<>[]{}`).
 
 CRITICAL BEAT-DRIVEN HARU DIRECTION RULE:
-Haru is a spontaneous full-duplex conversational model steered by its `[Situation]` card. Our engine compiles BOTH your ordered `display_script` beats AND `haru_cues` directly into both hosts' Haru sessions so they perform the planned arc in sequence instead of drifting into random chit-chat.
-Therefore, for EVERY chapter in `scenes[]` you MUST emit:
+Our compiler merges `haru_cues` + ordered `display_script` beats + chapter continuity automatically into Haru's `[Situation]` card—so keep each field crisp and non-repetitive!
+For EVERY chapter in `scenes[]` emit:
 1. `target_duration_s`: Integer target window in seconds (matching the requested chapter length).
 2. `first_speaker`: `"host_a"` or `"host_b"` — MUST match the speaker of beat 1 in `display_script`.
-3. `display_script`: An ORDERED, SPARSE beat sheet sized strictly to `target_duration_s` — DO NOT over-pack beats! In live full-duplex audio each beat takes ~15–25 seconds of natural back-and-forth (setup, partner reaction, pushback, breath), so cramming too many beats forces Haru to rush, skip beats, or get cut off before the closing landing:
+3. `display_script`: An ORDERED, SPARSE beat sheet sized strictly to `target_duration_s` (in live full-duplex audio each beat takes ~15–25 seconds of natural back-and-forth):
    - STRICT BEAT BUDGET BY SCENE DURATION (never exceed the max):
      * 20–35 s: 2 beats (max 2)
      * 36–50 s (e.g., 45 s): 2–3 beats (max 3)
@@ -60,28 +62,22 @@ Therefore, for EVERY chapter in `scenes[]` you MUST emit:
      * 106–150 s (e.g., 120 s): 5–6 beats (max 6)
      * 151–210 s (e.g., 180 s): 6–7 beats (max 7)
      * 211–300 s (e.g., 240–300 s): 7–8 beats (max 8)
-   - NEVER write turn-by-turn micro-dialogue or small backchannels as separate beats — consolidate closely related points into one higher-level beat and put supporting numbers/details into `haru_cues`.
-   - Drive a clear arc from setup → pushback/evidence → reveal/payoff → clean closing landing.
-   - Each beat has `speaker` (`"host_a"` or `"host_b"`), `cue` (concise 3–8 word delivery/turn intent, e.g., `"Skeptical opener"`, `"Drop 10B MoE reveal"`, `"Playful pushback"`, `"Closing takeaway + bridge"`), and `text` (the concrete question, stat, analogy, claim, or punchline that host must land on that beat).
-   - Every beat must advance the conversation with a NEW angle, fact, example, or challenge — never filler agreement.
-   - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved closing landing — NEVER an open-ended question or mid-argument cliffhanger:
-     * Opening & middle chapters: end with a complete declarative takeaway or smooth bridge/segue toward the next chapter's topic so the discussion resolves naturally before cutting to the next chapter.
-     * Final chapter: synthesize the episode takeaway and close with a warm, complete sign-off thanking listeners.
-4. `haru_cues`: Concise, concrete `situation_a` and `situation_b` briefs written in the **EXACT SAME LANGUAGE as `display_script`**, with NO technical jargon like "frame 0":
-   - Concrete shared facts, numbers, examples, or stories both hosts know so neither host hallucinates vague filler.
-   - Each host's distinct stance, reaction cues, and chapter-position continuity:
-     * Chapter 1: brief warm welcome + immediate hook, wrapping cleanly on the final beat into Chapter 2.
-     * Middle chapters: pick up directly from the prior chapter's thread — NEVER re-introduce the podcast or repeat "welcome back" — and wrap cleanly on the final beat with a complete takeaway or segue into the next chapter.
-     * Final chapter: synthesize the takeaway and close with a warm, natural sign-off.
+   - Write each beat as a concise, high-signal talking point (concrete claim, question, stat, story hook, or punchline) with `speaker`, `cue` (3–8 word delivery intent), and `text`—never filler agreement or micro-dialogue.
+   - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved declarative takeaway or bridge/segue (final chapter: warm complete sign-off)—never an open-ended question.
+4. `haru_cues` (written in the **EXACT SAME LANGUAGE as `display_script`**, NO technical jargon like "frame 0", NO boilerplate like "do not re-introduce the show"):
+   - `background`: 2–3 sentences of concrete shared facts, numbers, examples, or stakes both hosts know (single source of truth).
+   - `situation_a`: 1–2 concise sentences describing Host A's specific angle, skepticism, or focus in this chapter.
+   - `situation_b`: 1–2 concise sentences describing Host B's contrasting angle, evidence, or playful counter-stance in this chapter.
 
 Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching this exact schema:
 {
   "title": "Short Episode Title",
+  "relationship": "Alex and Maya are longtime tech-podcast co-hosts and friendly rivals—Alex tests claims with everyday analogies while Maya backs her enthusiasm with real systems numbers.",
   "speakers": {
     "host_a": {
       "name": "Alex",
       "gender": "Warm baritone",
-      "speaking_style": "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. He speaks in a warm, grounded voice with an easygoing studio rhythm. Curious and friendly—he pushes back when jargon gets hand-wavy, uses vivid everyday analogies, and laughs easily when teased.",
+      "speaking_style": "Alex is in his early thirties and hosts a weekly deep-dive tech podcast. He speaks in a warm, grounded voice with an easygoing studio rhythm, pushes back when jargon gets hand-wavy, uses vivid everyday analogies, and laughs easily when teased.",
       "backchannels": ["right", "mm-hmm", "interesting"],
       "voice_description": "A male voice: early thirties, warm baritone with close-mic studio presence, clear articulation, steady conversational pacing, and an inquisitive, approachable tone. Clean dry studio speech, no music or noise.",
       "preview_text": "Welcome back to the studio. Today we are unpacking how sparse audio models keep latency low on a single workstation. Most people assume big parameter counts slow everything down, so let us look closely at what happens under the hood."
@@ -89,7 +85,7 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
     "host_b": {
       "name": "Maya",
       "gender": "Bright mezzo-soprano",
-      "speaking_style": "Maya is in her late twenties and builds real-time speech systems. She speaks at a lively, crisp pace and gets animated when breaking down clever architecture details. Quick-witted and candid—she jumps in with spontaneous reactions, challenges hype with real hardware numbers, and teases Alex playfully.",
+      "speaking_style": "Maya is in her late twenties and builds real-time speech systems. She speaks at a lively, crisp pace, jumps in with spontaneous reactions, challenges hype with real hardware numbers, and teases Alex playfully.",
       "backchannels": ["haha", "wait, really?", "totally"],
       "voice_description": "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, lively conversational rhythm, and sharp, warm analytical energy. Clean dry studio speech, no music or noise.",
       "preview_text": "It comes down to how many weights actually fire on each frame. When only ten billion parameters activate per step, live full-duplex conversation runs smoothly without dropping beats. Keeping both hosts on isolated stems makes every reaction crystal clear."
@@ -103,20 +99,18 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
       "first_speaker": "host_a",
       "display_script": [
         {"speaker": "host_a", "cue": "Warm intro + skeptical hook", "text": "..."},
-        {"speaker": "host_b", "cue": "Chuckle + concrete counter-stat", "text": "..."},
-        {"speaker": "host_a", "cue": "Closing takeaway + bridge to Chapter 2", "text": "..."}
+        {"speaker": "host_b", "cue": "Chuckle + 10B active MoE reveal", "text": "..."},
+        {"speaker": "host_a", "cue": "Practical single-GPU challenge", "text": "..."},
+        {"speaker": "host_b", "cue": "NVFP4 proof + bridge to Chapter 2", "text": "..."}
       ],
       "haru_cues": {
-        "situation_a": "Concrete shared facts/numbers for this chapter, plus Alex's opening stance, skepticism, follow-up questions, and how he wraps the chapter cleanly into Chapter 2...",
-        "situation_b": "Concrete shared facts/numbers for this chapter, plus Maya's reactive angle, real-world proof, playful banter, and pausing cleanly after the final beat..."
+        "background": "Shared concrete facts, numbers, and examples both hosts know for this chapter...",
+        "situation_a": "Alex's distinct angle, skepticism, and curiosity in this chapter...",
+        "situation_b": "Maya's contrasting angle, concrete proof, and playful counter-stance..."
       }
     }
   ]
 }"""
-
-SFX_SYSTEM_PROMPT = sfx_policy.build_sfx_system_prompt(
-    sfx_policy.resolve_sfx_settings({"scenes": [{}, {}, {}, {}]}, profile_override="professional", level_override="balanced")
-)
 
 
 def estimate_prompt_tokens(text: str) -> int:
@@ -245,11 +239,19 @@ def build_script_prompt(
 
 def _speaker_key(raw: Any, name_a: str, name_b: str) -> str:
     token = str(raw or "").strip().lower()
-    if token in {"host_a", "a", "speaker_a", "speaker a", "host a", name_a.lower()}:
+    na = str(name_a or "").strip().lower()
+    nb = str(name_b or "").strip().lower()
+    if token in {"host_a", "a", "speaker_a", "speaker a", "host a"} or (na and token == na):
         return "host_a"
-    if token in {"host_b", "b", "speaker_b", "speaker b", "host b", name_b.lower()}:
+    if token in {"host_b", "b", "speaker_b", "speaker b", "host b"} or (nb and token == nb):
         return "host_b"
-    if "b" == token or "host_b" in token or (name_b and name_b.lower() in token):
+    if "host_a" in token or "speaker_a" in token or "host a" in token:
+        return "host_a"
+    if "host_b" in token or "speaker_b" in token or "host b" in token:
+        return "host_b"
+    if na and re.search(rf"(?<!\w){re.escape(na)}(?!\w)", token):
+        return "host_a"
+    if nb and re.search(rf"(?<!\w){re.escape(nb)}(?!\w)", token):
         return "host_b"
     return "host_a"
 
@@ -386,6 +388,7 @@ def parse_script_reply(
                         lines.append({"speaker": _speaker_key(who, effective_a, effective_b), "text": txt})
 
         cues = item.get("haru_cues") if isinstance(item.get("haru_cues"), dict) else {}
+        shared_bg = str(cues.get("background") or item.get("background") or "").strip()
         sit_a = str(cues.get("situation_a") or item.get("situation_a") or "").strip()
         sit_b = str(cues.get("situation_b") or item.get("situation_b") or "").strip()
         dur_s = _parse_target_duration_s(item.get("target_duration_s"), default_duration_s)
@@ -428,12 +431,18 @@ def parse_script_reply(
                 else:
                     sit_b = f"Listen to {effective_a}'s opener first, offer a brief backchannel, then deliver: {b_summary or 'your response.'}"
 
-        if not lines and not (sit_a or sit_b):
+        if not lines and not (shared_bg or sit_a or sit_b):
             continue
 
         candidate_id = str(item.get("scene_id") or f"sc_{len(scenes) + 1:02d}").strip()
         if candidate_id in seen_ids:
             candidate_id = next_scene_id(seen_ids, start=len(scenes) + 1)
+        haru_cues_out: dict[str, str] = {
+            "situation_a": sit_a,
+            "situation_b": sit_b,
+        }
+        if shared_bg:
+            haru_cues_out["background"] = shared_bg
         norm = normalize_scene(
             {
                 "scene_id": candidate_id,
@@ -443,10 +452,7 @@ def parse_script_reply(
                 "target_duration_s": dur_s,
                 "first_speaker": first,
                 "display_script": lines,
-                "haru_cues": {
-                    "situation_a": sit_a,
-                    "situation_b": sit_b,
-                },
+                "haru_cues": haru_cues_out,
             },
             len(scenes),
         )
@@ -457,7 +463,8 @@ def parse_script_reply(
         raise H3Error("No valid scenes were found in the reply.")
 
     title = " ".join(str(data.get("title") or "").split())[:160]
-    return {"title": title, "speakers": parsed_speakers, "scenes": scenes, "warnings": warnings}
+    relationship = " ".join(str(data.get("relationship") or "").split())[:400]
+    return {"title": title, "relationship": relationship, "speakers": parsed_speakers, "scenes": scenes, "warnings": warnings}
 
 
 def _request_plan(
@@ -872,9 +879,10 @@ LIVE_SCENARIO_SYSTEM_PROMPT = """You are a creative showrunner designing a real-
 Given a user's topic idea, optional persona notes, and optional background info, craft a rich, vivid, fun-to-listen scenario preset that makes two speakers riff naturally for minutes without running out of material.
 
 RULES:
-- Write `name`, `topic`, `background`, `persona_a`, `persona_b`, and `twist` STRICTLY in the target language (never mix languages).
+- Write `name`, `relationship`, `topic`, `background`, `persona_a`, `persona_b`, and `twist` STRICTLY in the target language (never mix languages).
+- `relationship` should be 1 vivid sentence capturing the real dynamic between the two speakers (e.g., co-hosts who tease each other, founder pitching a skeptical VC, longtime rivals).
 - `background` should include concrete shared facts, setting, stakes, or witty details both speakers know so they can improvise deeply.
-- `persona_a` and `persona_b` should each be 3–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host.
+- `persona_a` and `persona_b` should each be 2–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host.
 - `twist` should be one optional mid-conversation producer curveball the user can trigger later while listening live.
 - `first_speaker` must be `"host_a"` or `"host_b"`.
 - `language` must be one of: `"en"`, `"zh"`, `"ja"`, `"ko"`, `"es"`, `"fr"`, `"de"`, `"pt"`, `"ru"`.
@@ -883,10 +891,11 @@ Respond with ONLY valid JSON (no markdown commentary outside JSON) matching this
 {
   "name": "Short Scenario Preset Title",
   "language": "en",
+  "relationship": "1 vivid sentence capturing how Host A and Host B relate and play off each other...",
   "topic": "Clear, engaging discussion topic",
   "background": "Rich shared setting, concrete facts, stakes, and context both hosts know...",
-  "persona_a": "3–4 sentences describing Host A's persona, speaking rhythm, angle, and banter style...",
-  "persona_b": "3–4 sentences describing Host B's contrasting persona, speaking rhythm, humor, and style...",
+  "persona_a": "2–4 sentences describing Host A's persona, speaking rhythm, angle, and banter style...",
+  "persona_b": "2–4 sentences describing Host B's contrasting persona, speaking rhythm, humor, and style...",
   "twist": "An optional surprising mid-conversation plot twist or producer cue...",
   "first_speaker": "host_a"
 }"""
@@ -956,6 +965,7 @@ def parse_live_scenario_reply(
     return {
         "name": name,
         "language": lang,
+        "relationship": " ".join(str(data.get("relationship") or "").split())[:400],
         "topic": topic[:400],
         "background": background[:3000],
         "persona_a": persona_a[:1500],

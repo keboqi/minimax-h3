@@ -30,6 +30,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "scenario_id": "ai_coders",
         "name": "Tech Debate: Will AI Replace Programmers?",
         "language": "en",
+        "relationship": "Old tech-industry friends co-hosting a debate show—Host A loves bold founder bets while Host B keeps poking holes with real production scars.",
         "topic": "Will AI agents replace software engineers or turn everyone into a 10x systems architect?",
         "background": (
             "Both hosts have watched coding agents go from autocomplete to multi-file autonomous workflows over the past two years. "
@@ -52,6 +53,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "scenario_id": "first_contact",
         "name": "Late-Night Sci-Fi: Mysterious Signal from Europa",
         "language": "en",
+        "relationship": "Two longtime science-podcast co-hosts recording an urgent midnight reaction—Host A leaps to big cosmic possibilities while Host B playfully grounds them in physics.",
         "topic": "Late-night reaction to a mysterious repeating narrowband radio signal detected beneath Europa's ice shell",
         "background": (
             "Two science podcasters are recording an emergency midnight episode right after an observatory leaked a clean mathematical pulse sequence "
@@ -74,6 +76,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "scenario_id": "startup_pitch",
         "name": "Comedy: Absurd Startup Pitch Meeting",
         "language": "en",
+        "relationship": "Host A is a hyper-confident startup founder pitching a Series A round to Host B, a deadpan venture partner in a Silicon Valley boardroom.",
         "topic": "An absurdly over-engineered Silicon Valley startup pitch for 'AI-Powered Smart Toast'",
         "background": (
             "Host A is pitching a $40 million Series A round for a Wi-Fi-connected toaster that uses computer vision and cloud subscriptions "
@@ -96,6 +99,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "scenario_id": "zh_ai_creators",
         "name": "中文对谈：人工智能会取代人类创作者吗？",
         "language": "zh",
+        "relationship": "相识多年的播客搭档，平时就爱就科技与创作针锋相对——一方重人文质感、一方重工具效率，互相吐槽又默契十足。",
         "topic": "当大模型能实时聊天、作曲、做短片，人类创作者真正不可替代的东西还剩什么？",
         "background": (
             "两位中文播客主理人正在录一场观点交锋的对谈。现在一个人用一台电脑十分钟就能做出配乐、分镜和双人播客，"
@@ -118,6 +122,7 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "scenario_id": "ja_conbini_talk",
         "name": "日本語トーク：コンビニのおにぎりはなぜ進化し続ける？",
         "language": "ja",
+        "relationship": "食の話題で毎回盛り上がる仲の良いポッドキャスト共同ホスト。ツッコミ役とこだわり解説役として息の合った掛け合いをする。",
         "topic": "パリパリ海苔、約二十度の温度管理、ツナマヨ革命まで——身近なコンビニおにぎりに隠れた工夫と最強の推し具材対決",
         "background": (
             "二人の日本語ポッドキャスト進行役が、身近なコンビニおにぎりのおいしさの秘密を軽快に語り合う。"
@@ -178,6 +183,7 @@ def normalize_live_scenario(raw: dict[str, Any], *, fallback_id: str | None = No
         "scenario_id": scenario_id,
         "name": name,
         "language": lang,
+        "relationship": str(raw.get("relationship") or "").strip()[:400],
         "topic": topic,
         "background": str(raw.get("background") or "").strip()[:3000],
         "persona_a": str(raw.get("persona_a") or "").strip()[:1500],
