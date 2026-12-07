@@ -1,6 +1,6 @@
 """Managed Basalt local LLM server with auto-provisioning, sleep/wake, and multimodal chat completions.
 
-Supports Qwen4-35B-A3B NVFP4 model packs (default: Uncensored-NVFP4-Basalt) on NVIDIA Blackwell
+Supports Qwen4-35B-A3B NVFP4 model packs (default: Official-NVFP4-Basalt) on NVIDIA Blackwell
 GPUs via `jesdga95/basalt`. Integrates with H3's GPU coordinator so ComfyUI / TTS / Podcast jobs
 automatically put Basalt to sleep (`POST /sleep` on Linux, clean stop/unload fallback elsewhere)
 and the next LLM request wakes or starts Basalt on demand.
@@ -43,6 +43,7 @@ from h3_models import (
     DEFAULT_BASALT_LLM_MODEL,
     MODEL_SPECS,
     resolve_hf_token,
+    route_to_ram,
     sync_models,
 )
 from h3_requirements import (
@@ -229,6 +230,7 @@ def ensure_basalt_model(
     if basalt_model_ready(key, runtime):
         return target
     log(f"Downloading {BASALT_LLM_MODELS[key]} (first use only)…")
+    route_to_ram((key,))
     sync_models(
         root=runtime.comfy_dir / "models",
         manifest_path=runtime.models_config.with_name("h3_model_manifest.json"),

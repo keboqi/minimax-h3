@@ -60,9 +60,9 @@ def _fake_response(status_code: int = 200, payload: dict | None = None, text: st
 
 
 def test_basalt_model_catalog_and_requirements() -> None:
-    assert DEFAULT_BASALT_LLM_MODEL == "basalt_qwen4_35b_uncensored"
-    assert "basalt_qwen4_35b_uncensored" in BASALT_LLM_MODELS
+    assert DEFAULT_BASALT_LLM_MODEL == "basalt_qwen4_35b_official"
     assert "basalt_qwen4_35b_official" in BASALT_LLM_MODELS
+    assert "basalt_qwen4_35b_uncensored" in BASALT_LLM_MODELS
     assert MODEL_SPECS["basalt_qwen4_35b_uncensored"].repo_id == BASALT_UNCENSORED_REPO
     assert MODEL_SPECS["basalt_qwen4_35b_uncensored"].folder == "basalt"
     assert MODEL_SPECS["basalt_qwen4_35b_official"].repo_id == BASALT_OFFICIAL_REPO

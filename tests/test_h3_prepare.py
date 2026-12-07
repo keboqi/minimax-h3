@@ -168,11 +168,76 @@ class LauncherOptionTests(unittest.TestCase):
         self.assertIn("qwen_image", result.stdout)
         self.assertIn("haru", result.stdout)
 
+    def test_basalt_model_keys_falls_back_when_llm_config_unavailable(self):
+        with patch.dict(sys.modules, {"h3_app.llm.config": None}), \
+                patch.dict("os.environ", {"H3_BASALT_MODEL": "uncensored"}):
+            self.assertEqual(h3_prepare.basalt_model_keys(), ("basalt_qwen4_35b_uncensored",))
+        with patch.dict(sys.modules, {"h3_app.llm.config": None}), \
+                patch.dict("os.environ", {"H3_BASALT_MODEL": ""}):
+            self.assertEqual(h3_prepare.basalt_model_keys(), ("basalt_qwen4_35b_official",))
+
+    def test_hub_download_429_falls_back_to_resumable_http_with_console_progress(self):
+        import h3_models
+
+        payload = b"0123456789abcdef" * 4
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dest = root / "models" / "basalt" / "Qwen4-35B-A3B-NVFP4.basalt"
+            cache_dir = root / "cache"
+            plan = {
+                "key": "basalt_qwen4_35b_official",
+                "spec": h3_models.MODEL_SPECS["basalt_qwen4_35b_official"],
+                "dest": dest,
+                "revision": "rev123",
+                "size": len(payload),
+            }
+            calls = []
+
+            class _FakeResp:
+                def __init__(self, data: bytes, status: int):
+                    self._stream = io.BytesIO(data)
+                    self.status = status
+                    self.headers = {"Content-Length": str(len(data))}
+
+                def read(self, n=-1):
+                    return self._stream.read(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def fake_urlopen(req, timeout=60):
+                rng = req.headers.get("Range")
+                calls.append(rng)
+                if len(calls) == 1:
+                    # Simulate a mid-stream connection cut after the first half.
+                    return _FakeResp(payload[:20], 200)
+                self.assertEqual(rng, "bytes=20-")
+                return _FakeResp(payload[20:], 206)
+
+            out = io.StringIO()
+            with (
+                patch.dict(os.environ, {"H3_HF_RETRY_SLEEP_SCALE": "0"}, clear=False),
+                patch("huggingface_hub.hf_hub_download", side_effect=RuntimeError("429 Too Many Requests")),
+                patch.object(h3_models, "_resolve_direct_download_url", return_value=("https://cdn.example/file", len(payload))),
+                patch.object(h3_models, "urlopen", side_effect=fake_urlopen),
+                contextlib.redirect_stdout(out),
+            ):
+                result = h3_models._hub_download_file(plan, token=None, log_prefix="[basalt]", cache_dir=cache_dir)
+            self.assertEqual(result.read_bytes(), payload)
+            self.assertEqual(calls, [None, "bytes=20-"])
+            logged = out.getvalue()
+            self.assertIn("429", logged)
+            self.assertIn("direct HTTP", logged)
+            self.assertIn("100.0%", logged)
+
     def test_launcher_accepts_haru_and_podcast_prepare_groups(self):
         source = (ROOT / "run_h3.sh").read_text(encoding="utf-8")
         self.assertIn("haru|podcast", source)
-        self.assertIn("(drama3|drama|haru|podcast|all)", source)
-        result = self.run_launcher("--prepare", "haru,podcast", "--help")
+        self.assertIn("(drama3|drama|haru|podcast|basalt|llm|all)", source)
+        result = self.run_launcher("--prepare", "haru,podcast,basalt", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_unknown_group_or_option_stops_before_setup(self):

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MiniMax H3</title>
-<link rel="stylesheet" href="app.css?v=2">
+<link rel="stylesheet" href="app.css?v=3">
 <link rel="stylesheet" href="score_radar.css?v=1">
 </head>
 <body>
@@ -121,9 +121,17 @@
       <section class="block" aria-label="Prompt">
         <div class="row between">
           <label class="strong" for="prompt">Prompt</label>
+          <div class="syntax-chips" role="group" aria-label="Insert prompt syntax">
+            <button type="button" class="syntax-chip dialogue mono" data-snippet="&lt;d&gt;&lt;/d&gt;" title="Insert dialogue tag for synced speech and subtitles">+ &lt;d&gt;</button>
+            <button type="button" class="syntax-chip cue mono" data-snippet="[]" title="Insert vocal or emotion cue">+ [cue]</button>
+            <button type="button" class="syntax-chip effect mono" data-snippet="{}" title="Insert soundscape or SFX cue">+ {sfx}</button>
+          </div>
           <button type="button" class="btn quiet" id="empty" title="Clear prompt and all media inputs">Empty</button>
         </div>
-        <textarea id="prompt" class="field prompt" rows="8" placeholder="A quiet seaside town at sunrise. The camera drifts over the rooftops as waves break in the distance…"></textarea>
+        <div class="prompt-editor">
+          <div class="prompt-mirror" id="prompt-mirror" aria-hidden="true"></div>
+          <textarea id="prompt" class="field prompt" rows="8" placeholder="A quiet seaside town at sunrise. The camera drifts over the rooftops as waves break in the distance…"></textarea>
+        </div>
         <div class="row">
           <button type="button" class="btn" id="enhance">Generate / enhance prompt</button>
           <span class="small muted grow" id="writer-line"></span>
@@ -173,6 +181,6 @@
 <dialog id="library" class="library" aria-label="Media library"></dialog>
 <input id="file-input" type="file" hidden>
 <script src="common.js?v=3"></script>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>

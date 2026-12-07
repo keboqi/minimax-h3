@@ -260,7 +260,7 @@ class LLMGlobalSettings:
 
 
 def default_llm_settings() -> LLMGlobalSettings:
-    """Resolve global LLM defaults from environment variables (Gemini default; Basalt defaults to Uncensored-NVFP4)."""
+    """Resolve global LLM defaults from environment variables (Gemini default; Basalt defaults to Official-NVFP4)."""
     env = os.environ
     provider = normalize_provider(env.get("H3_LLM_PROVIDER"), default=PROVIDER_GEMINI)
     gemini_model = _normalize_gemini_model(env.get("H3_GEMINI_MODEL") or DEFAULT_GEMINI_PROMPT_MODEL)

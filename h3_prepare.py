@@ -115,9 +115,25 @@ def drama3_model_keys() -> tuple[str, ...]:
 
 
 def basalt_model_keys() -> tuple[str, ...]:
-    from h3_app.llm.config import load_llm_settings
+    try:
+        from h3_app.llm.config import load_llm_settings
 
-    return (load_llm_settings().basalt_model,)
+        return (load_llm_settings().basalt_model,)
+    except ImportError:
+        from h3_models import BASALT_LLM_ALIASES, BASALT_LLM_MODELS, DEFAULT_BASALT_LLM_MODEL
+
+        raw = str(os.environ.get("H3_BASALT_MODEL") or "").strip()
+        if raw in BASALT_LLM_MODELS:
+            return (raw,)
+        low = raw.lower()
+        for key, alias in BASALT_LLM_ALIASES.items():
+            if low == alias.lower():
+                return (key,)
+        if "uncensored" in low or "delamain" in low or "benthecarman" in low:
+            return ("basalt_qwen4_35b_uncensored",)
+        if "official" in low or "jesdga" in low:
+            return ("basalt_qwen4_35b_official",)
+        return (DEFAULT_BASALT_LLM_MODEL,)
 
 
 def sync_model_files(keys: tuple[str, ...], runtime) -> None:

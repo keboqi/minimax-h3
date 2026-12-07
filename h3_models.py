@@ -8,8 +8,10 @@ rules, parallel download behavior, and generated h3_models.json schema.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import re
 import errno
 import uuid
 import hashlib
@@ -21,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as UrlRequest, urlopen
 
 from h3_model_catalog import *  # noqa: F401,F403
 from h3_model_catalog import _build_config, _profile_config  # noqa: F401
@@ -269,15 +273,196 @@ def metadata_value(value: Any, name: str):
     return getattr(value, name, None)
 
 
+_HF_RATE_LIMIT_RETRIES = 4
+_HF_HTTP_DOWNLOAD_RETRIES = 8
+_HF_PROGRESS_INTERVAL_S = 5.0
+_HF_HTTP_CHUNK_BYTES = 4 * 1024 * 1024
+_RATELIMIT_WAIT_RE = re.compile(r"\bt=(\d+)", re.IGNORECASE)
+
+
+def _format_bytes(num_bytes: float) -> str:
+    value = max(0.0, float(num_bytes))
+    for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+        if value >= scale:
+            return f"{value / scale:.2f} {unit}" if unit == "GiB" else f"{value / scale:.1f} {unit}"
+    return f"{int(value)} B"
+
+
+def _format_eta(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    minutes, sec = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{sec:02d}s"
+    return f"{sec}s"
+
+
+def _iter_exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    curr: BaseException | None = exc
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        yield curr
+        curr = curr.__cause__ or curr.__context__
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    for err in _iter_exception_chain(exc):
+        resp = getattr(err, "response", None)
+        if getattr(resp, "status_code", None) == 429 or getattr(err, "code", None) == 429:
+            return True
+        text = str(err).lower()
+        if "429" in text or "too many requests" in text or "rate limit" in text or "ratelimit" in text:
+            return True
+    return False
+
+
+def _retry_after_seconds(exc: BaseException, attempt: int) -> float:
+    scale = float(os.getenv("H3_HF_RETRY_SLEEP_SCALE", "1.0") or "1.0")
+    for err in _iter_exception_chain(exc):
+        headers = getattr(getattr(err, "response", None), "headers", None) or getattr(err, "headers", None)
+        if headers:
+            retry_after = headers.get("Retry-After") or headers.get("retry-after")
+            if retry_after:
+                try:
+                    return max(0.0, min(60.0, float(retry_after)) * scale)
+                except ValueError:
+                    pass
+            ratelimit = headers.get("RateLimit") or headers.get("ratelimit")
+            if ratelimit:
+                match = _RATELIMIT_WAIT_RE.search(str(ratelimit))
+                if match:
+                    return max(0.0, min(60.0, float(match.group(1))) * scale)
+    return max(0.0, min(30.0, 4.0 * (2 ** max(0, attempt))) * scale)
+
+
+def _configure_xet_env() -> None:
+    """Keep Xet fast while capping range-GET concurrency so giant files avoid 429 storms."""
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    os.environ.setdefault("HF_XET_NUM_CONCURRENT_RANGE_GETS", "8")
+    os.environ.setdefault("HF_XET_CLIENT_AC_INITIAL_DOWNLOAD_CONCURRENCY", "8")
+    os.environ.setdefault("HF_XET_CLIENT_AC_MAX_DOWNLOAD_CONCURRENCY", "12")
+
+
+def _log_download_progress(
+    log_prefix: str,
+    label: str,
+    done: int,
+    total: int | None,
+    elapsed_s: float,
+    *,
+    phase: str = "",
+) -> None:
+    speed = done / elapsed_s if elapsed_s > 0.05 else 0.0
+    phase_tag = f" ({phase})" if phase else ""
+    if total and total > 0:
+        pct = min(100.0, (done / total) * 100.0)
+        eta = f" · ETA {_format_eta((total - done) / speed)}" if speed > 1024 and done < total else ""
+        speed_part = f" · {_format_bytes(speed)}/s" if speed > 0 else ""
+        print(
+            f"{log_prefix} {label}{phase_tag}: {_format_bytes(done)} / {_format_bytes(total)} "
+            f"({pct:.1f}%{speed_part}{eta})",
+            flush=True,
+        )
+    else:
+        speed_part = f" ({_format_bytes(speed)}/s)" if speed > 0 else ""
+        print(f"{log_prefix} {label}{phase_tag}: {_format_bytes(done)}{speed_part}", flush=True)
+
+
+def _make_console_tqdm_class(
+    log_prefix: str,
+    label: str,
+    expected_size: int | None = None,
+    *,
+    interval_s: float = _HF_PROGRESS_INTERVAL_S,
+):
+    """Return a tqdm subclass that emits line-buffered progress updates to backend console logs."""
+    try:
+        from huggingface_hub.utils.tqdm import tqdm as _BaseTqdm
+    except Exception:
+        return None
+
+    class _ConsoleProgressTqdm(_BaseTqdm):  # type: ignore[misc,valid-type]
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("disable", True)
+            super().__init__(*args, **kwargs)
+            self._h3_started = time.monotonic()
+            self._h3_last_log = 0.0
+            self._h3_last_logged_n = -1
+            desc = str(getattr(self, "desc", "") or "").lower()
+            if "reconstruct" in desc:
+                self._h3_phase = "writing"
+            elif "download" in desc:
+                self._h3_phase = "transfer"
+            else:
+                self._h3_phase = ""
+
+        def _h3_should_track(self) -> bool:
+            unit = str(getattr(self, "unit", "") or "")
+            total = getattr(self, "total", None) or expected_size or 0
+            return unit == "B" or total >= MIN_VALID_MODEL_BYTES
+
+        def _h3_emit(self, *, force: bool = False) -> None:
+            if not self._h3_should_track():
+                return
+            n = int(getattr(self, "n", 0) or 0)
+            if n <= 0 or (not force and n == self._h3_last_logged_n):
+                return
+            now = time.monotonic()
+            total = int(getattr(self, "total", 0) or 0) or (int(expected_size) if expected_size else None)
+            if not force and self._h3_last_log > 0 and (now - self._h3_last_log) < interval_s:
+                return
+            if force and n == self._h3_last_logged_n:
+                return
+            self._h3_last_log = now
+            self._h3_last_logged_n = n
+            _log_download_progress(
+                log_prefix,
+                label,
+                n,
+                total,
+                max(0.001, now - self._h3_started),
+                phase=self._h3_phase,
+            )
+
+        def update(self, n=1):
+            res = super().update(n)
+            self._h3_emit(force=False)
+            return res
+
+        def close(self):
+            try:
+                self._h3_emit(force=True)
+            finally:
+                super().close()
+
+    return _ConsoleProgressTqdm
+
+
 def _fetch_repo(repo_id: str, token: str | None, revision: str = "main"):
     from huggingface_hub import HfApi
 
-    info = HfApi(token=token).model_info(
-        repo_id,
-        revision=revision,
-        files_metadata=True,
-    )
-    return info.sha, {item.rfilename: item for item in info.siblings}
+    api = HfApi(token=token)
+    for attempt in range(_HF_RATE_LIMIT_RETRIES + 1):
+        try:
+            info = api.model_info(
+                repo_id,
+                revision=revision,
+                files_metadata=True,
+            )
+            return info.sha, {item.rfilename: item for item in info.siblings}
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt >= _HF_RATE_LIMIT_RETRIES:
+                raise
+            wait = _retry_after_seconds(exc, attempt)
+            print(
+                f"[h3-models] metadata rate-limited (429) for {repo_id}; retrying in {wait:.0f}s…",
+                flush=True,
+            )
+            if wait > 0:
+                time.sleep(wait)
 
 
 def _fetch_repositories(
@@ -850,10 +1035,199 @@ def _directory_bytes(path: Path) -> int:
     return total
 
 
-def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, root: Path) -> str:
-    """Download into RAM and point the ComfyUI path at it; the bytes never reach the disk."""
+def _resolve_direct_download_url(
+    spec: ModelSpec,
+    revision: str,
+    token: str | None,
+    log_prefix: str,
+) -> tuple[str, int | None]:
+    """Resolve the direct CDN URL for a Hub file with 429 backoff."""
+    from huggingface_hub import get_hf_file_metadata, hf_hub_url
+
+    url = hf_hub_url(repo_id=spec.repo_id, filename=spec.filename, revision=revision)
+    for attempt in range(_HF_RATE_LIMIT_RETRIES + 1):
+        try:
+            meta = get_hf_file_metadata(url, token=token)
+            return str(meta.location or url), (int(meta.size) if meta.size is not None else None)
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt >= _HF_RATE_LIMIT_RETRIES:
+                raise
+            wait = _retry_after_seconds(exc, attempt)
+            print(
+                f"{log_prefix} {spec.local_name}: metadata 429 while resolving CDN URL; retrying in {wait:.0f}s…",
+                flush=True,
+            )
+            if wait > 0:
+                time.sleep(wait)
+    return url, None
+
+
+def _download_via_resumable_http(
+    plan: dict[str, Any],
+    token: str | None,
+    log_prefix: str,
+    cache_dir: Path,
+) -> Path:
+    """Stream directly from Hugging Face's CDN with HTTP Range resume and console progress logs."""
+    spec: ModelSpec = plan["spec"]
+    label = plan["dest"].name
+    expected = plan.get("size")
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = hashlib.sha256(f"{spec.repo_id}:{plan['revision']}:{spec.filename}".encode()).hexdigest()[:24]
+    partial = cache_dir / f"{stem}.http.partial"
+    complete = cache_dir / f"{stem}.http.complete"
+
+    if complete.is_file() and (expected is None or complete.stat().st_size == expected):
+        return complete
+
+    location: str | None = None
+    started = time.monotonic()
+    last_log = 0.0
+    last_err: Exception | None = None
+
+    for attempt in range(_HF_HTTP_DOWNLOAD_RETRIES):
+        offset = partial.stat().st_size if partial.is_file() else 0
+        if expected is not None and offset == expected:
+            os.replace(partial, complete)
+            return complete
+        if expected is not None and offset > expected:
+            partial.unlink(missing_ok=True)
+            offset = 0
+
+        if not location:
+            location, remote_size = _resolve_direct_download_url(spec, plan["revision"], token, log_prefix)
+            if expected is None and remote_size is not None:
+                expected = remote_size
+
+        headers = {"User-Agent": "minimax-h3/1.0"}
+        if token and location.startswith("https://huggingface.co/"):
+            headers["Authorization"] = f"Bearer {token}"
+        if offset > 0:
+            headers["Range"] = f"bytes={offset}-"
+
+        try:
+            req = UrlRequest(location, headers=headers)
+            with urlopen(req, timeout=60) as resp:
+                status = getattr(resp, "status", 200)
+                if offset > 0 and status == 200:
+                    # Server ignored Range; restart cleanly from 0.
+                    offset = 0
+                    mode = "wb"
+                else:
+                    mode = "ab" if offset > 0 else "wb"
+                if expected is None:
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        expected = offset + int(cl)
+                with partial.open(mode) as handle:
+                    while True:
+                        chunk = resp.read(_HF_HTTP_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        offset += len(chunk)
+                        now = time.monotonic()
+                        if (now - last_log) >= _HF_PROGRESS_INTERVAL_S:
+                            last_log = now
+                            _log_download_progress(
+                                log_prefix, label, offset, expected, max(0.001, now - started), phase="direct HTTP",
+                            )
+            if expected is not None and offset < expected:
+                raise RuntimeError(f"Incomplete direct HTTP stream ({offset} / {expected} bytes)")
+            _log_download_progress(
+                log_prefix, label, offset, expected, max(0.001, time.monotonic() - started), phase="direct HTTP",
+            )
+            os.replace(partial, complete)
+            return complete
+        except HTTPError as exc:
+            last_err = exc
+            code = getattr(exc, "code", None)
+            if code in (401, 403, 404, 429):
+                location = None  # Refresh signed CDN URL before resuming.
+            if code not in (401, 403, 408, 429, 500, 502, 503, 504) or attempt + 1 >= _HF_HTTP_DOWNLOAD_RETRIES:
+                raise
+            wait = _retry_after_seconds(exc, attempt)
+            print(
+                f"{log_prefix} {label}: direct HTTP {code} at {_format_bytes(offset)}; resuming in {wait:.0f}s…",
+                flush=True,
+            )
+            if wait > 0:
+                time.sleep(wait)
+        except (URLError, TimeoutError, OSError, RuntimeError) as exc:
+            last_err = exc
+            if attempt + 1 >= _HF_HTTP_DOWNLOAD_RETRIES:
+                raise
+            location = None
+            wait = _retry_after_seconds(exc, attempt)
+            print(
+                f"{log_prefix} {label}: direct HTTP interrupted at {_format_bytes(offset)} ({exc}); resuming in {wait:.0f}s…",
+                flush=True,
+            )
+            if wait > 0:
+                time.sleep(wait)
+    raise RuntimeError(f"Direct HTTP download failed for {label}: {last_err}") from last_err
+
+
+def _hub_download_accepts_tqdm(func) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return "tqdm_class" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _hub_download_file(
+    plan: dict[str, Any],
+    token: str | None,
+    log_prefix: str,
+    *,
+    cache_dir: Path | None = None,
+) -> Path:
+    """Download a single model file with console progress logging and 429 resilient HTTP fallback."""
     from huggingface_hub import hf_hub_download
 
+    _configure_xet_env()
+    spec: ModelSpec = plan["spec"]
+    label = plan["dest"].name
+    expected = plan.get("size")
+    fallback_cache = cache_dir or plan.get("cache_dir") or (plan["dest"].parent / ".hf-http-fallback")
+
+    if os.getenv("H3_HF_DIRECT_HTTP", "").strip().lower() in {"1", "true", "yes", "on"}:
+        print(f"{log_prefix} {label}: using resumable direct HTTP download (H3_HF_DIRECT_HTTP=1)", flush=True)
+        return _download_via_resumable_http(plan, token, log_prefix, Path(fallback_cache))
+
+    kwargs: dict[str, Any] = {
+        "repo_id": spec.repo_id,
+        "filename": spec.filename,
+        "revision": plan["revision"],
+        "token": token,
+    }
+    if cache_dir is not None:
+        kwargs["cache_dir"] = str(cache_dir)
+    if _hub_download_accepts_tqdm(hf_hub_download):
+        tqdm_cls = _make_console_tqdm_class(log_prefix, label, expected)
+        if tqdm_cls is not None:
+            kwargs["tqdm_class"] = tqdm_cls
+
+    try:
+        return Path(hf_hub_download(**kwargs))
+    except Exception as exc:
+        if not _is_rate_limit_error(exc):
+            raise
+        wait = _retry_after_seconds(exc, 0)
+        print(
+            f"{log_prefix} {label}: hit Hugging Face 429 rate limit ({exc}); "
+            f"backing off {wait:.0f}s and switching to resumable direct HTTP…",
+            flush=True,
+        )
+        if wait > 0:
+            time.sleep(wait)
+        return _download_via_resumable_http(plan, token, log_prefix, Path(fallback_cache))
+
+
+def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, root: Path) -> str:
+    """Download into RAM and point the ComfyUI path at it; the bytes never reach the disk."""
     spec: ModelSpec = plan["spec"]
     logical_dest: Path = plan["dest"]
     ram_dest = root / spec.folder / spec.local_name
@@ -862,10 +1236,10 @@ def _download_to_ram(plan: dict[str, Any], token: str | None, log_prefix: str, r
     cache_dir = _model_download_cache(root, plan)
     temporary_model = ram_dest.with_name(ram_dest.name + ".partial")
     temporary_link = logical_dest.with_name(logical_dest.name + ".ram-link-partial")
-    print(f"{log_prefix} downloading {logical_dest.name} into RAM", flush=True)
+    size_tag = f" ({_format_bytes(plan['size'])})" if plan.get("size") else ""
+    print(f"{log_prefix} downloading {logical_dest.name}{size_tag} into RAM", flush=True)
     try:
-        cached = Path(hf_hub_download(repo_id=spec.repo_id, filename=spec.filename,
-                                      revision=plan["revision"], token=token, cache_dir=str(cache_dir)))
+        cached = _hub_download_file(plan, token, log_prefix, cache_dir=cache_dir)
         try:
             if cached.stat().st_size != plan["size"]:
                 raise RuntimeError(f"Downloaded size mismatch for {spec.filename}: "
@@ -937,18 +1311,16 @@ def _download_model(
         print(f"{log_prefix} {dest.name}: not enough free RAM; downloading to disk", flush=True)
     # A RAM copy an earlier download left behind; the disk file replaces its link below.
     stale_ram = dest.resolve() if dest.is_symlink() else None
-    print(f"{log_prefix} downloading {dest.name}", flush=True)
+    size_tag = f" ({_format_bytes(plan['size'])})" if plan.get("size") else ""
+    print(f"{log_prefix} downloading {dest.name}{size_tag}", flush=True)
 
     cached = _shared_hub_file(plan, token) if "cache_dir" in plan else None
     if cached is None:
-        cached = Path(
-            hf_hub_download(
-                repo_id=spec.repo_id,
-                filename=spec.filename,
-                revision=plan["revision"],
-                token=token,
-                **({"cache_dir": str(plan["cache_dir"])} if "cache_dir" in plan else {}),
-            )
+        cached = _hub_download_file(
+            plan,
+            token,
+            log_prefix,
+            cache_dir=Path(plan["cache_dir"]) if "cache_dir" in plan else None,
         )
         expected = plan["size"]
         try:
@@ -1017,14 +1389,19 @@ def sync_models(
     if unknown:
         raise KeyError("Unknown model keys: " + ", ".join(unknown))
     token = resolve_hf_token(token)
+    if not token:
+        print(
+            f"{log_prefix} WARNING: HF_TOKEN is not set; anonymous Hugging Face downloads face stricter 429 rate limits.",
+            flush=True,
+        )
     repo_ids = sorted({
         (MODEL_SPECS[key].repo_id, MODEL_SPECS[key].revision)
         if MODEL_SPECS[key].revision else MODEL_SPECS[key].repo_id
         for key in selected_keys
     }, key=str)
     # Network metadata and transfers never hold the manifest lock.
+    _configure_xet_env()
     repo_results = _fetch_repositories(repo_ids, token, metadata_workers)
-    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
     def load_manifest():
         manifest = read_json(manifest_path, {"schema_version": 1, "files": {}})

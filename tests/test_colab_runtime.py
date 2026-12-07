@@ -344,8 +344,9 @@ class ColabLogStreamingTests(unittest.TestCase):
         self.run = load_function("run_colab_launcher", dict(
             os=os, subprocess=subprocess, signal=signal, LAUNCH_APP="workshop",
             ENABLE_CLOUDFLARE_TUNNEL=True, ENABLE_GRADIO_SHARE=False, DRAMA3_CHECKPOINT="fp8",
-            HARU_CHECKPOINT="nvfp4",
+            HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="uncensored",
             PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=True, PREPARE_HARU=False,
+            PREPARE_QWEN4_35B=False,
         ))
 
     def run_child_fixture(self, script, output):
@@ -512,14 +513,16 @@ class CloudflareTests(unittest.TestCase):
             self.assertNotIn("H3_DRAMA3_SGLANG_CHECKPOINT", popen.call_args.kwargs["env"])
             self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3")
             self.assertEqual(popen.call_args.kwargs["env"]["H3_PODCAST_HARU_MODEL"], "higurashi-ai/Haru-122B-A10B-Preview-NVFP4")
+            self.assertEqual(popen.call_args.kwargs["env"]["H3_BASALT_MODEL"], "basalt_qwen4_35b_official")
             self.assertEqual(popen.call_args.kwargs["env"]["H3_APP"], "studio")
 
     def test_notebook_prepare_haru_and_4b_checkpoint_env(self):
         run = load_function("run_colab_launcher", dict(
             os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
             ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True, DRAMA3_CHECKPOINT="auto",
-            HARU_CHECKPOINT="4b",
+            HARU_CHECKPOINT="4b", QWEN4_35B_CHECKPOINT="uncensored",
             PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=True,
+            PREPARE_QWEN4_35B=False,
         ))
         proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
         proc.poll.return_value = 0
@@ -529,12 +532,29 @@ class CloudflareTests(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,haru")
         self.assertEqual(popen.call_args.kwargs["env"]["H3_PODCAST_HARU_MODEL"], "higurashi-ai/Haru-4B")
 
+    def test_notebook_prepare_qwen4_35b_and_uncensored_checkpoint_env(self):
+        run = load_function("run_colab_launcher", dict(
+            os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
+            ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True, DRAMA3_CHECKPOINT="auto",
+            HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="uncensored",
+            PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=False,
+            PREPARE_QWEN4_35B=True,
+        ))
+        proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
+        proc.poll.return_value = 0
+        proc.wait.return_value = 0
+        with patch.object(subprocess, "Popen", return_value=proc) as popen, contextlib.redirect_stdout(io.StringIO()):
+            run("fixture.sh")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_PREPARE_MODELS"], "h3,basalt")
+        self.assertEqual(popen.call_args.kwargs["env"]["H3_BASALT_MODEL"], "basalt_qwen4_35b_uncensored")
+
     def test_notebook_preserves_gradio_share_when_tailscale_client_is_set(self):
         run = load_function("run_colab_launcher", dict(
             os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
             ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=True, DRAMA3_CHECKPOINT="auto",
-            HARU_CHECKPOINT="nvfp4",
+            HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="uncensored",
             PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=False,
+            PREPARE_QWEN4_35B=False,
         ))
         proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
         proc.poll.return_value = 0
@@ -555,8 +575,9 @@ class CloudflareTests(unittest.TestCase):
         run = load_function("run_colab_launcher", dict(
             os=os, shutil=shutil, subprocess=subprocess, signal=signal, LAUNCH_APP="studio",
             ENABLE_CLOUDFLARE_TUNNEL=False, ENABLE_GRADIO_SHARE=False, DRAMA3_CHECKPOINT="auto",
-            HARU_CHECKPOINT="nvfp4",
+            HARU_CHECKPOINT="nvfp4", QWEN4_35B_CHECKPOINT="uncensored",
             PREPARE_MINIMAX_H3=True, PREPARE_DRAMA3=False, PREPARE_QWEN_IMAGE=False, PREPARE_HARU=False,
+            PREPARE_QWEN4_35B=False,
         ))
         proc = Mock(pid=12345, stdout=io.StringIO("[h3-run] MiniMax H3 is ready at http://127.0.0.1:7860\n"))
         proc.poll.return_value = 0

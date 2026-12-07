@@ -456,6 +456,72 @@
   };
 
   // Prompt ------------------------------------------------------------------
+  const escapeHtml = (text) => String(text ?? "").replace(/[&<>"]/g, (ch) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[ch]);
+  const PROMPT_TOKEN = /(<d\b[^>]*>[\s\S]*?<\/d>|<\/?d\b[^>]*>)|(^[\t ]*[^\s:：<>[\]{}|][^:：<>[\]{}|\n]{0,47}?[\t ]*[:：])|(<(?:Picture|Video)\s+\d+>)|(<Audio\s+\d+>)|(<\|[^|]*\|>|<[^>\n]*>)|(\[[^\]\n]*\])|(\{[^{}\n]*\})/gim;
+  const highlightPrompt = (text) => {
+    const source = String(text ?? "");
+    let out = "";
+    let cursor = 0;
+    for (const match of source.matchAll(PROMPT_TOKEN)) {
+      out += escapeHtml(source.slice(cursor, match.index));
+      const raw = match[0];
+      if (match[1]) {
+        const inner = escapeHtml(raw).replace(/(\[[^\]\n]*\])/g, '<span class="tok-cue">$1</span>');
+        out += `<span class="tok-dialogue">${inner}</span>`;
+      } else if (match[2]) {
+        const lead = raw.match(/^[\t ]*/)[0];
+        out += `${escapeHtml(lead)}<span class="tok-key">${escapeHtml(raw.slice(lead.length))}</span>`;
+      } else if (match[3]) {
+        out += `<span class="tok-ref">${escapeHtml(raw)}</span>`;
+      } else if (match[4]) {
+        out += `<span class="tok-effect">${escapeHtml(raw)}</span>`;
+      } else if (match[5]) {
+        out += `<span class="tok-tag">${escapeHtml(raw)}</span>`;
+      } else if (match[6]) {
+        out += `<span class="tok-cue">${escapeHtml(raw)}</span>`;
+      } else {
+        out += `<span class="tok-effect">${escapeHtml(raw)}</span>`;
+      }
+      cursor = match.index + raw.length;
+    }
+    return out + escapeHtml(source.slice(cursor)) + "\n";
+  };
+  const syncPromptMirror = (textarea = $("prompt")) => {
+    const mirror = $("prompt-mirror");
+    if (!mirror || !textarea) return;
+    mirror.innerHTML = highlightPrompt(textarea.value ?? "");
+    if (typeof textarea.scrollTop === "number") mirror.scrollTop = textarea.scrollTop;
+    if (typeof textarea.scrollLeft === "number") mirror.scrollLeft = textarea.scrollLeft;
+  };
+  const insertSyntaxSnippet = (snippet) => {
+    const area = $("prompt");
+    if (!area) return;
+    const start = area.selectionStart ?? area.value.length;
+    const end = area.selectionEnd ?? area.value.length;
+    const before = area.value.slice(0, start);
+    const selected = area.value.slice(start, end);
+    const after = area.value.slice(end);
+    const padBefore = before.length && !/\s$/.test(before) ? " " : "";
+    const padAfter = after.length && !/^\s|^[.,;!?]/.test(after) ? " " : "";
+    let body = snippet;
+    let caretOffset = snippet.length;
+    if (snippet === "<d></d>") {
+      body = `<d>${selected}</d>`;
+      caretOffset = 3 + selected.length;
+    } else if (snippet === "[]") {
+      body = `[${selected}]`;
+      caretOffset = 1 + selected.length;
+    } else if (snippet === "{}") {
+      body = `{${selected}}`;
+      caretOffset = 1 + selected.length;
+    }
+    const next = `${before}${padBefore}${body}${padAfter}${after}`;
+    area.focus();
+    area.value = next;
+    const pos = before.length + padBefore.length + caretOffset;
+    if (typeof area.setSelectionRange === "function") area.setSelectionRange(pos, pos);
+    promptEdited();
+  };
   let promptTimer;
   let promptDirty = false;
   let pendingSave = Promise.resolve();
@@ -477,6 +543,7 @@
   };
   const promptEdited = () => {
     app.s.prompt = $("prompt").value;
+    syncPromptMirror();
     promptDirty = true;
     clearTimeout(promptTimer);
     promptTimer = setTimeout(guard(savePrompt), 500);
@@ -486,6 +553,7 @@
   const renderPrompt = () => {
     const prompt = $("prompt");
     if (document.activeElement !== prompt && prompt.value !== app.s.prompt) prompt.value = app.s.prompt;
+    syncPromptMirror(prompt);
     prompt.dataset.defaultPlaceholder ??= prompt.placeholder;
     prompt.placeholder = app.s.storyboard_edit
       ? "Describe what to change in <Video 1> and what to keep."
@@ -499,7 +567,7 @@
     $("enhance").textContent = run?.active ? "Writing…" : "Generate / enhance prompt";
     $("enhance-status").textContent = app.enhanceNote || run?.error || (run ? run.status : "Drafts a prompt from your idea and media, or enhances the one above. You review the suggestion before it replaces your prompt.");
     $("suggestion-box").hidden = !app.suggestion;
-    $("suggestion").textContent = app.suggestion?.text || "";
+    $("suggestion").innerHTML = app.suggestion?.text ? highlightPrompt(app.suggestion.text) : "";
     $("undo").hidden = app.previous === null;
   };
 
@@ -609,6 +677,7 @@
     app.suggestion = null;
     app.enhanceNote = "Finetuned prompt from Gemini review applied.";
     $("prompt").value = text;
+    syncPromptMirror();
     app.s.prompt = text;
     await savePrompt();
     toast("Finetuned prompt applied. Generate again or Undo.");
@@ -779,9 +848,19 @@
       app.enhanceContext = null;
       app.enhanceNote = "";
       $("prompt").value = "";
+      syncPromptMirror();
       $("file-input").value = "";
       take(answer);
     }));
+    $("prompt").addEventListener("scroll", (event) => {
+      const mirror = $("prompt-mirror");
+      if (!mirror) return;
+      mirror.scrollTop = event.target.scrollTop;
+      mirror.scrollLeft = event.target.scrollLeft;
+    });
+    document.querySelectorAll(".syntax-chip[data-snippet]").forEach((btn) => {
+      btn.addEventListener("click", () => insertSyntaxSnippet(btn.dataset.snippet || ""));
+    });
     $("prompt").addEventListener("blur", guard(savePrompt));
     $("duration").addEventListener("input", () => { updateDurationDisplay($("duration").value); });
     $("duration").addEventListener("change", () => change("duration", {duration: Number($("duration").value)}));
@@ -841,12 +920,14 @@
       app.previous = proposal.original;
       app.enhanceNote = "Suggested prompt accepted.";
       $("prompt").value = proposal.text;
+      syncPromptMirror();
       app.s.prompt = proposal.text;
       return savePrompt();
     }));
     $("keep").addEventListener("click", () => { app.suggestion = null; app.enhanceNote = "Original prompt kept."; render(); });
     $("undo").addEventListener("click", guard(async () => {
       $("prompt").value = app.previous;
+      syncPromptMirror();
       app.s.prompt = app.previous;
       app.previous = null;
       app.enhanceNote = "";

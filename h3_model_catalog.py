@@ -1534,14 +1534,14 @@ BREEZE_TTS2_COMFY_MODEL_KEYS = (
     *BREEZE_TTS2_COMFY_MODELS,
 )
 BASALT_LLM_MODELS = {
-    "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
     "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4 · jesdga (~32.0 GB)",
+    "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
 }
 BASALT_LLM_ALIASES = {
-    "basalt_qwen4_35b_uncensored": "qwen4-35b-a3b-uncensored",
     "basalt_qwen4_35b_official": "qwen4-35b-a3b",
+    "basalt_qwen4_35b_uncensored": "qwen4-35b-a3b-uncensored",
 }
-DEFAULT_BASALT_LLM_MODEL = "basalt_qwen4_35b_uncensored"
+DEFAULT_BASALT_LLM_MODEL = "basalt_qwen4_35b_official"
 BASALT_LLM_MODEL_KEYS = tuple(BASALT_LLM_MODELS)
 SOUNDSTAGE_DEPTH_MODEL_KEYS = {
     "depthpro2-s": "soundstage_depthpro2_s",
