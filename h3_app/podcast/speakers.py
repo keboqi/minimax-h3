@@ -65,11 +65,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Pacing & focus: Cover all beats naturally within ~{dur}s using the concrete facts above, react directly to {partner}, keep turns crisp (1–3 sentences) without repeating earlier points, and land cleanly on the final beat.",
         "closing_bridge": "Chapter wrap-up: Keep lively two-host back-and-forth through every beat, then finish with a clear declarative takeaway or smooth segue toward \"{next}\" (do NOT end on an open question).",
         "closing_final": "Episode wrap-up: Keep lively two-host back-and-forth through every beat, then close with a warm, complete sign-off thanking listeners.",
-        "wrap_up_recent_prefix": "You are ALREADY at the end of this chapter—do NOT restart or repeat what was just said. Just moments ago you were saying: ",
-        "wrap_up_lead_bridge": "Speak first right now in 1–2 crisp sentences to wrap up this chapter's takeaway and bridge naturally toward \"{next}\"—do NOT ask an open question—then pause quietly so the chapter ends cleanly.",
-        "wrap_up_follow_bridge": "Let {partner} deliver the quick 1–2 sentence closing takeaway and bridge toward \"{next}\", respond with at most one brief agreeing wrap-up line (never a new question or tangent), then fall silent.",
-        "wrap_up_lead_final": "Speak first right now in 1–2 crisp sentences to wrap up the episode and deliver a warm sign-off thanking listeners—do NOT open a new topic—then pause quietly to end the show.",
-        "wrap_up_follow_final": "Let {partner} lead the quick closing wrap-up, chime in with one warm brief goodbye to listeners (never a new topic or question), then fall silent to end the show.",
         "director_prefix": "Director override: ",
     },
     "zh": {
@@ -101,11 +96,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "节奏与聚焦：在约 {dur} 秒内用上述具体事实依次完成这些节拍，每次发言简短自然（1–3 句）绝不原地重复，紧扣{partner}的话实时互动，并平稳落在最后一个节拍上。",
         "closing_bridge": "本章收尾：两位主播围绕全部节拍充分展开自然一来一回的互动讨论，最后用一句完整有力的总结或自然过渡引出下一章「{next}」（不要以开放式提问结尾）。",
         "closing_final": "本期收尾：两位主播围绕全部节拍充分展开自然互动，最后用完整温暖的告别语感谢听众收听。",
-        "wrap_up_recent_prefix": "你们已经聊到本章最后阶段，绝对不要重新开场或重复刚才的话。刚才刚聊到：",
-        "wrap_up_lead_bridge": "现在立刻由你开口，用简短自然的 1–2 句话收束本章要点并顺势引出下一章「{next}」——不要抛新问题——说完自然停顿结束本章。",
-        "wrap_up_follow_bridge": "先让{partner}用 1–2 句话收束本章并引出下一章「{next}」，你只需简短附和收尾一句（不要再开新话题或追问），随后自然停顿留白。",
-        "wrap_up_lead_final": "现在立刻由你开口，用简短温暖的 1–2 句话总结本期要点并向听众道别——不要展开新话题——说完自然停顿结束本期节目。",
-        "wrap_up_follow_final": "先让{partner}收尾道别，你只需简短温暖地补一句再见与感谢（不要再开新话题），随后自然停顿留白结束节目。",
         "director_prefix": "导演重点要求：",
     },
     "ja": {
@@ -137,11 +127,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "ペース配分：約{dur}秒で具体的な事実を交えつつ全ビートを自然に進め、{partner}の発言に反応して最後にきれいに着地してください。",
         "closing_bridge": "チャプターの締め：すべてのビートをテンポよく掛け合いで深掘りした後、明確なまとめや次のチャプター「{next}」への自然な橋渡しで終えてください（開いた質問で終わらないこと）。",
         "closing_final": "番組の締め：すべてのビートを自然に対話した後、リスナーへの感謝と温かな締めの挨拶で終えてください。",
-        "wrap_up_recent_prefix": "すでにこのチャプターの終盤です。最初からやり直したり直前の内容を繰り返したりせず、直前の流れを受けて締めてください：",
-        "wrap_up_lead_bridge": "今すぐ1〜2文で手短にこのチャプターのまとめを述べ、次の「{next}」へ自然につないで静かに終えてください。",
-        "wrap_up_follow_bridge": "まず{partner}が手短に締めるのを聞き、短い相づち一言だけで受けて新しい質問はせず静かに終えてください。",
-        "wrap_up_lead_final": "今すぐ1〜2文で手短に番組をまとめ、リスナーへ温かく締めの挨拶をして静かに終えてください。",
-        "wrap_up_follow_final": "まず{partner}の締めの挨拶を聞き、温かいお別れの一言だけを返して静かに終えてください。",
         "director_prefix": "ディレクター指示：",
     },
     "ko": {
@@ -173,11 +158,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "호흡과 집중: 약 {dur}초 안에 위 사실들을 활용해 모든 비트를 자연스럽게 소화하고 마지막 비트에서 깔끔하게 마무리하세요.",
         "closing_bridge": "챕터 마무리: 모든 비트를 자연스러운 티키타카로 충분히 나눈 뒤, 분명한 결론이나 다음 챕터「{next}」로 이어지는 매끄러운 연결로 마무리하세요(열린 질문으로 끝내지 마세요).",
         "closing_final": "방송 마무리: 모든 비트를 충분히 나눈 뒤 청취자에게 감사하는 따뜻한 끝인사로 마무리하세요.",
-        "wrap_up_recent_prefix": "이미 이 챕터의 마무리 단계입니다. 처음부터 다시 시작하거나 방금 말을 반복하지 마세요. 방금 나눈 내용: ",
-        "wrap_up_lead_bridge": "지금 바로 1–2문장으로 이 챕터의 핵심을 정리하고 다음 챕터「{next}」로 자연스럽게 넘긴 뒤 조용히 멈추세요.",
-        "wrap_up_follow_bridge": "{partner}가 짧게 마무리하도록 듣고 간단한 공감 한마디만 덧붙인 뒤 새 질문 없이 조용히 멈추세요.",
-        "wrap_up_lead_final": "지금 바로 1–2문장으로 방송을 정리하고 청취자에게 따뜻하게 끝인사한 뒤 조용히 멈추세요.",
-        "wrap_up_follow_final": "{partner}의 끝인사를 듣고 따뜻한 작별 한마디만 덧붙인 뒤 조용히 멈추세요.",
         "director_prefix": "디렉터 지시: ",
     },
     "es": {
@@ -209,11 +189,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Ritmo y enfoque: Cubre todos los puntos con naturalidad en unos {dur}s usando los datos concretos de arriba, mantén turnos ágiles (1–3 frases) sin repetirte y aterriza limpiamente en el último punto.",
         "closing_bridge": "Cierre del capítulo: Mantengan un intercambio ágil a lo largo de todos los puntos y cierren con una conclusión clara o un puente hacia \"{next}\" (sin terminar en pregunta abierta).",
         "closing_final": "Cierre del episodio: Mantengan un diálogo dinámico hasta el último punto y despidan el programa con calidez agradeciendo a los oyentes.",
-        "wrap_up_recent_prefix": "Ya están al final de este capítulo; NO reinicien ni repitan lo dicho. Hace un instante decían: ",
-        "wrap_up_lead_bridge": "Habla primero ahora en 1–2 frases breves para cerrar la idea principal y dar paso a \"{next}\", sin preguntas abiertas, y luego guarda silencio.",
-        "wrap_up_follow_bridge": "Deja que {partner} haga el breve cierre hacia \"{next}\", responde con una frase corta de acuerdo (sin nuevas preguntas) y luego guarda silencio.",
-        "wrap_up_lead_final": "Habla primero ahora en 1–2 frases breves para cerrar el episodio y despedirte con calidez de los oyentes, luego guarda silencio.",
-        "wrap_up_follow_final": "Deja que {partner} inicie la despedida, suma un breve adiós cálido a los oyentes y luego guarda silencio.",
         "director_prefix": "Indicación del director: ",
     },
     "fr": {
@@ -245,11 +220,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Rythme et précision : Couvrez naturellement tous les points en ~{dur}s avec les faits concrets ci-dessus, gardez des tours vifs (1–3 phrases) sans répétition et concluez nettement sur le dernier point.",
         "closing_bridge": "Conclusion du chapitre : Gardez un échange vivant sur tous les points puis concluez nettement par une synthèse ou une transition fluide vers « {next} » (sans finir sur une question ouverte).",
         "closing_final": "Conclusion de l'épisode : Gardez un dialogue vivant jusqu'au dernier point puis remerciez chaleureusement les auditeurs et dites au revoir.",
-        "wrap_up_recent_prefix": "Vous êtes déjà à la fin de ce chapitre ; ne recommencez PAS et ne répétez pas ce qui vient d'être dit. À l'instant vous disiez : ",
-        "wrap_up_lead_bridge": "Prenez la parole en 1–2 phrases nettes pour conclure ce chapitre et introduire « {next} », sans question ouverte, puis faites silence.",
-        "wrap_up_follow_bridge": "Laissez {partner} conclure brièvement vers « {next} », acquiescez en une très courte phrase (sans nouvelle question), puis faites silence.",
-        "wrap_up_lead_final": "Prenez la parole en 1–2 phrases nettes pour conclure l'épisode et remercier chaleureusement les auditeurs, puis faites silence.",
-        "wrap_up_follow_final": "Laissez {partner} lancer l'au revoir, ajoutez un bref au revoir chaleureux aux auditeurs, puis faites silence.",
         "director_prefix": "Note de réalisation : ",
     },
     "de": {
@@ -281,11 +251,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Tempo & Fokus: Behandle alle Punkte natürlich in etwa {dur}s mit den konkreten Fakten oben, halte deine Beiträge knackig (1–3 Sätze) ohne Wiederholungen und lande sauber auf dem letzten Punkt.",
         "closing_bridge": "Kapitelabschluss: Führt einen lebendigen Dialog durch alle Punkte und rundet am Ende mit einem klaren Fazit oder einer Überleitung zu „{next}“ ab (keine offene Frage am Schluss).",
         "closing_final": "Episodenabschluss: Führt einen lebendigen Dialog bis zum letzten Punkt und verabschiedet euch herzlich von den Zuhörern.",
-        "wrap_up_recent_prefix": "Ihr seid bereits am Ende dieses Kapitels—fangt NICHT neu an und wiederholt nichts. Gerade eben sagtet ihr: ",
-        "wrap_up_lead_bridge": "Sprich jetzt zuerst in 1–2 knackigen Sätzen, um das Kapitel sauber abzurunden und zu „{next}“ überzuleiten, ohne offene Frage, und werde dann still.",
-        "wrap_up_follow_bridge": "Lass {partner} kurz abrunden und zu „{next}“ überleiten, ergänze höchstens eine knappe Zustimmung ohne neue Frage und werde dann still.",
-        "wrap_up_lead_final": "Sprich jetzt zuerst in 1–2 knackigen Sätzen für ein kurzes Fazit und eine herzliche Verabschiedung, und werde dann still.",
-        "wrap_up_follow_final": "Lass {partner} die Verabschiedung einleiten, ergänze ein kurzes herzliches Tschüss und werde dann still.",
         "director_prefix": "Regieanweisung: ",
     },
     "pt": {
@@ -317,11 +282,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Ritmo e foco: Cubra todos os tópicos naturalmente em cerca de {dur}s com os fatos concretos acima, faça falas ágeis (1–3 frases) sem repetições e finalize com precisão no último tópico.",
         "closing_bridge": "Fechamento do capítulo: Mantenham um diálogo vivo por todos os tópicos e encerrem com uma conclusão clara ou ponte para \"{next}\" (sem terminar com pergunta aberta).",
         "closing_final": "Encerramento do episódio: Mantenham uma conversa envolvente até o último tópico e despeçam-se com carinho dos ouvintes.",
-        "wrap_up_recent_prefix": "Vocês já estão no final deste capítulo; NÃO recomece nem repita o que acabou de ser dito. Agora há pouco diziam: ",
-        "wrap_up_lead_bridge": "Fale primeiro agora em 1–2 frases curtas para fechar o capítulo e fazer a ponte para \"{next}\", sem pergunta aberta, e depois silencie.",
-        "wrap_up_follow_bridge": "Deixe {partner} fechar rapidamente para \"{next}\", responda com uma breve concordância (sem novas perguntas) e depois silencie.",
-        "wrap_up_lead_final": "Fale primeiro agora em 1–2 frases curtas para encerrar o episódio e se despedir com carinho dos ouvintes, e depois silencie.",
-        "wrap_up_follow_final": "Deixe {partner} iniciar a despedida, acrescente um breve tchau caloroso aos ouvintes e depois silencie.",
         "director_prefix": "Orientação de direção: ",
     },
     "ru": {
@@ -353,11 +313,6 @@ HARU_CARD_TEMPLATES: dict[str, dict[str, Any]] = {
         "pacing_rule": "Темп и фокус: Естественно пройдите все шаги примерно за {dur}с, опираясь на факты выше, держите реплики короткими (1–3 фразы) без повторов и чётко завершите на последнем шаге.",
         "closing_bridge": "Завершение главы: Ведите живой диалог по всем шагам и в конце подведите чёткий итог или сделайте плавный переход к следующей главе «{next}» (без открытого вопроса в финале).",
         "closing_final": "Финал выпуска: Ведите живой диалог до последнего шага и тепло попрощайтесь со слушателями.",
-        "wrap_up_recent_prefix": "Вы уже в самом конце этой главы — НЕ начинайте заново и не повторяйте сказанное. Только что звучало: ",
-        "wrap_up_lead_bridge": "Скажите сейчас 1–2 короткие фразы, чтобы подвести итог главы и плавно перейти к «{next}», без новых вопросов, затем замолчите.",
-        "wrap_up_follow_bridge": "Дайте {partner} коротко подвести итог к «{next}», добавьте максимум одну короткую реплику согласия (без новых вопросов) и замолчите.",
-        "wrap_up_lead_final": "Скажите сейчас 1–2 короткие фразы, чтобы подвести итог выпуска и тепло попрощаться со слушателями, затем замолчите.",
-        "wrap_up_follow_final": "Дайте {partner} начать прощание, добавьте короткое тёплое «до встречи» и замолчите.",
         "director_prefix": "Указание режиссёра: ",
     },
 }
@@ -1268,81 +1223,6 @@ def compile_scene_cards(
         is_first_speaker=(first_speaker == "host_b"),
         self_role="host_b",
         **common_kwargs,
-    )
-    return card_a, card_b, script_lang
-
-
-def compile_wrap_up_cards(
-    project: dict[str, Any],
-    scene_index: int,
-    *,
-    recent_transcript: dict[str, str],
-    closing_speaker: str = "host_a",
-    language_override: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], str]:
-    """Compile concise closing-turn Haru cards used to cleanly wrap a chapter that hit its cap mid-discussion."""
-    scenes = project.get("scenes") or []
-    if scene_index < 0 or scene_index >= len(scenes):
-        raise H3Error("Scene index out of range.")
-    scene = scenes[scene_index]
-    host_a_cfg = project["speakers"]["host_a"]
-    host_b_cfg = project["speakers"]["host_b"]
-    name_a = host_a_cfg.get("name") or "Alex"
-    name_b = host_b_cfg.get("name") or "Maya"
-
-    scene_for_lang = {**scene, "language": language_override} if language_override is not None else scene
-    script_lang = resolve_scene_language(project, scene_for_lang)
-    tmpl = HARU_CARD_TEMPLATES.get(script_lang, HARU_CARD_TEMPLATES["en"])
-
-    is_final = scene_index >= len(scenes) - 1
-    next_scene = scenes[scene_index + 1] if not is_final else None
-    next_title = str(next_scene.get("title") or next_scene.get("scene_id") or f"Chapter {scene_index + 2}") if next_scene else ""
-
-    ta = str(recent_transcript.get("host_a") or "").strip()
-    tb = str(recent_transcript.get("host_b") or "").strip()
-    recent_bits: list[str] = []
-    if ta:
-        recent_bits.append(f"{name_a}: {_tail_clause(ta, 140)}")
-    if tb:
-        recent_bits.append(f"{name_b}: {_tail_clause(tb, 140)}")
-    recent_summary = " / ".join(recent_bits)
-
-    beats = [b for b in (scene.get("display_script") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
-    final_beat_txt = str(beats[-1].get("text") or "").strip() if beats else ""
-
-    lead_role = "host_b" if closing_speaker == "host_b" else "host_a"
-
-    def _build_sit(is_lead: bool, partner: str) -> str:
-        parts: list[str] = []
-        if recent_summary:
-            parts.append(_tmpl_str(tmpl, "wrap_up_recent_prefix") + recent_summary)
-        if final_beat_txt:
-            parts.append(_tmpl_str(tmpl, "key_points_prefix") + final_beat_txt)
-        if is_final:
-            tpl = _tmpl_str(tmpl, "wrap_up_lead_final" if is_lead else "wrap_up_follow_final")
-            parts.append(tpl.format(partner=partner))
-        else:
-            tpl = _tmpl_str(tmpl, "wrap_up_lead_bridge" if is_lead else "wrap_up_follow_bridge")
-            parts.append(tpl.format(partner=partner, next=next_title))
-        return "\n".join(parts).strip()
-
-    card_a = compile_render_card(
-        host_a_cfg,
-        partner_name=name_b,
-        situation=_build_sit(lead_role == "host_a", name_b),
-        is_first_speaker=(lead_role == "host_a"),
-        language=script_lang,
-        self_role="host_a",
-        include_turn_opener=False,
-    )
-    card_b = compile_render_card(
-        host_b_cfg,
-        partner_name=name_a,
-        situation=_build_sit(lead_role == "host_b", name_a),
-        is_first_speaker=(lead_role == "host_b"),
-        language=script_lang,
-        self_role="host_b",
-        include_turn_opener=False,
     )
     return card_a, card_b, script_lang
 

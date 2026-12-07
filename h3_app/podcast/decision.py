@@ -540,7 +540,6 @@ def local_chapter_qc(
     expected_lang: str = "",
     hit_hard_cap: bool = False,
     dead_air_stall: bool = False,
-    ending_state: str = "",
 ) -> dict[str, Any]:
     """Zero-GPU acoustic & transcript sanity check for a rendered dual-stem chapter."""
     a = np.asarray(stem_a, dtype=np.float32).reshape(-1)
@@ -655,14 +654,6 @@ def local_chapter_qc(
         hard_fail = True
         flags.append("Hit hard duration cap (mid-sentence cutoff)")
         defect_keys.append("rough_ending")
-    elif ending_state == "question":
-        hard_fail = True
-        flags.append("Ended abruptly on an unanswered question")
-        defect_keys.append("rough_ending")
-    elif ending_state == "trailing_clause":
-        hard_fail = True
-        flags.append("Ended abruptly mid-sentence")
-        defect_keys.append("rough_ending")
 
     return {
         "hard_fail": hard_fail,
@@ -677,7 +668,6 @@ def local_chapter_qc(
             "dead_air_ratio": round(dead_air_ratio, 3),
             "dead_air_stall": bool(dead_air_stall),
             "hit_hard_cap": bool(hit_hard_cap),
-            "ending_state": str(ending_state or ""),
         },
     }
 
@@ -716,7 +706,6 @@ def evaluate_chapter_take(
     transcript: Mapping[str, str] | None = None,
     hit_hard_cap: bool = False,
     dead_air_stall: bool = False,
-    ending_state: str = "",
     preset_a_path: Path | None = None,
     preset_b_path: Path | None = None,
     api_key: str = "",
@@ -751,7 +740,6 @@ def evaluate_chapter_take(
         expected_lang=lang,
         hit_hard_cap=hit_hard_cap,
         dead_air_stall=dead_air_stall,
-        ending_state=ending_state,
     )
 
     key = _require_key(api_key, action="Chapter Decision review") if require_key else decisions.key_or_none(api_key)
@@ -997,7 +985,12 @@ def build_retry_plan(
     base_tweak: str = "",
     lang: str = "en",
 ) -> tuple[str, float]:
-    """Derive a targeted `(retry_tweak, retry_guidance_scale)` from a failed chapter QC verdict."""
+    """Derive `(retry_tweak, retry_guidance_scale)` from a failed chapter QC verdict.
+
+    Preserves only the user's existing `base_tweak` without auto-injecting retake
+    instructions into Haru's card on automatic QC retries.
+    """
+    _ = lang
     defect_keys = list(verdict.get("defect_keys") or [])
     scores = verdict.get("scores") if isinstance(verdict.get("scores"), Mapping) else {}
     guidance = float(base_guidance)
@@ -1010,13 +1003,8 @@ def build_retry_plan(
         guidance += 0.05
     guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)
 
-    hint = str(verdict.get("retake_hint") or _compose_retake_hint(lang, defect_keys)).strip()
-    existing = str(base_tweak or "").strip()
-    if existing and hint and hint not in existing:
-        merged_tweak = f"{existing} {hint}"[:500]
-    else:
-        merged_tweak = (hint or existing)[:500]
-    return merged_tweak, guidance
+    existing = str(base_tweak or "").strip()[:500]
+    return existing, guidance
 
 
 # ---------------------------------------------------------------------------

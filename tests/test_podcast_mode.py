@@ -1889,14 +1889,9 @@ class PodcastFastApiTests(unittest.TestCase):
             ]
             for chunk in spoken_chunks:
                 self.assertNotRegex(chunk, r"[A-Za-z]", f"Unexpected Latin text in ZH example {sc['scene_id']}: {chunk}")
-            next_title = zh["scenes"][idx + 1]["title"] if idx + 1 < len(zh["scenes"]) else ""
             self.assertTrue(
-                haru_serving._has_closing_cue(
-                    sc["display_script"][-1]["text"],
-                    is_final_chapter=(idx == len(zh["scenes"]) - 1),
-                    next_chapter_title=next_title,
-                ),
-                f"Final beat in {sc['scene_id']} should carry a recognizable Chinese closing/bridge cue",
+                sc["display_script"][-1]["text"].endswith(("。", "！")),
+                f"Final beat in {sc['scene_id']} should end with a complete Chinese statement",
             )
         for role in ("host_a", "host_b"):
             spk = zh["speakers"][role]
@@ -1939,14 +1934,9 @@ class PodcastFastApiTests(unittest.TestCase):
             ]
             for chunk in spoken_chunks:
                 self.assertNotRegex(chunk, r"[A-Za-z]", f"Unexpected Latin text in JA example {sc['scene_id']}: {chunk}")
-            next_title = ja["scenes"][idx + 1]["title"] if idx + 1 < len(ja["scenes"]) else ""
             self.assertTrue(
-                haru_serving._has_closing_cue(
-                    sc["display_script"][-1]["text"],
-                    is_final_chapter=(idx == len(ja["scenes"]) - 1),
-                    next_chapter_title=next_title,
-                ),
-                f"Final beat in {sc['scene_id']} should carry a recognizable Japanese closing/bridge cue",
+                sc["display_script"][-1]["text"].endswith(("。", "！")),
+                f"Final beat in {sc['scene_id']} should end with a complete Japanese statement",
             )
         for role in ("host_a", "host_b"):
             spk = ja["speakers"][role]
@@ -2511,10 +2501,12 @@ class PodcastDecisionTests(unittest.TestCase):
 
         calls = {"n": 0}
         seen_guidance: list[float] = []
+        seen_cards_a: list[str] = []
 
-        def fake_stream(_cfg, *, guidance_scale, transcript_out=None, meta_out=None, **_kw):
+        def fake_stream(_cfg, *, card_a, guidance_scale, transcript_out=None, meta_out=None, **_kw):
             calls["n"] += 1
             seen_guidance.append(guidance_scale)
+            seen_cards_a.append(str(card_a.get("instructions") or ""))
             if calls["n"] == 1:
                 if transcript_out is not None:
                     transcript_out["host_a"] = "Yeah totally agree. Yeah totally agree."
@@ -2573,6 +2565,24 @@ class PodcastDecisionTests(unittest.TestCase):
         self.assertFalse(res["needs_retake"])
         self.assertGreaterEqual(res["decision"]["score"], 85)
         self.assertGreater(seen_guidance[1], seen_guidance[0])  # Raised guidance for low beat coverage
+        # Auto-retry must NOT auto-inject retake instructions into Haru's card.
+        self.assertEqual(seen_cards_a[1], seen_cards_a[0])
+        self.assertNotIn("Director override:", seen_cards_a[1])
+        retry_tweak_empty, retry_cfg = podcast_decision.build_retry_plan(
+            {"defect_keys": ["language_drift", "repetition_loop"], "retake_hint": "Speak strictly in natural English."},
+            base_guidance=1.7,
+            base_tweak="",
+            lang="ja",
+        )
+        self.assertEqual(retry_tweak_empty, "")
+        self.assertEqual(retry_cfg, 1.65)
+        retry_tweak_user, _ = podcast_decision.build_retry_plan(
+            {"defect_keys": ["dead_air"], "retake_hint": "Keep brisk pacing."},
+            base_guidance=1.7,
+            base_tweak="Keep it playful.",
+            lang="ja",
+        )
+        self.assertEqual(retry_tweak_user, "Keep it playful.")
         # Saved audio should be take 2 (higher peak amplitude 0.35 vs 0.20).
         saved_a = speakers.load_mono_24k(pdir / proj["scenes"][0]["stems"]["host_a_wav"])
         self.assertGreater(float(np.max(np.abs(saved_a))), 0.28)
@@ -3524,36 +3534,14 @@ class PodcastRoadmapTests(unittest.TestCase):
                 self.assertGreaterEqual(len(beats), 4)
                 for beat in beats:
                     self.assertTrue(beat.get("cue"), f"Missing cue in {sc['scene_id']}: {beat}")
-                self.assertEqual(
-                    haru_serving.classify_utterance_ending(beats[-1]["text"]),
-                    "complete",
+                self.assertTrue(
+                    beats[-1]["text"].endswith((".", "!", "。", "！")),
                     f"Final beat in {sc['scene_id']} should be a resolved closing statement",
                 )
 
-        wrap_a, wrap_b, wrap_lang = speakers.compile_wrap_up_cards(
-            en_proj,
-            0,
-            recent_transcript={"host_a": "So NVFP4 fits in 80 gigs.", "host_b": "Yes, on one card."},
-            closing_speaker="host_b",
-        )
-        self.assertEqual(wrap_lang, "en")
-        self.assertFalse(wrap_a["is_first_speaker"])
-        self.assertTrue(wrap_b["is_first_speaker"])
-        self.assertIn("7.5 Hz Cross-Wired Dual Tracks", wrap_b["instructions"])
-        self.assertIn("ALREADY at the end", wrap_b["instructions"])
-
-        # 2) Utterance ending classifier distinguishes complete, question, trailing clause, and unpunctuated turns.
-        self.assertEqual(haru_serving.classify_utterance_ending("That solves the bottleneck cleanly."), "complete")
-        self.assertEqual(haru_serving.classify_utterance_ending("太棒了！"), "complete")
-        self.assertEqual(haru_serving.classify_utterance_ending("Wait, why does that matter?"), "question")
-        self.assertEqual(haru_serving.classify_utterance_ending("那你觉得这样划算吗"), "question")
-        self.assertEqual(haru_serving.classify_utterance_ending("And the funny thing is,"), "trailing_clause")
-        self.assertEqual(haru_serving.classify_utterance_ending("说到这个其实—"), "trailing_clause")
-        self.assertEqual(haru_serving.classify_utterance_ending("still mid thought"), "unpunctuated")
-
-        # 3) Never cut off on an unanswered question (`?`): wait past a 5-frame pause until Host B answers cleanly.
-        # target_duration_s=20 -> target_frames=150, early_stop=108, min_stop=128.
-        class _QuestionThenAnswerPair:
+        # 2) Natural acoustic pause past min_stop_frames (85% of target) stops cleanly without text heuristics.
+        # target_duration_s=20 -> target_frames=150, min_stop_frames=128.
+        class _NaturalPausePair:
             def __init__(self) -> None:
                 self.tick = 0
 
@@ -3568,22 +3556,15 @@ class PodcastRoadmapTests(unittest.TestCase):
                 t = self.tick
                 if t <= 60:
                     return haru_serving.DuplexTick(voiced_a, silent_frame, "We talked about sparse models. " if t == 10 else "", "", {}, {"is_pad": True})
-                if t <= 120:
-                    return haru_serving.DuplexTick(silent_frame, voiced_b, "", "Yes, ten billion active weights. " if t == 70 else "", {"is_pad": True}, {})
                 if t <= 130:
-                    return haru_serving.DuplexTick(voiced_a, silent_frame, "Wait, what do you think?" if t == 130 else "", "", {}, {"is_pad": True})
-                if t <= 136:
-                    # 6-frame (800 ms) mutual pause right after Host A's question — MUST NOT stop here!
-                    return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
-                if t <= 145:
-                    return haru_serving.DuplexTick(silent_frame, voiced_b, "", "That keeps latency ultra low and wraps up our point." if t == 145 else "", {"is_pad": True}, {})
+                    return haru_serving.DuplexTick(silent_frame, voiced_b, "", "Yes, ten billion active weights. " if t == 70 else "", {"is_pad": True}, {})
                 return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
 
-        q_pair = _QuestionThenAnswerPair()
+        pause_pair = _NaturalPausePair()
         tick0 = haru_serving.DuplexTick(voiced_a, silent_frame, "Welcome.", "", {}, {"is_pad": True})
-        q_meta: dict[str, object] = {}
-        q_tx: dict[str, str] = {}
-        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(q_pair, tick0)):
+        pause_meta: dict[str, object] = {}
+        pause_tx: dict[str, str] = {}
+        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(pause_pair, tick0)):
             haru_serving._run_crosswired_websocket_scene(
                 haru_serving.HaruServerConfig(backend="haru_vllm"),
                 ref_a_b64="",
@@ -3592,19 +3573,17 @@ class PodcastRoadmapTests(unittest.TestCase):
                 card_b={"instructions": "B", "is_first_speaker": False},
                 guidance_scale=1.7,
                 target_duration_s=20,
-                final_beat_text="That keeps latency ultra low on one card.",
-                transcript_out=q_tx,
-                meta_out=q_meta,
+                transcript_out=pause_tx,
+                meta_out=pause_meta,
             )
-        # Must NOT have cut at tick 135 (after '?'); must stop cleanly AFTER Host B's answer (~tick 148).
-        self.assertGreaterEqual(q_pair.tick, 148)
-        self.assertEqual(q_meta["ending_state"], "complete")
-        self.assertFalse(q_meta["hit_hard_cap"])
-        self.assertFalse(q_meta["needs_wrap_up"])
-        self.assertIn("ultra low", q_tx["host_b"])
+        # Stops right after 5 mutual-pad frames past min_stop_frames (130 + 5 = 135).
+        self.assertEqual(pause_pair.tick, 135)
+        self.assertEqual(pause_meta["stop_reason"], "natural_pause")
+        self.assertFalse(pause_meta["hit_hard_cap"])
+        self.assertFalse(pause_meta["dead_air_stall"])
 
-        # 4) Early landing when final beat already landed around 75% of target + clean 4-frame pause.
-        class _EarlyLandingPair:
+        # 3) Continuous speech through target + grace cap stops cleanly at hard cap without rollback or wrap-up.
+        class _ContinuousSpeechPair:
             def __init__(self) -> None:
                 self.tick = 0
 
@@ -3616,80 +3595,13 @@ class PodcastRoadmapTests(unittest.TestCase):
 
             def step(self, _fa, _fb, *, tick_label: str = ""):
                 self.tick += 1
-                t = self.tick
-                if t <= 55:
-                    return haru_serving.DuplexTick(voiced_a, silent_frame, "Sparse MoE runs fast. " if t == 10 else "", "", {}, {"is_pad": True})
-                if t <= 112:
-                    return haru_serving.DuplexTick(
-                        silent_frame,
-                        voiced_b,
-                        "",
-                        "With NVFP4 routed experts it sits around 80 gigs on one Blackwell card with zero overhead." if t == 112 else "",
-                        {"is_pad": True},
-                        {},
-                    )
-                return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
+                if self.tick % 2 == 0:
+                    return haru_serving.DuplexTick(voiced_a, silent_frame, "", "", {}, {"is_pad": True})
+                return haru_serving.DuplexTick(silent_frame, voiced_b, "", "", {"is_pad": True}, {})
 
-        early_pair = _EarlyLandingPair()
-        early_meta: dict[str, object] = {}
-        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(early_pair, tick0)):
-            haru_serving._run_crosswired_websocket_scene(
-                haru_serving.HaruServerConfig(backend="haru_vllm"),
-                ref_a_b64="",
-                ref_b_b64="",
-                card_a={"instructions": "A", "is_first_speaker": True},
-                card_b={"instructions": "B", "is_first_speaker": False},
-                guidance_scale=1.7,
-                target_duration_s=20,
-                final_beat_text="With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead.",
-                meta_out=early_meta,
-            )
-        self.assertEqual(early_meta["stop_reason"], "beat_landed_early")
-        self.assertLess(early_pair.tick, 125)
-        self.assertFalse(early_meta["needs_wrap_up"])
-
-        # 5) Tier 1 rollback: hosts land final beat cleanly with a brief 2-frame pause, then ramble mid-clause to cap.
-        class _RamblePastClosingPair:
-            def __init__(self) -> None:
-                self.tick = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                return False
-
-            def step(self, _fa, _fb, *, tick_label: str = ""):
-                self.tick += 1
-                t = self.tick
-                if t <= 60:
-                    return haru_serving.DuplexTick(voiced_a, silent_frame, "Let us check the numbers. " if t == 10 else "", "", {}, {"is_pad": True})
-                if t <= 140:
-                    return haru_serving.DuplexTick(
-                        silent_frame,
-                        voiced_b,
-                        "",
-                        "NVFP4 routed experts fit cleanly on one Blackwell card with zero overhead." if t == 140 else "",
-                        {"is_pad": True},
-                        {},
-                    )
-                if t in (141, 142):
-                    # 2-frame clean pause right after landing the final beat (bookmarked as best_clean_cut).
-                    return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
-                # Then Host A starts an unplanned tangent and talks continuously mid-clause until grace cap!
-                return haru_serving.DuplexTick(
-                    voiced_a,
-                    silent_frame,
-                    "Oh and by the way another unrelated thing," if t == 145 else "",
-                    "",
-                    {},
-                    {"is_pad": True},
-                )
-
-        ramble_pair = _RamblePastClosingPair()
-        ramble_meta: dict[str, object] = {}
-        ramble_tx: dict[str, str] = {}
-        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(ramble_pair, tick0)):
+        cap_pair = _ContinuousSpeechPair()
+        cap_meta: dict[str, object] = {}
+        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(cap_pair, tick0)):
             out_a, out_b = haru_serving._run_crosswired_websocket_scene(
                 haru_serving.HaruServerConfig(backend="haru_vllm"),
                 ref_a_b64="",
@@ -3698,93 +3610,21 @@ class PodcastRoadmapTests(unittest.TestCase):
                 card_b={"instructions": "B", "is_first_speaker": False},
                 guidance_scale=1.7,
                 target_duration_s=20,
-                final_beat_text="With NVFP4 routed experts, it sits around 80 gigs on one Blackwell card with zero multi-node overhead.",
-                transcript_out=ramble_tx,
-                meta_out=ramble_meta,
+                meta_out=cap_meta,
             )
-        self.assertTrue(ramble_meta["trimmed_to_clean_boundary"])
-        self.assertEqual(ramble_meta["stop_reason"], "rollback_clean_beat")
-        self.assertFalse(ramble_meta["hit_hard_cap"])
-        self.assertFalse(ramble_meta["needs_wrap_up"])
-        # Rolled back to tick 142 -> 143 frames total; the chopped tangent was discarded cleanly!
-        self.assertEqual(len(out_a) // fs, 143)
-        self.assertEqual(len(out_b) // fs, 143)
-        self.assertNotIn("unrelated thing", ramble_tx["host_a"])
+        self.assertEqual(cap_meta["stop_reason"], "hard_cap")
+        self.assertTrue(cap_meta["hit_hard_cap"])
+        self.assertEqual(len(out_a), len(out_b))
 
-        # 6) Tier 2 seamless wrap-up: when primary pass hits cap mid-thought (`needs_wrap_up=True`),
-        #    `render_dual_stem_scene` crossfades a short closing turn onto the stems and clears `hit_hard_cap`.
+        # 4) Hardened QC gates: hard-cap cutoff and low Gemini `ending_clean` fail & request retry.
         store = schema.PodcastStore.for_runtime(self.runtime)
-        proj = store.create("Wrap-Up Integration", example=True)
+        proj = store.create("Ending QC", example=True)
         pdir = store.project_dir(proj["project_id"])
-        for role, nm in (("host_a", "Alex"), ("host_b", "Maya")):
-            raw_ref = self.root / f"wrap_{role}.wav"
-            raw_ref.write_bytes(_tone_wav_bytes(4.0, rate=sr))
-            preset, _ = speakers.save_uploaded_preset(nm, raw_ref, self.runtime, transcript="Hello welcome to the podcast studio today.", group="Podcast")
-            proj["speakers"][role]["preset_id"] = preset.key
-
-        def _fake_hard_cap_scene(_cfg, *, transcript_out=None, meta_out=None, **_kw):
-            if transcript_out is not None:
-                transcript_out["host_a"] = "So memory bandwidth really matters here,"
-                transcript_out["host_b"] = "Yeah totally."
-            if meta_out is not None:
-                meta_out["hit_hard_cap"] = True
-                meta_out["dead_air_stall"] = False
-                meta_out["needs_wrap_up"] = True
-                meta_out["ending_state"] = "trailing_clause"
-                meta_out["last_speaker"] = "host_a"
-            return np.tile(voiced_a, 15), np.tile(voiced_b, 15)
-
-        class _WrapUpPair:
-            def __init__(self) -> None:
-                self.tick = 0
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                return False
-
-            def step(self, _fa, _fb, *, tick_label: str = ""):
-                self.tick += 1
-                if self.tick <= 12:
-                    return haru_serving.DuplexTick(
-                        silent_frame,
-                        voiced_b,
-                        "",
-                        "That wraps up sparse MoE nicely, now let us see how cross-wired tracks work." if self.tick == 12 else "",
-                        {"is_pad": True},
-                        {},
-                    )
-                return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
-
-        wrap_tick0 = haru_serving.DuplexTick(silent_frame, voiced_b, "", "Right, ", {"is_pad": True}, {})
-        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=_fake_hard_cap_scene), \
-                mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(_WrapUpPair(), wrap_tick0)):
-            wrapped_res = haru_serving.render_dual_stem_scene(
-                proj,
-                pdir,
-                0,
-                self.runtime,
-                free_gpu=lambda: None,
-                ensure_server_ready=False,
-                auto_qc=True,
-                max_auto_retries=0,
-            )
-        self.assertIn("wraps up sparse MoE", wrapped_res["render_transcript"]["host_b"])
-        # Wrap-up extended the 15-frame primary audio with the closing turn + boundary pad.
-        self.assertGreater(wrapped_res["frames"], 20)
-        self.assertFalse(wrapped_res["decision"]["local_metrics"]["hit_hard_cap"])
-        self.assertEqual(wrapped_res["decision"]["local_metrics"]["ending_state"], "complete")
-
-        # 7) Hardened QC gates: hard-cap cutoff, unanswered question, and low Gemini `ending_clean` fail & request retry.
         clean_a = np.concatenate([voiced_a] * 30 + [silent_frame] * 5)
         clean_b = np.concatenate([silent_frame] * 10 + [voiced_b] * 20 + [silent_frame] * 5)
         qc_cap = podcast_decision.local_chapter_qc(clean_a, clean_b, expected_lang="en", hit_hard_cap=True)
         self.assertTrue(qc_cap["hard_fail"])
         self.assertIn("rough_ending", qc_cap["defect_keys"])
-        qc_q = podcast_decision.local_chapter_qc(clean_a, clean_b, expected_lang="en", ending_state="question")
-        self.assertTrue(qc_q["hard_fail"])
-        self.assertIn("rough_ending", qc_q["defect_keys"])
 
         def _fake_abrupt_ending_decide(_questions, _blocks, **_kw):
             return {
@@ -4225,8 +4065,8 @@ class PodcastRoadmapTests(unittest.TestCase):
         )
         self.assertIn("FINAL BEAT · WRAP UP", cont_end_a["instructions"])
 
-        # 3) Early completed closing beat pause before early_stop_frames stops cleanly instead of triggering dead_air_stall!
-        class _EarlyClosingPair:
+        # 3) Mid-chapter sustained dead air (8 s) still aborts cleanly as dead_air_stall (no text-based early-closing override).
+        class _MidDeadAirPair:
             def __init__(self) -> None:
                 self.ticks = 0
 
@@ -4244,9 +4084,9 @@ class PodcastRoadmapTests(unittest.TestCase):
                     return haru_serving.DuplexTick(silent_frame, voiced_frame, "", "That wraps up this chapter, next up is dual tracks. ", {"is_pad": True}, {})
                 return haru_serving.DuplexTick(silent_frame, silent_frame, "", "", {"is_pad": True}, {"is_pad": True})
 
-        meta_early: dict[str, object] = {}
+        meta_stall: dict[str, object] = {}
         tick0 = haru_serving.DuplexTick(voiced_frame, silent_frame, "Welcome back.", "", {}, {"is_pad": True})
-        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(_EarlyClosingPair(), tick0)):
+        with mock.patch.object(haru_serving.HaruDuplexPair, "open", return_value=(_MidDeadAirPair(), tick0)):
             out_a, out_b = haru_serving._run_crosswired_websocket_scene(
                 haru_serving.HaruServerConfig(backend="haru_vllm"),
                 ref_a_b64="",
@@ -4254,14 +4094,11 @@ class PodcastRoadmapTests(unittest.TestCase):
                 card_a={"instructions": "a", "is_first_speaker": True},
                 card_b={"instructions": "b", "is_first_speaker": False},
                 guidance_scale=1.7,
-                target_duration_s=180,  # early_stop_frames = 972 (~130s), but hosts wrap cleanly at ~11s!
-                final_beat_text="next up is dual tracks",
-                is_final_chapter=False,
-                meta_out=meta_early,
+                target_duration_s=180,
+                meta_out=meta_stall,
             )
-        self.assertFalse(meta_early["dead_air_stall"])
-        self.assertEqual(meta_early["stop_reason"], "early_closing_pause")
-        self.assertEqual(meta_early["ending_state"], "complete")
+        self.assertTrue(meta_stall["dead_air_stall"])
+        self.assertEqual(meta_stall["stop_reason"], "dead_air_stall")
         self.assertEqual(len(out_a), len(out_b))
 
         # 4) HaruDuplexPair.close() drains session.closed ack cleanly when socket supports settimeout.
