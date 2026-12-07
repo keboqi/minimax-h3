@@ -333,6 +333,7 @@ def _format_live_beats(
     self_role: str,
     lang: str,
     partner_name: str,
+    asymmetric: bool = True,
 ) -> str:
     if not beats:
         return ""
@@ -340,13 +341,17 @@ def _format_live_beats(
     lines: list[str] = []
     for idx, beat in enumerate(beats, start=1):
         txt = str(beat.get("text") or "").strip()
-        if not txt:
+        cue = str(beat.get("cue") or "").strip()
+        if not txt and not cue:
             continue
         spk = str(beat.get("speaker") or "host_a").strip().lower()
-        who = self_tag if spk == self_role else partner_name
-        cue = str(beat.get("cue") or "").strip()
+        is_self = spk == self_role
+        who = self_tag if is_self else partner_name
         header = f"{who} · {cue}" if cue else who
-        lines.append(f"{idx}. [{header}] {txt}")
+        if asymmetric and (not is_self) and cue:
+            lines.append(f"{idx}. [{header}]")
+        else:
+            lines.append(f"{idx}. [{header}] {txt or cue}")
     if not lines:
         return ""
     header = _LIVE_BEATS_HEADERS.get(lang, _LIVE_BEATS_HEADERS["en"])
@@ -1212,6 +1217,13 @@ class LiveSimulatorRunner:
         live_temp = LIVE_ANTI_LOOP_TEMPERATURE if anti_loop_nudge else LIVE_TEMPERATURE
         seed_a = random.randint(1, 2_147_483_000)
         seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
+        eop_a: float | None = None
+        eop_b: float | None = None
+        if anti_loop_nudge and anti_loop_reason == "monologue":
+            if direction.first_speaker == "host_a":
+                eop_a, eop_b = 0.16, -0.05
+            else:
+                eop_a, eop_b = -0.05, 0.16
 
         open_kwargs = dict(
             card_a=card_a,
@@ -1225,6 +1237,8 @@ class LiveSimulatorRunner:
             top_p=LIVE_TOP_P,
             seed_a=seed_a,
             seed_b=seed_b,
+            eop_bias_a=eop_a,
+            eop_bias_b=eop_b,
             timeout=90.0,
             label_prefix="live",
         )

@@ -393,9 +393,9 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertEqual(socks[0].sent[0]["session"]["input_audio_format"], "pcm_f32le")
         self.assertTrue(socks[0].sent[0]["session"]["ref_audio"].startswith("data:audio/wav;base64,"))
         self.assertTrue(socks[0].sent[0]["session"]["extra_body"]["speak_first"])
-        self.assertGreater(socks[0].sent[0]["session"]["extra_body"]["eop_bias"], 0.0)
+        self.assertEqual(socks[0].sent[0]["session"]["extra_body"]["eop_bias"], haru_serving.DEFAULT_EOP_BIAS)
         self.assertFalse(socks[1].sent[0]["session"]["extra_body"]["speak_first"])
-        self.assertEqual(socks[1].sent[0]["session"]["extra_body"]["eop_bias"], 0.0)
+        self.assertEqual(socks[1].sent[0]["session"]["extra_body"]["eop_bias"], haru_serving.DEFAULT_EOP_BIAS)
         self.assertEqual(socks[0].sent[1]["type"], "input_audio_buffer.append")
         self.assertEqual(socks[0].sent[1]["format"], "pcm_f32le")
         self.assertEqual(socks[0].sent[1]["sample_rate_hz"], 24000)
@@ -4323,9 +4323,9 @@ class PodcastRoadmapTests(unittest.TestCase):
             "Parallel take 1",
             "Prior take line",
         ])
-        self.assertEqual(hist[0].get("label"), "Take 2/4")
-        self.assertEqual(hist[1].get("label"), "Take 4/4")
-        self.assertEqual(hist[2].get("label"), "Take 1/4")
+        self.assertEqual(hist[0].get("label"), "Take 2/4 · Tight beats")
+        self.assertEqual(hist[1].get("label"), "Take 4/4 · Patient pace")
+        self.assertEqual(hist[2].get("label"), "Take 1/4 · Baseline")
 
         # Every archived take's audio streams cleanly and can be reversibly restored.
         for tk in hist:
@@ -5126,6 +5126,207 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertNotIn("decision", sc2_after)
         self.assertIn("Live host A line.", sc2_after["render_transcript"]["host_a"])
         self.assertTrue((pdir / sc2_after["take_history"][0]["host_a_wav"]).is_file())
+
+    def test_haru_guidance_optimizations_asymmetric_eop_sweep_wrapup_and_tail(self) -> None:
+        # 1) Asymmetric beat masking: own beats show full text, non-final partner beats with cues hide spoiler text,
+        #    empty partner cues fall back cleanly, and final beat keeps closing context for both hosts.
+        proj = schema.example_project_payload(language="en")
+        card_a0, card_b0, _ = speakers.compile_scene_cards(proj, 0)
+        # Host A owns beat 1 (full text visible), Host B owns beat 2 (only cue visible on Host A's card, and
+        # haru_cues.background does NOT spoil Maya's 8-of-256 MoE reveal!).
+        self.assertIn("122B voice model must lag", card_a0["instructions"])
+        self.assertIn("2. [Maya · Chuckle + 10B active MoE reveal]", card_a0["instructions"])
+        self.assertNotIn("8 of 256 MoE experts", card_a0["instructions"])
+        # Conversely Host B sees full text of beat 2, but only cue of beat 1.
+        self.assertIn("8 of 256 MoE experts", card_b0["instructions"])
+        self.assertIn("1. [Alex · Warm show intro + playful skepticism]", card_b0["instructions"])
+        self.assertNotIn("122B voice model must lag", card_b0["instructions"])
+        # Final beat keeps full closing text on both cards so both hosts recognize the bridge/landing.
+        self.assertIn("(FINAL BEAT)", card_a0["instructions"])
+        self.assertIn("96 GB Blackwell GPU", card_a0["instructions"])
+        self.assertIn("96 GB Blackwell GPU", card_b0["instructions"])
+        # All 5 built-in Live Studio scenarios ship with starter beats and a ready-to-fire twist.
+        for scn in live.DEFAULT_LIVE_SCENARIOS:
+            self.assertGreaterEqual(len(scn.get("beats") or []), 3, f"Missing starter beats in {scn['scenario_id']}")
+            self.assertTrue(str(scn.get("twist") or "").strip(), f"Missing default twist in {scn['scenario_id']}")
+
+        # Partner beat without cue falls back to full text so legacy/manual beats never lose context.
+        no_cue_lines = speakers._format_ordered_beats(
+            [
+                {"speaker": "host_a", "cue": "", "text": "Plain beat A without cue."},
+                {"speaker": "host_b", "cue": "", "text": "Plain beat B without cue."},
+            ],
+            self_role="host_a",
+            self_tag="YOU",
+            partner_name="Maya",
+            final_beat_tag="",
+        )
+        self.assertIn("Plain beat B without cue.", no_cue_lines[1])
+
+        # Live Studio _format_live_beats also masks partner text when cue is present.
+        live_block_a = live._format_live_beats(
+            [
+                {"speaker": "host_a", "cue": "Open bold claim", "text": "AI writes 90% of boilerplate."},
+                {"speaker": "host_b", "cue": "Push back with outage story", "text": "Secret 3 AM pager story."},
+            ],
+            self_role="host_a",
+            lang="en",
+            partner_name="Maya",
+        )
+        self.assertIn("AI writes 90% of boilerplate.", live_block_a)
+        self.assertIn("2. [Maya · Push back with outage story]", live_block_a)
+        self.assertNotIn("Secret 3 AM pager story.", live_block_a)
+
+        # 2) Explicit backchannel_level schema persistence & card compilation override.
+        proj["speakers"]["host_a"]["backchannel_level"] = "high"
+        proj["speakers"]["host_b"]["backchannel_level"] = "low"
+        norm_proj = schema.normalize_project(proj)
+        self.assertEqual(norm_proj["speakers"]["host_a"]["backchannel_level"], "high")
+        self.assertEqual(norm_proj["speakers"]["host_b"]["backchannel_level"], "low")
+        bc_a, bc_b, _ = speakers.compile_scene_cards(norm_proj, 0)
+        self.assertIn("[Your Backchannels]\nfrequent", bc_a["instructions"])
+        self.assertIn("[Your Backchannels]\nsparse", bc_b["instructions"])
+
+        # 3) Defect-aware build_retry_controls handles monologue_imbalance, repetition_loop, dead_air, language_drift.
+        ctrl_mono = podcast_decision.build_retry_controls(
+            {"defect_keys": ["monologue_imbalance"], "local_metrics": {"voiced_a_s": 2.0, "voiced_b_s": 38.0}},
+            base_guidance=1.7,
+        )
+        self.assertGreater(ctrl_mono["eop_bias_a"], 0.1)
+        self.assertLess(ctrl_mono["eop_bias_b"], 0.0)
+        self.assertEqual(ctrl_mono["backchannel_level_a"], "high")
+        self.assertEqual(ctrl_mono["backchannel_level_b"], "")
+
+        ctrl_loop = podcast_decision.build_retry_controls({"defect_keys": ["repetition_loop"]}, base_guidance=1.7)
+        self.assertLess(ctrl_loop["guidance_scale"], 1.7)
+        self.assertGreater(ctrl_loop["temperature_delta"], 0.0)
+
+        ctrl_dead = podcast_decision.build_retry_controls({"defect_keys": ["dead_air"]}, base_guidance=1.7)
+        self.assertGreater(ctrl_dead["eop_bias_a"], 0.1)
+        self.assertEqual(ctrl_dead["eop_bias_a"], ctrl_dead["eop_bias_b"])
+
+        ctrl_lang = podcast_decision.build_retry_controls({"defect_keys": ["language_drift"]}, base_guidance=1.7)
+        self.assertFalse(ctrl_lang["chain_prev_scene"])
+        self.assertGreater(ctrl_lang["guidance_scale"], 1.7)
+
+        # 4) Multi-take Pareto sweep produces distinct profiles across takes 1..4.
+        profs = [haru_serving._take_sampling_profile(k, 4, 1.7) for k in range(1, 5)]
+        self.assertGreater(profs[1]["guidance_scale"], profs[0]["guidance_scale"])
+        self.assertLess(profs[2]["guidance_scale"], profs[0]["guidance_scale"])
+        self.assertGreater(profs[2]["temperature_delta"], profs[1]["temperature_delta"])
+
+        # 5) Live Scenario parser parses optional starter beats.
+        scn_parsed = planner.parse_live_scenario_reply(json.dumps({
+            "name": "Beat Scenario",
+            "language": "en",
+            "relationship": "Rival engineers.",
+            "topic": "Tabs vs Spaces",
+            "background": "Decades-old holy war.",
+            "persona_a": "Tabs zealot.",
+            "persona_b": "Spaces purist.",
+            "beats": [
+                {"speaker": "host_b", "cue": "Open challenge", "text": "Spaces align everywhere."},
+                {"speaker": "host_a", "cue": "Accessibility counter", "text": "Tabs let readers pick width."},
+            ],
+        }))
+        self.assertEqual(len(scn_parsed["beats"]), 2)
+        self.assertEqual(scn_parsed["first_speaker"], "host_b")
+
+        # 6) Steady-window prev-tail selector picks clean steady speech over a quiet/choppy trailing fade.
+        sr = schema.SAMPLE_RATE_NATIVE
+        preset_path = self.root / "steady_preset.wav"
+        preset_path.write_bytes(_tone_wav_bytes(5.0, rate=sr, freq=210.0))
+        t_steady = np.linspace(0.0, 6.0, 6 * sr, endpoint=False, dtype=np.float32)
+        steady_seg = (0.28 * np.sin(2.0 * np.pi * 240.0 * t_steady)).astype(np.float32)
+        # Final 4.5s: choppy alternating silence & faint murmur (much worse than the steady 6s region).
+        choppy_seg = np.zeros(int(4.5 * sr), dtype=np.float32)
+        choppy_seg[: int(0.4 * sr)] = 0.03
+        choppy_seg[-int(0.4 * sr) :] = 0.03
+        prev_mix = np.concatenate([steady_seg, choppy_seg])
+        picked_tail = speakers._select_steadiest_tail(prev_mix, int(3.5 * sr), rate=sr)
+        self.assertGreater(speakers.rms(picked_tail), 0.12)
+
+        # 7) Hard-cap pause rewind + 15s wrap-up rescue clears hit_hard_cap instead of cutting off mid-sentence,
+        #    and render_dual_stem_scene skips chaining when prev scene has needs_retake=True.
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        p_wrap = store.create(example=True)
+        pdir = store.project_dir(p_wrap["project_id"])
+        p_a, _ = speakers.save_uploaded_preset("AlexWrap", preset_path, self.runtime)
+        p_b, _ = speakers.save_uploaded_preset("MayaWrap", preset_path, self.runtime)
+        p_wrap["speakers"]["host_a"]["preset_id"] = p_a.key
+        p_wrap["speakers"]["host_b"]["preset_id"] = p_b.key
+        # Mark sc_01 as needs_retake=True with a dummy WAV on disk so sc_02 must skip chaining it.
+        p_wrap["scenes"][0]["needs_retake"] = True
+        pcm.write_wav(np.full(sr * 4, 0.2, dtype=np.float32), sr, pdir / p_wrap["scenes"][0]["stems"]["host_a_wav"])
+        pcm.write_wav(np.full(sr * 4, 0.2, dtype=np.float32), sr, pdir / p_wrap["scenes"][0]["stems"]["host_b_wav"])
+
+        stream_calls: list[dict] = []
+
+        def fake_wrap_stream(_cfg, *, target_duration_s=60.0, transcript_out=None, meta_out=None, **_kw):
+            stream_calls.append({"target_duration_s": target_duration_s})
+            if len(stream_calls) == 1:
+                # 60 frames (~8s): voiced with a clean 2-frame mutual pause at frames 38..39, then speech at cap.
+                a_frames = [np.full(schema.FRAME_SAMPLES, 0.18, dtype=np.float32) for _ in range(60)]
+                b_frames = [np.full(schema.FRAME_SAMPLES, 0.16, dtype=np.float32) for _ in range(60)]
+                for z in (38, 39):
+                    a_frames[z] = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+                    b_frames[z] = np.zeros(schema.FRAME_SAMPLES, dtype=np.float32)
+                if transcript_out is not None:
+                    transcript_out["host_a"] = "Mid-chapter banter line"
+                    transcript_out["host_b"] = "Co-host reaction"
+                if meta_out is not None:
+                    meta_out.update({
+                        "hit_hard_cap": True,
+                        "dead_air_stall": False,
+                        "a_spoke_frames": 25,
+                        "b_spoke_frames": 25,
+                        "stop_reason": "hard_cap",
+                        "last_speaker": "host_a",
+                    })
+                return np.concatenate(a_frames), np.concatenate(b_frames)
+            # Second call is the 15s wrap-up rescue leg ending cleanly on natural_pause!
+            if transcript_out is not None:
+                transcript_out["host_a"] = ""
+                transcript_out["host_b"] = "Clean chapter takeaway wrap-up."
+            if meta_out is not None:
+                meta_out.update({
+                    "hit_hard_cap": False,
+                    "dead_air_stall": False,
+                    "a_spoke_frames": 6,
+                    "b_spoke_frames": 10,
+                    "stop_reason": "natural_pause",
+                    "last_speaker": "host_b",
+                })
+            return (
+                np.full(16 * schema.FRAME_SAMPLES, 0.15, dtype=np.float32),
+                np.full(16 * schema.FRAME_SAMPLES, 0.15, dtype=np.float32),
+            )
+
+        chain_prev_seen: list[bool] = []
+        orig_chain = haru_serving.chain_reference_samples
+
+        def spy_chain(preset_wav, prev_samples, **kw):
+            chain_prev_seen.append(prev_samples is not None)
+            return orig_chain(preset_wav, prev_samples, **kw)
+
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_wrap_stream), \
+                mock.patch("h3_app.podcast.haru_serving.chain_reference_samples", side_effect=spy_chain):
+            res = haru_serving.render_dual_stem_scene(
+                p_wrap,
+                pdir,
+                1,
+                self.runtime,
+                free_gpu=lambda: None,
+                ensure_server_ready=False,
+                auto_qc=False,
+            )
+
+        # First 2 chain calls (initial sc_02 prefill) skipped failed sc_01 prev_samples!
+        self.assertEqual(chain_prev_seen[:2], [False, False])
+        # Second stream call was the 15s wrap-up rescue leg!
+        self.assertEqual(len(stream_calls), 2)
+        self.assertEqual(stream_calls[1]["target_duration_s"], haru_serving.WRAP_UP_RESCUE_TARGET_S)
+        self.assertIn("Clean chapter takeaway wrap-up.", res["render_transcript"]["host_b"])
 
 
 if __name__ == "__main__":

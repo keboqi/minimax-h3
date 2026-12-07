@@ -39,8 +39,19 @@ EXPORT_SAMPLE_RATES = (32000, 48000)
 FRAME_SAMPLES = 3200  # 7.5 Hz tick (133.33 ms @ 24 kHz)
 MUTUAL_PAD_FRAMES = 5  # ~667 ms of natural silence pause at scene end
 FADE_MS = 30  # cosine fade to room tone at scene boundary
-ANCHOR_SECONDS = 20.0
+def _env_anchor_seconds(default: float = 12.0) -> float:
+    raw = os.getenv("H3_PODCAST_HARU_ANCHOR_S", "").strip()
+    if not raw:
+        return default
+    try:
+        return max(3.0, min(30.0, float(raw)))
+    except ValueError:
+        return default
+
+
+ANCHOR_SECONDS = _env_anchor_seconds(12.0)
 PREV_TAIL_SECONDS = 3.5
+BACKCHANNEL_LEVELS = ("", "low", "mid", "high")
 
 DEFAULT_SERVING_BACKEND = "haru_vllm"
 SERVING_BACKENDS = ("haru_vllm", "haru_llama")
@@ -201,6 +212,7 @@ def default_host(role: str) -> dict[str, Any]:
                 "and laughs easily when his co-host teases him."
             ),
             "backchannels": ["right", "mm-hmm", "interesting"],
+            "backchannel_level": "mid",
             "voice_description": (
                 "A male voice: early thirties, warm baritone with close-mic studio presence, "
                 "clear articulation, steady conversational pacing, and an inquisitive, approachable tone. "
@@ -226,6 +238,7 @@ def default_host(role: str) -> dict[str, Any]:
             "on hype, and always backs her claims with real hardware numbers and hands-on stories."
         ),
         "backchannels": ["haha", "wait, really?", "totally"],
+        "backchannel_level": "mid",
         "voice_description": (
             "A female voice: late twenties, bright clear mezzo-soprano with crisp consonants, "
             "lively conversational rhythm, and sharp, warm analytical energy. "
@@ -346,24 +359,21 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "Warm show intro + playful skepticism", "text": "Welcome back to episode 14—everyone assumes a 122B voice model would lag terribly on live audio."},
-                {"speaker": "host_b", "cue": "Chuckle + 10B active MoE reveal", "text": "Only 8 of 256 experts (~10B parameters) fire per 133 ms frame, so latency stays snappy."},
-                {"speaker": "host_a", "cue": "Practical single-GPU hardware challenge", "text": "Wait, how do you even fit 122 billion parameters on one deskside workstation card without multi-node hops?"},
-                {"speaker": "host_b", "cue": "NVFP4 proof + bridge to 7.5 Hz dual tracks", "text": "Quantization-aware NVFP4 packs the routed experts into ~80 GB on one Blackwell GPU—and next is how two live sessions stay in sync with zero bleed."},
+                {"speaker": "host_a", "cue": "Warm show intro + playful skepticism", "text": "Open Episode 14 and tease the common assumption that a 122B voice model must lag terribly on live audio."},
+                {"speaker": "host_b", "cue": "Chuckle + 10B active MoE reveal", "text": "Debunk the headline: only 8 of 256 MoE experts (~10B active parameters) fire per 133 ms frame, keeping latency snappy."},
+                {"speaker": "host_a", "cue": "Practical single-GPU hardware challenge", "text": "Press Maya on hardware reality: how do 122 billion parameters fit on one deskside workstation GPU without multi-node hops?"},
+                {"speaker": "host_b", "cue": "NVFP4 proof + bridge to 7.5 Hz dual tracks", "text": "Explain that quantization-aware NVFP4 packs routed experts into ~80 GB (keeping attention and VibeVoice in bfloat16) on one 96 GB Blackwell GPU, then bridge to zero-bleed 7.5 Hz dual tracks."},
             ],
             "haru_cues": {
                 "background": (
-                    "Episode 14 of Alex and Maya's weekly tech podcast. Haru-122B-A10B-Preview has 122B total parameters "
-                    "across 256 MoE experts, activating only 8 experts (~10B active) per 133 ms frame. Quantization-aware NVFP4 "
-                    "packs the routed experts into ~80 GB (keeping attention and the VibeVoice codec in bfloat16) to fit one 96 GB Blackwell GPU."
+                    "Episode 14 of Alex and Maya's weekly tech podcast, unpacking how Haru-122B-A10B-Preview streams live audio "
+                    "on a single workstation GPU instead of a data-center cluster."
                 ),
                 "situation_a": (
-                    "Alex teases how engineers panic at the '122B' headline, presses Maya on memory bandwidth and single-GPU practicality, "
-                    "and pushes for concrete numbers."
+                    "Alex brings healthy engineering skepticism about massive parameter headlines and pushes Maya for concrete memory and hardware numbers."
                 ),
                 "situation_b": (
-                    "Maya chuckles at the headline myth, explains why active parameters and local bandwidth matter more than total count, "
-                    "and bridges into 7.5 Hz dual-track streaming."
+                    "Maya enjoys bursting the 'total parameter count equals slow' myth with crisp systems numbers and bridges smoothly into the dual-track architecture."
                 ),
             },
             "stems": {
@@ -384,22 +394,20 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "Energetic pivot into 7.5 Hz architecture", "text": "At 7.5 Hz, every tick is 133 milliseconds—3,200 samples at 24 kHz."},
-                {"speaker": "host_a", "cue": "Clarify cross-wiring + compare to studio mic bleed", "text": "And you cross-wire both sessions on every single tick while recording separate mics?"},
-                {"speaker": "host_b", "cue": "Payoff: live overlap with zero-bleed stems", "text": "Session A's output feeds session B's listener input directly, so laughs and interruptions stay on completely isolated stems."},
-                {"speaker": "host_a", "cue": "Closing takeaway + bridge to character cards", "text": "Clean isolated tracks solve the audio engineering—next up is how you direct the hosts without making them sound scripted."},
+                {"speaker": "host_b", "cue": "Energetic pivot into 7.5 Hz architecture", "text": "Explain the 7.5 Hz clock: both hosts run simultaneously in 133 ms ticks (3,200 samples at 24 kHz) on one server."},
+                {"speaker": "host_a", "cue": "Clarify cross-wiring + compare to studio mic bleed", "text": "Compare this to fighting real studio mic bleed and ask what happens when both hosts laugh or interrupt simultaneously."},
+                {"speaker": "host_b", "cue": "Payoff: live overlap with zero-bleed stems", "text": "Reveal the cross-wiring trick: Host A's generated frame feeds Host B's listener input directly, capturing overlapping banter on sample-locked zero-bleed mono WAV stems."},
+                {"speaker": "host_a", "cue": "Closing takeaway + bridge to character cards", "text": "Wrap up how isolated tracks solve the audio engineering and bridge to directing hosts naturally without sounding scripted."},
             ],
             "haru_cues": {
                 "background": (
-                    "Both hosts run simultaneously on one server clocked at 7.5 Hz (133 ms / 3,200 samples at 24 kHz). "
-                    "Host A's generated frame feeds Host B's listener input and vice versa, capturing live tone, pauses, and overlapping "
-                    "laughs onto two sample-locked zero-bleed mono WAV stems."
+                    "Traditional turn-based TTS stitches one speaker at a time, while real studio mics suffer from acoustic bleed whenever co-hosts talk over each other."
                 ),
                 "situation_a": (
-                    "Alex compares zero-bleed stems to fighting real studio mic bleed and asks what happens when both hosts laugh or interrupt at once."
+                    "Alex thinks like a studio producer worried about mic bleed and overlapping laughter, testing whether live cross-wiring really stays clean."
                 ),
                 "situation_b": (
-                    "Maya contrasts live 7.5 Hz listening against stitched turn-based TTS and highlights how effortless overlapping banter becomes."
+                    "Maya contrasts live full-duplex listening against stitched turn-based TTS and highlights how effortless overlapping banter becomes."
                 ),
             },
             "stems": {
@@ -420,22 +428,20 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "Surprised realization about teleprompters", "text": "So you don't actually hand the model a word-for-word teleprompter script?"},
-                {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "No—giving each host a persona, shared facts, and sparse beats produces far more natural timing and reactions."},
-                {"speaker": "host_a", "cue": "Relatable radio show-notes analogy", "text": "It's more like briefing two real hosts with bullet-point show notes before hitting record."},
-                {"speaker": "host_b", "cue": "Closing takeaway + bridge to retakes and mixing", "text": "Character cards unlock lifelike chemistry, and splitting the episode into modular chapters makes retakes and mixing effortless."},
+                {"speaker": "host_a", "cue": "Surprised realization about teleprompters", "text": "Question how Haru avoids robotic delivery if you don't hand it a word-for-word teleprompter script."},
+                {"speaker": "host_b", "cue": "Explain character cards + beat-guided improv", "text": "Explain character cards (persona, relationship, shared context, sparse asymmetric beats) plus reference audio across 45–90 s chapters for genuine reactions."},
+                {"speaker": "host_a", "cue": "Relatable radio show-notes analogy", "text": "Compare it to briefing two radio hosts with bullet-point show notes, and ask where improv shines versus where guardrails matter."},
+                {"speaker": "host_b", "cue": "Closing takeaway + bridge to retakes and mixing", "text": "Summarize why ultra-short clips kill rhythm while modular chapter cards unlock chemistry and painless retakes."},
             ],
             "haru_cues": {
                 "background": (
-                    "Unlike conventional TTS reading literal lines verbatim, Haru is conditioned on a concise character card "
-                    "(persona, relationship, shared background facts, and sparse ordered beats) plus a clean reference voice clip, "
-                    "giving hosts room across 45–90 second chapters for spontaneous backchannels, pauses, and playful pushback."
+                    "Most synthetic podcasts sound stiff because conventional TTS reads literal lines verbatim with no awareness of conversational timing."
                 ),
                 "situation_a": (
-                    "Alex uses a radio show-notes analogy and asks Maya where improvisation shines versus where producers still need tight guardrails."
+                    "Alex grounds the idea with a radio show-notes analogy and probes where improvisation needs guardrails."
                 ),
                 "situation_b": (
-                    "Maya explains why ultra-short 10-second clips stifle conversational rhythm and bridges into modular chapter retakes and mixing."
+                    "Maya explains why asymmetric character cards and longer chapter windows preserve spontaneous chemistry, then bridges to retakes and mixing."
                 ),
             },
             "stems": {
@@ -456,22 +462,20 @@ def example_project_payload(*, project_id: str | None = None, language: str = "e
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "Highlight single-chapter retakes", "text": "If one chapter drifts, you only re-roll that chapter with a quick director note—not the whole episode."},
-                {"speaker": "host_a", "cue": "Appreciate isolated alignment + 3-bus stereo mix", "text": "Transcribing each stem separately keeps overlapping subtitles and word-anchored sound effects locked."},
-                {"speaker": "host_b", "cue": "Synthesize episode takeaway + warm teaser", "text": "Put it all together and a single workstation becomes a full zero-bleed podcast studio."},
-                {"speaker": "host_a", "cue": "Warm complete episode sign-off", "text": "That wraps up episode 14—thanks so much for listening everyone, and we will catch you next week!"},
+                {"speaker": "host_b", "cue": "Highlight single-chapter retakes", "text": "Explain modular retakes: if one chapter drifts, re-roll only that chapter (or compare parallel takes) without touching the rest of the episode."},
+                {"speaker": "host_a", "cue": "Appreciate isolated alignment + 3-bus stereo mix", "text": "Highlight how per-stem transcription keeps overlapping words, Track 3 SFX anchors, and stereo panning (Host A left, Host B right, SFX center) locked."},
+                {"speaker": "host_b", "cue": "Synthesize episode takeaway + warm teaser", "text": "Tie the whole stack together: one workstation GPU becomes a complete zero-bleed conversational podcast studio."},
+                {"speaker": "host_a", "cue": "Warm complete episode sign-off", "text": "Wrap up Episode 14 warmly, thank listeners for tuning in, and say goodbye until next week!"},
             ],
             "haru_cues": {
                 "background": (
-                    "Modular chapters let producers regenerate a single chapter without redoing the episode, while per-stem forced alignment "
-                    "transcribes Host A and Host B separately so overlapping laughs never scramble word timestamps, Track 3 SFX anchors, "
-                    "or stereo bus mixing (Host A left, Host B right, SFX center)."
+                    "Final chapter of Episode 14, wrapping up how modular chapters and isolated vocal stems transform post-production mixing."
                 ),
                 "situation_a": (
-                    "Alex highlights how liberating clean multi-bus mixing is and delivers a warm, upbeat episode sign-off."
+                    "Alex appreciates clean multi-bus mixing and delivers a warm, upbeat episode sign-off."
                 ),
                 "situation_b": (
-                    "Maya shares her favorite part of modular retakes, wraps up the big takeaway, and joins Alex in saying goodbye."
+                    "Maya shares why single-chapter retakes are her favorite workflow win, lands the big takeaway, and joins Alex in saying goodbye."
                 ),
             },
             "stems": {
@@ -514,6 +518,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "被拆台时会爽朗大笑，顺势把话题推向更深的追问。"
         ),
         "backchannels": ["嗯", "真的假的", "有道理"],
+        "backchannel_level": "mid",
         "voice_description": (
             "A male voice: early thirties, warm resonant standard Mandarin baritone with clear studio projection, "
             "crisp articulation, relaxed yet energetic conversational rhythm, and a wry, approachable sense of humor. "
@@ -539,6 +544,7 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "用具体数字和接地气的比喻讲清生理机制，既犀利又有分寸。"
         ),
         "backchannels": ["哈哈", "等一下", "确实"],
+        "backchannel_level": "mid",
         "voice_description": (
             "A female voice: late twenties, bright clear standard Mandarin mezzo-soprano with crisp consonants, "
             "lively articulate conversational pacing, and warm, quick-witted studio energy. "
@@ -562,18 +568,17 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "热情开场 + 自嘲熬夜翻车", "text": "欢迎回到第18期节目，先自首一件事——昨晚我发誓十一点前必睡，结果一点半还在刷手机。"},
-                {"speaker": "host_b", "cue": "笑着拆台 + 点出报复性熬夜", "text": "哈哈，你这不是不困，心理学管这叫报复性熬夜——白天时间全被工作切碎了，只有凌晨这两小时才真正归自己。"},
-                {"speaker": "host_a", "cue": "共鸣追问 + 质疑为何停不下", "text": "太扎心了，好像一闭眼明天早上就立刻要上班，可为什么明明眼皮打架还是死活放不下手机？"},
-                {"speaker": "host_b", "cue": "收束动机 + 引出屏幕陷阱", "text": "心里舍不得结束今天只是前半段，接下来真正把大脑彻底拽醒的，其实是手里那块屏幕的刺激机制。"},
+                {"speaker": "host_a", "cue": "热情开场 + 自嘲熬夜翻车", "text": "热情开场第18期，自嘲昨晚发誓十一点前必睡却又刷手机到一点半。"},
+                {"speaker": "host_b", "cue": "笑着拆台 + 点出报复性熬夜", "text": "笑着拆穿：这不是不困，而是心理学里的报复性熬夜——白天时间被工作切碎，只有深夜两小时才归自己。"},
+                {"speaker": "host_a", "cue": "共鸣追问 + 质疑为何停不下", "text": "深有共鸣：一闭眼好像明天立刻要上班，追问为什么明明眼皮打架还是放不下手机。"},
+                {"speaker": "host_b", "cue": "收束动机 + 引出屏幕陷阱", "text": "点出心理补偿只是前半段，顺势把话题引向手机屏幕真正让大脑停不下来的刺激机制。"},
             ],
             "haru_cues": {
                 "background": (
-                    "心理学把白天缺乏自主时间、晚上明知很困却故意晚睡的现象叫做“报复性熬夜”——"
-                    "上班族白天被会议和消息塞满，总觉得一闭眼明天就开始了，只有深夜两小时真正归自己。"
+                    "第18期中文科普对谈开场，聚焦很多上班族白天累到崩溃、晚上却舍不得闭眼入睡的日常矛盾。"
                 ),
-                "situation_a": "林远大方自嘲昨晚发誓十一点睡却又刷到一点半，带着共鸣追问为何眼皮打架还是放不下手机。",
-                "situation_b": "苏晚笑着拆台点破“报复性熬夜”的补偿心理，并顺势把话题引向手机屏幕的刺激机制。",
+                "situation_a": "林远大方拿自己昨晚熬夜翻车当引子，带着普通上班族的共鸣追问背后原因。",
+                "situation_b": "苏晚笑着拆穿林远的心理补偿，把话题自然过渡到下一章的屏幕机制。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_01/host_a.wav",
@@ -593,18 +598,17 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "打破护眼模式与蓝光迷思", "text": "很多人以为睡前调暗亮度、打开护眼模式就能安心刷手机，其实蓝光只是配角，真正让你清醒的是内容本身。"},
-                {"speaker": "host_a", "cue": "嘴硬反驳 + 举轻松视频为例", "text": "等一下，我睡前也不打游戏，就随便看几条做饭或者科普短视频，这也能把大脑弄兴奋？"},
-                {"speaker": "host_b", "cue": "拆解十几秒即时刺激机制", "text": "恰恰最坑的就是短视频——每隔十几秒就给你一次反转或笑点，大脑一直等着下一条更好看，根本关不了机。"},
-                {"speaker": "host_a", "cue": "认栽总结 + 过渡到咖啡与补觉", "text": "怪不得每次说再看最后一条就睡，结果一晃四十分钟就没了，说到这儿，其实白天喝咖啡和周末补觉的坑更隐蔽。"},
+                {"speaker": "host_b", "cue": "打破护眼模式与蓝光迷思", "text": "直接打破误区：屏幕蓝光只是配角，开了暖色护眼模式照样睡不着，关键在内容刺激本身。"},
+                {"speaker": "host_a", "cue": "嘴硬反驳 + 举轻松视频为例", "text": "替自己辩解：睡前不打游戏，只看几条轻松的做饭或科普短视频，质疑这也能让大脑兴奋。"},
+                {"speaker": "host_b", "cue": "拆解十几秒即时刺激机制", "text": "拆解短视频陷阱：每隔十几秒就抛一次反转、笑点或悬念，让大脑不断期待下一条更好看而关不了机。"},
+                {"speaker": "host_a", "cue": "认栽总结 + 过渡到咖啡与补觉", "text": "笑着认栽每次说再看最后一条就过四十分钟，顺势引出白天喝咖啡和周末补觉两个更隐蔽的坑。"},
             ],
             "haru_cues": {
                 "background": (
-                    "屏幕蓝光只会轻微抑制褪黑素，很多人开了暖色护眼模式照样失眠；真正让大脑停不下来的是短视频"
-                    "每隔十几秒给一次反转、笑点或悬念，让人不断期待下一条更好看而关不了机。"
+                    "很多人睡前习惯把手机调暗并打开护眼模式，以为挡住蓝光就能安心刷手机，结果依然越刷越精神。"
                 ),
-                "situation_a": "林远先替自己辩解只看轻松的做饭和科普视频，被拆穿后笑着认栽并过渡到咖啡与周末补觉。",
-                "situation_b": "苏晚先打破蓝光背锅误区，笑着拆解十几秒即时刺激机制，把话题交给林远引出白天习惯。",
+                "situation_a": "林远嘴硬辩解自己只看轻松的日常视频，被拆穿后痛快认栽并把话头引向白天习惯。",
+                "situation_b": "苏晚先戳破蓝光背锅误区，再用接地气的机制拆穿短视频为什么让人停不下来。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_02/host_a.wav",
@@ -624,18 +628,17 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "抛出下午喝美式照样睡着", "text": "我自己每天下午三四点犯困就来一杯冰美式，晚上照样能睡着，总觉得咖啡对我早就不起作用了。"},
-                {"speaker": "host_b", "cue": "甩出五六小时半衰期真相", "text": "能睡着不代表睡得深——咖啡因在体内的半衰期长达五到六个小时，下午四点喝下去，晚上十点还有一半在挡着深度睡眠。"},
-                {"speaker": "host_a", "cue": "追问周末睡到中午能否补觉", "text": "那工作日少睡的觉，我周六周日一觉睡到中午十二点补回来，总该把亏空还上了吧？"},
-                {"speaker": "host_b", "cue": "点破社交时差 + 引出实用解法", "text": "这反而会造出社交时差，就像每周硬飞一趟跨时区航班，周一早上只会更昏沉，接下来咱们聊聊普通人真正做得到的早睡办法。"},
+                {"speaker": "host_a", "cue": "抛出下午喝美式照样睡着", "text": "拿自己当反例：每天下午三四点喝冰美式晚上照样睡得着，觉得咖啡对自己早不起作用。"},
+                {"speaker": "host_b", "cue": "甩出五六小时半衰期真相", "text": "用数据拆穿：咖啡因半衰期长达五到六小时，占住腺苷受体，下午四点喝到晚上十点仍剩一半在削减深度睡眠。"},
+                {"speaker": "host_a", "cue": "追问周末睡到中午能否补觉", "text": "继续追问：工作日缺的觉，周六周日一觉睡到中午十二点补回来，总该把亏空还上了。"},
+                {"speaker": "host_b", "cue": "点破社交时差 + 引出实用解法", "text": "点破周末晚起三四小时会制造社交时差，像每周飞一趟跨时区航班导致周一更昏沉，并引出真正可执行的早睡办法。"},
             ],
             "haru_cues": {
                 "background": (
-                    "咖啡因通过占住腺苷受体让人感觉不到困，体内半衰期长达五到六小时，下午四点喝一杯到晚上十点仍剩一半削减深度睡眠；"
-                    "周末推迟三四小时起床会制造“社交时差”，像每周飞一趟跨时区航班，导致周一更昏沉。"
+                    "职场人最常见的两个习惯：下午靠冰美式续命，工作日睡不够就指望周末睡到中午补回来。"
                 ),
-                "situation_a": "林远拿自己下午喝冰美式照样睡得着和周末补觉当反例，被数据打脸后顺势引出实用解法。",
-                "situation_b": "苏晚用半衰期和社交时差拆穿两个错觉，干脆收束并把话题引向真正可执行的早睡办法。",
+                "situation_a": "林远自信拿自己的喝咖啡和周末补觉经验当反例，被生理数据打脸后顺势求实用解法。",
+                "situation_b": "苏晚拿具体生理机制和数字笑着连拆两个错觉，干脆引向温和可坚持的早睡方案。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_03/host_a.wav",
@@ -655,18 +658,17 @@ def example_project_payload_zh(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "否决极端断网 + 提前快乐时间", "text": "别一上来就逼自己十点断网，越压抑越反弹，不如把属于自己的半小时快乐时间提前到晚饭后。"},
-                {"speaker": "host_a", "cue": "赞同接招 + 充电线放离床两米", "text": "这个办法确实好执行，再配上一招最土也最管用的——把充电线放到离床两米远的书桌上，躺下就别再伸手够手机。"},
-                {"speaker": "host_b", "cue": "幽默约定打卡 + 总结全期要点", "text": "再加上下午两点后少碰浓茶和咖啡，今晚咱俩就互相监督试试看，别再嘴硬熬到凌晨了。"},
-                {"speaker": "host_a", "cue": "轻松温暖地向听众道别", "text": "没问题，今天就聊到这儿，感谢大家的收听，也祝大家今晚都能睡个好觉，我们下期见！"},
+                {"speaker": "host_b", "cue": "否决极端断网 + 提前快乐时间", "text": "吐槽一刀切十点断网越压抑越反弹，建议把属于自己的半小时快乐放空时间提前到晚饭后。"},
+                {"speaker": "host_a", "cue": "赞同接招 + 充电线放离床两米", "text": "赞同这个思路，并补充最省意志力的土办法：把手机充电线放到离床两米远的书桌上增加阻力。"},
+                {"speaker": "host_b", "cue": "幽默约定打卡 + 总结全期要点", "text": "顺势加上下午两点后少碰浓茶咖啡，笑着约定今晚两人互相监督打卡，别再嘴硬熬到凌晨。"},
+                {"speaker": "host_a", "cue": "轻松温暖地向听众道别", "text": "痛快应下约定，感谢听众收听第18期，祝大家今晚睡个好觉并温暖道别！"},
             ],
             "haru_cues": {
                 "background": (
-                    "一刀切十点断网往往让人更焦虑反弹，更可持续的做法是把半小时专属快乐时间提前到晚饭后、"
-                    "下午两点后少碰浓茶咖啡，并把手机充电线放在离床两米远的书桌上增加阻力。"
+                    "本期最后一章，抛开反人性的十点强制断网口号，分享普通人真正能坚持下来的温和早睡招数并收尾。"
                 ),
-                "situation_a": "林远赞同提前放空的思路，补充把充电线放远最省意志力，痛快应下打卡约定并温暖道别。",
-                "situation_b": "苏晚吐槽极端断网反人性，接住充电线妙招并笑着约好今晚互相监督，配合林远轻松收尾。",
+                "situation_a": "林远赞同不靠硬扛意志力的办法，分享充电线放远妙招，爽快应下打卡并温暖道别。",
+                "situation_b": "苏晚吐槽极端自律反人性，接住林远的妙招约好今晚互相监督，配合林远轻松收尾。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_04/host_a.wav",
@@ -708,6 +710,7 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "具体的な裏話を聞くと素直に驚いて楽しく掘り下げるタイプ。"
         ),
         "backchannels": ["うん", "へえ", "たしかに"],
+        "backchannel_level": "mid",
         "voice_description": (
             "A male voice: early thirties, warm clear standard Japanese baritone with crisp studio presence, "
             "steady conversational cadence, and a friendly, curious tone. "
@@ -732,6 +735,7 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "わかりやすい具体例とユーモアで掛け合いを弾ませる。"
         ),
         "backchannels": ["ふふっ", "ちょっと待って", "そうそう"],
+        "backchannel_level": "mid",
         "voice_description": (
             "A female voice: late twenties, bright clear standard Japanese mezzo-soprano with crisp articulation, "
             "lively conversational rhythm, and warm, witty studio energy. "
@@ -754,18 +758,17 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "明るい挨拶＋身近な疑問を投げる", "text": "こんにちは、第24回の配信です。ふと思ったんですけど、コンビニのおにぎりって、家で作るのと何がそんなに違うんですかね。"},
-                {"speaker": "host_b", "cue": "笑いながらツッコミ＋パリパリ包装", "text": "ふふっ、まず一番わかりやすいのが海苔ですよ。食べる直前までごはんと分けておくフィルムのおかげで、いつでもパリパリなんです。"},
-                {"speaker": "host_a", "cue": "開け方の失敗談で笑いを取る", "text": "あれ最初はよく端っこが破れて、海苔だけ残る大惨事やってましたよ。でも開けた瞬間の香りはたしかに反則ですね。"},
-                {"speaker": "host_b", "cue": "海苔の工夫を締め＋米の秘密へ橋渡し", "text": "しかも海苔だけじゃなくて、次は冷めてもふっくらおいしいごはんと温度管理の秘密がすごいんです。"},
+                {"speaker": "host_a", "cue": "明るい挨拶＋身近な疑問を投げる", "text": "第24回を明るく切り出し、コンビニおにぎりは家で作るものと何が決定的に違うのか素朴な疑問を投げる。"},
+                {"speaker": "host_b", "cue": "笑いながらツッコミ＋パリパリ包装", "text": "一九七〇年代後半に広まった三段階フィルム包装を紹介し、食べる直前まで海苔とごはんを分けて食感と香りを守る仕組みを語る。"},
+                {"speaker": "host_a", "cue": "開け方の失敗談で笑いを取る", "text": "昔うまく開けられず海苔だけ残った大惨事の失敗談で笑いを取りつつ、開けた瞬間の香りの良さを認める。"},
+                {"speaker": "host_b", "cue": "海苔の工夫を締め＋米の秘密へ橋渡し", "text": "海苔だけでなく、次は冷めてもふっくらおいしいごはんと温度管理の秘密へ自然に橋渡しする。"},
             ],
             "haru_cues": {
                 "background": (
-                    "コンビニおにぎりのパリパリ包装は一九七〇年代後半に広まった三段階フィルムの工夫。"
-                    "ごはんの水分で海苔が湿気るのを防ぎ、食べる直前に巻くことで食感と香りを守っている。"
+                    "第24回のオープニング。日本の日常に欠かせないコンビニおにぎりのおいしさを、身近な体験から軽快に掘り下げる。"
                 ),
-                "situation_a": "健太は身近な疑問を投げ、昔うまく開けられず海苔が破れた失敗談で笑いを取りつつ次の話題へつなぐ。",
-                "situation_b": "美咲は健太の失敗談に笑いながら海苔フィルムの工夫を語り、次のごはんと温度管理の秘密へ橋渡しする。",
+                "situation_a": "健太は素朴な疑問から入り、フィルムを開け損ねた失敗談で笑いを取りながら話を広げる。",
+                "situation_b": "美咲は健太の失敗談に笑いながら海苔の工夫をテンポよく解説し、次のごはんの秘密へつなぐ。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_01/host_a.wav",
@@ -785,18 +788,17 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "握り方の常識を覆す", "text": "家でおにぎりをぎゅっと握ると冷めたとき硬くなりますよね。コンビニは米粒をつぶさず、空気を含ませるように成形しているんです。"},
-                {"speaker": "host_a", "cue": "驚きの反応＋冷蔵との違いを質問", "text": "へえ、だからほろっとほどけるのか。でも店に並ぶまで冷やしてるのに、なんで硬くならないんですか？"},
-                {"speaker": "host_b", "cue": "約二十度の専用温度帯を解説", "text": "そこが肝心で、冷蔵庫みたいにキンキンに冷やすと米のでんぷんが硬くなるから、おにぎり専用の約二十度前後で運んでいるんですよ。"},
-                {"speaker": "host_a", "cue": "納得のまとめ＋具材の進化へ橋渡し", "text": "温度帯までおにぎり専用に組んでるならおいしさも納得です。続いて、具材の進化と定番ツナマヨの話も掘り下げましょう。"},
+                {"speaker": "host_b", "cue": "握り方の常識を覆す", "text": "家でぎゅっと握ると硬くなるのに対し、成形機は米粒をつぶさず空気を抱き込んで口の中でほどける食感を作ると解説する。"},
+                {"speaker": "host_a", "cue": "驚きの反応＋冷蔵との違いを質問", "text": "ほろっとほどける理由に驚きつつ、店に並ぶまで冷やしているのに硬くならない理由を素直に質問する。"},
+                {"speaker": "host_b", "cue": "約二十度の専用温度帯を解説", "text": "冷蔵庫並みに冷やすとでんぷんが硬くなるため、おにぎり専用の約二十度前後で配送・陳列する温度管理の裏話を明かす。"},
+                {"speaker": "host_a", "cue": "納得のまとめ＋具材の進化へ橋渡し", "text": "専用温度帯まで計算されたおいしさに納得し、次の具材の進化とツナマヨの話題へ橋渡しする。"},
             ],
             "haru_cues": {
                 "background": (
-                    "成形機は米粒をつぶさず空気を抱き込むように形を作り、冷めても口の中でほどける食感を実現している。"
-                    "さらに冷蔵庫並みに冷やすとでんぷんが硬くなるため、約二十度前後の専用温度帯で配送・陳列されている。"
+                    "家で作ったおにぎりは冷めると硬くなりがちだが、コンビニのおにぎりはそのまま食べてもふっくらほどける。"
                 ),
-                "situation_a": "健太は「ぎゅっと握らない」と聞いて驚き、冷やしているのに硬くならない理由を素直に質問する。",
-                "situation_b": "美咲は成形と約二十度の専用温度管理をテンポよく解説し、次の具材の進化へスムーズに渡す。",
+                "situation_a": "健太は意外な成形方法に素直に驚き、冷えているのに硬くならない疑問を美咲にぶつける。",
+                "situation_b": "美咲は成形と温度管理の裏話を鮮やかに解説し、健太へ次の具材トークをパスする。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_02/host_a.wav",
@@ -816,18 +818,17 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_a", "cue": "ツナマヨ愛を熱弁＋昔からあると思う", "text": "やっぱり王様はツナマヨですよね。梅干しや鮭と同じくらい、大昔から日本にある定番って感じがします。"},
-                {"speaker": "host_b", "cue": "笑いながら訂正＋コンビニ発の定番", "text": "ちょっと待って、ツナマヨって実はコンビニがきっかけで全国に広まった、わりと新しい定番なんですよ。"},
-                {"speaker": "host_a", "cue": "意外な事実に驚く＋豪華具材に触れる", "text": "えっ、そうだったんですか！最近は半熟卵とかだし醤油仕立てとか、もはや一個で小さな定食みたいですよね。"},
-                {"speaker": "host_b", "cue": "具材の配置を締め＋推し対決へ橋渡し", "text": "ひと口目からちゃんと具に当たるように配置まで計算されてるんです。では次は、結局どの一個を選ぶか二人の推し対決で締めましょう。"},
+                {"speaker": "host_a", "cue": "ツナマヨ愛を熱弁＋昔からあると思う", "text": "王様はツナマヨだと熱弁し、梅干しや鮭と同じくらい大昔からある伝統定番だと思い込んで語る。"},
+                {"speaker": "host_b", "cue": "笑いながら訂正＋コンビニ発の定番", "text": "笑いながら訂正し、ツナマヨは実は一九八〇年代にコンビニ発で全国に定着した比較的新しい定番だと明かす。"},
+                {"speaker": "host_a", "cue": "意外な事実に驚く＋豪華具材に触れる", "text": "コンビニ発と知って素直に驚き、最近の半熟卵やだし醤油仕立てなど小さな定食のような豪華具材で盛り上がる。"},
+                {"speaker": "host_b", "cue": "具材の配置を締め＋推し対決へ橋渡し", "text": "ひと口目から具に当たる配置計算を締めつつ、最後は二人の最強推しおにぎり対決へ橋渡しする。"},
             ],
             "haru_cues": {
                 "background": (
-                    "ツナマヨおにぎりは一九八〇年代にコンビニ発で全国定番になった。最近は煮卵やだし醤油仕立てなど"
-                    "小さな定食のような具材が増え、ひと口目から具に当たるよう配置まで計算されている。"
+                    "コンビニのおにぎり棚には梅干しや鮭だけでなく、ツナマヨや豪華な総菜系まで多彩な具材が並ぶ。"
                 ),
-                "situation_a": "健太はツナマヨを昔からの伝統具材だと思い込んで熱弁し、訂正されて素直に驚きながら豪華具材で盛り上げる。",
-                "situation_b": "美咲は健太の思い込みを笑いながら訂正し、具材配置の工夫を紹介して最後の推し対決へつなぐ。",
+                "situation_a": "健太はツナマヨを昔からの伝統具材だと信じて熱弁し、訂正されて素直に驚きつつ最近の豪華具材を語る。",
+                "situation_b": "美咲は健太の思い込みを楽しく訂正し、具材配置の工夫を添えて最後の推し対決へつなぐ。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_03/host_a.wav",
@@ -847,18 +848,17 @@ def example_project_payload_ja(*, project_id: str | None = None) -> dict[str, An
             "guidance_scale": 1.7,
             "director_tweak": "",
             "display_script": [
-                {"speaker": "host_b", "cue": "塩むすびと梅干し派として勝負を挑む", "text": "いろいろ豪華な新作が出ても、私は結局シンプルな塩むすびか紀州梅に戻っちゃうんですよね。米の甘さが一番わかるので。"},
-                {"speaker": "host_a", "cue": "ツナマヨと焼き鮭で楽しく応戦", "text": "そこは譲れませんよ、忙しい日のツナマヨと焼き鮭の安心感は別格です。お腹すいてきたし収録終わったら買いに行きそう。"},
-                {"speaker": "host_b", "cue": "笑いながら共感＋番組全体のまとめ", "text": "ふふっ、たしかに話してるだけで食べたくなりますね。身近な一個の裏側を知ると、いつもの昼ごはんもちょっと楽しくなります。"},
-                {"speaker": "host_a", "cue": "温かくリスナーへ感謝と締めの挨拶", "text": "みなさんの推し具材もぜひ教えてくださいね。今日も最後まで聴いていただきありがとうございました、また次回お会いしましょう！"},
+                {"speaker": "host_b", "cue": "塩むすびと梅干し派として勝負を挑む", "text": "新作が並んでも最後は米の甘さと塩加減がわかる塩むすびと紀州梅に戻ると主張する。"},
+                {"speaker": "host_a", "cue": "ツナマヨと焼き鮭で楽しく応戦", "text": "忙しい日のツナマヨと焼き鮭の満足感は別格だと応戦し、話していたらお腹がすいて収録後に買いに行きそうと笑う。"},
+                {"speaker": "host_b", "cue": "笑いながら共感＋番組全体のまとめ", "text": "笑いながら共感し、身近な一個の裏側を知ると普段の昼ごはんが少し楽しくなると全体をまとめる。"},
+                {"speaker": "host_a", "cue": "温かくリスナーへ感謝と締めの挨拶", "text": "リスナーの推し具材も呼びかけつつ、聴いてくれた感謝を伝えて温かく番組を締めくくる！"},
             ],
             "haru_cues": {
                 "background": (
-                    "シンプルな塩むすびや紀州梅は米の甘さと塩加減が際立ち、ツナマヨや焼き鮭は忙しい日の満足感が高い不動の人気定番。"
-                    "包装・温度・具材の工夫を知ると普段の一個がぐっと面白くなる。"
+                    "第24回のエンディング。シンプル派と食べ応え派による二人の推しおにぎり対決で盛り上がり、温かく番組を締めくくる。"
                 ),
-                "situation_a": "健太はツナマヨと焼き鮭で楽しく応戦し、お腹がすいてきたと笑い合いながら温かく番組を締めくくる。",
-                "situation_b": "美咲は塩むすびと紀州梅への愛を語って張り合い、番組全体の面白さをさらっとまとめて一緒に挨拶する。",
+                "situation_a": "健太はツナマヨ・焼き鮭派として楽しく応戦し、リスナーへ温かく感謝を伝えて番組を締める。",
+                "situation_b": "美咲は塩むすび・梅干し派として譲らず笑い合い、全体のまとめを添えて健太のエンディングに寄り添う。",
             },
             "stems": {
                 "host_a_wav": "scenes/sc_04/host_a.wav",
@@ -1108,6 +1108,8 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         else:
             bc = list(base["backchannels"])
         merged["backchannels"] = bc[:12]
+        raw_bc_lvl = str(merged.get("backchannel_level") or "").strip().lower()
+        merged["backchannel_level"] = raw_bc_lvl if raw_bc_lvl in {"low", "mid", "high"} else ""
         speakers[role] = merged
 
     base_serving = default_serving()

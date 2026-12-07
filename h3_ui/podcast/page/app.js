@@ -1057,6 +1057,7 @@
       b.setAttribute("aria-pressed", String(b.dataset.first === sc.first_speaker));
     });
 
+    if ($("edit-background")) $("edit-background").value = sc.haru_cues?.background || "";
     $("edit-situation-a").value = sc.haru_cues?.situation_a || "";
     $("edit-situation-b").value = sc.haru_cues?.situation_b || "";
 
@@ -1242,7 +1243,13 @@
           }),
         h("div", { class: "row-between small muted wrap-gap" },
           h("span", { class: "mono", text: `Pan ${fmtPan(cfg.pan)} (${cfg.pan})` }),
-          h("span", { text: `Backchannels: ${(cfg.backchannels || []).join(", ")}` }),
+          h("span", {
+            text: `Backchannels: ${
+              cfg.backchannel_level
+                ? ({ low: "sparse", mid: "moderate", high: "frequent" }[cfg.backchannel_level] || cfg.backchannel_level)
+                : ((cfg.backchannels || []).join(", ") || "auto")
+            }`,
+          }),
         ),
       );
     }));
@@ -1255,6 +1262,8 @@
     $("card-pan").value = String(activeCfg.pan ?? (state.hostSlot === "host_a" ? -0.2 : 0.2));
     $("card-gender").value = activeCfg.gender || "";
     $("card-style").value = activeCfg.speaking_style || "";
+    if ($("card-relationship")) $("card-relationship").value = state.project.relationship || "";
+    if ($("card-backchannel-level")) $("card-backchannel-level").value = activeCfg.backchannel_level || "";
     $("card-backchannels").value = (activeCfg.backchannels || []).join(", ");
 
     if (document.activeElement !== $("design-spk-name")) $("design-spk-name").value = activeCfg.name || "";
@@ -2782,8 +2791,9 @@
 
   $("topic-or-draft").addEventListener("input", (e) => { if (state.project) { state.project.topic_or_draft = e.target.value; markDirty(); } });
   $("edit-scene-title").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.title = e.target.value; markDirty(); } });
-  $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues.situation_a = e.target.value; markDirty(); } });
-  $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues.situation_b = e.target.value; markDirty(); } });
+  $("edit-background")?.addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.background = e.target.value; markDirty(); } });
+  $("edit-situation-a").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.situation_a = e.target.value; markDirty(); } });
+  $("edit-situation-b").addEventListener("input", (e) => { const sc = activeScene(); if (sc) { sc.haru_cues = sc.haru_cues || {}; sc.haru_cues.situation_b = e.target.value; markDirty(); } });
 
   $("btn-preview-haru-cards")?.addEventListener("click", guard(async () => {
     state.showCardPreview = !state.showCardPreview;
@@ -2831,7 +2841,7 @@
         { speaker: "host_a", cue: "", text: "" },
         { speaker: "host_b", cue: "", text: "" },
       ],
-      haru_cues: { situation_a: "", situation_b: "" },
+      haru_cues: { background: "", situation_a: "", situation_b: "" },
       render_transcript: { host_a: "", host_b: "" },
       stems: { host_a_wav: `scenes/${sid}/host_a.wav`, host_b_wav: `scenes/${sid}/host_b.wav`, sfx_wav: `scenes/${sid}/sfx.wav` },
       words: [],
@@ -2955,6 +2965,8 @@
     mixer.pan[state.hostSlot === "host_a" ? "a" : "b"] = cfg.pan;
     cfg.gender = $("card-gender").value.trim();
     cfg.speaking_style = $("card-style").value.trim();
+    if ($("card-relationship")) state.project.relationship = $("card-relationship").value.trim();
+    if ($("card-backchannel-level")) cfg.backchannel_level = $("card-backchannel-level").value || "";
     cfg.backchannels = $("card-backchannels").value.split(",").map((s) => s.trim()).filter(Boolean);
     await persistProject();
     toast(`Saved Haru render_card for ${cfg.name}.`);

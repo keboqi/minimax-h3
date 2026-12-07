@@ -209,7 +209,9 @@ WRAP_UP_CROSSFADE_MS = 30
 
 HARD_MAX_SCENE_FRAMES = int(round((SCENE_DURATION_RANGE_S[1] + GRACE_WRAP_UP_SECONDS + 5.0) * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
 PAD_RMS_THRESHOLD = 0.012  # VibeVoice codec room tone sits around 0.004–0.010
-OPENING_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.25") or "0.25")
+DEFAULT_EOP_BIAS = float(os.getenv("H3_PODCAST_HARU_EOP_BIAS", "0.05") or "0.05")
+OPENING_EOP_BIAS = DEFAULT_EOP_BIAS  # backward-compatible alias
+WRAP_UP_RESCUE_TARGET_S = 15  # short wrap-up leg after rewinding a hard-cap mid-sentence cutoff
 AUDIO_EVENT_TYPES = frozenset({"response.output_audio.delta", "response.audio.delta", "output_audio_frame"})
 _TRANSCRIPT_EVENT_TYPES = frozenset({"response.output_audio_transcript.delta", "response.output_text.delta"})
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -1536,15 +1538,17 @@ def _vllm_session_update_payload(
     top_k: int = 25,
     top_p: float = 1.0,
     seed: int | None = None,
+    eop_bias: float | None = None,
 ) -> dict[str, Any]:
     """Build the exact `session.update` payload expected by `haru_vllm` (`VllmConversation.start`)."""
     instructions = str(card.get("instructions") or f"{card.get('persona', '')}\n{card.get('situation', '')}").strip()
+    eff_eop = DEFAULT_EOP_BIAS if eop_bias is None else float(eop_bias)
     extra_body: dict[str, Any] = {
         "auto_response": True,
         "guidance_scale": float(guidance_scale),
         "top_k": int(top_k),
         "top_p": float(top_p),
-        "eop_bias": OPENING_EOP_BIAS if speak_first else 0.0,
+        "eop_bias": eff_eop,
         "speak_first": bool(speak_first),
         "dry": True,
     }
@@ -1612,6 +1616,8 @@ class HaruDuplexPair:
         top_p: float = 1.0,
         seed_a: int | None = None,
         seed_b: int | None = None,
+        eop_bias_a: float | None = None,
+        eop_bias_b: float | None = None,
         timeout: float = 120.0,
         label_prefix: str = "host",
         serialize_prefill: bool = True,
@@ -1635,6 +1641,7 @@ class HaruDuplexPair:
                     top_k=top_k,
                     top_p=top_p,
                     seed=seed_a,
+                    eop_bias=eop_bias_a,
                 )))
                 ws_b.send(json.dumps(_vllm_session_update_payload(
                     card_b,
@@ -1645,6 +1652,7 @@ class HaruDuplexPair:
                     top_k=top_k,
                     top_p=top_p,
                     seed=seed_b,
+                    eop_bias=eop_bias_b,
                 )))
                 _ws_read_event(ws_a, {"session.created", "session.updated"}, label=f"{label_prefix}_a")
                 _ws_read_event(ws_b, {"session.created", "session.updated"}, label=f"{label_prefix}_b")
@@ -1717,12 +1725,107 @@ class HaruDuplexPair:
         self.close()
 
 
-def _sampling_for_guidance(guidance_scale: float) -> tuple[float, int, float]:
+def _sampling_for_guidance(guidance_scale: float, *, temperature_delta: float = 0.0) -> tuple[float, int, float]:
     """Map Haru guidance_scale (1.5–1.9) to lively sampling without over-sharpening at high CFG."""
     g = clamp(float(guidance_scale), *GUIDANCE_RANGE)
     # Gentle span (0.82 -> 0.76) so raising guidance_scale doesn't double-tighten logits into dead air.
-    temp = round(0.82 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.06, 2)
+    base_temp = 0.82 - ((g - GUIDANCE_RANGE[0]) / max(0.01, GUIDANCE_RANGE[1] - GUIDANCE_RANGE[0])) * 0.06
+    temp = round(clamp(base_temp + float(temperature_delta), 0.65, 0.95), 2)
     return temp, 40, 0.92
+
+
+def _take_sampling_profile(take_num: int, num_takes: int, base_guidance: float) -> dict[str, Any]:
+    """Return a complementary Pareto sampling profile when generating multiple parallel takes."""
+    base_g = round(clamp(float(base_guidance), *GUIDANCE_RANGE), 2)
+    if num_takes <= 1 or take_num <= 1:
+        return {
+            "label": "Baseline",
+            "guidance_scale": base_g,
+            "temperature_delta": 0.0,
+            "eop_bias_a": DEFAULT_EOP_BIAS,
+            "eop_bias_b": DEFAULT_EOP_BIAS,
+        }
+    if take_num == 2:
+        return {
+            "label": "Tight beats",
+            "guidance_scale": round(clamp(base_g + 0.12, *GUIDANCE_RANGE), 2),
+            "temperature_delta": -0.05,
+            "eop_bias_a": DEFAULT_EOP_BIAS,
+            "eop_bias_b": DEFAULT_EOP_BIAS,
+        }
+    if take_num == 3:
+        return {
+            "label": "Lively flow",
+            "guidance_scale": round(clamp(base_g - 0.15, *GUIDANCE_RANGE), 2),
+            "temperature_delta": 0.05,
+            "eop_bias_a": round(DEFAULT_EOP_BIAS + 0.03, 2),
+            "eop_bias_b": round(DEFAULT_EOP_BIAS + 0.03, 2),
+        }
+    return {
+        "label": "Patient pace",
+        "guidance_scale": base_g,
+        "temperature_delta": 0.02,
+        "eop_bias_a": 0.0,
+        "eop_bias_b": 0.0,
+    }
+
+
+def _rewind_to_last_pause(
+    stem_a: np.ndarray,
+    stem_b: np.ndarray,
+    *,
+    min_rewind_s: float = 1.5,
+    max_rewind_s: float = 10.0,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Rewind a hard-capped take back to the latest clean mutual pause inside `[len - max_rewind_s, len - min_rewind_s]`.
+
+    Returns ``(rewound_a, rewound_b, rewound_seconds)`` so a short wrap-up leg can finish cleanly
+    instead of chopping mid-sentence.
+    """
+    a = np.asarray(stem_a, dtype=np.float32).reshape(-1)
+    b = np.asarray(stem_b, dtype=np.float32).reshape(-1)
+    n = min(len(a), len(b))
+    frames = n // FRAME_SAMPLES
+    if frames <= 8:
+        return a[:n], b[:n], 0.0
+
+    frame_s = FRAME_SAMPLES / float(SAMPLE_RATE_NATIVE)
+    min_back = max(2, int(round(min_rewind_s / frame_s)))
+    max_back = min(frames - 4, max(min_back + 2, int(round(max_rewind_s / frame_s))))
+    hi_frame = max(4, frames - min_back)
+    lo_frame = max(4, frames - max_back)
+    if lo_frame >= hi_frame:
+        return a[:n], b[:n], 0.0
+
+    comb_rms: list[float] = []
+    quiet_flags: list[bool] = []
+    for idx in range(lo_frame, hi_frame + 1):
+        sl = slice(idx * FRAME_SAMPLES, (idx + 1) * FRAME_SAMPLES)
+        ra = rms(a[sl])
+        rb = rms(b[sl])
+        comb_rms.append(max(ra, rb))
+        quiet_flags.append(ra < PAD_RMS_THRESHOLD and rb < PAD_RMS_THRESHOLD)
+
+    # Prefer the latest run of >= 2 consecutive mutual-pause frames.
+    cut_frame: int | None = None
+    for off in range(len(quiet_flags) - 1, 0, -1):
+        if quiet_flags[off] and quiet_flags[off - 1]:
+            cut_frame = lo_frame + off + 1
+            break
+    if cut_frame is None:
+        # Next prefer any single quiet frame, else the lowest combined-RMS frame in the window.
+        for off in range(len(quiet_flags) - 1, -1, -1):
+            if quiet_flags[off]:
+                cut_frame = lo_frame + off + 1
+                break
+    if cut_frame is None:
+        best_off = int(np.argmin(np.asarray(comb_rms, dtype=np.float32)))
+        cut_frame = lo_frame + best_off + 1
+
+    cut_frame = max(4, min(frames - 1, cut_frame))
+    end_sample = cut_frame * FRAME_SAMPLES
+    rewound_s = (frames - cut_frame) * frame_s
+    return a[:end_sample], b[:end_sample], round(rewound_s, 2)
 
 
 def _crossfade_concat(base: np.ndarray, tail: np.ndarray, *, crossfade_ms: int = WRAP_UP_CROSSFADE_MS) -> np.ndarray:
@@ -1777,6 +1880,10 @@ def _run_crosswired_websocket_scene(
     guidance_scale: float,
     target_duration_s: float = DEFAULT_SCENE_DURATION_S,
     max_frames: int | None = None,
+    temperature_delta: float = 0.0,
+    eop_bias_a: float | None = None,
+    eop_bias_b: float | None = None,
+    min_stop_ratio: float = 0.85,
     report_offset_s: float = 0.0,
     report_total_s: float | None = None,
     transcript_out: dict[str, str] | None = None,
@@ -1785,7 +1892,7 @@ def _run_crosswired_websocket_scene(
     report: Callable[[str], None] = lambda _m: None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-wire two concurrent `haru_vllm` `/v1/realtime?duplex=1` sessions over a conversational time window."""
-    eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), float(SCENE_DURATION_RANGE_S[0]), float(SCENE_DURATION_RANGE_S[1]))
+    eff_target_s = clamp(float(target_duration_s or DEFAULT_SCENE_DURATION_S), 10.0, float(SCENE_DURATION_RANGE_S[1]))
     target_frames = int(round(eff_target_s * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
     grace_frames = int(round(GRACE_WRAP_UP_SECONDS * SAMPLE_RATE_NATIVE / FRAME_SAMPLES))
     if max_frames is None:
@@ -1793,10 +1900,11 @@ def _run_crosswired_websocket_scene(
         eff_max_frames = min(HARD_MAX_SCENE_FRAMES, target_frames + grace_frames)
     else:
         eff_max_frames = max(2, int(max_frames))
-    min_stop_frames = min(eff_max_frames, max(MIN_SCENE_FRAMES, int(round(target_frames * 0.85))))
+    floor_frames = min(MIN_SCENE_FRAMES, max(12, int(round(target_frames * 0.45))))
+    min_stop_frames = min(eff_max_frames, max(floor_frames, int(round(target_frames * clamp(min_stop_ratio, 0.3, 0.95)))))
 
     speak_first_a = bool(card_a.get("is_first_speaker", True))
-    temp, top_k, top_p = _sampling_for_guidance(guidance_scale)
+    temp, top_k, top_p = _sampling_for_guidance(guidance_scale, temperature_delta=temperature_delta)
     seed_a = random.randint(1, 2_147_483_000)
     seed_b = (seed_a + random.randint(17, 99991)) % 2_147_483_000 + 1
     pair, tick0 = HaruDuplexPair.open(
@@ -1812,6 +1920,8 @@ def _run_crosswired_websocket_scene(
         top_p=top_p,
         seed_a=seed_a,
         seed_b=seed_b,
+        eop_bias_a=eop_bias_a,
+        eop_bias_b=eop_bias_b,
         timeout=120.0,
         label_prefix="host",
     )
@@ -1935,25 +2045,38 @@ def _run_crosswired_websocket_scene(
 
 
 def _beat_overlap_ratio(beat_text: str, spoken_norm: str) -> float:
-    """Estimate fraction of a beat's key terms/trigrams already spoken in `spoken_norm`."""
+    """Estimate fraction of a beat's key terms/entities/bigrams already spoken in `spoken_norm`."""
     if not beat_text or not spoken_norm:
         return 0.0
-    norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", beat_text.casefold()).strip()
+    raw_clean = str(beat_text)
+    norm = re.sub(r"[^\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", " ", raw_clean.casefold()).strip()
     if not norm:
         return 0.0
     cjk_chars = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", norm)
     if len(cjk_chars) >= 6:
         joined = "".join(cjk_chars)
         grams = {joined[i : i + 2] for i in range(len(joined) - 1)}
-        if not grams:
+        nums = {n for n in re.findall(r"\d+", norm) if len(n) >= 2}
+        if not grams and not nums:
             return 0.0
-        hits = sum(1 for g in grams if g in spoken_norm)
-        return hits / float(len(grams))
-    tokens = [tok for tok in norm.split() if len(tok) >= 4]
-    if not tokens:
+        total_w = float(len(grams)) + 2.0 * float(len(nums))
+        hits_w = float(sum(1 for g in grams if g in spoken_norm)) + 2.0 * float(sum(1 for n in nums if n in spoken_norm))
+        return hits_w / max(1.0, total_w)
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", raw_clean)
+    weighted: list[tuple[str, float]] = []
+    for idx, tok in enumerate(raw_tokens):
+        low = tok.casefold()
+        has_digit = any(ch.isdigit() for ch in tok)
+        is_entity = (idx > 0 and tok[:1].isupper() and len(tok) >= 3) or (tok.isupper() and len(tok) >= 2)
+        if has_digit or is_entity:
+            weighted.append((low, 2.0))
+        elif len(low) >= 4:
+            weighted.append((low, 1.0))
+    if not weighted:
         return 0.0
-    hits = sum(1 for tok in tokens if tok in spoken_norm)
-    return hits / float(len(tokens))
+    total_w = sum(w for _, w in weighted)
+    hits_w = sum(w for tok, w in weighted if tok in spoken_norm)
+    return hits_w / max(1.0, total_w)
 
 
 def _select_remaining_beats(
@@ -2008,6 +2131,11 @@ def render_dual_stem_scene(
     max_auto_retries: int = 1,
     min_score_to_replace: int | None = None,
     num_takes: int = 1,
+    temperature_delta: float = 0.0,
+    eop_bias_a: float | None = None,
+    eop_bias_b: float | None = None,
+    backchannel_level_a: str = "",
+    backchannel_level_b: str = "",
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
@@ -2029,14 +2157,15 @@ def render_dual_stem_scene(
     preset_a_path = resolve_preset_audio(host_a_cfg.get("preset_id") or "", runtime)
     preset_b_path = resolve_preset_audio(host_b_cfg.get("preset_id") or "", runtime)
 
+    prev_scene_ok = scene_index > 0 and not bool(scenes[scene_index - 1].get("needs_retake"))
     prev_a = (
         resolve_project_file(project_dir, scenes[scene_index - 1]["stems"]["host_a_wav"])
-        if chain_prev_scene and scene_index > 0
+        if chain_prev_scene and prev_scene_ok
         else None
     )
     prev_b = (
         resolve_project_file(project_dir, scenes[scene_index - 1]["stems"]["host_b_wav"])
-        if chain_prev_scene and scene_index > 0
+        if chain_prev_scene and prev_scene_ok
         else None
     )
 
@@ -2063,6 +2192,8 @@ def render_dual_stem_scene(
     prev_b_samples = load_mono_24k(prev_b) if prev_b is not None and prev_b.is_file() else None
     ref_a_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_a_path, prev_a_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
     ref_b_b64 = base64.b64encode(pcm.encode_wav(chain_reference_samples(preset_b_path, prev_b_samples), SAMPLE_RATE_NATIVE)).decode("ascii")
+    clean_ref_a_b64: str | None = None
+    clean_ref_b_b64: str | None = None
 
     beats = [b for b in (scene.get("display_script") or []) if isinstance(b, dict) and str(b.get("text") or "").strip()]
 
@@ -2072,13 +2203,20 @@ def render_dual_stem_scene(
         attempt_num: int,
         *,
         take_tag: str = "",
+        attempt_temp_delta: float = temperature_delta,
+        attempt_eop_a: float | None = eop_bias_a,
+        attempt_eop_b: float | None = eop_bias_b,
+        attempt_bc_a: str = backchannel_level_a,
+        attempt_bc_b: str = backchannel_level_b,
+        use_prev_chain: bool = True,
         frame_progress_cb: Callable[[float, float], None] | None = on_frame_progress,
         report_cb: Callable[[str], None] = report,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
+        nonlocal clean_ref_a_b64, clean_ref_b_b64
         # Run a single continuous Haru session for the full target window (just like Live Studio)
         # so progress always reflects `eff_duration_s` and Haru keeps natural flow without artificial splits.
-        # Only if the session stalls mid-chapter or finishes far short of `eff_duration_s` do we
-        # seamlessly continue on demand with a 3.5 s audio tail and the quieter host taking the lead.
+        # Only if the session stalls mid-chapter, finishes far short of `eff_duration_s`, or hits the hard
+        # duration cap mid-sentence do we seamlessly continue/wrap up on demand.
         card_a, card_b, lang_code = compile_scene_cards(
             project,
             scene_index,
@@ -2086,7 +2224,22 @@ def render_dual_stem_scene(
             target_duration_s=eff_duration_s,
             language_override=language_override,
             include_closing=True,
+            backchannel_level_a=attempt_bc_a,
+            backchannel_level_b=attempt_bc_b,
         )
+        if use_prev_chain:
+            use_ref_a, use_ref_b = ref_a_b64, ref_b_b64
+        else:
+            if clean_ref_a_b64 is None:
+                clean_ref_a_b64 = base64.b64encode(
+                    pcm.encode_wav(chain_reference_samples(preset_a_path, None), SAMPLE_RATE_NATIVE)
+                ).decode("ascii")
+            if clean_ref_b_b64 is None:
+                clean_ref_b_b64 = base64.b64encode(
+                    pcm.encode_wav(chain_reference_samples(preset_b_path, None), SAMPLE_RATE_NATIVE)
+                ).decode("ascii")
+            use_ref_a, use_ref_b = clean_ref_a_b64, clean_ref_b_b64
+
         if take_tag:
             prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
         else:
@@ -2097,12 +2250,15 @@ def render_dual_stem_scene(
         meta_buf: dict[str, Any] = {}
         raw_a, raw_b = _run_crosswired_websocket_scene(
             cfg,
-            ref_a_b64=ref_a_b64,
-            ref_b_b64=ref_b_b64,
+            ref_a_b64=use_ref_a,
+            ref_b_b64=use_ref_b,
             card_a=card_a,
             card_b=card_b,
             guidance_scale=attempt_guidance,
             target_duration_s=eff_duration_s,
+            temperature_delta=attempt_temp_delta,
+            eop_bias_a=attempt_eop_a,
+            eop_bias_b=attempt_eop_b,
             report_offset_s=0.0,
             report_total_s=float(eff_duration_s),
             transcript_out=tx_buf,
@@ -2135,9 +2291,15 @@ def render_dual_stem_scene(
 
             raw_a, raw_b = trimmed_a, trimmed_b
             leg_target_s = int(round(clamp(remaining_s, 20.0, float(SCENE_DURATION_RANGE_S[1]))))
-            # If one host stayed quiet during the stall (e.g. A:3f vs B:63f), give the floor to the quieter host!
+            # If one host stayed quiet during the stall (e.g. A:3f vs B:63f), give the floor to the quieter host
+            # and apply a mild corrective eop_bias nudge so the quiet host picks up immediately.
+            cont_eop_a, cont_eop_b = attempt_eop_a, attempt_eop_b
             if stalled_mid and voiced_a_total != voiced_b_total:
                 next_spk = "host_a" if voiced_a_total < voiced_b_total else "host_b"
+                if next_spk == "host_a":
+                    cont_eop_a, cont_eop_b = 0.16, 0.0
+                else:
+                    cont_eop_a, cont_eop_b = 0.0, 0.16
             else:
                 last_spk = str(meta_buf.get("last_speaker") or "host_a")
                 next_spk = "host_b" if last_spk == "host_a" else "host_a"
@@ -2186,6 +2348,9 @@ def render_dual_stem_scene(
                 card_b=cont_b,
                 guidance_scale=attempt_guidance,
                 target_duration_s=leg_target_s,
+                temperature_delta=attempt_temp_delta,
+                eop_bias_a=cont_eop_a,
+                eop_bias_b=cont_eop_b,
                 report_offset_s=elapsed_s,
                 report_total_s=float(eff_duration_s),
                 transcript_out=leg_tx,
@@ -2211,6 +2376,74 @@ def render_dual_stem_scene(
             meta_buf["stop_reason"] = leg_meta.get("stop_reason") or meta_buf.get("stop_reason")
             meta_buf["last_speaker"] = str(leg_meta.get("last_speaker") or next_spk)
             meta_buf["continuations"] = cont_idx
+
+        # Hard-cap cutoff rescue: if Haru ran past the grace window mid-sentence after solid banter,
+        # rewind to the latest clean pause and run one short wrap-up leg focused on the final beat.
+        voiced_total = int(meta_buf.get("a_spoke_frames") or 0) + int(meta_buf.get("b_spoke_frames") or 0)
+        if bool(meta_buf.get("hit_hard_cap")) and not bool(meta_buf.get("dead_air_stall")) and voiced_total >= 16:
+            rew_a, rew_b, rewound_s = _rewind_to_last_pause(raw_a, raw_b)
+            if rewound_s > 0.0 and len(rew_a) >= 4 * FRAME_SAMPLES:
+                last_spk = str(meta_buf.get("last_speaker") or "host_a")
+                wrap_spk = "host_b" if last_spk == "host_a" else "host_a"
+                wrap_beats = beats[-1:] if beats else []
+                wrap_a, wrap_b, _ = compile_continuation_cards(
+                    project,
+                    scene_index,
+                    recent_transcript=tx_buf,
+                    remaining_beats=wrap_beats,
+                    target_duration_s=WRAP_UP_RESCUE_TARGET_S,
+                    is_final_leg=True,
+                    next_speaker=wrap_spk,
+                    director_tweak=attempt_tweak,
+                    language_override=language_override,
+                )
+                wrap_ref_a = base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_a_path, rew_a, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+                wrap_ref_b = base64.b64encode(
+                    pcm.encode_wav(
+                        chain_reference_samples(preset_b_path, rew_b, anchor_seconds=WRAP_UP_ANCHOR_SECONDS),
+                        SAMPLE_RATE_NATIVE,
+                    )
+                ).decode("ascii")
+                report_cb(f"{prefix} · landing clean wrap-up (-{rewound_s:.1f}s rewind)…")
+                wrap_tx: dict[str, str] = {"host_a": "", "host_b": ""}
+                wrap_meta: dict[str, Any] = {}
+                seg_a, seg_b = _run_crosswired_websocket_scene(
+                    cfg,
+                    ref_a_b64=wrap_ref_a,
+                    ref_b_b64=wrap_ref_b,
+                    card_a=wrap_a,
+                    card_b=wrap_b,
+                    guidance_scale=attempt_guidance,
+                    target_duration_s=WRAP_UP_RESCUE_TARGET_S,
+                    temperature_delta=attempt_temp_delta,
+                    eop_bias_a=attempt_eop_a,
+                    eop_bias_b=attempt_eop_b,
+                    min_stop_ratio=0.45,
+                    report_offset_s=len(rew_a) / float(SAMPLE_RATE_NATIVE),
+                    report_total_s=float(eff_duration_s + WRAP_UP_RESCUE_TARGET_S),
+                    transcript_out=wrap_tx,
+                    meta_out=wrap_meta,
+                    on_frame_progress=frame_progress_cb,
+                    report=report_cb,
+                )
+                wrap_voiced = int(wrap_meta.get("a_spoke_frames") or 0) + int(wrap_meta.get("b_spoke_frames") or 0)
+                if wrap_voiced >= 4 and not bool(wrap_meta.get("dead_air_stall")):
+                    raw_a = _crossfade_concat(rew_a, seg_a)
+                    raw_b = _crossfade_concat(rew_b, seg_b)
+                    if wrap_tx.get("host_a"):
+                        tx_buf["host_a"] = f"{tx_buf.get('host_a', '').strip()} {wrap_tx['host_a']}".strip()[:4000]
+                    if wrap_tx.get("host_b"):
+                        tx_buf["host_b"] = f"{tx_buf.get('host_b', '').strip()} {wrap_tx['host_b']}".strip()[:4000]
+                    meta_buf["hit_hard_cap"] = bool(wrap_meta.get("hit_hard_cap"))
+                    meta_buf["stop_reason"] = wrap_meta.get("stop_reason") or "wrap_up_rescue"
+                    meta_buf["wrap_up_rescued"] = True
+                    meta_buf["a_spoke_frames"] = int(meta_buf.get("a_spoke_frames") or 0) + int(wrap_meta.get("a_spoke_frames") or 0)
+                    meta_buf["b_spoke_frames"] = int(meta_buf.get("b_spoke_frames") or 0) + int(wrap_meta.get("b_spoke_frames") or 0)
 
         st_a, st_b = apply_boundary_pad_and_fade(raw_a, raw_b)
         return st_a, st_b, tx_buf, meta_buf, lang_code
@@ -2241,12 +2474,14 @@ def render_dual_stem_scene(
                 preset_b_path=preset_b_path,
             )
             if decision_verdict.get("should_retry") and max(0, int(max_auto_retries)) > 0:
-                retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
+                retry_ctrl = podcast_decision.build_retry_controls(
                     decision_verdict,
                     base_guidance=eff_guidance,
                     base_tweak=eff_tweak,
                     lang=script_lang,
                 )
+                retry_tweak = str(retry_ctrl["director_tweak"])
+                retry_guidance = float(retry_ctrl["guidance_scale"])
                 flags_summary = "; ".join(decision_verdict.get("flags") or []) or f"score {decision_verdict.get('score')}/100"
                 print(
                     f"[podcast:decision] {sid} take 1 failed QC ({flags_summary}) — auto-retrying once (cfg {retry_guidance:.2f})",
@@ -2254,7 +2489,17 @@ def render_dual_stem_scene(
                 )
                 report(f"{sid} QC flagged ({flags_summary}) · auto-retrying take 2…")
                 attempts_used = 2
-                cand_a, cand_b, cand_tx, cand_meta, _ = _run_attempt(retry_tweak, retry_guidance, 2)
+                cand_a, cand_b, cand_tx, cand_meta, _ = _run_attempt(
+                    retry_tweak,
+                    retry_guidance,
+                    2,
+                    attempt_temp_delta=float(retry_ctrl["temperature_delta"]),
+                    attempt_eop_a=retry_ctrl["eop_bias_a"],
+                    attempt_eop_b=retry_ctrl["eop_bias_b"],
+                    attempt_bc_a=str(retry_ctrl["backchannel_level_a"]),
+                    attempt_bc_b=str(retry_ctrl["backchannel_level_b"]),
+                    use_prev_chain=bool(retry_ctrl["chain_prev_scene"]),
+                )
                 report(f"Scoring {sid} take 2 with {qc_label}…")
                 cand_verdict = podcast_decision.evaluate_chapter_take(
                     project,
@@ -2315,22 +2560,28 @@ def render_dual_stem_scene(
                     active_take_fracs[take_num] = min(0.96, elapsed_s / max(1.0, target_s))
                     _emit_takes_status()
 
+            prof = _take_sampling_profile(take_num, eff_takes, eff_guidance)
+            take_cfg = float(prof["guidance_scale"])
             st_a, st_b, tx_b, m_b, l_code = _run_attempt(
                 eff_tweak,
-                eff_guidance,
+                take_cfg,
                 1,
-                take_tag=f"take {take_num}/{eff_takes}",
+                take_tag=f"take {take_num}/{eff_takes} ({prof['label']})",
+                attempt_temp_delta=float(prof["temperature_delta"]),
+                attempt_eop_a=prof["eop_bias_a"],
+                attempt_eop_b=prof["eop_bias_b"],
                 frame_progress_cb=_take_prog,
                 report_cb=_take_report,
             )
             return {
                 "take_num": take_num,
+                "label": str(prof["label"]),
                 "stem_a": st_a,
                 "stem_b": st_b,
                 "tx": tx_b,
                 "meta": m_b,
                 "lang": l_code,
-                "guidance": eff_guidance,
+                "guidance": take_cfg,
                 "decision": None,
             }
 
@@ -2449,6 +2700,7 @@ def render_dual_stem_scene(
         captured_tx = winner["tx"]
         run_meta = winner["meta"]
         script_lang = winner["lang"]
+        best_guidance = float(winner.get("guidance") or eff_guidance)
 
     # If a caller supplied `min_score_to_replace` (e.g. post-wave sequential recovery),
     # avoid overwriting an existing better-scoring take on disk.
@@ -2484,7 +2736,7 @@ def render_dual_stem_scene(
                 director_tweak=eff_tweak,
                 render_transcript=alt.get("tx"),
                 decision=alt.get("decision"),
-                label=f"Take {int(alt['take_num'])}/{generated_takes}",
+                label=f"Take {int(alt['take_num'])}/{generated_takes}" + (f" · {alt['label']}" if alt.get("label") else ""),
             )
 
     scene["duration_samples"] = int(len(stem_a))
@@ -2738,12 +2990,14 @@ def render_dual_stem_scenes_batch(
             base_g = float(prev_res.get("guidance_scale") or guidance_scale or DEFAULT_GUIDANCE_SCALE)
             base_tw = str(prev_res.get("director_tweak") or director_tweak or "")
             lang_code = str(prev_res.get("language") or "en")
-            retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
+            retry_ctrl = podcast_decision.build_retry_controls(
                 prev_verdict,
                 base_guidance=base_g,
                 base_tweak=base_tw,
                 lang=lang_code,
             )
+            retry_tweak = str(retry_ctrl["director_tweak"])
+            retry_guidance = float(retry_ctrl["guidance_scale"])
             flags_summary = "; ".join(prev_verdict.get("flags") or []) or f"score {prev_score}/100"
             print(
                 f"[podcast:haru] Sequential 1× recovery for {sid} ({rec_num}/{len(flagged_indices)}): "
@@ -2767,11 +3021,16 @@ def render_dual_stem_scenes_batch(
                 director_tweak=retry_tweak,
                 target_duration_s=target_duration_s,
                 language_override=language_override,
-                chain_prev_scene=True,
+                chain_prev_scene=bool(retry_ctrl["chain_prev_scene"]),
                 ensure_server_ready=False,
                 auto_qc=True,
                 max_auto_retries=0,
                 min_score_to_replace=prev_score,
+                temperature_delta=float(retry_ctrl["temperature_delta"]),
+                eop_bias_a=retry_ctrl["eop_bias_a"],
+                eop_bias_b=retry_ctrl["eop_bias_b"],
+                backchannel_level_a=str(retry_ctrl["backchannel_level_a"]),
+                backchannel_level_b=str(retry_ctrl["backchannel_level_b"]),
                 on_frame_progress=_rec_prog,
                 report=report,
             )

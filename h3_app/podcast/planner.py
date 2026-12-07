@@ -62,7 +62,8 @@ For EVERY chapter in `scenes[]` emit:
      * 106–150 s (e.g., 120 s): 5–6 beats (max 6)
      * 151–210 s (e.g., 180 s): 6–7 beats (max 7)
      * 211–300 s (e.g., 240–300 s): 7–8 beats (max 8)
-   - Write each beat as a concise, high-signal talking point (concrete claim, question, stat, story hook, or punchline) with `speaker`, `cue` (3–8 word delivery intent), and `text`—never filler agreement or micro-dialogue.
+   - Write each beat as a concise talking-point note (8–20 words: concrete claim, question, stat, story hook, or punchline—NOT a stiff verbatim teleprompter line) with `speaker`, REQUIRED crisp `cue` (3–8 word high-level intent used to align the partner without spoiling your reveal), and `text`—never filler agreement or micro-dialogue.
+   - Single-source-of-truth rule: put shared context facts in `haru_cues.background` OR inside the beat that reveals them—never duplicate the same numbers/facts across `background`, `situation_a`/`situation_b`, and `display_script`.
    - CRITICAL CLOSING BEAT RULE: The FINAL beat of EVERY chapter MUST be a resolved declarative takeaway or bridge/segue (final chapter: warm complete sign-off)—never an open-ended question.
 4. `haru_cues` (written in the **EXACT SAME LANGUAGE as `display_script`**, NO technical jargon like "frame 0", NO boilerplate like "do not re-introduce the show"):
    - `background`: 2–3 sentences of concrete shared facts, numbers, examples, or stakes both hosts know (single source of truth).
@@ -884,7 +885,8 @@ RULES:
 - `background` should include concrete shared facts, setting, stakes, or witty details both speakers know so they can improvise deeply.
 - `persona_a` and `persona_b` should each be 2–4 vivid sentences describing personality, viewpoint, speaking rhythm, humor, and how they contrast or banter with the other host.
 - `twist` should be one optional mid-conversation producer curveball the user can trigger later while listening live.
-- `first_speaker` must be `"host_a"` or `"host_b"`.
+- `beats` should be 3–4 optional ordered starter talking-point beats (`speaker`: `"host_a"` or `"host_b"`, crisp 3–8 word `cue`, concise talking-point `text`) that kick off the debate naturally without reading like a teleprompter.
+- `first_speaker` must be `"host_a"` or `"host_b"` (matching beat 1's speaker when `beats` is present).
 - `language` must be one of: `"en"`, `"zh"`, `"ja"`, `"ko"`, `"es"`, `"fr"`, `"de"`, `"pt"`, `"ru"`.
 
 Respond with ONLY valid JSON (no markdown commentary outside JSON) matching this schema:
@@ -897,6 +899,11 @@ Respond with ONLY valid JSON (no markdown commentary outside JSON) matching this
   "persona_a": "2–4 sentences describing Host A's persona, speaking rhythm, angle, and banter style...",
   "persona_b": "2–4 sentences describing Host B's contrasting persona, speaking rhythm, humor, and style...",
   "twist": "An optional surprising mid-conversation plot twist or producer cue...",
+  "beats": [
+    {"speaker": "host_a", "cue": "Opening hook + bold claim", "text": "..."},
+    {"speaker": "host_b", "cue": "Playful skepticism + counterexample", "text": "..."},
+    {"speaker": "host_a", "cue": "Double down with concrete story", "text": "..."}
+  ],
   "first_speaker": "host_a"
 }"""
 
@@ -950,7 +957,22 @@ def parse_live_scenario_reply(
     if not topic and not background:
         raise H3Error('The scenario JSON must include at least a "topic" or "background" field.')
 
-    first = _speaker_key(data.get("first_speaker") or "host_a", host_a_name, host_b_name)
+    raw_beats = data.get("beats")
+    beats: list[dict[str, str]] = []
+    if isinstance(raw_beats, list):
+        for item in raw_beats:
+            if not isinstance(item, dict):
+                continue
+            spk = _speaker_key(item.get("speaker") or "host_a", host_a_name, host_b_name)
+            cue = " ".join(str(item.get("cue") or item.get("intent") or "").split()).strip()[:160]
+            txt = " ".join(str(item.get("text") or "").split()).strip()[:500]
+            if not txt and not cue:
+                continue
+            beats.append({"speaker": spk, "cue": cue, "text": txt or cue})
+            if len(beats) >= 16:
+                break
+
+    first = _speaker_key(data.get("first_speaker") or (beats[0]["speaker"] if beats else "host_a"), host_a_name, host_b_name)
     raw_lang = str(data.get("language") or "").strip()
     lang = normalize_language_code(raw_lang, allow_auto=False, allow_inherit=True)
     if not lang:
@@ -971,6 +993,7 @@ def parse_live_scenario_reply(
         "persona_a": persona_a[:1500],
         "persona_b": persona_b[:1500],
         "twist": str(data.get("twist") or "").strip()[:500],
+        "beats": beats,
         "first_speaker": first,
     }
 

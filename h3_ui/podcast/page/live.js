@@ -126,7 +126,7 @@ window.H3PodcastLive = (() => {
       const payload = {
         topic: $("live-topic").value.trim(),
         background: $("live-background").value.trim(),
-        relationship: liveSim.relationship || "",
+        relationship: ($("live-relationship") ? $("live-relationship").value.trim() : (liveSim.relationship || "")),
         persona_a: $("live-persona-a").value.trim(),
         persona_b: $("live-persona-b").value.trim(),
         twist: $("live-twist").value.trim(),
@@ -289,6 +289,7 @@ window.H3PodcastLive = (() => {
       $("live-persona-b").value = sc.persona_b || "";
       $("live-twist").value = sc.twist || "";
       liveSim.relationship = sc.relationship || "";
+      if ($("live-relationship")) $("live-relationship").value = liveSim.relationship;
       liveSim.beats = normalizeBeatsList(sc.beats);
       liveSim.beatsDirty = liveSim.beats.length > 0;
       liveSim.consoleDirty = false;
@@ -754,6 +755,7 @@ window.H3PodcastLive = (() => {
       $("live-persona-b").value = spks.host_b.speaking_style || "";
       $("live-twist").value = "";
       liveSim.relationship = state.project.relationship || "";
+      if ($("live-relationship")) $("live-relationship").value = liveSim.relationship;
       const liveLangSel = $("live-language");
       if (liveLangSel) {
         populateLanguageSelect(liveLangSel, { includeInherit: true, projectLang: state.project.language || state.scriptLanguage });
@@ -1002,8 +1004,11 @@ window.H3PodcastLive = (() => {
         toast(`Loaded "${sc.name}" into Live Director Console.`);
       });
 
-      for (const fieldId of ["live-topic", "live-background", "live-persona-a", "live-persona-b", "live-twist"]) {
-        $(fieldId)?.addEventListener("input", () => { liveSim.consoleDirty = true; });
+      for (const fieldId of ["live-topic", "live-background", "live-relationship", "live-persona-a", "live-persona-b", "live-twist"]) {
+        $(fieldId)?.addEventListener("input", () => {
+          if (fieldId === "live-relationship") liveSim.relationship = $("live-relationship").value.trim();
+          liveSim.consoleDirty = true;
+        });
       }
 
       $("btn-live-scn-toggle").addEventListener("click", () => {

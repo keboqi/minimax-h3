@@ -376,6 +376,10 @@
                       </div>
                     </div>
                   </div>
+                  <label class="field">
+                    <span class="label">Shared Chapter Background &amp; Facts</span>
+                    <textarea id="edit-background" rows="3" placeholder="Concrete shared facts, numbers, setting, or stakes both hosts know (single source of truth)..."></textarea>
+                  </label>
                   <label class="field cue-card cue-a">
                     <span class="row-between">
                       <span class="row-gap-sm">
@@ -384,7 +388,7 @@
                       </span>
                       <span class="role-badge is-a" id="cue-role-a">Opens chapter</span>
                     </span>
-                    <textarea id="edit-situation-a" rows="6" placeholder="Shared scene background facts, Host A's viewpoint, questions, and angles to explore during this time window..."></textarea>
+                    <textarea id="edit-situation-a" rows="4" placeholder="Host A's specific angle, skepticism, questions, or focus in this chapter (shared facts belong above)..."></textarea>
                   </label>
                   <label class="field cue-card cue-b">
                     <span class="row-between">
@@ -394,7 +398,7 @@
                       </span>
                       <span class="role-badge is-b" id="cue-role-b">Listens &amp; responds</span>
                     </span>
-                    <textarea id="edit-situation-b" rows="6" placeholder="Shared scene background facts, Host B's reactive stance, stories, and banter with Host A..."></textarea>
+                    <textarea id="edit-situation-b" rows="4" placeholder="Host B's contrasting angle, playful counter-stance, or stories in this chapter..."></textarea>
                   </label>
                 </div>
               </div>
@@ -561,9 +565,21 @@
                 </div>
                 <label class="field"><span class="label">Gender / Vocal register</span><input type="text" id="card-gender"></label>
                 <label class="field"><span class="label">Persona &amp; conversational style (Haru [Your Persona])</span><textarea id="card-style" rows="6"></textarea></label>
-                <label class="field"><span class="label">Natural backchannels (comma-separated)</span><input type="text" id="card-backchannels"></label>
+                <label class="field"><span class="label">Host relationship &amp; chemistry (Haru [Relationship])</span><input type="text" id="card-relationship" placeholder="Shared dynamic between Host A and Host B (e.g. longtime co-hosts and friendly rivals)..."></label>
+                <div class="grid-2">
+                  <label class="field">
+                    <span class="label">Backchannel frequency (Haru [Your Backchannels])</span>
+                    <select id="card-backchannel-level">
+                      <option value="">Auto (from cues)</option>
+                      <option value="low">Sparse (low)</option>
+                      <option value="mid">Moderate (mid)</option>
+                      <option value="high">Frequent (high)</option>
+                    </select>
+                  </label>
+                  <label class="field"><span class="label">Optional backchannel notes</span><input type="text" id="card-backchannels" placeholder="right, mm-hmm, haha"></label>
+                </div>
                 <div class="info-callout small">
-                  <strong>20 s Continuity Anchor:</strong> The first 20 s of each bound preset stays locked as the acoustic prefix across every chapter, joined with a 3.5 s tail of Chapter k−1.
+                  <strong>12 s Continuity Anchor:</strong> The first 12 s of each bound preset stays locked as the acoustic prefix across every chapter, joined with the steadiest 3.5 s voiced window from Chapter k−1.
                 </div>
               </div>
             </aside>
@@ -1462,12 +1478,16 @@
 
                 <div id="panel-live-personas" class="stack-sm" hidden>
                   <label class="field">
+                    <span class="label">Host Relationship &amp; Chemistry (Haru [Relationship])</span>
+                    <input type="text" id="live-relationship" placeholder="How Host A and Host B relate and play off each other...">
+                  </label>
+                  <label class="field">
                     <span class="label host-a-text">Host A Persona (<span id="live-persona-label-a">Alex</span>)</span>
-                    <textarea id="live-persona-a" rows="5" placeholder="Personality, attitude, speaking rhythm, biases..."></textarea>
+                    <textarea id="live-persona-a" rows="4" placeholder="Personality, attitude, speaking rhythm, biases..."></textarea>
                   </label>
                   <label class="field">
                     <span class="label host-b-text">Host B Persona (<span id="live-persona-label-b">Maya</span>)</span>
-                    <textarea id="live-persona-b" rows="5" placeholder="Personality, attitude, speaking rhythm, humor..."></textarea>
+                    <textarea id="live-persona-b" rows="4" placeholder="Personality, attitude, speaking rhythm, humor..."></textarea>
                   </label>
                 </div>
               </div>

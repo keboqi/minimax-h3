@@ -1003,6 +1003,75 @@ def evaluate_chapter_take(
     }
 
 
+def build_retry_controls(
+    verdict: Mapping[str, Any],
+    *,
+    base_guidance: float = DEFAULT_GUIDANCE_SCALE,
+    base_tweak: str = "",
+    lang: str = "en",
+) -> dict[str, Any]:
+    """Derive acoustic, logit, and continuity controls for a failed chapter QC retry.
+
+    Preserves only the user's existing `base_tweak` without auto-injecting retake
+    text rules into Haru's card; instead adjusts `guidance_scale`, `temperature_delta`,
+    per-host `eop_bias`, `backchannel_level`, and `chain_prev_scene`.
+    """
+    _ = lang
+    defect_keys = list(verdict.get("defect_keys") or [])
+    scores = verdict.get("scores") if isinstance(verdict.get("scores"), Mapping) else {}
+    metrics = verdict.get("local_metrics") if isinstance(verdict.get("local_metrics"), Mapping) else {}
+    guidance = float(base_guidance)
+    temperature_delta = 0.0
+    eop_bias_a: float | None = None
+    eop_bias_b: float | None = None
+    backchannel_level_a = ""
+    backchannel_level_b = ""
+    chain_prev_scene = True
+
+    # Check dead-air / repetition stalls BEFORE low_beats: a stalled take always has low
+    # beat coverage, and tightening guidance on a stall makes dead air / stiffness worse.
+    if "repetition_loop" in defect_keys:
+        guidance -= 0.05
+        temperature_delta = 0.06
+    elif "dead_air" in defect_keys:
+        guidance -= 0.05
+        eop_bias_a = 0.15
+        eop_bias_b = 0.15
+    elif "language_drift" in defect_keys:
+        guidance += 0.08
+        chain_prev_scene = False
+    elif "low_beats" in defect_keys or (isinstance(scores.get("beats"), (int, float)) and scores["beats"] < 55):
+        guidance += 0.10
+        temperature_delta = -0.04
+    elif "rough_ending" in defect_keys:
+        guidance += 0.05
+
+    if "monologue_imbalance" in defect_keys:
+        voiced_a = float(metrics.get("voiced_a_s") or 0.0)
+        voiced_b = float(metrics.get("voiced_b_s") or 0.0)
+        if voiced_a < voiced_b:
+            eop_bias_a = 0.18
+            eop_bias_b = -0.08
+            backchannel_level_a = "high"
+        elif voiced_b < voiced_a:
+            eop_bias_a = -0.08
+            eop_bias_b = 0.18
+            backchannel_level_b = "high"
+
+    guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)
+    existing = str(base_tweak or "").strip()[:500]
+    return {
+        "director_tweak": existing,
+        "guidance_scale": guidance,
+        "temperature_delta": round(temperature_delta, 2),
+        "eop_bias_a": eop_bias_a,
+        "eop_bias_b": eop_bias_b,
+        "backchannel_level_a": backchannel_level_a,
+        "backchannel_level_b": backchannel_level_b,
+        "chain_prev_scene": chain_prev_scene,
+    }
+
+
 def build_retry_plan(
     verdict: Mapping[str, Any],
     *,
@@ -1010,28 +1079,14 @@ def build_retry_plan(
     base_tweak: str = "",
     lang: str = "en",
 ) -> tuple[str, float]:
-    """Derive `(retry_tweak, retry_guidance_scale)` from a failed chapter QC verdict.
-
-    Preserves only the user's existing `base_tweak` without auto-injecting retake
-    instructions into Haru's card on automatic QC retries.
-    """
-    _ = lang
-    defect_keys = list(verdict.get("defect_keys") or [])
-    scores = verdict.get("scores") if isinstance(verdict.get("scores"), Mapping) else {}
-    guidance = float(base_guidance)
-
-    # Check dead-air / repetition stalls BEFORE low_beats: a stalled take always has low
-    # beat coverage, and tightening guidance on a stall makes dead air / stiffness worse.
-    if "repetition_loop" in defect_keys or "dead_air" in defect_keys:
-        guidance -= 0.05
-    elif "low_beats" in defect_keys or (isinstance(scores.get("beats"), (int, float)) and scores["beats"] < 55):
-        guidance += 0.10
-    elif "rough_ending" in defect_keys:
-        guidance += 0.05
-    guidance = round(clamp(guidance, *GUIDANCE_RANGE), 2)
-
-    existing = str(base_tweak or "").strip()[:500]
-    return existing, guidance
+    """Derive `(retry_tweak, retry_guidance_scale)` from a failed chapter QC verdict."""
+    controls = build_retry_controls(
+        verdict,
+        base_guidance=base_guidance,
+        base_tweak=base_tweak,
+        lang=lang,
+    )
+    return str(controls["director_tweak"]), float(controls["guidance_scale"])
 
 
 # ---------------------------------------------------------------------------

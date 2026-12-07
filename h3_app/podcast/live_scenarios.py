@@ -44,7 +44,12 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "Battle-scarred principal systems engineer who has debugged too many 3 AM production outages to buy pure hype. "
             "Sharp, witty, grounded in real failure stories, yet genuinely excited about better tooling."
         ),
-        "twist": "",
+        "twist": "Breaking news: a major tech company just announced it is replacing all junior coding interviews with live AI-orchestration debugging tests.",
+        "beats": [
+            {"speaker": "host_a", "cue": "Bold founder prediction on hand-typed code", "text": "Claim hand-typing syntax will feel like writing assembly within five years as autonomous agents ship full PRs."},
+            {"speaker": "host_b", "cue": "Skeptical pushback + 3 AM outage story", "text": "Push back with a war story about a subtle production race condition where AI confidently wrote a plausible-looking bug."},
+            {"speaker": "host_a", "cue": "Reframe role as 10x systems architect", "text": "Argue that debugging architecture and product judgment is exactly what frees every engineer to operate like a 10x architect."},
+        ],
         "first_speaker": "host_a",
         "guidance_scale": DEFAULT_GUIDANCE_SCALE,
         "builtin": True,
@@ -67,7 +72,12 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "Dry-humored astrophysicist who keeps pulling the conversation back to Occam's razor and natural explanations—"
             "even though you can hear she is secretly thrilled too."
         ),
-        "twist": "",
+        "twist": "Urgent live update: the observatory just noticed the signal shifted frequency right after Earth's deep-space radar pinged Jupiter.",
+        "beats": [
+            {"speaker": "host_a", "cue": "Excited midnight hook on the leaked pulse", "text": "Open urgently on the leaked repeating mathematical pulse from beneath Europa's ice shell and wonder if this is first contact."},
+            {"speaker": "host_b", "cue": "Dry Occam's razor physics check", "text": "Ground the hype with natural possibilities like tidal cryovolcanism, magnetospheric harmonics, or a forgotten probe transponder."},
+            {"speaker": "host_a", "cue": "Press on prime-number pattern + reply dilemma", "text": "Ask what it takes to rule out nature if the pulse counts primes, and debate whether humanity should even reply right away."},
+        ],
         "first_speaker": "host_a",
         "guidance_scale": DEFAULT_GUIDANCE_SCALE,
         "builtin": True,
@@ -90,7 +100,12 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "Deadpan, razor-sharp investor who asks painfully practical questions, cracks up at the pricing tier, "
             "and keeps trying to figure out if this is a prank."
         ),
-        "twist": "",
+        "twist": "Mid-pitch curveball: the live demo toaster in the boardroom just locked its lid until you upgrade to the Platinum Crust subscription.",
+        "beats": [
+            {"speaker": "host_a", "cue": "Hyper-confident buzzword pitch opener", "text": "Pitch the $40M Series A for AI-Powered Smart Toast using computer vision and cloud subscriptions to match browning to biometric mood."},
+            {"speaker": "host_b", "cue": "Deadpan investor reality check on price", "text": "Try not to laugh while asking why anyone would pay $29/month for a Wi-Fi toaster when a $20 dial already makes toast."},
+            {"speaker": "host_a", "cue": "Spin outage flaw as revolutionary feature", "text": "Insist that 'bread-as-a-service' unlocks recurring carb telemetry and call offline mode 'legacy thinking'."},
+        ],
         "first_speaker": "host_a",
         "guidance_scale": DEFAULT_GUIDANCE_SCALE,
         "builtin": True,
@@ -113,7 +128,12 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "思维跳跃、风趣直接的产品设计师，语速轻快爱开玩笑，认为当年照相机没杀死绘画、智能手机反而催生了全民影像，"
             "喜欢拿身边普通人靠新工具逆袭的真实例子和冷幽默反驳悲观论调。"
         ),
-        "twist": "",
+        "twist": "突发插播：刚刷到一条热搜，一部全流程大模型生成的短片拿了海外影展人气奖，评论区彻底吵翻了。",
+        "beats": [
+            {"speaker": "host_a", "cue": "抛出创作同质化与审美疲劳", "text": "指出现在一个人十分钟就能做完配乐、分镜和播客，但网上四平八稳、套路雷同的内容越来越多，观众开始审美疲劳。"},
+            {"speaker": "host_b", "cue": "拿照相机与手机历史反驳悲观论", "text": "拿照相机没杀死绘画、智能手机反倒催生全民影像反驳，举例身边普通人靠新工具低成本做出爆款作品。"},
+            {"speaker": "host_a", "cue": "反问真正不可替代的个人视角", "text": "顺势反问：效率拉满之后，人类创作者最后拼的到底是技术门槛，还是真实的踩坑经历与冒犯感？"},
+        ],
         "first_speaker": "host_a",
         "guidance_scale": DEFAULT_GUIDANCE_SCALE,
         "builtin": True,
@@ -137,7 +157,12 @@ DEFAULT_LIVE_SCENARIOS: tuple[dict[str, Any], ...] = (
             "明るく歯切れのいい声のフードライター。塩むすびと紀州梅を愛するこだわり派で、"
             "相手の思い込みを笑いながら訂正し、温度管理や包装の工夫を具体的なエピソードで楽しく解説する。"
         ),
-        "twist": "",
+        "twist": "速報ネタ：ちょうど今日、有名シェフ監修の高級トリュフ卵かけおにぎりが五百円で発売されたと話題になっている。",
+        "beats": [
+            {"speaker": "host_a", "cue": "工場のおにぎりへの軽いツッコミ", "text": "大のツナマヨ好きとして切り出しつつ、工場で作るコンビニおにぎりって結局どれも同じではと軽くツッコミを入れる。"},
+            {"speaker": "host_b", "cue": "笑いながら約二十度配送と海苔フィルムを解説", "text": "笑いながら訂正し、食べる直前に巻くフィルムと冷蔵庫より高い約二十度前後の専用配送の工夫を具体的に語る。"},
+            {"speaker": "host_a", "cue": "驚きつつツナマヨ対塩むすび対決へ", "text": "裏話に素直に驚きつつ、最後はツナマヨ・鮭派と塩むすび・梅干し派で最強の一個を巡って楽しく火花を散らす。"},
+        ],
         "first_speaker": "host_a",
         "guidance_scale": DEFAULT_GUIDANCE_SCALE,
         "builtin": True,

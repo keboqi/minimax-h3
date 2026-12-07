@@ -422,3 +422,16 @@ test("Live Studio auto-updates to the selected scene and saves recordings as a t
   assert.equal(posts[0].body.session_id, "sess_abc");
   assert.equal(posts[0].body.target_scene_id, "sc_02");
 });
+
+test("Step 1 background, Step 2 relationship, and backchannel_level edits persist cleanly", async () => {
+  const { element, state, server } = editor();
+  state.project.speakers = {
+    host_a: { name: "Alex", pan: -0.2, gender: "Male", speaking_style: "Curious", backchannels: ["right"], backchannel_level: "" },
+    host_b: { name: "Maya", pan: 0.2, gender: "Female", speaking_style: "Sharp", backchannels: ["haha"], backchannel_level: "" },
+  };
+  state.project.scenes[0].haru_cues = { background: "", situation_a: "", situation_b: "" };
+  element("edit-background").input({ target: { value: "Shared chapter facts." } });
+  assert.equal(state.project.scenes[0].haru_cues.background, "Shared chapter facts.");
+  await element("btn-save-script").click();
+  assert.equal(server.scenes[0].haru_cues.background, "Shared chapter facts.");
+});

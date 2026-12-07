@@ -648,6 +648,84 @@ def prepare_haru_reference(source_path: str | Path, target_wav: str | Path) -> P
     )
 
 
+def _select_steadiest_tail(
+    trimmed_prev: np.ndarray,
+    tail_len: int,
+    *,
+    rate: int = SAMPLE_RATE_NATIVE,
+    search_seconds: float = 15.0,
+) -> np.ndarray:
+    """Pick the cleanest, steadiest voiced `tail_len` slice inside the last `search_seconds` of `trimmed_prev`.
+
+    Avoids splicing a trailing sigh, low-energy sign-off, or silence-heavy ending right onto the tail
+    of `ref_audio` where Haru attends most strongly.
+    """
+    if len(trimmed_prev) <= tail_len:
+        return trimmed_prev
+    search_len = max(tail_len, int(round(search_seconds * rate)))
+    window_start_floor = max(0, len(trimmed_prev) - search_len)
+    region = trimmed_prev[window_start_floor:]
+    if len(region) <= tail_len:
+        raw_start = len(trimmed_prev) - tail_len
+        onset = _find_pause_cut(
+            trimmed_prev,
+            raw_start,
+            min(len(trimmed_prev), raw_start + int(0.5 * rate)),
+            rate=rate,
+        )
+        return trimmed_prev[onset:]
+
+    frame_len = max(1, int(round(pcm.FRAME_SECONDS * rate)))
+    n_frames = len(region) // frame_len
+    tail_frames = max(1, tail_len // frame_len)
+    if n_frames <= tail_frames:
+        raw_start = len(trimmed_prev) - tail_len
+        return trimmed_prev[raw_start:]
+
+    reshaped = region[: n_frames * frame_len].reshape(n_frames, frame_len)
+    frame_rms = np.sqrt(np.mean(reshaped ** 2, axis=1))
+    voiced_mask = frame_rms >= TAIL_VOICED_RMS
+
+    stride_frames = max(1, int(round(0.5 / pcm.FRAME_SECONDS)))
+    candidates = list(range(0, n_frames - tail_frames + 1, stride_frames))
+    last_start = n_frames - tail_frames
+    if not candidates or candidates[-1] != last_start:
+        candidates.append(last_start)
+
+    best_start = last_start
+    best_score = -1e9
+    for st in candidates:
+        seg_rms = frame_rms[st : st + tail_frames]
+        seg_voiced = voiced_mask[st : st + tail_frames]
+        voiced_frac = float(np.mean(seg_voiced))
+        if voiced_frac < 0.25:
+            continue
+        voiced_rms = seg_rms[seg_voiced]
+        mean_r = float(np.mean(voiced_rms))
+        std_r = float(np.std(voiced_rms))
+        # Reward consistent voiced speech + mild recency preference so continuity stays natural.
+        norm_cv = min(1.5, std_r / max(mean_r, 1e-6))
+        recency = 0.12 * (st / float(max(1, last_start)))
+        # Penalize near-clipping or overly quiet windows.
+        energy_bonus = min(0.25, mean_r * 1.5)
+        score = voiced_frac - 0.35 * norm_cv + energy_bonus + recency
+        if score > best_score:
+            best_score = score
+            best_start = st
+
+    abs_start = window_start_floor + best_start * frame_len
+    onset = _find_pause_cut(
+        trimmed_prev,
+        abs_start,
+        min(len(trimmed_prev), abs_start + int(0.5 * rate)),
+        rate=rate,
+    )
+    end = min(len(trimmed_prev), onset + tail_len)
+    if end - onset < int(round(MIN_TAIL_VOICED_SECONDS * rate)):
+        onset = max(0, end - tail_len)
+    return trimmed_prev[onset:end]
+
+
 def chain_reference_samples(
     preset_wav: str | Path,
     prev_samples: np.ndarray | None,
@@ -655,7 +733,7 @@ def chain_reference_samples(
     anchor_seconds: float = ANCHOR_SECONDS,
     tail_seconds: float = PREV_TAIL_SECONDS,
 ) -> np.ndarray:
-    """Build `[<=anchor_seconds Shared Preset Anchor] + [<=tail_seconds voiced tail]` with pause-aligned fades and RMS matching."""
+    """Build `[<=anchor_seconds Shared Preset Anchor] + [<=tail_seconds steadiest voiced tail]` with pause-aligned fades and RMS matching."""
     anchor_samples = load_mono_24k(preset_wav)
     max_anchor = int(round(anchor_seconds * SAMPLE_RATE_NATIVE))
     if len(anchor_samples) > max_anchor:
@@ -678,18 +756,7 @@ def chain_reference_samples(
             voiced_end = min(len(arr), (int(voiced[-1]) + 3) * frame_len)
             trimmed_prev = arr[:voiced_end]
             tail_len = int(round(tail_seconds * SAMPLE_RATE_NATIVE))
-            if len(trimmed_prev) > tail_len:
-                raw_start = len(trimmed_prev) - tail_len
-                # Nudge start forward up to 0.5 s to land on a quiet breath/pause onset.
-                onset = _find_pause_cut(
-                    trimmed_prev,
-                    raw_start,
-                    min(len(trimmed_prev), raw_start + int(0.5 * SAMPLE_RATE_NATIVE)),
-                    rate=SAMPLE_RATE_NATIVE,
-                )
-                tail = trimmed_prev[onset:]
-            else:
-                tail = trimmed_prev
+            tail = _select_steadiest_tail(trimmed_prev, tail_len, rate=SAMPLE_RATE_NATIVE)
             tail_rms = rms(tail)
             if len(tail) > 0 and tail_rms >= TAIL_VOICED_RMS:
                 # Gently match tail loudness to anchor RMS so Haru doesn't experience a level jump across the splice.
@@ -928,26 +995,37 @@ def _format_ordered_beats(
     self_tag: str,
     partner_name: str,
     final_beat_tag: str = "",
+    asymmetric: bool = True,
 ) -> list[str]:
-    """Format full two-speaker beat sequence so both Haru sessions follow the same arc on cue."""
-    valid_beats: list[tuple[str, str, str]] = []
+    """Format two-speaker beat sequence so both Haru sessions follow the same arc without spoiling partner reveals.
+
+    When ``asymmetric=True`` (default), a host sees full detail on their own beats (``YOU``) and on the
+    final closing beat, while non-final partner beats that carry a ``cue`` show only the high-level
+    partner cue so reactions stay genuinely audio-driven.
+    """
+    valid_beats: list[tuple[bool, str, str, str]] = []
     for beat in beats:
         if not isinstance(beat, dict):
             continue
         txt = " ".join(str(beat.get("text") or "").split()).strip()
-        if not txt:
+        cue = " ".join(str(beat.get("cue") or beat.get("intent") or "").split()).strip()
+        if not txt and not cue:
             continue
         spk = str(beat.get("speaker") or "host_a").strip().lower()
-        who = self_tag if spk == self_role else partner_name
-        cue = " ".join(str(beat.get("cue") or beat.get("intent") or "").split()).strip()
-        valid_beats.append((who, cue, txt))
+        is_self = spk == self_role
+        who = self_tag if is_self else partner_name
+        valid_beats.append((is_self, who, cue, txt or cue))
 
     lines: list[str] = []
     total = len(valid_beats)
-    for idx, (who, cue, txt) in enumerate(valid_beats, start=1):
+    for idx, (is_self, who, cue, txt) in enumerate(valid_beats, start=1):
         header = f"{who} · {cue}" if cue else who
-        suffix = f" ({final_beat_tag})" if (idx == total and total >= 2 and final_beat_tag) else ""
-        lines.append(f"{idx}. [{header}] {txt}{suffix}")
+        is_final = idx == total and total >= 2 and bool(final_beat_tag)
+        suffix = f" ({final_beat_tag})" if is_final else ""
+        if asymmetric and (not is_self) and cue and (not is_final):
+            lines.append(f"{idx}. [{header}]")
+        else:
+            lines.append(f"{idx}. [{header}] {txt}{suffix}")
     return lines
 
 
@@ -973,6 +1051,8 @@ def compile_render_card(
     include_turn_opener: bool = True,
     include_closing: bool = True,
     is_continuation: bool = False,
+    asymmetric_beats: bool = True,
+    backchannel_level_override: str = "",
 ) -> dict[str, Any]:
     """Build Haru's official trained character card matching `haru/assets/card_templates.json`.
 
@@ -996,7 +1076,10 @@ def compile_render_card(
 
     gender_key = _infer_haru_gender_key(host_cfg)
     gender_val = tmpl["gender"].get(gender_key, "")
-    bc_key = _infer_backchannel_level(backchannels, explicit_level=str(host_cfg.get("backchannel_level") or ""))
+    bc_key = _infer_backchannel_level(
+        backchannels,
+        explicit_level=str(backchannel_level_override or host_cfg.get("backchannel_level") or ""),
+    )
     bc_val = tmpl["backchannel"].get(bc_key, tmpl["backchannel"]["mid"])
     rel_clean = str(relationship or "").strip()
     rel_text = rel_clean if rel_clean else tmpl["relationship_default"].format(name=name, partner=partner_name)
@@ -1043,6 +1126,7 @@ def compile_render_card(
         self_tag=_tmpl_str(tmpl, "self_tag"),
         partner_name=partner_name,
         final_beat_tag=_tmpl_str(tmpl, "final_beat_tag") if include_closing else "",
+        asymmetric=asymmetric_beats,
     )
     if formatted_beats:
         sit_parts.append(_tmpl_str(tmpl, "beats_header") + "\n" + "\n".join(formatted_beats))
@@ -1244,6 +1328,9 @@ def compile_scene_cards(
     language_override: str | None = None,
     beats_override: list[dict[str, Any]] | None = None,
     include_closing: bool = True,
+    asymmetric_beats: bool = True,
+    backchannel_level_a: str = "",
+    backchannel_level_b: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Compile the exact pair of Haru cards (`card_a`, `card_b`, `lang`) for `project['scenes'][scene_index]`."""
     scenes = project.get("scenes") or []
@@ -1284,6 +1371,7 @@ def compile_scene_cards(
         "next_chapter_title": next_title,
         "target_duration_s": eff_duration_s,
         "include_closing": include_closing,
+        "asymmetric_beats": asymmetric_beats,
     }
     card_a = compile_render_card(
         host_a_cfg,
@@ -1291,6 +1379,7 @@ def compile_scene_cards(
         situation=_merge_background_and_situation(shared_bg, str(cues.get("situation_a") or "")),
         is_first_speaker=(first_speaker == "host_a"),
         self_role="host_a",
+        backchannel_level_override=backchannel_level_a,
         **common_kwargs,
     )
     card_b = compile_render_card(
@@ -1299,6 +1388,7 @@ def compile_scene_cards(
         situation=_merge_background_and_situation(shared_bg, str(cues.get("situation_b") or "")),
         is_first_speaker=(first_speaker == "host_b"),
         self_role="host_b",
+        backchannel_level_override=backchannel_level_b,
         **common_kwargs,
     )
     return card_a, card_b, script_lang
