@@ -27,8 +27,11 @@ on the right always shows the selection or the window under the playhead.
 
 1. Pick **Swap** to replace a character or subject, or **Edit** to change objects, background, weather or light. Each
    has its own LoRA and six-step schedule.
-2. Set **Start** and **End** on the timeline. One render comes in steps of 17 frames, from 90 to 345 at 24 fps (3.75 to
-   14.4 seconds), and rounds down to the nearest allowed length. Longer selections render in windows.
+2. Set **Start** and **End** on the timeline. One native pass comes in steps of 17 frames, from 90 to 345 at 24 fps
+   (3.75 to 14.4 seconds), and rounds down to the nearest allowed length. Raising **Longest window** past 14.4 s
+   (up to 59.7 s / 1433 frames) renders long unbroken shots with ComfyUI's sequential context windows (4 sequential +
+   2 joint steps, 226f / 39f overlap, matching Remake's 6-step keyframe schedule); selections longer than Longest window
+   still split into cut-aligned Remake windows.
 3. Move the playhead to a frame and press **Extract frame**. It fills the first empty slot with its frame number, and a
    numbered marker appears under the timeline.
 4. Type the change under the picture and press **Quick edit**. Qwen Image 2.1's Fast preset repaints the frame right

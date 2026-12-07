@@ -67,7 +67,7 @@ from h3_models import MODEL_SPECS, QWEN35_H3_FILENAMES
 from h3_app.workflows.regenerate import add_regenerate_model
 from h3_app.workflows.latent_upscale import add_h3_latent_upscale
 from h3_app.graph import Graph
-from h3_app.remake.model import refine_tail_steps
+from h3_app.remake.model import refine_tail_steps, remake_context_window_plan
 from h3_app.model_types import ModelConfig, trt_vae_engine_name
 from h3_app.policy import (
     frame_length,
@@ -1659,6 +1659,11 @@ def build_remake_graph(
     ``held_frames`` is a clip of the previous window's render that starts this one, in every pass.
     """
     o = H3GraphOptions(**settings)
+    context_windows = remake_context_window_plan(
+        int(frames), latent_upscale=o.latent_upscale_model_name is not None,
+    )
+    if context_windows is not None and str(o.cache_mode).strip().lower() != "off":
+        o = replace(o, cache_mode="Off")
     graph = Graph()
     model_ref, clip_ref, video_vae_ref, audio_vae_ref = _add_options_model_stack(
         graph, o, "veda_t2va", adapter_lora_name=lora_name,
@@ -1682,6 +1687,7 @@ def build_remake_graph(
         encoder_settings={
             **({"video_encoder": o.video_encoder} if o.video_encoder != "Original" else {}),
             "frames": int(frames),
+            **({"timestamp_frames": int(context_windows["context_length"])} if context_windows is not None else {}),
             "encoder_small_input": o.encoder_small_input,
         },
     )
@@ -1700,6 +1706,7 @@ def build_remake_graph(
         "pins": (", ".join("-" if pin is None else str(int(pin)) for pin in pins)
                  if any(pin is not None for pin in pins) else ""),
         "frames": int(frames),
+        **({"timestamp_frames": int(context_windows["context_length"])} if context_windows is not None else {}),
         **{f"ref_{index}": Graph.out(graph.add("LoadImage", image=path))
            for index, path in enumerate(pictures, 1)},
     }
@@ -1745,6 +1752,7 @@ def build_remake_graph(
         manual_sigmas=sigmas,
         noise_ref=Graph.out(noise),
         prepare_refinement=lambda latent: hold_frames(Graph.out(graph.add("RemakeHoldAudio", latent=latent))),
+        context_windows=context_windows,
     )
     return graph.nodes
 

@@ -23,10 +23,10 @@ from h3_app.catalog import (
 )
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_app.remake import DEFAULT_SHORT_EDGE, FPS, MAX_PICTURES, SHORT_EDGES
+from h3_app.remake import DEFAULT_SHORT_EDGE, FPS, MAX_PICTURES, SHORT_EDGES, SINGLE_WINDOW_MAX_FRAMES
 from h3_app.remake.model import SECTIONS
 from h3_app.remake.project import Selection
-from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, LENGTHS, needs_windows
+from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, WINDOW_CHOICES, needs_windows
 
 from .engines.remake import EDIT_MODELS, READY, RemakeHandlers, next_run_details, readiness_message, readiness_step
 from .job_bindings import owned_generation
@@ -167,7 +167,8 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
             "short_edges": list(SHORT_EDGES), "short_edge": DEFAULT_SHORT_EDGE,
             "edit_models": [{"id": model.id, "label": model.label} for model in EDIT_MODELS
                             if gpu or model.id == "gpt_image"],
-            "lengths": list(LENGTHS), "max_window": DEFAULT_WINDOW_FRAMES,
+            "lengths": list(WINDOW_CHOICES), "max_window": DEFAULT_WINDOW_FRAMES,
+            "single_window_max": SINGLE_WINDOW_MAX_FRAMES,
             "incoming_source": incoming,
             "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                        "openai_models": list(OPENAI_PROMPT_MODELS), "openai_model": DEFAULT_OPENAI_PROMPT_MODEL},

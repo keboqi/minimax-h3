@@ -1870,8 +1870,10 @@ import {
       $("edit-model").replaceChildren(...state.boot.edit_models.map((model) => h("option", {value: model.id}, model.label)));
       // Not `editModel`: that was saved for everyone, so it would hold them on the old default.
       if (state.boot.edit_models.some((model) => model.id === prefs.editWith)) $("edit-model").value = prefs.editWith;
+      const singleMax = state.boot.single_window_max ?? 345;
       $("max-window").replaceChildren(...state.boot.lengths.map((length) =>
-        h("option", {value: length}, `${(length / fps()).toFixed(1)} s (${length} frames)`)));
+        h("option", {value: length},
+          `${(length / fps()).toFixed(1)} s (${length} frames${length > singleMax ? " · sequential windows" : ""})`)));
       renderGlobalLlm();
       watchGlobalLlm((llm) => {
         if (state.boot) state.boot.global_llm = llm;

@@ -152,6 +152,7 @@ def generate(
         prepared = yield from prepare_h3(
             request, services, runtime, requested_values, started, progress,
             encode_continuation_video=bool(storyboard and storyboard.continuation_video),
+            remake_frames=(remake.frames if remake is not None else None),
         )
 
         progress(0, desc="Building ComfyUI workflow")

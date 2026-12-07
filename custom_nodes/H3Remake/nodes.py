@@ -67,8 +67,8 @@ class RemakeConditioning:
                 "pins": ("STRING", {"default": "", "tooltip": "Optional: one output frame per reference image, e.g. "
                                                               "'12, 190'. Each reference is then pinned as a keyframe "
                                                               "at that frame for the first part of the denoise."}),
-                "frames": ("INT", {"default": 124, "min": 90, "max": 345, "step": 17,
-                                   "tooltip": "Output length at 24 fps, 17n+5."}),
+                "frames": ("INT", {"default": 124, "min": 90, "max": 1433, "step": 17,
+                                   "tooltip": "Output length at 24 fps, 17n+5 (over 345 frames uses sequential context windows)."}),
                 "short_edge": ("INT", {"default": 480, "min": 480, "max": 736, "step": 32,
                                        "tooltip": "480 (832x480 for 16:9) or 736 (1280x736)."}),
             },
@@ -78,6 +78,10 @@ class RemakeConditioning:
                 "ref_2": ("IMAGE",),
                 "ref_3": ("IMAGE",),
                 "ref_4": ("IMAGE",),
+                "timestamp_frames": ("INT", {"default": 0, "min": 0, "max": 1433, "step": 1,
+                                             "tooltip": "Optional: emit <Video 1> timestamp tokens for this frame length "
+                                                        "(used with MiniMaxH3ContextWindows so timestamps match each sliced window; "
+                                                        "0 uses the full output length)."}),
             },
         }
 
@@ -87,7 +91,7 @@ class RemakeConditioning:
     CATEGORY = "Viggle Remake"
 
     def run(self, clip, vae, audio_vae, source, prompt, ref_1, pins, frames, short_edge,
-            audio=None, ref_2=None, ref_3=None, ref_4=None):
+            audio=None, ref_2=None, ref_3=None, ref_4=None, timestamp_frames=0):
         nf, se = frames, short_edge
         refs = [r[:1, ..., :3] for r in (ref_1, ref_2, ref_3, ref_4) if r is not None]
         # Local change: "-" leaves that reference unpinned.
@@ -108,7 +112,9 @@ class RemakeConditioning:
         assert source.shape[0] == nf, f"the source has {source.shape[0]} frames, {nf} needed"
 
         # text only: one label per 2 fps block of the source, one per reference, then the prompt, each tokenized on its own
-        segments = ["<Video 1>: ", *["<%.1f seconds>" % s for s in stamps(nf)],
+        # Local change: when sampling a long clip via context windows, match timestamps to the sliced window length.
+        stamp_frames = int(timestamp_frames) if timestamp_frames and int(timestamp_frames) > 0 else nf
+        segments = ["<Video 1>: ", *["<%.1f seconds>" % s for s in stamps(stamp_frames)],
                     *["<Picture %d>: " % (i + 1) for i in range(len(refs))], prompt]
         tokens = {"qwen3vl_32b": [[t for s in segments for t in clip.tokenize(s)["qwen3vl_32b"][0]]]}
         positive = clip.encode_from_tokens_scheduled(tokens)

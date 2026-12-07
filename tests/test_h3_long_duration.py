@@ -319,5 +319,108 @@ class LongDurationWorkflowGraphTests(unittest.TestCase):
                 JOBS.store = previous_store
 
 
+class RemakeLongWindowTests(unittest.TestCase):
+    def _remake_graph(self, *, frames: int, latent_upscale_model_name=None, held_frames=None, cache_mode="Off"):
+        settings = {
+            key: value
+            for key, value in H3_DEFAULTS.items()
+            if key not in {
+                "prompt", "first_image", "last_image", "semantic_bridge", "semantic_bridge_alpha",
+                "voice_reference_audios", "latent_upscale_model_name", "cache_mode", "width", "height", "duration",
+            }
+        }
+        return h3.build_remake_graph(
+            prompt="subject_definitions:\nA\nsummary:\nB\nretention_analysis:\nC\ndetailed_description:\nD\noverall_soundscape:\nE\nnon_diegetic_music:\nF",
+            source_video="source.mp4",
+            pictures=["edit.png"],
+            pins=(0,),
+            frames=frames,
+            held_frames=held_frames,
+            lora_name="remake_swap.safetensors",
+            sigmas="1.0, 0.990476, 0.965243, 0.923077, 0.8, 0.631579, 0.0",
+            keyframe_until=0.9,
+            width=1920 if latent_upscale_model_name else 832,
+            height=1088 if latent_upscale_model_name else 480,
+            duration=frames / 24.0,
+            latent_upscale_model_name=latent_upscale_model_name,
+            cache_mode=cache_mode,
+            **settings,
+        )
+
+    def test_remake_context_window_plan_activates_only_above_345_frames(self):
+        from h3_app.remake import (
+            MAX_FRAMES, REMAKE_CONTEXT_WINDOW_FRAMES, REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES,
+            SINGLE_WINDOW_MAX_FRAMES, frames_for_seconds, remake_context_window_plan,
+        )
+        from h3_app.remake.windows import LONG_WINDOW_CHOICES, WINDOW_CHOICES, plan_windows
+
+        self.assertIsNone(remake_context_window_plan(SINGLE_WINDOW_MAX_FRAMES))
+        self.assertEqual(frames_for_seconds(60), MAX_FRAMES)
+        self.assertLessEqual(MAX_FRAMES / 24.0, H3_MAX_DURATION_SECONDS)
+        for length in LONG_WINDOW_CHOICES:
+            self.assertIn(length, WINDOW_CHOICES)
+            self.assertEqual((length - 5) % 17, 0)
+
+        plan = remake_context_window_plan(719, latent_upscale=True)
+        self.assertIsNotNone(plan)
+        assert plan is not None
+        self.assertEqual(plan["context_length"], REMAKE_CONTEXT_WINDOW_FRAMES)
+        self.assertEqual(plan["stage2_context_length"], REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES)
+        self.assertEqual((plan["sequential_steps"], plan["joint_steps"]), (4, 2))
+        self.assertGreater(plan["stage1_windows"], 1)
+        self.assertGreater(plan["stage2_windows"], plan["stage1_windows"])
+
+        # A 30 s unbroken shot with max_frames=719 stays a single Remake window; longer selections still split on cuts.
+        single = plan_windows(719, [], max_frames=719)
+        self.assertEqual(len(single), 1)
+        split = plan_windows(900, [500], max_frames=719)
+        self.assertEqual(len(split), 2)
+        self.assertFalse(split[1]["continues"])
+
+    def test_remake_short_window_has_no_context_windows_or_timestamp_override(self):
+        graph = self._remake_graph(frames=226)
+        self.assertEqual(nodes(graph, H3_CONTEXT_WINDOWS_NODE), [])
+        (_, cond), = nodes(graph, "RemakeConditioning")
+        self.assertNotIn("timestamp_frames", cond)
+
+    def test_remake_long_window_wires_sequential_context_windows_and_timestamp_frames(self):
+        from h3_app.remake import REMAKE_CONTEXT_WINDOW_FRAMES, REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES
+
+        single = self._remake_graph(frames=719, cache_mode="Spectrum")
+        self.assertEqual(nodes(single, "SpectrumApplyMiniMaxH3"), [])
+        (_, cond), = nodes(single, "RemakeConditioning")
+        self.assertEqual(cond["frames"], 719)
+        self.assertEqual(cond["timestamp_frames"], REMAKE_CONTEXT_WINDOW_FRAMES)
+        (cw_id, cw), = nodes(single, H3_CONTEXT_WINDOWS_NODE)
+        self.assertEqual(cw["context_length"], REMAKE_CONTEXT_WINDOW_FRAMES)
+        self.assertEqual(cw["sequential_steps"], 4)
+        self.assertEqual(cw["carry_frames"], H3_CONTEXT_WINDOW_CARRY_FRAMES)
+        self.assertFalse(cw["freenoise"])
+        (_, guider), = nodes(single, "BasicGuider")
+        self.assertEqual(guider["model"], [cw_id, 0])
+
+        upscaled = self._remake_graph(frames=719, latent_upscale_model_name="upscale.pth", held_frames="prev.mp4")
+        cws = dict(nodes(upscaled, H3_CONTEXT_WINDOWS_NODE))
+        self.assertEqual(len(cws), 2)
+        stage1 = next(inputs for inputs in cws.values() if inputs["sequential_steps"] > 0)
+        stage2 = next(inputs for inputs in cws.values() if inputs["sequential_steps"] == 0)
+        self.assertEqual(stage1["context_length"], REMAKE_CONTEXT_WINDOW_FRAMES)
+        self.assertEqual(stage1["sequential_steps"], 4)
+        self.assertEqual(stage2["context_length"], REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES)
+        self.assertEqual(stage2["sequential_steps"], 0)
+        self.assertEqual(len(nodes(upscaled, "RemakeHoldFrames")), 2)
+
+    def test_remake_ui_text_and_next_run_report_long_windows(self):
+        from h3_ui.engines.remake import next_run_details, selection_text
+
+        self.assertIn("sequential context windows", selection_text(0, 30, max_window=719))
+        self.assertNotIn("sequential context windows", selection_text(0, 10, max_window=226))
+        details = next_run_details(
+            {"model_profile": "Original"}, "Swap", None, 0, 30, 480, 1, True, max_window=719,
+        )
+        self.assertIn("sequential context windows", details["context"])
+        self.assertTrue(any("4 sequential + 2 joint" in note for note in details["notes"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,7 @@ from h3_app.policy import (
     validate_image_frame_count,
 )
 from h3_app.progress import ProgressCallback
+from h3_app.remake.model import remake_context_window_plan
 from h3_app.settings import ResolvedSettings
 from h3_app.status import progress_status
 from h3_app.workflows.h3 import required_nodes_for, turbo_required_nodes
@@ -627,6 +628,7 @@ def prepare_h3(
     progress: ProgressCallback,
     *,
     encode_continuation_video: bool = False,
+    remake_frames: int | None = None,
 ) -> Generator[GenerationUpdate, None, PreparedH3]:
     voice_refs = active_fl2va_voice_references(
         request.media.mode,
@@ -763,15 +765,20 @@ def prepare_h3(
     yield from _check_backend_extras(
         request, services, available, use_lightvae=use_lightvae, started=started, progress=progress, models=models
     )
-    context_windows = h3_context_window_plan(
-        request.output.result_format,
-        resolved_width,
-        resolved_height,
-        request.output.duration,
-        effective_steps,
-        latent_upscale=bool(request.finishing.latent_upscale),
-        turbo_variant=turbo.selected_turbo if turbo.use_turbo else None,
-    )
+    if remake_frames is not None:
+        context_windows = remake_context_window_plan(
+            remake_frames, latent_upscale=bool(request.finishing.latent_upscale)
+        )
+    else:
+        context_windows = h3_context_window_plan(
+            request.output.result_format,
+            resolved_width,
+            resolved_height,
+            request.output.duration,
+            effective_steps,
+            latent_upscale=bool(request.finishing.latent_upscale),
+            turbo_variant=turbo.selected_turbo if turbo.use_turbo else None,
+        )
     window_policy_duration = (
         context_windows["context_length"] / 24.0
         if context_windows is not None

@@ -32,8 +32,9 @@ from h3_app.project_transfer import build_clear_takes_outcome
 from h3_app.prompt_writers.remake import enhance_remake_prompt
 from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
 from h3_app.remake import (
-    AUTO_SHORT_EDGE, DEFAULT_SHORT_EDGE, EDIT, FPS, MAX_PICTURES, MIN_FRAMES, RECOMMENDED_MAX_FRAMES, SHORT_EDGES, SWAP,
-    RenderSize, check_pins, frames_for_seconds, missing_sections, output_size, render_size,
+    AUTO_SHORT_EDGE, DEFAULT_SHORT_EDGE, EDIT, FPS, MAX_PICTURES, MIN_FRAMES, RECOMMENDED_MAX_FRAMES,
+    REMAKE_CONTEXT_WINDOW_FRAMES, SHORT_EDGES, SINGLE_WINDOW_MAX_FRAMES, SWAP,
+    RenderSize, check_pins, frames_for_seconds, missing_sections, output_size, remake_context_window_plan, render_size,
 )
 from h3_app.remake.align import align_image, comparison, load_image, measure_drift
 from h3_app.remake.media import extract_frame, filmstrip, frame_seconds, has_untouched_source, splice_into_source, trim_source
@@ -201,17 +202,20 @@ def clock(frames: int) -> str:
 
 
 
-def selection_text(start, end, max_window: int = 345) -> str:
+def selection_text(start, end, max_window: int = SINGLE_WINDOW_MAX_FRAMES) -> str:
     if needs_windows(start, end, max_window):
         seconds = selection_frames(start, end) / FPS
+        extra = " · sequential context windows" if int(max_window) > SINGLE_WINDOW_MAX_FRAMES else ""
         return (f"**{seconds:.2f} s** · longer than one window, so this renders in windows of up to "
-                f"{int(max_window) / FPS:.1f} s")
+                f"{int(max_window) / FPS:.1f} s{extra}")
     try:
-        frames = selected_frames(start, end)
+        frames = render_frames(start, end, max_window)
     except H3Error:
         return f"Select at least {MIN_FRAMES / FPS:.2f} seconds."
     text = f"**{frames / FPS:.2f} s** · {frames} frames at {FPS} fps · frames come in steps of 17"
-    if frames > RECOMMENDED_MAX_FRAMES:
+    if frames > SINGLE_WINDOW_MAX_FRAMES:
+        text += " · sequential context windows (4 + 2 joint)"
+    elif frames > RECOMMENDED_MAX_FRAMES:
         text += f" · Viggle recommends {RECOMMENDED_MAX_FRAMES} or fewer"
     return text
 
@@ -279,6 +283,7 @@ def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short
     duration = "Set by the selection"
     windowed = needs_windows(start, end, max_window)
     reused = False
+    remade_frames = 0
     try:
         remade_frames = render_frames(start, end, max_window)
         duration = f"{remade_frames / FPS:.2f} s"
@@ -292,8 +297,12 @@ def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short
                 duration = f"{remade_frames / FPS:.2f} s remade → {metadata.duration:.2f} s full"
     except H3Error:
         pass
+    long_window_frames = int(max_window) if windowed else remade_frames
+    context_windows = remake_context_window_plan(long_window_frames, latent_upscale=upscale)
     context = [f"Remake {mode} LoRA", f"{picture_count} edited frame{'' if picture_count == 1 else 's'}",
                "frames pinned" if pin_frames else "not pinned", "source audio kept"]
+    if context_windows is not None:
+        context.append("sequential context windows")
     if windowed:
         context.append("rendered in windows")
     if reused:
@@ -308,6 +317,13 @@ def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short
         notes.append(f"Untested pairing: {profile} isn't the stock FL2VA base Remake documents.")
     if upscale:
         notes.append("Untested: latent upscale refines with the Remake LoRA, which Viggle doesn't document.")
+    if context_windows is not None:
+        notes.append(
+            f"Experimental: windows over {SINGLE_WINDOW_MAX_FRAMES / FPS:.1f} s use sequential context windows "
+            f"({context_windows['sequential_steps']} sequential + {context_windows['joint_steps']} joint steps, "
+            f"{REMAKE_CONTEXT_WINDOW_FRAMES}f / {context_windows['context_overlap']}f overlap) and disable "
+            "sampling cache acceleration."
+        )
     return {"profile": profile, "output": f"{size} · {duration}", "sampling": "6 steps · Euler",
             "context": context, "notes": notes}
 

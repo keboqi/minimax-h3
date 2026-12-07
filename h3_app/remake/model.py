@@ -6,12 +6,25 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from h3_app.catalog import (
+    H3_CONTEXT_WINDOW_CARRY_FRAMES,
+    H3_CONTEXT_WINDOW_FUSE_METHOD,
+    H3_CONTEXT_WINDOW_OVERLAP_FRAMES,
+)
 from h3_app.errors import H3Error
+from h3_app.policy import h3_context_window_count
 
 FPS = 24
-MIN_FRAMES, MAX_FRAMES = 90, 345
-# Viggle recommends staying at or below this length.
+MIN_FRAMES = 90
+# Native Viggle single-pass limit (14.4 s); windows longer than this use sequential context windows.
+SINGLE_WINDOW_MAX_FRAMES = 345
+# Up to ~60 s (17*84 + 5 = 1433 frames, 59.7 s <= H3's 60 s duration cap).
+MAX_FRAMES = 1433
+# Viggle recommends staying at or below this length for single-pass runs.
 RECOMMENDED_MAX_FRAMES = 294
+# Remake carries <Video 1> alongside target (2x video tokens), so Stage 1 windows stay at Viggle's 9.4 s default.
+REMAKE_CONTEXT_WINDOW_FRAMES = 226
+REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES = 124
 SHORT_EDGES = tuple(range(480, 737, 32))
 # Follows the source: the finished video matches its shape and, up to a limit, its size.
 AUTO_SHORT_EDGE = 0
@@ -63,6 +76,34 @@ class RemakeGraph:
     @property
     def sigmas(self) -> str:
         return SIGMAS[self.mode]
+
+
+def remake_context_window_plan(frames: int, *, latent_upscale: bool = False) -> dict[str, Any] | None:
+    """Sequential context-window plan for a long Remake window (>345 frames / 14.4 s), else None.
+
+    Uses 4 sequential + 2 joint steps, aligning with Remake's 6-step schedule where pinned
+    keyframes hold for the first 4 steps (sigma >= 0.9) and release for the last 2.
+    """
+    total = int(frames)
+    if total <= SINGLE_WINDOW_MAX_FRAMES:
+        return None
+    overlap = H3_CONTEXT_WINDOW_OVERLAP_FRAMES
+    stage1_len = REMAKE_CONTEXT_WINDOW_FRAMES
+    stage2_len = REMAKE_CONTEXT_WINDOW_STAGE2_FRAMES if latent_upscale else None
+    return {
+        "frames": total,
+        "context_length": stage1_len,
+        "stage2_context_length": stage2_len,
+        "context_overlap": overlap,
+        "carry_frames": H3_CONTEXT_WINDOW_CARRY_FRAMES,
+        "fuse_method": H3_CONTEXT_WINDOW_FUSE_METHOD,
+        "sequential_steps": 4,
+        "joint_steps": 2,
+        "stage1_windows": h3_context_window_count(total, stage1_len, overlap),
+        "stage2_windows": (
+            h3_context_window_count(total, stage2_len, overlap) if stage2_len is not None else 0
+        ),
+    }
 
 
 def frames_for_seconds(seconds: float) -> int:

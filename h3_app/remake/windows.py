@@ -6,9 +6,12 @@ from typing import Any, Iterable
 
 from h3_app.errors import H3Error
 
-from .model import FPS, MAX_FRAMES, MIN_FRAMES, frames_for_seconds
+from .model import FPS, MAX_FRAMES, MIN_FRAMES, SINGLE_WINDOW_MAX_FRAMES, frames_for_seconds
 
 LENGTHS = tuple(range(MIN_FRAMES, MAX_FRAMES + 1, 17))
+# UI Longest-window presets: every 17-frame native step up to 14.4 s, plus long sequential-window steps up to ~60 s.
+LONG_WINDOW_CHOICES = (481, 719, 1076, MAX_FRAMES)
+WINDOW_CHOICES = tuple(range(MIN_FRAMES, SINGLE_WINDOW_MAX_FRAMES + 1, 17)) + LONG_WINDOW_CHOICES
 DEFAULT_WINDOW_FRAMES = 226
 # Viggle's hop: a continuing window starts on this many frames of the render before it.
 HOLD_FRAMES = 17
