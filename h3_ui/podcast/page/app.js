@@ -1,7 +1,7 @@
 "use strict";
 
 (() => {
-  const { $, h, createToast, createClient } = window.H3PageCommon;
+  const { $, h, createToast, createClient, activeLlmBanner, watchGlobalLlm } = window.H3PageCommon;
   const api = createClient("/podcast/api");
   const { toast, guard } = createToast();
 
@@ -608,14 +608,16 @@
     }
   }
 
-  const currentWriterPayload = () => ({
-    backend: $("writer-backend").value,
-    gemini_model: $("writer-gemini-model").value,
-    gemini_api_key: $("writer-backend").value === "Gemini" ? $("writer-api-key").value : "",
-    openai_model: $("writer-openai-model").value,
-    openai_api_key: $("writer-backend").value !== "Gemini" ? $("writer-api-key").value : "",
-    openai_base_url: $("writer-base-url").value,
-  });
+  const currentWriterPayload = () => ({ backend: "global" });
+
+  const renderGlobalLlmBanner = () => {
+    const box = $("podcast-llm-banner");
+    if (!box) return;
+    box.replaceChildren(activeLlmBanner(state.boot?.global_llm, {
+      note: "Script planner, SFX cues, and Live scenario writer use the global LLM configured in System.",
+      onFallback: toast,
+    }));
+  };
 
   const mixer = window.H3PodcastMixer.createMixer({ $, h, toast, fmtTime, getState: () => state });
   const liveSim = window.H3PodcastLive.createLiveController({
@@ -2788,12 +2790,6 @@
     ["tab-writer-paste", "panel-writer-paste"],
   ]);
 
-  $("writer-backend").addEventListener("change", (e) => {
-    const isGemini = e.target.value === "Gemini";
-    $("writer-gemini-wrap").hidden = !isGemini;
-    $("writer-openai-wrap").hidden = isGemini;
-  });
-
   $("btn-copy-script-prompt").addEventListener("click", guard(async () => {
     if (!state.project) return;
     await withBusyOp("script_prompt", "btn-copy-script-prompt", "Building Prompt…", async () => {
@@ -3645,10 +3641,11 @@
     $("serving-backend").replaceChildren(...(boot.serving_backends || []).map((b) =>
       h("option", { value: b.id, text: b.label }),
     ));
-    $("writer-gemini-model").replaceChildren(...(boot.writer?.gemini_models || []).map((m) =>
-      h("option", { value: m, selected: m === boot.writer?.gemini_model, text: m }),
-    ));
-    $("writer-openai-model").value = boot.writer?.openai_models?.[0] || "gpt-4.1";
+    renderGlobalLlmBanner();
+    watchGlobalLlm((llm) => {
+      if (state.boot) state.boot.global_llm = llm;
+      renderGlobalLlmBanner();
+    });
     $("asr-engine").replaceChildren(...(boot.asr_engines || []).map((e) =>
       h("option", { value: e.id, text: e.label }),
     ));

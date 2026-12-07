@@ -6,6 +6,8 @@ from typing import Any, Sequence
 
 from h3_app.catalog import DEFAULT_OPENAI_PROMPT_MODEL
 from h3_app.config import RuntimeConfig
+from h3_app.llm.client import resolve_target
+from h3_app.llm.config import PROVIDER_BASALT, PROVIDER_GEMINI
 from h3_app.remake import FPS, SECTIONS, missing_sections
 
 from . import common
@@ -54,10 +56,12 @@ def enhance_remake_prompt(
     previous_prompt: str = "",
     carried_picture: int | None = None,
 ) -> tuple[str, str]:
-    """The writer's reply and its status; only Gemini reads the source clip itself."""
+    """The writer's reply and its status; Gemini and Local Basalt read the source clip directly."""
+    target_provider = resolve_target(backend=backend).provider
+    reads_video = target_provider in {PROVIDER_GEMINI, PROVIDER_BASALT}
     media = [(f"<Picture {index}>, the frame carried from the previous window" if index == carried_picture
               else f"<Picture {index}>, a painted frame", path) for index, path in enumerate(pictures, 1)]
-    if backend == "Gemini":
+    if reads_video:
         media.insert(0, ("<Video 1>, the source video", source_clip))
     prompt, status = common.write_prompt(
         prompt=request,
@@ -75,7 +79,7 @@ def enhance_remake_prompt(
     )
     if "failed" in status:
         return prompt, status
-    if backend != "Gemini":
+    if not reads_video:
         status += " This service can't read video, so it only saw your painted frames."
     missing = missing_sections(prompt)
     if missing:

@@ -128,10 +128,7 @@ export function createBatch({state, $, h, api, toast, NO_GPU, flushEdits, isRunn
     renderChip();
     if (!$("batch-dialog").open) return;
     const batch = batchState.batch;
-    const svc = writerService?.() || {};
-    const writerDesc = svc.prompt_writer_backend === "OpenAI-compatible"
-      ? `OpenAI-compatible (${svc.openai_model || "default"})`
-      : `Gemini (${svc.gemini_prompt_model || state.boot?.writer?.gemini_model || "default"})`;
+    const writerDesc = state.boot?.global_llm?.summary || "Global LLM (System)";
     const nodes = [
       h("p", {class: "small muted"}, `Runs Auto-produce on each selected project in turn using ${writerDesc} for unprepared scripts. Runs on the server, so this page can be closed.`),
     ];

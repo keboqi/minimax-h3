@@ -285,11 +285,8 @@ export function createPicturesAndPromptUI(ctx) {
     $("suggestion").textContent = state.suggestion;
     renderSuggestionSections(text, state.suggestion);
     $("undo").hidden = state.previous === null;
-    const openai = $("writer-backend").value !== "Gemini";
-    $("writer-line").textContent = openai ? "OpenAI-compatible services only see the frames." : "Gemini reads the clip and the frames.";
-    $("writer-gemini-note").hidden = openai;
-    $("writer-key-row").hidden = !openai;
-    $("writer-url-row").hidden = !openai;
+    const llm = state.boot?.global_llm;
+    $("writer-line").textContent = llm?.summary || "Global LLM (System)";
   };
 
   const mergeSuggestedSection = (name) => {

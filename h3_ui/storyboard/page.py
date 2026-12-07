@@ -32,7 +32,7 @@ from h3_app.storyboard import clip, subtitles
 from h3_app.storyboard.model import MAX_TAKES_PER_RUN, OVERLAP_FRAMES
 
 from ..job_admission import execute_accepted
-from ..page_fields import spool_upload
+from ..page_fields import global_llm_summary, spool_upload
 from ..page_routes import install_static_page, interrupt_active_run, owner_of, session_of
 # Compatibility exports for existing callers.
 from ..page_runs import Run as Run, Runs as Runs, guarded as guarded
@@ -266,6 +266,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             "enhance": handlers.services.enhance_prompt is not None,
             "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_default": DEFAULT_GEMINI_PROMPT_MODEL,
                        "openai_models": list(OPENAI_PROMPT_MODELS)},
+            "global_llm": global_llm_summary(owner),
             "subtitle_languages": subtitles.TARGET_LANGUAGES,
             "subtitle_models": subtitles.TRANSLATION_MODELS,
             "subtitle_translators": list(subtitles.TRANSLATORS),
@@ -293,7 +294,7 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
             story = handlers.rewrite_story(
                 body.get("story", ""), body.get("connect", sb.FLOW), int(body.get("seconds", 10)),
                 int(body.get("count", 5)),
-                {"backend": writer.get("prompt_writer_backend", "Gemini"),
+                {"backend": writer.get("prompt_writer_backend") or "global",
                  "gemini_prompt_model": writer.get("gemini_prompt_model", DEFAULT_GEMINI_PROMPT_MODEL),
                  "gemini_api_key": writer.get("gemini_api_key", ""),
                  "openai_api_key": writer.get("openai_api_key", ""),

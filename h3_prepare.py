@@ -7,6 +7,7 @@ Groups (``--groups``, comma separated):
               (Qwen VoiceDesign and Stable Audio 3 are small; they download on first use)
   qwen_image  Qwen Image 2.1 tab's default preset
   haru        Podcast (Haru): vLLM-Omni (haru_vllm) environment and Haru checkpoint
+  basalt      Local LLM (Basalt): Basalt binary + server venv and selected Qwen4 NVFP4 pack
 
 Every step is optional: a failure is reported and the step that needs the model
 downloads it on first use as before. Downloads share the model manifest lock with
@@ -27,7 +28,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-GROUPS = ("h3", "drama3", "qwen_image", "haru")
+GROUPS = ("h3", "drama3", "qwen_image", "haru", "basalt")
 DEFAULT_GROUPS = ("h3",)
 OFF_VALUES = {"", "0", "none", "off", "false", "no"}
 
@@ -42,7 +43,7 @@ def parse_groups(value: str) -> tuple[str, ...]:
     groups = []
     for name in value.replace(" ", ",").split(","):
         name = name.strip().lower().replace("-", "_")
-        name = {"minimax_h3": "h3", "qwen": "qwen_image", "drama": "drama3", "podcast": "haru"}.get(name, name)
+        name = {"minimax_h3": "h3", "qwen": "qwen_image", "drama": "drama3", "podcast": "haru", "llm": "basalt"}.get(name, name)
         if not name:
             continue
         if name == "all":
@@ -111,6 +112,12 @@ def drama3_model_keys() -> tuple[str, ...]:
     if cfg.backend == BACKEND_COMFYUI:
         keys.extend(drama3_comfy_model_keys(cfg.comfy_model))
     return tuple(dict.fromkeys(keys))
+
+
+def basalt_model_keys() -> tuple[str, ...]:
+    from h3_app.llm.config import load_llm_settings
+
+    return (load_llm_settings().basalt_model,)
 
 
 def sync_model_files(keys: tuple[str, ...], runtime) -> None:
@@ -183,6 +190,17 @@ def prepare_haru_checkpoint(runtime) -> None:
     )
 
 
+def prepare_basalt(runtime) -> None:
+    from h3_app.llm import basalt as basalt_runtime
+    from h3_app.llm.config import load_llm_settings
+
+    settings = load_llm_settings()
+    if settings.basalt_url:
+        log(f"Basalt runtime: using remote endpoint {settings.basalt_url}")
+        return
+    basalt_runtime.prepare_basalt_runtime(runtime, binary_override=settings.basalt_bin, log=log)
+
+
 def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
          others: bool = True) -> list[tuple[str, object]]:
     """(label, callable) steps; the model-file steps share one parallel download.
@@ -197,6 +215,7 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
         ("h3", "MiniMax H3", h3_model_keys),
         ("qwen_image", "Qwen Image 2.1", qwen_image_model_keys),
         ("drama3", "Drama 3 ASR", drama3_model_keys),
+        ("basalt", "Local LLM (Basalt)", basalt_model_keys),
     ):
         if group in groups:
             keys += key_source()
@@ -223,13 +242,15 @@ def plan(groups: tuple[str, ...], runtime, log_dir: Path, *, files: bool = True,
             haru_log = log_dir / f"haru_vllm_{time.strftime('%Y%m%d-%H%M%S')}.log"
             steps.append(("vLLM-Omni (haru_vllm) environment", lambda: prepare_haru_vllm(runtime, haru_log)))
         steps.append(("Haru checkpoint", lambda: prepare_haru_checkpoint(runtime)))
+    if "basalt" in groups and others:
+        steps.append(("Basalt local LLM runtime", lambda: prepare_basalt(runtime)))
     return steps
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--groups", type=parse_groups, default=DEFAULT_GROUPS,
-                        help="comma-separated groups: h3, drama3, qwen_image, haru, all or none (default: h3)")
+                        help="comma-separated groups: h3, drama3, qwen_image, haru, basalt, all or none (default: h3)")
     parser.add_argument("--install-dir", type=Path, default=SCRIPT_DIR / "h3")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--files-only", action="store_true", help="only download the groups' model files")

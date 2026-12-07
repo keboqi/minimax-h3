@@ -17,6 +17,7 @@ from fastapi import UploadFile
 
 from h3_app import catalog
 from h3_app.errors import H3Error
+from h3_app.llm import config as llm_config
 
 SECRET_FIELDS = ("gemini_api_key", "openai_api_key")
 UI_LIMIT = 4096
@@ -168,6 +169,39 @@ def writer_rows(writer: Mapping[str, Any], *, backends=("OpenAI-compatible", "Ge
     return [*rows, review_row(writer, **extra)]
 
 
+_WRITER_OVERRIDE_FIELDS = frozenset({
+    "backend", "model", "gemini_api_key", "openai_api_key", "openai_model", "openai_base_url",
+})
+
+
+def global_llm_summary(owner: str | None = None) -> dict[str, Any]:
+    """Return the active global System LLM summary for standalone workspace pages."""
+    return llm_config.active_llm_payload(owner=owner)
+
+
+def resolve_page_writer(writer: Mapping[str, Any] | None, *, owner: str | None = None) -> dict[str, Any]:
+    """Resolve effective writer arguments for a page: global System LLM unless explicitly overridden."""
+    current = dict(writer or {})
+    if current.get("_explicit_override"):
+        return {
+            "backend": str(current.get("backend") or "Gemini"),
+            "model": str(current.get("model") or catalog.DEFAULT_GEMINI_PROMPT_MODEL),
+            "gemini_api_key": str(current.get("gemini_api_key") or ""),
+            "openai_api_key": str(current.get("openai_api_key") or ""),
+            "openai_model": str(current.get("openai_model") or catalog.DEFAULT_OPENAI_PROMPT_MODEL),
+            "openai_base_url": str(current.get("openai_base_url") or "") or None,
+        }
+    cfg = llm_config.load_llm_settings()
+    return {
+        "backend": cfg.backend_name,
+        "model": cfg.gemini_model,
+        "gemini_api_key": "",
+        "openai_api_key": "",
+        "openai_model": cfg.openai_model,
+        "openai_base_url": cfg.openai_base_url or None,
+    }
+
+
 def change_writer(writer: dict[str, Any], changes: Mapping[str, Any]) -> None:
     defaults = writer_defaults()
     for name, value in (changes or {}).items():
@@ -179,6 +213,8 @@ def change_writer(writer: dict[str, Any], changes: Mapping[str, Any]) -> None:
             writer[name] = value
         else:
             writer[name] = "" if value is None else str(value)
+            if name in _WRITER_OVERRIDE_FIELDS:
+                writer["_explicit_override"] = True
 
 
 # Pictures, the Media library and files -----------------------------------------

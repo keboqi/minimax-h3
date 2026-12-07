@@ -911,6 +911,87 @@ breeze_omni_requirements = vllm_omni_requirements
 breeze_omni_fingerprint = vllm_omni_fingerprint
 breeze_omni_install_commands = vllm_omni_install_commands
 
+# Basalt local LLM engine (Blackwell sm_120 NVFP4 MoE serving with native sleep/wake).
+BASALT_VERSION = "v0.7.1"
+BASALT_REPO = "jesdga95/basalt"
+BASALT_READY_MARKER = "h3-basalt-ready.txt"
+BASALT_PYTHON = "3.12"
+BASALT_RELEASE_ASSETS = {
+    "linux-x64": f"basalt-{BASALT_VERSION}-linux-x64.tar.gz",
+    "linux-arm64": f"basalt-{BASALT_VERSION}-linux-arm64.tar.gz",
+    "windows-x64": f"basalt-{BASALT_VERSION}-windows-x64.zip",
+}
+BASALT_REQUIREMENTS = (
+    "numpy==2.5.3",
+    "jinja2==3.1.6",
+    "markupsafe==3.0.3",
+    "regex==2026.9.10",
+    "pyyaml==6.0.3",
+    "tqdm==4.70.1",
+    "pillow==12.3.0",
+    "pypdf==7.0.1",
+    "psutil==7.2.2",
+)
+BASALT_SMOKE = "import numpy, jinja2, regex, yaml, tqdm, PIL, pypdf, psutil"
+
+
+def basalt_platform_key(system_name: str | None = None, machine: str | None = None) -> str:
+    """Map OS/arch to Basalt release asset key (`linux-x64`, `linux-arm64`, or `windows-x64`)."""
+    import platform as _platform
+
+    sys_name = (system_name or _platform.system()).strip().lower()
+    arch = (machine or _platform.machine()).strip().lower()
+    if sys_name == "windows":
+        if arch in {"amd64", "x86_64", "x64"}:
+            return "windows-x64"
+        raise RuntimeError(f"Prebuilt Basalt archives are not available for Windows/{arch}.")
+    if sys_name == "linux":
+        if arch in {"x86_64", "amd64"}:
+            return "linux-x64"
+        if arch in {"aarch64", "arm64"}:
+            return "linux-arm64"
+    raise RuntimeError(f"Prebuilt Basalt archives require Linux x64/Arm64 or Windows x64 (got {sys_name}/{arch}).")
+
+
+def basalt_release_url(platform_key: str | None = None, version: str = BASALT_VERSION) -> str:
+    """GitHub release archive URL for the pinned Basalt prebuilt binary pack."""
+    key = platform_key or basalt_platform_key()
+    asset = f"basalt-{version}-{key}.{'zip' if key.startswith('windows') else 'tar.gz'}"
+    return f"https://github.com/{BASALT_REPO}/releases/download/{version}/{asset}"
+
+
+def basalt_fingerprint(platform_key: str | None = None, version: str = BASALT_VERSION) -> str:
+    """Fingerprint for the installed Basalt binary archive + server venv."""
+    import hashlib
+
+    key = platform_key or basalt_platform_key()
+    pins = "|".join((
+        BASALT_REPO,
+        version,
+        key,
+        BASALT_PYTHON,
+        *BASALT_REQUIREMENTS,
+        BASALT_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def basalt_venv_install_commands(
+    basalt_dir: str | Path,
+    uv: str | list[str] = "uv",
+) -> list[list[str]]:
+    """Create `<basalt_dir>/.venv` and install Basalt's lightweight Python server requirements."""
+    base = basalt_dir if isinstance(basalt_dir, PurePath) else Path(basalt_dir)
+    venv = base / ".venv"
+    python = str(venv / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    req_file = str(base / "requirements.txt")
+    uv_cmd = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv_cmd, "venv", "--python", BASALT_PYTHON, "--seed", str(venv)],
+        [*uv_cmd, "pip", "install", "--python", python, "-r", req_file],
+        [python, "-c", BASALT_SMOKE],
+    ]
+
 
 def selftest() -> None:
     import tempfile

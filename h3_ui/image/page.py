@@ -46,8 +46,8 @@ from ..image_controller import (
 )
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, option_row,
-    path_of as _path_of, plain, quote_path as _quote, review_row, update_value, writer_rows,
+    FieldSpec, change_writer, coerce, global_llm_summary, option_row,
+    path_of as _path_of, plain, quote_path as _quote, resolve_page_writer, review_row, update_value, writer_rows,
 )
 from ..page_routes import (
     install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
@@ -607,6 +607,7 @@ class ImagePageState(OwnerPageState):
                           "message": issue or f"Ready to {'edit' if editing else 'generate'} with {self.labels[engine]}."},
             "can_enhance": engine in WRITER_ENGINES,
             "writer": state["writer"]["backend"],
+            "global_llm": global_llm_summary(owner),
             "results": {"images": [{"path": path, "name": Path(path).name, "url": f"{API}/file?path={_quote(path)}",
                                     "review": media_review.public(path)} for path in paths],
                         "settings": render_snapshot(paths) if paths else ""},
@@ -833,7 +834,8 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         owner = owner_of(request)
         with pages.lock:
             state = pages.load(owner)
-        engine, options, writer = state["engine"], state["options"], state["writer"]
+        engine, options = state["engine"], state["options"]
+        writer = resolve_page_writer(state["writer"], owner=owner)
         mode = image_mode(engine, state["mode"])
         prompt, references = state["prompt"], list(state["references"])
         arguments = {
@@ -843,7 +845,7 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
             **{f"{model}_{side}": options.get(f"{model}__{side}") for model in WRITER_ENGINES if model != "h3" for side in ("width", "height")},
             "writer_model": writer["model"], "writer_key": writer["gemini_api_key"], "writer_backend": writer["backend"],
             "writer_openai_key": writer["openai_api_key"], "writer_openai_model": writer["openai_model"],
-            "writer_base_url": writer["openai_base_url"] or None,
+            "writer_base_url": writer["openai_base_url"],
         }
 
         def work(run: ImageRun):

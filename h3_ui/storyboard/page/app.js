@@ -5,7 +5,7 @@
   const SAVE_DELAY_MS = 400;
   const SAVE_RETRY_MS = 3000;
   const POLL_MS = 1500;
-  const {$, h, visibleArea, createToast, createClient, openStudio, scoreTone, scoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard} = globalThis.H3PageCommon;
+  const {$, h, visibleArea, createToast, createClient, openStudio, scoreTone, scoreLevel, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard, watchGlobalLlm} = globalThis.H3PageCommon;
   const {toast} = createToast();
   const chip = (label, pressed, onclick) =>
     h("button", {type: "button", className: "chip", "aria-pressed": String(pressed), onclick}, label);
@@ -3408,6 +3408,10 @@
     } catch { /* Framed by another origin. */ }
     try {
       state.boot = await request("GET", `${API}/boot`);
+      watchGlobalLlm?.((llm) => {
+        if (state.boot) state.boot.llm = llm;
+        if (state.panel === "settings" || state.panel === "subtitles") renderPanel();
+      });
       bindSubtitleControls();
       $("gpu-note").hidden = state.boot.gpu;
       state.auto = state.boot.auto ?? null;

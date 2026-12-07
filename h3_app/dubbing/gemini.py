@@ -7,7 +7,8 @@ from pathlib import Path
 
 from h3_app.catalog import GEMINI_PROMPT_MODELS
 from h3_app.errors import H3Error
-from h3_app.llm import gemini
+from h3_app.llm import client as llm_client, gemini
+from h3_app.llm.config import PROVIDER_GEMINI, load_llm_settings
 
 from . import segments as segment_tools
 
@@ -278,17 +279,17 @@ def rewrite_prompt(texts: list[str], *, language: str = "", notes: str = "", sec
     )
 
 
-def _batch_with_bisect(
-    session: gemini.Session,
-    resolved_model: str,
+def _batch_with_bisect_fn(
+    generate_raw,
     texts: list[str],
     seconds: list[float] | None,
     build_prompt,
     kind_label: str,
+    provider_label: str = "Gemini",
 ) -> list[str]:
-    """Run one batch prompt; if Gemini merges or splits lines in a multi-line batch, bisect once/recursively."""
+    """Run one batch prompt; if the LLM merges or splits lines in a multi-line batch, bisect recursively."""
     prompt = build_prompt(texts, seconds)
-    raw = _generate(session, resolved_model, [{"text": prompt}], json_reply=True)
+    raw = generate_raw(prompt)
     try:
         return segment_tools.parse_translation_reply(raw, len(texts))
     except ValueError as exc:
@@ -297,16 +298,64 @@ def _batch_with_bisect(
             sec_a = seconds[:mid] if seconds is not None and len(seconds) == len(texts) else None
             sec_b = seconds[mid:] if seconds is not None and len(seconds) == len(texts) else None
             return (
-                _batch_with_bisect(session, resolved_model, texts[:mid], sec_a, build_prompt, kind_label)
-                + _batch_with_bisect(session, resolved_model, texts[mid:], sec_b, build_prompt, kind_label)
+                _batch_with_bisect_fn(generate_raw, texts[:mid], sec_a, build_prompt, kind_label, provider_label)
+                + _batch_with_bisect_fn(generate_raw, texts[mid:], sec_b, build_prompt, kind_label, provider_label)
             )
-        raise H3Error(f"Gemini's {kind_label} could not be read: {exc}") from exc
+        raise H3Error(f"{provider_label}'s {kind_label} could not be read: {exc}") from exc
+
+
+def _batch_with_bisect(
+    session: gemini.Session,
+    resolved_model: str,
+    texts: list[str],
+    seconds: list[float] | None,
+    build_prompt,
+    kind_label: str,
+) -> list[str]:
+    return _batch_with_bisect_fn(
+        lambda prompt: _generate(session, resolved_model, [{"text": prompt}], json_reply=True),
+        texts,
+        seconds,
+        build_prompt,
+        kind_label,
+        "Gemini",
+    )
+
+
+def _use_global_non_gemini(api_key: str) -> bool:
+    if str(api_key or "").strip():
+        return False
+    return load_llm_settings().provider != PROVIDER_GEMINI
 
 
 def rewrite(texts: list[str], *, model: str, api_key: str, language: str = "", notes: str = "",
             seconds: list[float] | None = None, style: str = "", shorten: bool = False,
             readings: bool = False) -> list[str]:
     """Rewrite lines in order as one request, so names and tone stay consistent."""
+    build = lambda sub_t, sub_s: rewrite_prompt(
+        sub_t, language=language, notes=notes, seconds=sub_s,
+        style=style, shorten=shorten, readings=readings,
+    )
+    if _use_global_non_gemini(api_key):
+        cfg = load_llm_settings()
+        return _batch_with_bisect_fn(
+            lambda prompt: llm_client.complete(
+                system_prompt=DUBBING_SYSTEM_PROMPT,
+                user_text=prompt,
+                backend="global",
+                temperature=0.2,
+                max_tokens=16384,
+                json_output=True,
+                timeout=600,
+                action="dubbing rewrite",
+                settings=cfg,
+            )[0],
+            texts,
+            seconds,
+            build,
+            "rewrite",
+            cfg.provider_label,
+        )
     key = gemini.api_key(api_key)
     resolved_model = _model(model)
     with gemini.Session(key) as session:
@@ -315,10 +364,7 @@ def rewrite(texts: list[str], *, model: str, api_key: str, language: str = "", n
             resolved_model,
             texts,
             seconds,
-            lambda sub_t, sub_s: rewrite_prompt(
-                sub_t, language=language, notes=notes, seconds=sub_s,
-                style=style, shorten=shorten, readings=readings,
-            ),
+            build,
             "rewrite",
         )
 
@@ -327,6 +373,30 @@ def translate(texts: list[str], *, model: str, api_key: str, target_language: st
               source_language: str = "", notes: str = "", seconds: list[float] | None = None,
               style: str = "", shorten: bool = False, readings: bool = False) -> list[str]:
     """Translate lines in order as one request, so names and tone stay consistent."""
+    build = lambda sub_t, sub_s: translation_prompt(
+        sub_t, target_language=target_language, source_language=source_language,
+        notes=notes, seconds=sub_s, style=style, shorten=shorten, readings=readings,
+    )
+    if _use_global_non_gemini(api_key):
+        cfg = load_llm_settings()
+        return _batch_with_bisect_fn(
+            lambda prompt: llm_client.complete(
+                system_prompt=DUBBING_SYSTEM_PROMPT,
+                user_text=prompt,
+                backend="global",
+                temperature=0.2,
+                max_tokens=16384,
+                json_output=True,
+                timeout=600,
+                action="dubbing translation",
+                settings=cfg,
+            )[0],
+            texts,
+            seconds,
+            build,
+            "translation",
+            cfg.provider_label,
+        )
     key = gemini.api_key(api_key)
     resolved_model = _model(model)
     with gemini.Session(key) as session:
@@ -335,9 +405,6 @@ def translate(texts: list[str], *, model: str, api_key: str, target_language: st
             resolved_model,
             texts,
             seconds,
-            lambda sub_t, sub_s: translation_prompt(
-                sub_t, target_language=target_language, source_language=source_language,
-                notes=notes, seconds=sub_s, style=style, shorten=shorten, readings=readings,
-            ),
+            build,
             "translation",
         )

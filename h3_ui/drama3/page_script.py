@@ -166,9 +166,16 @@ def boot_payload() -> dict:
                   "default": writer.DRAMA3_GUIDED_BATCH_DEFAULT},
         "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                    "openai_models": list(OPENAI_PROMPT_MODELS)},
+        "global_llm": _global_llm_boot(),
         "examples": [{"id": key, "label": label} for key, label in EXAMPLES],
         "narrators": sorted(NARRATOR_NAMES),
     }
+
+
+def _global_llm_boot() -> dict:
+    from ..page_fields import global_llm_summary
+
+    return global_llm_summary()
 
 
 def rewrite_project(actions, store, name: str, body: dict, clip) -> tuple[str, str, bool]:

@@ -689,16 +689,29 @@ def unload_all_models() -> tuple[str, str]:
     if is_cpu_only():
         return (CPU_ONLY_MESSAGE, backend_status())
     local_was_loaded = unload_prompt_rewriter()
+    basalt_stopped = False
+    try:
+        from h3_app.llm.basalt import basalt_runtime_status, stop_basalt_server
+
+        if basalt_runtime_status().get("state") in {"awake", "asleep", "starting"}:
+            stop_basalt_server()
+            basalt_stopped = True
+    except Exception:
+        pass
+    notes = []
+    if local_was_loaded:
+        notes.append("Local 8B prompt writer unloaded.")
+    if basalt_stopped:
+        notes.append("Local Basalt LLM stopped.")
+    extra = (" " + " ".join(notes)) if notes else ""
     try:
         unload_comfy_models()
-        local_note = " Local 8B prompt writer unloaded." if local_was_loaded else ""
         return (
-            f"All models unloaded and cached VRAM released.{local_note}",
+            f"All models unloaded and cached VRAM released.{extra}",
             backend_status(),
         )
     except Exception as exc:
-        local_note = " Local 8B prompt writer was unloaded." if local_was_loaded else ""
-        return (f"ComfyUI VRAM release failed: {exc}.{local_note}", backend_status())
+        return (f"ComfyUI VRAM release failed: {exc}.{extra}", backend_status())
 
 
 GALLERY_PAGE_SIZE = 48

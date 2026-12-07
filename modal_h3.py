@@ -86,6 +86,9 @@ NEMOTRON_DATA = DATA / "nemotron-serving"
 VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
 BREEZE_OMNI_VENV = VLLM_OMNI_VENV
 BREEZE_OMNI_DATA = DATA / "breeze-serving"
+# Basalt local LLM engine (Qwen4-35B-A3B NVFP4 with sleep/wake): prebuilt binary + tiny venv in the image, model packs on the volume.
+BASALT_DIR = ROOT / "basalt"
+BASALT_DATA = DATA / "basalt-serving"
 MODELS = DATA / "models"
 INPUT = DATA / "input"
 OUTPUT = DATA / "output"
@@ -188,6 +191,11 @@ from h3_requirements import (  # noqa: E402
     VLLM_OMNI_READY_MARKER,
     vllm_omni_fingerprint,
     vllm_omni_install_commands,
+    BASALT_READY_MARKER,
+    BASALT_VERSION,
+    basalt_fingerprint,
+    basalt_release_url,
+    basalt_venv_install_commands,
     BREEZE_TTS2_COMFY_REPO,
     BREEZE_TTS2_COMFY_REF,
     PLAYWRIGHT_REQUIREMENT,
@@ -926,6 +934,27 @@ image = image.run_commands(
     f"echo {vllm_omni_fingerprint()} > {(VLLM_OMNI_VENV / VLLM_OMNI_READY_MARKER).as_posix()}",
 )
 
+# Preinstall the pinned Basalt local LLM binary + lightweight Python server venv; `.basalt` weights download lazily to the volume.
+_BASALT_ARCHIVE_URL = basalt_release_url("linux-x64", BASALT_VERSION)
+image = image.run_commands(
+    (
+        f"rm -rf {shlex.quote(BASALT_DIR.as_posix())} /tmp/h3-basalt-extract "
+        f"&& mkdir -p {shlex.quote(BASALT_DIR.as_posix())} /tmp/h3-basalt-extract "
+        f"&& curl -fsSL {shlex.quote(_BASALT_ARCHIVE_URL)} -o /tmp/h3-basalt.tar.gz "
+        f"&& tar -xzf /tmp/h3-basalt.tar.gz -C /tmp/h3-basalt-extract "
+        f"&& python -c \"import pathlib, shutil; "
+        f"src = pathlib.Path('/tmp/h3-basalt-extract'); "
+        f"items = [p for p in src.iterdir() if p.name != '__MACOSX']; "
+        f"root = items[0] if len(items) == 1 and items[0].is_dir() else src; "
+        f"dst = pathlib.Path({BASALT_DIR.as_posix()!r}); "
+        f"[shutil.move(str(p), str(dst / p.name)) for p in root.iterdir()]\" "
+        f"&& chmod +x {shlex.quote((BASALT_DIR / 'bin').as_posix())}/basalt* "
+        f"&& rm -rf /tmp/h3-basalt.tar.gz /tmp/h3-basalt-extract"
+    ),
+    *(shlex.join(command) for command in basalt_venv_install_commands(BASALT_DIR)),
+    f"echo {basalt_fingerprint('linux-x64', BASALT_VERSION)} > {(BASALT_DIR / BASALT_READY_MARKER).as_posix()}",
+)
+
 # Local bytecode is rewritten by every test run or import. Mounting it changes the
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
@@ -1087,6 +1116,8 @@ def service_env() -> dict[str, str]:
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
             "H3_PODCAST_HARU_VENV": VLLM_OMNI_VENV.as_posix(),
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
+            "H3_BASALT_DIR": BASALT_DIR.as_posix(),
+            "H3_BASALT_DATA": BASALT_DATA.as_posix(),
             # The Drama 3 server commits its kernel caches to this volume.
             "H3_MODAL_COMMIT_VOLUME": VOL,
             "SERVER_ATTENTION_BACKEND": "sla" if pytorch_attention else "sol",

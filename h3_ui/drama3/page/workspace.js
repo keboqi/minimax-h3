@@ -1050,12 +1050,11 @@ export function startWorkspace() {
   }
   const flushScript = () => flushEdits();
 
-  const WRITER_KEY = "h3-soundstage-writer";
   function writerService() {
-    try { return JSON.parse(sessionStorage.getItem(WRITER_KEY)) || {}; } catch { return {}; }
+    return {prompt_writer_backend: "global"};
   }
-  function storeWriterService(values) {
-    try { sessionStorage.setItem(WRITER_KEY, JSON.stringify({...writerService(), ...values})); } catch { /* Private windows refuse it. */ }
+  function storeWriterService() {
+    // Global LLM settings are managed centrally in System.
   }
 
   /** Apply a writer, pasted-reply or example answer: the project changed on the server. */
@@ -1933,5 +1932,11 @@ export function startWorkspace() {
     state, api, named, scope, renderSaveState, renderHeader, renderSteps, renderSettings, renderScript, queueEstimate, renderVideo, renderActions, renderPlayer, sync, castAnswered, musicSaved: musicUpdated, toast
   });
 
+  if (window.H3PageCommon?.watchGlobalLlm) {
+    window.H3PageCommon.watchGlobalLlm((llm) => {
+      if (state.boot) state.boot.global_llm = llm;
+      if (state.project) renderScript();
+    });
+  }
   return start();
 }

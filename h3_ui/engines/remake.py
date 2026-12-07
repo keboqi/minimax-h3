@@ -802,7 +802,7 @@ class RemakeHandlers:
             suggestion, status = enhance_remake_prompt(
                 request, mode, str(clip), pictures, pins, frames, width, height,
                 writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL, writer.get("gemini_key") or "",
-                writer.get("backend") or "Gemini", writer.get("openai_key") or "",
+                writer.get("backend") or "global", writer.get("openai_key") or "",
                 writer.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL, writer.get("openai_url"),
                 runtime=self.deps.runtime_config(),
                 previous_prompt=previous, carried_picture=carried,

@@ -105,7 +105,7 @@ OPENAI_BASE_URL_ENV = "OPENAI_BASE_URL"
 OPENAI_API_ROOT = "https://api.openai.com/v1"
 
 
-PROMPT_WRITER_BACKENDS = ("Local MiniMax-H3 8B", "Gemini", "OpenAI-compatible")
+PROMPT_WRITER_BACKENDS = ("Local MiniMax-H3 8B", "Local (Basalt)", "Gemini", "OpenAI-compatible")
 
 
 # Saved browser preferences from before the switch to an OpenAI-compatible writer.

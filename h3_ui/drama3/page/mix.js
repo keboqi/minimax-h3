@@ -536,7 +536,8 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
   }
 
   function breezeModelLabel(modelId, translateCfg) {
-    if (modelId === "openai") return "OpenAI-compatible (from Writer)";
+    if (modelId === "global") return `Global LLM (${state.boot?.global_llm?.summary || "System"})`;
+    if (modelId === "openai") return "OpenAI-compatible (from System)";
     const singleDef = translateCfg?.default_model_by_mode?.single;
     const lineDef = translateCfg?.default_model_by_mode?.line_by_line;
     if (modelId === singleDef) return `${modelId} (default · single)`;

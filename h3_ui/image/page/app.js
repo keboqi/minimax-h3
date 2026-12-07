@@ -2,7 +2,7 @@
 // The Image page. The server owns the draft, every model's options and their policy; this draws what it answers.
 (() => {
   const API = "/image/api";
-  const {$, h, createClient, createToast, seg, multiSeg: sharedMultiSeg, rangeOf, presetText, openStudio: sharedOpenStudio} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, seg, multiSeg: sharedMultiSeg, rangeOf, presetText, openStudio: sharedOpenStudio, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard} = createToast();
   const multiSeg = (node, options, current, pick, extra = {}) =>
@@ -107,7 +107,7 @@
     const [group, [title, detail]] = shown.find(([index]) => index === wanted) || shown[0];
     $("fine-line").textContent = `${engine().label} settings, grouped by what they change. A preset sets them; they stay editable.`;
     // An open list or a half-made click in Fine-tune survives redraws that change nothing here.
-    const drawn = JSON.stringify([app.s.engine, group, app.s.changed, app.s.fields.filter((field) => field.group === group)]);
+    const drawn = JSON.stringify([app.s.engine, group, app.s.changed, app.s.global_llm?.summary, app.s.fields.filter((field) => field.group === group)]);
     if ($("fine").dataset.drawn === drawn) return;
     $("fine").dataset.drawn = drawn;
     $("fine-nav").replaceChildren(...shown.map(([index, [label]]) => h("button", {
@@ -115,7 +115,16 @@
     }, label, app.s.changed[index] ? h("span", {class: "chip warn", "aria-hidden": "true", text: String(app.s.changed[index])}) : null)));
     $("fine-title").textContent = title;
     $("fine-detail").textContent = detail;
-    const rows = app.s.fields.filter((field) => field.group === group).map(fineRow);
+    const groupFields = app.s.fields.filter((field) => field.group === group);
+    const rows = group === 4
+      ? [
+          activeLlmBanner(app.s.global_llm, {
+            note: "Prompt suggestions use the global LLM configured in System.",
+            onFallback: toast,
+          }),
+          ...groupFields.filter((field) => field.name === "review").map(fineRow),
+        ]
+      : groupFields.map(fineRow);
     if (app.s.engine === "h3" && group === 0 && app.s.options.image__backend === "Pruna P-H3-Image") {
       rows.push(h("div", {class: "fine-row"},
         h("div", {class: "about"}, h("span", {class: "label", text: "Model and performance"}),
@@ -313,7 +322,7 @@
     $("generate-note").hidden = editing || !app.s.guidance;
     $("generate-note").textContent = app.s.guidance;
     const run = app.runs.enhance;
-    $("writer-line").textContent = app.s.can_enhance ? app.s.writer : "Not available for this model";
+    $("writer-line").textContent = app.s.can_enhance ? (app.s.global_llm?.summary || app.s.writer) : "Not available for this model";
     $("enhance").disabled = !app.s.can_enhance || Boolean(run?.active);
     $("enhance").textContent = run?.active ? "Writing…" : "Suggest a prompt";
     $("open-writer").hidden = !app.s.can_enhance;
@@ -574,6 +583,12 @@
       app.previous = null;
       app.enhanceNote = "";
       autosave();
+    });
+    watchGlobalLlm((llm) => {
+      if (!app.s) return;
+      app.s.global_llm = llm;
+      renderPrompt();
+      renderFine();
     });
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.repeat) return;

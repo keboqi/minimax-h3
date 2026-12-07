@@ -30,7 +30,7 @@ from h3_app.remake.windows import DEFAULT_WINDOW_FRAMES, LENGTHS, needs_windows
 
 from .engines.remake import EDIT_MODELS, READY, RemakeHandlers, next_run_details, readiness_message, readiness_step
 from .job_bindings import owned_generation
-from .page_fields import library_items, library_source, spool_upload as _spool
+from .page_fields import global_llm_summary, library_items, library_source, spool_upload as _spool
 from .page_routes import PageRun, install_static_page, interrupt_active_run, owner_of, run_job, session_of
 from .page_runs import Run, Runs, guarded
 from .player_fullscreen import FULLSCREEN_SCRIPT
@@ -171,6 +171,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
             "incoming_source": incoming,
             "writer": {"gemini_models": list(GEMINI_PROMPT_MODELS), "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                        "openai_models": list(OPENAI_PROMPT_MODELS), "openai_model": DEFAULT_OPENAI_PROMPT_MODEL},
+            "global_llm": global_llm_summary(owner),
         }
 
     @app.get(f"{api}/pulse", include_in_schema=False)

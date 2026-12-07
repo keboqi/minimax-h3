@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  const {$, h, createToast, createClient, seg, openStudio, openSystem} = window.H3PageCommon;
+  const {$, h, createToast, createClient, seg, openStudio, openSystem, activeLlmBanner, watchGlobalLlm} = window.H3PageCommon;
   const AudioKit = window.H3AudioKit;
   const {toast, guard} = createToast();
   const api = createClient("/audio/api");
@@ -1754,24 +1754,18 @@
 
     // Non-destructive Drama 3 Cue Adaptation Preview + Undo
     const renderWriterFields = () => {
-      $("tts-writer-fields").replaceChildren(...boot.writer.filter((field) => field.name !== "review").map((field) => {
-        const change = guard(async (event) => {
-          const value = field.kind === "bool" ? event.target.checked : event.target.value;
-          boot.writer = (await api.post("/writer", {[field.name]: value})).writer;
-          if (field.name === "backend") renderWriterFields();
-        });
-        const input = field.kind === "choice"
-          ? h("select", {class: "field", onchange: change},
-              ...field.choices.map(([label, value]) => h("option", {value, text: label})))
-          : h("input", {class: "field", type: field.kind === "bool" ? "checkbox" : field.kind,
-              placeholder: field.placeholder || "", onchange: change});
-        if (field.kind === "bool") input.checked = Boolean(field.value);
-        else if (field.kind !== "password") input.value = field.value;
-        return h("label", {class: "stack"}, h("span", {text: field.label}), input,
-          field.hint && h("small", {class: "muted", text: field.hint}));
-      }));
+      $("tts-writer-fields").replaceChildren(
+        activeLlmBanner(boot.global_llm, {
+          note: "Breeze script adaptation uses the global LLM configured in System.",
+          onFallback: toast,
+        }),
+      );
     };
     renderWriterFields();
+    watchGlobalLlm((llm) => {
+      boot.global_llm = llm;
+      renderWriterFields();
+    });
 
     $("btn-adapt-drama3").addEventListener("click", guard(async () => {
       const raw = $("tts-text").value.trim();

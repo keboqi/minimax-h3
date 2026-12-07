@@ -837,9 +837,9 @@ class PodcastFastApiTests(unittest.TestCase):
                 page = ctx.new_page()
                 page.on("pageerror", lambda err: errors.append(str(err)))
                 page.goto(f"http://127.0.0.1:{port}/podcast/", wait_until="networkidle")
-                page.wait_for_function("document.querySelectorAll('#writer-gemini-model option').length > 0")
-                models = page.eval_on_selector_all("#writer-gemini-model option", "els => els.map(e => e.value)")
-                self.assertGreaterEqual(len(models), 1)
+                page.wait_for_function("document.querySelector('#podcast-llm-banner .h3-global-llm-banner') !== null")
+                banner_text = page.text_content("#podcast-llm-banner") or ""
+                self.assertIn("Global LLM", banner_text)
 
                 # Verify global dark/light setting sync via localStorage & ?__theme.
                 page.goto(f"http://127.0.0.1:{port}/podcast/?__theme=dark", wait_until="networkidle")

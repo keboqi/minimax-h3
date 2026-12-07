@@ -168,8 +168,49 @@
       if (!tab) throw new Error();
       if (tab.getAttribute("aria-selected") !== "true") tab.click();
     } catch {
-      onFallback?.("Open the System tab to set a temporary Gemini API key for this session.");
+      onFallback?.("Open the System tab to configure the global LLM and API keys.");
     }
+  };
+
+  const activeLlmBanner = (llm, {note = "", onFallback, buttonText = "Configure in System ↗"} = {}) => {
+    const summary = llm?.summary || (llm?.provider_label && llm?.model_short
+      ? `${llm.provider_label} · ${llm.model_short}`
+      : "Configured in System");
+    const box = h("div", {
+      class: "h3-global-llm-banner",
+      style: "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--line,rgba(128,128,128,.28));border-radius:8px;background:var(--soft,rgba(128,128,128,.08));",
+    },
+    h("div", {style: "display:flex;flex-direction:column;gap:2px;min-width:0;"},
+      h("div", {style: "display:flex;flex-wrap:wrap;align-items:center;gap:6px;"},
+        h("span", {class: "small muted", style: "font-weight:600;", text: "Global LLM"}),
+        h("strong", {class: "small", text: summary})),
+      note ? h("span", {class: "small muted", text: note}) : null),
+    h("button", {
+      type: "button",
+      class: "btn compact",
+      style: "padding:4px 10px;font-size:12px;white-space:nowrap;",
+      text: buttonText,
+      onclick: () => openSystem(onFallback),
+    }));
+    return box;
+  };
+
+  const watchGlobalLlm = (onUpdate) => {
+    const refresh = async () => {
+      try {
+        const res = await fetch("/api/llm/active", {credentials: "same-origin"});
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.llm) onUpdate?.(data.llm);
+      } catch { /* Ignore background refresh failures. */ }
+    };
+    window.addEventListener("storage", (event) => {
+      if (event.key === "h3:llm-updated-at") refresh();
+    });
+    try {
+      window.parent?.addEventListener("h3-llm-changed", () => refresh());
+    } catch { /* Framed by another origin. */ }
+    return refresh;
   };
 
   const SCORE_FIELDS = [
@@ -455,6 +496,7 @@
   globalThis.H3PageCommon = {
     $, h, visibleArea, visibleBottom, createToast, createClient,
     seg, multiSeg, rangeOf, presetText, openStudio, openSystem,
+    activeLlmBanner, watchGlobalLlm,
     scoreTone, scoreLevel, scoreAxes, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard,
   };
 })();

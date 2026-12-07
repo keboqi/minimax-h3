@@ -453,28 +453,7 @@
               </div>
 
               <div id="panel-writer-built" class="stack-sm">
-                <label class="field">
-                  <span class="label">Provider</span>
-                  <select id="writer-backend">
-                    <option value="Gemini">Gemini</option>
-                    <option value="OpenAI-compatible">OpenAI-compatible</option>
-                  </select>
-                </label>
-                <label class="field" id="writer-gemini-wrap">
-                  <span class="label">Gemini model</span>
-                  <select id="writer-gemini-model"></select>
-                </label>
-                <label class="field" id="writer-openai-wrap" hidden>
-                  <span class="label">OpenAI-compatible model</span>
-                  <input type="text" id="writer-openai-model" placeholder="gpt-4.1">
-                </label>
-                <details class="more">
-                  <summary>Session API key / base URL</summary>
-                  <div class="stack-sm more-body">
-                    <label class="field"><span class="label">API key (optional override)</span><input type="password" id="writer-api-key" autocomplete="off"></label>
-                    <label class="field"><span class="label">OpenAI base URL</span><input type="url" id="writer-base-url" placeholder="https://api.openai.com/v1"></label>
-                  </div>
-                </details>
+                <div id="podcast-llm-banner"></div>
                 <button type="button" class="btn btn-primary btn-block" id="btn-generate-script">Generate Chapter Plan</button>
                 <div id="script-gen-status" class="inline-busy small muted" hidden>
                   <span class="spinner" aria-hidden="true"></span>

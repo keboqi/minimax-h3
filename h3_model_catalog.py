@@ -51,6 +51,10 @@ DRAMA3_COMFY_REPO = "PedroMarinhoDev/Drama-3-ComfyUI"
 DRAMA3_COMFY_REVISION = "28eee7f3ef71d7104de710ef956ecbaf793819f6"
 CODECOPSD_REF2VA_REPO = "HikariDawn/CodecOPSD-H3-Ref2VA"
 CODECOPSD_REF2VA_REVISION = "bbed8513c65d06008f07d4e6be7140eab86c6d41"
+BASALT_UNCENSORED_REPO = "Delamain21/Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4-Basalt"
+BASALT_UNCENSORED_FILE = "Qwen4-35B-A3B-benthecarman-Uncensored-NVFP4.basalt"
+BASALT_OFFICIAL_REPO = "jesdga/Qwen4-35B-A3B-Basalt"
+BASALT_OFFICIAL_FILE = "Qwen4-35B-A3B-NVFP4.basalt"
 
 HF_METADATA_WORKERS = 2
 HF_DOWNLOAD_WORKERS = 6
@@ -522,6 +526,18 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         "Breeze-TTS-2 ComfyUI INT8 ConvRot smallest (~5.2 GB, Research & Non-Commercial)",
         expected_sha256="62a356ec2f09d5fa9ecc5ea9141cc49a3e0e130c13b889ce7e73200881470819",
         revision="a6bfd9d0d4e8b3b61c3a5ed3ecf55468c8ab88e4",
+    ),
+    "basalt_qwen4_35b_uncensored": ModelSpec(
+        BASALT_UNCENSORED_REPO,
+        "basalt",
+        BASALT_UNCENSORED_FILE,
+        "Local LLM · Qwen4-35B-A3B Uncensored NVFP4 (Basalt, ~43.4 GB)",
+    ),
+    "basalt_qwen4_35b_official": ModelSpec(
+        BASALT_OFFICIAL_REPO,
+        "basalt",
+        BASALT_OFFICIAL_FILE,
+        "Local LLM · Qwen4-35B-A3B Official NVFP4 (Basalt, ~32.0 GB)",
     ),
     "lightvae_encoder": ModelSpec(
         "lightx2v/LightVAE", "vae/LightVAE", "lightvae-lite-h3-encoder.safetensors", "LightVAE Lite H3 encoder",
@@ -1517,6 +1533,16 @@ BREEZE_TTS2_COMFY_MODEL_KEYS = (
     BREEZE_TTS2_COMFY_CODEC_KEY,
     *BREEZE_TTS2_COMFY_MODELS,
 )
+BASALT_LLM_MODELS = {
+    "basalt_qwen4_35b_uncensored": "Qwen4-35B-A3B Uncensored NVFP4 · Delamain21 (~43.4 GB)",
+    "basalt_qwen4_35b_official": "Qwen4-35B-A3B Official NVFP4 · jesdga (~32.0 GB)",
+}
+BASALT_LLM_ALIASES = {
+    "basalt_qwen4_35b_uncensored": "qwen4-35b-a3b-uncensored",
+    "basalt_qwen4_35b_official": "qwen4-35b-a3b",
+}
+DEFAULT_BASALT_LLM_MODEL = "basalt_qwen4_35b_uncensored"
+BASALT_LLM_MODEL_KEYS = tuple(BASALT_LLM_MODELS)
 SOUNDSTAGE_DEPTH_MODEL_KEYS = {
     "depthpro2-s": "soundstage_depthpro2_s",
     "depthpro2-b": "soundstage_depthpro2_b",
@@ -1559,6 +1585,7 @@ LAZY_OPTIONAL_MODEL_KEYS = (
     *DRAMA3_ASR_MODEL_KEYS,
     *DRAMA3_COMFY_MODEL_KEYS,
     *BREEZE_TTS2_COMFY_MODEL_KEYS,
+    *BASALT_LLM_MODEL_KEYS,
     "lightvae_encoder",
     "lightvae_decoder",
     "lightvae_decoder_int8",

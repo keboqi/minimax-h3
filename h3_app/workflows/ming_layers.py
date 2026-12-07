@@ -168,7 +168,8 @@ def plan_layers_with_gemini(
     model: str = DEFAULT_GEMINI_PROMPT_MODEL,
 ) -> dict[str, Any]:
     """Use Gemini vision to generate a front-to-back Ming-Image 0.2 layer plan."""
-    from h3_app.llm import gemini
+    from h3_app.llm import client as llm_client, gemini
+    from h3_app.llm.config import PROVIDER_GEMINI, load_llm_settings
 
     mode = validate_layer_mode(mode)
     if mode == "bbox":
@@ -193,11 +194,28 @@ def plan_layers_with_gemini(
         )
 
     with gemini.owner_context(owner):
+        cfg = load_llm_settings()
+        if cfg.provider != PROVIDER_GEMINI:
+            text, used_model = llm_client.complete(
+                system_prompt=system_prompt,
+                user_text=user_text,
+                media=[("source image", Path(image_path))],
+                backend="global",
+                temperature=0.2,
+                max_tokens=2048,
+                timeout=120,
+                action="layer plan generation",
+                settings=cfg,
+            )
+            if not text:
+                raise H3Error(f"{cfg.provider_label} returned an empty layer plan.")
+            planned_count, plan = parse_planned_layers(text)
+            return {"count": planned_count, "plan": plan, "mode": mode, "model": used_model}
         key = gemini.api_key()
         with gemini.Session(key) as session:
             parts = [session.file_part(Path(image_path)), {"text": user_text}]
             payload = session.generate(
-                model,
+                model or cfg.gemini_model,
                 parts,
                 generation_config={"temperature": 0.2, "maxOutputTokens": 2048},
                 system_prompt=system_prompt,
@@ -209,7 +227,7 @@ def plan_layers_with_gemini(
         reason = gemini.empty_reply_reason(payload)
         raise H3Error(f"Gemini returned an empty layer plan ({reason}).")
     planned_count, plan = parse_planned_layers(text)
-    return {"count": planned_count, "plan": plan, "mode": mode, "model": model}
+    return {"count": planned_count, "plan": plan, "mode": mode, "model": model or cfg.gemini_model}
 
 
 def build_ming_layers_graph(*, source, width, height, count, prompt, seed, token):

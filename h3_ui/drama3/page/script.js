@@ -119,27 +119,13 @@ export function createScript({state, $, h, toneColor, saveScript, writerService,
     const guided = writer.writer_workflow !== state.boot.workflows[0].id;
     const smart = writer.writer_workflow === state.boot.smart_workflow;
     const count = h("span", {class: "num small"}, writer.max_batch_lines);
-    const service = writerService();
-    const update = (key) => (event) => storeWriterService({[key]: event.target.value});
-    const backend = service.prompt_writer_backend || "Gemini";
+    const llmBanner = window.H3PageCommon?.activeLlmBanner
+      ? window.H3PageCommon.activeLlmBanner(state.boot.global_llm, {
+          note: "Script writer, visuals planner, sound effects, and music briefs use the global LLM configured in System.",
+        })
+      : null;
     $("writer-more").replaceChildren(...[
-      h("label", {class: "field"}, h("span", {class: "label"}, "Writer service"),
-        h("select", {onchange: (event) => { storeWriterService({prompt_writer_backend: event.target.value}); renderWriter(); }},
-          ["Gemini", "OpenAI-compatible"].map((name) => h("option", {selected: name === backend}, name)))),
-      backend === "Gemini" ? [
-        h("label", {class: "field"}, h("span", {class: "label"}, "Gemini model"),
-          h("select", {onchange: update("gemini_prompt_model")}, state.boot.writer.gemini_models.map((name) =>
-            h("option", {selected: name === (service.gemini_prompt_model || state.boot.writer.gemini_model)}, name)))),
-        h("p", {class: "muted small"}, "Uses the session Gemini API key from System, or server GEMINI_API_KEY."),
-      ] : [
-        h("label", {class: "field"}, h("span", {class: "label"}, "Model"),
-          h("input", {value: service.openai_model || "", placeholder: state.boot.writer.openai_models[0], oninput: update("openai_model")})),
-        h("label", {class: "field"}, h("span", {class: "label"}, "API key (optional)"),
-          h("input", {type: "password", autocomplete: "off", value: service.openai_api_key || "", oninput: update("openai_api_key")})),
-        h("label", {class: "field"}, h("span", {class: "label"}, "Base URL (optional)"),
-          h("input", {value: service.openai_base_url || "", oninput: update("openai_base_url")})),
-        h("p", {class: "muted small"}, "Leave a key empty to use the server's. Keys stay in this browser tab only."),
-      ],
+      llmBanner,
       guided ? h("label", {class: "field"}, h("span", {class: "label"}, "Guided batch lines"),
         h("span", {class: "range-row"},
           h("input", {type: "range", min: batch.min, max: batch.max, step: 5, value: writer.max_batch_lines,

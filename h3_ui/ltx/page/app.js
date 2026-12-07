@@ -2,7 +2,7 @@
 // The LTX 2.5 page. The server owns the draft, the options and their policy; this draws what it answers.
 (() => {
   const API = "/ltx/api";
-  const {$, h, createClient, createToast, seg, rangeOf, presetText: sharedPresetText, openStudio, decisionScoreChips, decisionScoreRadar} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, seg, rangeOf, presetText: sharedPresetText, openStudio, decisionScoreChips, decisionScoreRadar, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard} = createToast();
 
@@ -134,6 +134,7 @@
     $("models-status").textContent = run?.error || run?.status || "";
     // An open list or a half-made click in Fine-tune survives redraws that change nothing here.
     const drawn = JSON.stringify([group, app.s.changed, app.s.locked, app.missing, Boolean(run?.active),
+      app.s.global_llm?.summary,
       models ? app.workflows : app.s.fields.filter((field) => field.group === group)]);
     if ($("fine").dataset.drawn === drawn) return;
     $("fine").dataset.drawn = drawn;
@@ -149,7 +150,16 @@
         h("p", {class: "small muted", text: "After downloading, reload ComfyUI so its model lists rescan the shared folders."}));
       return;
     }
-    const rows = app.s.fields.filter((field) => field.group === group).map(fineRow);
+    const groupFields = app.s.fields.filter((field) => field.group === group);
+    const rows = group === 3
+      ? [
+          activeLlmBanner(app.s.global_llm, {
+            note: "Prompt enhancement uses the global LLM configured in System.",
+            onFallback: toast,
+          }),
+          ...groupFields.filter((field) => field.name === "review").map(fineRow),
+        ]
+      : groupFields.map(fineRow);
     if (group === 1 && app.s.locked) rows.unshift(h("p", {class: "notice", text: "Reference images sets 768×448 at 24 fps."}));
     $("fine-rows").replaceChildren(...rows);
   };
@@ -315,7 +325,7 @@
     $("negative-chip").textContent = negative.value.trim() ? "set" : "optional";
     $("negative-chip").className = negative.value.trim() ? "chip good" : "chip";
     const run = app.runs.enhance;
-    $("writer-line").textContent = `${app.s.writer}${app.s.mode === "Image to video" ? " · reads the keyframes" : ""}`;
+    $("writer-line").textContent = `${app.s.global_llm?.summary || app.s.writer}${app.s.mode === "Image to video" ? " · reads the keyframes" : ""}`;
     $("enhance").disabled = Boolean(run?.active);
     $("enhance").textContent = run?.active ? "Writing…" : "Generate / enhance prompt";
     $("enhance-status").textContent = app.enhanceNote || (app.enhanceStarted ? run?.error || run?.status : "") || (app.suggestion ? "Review the suggestion below."
@@ -546,6 +556,12 @@
       app.previous = null;
       app.enhanceNote = "";
       autosave();
+    });
+    watchGlobalLlm((llm) => {
+      if (!app.s) return;
+      app.s.global_llm = llm;
+      renderPrompt();
+      renderFine();
     });
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.repeat) return;

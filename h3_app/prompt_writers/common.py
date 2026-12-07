@@ -10,7 +10,15 @@ import requests
 
 from h3_app.catalog import GEMINI_PROMPT_MODELS, DEFAULT_OPENAI_PROMPT_MODEL
 from h3_app.errors import H3Error
-from h3_app.llm import gemini, media_type, openai_compatible, strip_code_fence
+from h3_app.llm import client as llm_client, gemini, media_type, openai_compatible, strip_code_fence
+from h3_app.llm.config import (
+    PROVIDER_BASALT,
+    PROVIDER_GEMINI,
+    PROVIDER_OPENAI,
+    is_basalt_backend,
+    is_global_backend,
+    load_llm_settings,
+)
 
 
 def uploaded_media_path(value: Any) -> Path | None:
@@ -202,6 +210,31 @@ def write_prompt(
     the request in its own format, such as FLUX 3's TARGET CANVAS line; any
     non-empty ``context`` (e.g. validation retry feedback) is appended cleanly.
     """
+    if is_global_backend(backend):
+        global_cfg = load_llm_settings()
+        if global_cfg.provider == PROVIDER_BASALT:
+            backend = "Local (Basalt)"
+        elif global_cfg.provider == PROVIDER_OPENAI:
+            backend = "OpenAI-compatible"
+            openai_model = global_cfg.openai_model
+            openai_base_url = global_cfg.openai_base_url or None
+            openai_api_key = ""
+        else:
+            backend = "Gemini"
+            model = global_cfg.gemini_model
+            temporary_api_key = ""
+    if is_basalt_backend(backend):
+        return write_prompt_basalt(
+            prompt=prompt,
+            request_text=request_text,
+            target=target,
+            system_path=system_path,
+            media_values=media_values,
+            context=context,
+            temperature=temperature,
+            json_output=json_output,
+            system_prompt_override=system_prompt_override,
+        )
     if backend == "OpenAI-compatible":
         return write_prompt_openai(
             prompt=prompt,
@@ -328,4 +361,49 @@ def write_prompt_openai(
             f"using {len(media)} image(s).",
         )
     except (H3Error, OSError, ValueError) as exc:
+        return str(prompt or ""), f"Prompt enhancement failed: {exc}"
+
+
+def write_prompt_basalt(
+    *,
+    prompt: str,
+    request_text: str | None = None,
+    target: str,
+    system_path: Path,
+    media_values: Iterable[tuple[str, Any]],
+    context: str,
+    temperature: float | None = None,
+    json_output: bool = False,
+    system_prompt_override: str | None = None,
+) -> tuple[str, str]:
+    """Use the managed local Basalt server (Qwen4-35B-A3B NVFP4) with text, images, and video."""
+    try:
+        system_prompt = (
+            system_prompt_override.strip()
+            if system_prompt_override is not None
+            else read_system_prompt(system_path, target)
+        )
+        if not system_prompt:
+            raise H3Error(f"{target} system prompt is empty.")
+        media = media_paths(media_values)
+        rough_prompt = str(prompt or "").strip()
+        if not rough_prompt and not media:
+            raise H3Error("Enter a prompt or upload an image before enhancing.")
+        user_text = _format_user_request(target, rough_prompt, context, request_text)
+        enhanced, model_label = llm_client.complete(
+            system_prompt=system_prompt,
+            user_text=user_text,
+            media=media,
+            backend="Local (Basalt)",
+            temperature=0.6 if temperature is None else float(temperature),
+            json_output=json_output,
+            action=f"{target} prompt generation",
+        )
+        if not enhanced:
+            raise H3Error("Local Basalt returned no enhanced prompt.")
+        return (
+            enhanced,
+            f"Enhanced {target} prompt with {model_label} using {len(media)} media file(s).",
+        )
+    except (H3Error, requests.RequestException, OSError, ValueError) as exc:
         return str(prompt or ""), f"Prompt enhancement failed: {exc}"

@@ -48,7 +48,7 @@ from h3_app import voice_design as qwen_voice_design
 from h3_gpu import is_a100, is_cpu_only
 from h3_models import BREEZE_TTS2_COMFY_MODELS
 
-from ..page_fields import change_writer, plain, writer_defaults, writer_rows
+from ..page_fields import change_writer, global_llm_summary, plain, resolve_page_writer, writer_defaults, writer_rows
 from ..page_routes import install_static_page, owner_of
 from ..page_runs import Runs, guarded
 from ..page_state import OwnerPageState, private_page_root
@@ -404,6 +404,7 @@ class AudioPageState(OwnerPageState):
             "modes": MODES,
             "state": public_state,
             "writer": writer_rows(state["writer"]),
+            "global_llm": global_llm_summary(owner),
             "speech_engines": [{"label": label, "id": eid} for label, eid in audio_tts.SPEECH_ENGINE_CHOICES],
             "voice_design_engines": list(audio_vd.UNIFIED_VOICE_DESIGN_ENGINES),
             "asr_engines": [{"label": label, "id": eid} for label, eid in audio_transcribe.ASR_ENGINE_CHOICES],
@@ -599,7 +600,7 @@ def install_audio_page(app: FastAPI, *, pages: AudioPageState) -> None:
             adapted = breeze_script.adapt_drama3_lines_for_breeze(
                 lines_in,
                 runtime=pages.services.runtime(),
-                writer_config=state.get("writer"),
+                writer_config=resolve_page_writer(state.get("writer"), owner=owner),
                 language_hint=str(body.get("language") or ""),
                 use_llm=bool(body.get("use_llm", True)),
             )

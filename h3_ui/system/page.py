@@ -30,7 +30,7 @@ from h3_app.drama3.serving.config import (
     model_choices_for_backend,
 )
 from h3_app.errors import H3Error
-from h3_app.llm import gemini
+from h3_app.llm import basalt as llm_basalt, config as llm_config, gemini
 from h3_app.project_transfer import (
     CONFLICT_MODES,
     KIND_LABELS,
@@ -92,9 +92,11 @@ _FAMILY_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("RelayVSR", ("relayvsr_",)),
     ("ReCaVSR", ("recavsr_",)),
     ("Kandinsky 6.0 VSR", ("kandinsky_vsr_",)),
+    ("Local LLM (Basalt)", ("basalt_",)),
 )
 _FAMILY_ORDER = (
     "MiniMax H3",
+    "Local LLM (Basalt)",
     "Drama 3",
     "Breeze-TTS-2",
     "LTX 2.5",
@@ -453,6 +455,18 @@ class SystemPageState:
             self.services.on_changed()
         return {"drama3": self.drama3(), "error": error}
 
+    def llm(self, owner: str | None = None) -> dict[str, Any]:
+        cfg = llm_config.load_llm_settings(self.services.store)
+        runtime = self.services.runtime_config()
+        basalt_status = llm_basalt.basalt_runtime_status(runtime, cfg)
+        return llm_config.system_llm_payload(cfg, owner=owner, basalt_runtime=basalt_status)
+
+    def update_llm(self, body: dict[str, Any], owner: str | None = None) -> dict[str, Any]:
+        _saved, error = llm_config.apply_llm_settings_update(body, store=self.services.store)
+        if not error and self.services.on_changed is not None:
+            self.services.on_changed()
+        return {"llm": self.llm(owner), "error": error}
+
     def local_projects(self) -> dict[str, Any]:
         items = list_local_projects(self.services.store, self.services.runtime_config())
         counts: dict[str, int] = {"all": len(items), **{kind: 0 for kind in PROJECT_KINDS}}
@@ -659,7 +673,9 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "backend": pages.backend(),
                 "drama3": pages.drama3(),
                 "breeze_tts2": breeze_settings(),
+                "llm": pages.llm(owner),
                 "gemini_key": gemini.session_key_status(owner),
+                "openai_key": llm_config.session_openai_key_status(owner),
                 "hf_token": h3_models.session_hf_token_status(owner),
                 "projects": pages.local_projects(),
                 "models": pages.models_inventory(),
@@ -667,6 +683,13 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
                 "cpu_only": is_cpu_only(),
                 **session(owner),
             }
+
+    @app.get("/api/llm/active", include_in_schema=False)
+    @guarded
+    def read_active_llm(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            return {"llm": llm_config.active_llm_payload(owner=owner)}
 
     @app.get(f"{API}/session", include_in_schema=False)
     @guarded
@@ -746,6 +769,88 @@ def install_system_page(app: FastAPI, *, pages: SystemPageState) -> SystemPageSt
             "omni_port": saved.omni_port,
             "omni_url": saved.omni_url,
             "sleep_mode": saved.sleep_mode,
+        }
+
+    @app.get(f"{API}/llm", include_in_schema=False)
+    @guarded
+    def read_llm(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            return {"llm": pages.llm(owner)}
+
+    @app.post(f"{API}/llm", include_in_schema=False)
+    @guarded
+    def update_llm(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid LLM settings request body.")
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            return pages.update_llm(body, owner)
+
+    @app.post(f"{API}/llm/basalt/wake", include_in_schema=False)
+    @guarded
+    def wake_basalt(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            runtime = pages.services.runtime_config()
+            if runtime is None:
+                raise H3Error("Runtime configuration is unavailable.")
+            cfg = llm_config.load_llm_settings(pages.services.store)
+            llm_basalt.wake_basalt_server(runtime, cfg)
+            return {"llm": pages.llm(owner), "message": f"Basalt ({cfg.basalt_model_short_label}) is awake and ready."}
+
+    @app.post(f"{API}/llm/basalt/sleep", include_in_schema=False)
+    @guarded
+    def sleep_basalt(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            slept = llm_basalt.sleep_basalt_server()
+            return {
+                "llm": pages.llm(owner),
+                "message": "Basalt put to sleep and VRAM released." if slept else "Basalt is not currently running.",
+            }
+
+    @app.post(f"{API}/llm/basalt/stop", include_in_schema=False)
+    @guarded
+    def stop_basalt(request: Request):
+        owner = _owner(request)
+        with gemini.owner_context(owner):
+            llm_basalt.stop_basalt_server()
+            return {"llm": pages.llm(owner), "message": "Basalt stopped and VRAM/RAM released."}
+
+    @app.get(f"{API}/openai-key", include_in_schema=False)
+    @guarded
+    def get_openai_key(request: Request):
+        owner = _owner(request)
+        return {"openai_key": llm_config.session_openai_key_status(owner)}
+
+    @app.post(f"{API}/openai-key", include_in_schema=False)
+    @guarded
+    def save_openai_key(request: Request, body: dict = Body(...)):
+        if not isinstance(body, dict):
+            raise H3Error("Invalid OpenAI API key request.")
+        owner = _owner(request)
+        api_key = str(body.get("api_key") or "").strip()
+        llm_config.set_session_openai_key(owner, api_key)
+        return {
+            "openai_key": llm_config.session_openai_key_status(owner),
+            "llm": pages.llm(owner),
+            "message": (
+                "Session OpenAI API key saved in server memory for this browser session."
+                if api_key
+                else "Session OpenAI API key cleared."
+            ),
+        }
+
+    @app.delete(f"{API}/openai-key", include_in_schema=False)
+    @guarded
+    def clear_openai_key(request: Request):
+        owner = _owner(request)
+        llm_config.clear_session_openai_key(owner)
+        return {
+            "openai_key": llm_config.session_openai_key_status(owner),
+            "llm": pages.llm(owner),
+            "message": "Session OpenAI API key cleared.",
         }
 
     @app.get(f"{API}/gemini-key", include_in_schema=False)

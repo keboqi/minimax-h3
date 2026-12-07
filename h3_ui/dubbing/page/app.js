@@ -858,6 +858,24 @@ async function start() {
     document.getElementById("screen").innerHTML = `<p class="card empty">${esc(error.message)}</p>`;
     return;
   }
+  const refreshGlobalLlm = async () => {
+    try {
+      const resp = await fetch("/api/llm/active", {cache: "no-store"});
+      if (resp.ok && app.boot) {
+        const data = await resp.json();
+        if (data?.llm) {
+          app.boot.llm = data.llm;
+          render();
+        }
+      }
+    } catch { /* ignore */ }
+  };
+  window.addEventListener("storage", (e) => { if (e.key === "h3:llm-updated-at") refreshGlobalLlm(); });
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.addEventListener("h3-llm-changed", refreshGlobalLlm);
+    }
+  } catch { /* cross-origin */ }
   const saved = restore();
   app.settings = {...defaults(app.boot), ...(saved.settings || {})};
   app.projects = app.boot.projects;

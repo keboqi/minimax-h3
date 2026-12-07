@@ -17,7 +17,14 @@ from h3_app.catalog import (
 )
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
-from h3_app.llm import gemini, openai_compatible, strip_code_fence
+from h3_app.llm import client as llm_client, gemini, media_type, openai_compatible, strip_code_fence
+from h3_app.llm.config import (
+    PROVIDER_BASALT,
+    PROVIDER_OPENAI,
+    is_basalt_backend,
+    is_global_backend,
+    load_llm_settings,
+)
 from h3_app.policy import (
     active_fl2va_voice_references,
     normalize_result_format,
@@ -261,6 +268,86 @@ def _enhance_h3_prompt_with_openai(
         return str(prompt or ""), f"OpenAI-compatible prompt enhancement failed: {exc}"
 
 
+def _enhance_h3_prompt_with_basalt(
+    prompt: str,
+    mode: str,
+    first_image: Any,
+    last_image: Any,
+    ref_image_1: Any,
+    ref_image_2: Any,
+    ref_image_3: Any,
+    ref_image_4: Any,
+    ref_image_5: Any,
+    ref_image_6: Any,
+    ref_image_7: Any,
+    ref_image_8: Any,
+    ref_image_9: Any,
+    ref_video_1: Any,
+    ref_video_2: Any,
+    ref_video_3: Any,
+    ref_audio_1: Any,
+    ref_audio_2: Any,
+    ref_audio_3: Any,
+    duration: float,
+    width: int,
+    height: int,
+    result_format: str = DEFAULT_RESULT_FORMAT,
+    image_frames: int = DEFAULT_IMAGE_FRAMES,
+    *,
+    runtime: RuntimeConfig,
+    continuation_media: Path | None = None,
+) -> tuple[str, str]:
+    """Generate or enhance an H3 prompt through the managed local Basalt server (text, images, video)."""
+    try:
+        system_prompt, media, request_text = _prepare_h3_hosted_request(
+            prompt=prompt,
+            mode=mode,
+            first_image=first_image,
+            last_image=last_image,
+            ref_images=(
+                ref_image_1, ref_image_2, ref_image_3, ref_image_4, ref_image_5,
+                ref_image_6, ref_image_7, ref_image_8, ref_image_9,
+            ),
+            ref_videos=(ref_video_1, ref_video_2, ref_video_3),
+            ref_audios=(ref_audio_1, ref_audio_2, ref_audio_3),
+            duration=duration,
+            width=width,
+            height=height,
+            result_format=result_format,
+            image_frames=image_frames,
+            runtime=runtime,
+            continuation_media=continuation_media,
+            continuation_label="the preceding storyboard scene's video (continuation context)",
+            empty_input_error="Enter a prompt or upload media before enhancing.",
+            empty_fallback="(No text supplied; infer only from the media.)",
+        )
+        audio_labels = [label for label, path in media if media_type(path).startswith("audio/")]
+        visual_media = [(label, path) for label, path in media if not media_type(path).startswith("audio/")]
+        if audio_labels:
+            request_text += (
+                "\nNote: The following audio references are attached as generation voice/sound slots only "
+                "(their audio waveforms are not provided to the writer; preserve their tags verbatim without "
+                "claiming to have heard them): " + ", ".join(audio_labels)
+            )
+        enhanced, model_label = llm_client.complete(
+            system_prompt=system_prompt,
+            user_text=request_text,
+            media=visual_media,
+            backend="Local (Basalt)",
+            temperature=0.6,
+            runtime=runtime,
+            action="H3 prompt generation",
+        )
+        if not enhanced:
+            raise H3Error("Local Basalt returned no enhanced prompt.")
+        return (
+            enhanced,
+            f"Enhanced with {model_label} using {len(visual_media)} media file(s).",
+        )
+    except (H3Error, requests.RequestException, OSError, ValueError) as exc:
+        return str(prompt or ""), f"Local Basalt prompt enhancement failed: {exc}"
+
+
 def _strip_synthetic_continuation_frame_labels(
     result: tuple[str, str], *, original_mode: str, has_last_image: bool
 ) -> tuple[str, str]:
@@ -372,7 +459,22 @@ def enhance_h3_prompt(
 ) -> tuple[str, str]:
     """Dispatch H3 prompt enhancement to the selected prompt-writer backend."""
     original_prompt = str(prompt or "")
-    if normalize_result_format(result_format) == "Image" and backend in {"Gemini", "OpenAI-compatible"}:
+    if is_global_backend(backend):
+        global_cfg = load_llm_settings()
+        if global_cfg.provider == PROVIDER_BASALT:
+            backend = "Local (Basalt)"
+        elif global_cfg.provider == PROVIDER_OPENAI:
+            backend = "OpenAI-compatible"
+            openai_model = global_cfg.openai_model
+            openai_base_url = global_cfg.openai_base_url or None
+            openai_api_key = ""
+        else:
+            backend = "Gemini"
+            gemini_model = global_cfg.gemini_model
+            gemini_api_key = ""
+    if normalize_result_format(result_format) == "Image" and (
+        backend in {"Gemini", "OpenAI-compatible"} or is_basalt_backend(backend)
+    ):
         from .h3_image import enhance_h3_image_prompt
 
         try:
@@ -416,6 +518,37 @@ def enhance_h3_prompt(
             )
         return enhanced, status
 
+    if is_basalt_backend(backend):
+        return finish(
+            _enhance_h3_prompt_with_basalt(
+                prompt,
+                mode,
+                first_image,
+                last_image,
+                ref_image_1,
+                ref_image_2,
+                ref_image_3,
+                ref_image_4,
+                ref_image_5,
+                ref_image_6,
+                ref_image_7,
+                ref_image_8,
+                ref_image_9,
+                ref_video_1,
+                ref_video_2,
+                ref_video_3,
+                ref_audio_1,
+                ref_audio_2,
+                ref_audio_3,
+                duration,
+                width,
+                height,
+                result_format,
+                image_frames,
+                runtime=runtime,
+                continuation_media=continuation_media,
+            )
+        )
     if backend == "Gemini":
         return finish(
             _enhance_h3_prompt_with_gemini(

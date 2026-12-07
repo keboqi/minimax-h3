@@ -290,15 +290,16 @@ function transcription(app) {
             ${app.settings.translation_context ? "checked" : ""}><span>Include previous lines <span class="muted small">(Hy-MT, slower)</span></span></label>` : ""}
         </div>`}
       ${needsGemini ? `
-        <div class="sub row row-wrap align-center">
-          <label class="field grow">Gemini model
-            <select data-setting="gemini_model">${app.boot.gemini_models.map((name) => `
-              <option ${name === app.settings.gemini_model ? "selected" : ""}>${esc(name)}</option>`).join("")}</select>
-          </label>
-          <p class="muted small grow-2" style="align-self:flex-end;margin:0 0 8px">Uses the session key from System, or server GEMINI_API_KEY.
-            ${window.H3PageCommon?.openSystem ? '<button type="button" class="linkish small" data-action="open-system">Open System →</button>' : ""}</p>
+        <div class="sub row row-wrap align-center" style="justify-content:space-between;">
+          <div class="stack-4">
+            <span class="small"><strong>Global LLM</strong> · ${esc(app.boot.global_llm?.summary || "Configured in System")}</span>
+            <span class="muted small">${cloud
+              ? `Audio transcription uses Gemini (${esc(app.boot.global_llm?.gemini_model || app.settings.gemini_model)}). Translation, rewrite, and speech tag enhancement use the global LLM.`
+              : "Translation, rewrite, and speech tag enhancement use the global LLM configured in System."}</span>
+          </div>
+          ${window.H3PageCommon?.openSystem ? '<button type="button" class="btn btn-small" data-action="open-system">Configure in System ↗</button>' : ""}
         </div>` : ""}
-      ${(prompted || transcribeTagsAvailable) ? `<div class="sub stack-8"><strong>Gemini prompt</strong>
+      ${(prompted || transcribeTagsAvailable) ? `<div class="sub stack-8"><strong>LLM prompt options</strong>
         ${promptOptions(app.settings, {same, translateOptions: prompted, transcribe: transcribeTagsAvailable})}</div>` : ""}
     </section>`;
 }

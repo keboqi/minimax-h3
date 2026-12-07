@@ -32,6 +32,7 @@ from h3_app.take_cleanup import register_project_busy_check
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
 from h3_gpu import CPU_ONLY_MESSAGE, gpu_profile, haru_context_options, is_cpu_only
 
+from ..page_fields import global_llm_summary
 from ..page_routes import (
     PageRun,
     file_response,
@@ -111,12 +112,25 @@ def _script_options(body: dict[str, Any], project: dict[str, Any]) -> dict[str, 
 
 
 def _writer_kwargs(body: dict[str, Any]) -> dict[str, Any]:
+    from h3_app.llm.config import is_global_backend, load_llm_settings
+
     w = body.get("writer") if isinstance(body.get("writer"), dict) else {}
+    raw_backend = w.get("backend") or w.get("prompt_writer_backend")
+    cfg = load_llm_settings()
+    if is_global_backend(raw_backend):
+        return {
+            "writer_backend": cfg.backend_name,
+            "gemini_model": cfg.gemini_model,
+            "gemini_api_key": "",
+            "openai_model": cfg.openai_model,
+            "openai_api_key": "",
+            "openai_base_url": cfg.openai_base_url or "",
+        }
     return {
-        "writer_backend": str(w.get("backend") or w.get("prompt_writer_backend") or "Gemini"),
-        "gemini_model": str(w.get("gemini_model") or w.get("gemini_prompt_model") or DEFAULT_GEMINI_PROMPT_MODEL),
+        "writer_backend": str(raw_backend),
+        "gemini_model": str(w.get("gemini_model") or w.get("gemini_prompt_model") or cfg.gemini_model),
         "gemini_api_key": str(w.get("gemini_api_key") or ""),
-        "openai_model": str(w.get("openai_model") or OPENAI_PROMPT_MODELS[0]),
+        "openai_model": str(w.get("openai_model") or cfg.openai_model),
         "openai_api_key": str(w.get("openai_api_key") or ""),
         "openai_base_url": str(w.get("openai_base_url") or ""),
     }
@@ -424,6 +438,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
                 "openai_models": list(OPENAI_PROMPT_MODELS),
             },
+            "global_llm": global_llm_summary(owner),
             "vram": vram,
         }
 

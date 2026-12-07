@@ -20,7 +20,14 @@ from h3_app.drama3 import lint as drama_lint
 from h3_app.drama3.phonemes import note_problems
 from h3_app.drama3.serving.speaker_effects import extract_speaker_effects
 from h3_app.errors import H3Error
-from h3_app.llm import gemini
+from h3_app.llm import client as llm_client, gemini
+from h3_app.llm.config import (
+    PROVIDER_BASALT,
+    PROVIDER_GEMINI,
+    PROVIDER_OPENAI,
+    load_llm_settings,
+    session_openai_key,
+)
 
 from . import segments as segment_tools, session as sessions
 from .text import SAME_LANGUAGE, dub_language, same_language, unchanged
@@ -224,8 +231,6 @@ def _request_drama3_batch(
     api_key: str,
     target_language: str,
 ) -> dict[str, str]:
-    chosen_model = model if model in GEMINI_PROMPT_MODELS else DEFAULT_GEMINI_PROMPT_MODEL
-    key = gemini.api_key(api_key)
     lang_note = (
         f"Spoken language of translation: {target_language}. Keep spoken words in {target_language}; "
         "write [delivery cues] in concise plain English."
@@ -236,23 +241,41 @@ def _request_drama3_batch(
         language_note=lang_note,
         payload=json.dumps({"items": items}, ensure_ascii=False),
     )
-    config = {"temperature": 0.3, "topP": 0.9, "maxOutputTokens": 16384, "responseMimeType": "application/json"}
-    with gemini.Session(key) as client:
-        payload = client.generate(
-            chosen_model,
-            [{"text": prompt}],
+    cfg = load_llm_settings()
+    if not str(api_key or "").strip() and cfg.provider != PROVIDER_GEMINI:
+        raw, _ = llm_client.complete(
             system_prompt=DRAMA3_ENHANCE_SYSTEM_PROMPT,
-            generation_config=config,
+            user_text=prompt,
+            backend="global",
+            temperature=0.3,
+            max_tokens=16384,
+            json_output=True,
             timeout=300,
             action="Drama 3 line enhancement",
+            settings=cfg,
         )
-    raw = gemini.reply_text(payload)
-    if not raw:
-        raise H3Error(f"Gemini returned no text ({gemini.empty_reply_reason(payload)}).")
+        if not raw:
+            raise H3Error(f"{cfg.provider_label} returned no text.")
+    else:
+        chosen_model = model if model in GEMINI_PROMPT_MODELS else cfg.gemini_model
+        key = gemini.api_key(api_key)
+        config = {"temperature": 0.3, "topP": 0.9, "maxOutputTokens": 16384, "responseMimeType": "application/json"}
+        with gemini.Session(key) as client:
+            payload = client.generate(
+                chosen_model,
+                [{"text": prompt}],
+                system_prompt=DRAMA3_ENHANCE_SYSTEM_PROMPT,
+                generation_config=config,
+                timeout=300,
+                action="Drama 3 line enhancement",
+            )
+        raw = gemini.reply_text(payload)
+        if not raw:
+            raise H3Error(f"Gemini returned no text ({gemini.empty_reply_reason(payload)}).")
     parsed = segment_tools._json_payload(raw)
     rows = parsed.get("items") if isinstance(parsed, dict) else parsed
     if not isinstance(rows, list):
-        raise H3Error("Gemini's enhancement reply has no items array.")
+        raise H3Error("The LLM enhancement reply has no items array.")
     found: dict[str, str] = {}
     for row in rows:
         if isinstance(row, dict) and "id" in row:
@@ -294,6 +317,29 @@ def _save_enhancements(
 
 def _has_any_gemini_key(api_key: str) -> bool:
     return bool(str(api_key or "").strip() or gemini.session_key() or os.getenv("GEMINI_API_KEY", "").strip())
+
+
+def _has_any_llm(api_key: str) -> bool:
+    cfg = load_llm_settings()
+    if not str(api_key or "").strip():
+        if cfg.provider == PROVIDER_BASALT:
+            return True
+        if cfg.provider == PROVIDER_OPENAI:
+            return bool(session_openai_key() or os.getenv("OPENAI_API_KEY", "").strip())
+    return _has_any_gemini_key(api_key)
+
+
+def _require_active_llm(api_key: str) -> None:
+    cfg = load_llm_settings()
+    if not str(api_key or "").strip():
+        if cfg.provider == PROVIDER_BASALT:
+            return
+        if cfg.provider == PROVIDER_OPENAI:
+            from h3_app.llm import openai_compatible
+
+            openai_compatible.api_key("", cfg.openai_base_url or None, allow_server_key_for_url=True)
+            return
+    gemini.api_key(api_key)
 
 
 def enhance_session_lines(
@@ -338,8 +384,8 @@ def enhance_session_lines(
     rejected_drama3 = 0
 
     if resolved_target in (ENHANCE_DRAMA3, ENHANCE_BOTH):
-        # Validate API key upfront so missing credentials fail immediately with a clear message.
-        gemini.api_key(api_key)
+        # Validate credentials upfront so missing keys fail immediately with a clear message.
+        _require_active_llm(api_key)
         for start_pos in range(0, len(chosen), ENHANCE_BATCH_SIZE):
             batch_indices = chosen[start_pos : start_pos + ENHANCE_BATCH_SIZE]
             payload_items = []
@@ -397,14 +443,14 @@ def enhance_session_lines(
             return
 
     # Breeze-TTS-2 enhancement or Drama 3 -> Breeze-TTS-2 translation
-    has_key = _has_any_gemini_key(api_key)
+    has_key = _has_any_llm(api_key)
     any_drama3_input = any(
         bool(drama3_results.get(idx) or str(lines[idx].get("drama3_text") or "").strip())
         for idx in chosen
     )
     if not has_key and not any_drama3_input:
-        # Plain text -> Breeze-TTS-2 with no Drama 3 cues requires an LLM key to infer emotion/tags.
-        gemini.api_key(api_key)
+        # Plain text -> Breeze-TTS-2 with no Drama 3 cues requires an active LLM to infer emotion/tags.
+        _require_active_llm(api_key)
 
     breeze_items: list[dict[str, Any]] = []
     from_drama3_count = 0
@@ -434,13 +480,24 @@ def enhance_session_lines(
             }
         )
 
-    chosen_gemini = gemini_model if gemini_model in GEMINI_PROMPT_MODELS else DEFAULT_GEMINI_PROMPT_MODEL
+    global_cfg = load_llm_settings()
+    use_global_llm = not str(api_key or "").strip() and global_cfg.provider != PROVIDER_GEMINI
+    chosen_gemini = gemini_model if gemini_model in GEMINI_PROMPT_MODELS else global_cfg.gemini_model
     mode = (
         breeze_script.TRANSLATE_MODE_LINE_BY_LINE
         if len(breeze_items) <= 2
         else breeze_script.TRANSLATE_MODE_SINGLE
     )
-    writer_cfg = {"backend": "Gemini", "model": chosen_gemini, "gemini_api_key": str(api_key or "")}
+    writer_cfg = (
+        {"backend": "global"}
+        if use_global_llm
+        else {"backend": "Gemini", "model": chosen_gemini, "gemini_api_key": str(api_key or "")}
+    )
+    selected_breeze_model = (
+        breeze_script.BREEZE_TRANSLATE_GLOBAL_MODEL
+        if use_global_llm
+        else (chosen_gemini if gemini_model in GEMINI_PROMPT_MODELS else None)
+    )
 
     adapted_list = yield from blocking(
         "Translating Drama 3 cues to Breeze-TTS-2"
@@ -453,7 +510,7 @@ def enhance_session_lines(
             language_hint=lang,
             use_llm=has_key,
             mode=mode,
-            model=chosen_gemini if gemini_model in GEMINI_PROMPT_MODELS else None,
+            model=selected_breeze_model,
             progress=report,
             translate_all_lines=True,
         ),

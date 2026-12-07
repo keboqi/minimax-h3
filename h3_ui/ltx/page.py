@@ -28,8 +28,8 @@ from h3_app.reference_metadata import describe_reference
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, library_source, option_row,
-    path_of as _path_of, plain, quote_path as _quote, spool_image, update_value, writer_rows,
+    FieldSpec, change_writer, coerce, global_llm_summary, library_source, option_row,
+    path_of as _path_of, plain, quote_path as _quote, resolve_page_writer, spool_image, update_value, writer_rows,
 )
 from ..page_routes import (
     install_media_routes, install_static_page, interrupt_active_run,
@@ -285,6 +285,7 @@ class LtxPageState(OwnerPageState):
             "frames": ltx25_frame_length(options["duration"], options["fps"]),
             "readiness": {"ready": not issue, "message": issue or "Ready to generate with LTX 2.5."},
             "writer": state["writer"]["backend"],
+            "global_llm": global_llm_summary(owner),
             "results": {"videos": [{"path": path, "name": Path(path).name, "url": f"{API}/file?path={_quote(path)}",
                                     "review": media_review.public(path)} for path in reversed(paths)],
                         "settings": render_snapshot(paths[-1:]) if paths else ""},
@@ -526,7 +527,8 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
         owner = owner_of(request)
         with pages.lock:
             state = pages.load(owner)
-        options, writer, media, mode = state["options"], state["writer"], state["media"], state["mode"]
+        options, media, mode = state["options"], state["media"], state["mode"]
+        writer = resolve_page_writer(state["writer"], owner=owner)
         prompt = state["prompt"]
         keyframes = [media[slot] if mode == IMAGE else None for slot in KEYFRAMES]
 
@@ -536,7 +538,7 @@ def install_ltx_page(app: FastAPI, pages: LtxPageState, *, gpu: bool = True) -> 
                 prompt, writer["model"], writer["gemini_api_key"], mode, *keyframes, options["duration"],
                 options["width"], options["height"], backend=writer["backend"],
                 openai_api_key=writer["openai_api_key"], openai_model=writer["openai_model"],
-                openai_base_url=writer["openai_base_url"] or None)
+                openai_base_url=writer["openai_base_url"])
             run.original = prompt
             if not suggestion or suggestion == prompt:
                 run.status = plain(status) or "The writer returned the same prompt."

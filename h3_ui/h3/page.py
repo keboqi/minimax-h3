@@ -40,7 +40,7 @@ from h3_app.storyboard.model import request_defaults
 
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    library_source, path_of as _path_of, plain,
+    global_llm_summary, library_source, path_of as _path_of, plain,
     quote_path as _quote, spool_upload as _spool, update_value as _update_value,
 )
 from ..page_routes import (
@@ -427,7 +427,8 @@ class H3PageState(OwnerPageState):
         latent = bool(values["latent_upscale"])
         edit = self.active_storyboard_edit(state)
         return {
-            "values": values, "writer": state["writer"], "prompt": state["prompt"], "ui": state["ui"],
+            "values": values, "writer": state["writer"], "global_llm": global_llm_summary(owner),
+            "prompt": state["prompt"], "ui": state["ui"],
             "storyboard_edit": {"board": edit["board"], "scene": edit["scene"]} if edit else None,
             "media": {name: self.media_item(name, path) for name, path in state["media"].items()},
             "references": [{"tag": b.tag, "engine": b.engine_tag, "kind": b.kind, "slot": b.slot,
@@ -632,12 +633,23 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
     @guarded
     def change_writer(request: Request, body: dict = Body(...)):
         defaults = writer_defaults()
+        override_keys = {"gemini_prompt_model", "gemini_api_key", "openai_api_key", "openai_model", "openai_base_url"}
 
         def change(state):
             for name, value in (body.get("changes") or {}).items():
                 if name not in defaults:
                     raise H3Error(f"Unknown writer setting: {name}")
+                if name == "prompt_writer_backend" and str(value or "").strip().lower() in {"global", "system"}:
+                    state["writer"][name] = catalog.DEFAULT_PROMPT_WRITER_BACKEND
+                    state["writer"].pop("_explicit_override", None)
+                    continue
                 state["writer"][name] = coerce(name, value, defaults[name])
+                if name == "prompt_writer_backend" and value in {"Gemini", "OpenAI-compatible", "Local (Basalt)"}:
+                    state["writer"]["_explicit_override"] = True
+                elif name == "prompt_writer_backend" and value == "Local MiniMax-H3 8B":
+                    state["writer"].pop("_explicit_override", None)
+                elif name in override_keys:
+                    state["writer"]["_explicit_override"] = True
 
         return edit(request, change)
 
@@ -835,8 +847,14 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
             mapping = pages.references(state)
             writer = dict(state["writer"])
         current = mapping.dense_values(original) if original["mode"] == "Reference media" else original
+        use_local_8b = writer["prompt_writer_backend"] == "Local MiniMax-H3 8B"
+        effective_backend = (
+            writer["prompt_writer_backend"]
+            if use_local_8b or writer.get("_explicit_override")
+            else "global"
+        )
         arguments = [
-            current["prompt"], writer["prompt_writer_backend"], writer["local_prompt_base_model"],
+            current["prompt"], effective_backend, writer["local_prompt_base_model"],
             writer["local_prompt_max_tokens"], writer["local_prompt_temperature"], writer["local_prompt_top_p"],
             writer["local_prompt_greedy"], writer["local_prompt_seed"], writer["gemini_prompt_model"],
             writer["gemini_api_key"], writer["openai_api_key"], current["mode"], current["first_image"],

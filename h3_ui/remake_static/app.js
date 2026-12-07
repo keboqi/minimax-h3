@@ -9,7 +9,7 @@ import {
 // The Remake page. The browser holds the editor; a long selection's windows live in their project,
 // and scrubbing asks the server for nothing unless a source can't play here.
 (() => {
-  const {$, h, visibleArea, createToast, createClient} = globalThis.H3PageCommon;
+  const {$, h, visibleArea, createToast, createClient, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard: safely} = createToast();
   const button = (label, onclick, className = "btn", extra = {}) =>
@@ -28,7 +28,7 @@ import {
   const savePrefs = () => {
     const kept = {mode: state.mode, outputEdge: state.shortEdge, maxWindow: state.maxWindow, smart: state.smart,
                   editWith: $("edit-model").value, muted: state.muted,
-                  auto: state.auto, pinned: state.pinned, backend: $("writer-backend").value, model: $("writer-model").value};
+                  auto: state.auto, pinned: state.pinned};
     try { localStorage.setItem(PREFS, JSON.stringify(kept)); } catch { /* Private windows refuse it. */ }
   };
 
@@ -55,14 +55,7 @@ import {
 
   const selection = () => ({sha: state.source?.sha, start: state.start, end: state.end, short_edge: state.shortEdge,
                             mix: state.mix, max_window: state.maxWindow});
-  const writer = () => {
-    const backend = $("writer-backend").value;
-    const openai = backend !== "Gemini";
-    return {backend, model: openai ? state.boot.writer.gemini_model : $("writer-model").value,
-            openai_model: openai ? $("writer-model").value : state.boot.writer.openai_model,
-            gemini_key: "", openai_key: openai ? $("writer-key").value : "",
-            openai_url: $("writer-url").value};
-  };
+  const writer = () => ({backend: "global"});
   const originals = () => Object.fromEntries(state.slots.flatMap((slot, index) =>
     (slot?.original && slot.untouched ? [[index + 1, slot.original]] : [])));
   const beforeMap = () => Object.fromEntries(state.slots.flatMap((slot, index) =>
@@ -1756,8 +1749,6 @@ import {
     $("request").addEventListener("change", autosave);
     $("prompt").addEventListener("input", () => { renderPromptMeta(); queueCheck(); saveDraft(); });
     $("prompt").addEventListener("change", autosave);
-    $("writer-backend").addEventListener("change", () => { fillWriterModels(); renderPromptMeta(); savePrefs(); });
-    $("writer-model").addEventListener("change", savePrefs);
     $("edit-model").addEventListener("change", () => { savePrefs(); renderPictures(); });
     $("rewrite").addEventListener("click", safely(async (event) => {
       const control = event.currentTarget;
@@ -1807,12 +1798,14 @@ import {
     });
   };
 
-  const fillWriterModels = () => {
-    const openai = $("writer-backend").value !== "Gemini";
-    const {gemini_models: gemini, gemini_model: firstGemini, openai_models: others, openai_model: firstOther} = state.boot.writer;
-    const models = openai ? others : gemini;
-    $("writer-model").replaceChildren(...models.map((name) => h("option", {value: name}, name)));
-    $("writer-model").value = models.includes(prefs.model) ? prefs.model : openai ? firstOther : firstGemini;
+  const renderGlobalLlm = () => {
+    const box = $("remake-llm-banner");
+    if (!box) return;
+    const llm = state.boot?.global_llm;
+    const note = llm?.supports_video
+      ? "Reads the source clip and painted frames."
+      : "This provider reads painted frames only (switch to Local Basalt or Gemini in System for video).";
+    box.replaceChildren(activeLlmBanner(llm, {note, onFallback: toast}));
   };
 
   // In the tab, the frame grows or shrinks to fit, so the app's page is the only thing that scrolls.
@@ -1879,8 +1872,12 @@ import {
       if (state.boot.edit_models.some((model) => model.id === prefs.editWith)) $("edit-model").value = prefs.editWith;
       $("max-window").replaceChildren(...state.boot.lengths.map((length) =>
         h("option", {value: length}, `${(length / fps()).toFixed(1)} s (${length} frames)`)));
-      if (prefs.backend) $("writer-backend").value = prefs.backend;
-      fillWriterModels();
+      renderGlobalLlm();
+      watchGlobalLlm((llm) => {
+        if (state.boot) state.boot.global_llm = llm;
+        renderGlobalLlm();
+        renderPromptMeta();
+      });
       renderMute();
       bind();
       renderStart();

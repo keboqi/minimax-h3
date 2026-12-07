@@ -159,6 +159,145 @@
       </section>
     </div>
 
+    <!-- Global LLM & Prompt Engine Card -->
+    <section class="panel" aria-label="Global LLM settings">
+      <div class="panel-head">
+        <div class="stack-4">
+          <div class="row tight">
+            <h2>Global LLM</h2>
+            <span class="pill" id="llm-active-pill">Loading…</span>
+          </div>
+          <p class="muted small">Unified language model shared by all prompt writers (MiniMax H3, Image, LTX 2.5, Song, Remake), Soundstage, Storyboard, Podcast Studio, and Dubbing text tasks.</p>
+        </div>
+        <button type="button" class="btn compact" id="llm-refresh">Refresh status</button>
+      </div>
+
+      <div id="llm-load" role="status"></div>
+      <div id="llm-content" class="stack-10" hidden>
+        <div class="card-radio-grid" role="radiogroup" aria-label="LLM provider" id="llm-providers"></div>
+
+        <!-- Gemini provider panel -->
+        <div id="llm-panel-gemini" class="stack-8" hidden>
+          <label class="stack small muted">
+            <span class="label-strong">Gemini model</span>
+            <select class="field" id="llm-gemini-model"></select>
+          </label>
+          <p class="small muted">Uses the Session Gemini API key below or the server's <code>GEMINI_API_KEY</code>. Supports text, images, video, and audio.</p>
+        </div>
+
+        <!-- Local (Basalt) provider panel -->
+        <div id="llm-panel-basalt" class="stack-10" hidden>
+          <div class="row between" style="flex-wrap:wrap;gap:8px;">
+            <div class="row tight">
+              <span class="label-strong small">Basalt runtime</span>
+              <span class="pill muted-pill" id="llm-basalt-state-pill">Stopped</span>
+              <span class="small muted mono" id="llm-basalt-meta"></span>
+            </div>
+            <div class="row tight">
+              <button type="button" class="btn compact" id="llm-basalt-wake">Wake / Load</button>
+              <button type="button" class="btn compact" id="llm-basalt-sleep">Sleep</button>
+              <button type="button" class="btn compact" id="llm-basalt-stop">Stop</button>
+            </div>
+          </div>
+
+          <form id="llm-basalt-form" class="stack-10">
+            <label class="stack small muted">
+              <span class="label-strong">Local model pack</span>
+              <select class="field" id="llm-basalt-model"></select>
+            </label>
+
+            <div class="auth-grid">
+              <label class="stack small muted">
+                <span class="label-strong">Auto sleep / wake</span>
+                <select class="field" id="llm-basalt-sleep-mode">
+                  <option value="auto">Auto sleep/wake on demand (recommended)</option>
+                  <option value="off">Off (stop when another GPU task runs)</option>
+                </select>
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Idle sleep timeout (seconds)</span>
+                <input type="number" class="field mono" id="llm-basalt-idle-sleep" min="0" max="86400" step="30">
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Max context window</span>
+                <select class="field" id="llm-basalt-context"></select>
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Reasoning effort</span>
+                <select class="field" id="llm-basalt-reasoning"></select>
+              </label>
+            </div>
+
+            <details class="disclosure">
+              <summary>Advanced Basalt binary, port &amp; remote URL</summary>
+              <div class="disclosure-body auth-grid">
+                <label class="stack small muted">
+                  <span>Managed local port</span>
+                  <input type="number" class="field mono" id="llm-basalt-port" min="1024" max="65535">
+                </label>
+                <label class="stack small muted">
+                  <span>Remote Basalt URL (optional)</span>
+                  <input type="url" class="field mono" id="llm-basalt-url" placeholder="Leave blank for managed local server">
+                </label>
+                <label class="stack small muted">
+                  <span>Custom basalt binary path (optional)</span>
+                  <input type="text" class="field mono" id="llm-basalt-bin" placeholder="Auto-installs official Basalt release when blank">
+                </label>
+              </div>
+            </details>
+
+            <div class="row between" style="flex-wrap:wrap;gap:8px;">
+              <span class="small muted">Runs Qwen4-35B-A3B NVFP4 locally on Blackwell (text, images &amp; video). Automatically sleeps when ComfyUI/TTS needs VRAM and wakes on the next LLM request.</span>
+              <button type="submit" class="btn primary compact">Save Basalt settings</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- OpenAI-compatible provider panel -->
+        <div id="llm-panel-openai" class="stack-10" hidden>
+          <form id="llm-openai-form" class="stack-8">
+            <div class="auth-grid">
+              <label class="stack small muted">
+                <span class="label-strong">OpenAI-compatible model</span>
+                <input type="text" class="field mono" id="llm-openai-model" list="llm-openai-datalist" placeholder="gpt-6-luna">
+                <datalist id="llm-openai-datalist"></datalist>
+              </label>
+              <label class="stack small muted">
+                <span class="label-strong">Base URL (optional)</span>
+                <input type="url" class="field mono" id="llm-openai-base-url" placeholder="Uses OPENAI_BASE_URL or official OpenAI API when blank">
+              </label>
+            </div>
+            <div class="row between" style="flex-wrap:wrap;gap:8px;">
+              <span class="small muted">Supports text and images on OpenAI, Azure AI Foundry, OpenRouter, or custom routers.</span>
+              <button type="submit" class="btn primary compact">Save OpenAI settings</button>
+            </div>
+          </form>
+
+          <div class="stack-4">
+            <div class="row tight">
+              <span class="label-strong small">Session OpenAI API key</span>
+              <span class="pill" id="openai-key-pill">Checking…</span>
+            </div>
+            <form id="openai-key-form" class="key-form" autocomplete="off">
+              <label class="grow">
+                <span class="sr-only">Temporary OpenAI API key for this session</span>
+                <input type="password" class="field mono full" id="openai-key-input" placeholder="Paste temporary OpenAI-compatible API key…" autocomplete="new-password">
+              </label>
+              <button type="submit" class="btn compact primary" id="openai-key-save">Save for session</button>
+              <button type="button" class="btn compact" id="openai-key-clear" hidden>Clear key</button>
+            </form>
+          </div>
+        </div>
+
+        <div id="llm-error" class="callout fail" role="alert" hidden></div>
+
+        <div class="callout soft" id="llm-summary-box">
+          <span class="eyebrow ink">Active global LLM</span>
+          <p class="small" id="llm-summary-text"></p>
+        </div>
+      </div>
+    </section>
+
     <!-- Global Session Gemini API Key Card -->
     <section class="panel" aria-label="Session Gemini API key">
       <div class="panel-head">

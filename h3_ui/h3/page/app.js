@@ -2,7 +2,7 @@
 // The MiniMax H3 page. The server owns every setting and its policy; this draws what it answers.
 (() => {
   const API = "/h3/api";
-  const {$, h, createClient, createToast, seg, openStudio, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, seg, openStudio, activeLlmBanner, watchGlobalLlm, decisionScoreChips, decisionScoreRadar, llmReviewNodes, copyToClipboard} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard} = createToast();
 
@@ -80,17 +80,12 @@
     [1, "auto_megapixels", "Start-frame auto cap", "choice", {hint: "Caps the automatic video size taken from a first frame."}],
     [1, "seed", "Seed", "num", {hint: "-1 chooses a random seed. Multiple videos always use independent seeds."}],
 
-    [2, "prompt_writer_backend", "Prompt writer", "choice", {store: "writer", hint: "The local MiniMax-H3 8B writer supports T2VA, I2VA, L2VA, and FL2VA. Gemini supports all Reference media; OpenAI-compatible models support text and image enhancement."}],
     [2, "local_prompt_base_model", "Local base model", "choice", {store: "writer", when: writerIs(LOCAL), hint: "BF16 is the default full-precision checkpoint. FP8 is available as the lower-memory alternative."}],
     [2, "local_prompt_greedy", "Greedy decoding", "bool", {store: "writer", when: writerIs(LOCAL)}],
     [2, "local_prompt_max_tokens", "Max new tokens", "num", {store: "writer", when: writerIs(LOCAL), range: "256 – 8192"}],
     [2, "local_prompt_temperature", "Temperature (sampling)", "num", {store: "writer", when: writerIs(LOCAL), range: "0.1 – 2.0"}],
     [2, "local_prompt_top_p", "Top-p (sampling)", "num", {store: "writer", when: writerIs(LOCAL), range: "0.05 – 1.0"}],
     [2, "local_prompt_seed", "Seed", "num", {store: "writer", when: writerIs(LOCAL)}],
-    [2, "gemini_prompt_model", "Gemini model", "choice", {store: "writer", when: writerIs("Gemini"), hint: "Uses the active inputs with prompt.txt. Uses the session Gemini API key from System, or server GEMINI_API_KEY."}],
-    [2, "openai_model", "OpenAI-compatible model", "text", {store: "writer", when: writerIs("OpenAI-compatible"), hint: "Uses the active text and images plus prompt.txt. Video and audio references require Gemini."}],
-    [2, "openai_api_key", "Temporary OpenAI API key", "password", {store: "writer", when: writerIs("OpenAI-compatible"), placeholder: "Uses OPENAI_API_KEY when blank", hint: "The server does not store keys entered here."}],
-    [2, "openai_base_url", "Base URL", "text", {store: "writer", when: writerIs("OpenAI-compatible"), placeholder: "Uses OPENAI_BASE_URL when blank"}],
     [2, null, "Result review", "head"],
     [2, "review", "Score videos and tag them", "bool", {store: "writer", hint: "After each video is saved, Gemini Decision scores how well it fits the prompt and adds Media library tags, in the background. Uses the session Gemini API key from System, or server GEMINI_API_KEY."}],
 
@@ -229,7 +224,28 @@
     $("fine-title").textContent = GROUPS[group][0];
     $("fine-detail").textContent = GROUPS[group][1];
     // A field keeps focus across a redraw only if its row is rebuilt after its change committed.
-    $("fine-rows").replaceChildren(...FIELDS.filter((field) => field[0] === group && (!field[4]?.when || field[4].when())).map(fineRow));
+    const rows = [];
+    if (group === 2) {
+      const usingLocal8b = w("prompt_writer_backend") === LOCAL;
+      const modeRow = h("div", {class: "fine-row"},
+        h("div", {class: "about"},
+          h("span", {class: "label", text: "Prompt writer"}),
+          h("span", {class: "hint", text: "Global LLM uses the model configured in System (Gemini, Local Basalt, or OpenAI-compatible). Local MiniMax-H3 8B is the specialized 8B LoRA for T2VA/I2VA/L2VA/FL2VA."})),
+        h("div", {class: "control"},
+          seg(h("div", {class: "seg", role: "group", "aria-label": "Prompt writer"}),
+            [["Global LLM (System)", "global"], [LOCAL, LOCAL]],
+            usingLocal8b ? LOCAL : "global",
+            (next) => changeWriter("prompt_writer_backend", next))));
+      rows.push(modeRow);
+      if (!usingLocal8b) {
+        rows.push(activeLlmBanner(app.s.global_llm, {
+          note: "Switch between Local Basalt (Qwen4-35B-A3B), Gemini, or OpenAI-compatible in System.",
+          onFallback: toast,
+        }));
+      }
+    }
+    rows.push(...FIELDS.filter((field) => field[0] === group && (!field[4]?.when || field[4].when())).map(fineRow));
+    $("fine-rows").replaceChildren(...rows);
   };
 
   // Media -------------------------------------------------------------------
@@ -476,7 +492,9 @@
       : prompt.dataset.defaultPlaceholder;
     app.saved ??= app.s.prompt;
     const run = app.runs.enhance;
-    $("writer-line").textContent = w("prompt_writer_backend");
+    $("writer-line").textContent = w("prompt_writer_backend") === LOCAL
+      ? LOCAL
+      : (app.s.global_llm?.summary || "Global LLM (System)");
     $("enhance").disabled = Boolean(run?.active);
     $("enhance").textContent = run?.active ? "Writing…" : "Generate / enhance prompt";
     $("enhance-status").textContent = app.enhanceNote || run?.error || (run ? run.status : "Drafts a prompt from your idea and media, or enhances the one above. You review the suggestion before it replaces your prompt.");
@@ -834,6 +852,12 @@
       app.enhanceNote = "";
       await savePrompt();
     }));
+    watchGlobalLlm((llm) => {
+      if (!app.s) return;
+      app.s.global_llm = llm;
+      renderPrompt();
+      renderFine();
+    });
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.repeat) return;
       event.preventDefault();

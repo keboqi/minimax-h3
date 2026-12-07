@@ -2,7 +2,7 @@
 // The Song page. The server owns each model's draft, options and takes; this draws what it answers.
 (() => {
   const API = "/song/api";
-  const {$, h, createClient, createToast, seg, rangeOf, presetText} = globalThis.H3PageCommon;
+  const {$, h, createClient, createToast, seg, rangeOf, presetText, activeLlmBanner, watchGlobalLlm} = globalThis.H3PageCommon;
   const {request, post} = createClient(API);
   const {toast, guard} = createToast();
 
@@ -225,11 +225,18 @@
     const writing = Boolean(app.runs.write?.active);
     $("write").disabled = $("write-generate").disabled = $("revise").disabled = writing;
     $("write").textContent = writing ? "Writing…" : "Write the song";
-    $("writer-chip").textContent = app.s.writer.backend;
+    $("writer-chip").textContent = app.s.global_llm?.summary || app.s.writer.backend;
     if (!$("writer-rows").contains(document.activeElement)) {
-      const drawnRows = JSON.stringify(app.s.writer_rows);
+      const reviewRows = (app.s.writer_rows || []).filter((field) => field.name === "review");
+      const drawnRows = JSON.stringify([app.s.global_llm?.summary, reviewRows]);
       if ($("writer-rows").dataset.drawn !== drawnRows) {
-        $("writer-rows").replaceChildren(...app.s.writer_rows.map(fineRow));
+        $("writer-rows").replaceChildren(
+          activeLlmBanner(app.s.global_llm, {
+            note: "Song writing uses the global LLM configured in System.",
+            onFallback: toast,
+          }),
+          ...reviewRows.map(fineRow),
+        );
         $("writer-rows").dataset.drawn = drawnRows;
       }
     }
@@ -596,6 +603,11 @@
       if (answer.message) toast(answer.message);
       take(answer);
     }));
+    watchGlobalLlm((llm) => {
+      if (!app.s) return;
+      app.s.global_llm = llm;
+      renderBrief();
+    });
     $("write").addEventListener("click", () => startRun("/write"));
     $("revise").addEventListener("click", () => startRun("/write"));
     $("write-generate").addEventListener("click", () => startRun("/write-generate"));

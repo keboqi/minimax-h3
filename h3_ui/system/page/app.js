@@ -50,8 +50,12 @@
     backend: null,
     drama3: null,
     breeze: null,
+    llm: null,
+    llmError: null,
+    basaltBusy: false,
     drama3Error: null,
     geminiKey: null,
+    openaiKey: null,
     hfToken: null,
     projects: null,
     localKind: "all",
@@ -307,6 +311,136 @@
       diagBody.replaceChildren(h("p", {class: "small muted", text: b.raw || "No active model profiles reported."}));
     }
 
+  };
+
+  const notifyLlmChanged = () => {
+    try {
+      localStorage.setItem("h3:llm-updated-at", String(Date.now()));
+    } catch { /* Ignore storage quota/origin errors. */ }
+    try {
+      window.parent?.dispatchEvent(new CustomEvent("h3-llm-changed", {detail: app.llm}));
+    } catch { /* Ignore cross-origin parent. */ }
+  };
+
+  const saveLlm = guard(async (patch, successMessage = "Global LLM settings saved.") => {
+    const data = await post("/llm", patch);
+    app.llm = data.llm;
+    app.llmError = data.error || null;
+    if (data.llm?.openai_key) app.openaiKey = data.llm.openai_key;
+    renderLlm();
+    renderHeroAndTiles();
+    queueFit();
+    if (data.error) {
+      toast(data.error, true);
+    } else {
+      notifyLlmChanged();
+      toast(successMessage);
+    }
+  });
+
+  const renderOpenAiKey = () => {
+    const ok = app.openaiKey || app.llm?.openai_key;
+    if (!ok) return;
+    const pill = $("openai-key-pill");
+    if (ok.session_set) {
+      pill.className = "pill";
+      pill.textContent = `Session key active · ${ok.masked}`;
+    } else if (ok.env_set) {
+      pill.className = "pill muted-pill";
+      pill.textContent = "Using server OPENAI_API_KEY";
+    } else {
+      pill.className = "pill warn";
+      pill.textContent = "Not configured";
+    }
+    $("openai-key-clear").hidden = !ok.session_set;
+  };
+
+  const renderLlm = () => {
+    const l = app.llm;
+    if (!l) return;
+    $("llm-content").hidden = false;
+    const activePill = $("llm-active-pill");
+    activePill.className = l.provider === "basalt" ? "pill" : "pill muted-pill";
+    activePill.textContent = l.summary || l.provider_label || "Configured";
+
+    $("llm-providers").replaceChildren(...(l.providers || []).map((opt) => {
+      const checked = opt.id === l.provider;
+      return h("button", {
+        type: "button",
+        class: "card-radio",
+        role: "radio",
+        "aria-checked": String(checked),
+        onclick: () => {
+          if (opt.id !== l.provider) saveLlm({provider: opt.id}, `Switched global LLM to ${opt.label}.`);
+        },
+      },
+      h("div", {class: "card-radio-head"},
+        h("strong", {text: opt.label}),
+        h("span", {class: checked ? "pill" : "pill muted-pill", text: opt.badge})),
+      h("span", {class: "small muted", text: opt.description}));
+    }));
+
+    $("llm-panel-gemini").hidden = l.provider !== "gemini";
+    $("llm-panel-basalt").hidden = l.provider !== "basalt";
+    $("llm-panel-openai").hidden = l.provider !== "openai";
+
+    // Gemini panel
+    const gemSel = $("llm-gemini-model");
+    gemSel.replaceChildren(...(l.gemini_models || []).map((m) => h("option", {value: m, text: m})));
+    gemSel.value = l.gemini_model || "";
+
+    // Basalt panel
+    const bSel = $("llm-basalt-model");
+    bSel.replaceChildren(...(l.basalt_models || []).map((m) => h("option", {value: m.id, text: m.label})));
+    bSel.value = l.basalt_model || "";
+    $("llm-basalt-sleep-mode").value = l.basalt_sleep_mode || "auto";
+    $("llm-basalt-idle-sleep").value = l.basalt_idle_sleep_seconds ?? 180;
+    const ctxSel = $("llm-basalt-context");
+    ctxSel.replaceChildren(...(l.context_presets || []).map((c) => h("option", {value: String(c.tokens), text: c.label})));
+    ctxSel.value = String(l.basalt_max_context || 32768);
+    const reasSel = $("llm-basalt-reasoning");
+    reasSel.replaceChildren(...(l.reasoning_choices || []).map((r) => h("option", {value: r.id, text: r.label})));
+    reasSel.value = l.basalt_reasoning || "off";
+    $("llm-basalt-port").value = l.basalt_port || 8095;
+    $("llm-basalt-url").value = l.basalt_url || "";
+    $("llm-basalt-bin").value = l.basalt_bin || "";
+
+    const bs = l.basalt_status || {};
+    const statePill = $("llm-basalt-state-pill");
+    const st = bs.state || "stopped";
+    statePill.className = st === "awake" || st === "remote"
+      ? "pill"
+      : (st === "asleep" || st === "starting" ? "pill warn" : (st === "unreachable" ? "pill fail" : "pill muted-pill"));
+    const stateLabels = {
+      awake: "Awake (VRAM)",
+      asleep: "Asleep (RAM · auto-wakes)",
+      starting: "Starting…",
+      remote: "Remote ready",
+      unreachable: "Remote unreachable",
+      stopped: "Stopped (starts on demand)",
+    };
+    statePill.textContent = stateLabels[st] || st;
+    const metaBits = [
+      bs.is_remote ? bs.base_url : `port ${l.basalt_port || 8095}`,
+      bs.is_remote ? "" : (bs.binary_ready ? `Basalt ${bs.version || ""}` : "Basalt installs on first use"),
+      bs.is_remote ? "" : (bs.model_present ? "pack local" : "pack downloads on first use"),
+    ].filter(Boolean);
+    $("llm-basalt-meta").textContent = metaBits.join(" · ");
+
+    const basaltDisabled = app.basaltBusy || Boolean(bs.cpu_only && !bs.is_remote);
+    $("llm-basalt-wake").disabled = basaltDisabled || st === "awake";
+    $("llm-basalt-sleep").disabled = basaltDisabled || st === "stopped" || st === "asleep";
+    $("llm-basalt-stop").disabled = basaltDisabled || st === "stopped" || Boolean(bs.is_remote);
+
+    // OpenAI panel
+    $("llm-openai-datalist").replaceChildren(...(l.openai_models || []).map((m) => h("option", {value: m})));
+    $("llm-openai-model").value = l.openai_model || "";
+    $("llm-openai-base-url").value = l.openai_base_url || "";
+    renderOpenAiKey();
+
+    $("llm-error").hidden = !app.llmError;
+    $("llm-error").textContent = app.llmError || "";
+    $("llm-summary-text").textContent = l.summary_plain || "";
   };
 
   const renderDrama3 = () => {
@@ -1732,7 +1866,10 @@
 
       if (run.error || run.message) toast(run.error || run.message, Boolean(run.error));
       if (run.error) continue;
-      if (kind === "unload") reloadSection("backend");
+      if (kind === "unload") {
+        reloadSection("backend");
+        reloadSection("llm");
+      }
       if (kind === "import") {
         if (run.direction === "push") refreshTransferDestination(run.peer_id, run.url);
         else reloadSection("projects");
@@ -1789,6 +1926,11 @@
     breeze: ["Breeze-TTS-2 settings", "/breeze", (data) => {
       app.breeze = data.breeze_tts2;
       renderBreezeSettings();
+    }],
+    llm: ["global LLM settings", "/llm", (data) => {
+      app.llm = data.llm;
+      if (data.llm?.openai_key) app.openaiKey = data.llm.openai_key;
+      renderLlm();
     }],
     gemini: ["Gemini key status", "/gemini-key", (data) => {
       app.geminiKey = data.gemini_key;
@@ -1914,6 +2056,78 @@
       }));
       renderBreezeSettings();
       toast("Breeze serving settings saved.");
+    }));
+
+    $("llm-refresh").addEventListener("click", async () => {
+      if (await loadSection("llm")) toast("LLM status refreshed.");
+    });
+
+    $("llm-gemini-model").addEventListener("change", (event) => {
+      saveLlm({provider: "gemini", gemini_model: event.target.value}, `Gemini model set to ${event.target.value}.`);
+    });
+
+    $("llm-basalt-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveLlm({
+        provider: "basalt",
+        basalt_model: $("llm-basalt-model").value,
+        basalt_sleep_mode: $("llm-basalt-sleep-mode").value,
+        basalt_idle_sleep_seconds: Number($("llm-basalt-idle-sleep").value || 0),
+        basalt_max_context: Number($("llm-basalt-context").value || 32768),
+        basalt_reasoning: $("llm-basalt-reasoning").value,
+        basalt_port: Number($("llm-basalt-port").value || 8095),
+        basalt_url: $("llm-basalt-url").value.trim(),
+        basalt_bin: $("llm-basalt-bin").value.trim(),
+      }, "Local Basalt LLM settings saved.");
+    });
+
+    const basaltAction = (route, busyText) => guard(async () => {
+      app.basaltBusy = true;
+      renderLlm();
+      toast(busyText);
+      try {
+        const data = await post(route, {});
+        if (data.llm) app.llm = data.llm;
+        toast(data.message || "Updated Basalt status.");
+      } finally {
+        app.basaltBusy = false;
+        renderLlm();
+        reloadSection("backend");
+        queueFit();
+      }
+    });
+    $("llm-basalt-wake").addEventListener("click", basaltAction("/llm/basalt/wake", "Waking / loading Basalt…"));
+    $("llm-basalt-sleep").addEventListener("click", basaltAction("/llm/basalt/sleep", "Putting Basalt to sleep…"));
+    $("llm-basalt-stop").addEventListener("click", basaltAction("/llm/basalt/stop", "Stopping Basalt…"));
+
+    $("llm-openai-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveLlm({
+        provider: "openai",
+        openai_model: $("llm-openai-model").value.trim(),
+        openai_base_url: $("llm-openai-base-url").value.trim(),
+      }, "OpenAI-compatible LLM settings saved.");
+    });
+
+    $("openai-key-form").addEventListener("submit", guard(async (event) => {
+      event.preventDefault();
+      const input = $("openai-key-input");
+      const raw = input.value.trim();
+      const data = await post("/openai-key", {api_key: raw});
+      input.value = "";
+      app.openaiKey = data.openai_key;
+      if (data.llm) app.llm = data.llm;
+      renderLlm();
+      toast(data.message);
+    }));
+
+    $("openai-key-clear").addEventListener("click", guard(async () => {
+      const data = await request("DELETE", "/openai-key");
+      $("openai-key-input").value = "";
+      app.openaiKey = data.openai_key;
+      if (data.llm) app.llm = data.llm;
+      renderLlm();
+      toast(data.message);
     }));
 
     $("gemini-key-form").addEventListener("submit", guard(async (event) => {
@@ -2145,7 +2359,7 @@
       }).observe(frame || document.documentElement);
     };
     whenShown(() => {
-      for (const key of ["backend", "gemini", "hf", "projects", "session"]) loadSection(key);
+      for (const key of ["backend", "llm", "gemini", "hf", "projects", "session"]) loadSection(key);
     });
 
     bind();

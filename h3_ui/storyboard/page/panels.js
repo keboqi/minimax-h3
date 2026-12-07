@@ -383,10 +383,7 @@
       ] : h("p", {className: "note"}, "Open Storyboard on a GPU Studio endpoint and select Auto render there. Your saved storyboards are shared between Workshop and Studio."),
     ];
 
-    const WRITER_KEY = "h3-storyboard-writer";
-    const writerSettings = () => {
-      try { return JSON.parse(stored.get(WRITER_KEY)) || {}; } catch { return {}; }
-    };
+    const writerSettings = () => ({prompt_writer_backend: "global"});
     const TRANSLATION_MODEL_KEY = "h3-storyboard-subtitle-model";
     const TRANSLATOR_KEY = "h3-storyboard-subtitle-translator";
     const HYMT_CONTEXT_KEY = "h3-storyboard-hymt-context";
@@ -398,17 +395,17 @@
     const subtitleTranslator = () => {
       const saved = state.subtitleTranslator || stored.get(TRANSLATOR_KEY);
       if (saved === "hymt" && state.boot?.gpu) return "hymt";
-      return "gemini";
+      return "llm";
     };
     const setSubtitleTranslator = (value) => {
-      const next = value === "hymt" && state.boot?.gpu ? "hymt" : "gemini";
+      const next = value === "hymt" && state.boot?.gpu ? "hymt" : "llm";
       state.subtitleTranslator = next;
       stored.set(TRANSLATOR_KEY, next);
       const sel = $("subtitle-translator");
       if (sel && sel.value !== next) sel.value = next;
       const gem = $("subtitle-gemini-options");
       const hy = $("subtitle-hymt-options");
-      if (gem) gem.hidden = next !== "gemini";
+      if (gem) gem.hidden = true;
       if (hy) hy.hidden = next !== "hymt";
       if (state.panel === "subtitles") renderInspector();
     };
@@ -421,13 +418,9 @@
           include_context: Boolean(state.hymtContext),
         };
       }
-      const models = state.boot.subtitle_models || [];
-      const model = stored.get(TRANSLATION_MODEL_KEY);
       return {
         language: subtitleLanguage(),
-        translator: "gemini",
-        model: models.includes(model) ? model : models[0],
-        gemini_api_key: "",
+        translator: "llm",
       };
     };
     const bindSubtitleControls = () => {
@@ -442,9 +435,10 @@
       };
       const translatorSel = $("subtitle-translator");
       if (translatorSel) {
+        const llmSummary = state.boot?.global_llm?.summary;
         const opts = [
           ...(state.boot.gpu ? [{key: "hymt", label: "Hy-MT2 1.8B (local)"}] : []),
-          {key: "gemini", label: "Gemini API"},
+          {key: "llm", label: llmSummary ? `Global LLM (${llmSummary})` : "Global LLM (System)"},
         ];
         translatorSel.replaceChildren(...opts.map((item) => h("option", {value: item.key}, item.label)));
         translatorSel.value = subtitleTranslator();
@@ -935,38 +929,14 @@
       ];
     };
     const writerForm = () => {
-      const values = writerSettings();
-      const update = (name, value) => { stored.set(WRITER_KEY, JSON.stringify({...writerSettings(), [name]: value})); };
-      const writer = state.boot.writer;
-      const input = (label, name, attributes = {}) => h("label", {className: "field"}, label,
-        h("input", {value: values[name] ?? "", oninput: (event) => update(name, event.target.value), ...attributes}));
-      const backend = values.prompt_writer_backend || "Gemini";
-      const model = values.gemini_prompt_model || writer.gemini_default;
-      const geminiGroup = h("div", {className: "details-body", style: "padding-top:0", hidden: backend !== "Gemini"},
-        h("label", {className: "field"}, "Gemini model",
-          h("select", {onchange: (event) => update("gemini_prompt_model", event.target.value)},
-            writer.gemini_models.map((name) => h("option", {selected: name === model}, name)))),
-        h("p", {className: "small muted"}, "Uses the session Gemini API key from System, or server GEMINI_API_KEY."));
-      const openaiGroup = h("div", {className: "details-body", style: "padding-top:0", hidden: backend === "Gemini"},
-        input("OpenAI-compatible model", "openai_model", {placeholder: writer.openai_models[0]}),
-        input("OpenAI-compatible API key (optional)", "openai_api_key", {type: "password", autocomplete: "off"}),
-        input("Base URL (optional)", "openai_base_url"));
-      return h("details", {},
+      const banner = window.H3PageCommon?.activeLlmBanner
+        ? window.H3PageCommon.activeLlmBanner(state.boot?.global_llm, {
+            note: "Story expansion, per-scene prompt enhancement, and LLM subtitle translation use the global LLM configured in System.",
+          })
+        : h("p", {className: "small muted"}, `Active LLM: ${state.boot?.global_llm?.summary || "Configured in System"}`);
+      return h("details", {open: true},
         h("summary", {}, "Prompt writer"),
-        h("div", {className: "details-body"},
-          h("p", {className: "small muted"}, state.boot?.gpu
-            ? "Rewrite / extend uses these settings. On Studio, per-scene Improve with the prompt writer inherits non-blank MiniMax H3 tab writer settings first."
-            : "Rewrite / extend uses Gemini or an OpenAI-compatible service. Leave a key empty to use the server's key."),
-          h("label", {className: "field"}, "Writer service",
-            h("select", {onchange: (event) => {
-              const next = event.target.value;
-              update("prompt_writer_backend", next);
-              geminiGroup.hidden = next !== "Gemini";
-              openaiGroup.hidden = next === "Gemini";
-            }},
-              ["Gemini", "OpenAI-compatible"].map((name) => h("option", {selected: name === backend}, name)))),
-          geminiGroup,
-          openaiGroup));
+        h("div", {className: "details-body"}, banner));
     };
 
     const applyProfileNow = async () => {

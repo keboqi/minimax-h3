@@ -14,16 +14,23 @@ from h3_app.errors import H3Error
 from . import media_type
 
 
-def api_key(temporary_key: str | None, temporary_url: str | None = None) -> str:
-    """A key entered in the UI, else OPENAI_API_KEY; never stored.
+def api_key(
+    temporary_key: str | None,
+    temporary_url: str | None = None,
+    *,
+    allow_server_key_for_url: bool = False,
+) -> str:
+    """An explicit key, else this session's System key, else OPENAI_API_KEY; never stored.
 
-    The server's key goes only to the server's endpoint, so an endpoint entered
-    in the UI needs a key entered with it.
+    The server's key goes only to the server's endpoint (or a System-configured endpoint when
+    explicitly opted in), so an ad-hoc temporary endpoint entered in a page needs a key with it.
     """
-    key = str(temporary_key or "").strip()
+    from .config import session_openai_key
+
+    key = str(temporary_key or "").strip() or session_openai_key()
     if key:
         return key
-    if str(temporary_url or "").strip():
+    if str(temporary_url or "").strip() and not allow_server_key_for_url:
         raise H3Error(
             "Enter a temporary API key with the temporary endpoint; the server's "
             "OPENAI_API_KEY is sent only to OPENAI_BASE_URL or the official OpenAI API."
@@ -31,8 +38,8 @@ def api_key(temporary_key: str | None, temporary_url: str | None = None) -> str:
     key = os.getenv("OPENAI_API_KEY", "").strip()
     if not key:
         raise H3Error(
-            "Set OPENAI_API_KEY in the server environment or enter a temporary "
-            "OpenAI API key in Prompt enhancer."
+            "Set OPENAI_API_KEY in the server environment or enter a session "
+            "OpenAI API key in System."
         )
     return key
 

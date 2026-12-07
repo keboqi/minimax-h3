@@ -121,6 +121,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   const api = (action, body = {}) => call(`/project/video/effects/${action}`, body);
   const selectedWriter = () => writer();
   const writerModelName = () => {
+    if (state.boot?.global_llm?.summary) return state.boot.global_llm.summary;
     const model = selectedWriter() || {};
     return model.prompt_writer_backend === "OpenAI-compatible" ? model.openai_model : model.gemini_prompt_model;
   };

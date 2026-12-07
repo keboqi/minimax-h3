@@ -29,8 +29,8 @@ from h3_app.reference_metadata import describe_reference
 from ..engine_readiness import song_issue
 from ..job_admission import execute_accepted
 from ..page_fields import (
-    FieldSpec, change_writer, coerce, option_row,
-    path_of as _path_of, plain, quote_path as _quote, spec_of, update_value, writer_rows,
+    FieldSpec, change_writer, coerce, global_llm_summary, option_row,
+    path_of as _path_of, plain, quote_path as _quote, resolve_page_writer, spec_of, update_value, writer_rows,
 )
 from ..page_routes import (
     install_media_routes, install_reference_routes, install_static_page, interrupt_active_run,
@@ -255,9 +255,10 @@ class SongPageState(OwnerPageState):
 
     def writer_arguments(self, state: Mapping[str, Any], engine: str) -> tuple:
         """The writer's inputs, in the order its Gradio Write button sent them."""
-        draft, writer = state["drafts"][engine], state["writer"]
+        draft = state["drafts"][engine]
+        writer = resolve_page_writer(state["writer"])
         option = lambda name: state["options"][key_of(engine, name)]
-        base_url = writer["openai_base_url"] or None
+        base_url = writer["openai_base_url"]
         if engine == "music":
             pictures = [*draft["references"], None, None, None][:REFERENCE_LIMIT]
             return (draft["description"], writer["model"], writer["gemini_api_key"], draft["lyrics"], *pictures,
@@ -409,6 +410,7 @@ class SongPageState(OwnerPageState):
             "check": self.check(state, engine),
             "readiness": {"ready": not issue, "message": issue or "Ready to generate."},
             "writer": state["writer"], "writer_rows": writer_rows(state["writer"]),
+            "global_llm": global_llm_summary(owner),
             "takes": {
                 "items": [shown(position, take) for position, take in enumerate(takes)],
                 "a": a, "b": b if b != a else None,

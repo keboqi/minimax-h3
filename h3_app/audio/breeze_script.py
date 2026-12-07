@@ -49,6 +49,7 @@ DEFAULT_BREEZE_TRANSLATE_MODE = TRANSLATE_MODE_SINGLE
 
 GEMMA_SINGLE_DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 GEMMA_LINE_BY_LINE_DEFAULT_MODEL = "gemma-4-31b-it"
+BREEZE_TRANSLATE_GLOBAL_MODEL = "global"
 BREEZE_TRANSLATE_OPENAI_MODEL = "openai"
 DEFAULT_BREEZE_TRANSLATE_MODEL = GEMMA_SINGLE_DEFAULT_MODEL
 DEFAULT_BREEZE_MODEL_BY_MODE: dict[str, str] = {
@@ -56,6 +57,7 @@ DEFAULT_BREEZE_MODEL_BY_MODE: dict[str, str] = {
     TRANSLATE_MODE_LINE_BY_LINE: GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
 }
 BREEZE_TRANSLATE_MODELS: tuple[str, ...] = (
+    BREEZE_TRANSLATE_GLOBAL_MODEL,
     GEMMA_SINGLE_DEFAULT_MODEL,
     GEMMA_LINE_BY_LINE_DEFAULT_MODEL,
     *GEMINI_PROMPT_MODELS,
@@ -429,6 +431,9 @@ def _request_llm_batch(
         return {}
 
     if selected_model is not None:
+        if selected_model == BREEZE_TRANSLATE_GLOBAL_MODEL:
+            parsed = _call_writer("global", gemini_model)
+            return parsed, "llm"
         if selected_model in gemma.MODELS:
             parsed = _call_gemma(selected_model)
             return parsed, "gemma"

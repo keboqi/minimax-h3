@@ -44,14 +44,30 @@ def value(update) -> Any:
 
 
 def writer_service(body: Mapping[str, Any]) -> list[Any]:
-    """The writer service inputs: model, Gemini key, backend, OpenAI key, model and base URL."""
+    """The writer service inputs: model, Gemini key, backend, OpenAI key, model and base URL.
+
+    Falls back to the global System LLM setting whenever no explicit per-request backend is given.
+    """
+    from h3_app.llm.config import is_global_backend, load_llm_settings
+
     service = body.get("writer") or {}
+    raw_backend = service.get("prompt_writer_backend")
+    cfg = load_llm_settings()
+    if is_global_backend(raw_backend):
+        return [
+            service.get("gemini_prompt_model") or cfg.gemini_model,
+            service.get("gemini_api_key") or "",
+            cfg.backend_name,
+            service.get("openai_api_key") or "",
+            service.get("openai_model") or cfg.openai_model,
+            service.get("openai_base_url") or cfg.openai_base_url or "",
+        ]
     return [
-        service.get("gemini_prompt_model") or DEFAULT_GEMINI_PROMPT_MODEL,
+        service.get("gemini_prompt_model") or cfg.gemini_model,
         service.get("gemini_api_key") or "",
-        service.get("prompt_writer_backend") or "Gemini",
+        raw_backend,
         service.get("openai_api_key") or "",
-        service.get("openai_model") or OPENAI_PROMPT_MODELS[0],
+        service.get("openai_model") or cfg.openai_model,
         service.get("openai_base_url") or "",
     ]
 

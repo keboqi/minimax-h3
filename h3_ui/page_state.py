@@ -93,8 +93,11 @@ class OwnerPageState:
 
     def load_writer(self, owner: str, saved: Mapping[str, Any], defaults: Mapping[str, Any] | None = None) -> dict[str, Any]:
         writer = dict(defaults) if defaults is not None else writer_defaults()
-        writer.update({name: value for name, value in (saved.get("writer") or {}).items()
+        saved_writer = saved.get("writer") or {}
+        writer.update({name: value for name, value in saved_writer.items()
                        if name in writer and name not in SECRET_FIELDS})
+        if saved_writer.get("_explicit_override"):
+            writer["_explicit_override"] = True
         writer.update(self.secrets.get(owner, {}))
         return writer
 

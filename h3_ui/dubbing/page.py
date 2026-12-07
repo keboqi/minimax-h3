@@ -29,6 +29,7 @@ from h3_app.dubbing import (
 from h3_app.errors import H3Error
 
 from ..job_bindings import owned_generation
+from ..page_fields import global_llm_summary
 from ..page_routes import (
     SKIP,
     PageRun,
@@ -273,9 +274,10 @@ def install_dubbing_page(
             "moss_models": [{"key": key, "label": model.label} for key, model in moss.MODELS.items()],
             "default_moss_model": moss.DEFAULT_MODEL,
             "translators": [{"key": pipeline.TRANSLATOR_HYMT, "label": "Hy-MT2 1.8B"},
-                            {"key": pipeline.TRANSLATOR_GEMINI, "label": "Gemini"}],
+                            {"key": pipeline.TRANSLATOR_GEMINI, "label": "Global LLM (System)"}],
             "separators": list(pipeline.SEPARATOR_MODELS), "default_separator": DEFAULT_SEPARATOR,
             "gemini_models": list(GEMINI_PROMPT_MODELS), "default_gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
+            "global_llm": global_llm_summary(owner),
             "voice_modes": list(pipeline.VOICE_MODES), "presets": list(pipeline.VOICE_PRESETS),
             "tts_engines": [{"key": "drama3", "label": "Drama 3"}, {"key": "breeze_tts2", "label": "Breeze-TTS-2"}],
             "default_tts_engine": "drama3",
