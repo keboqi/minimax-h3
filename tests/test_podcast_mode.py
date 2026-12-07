@@ -2813,7 +2813,33 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(sc0["render_transcript"]["host_a"], "Take one line")
         self.assertEqual(sc0["words"], [])
         self.assertEqual(len(sc0["take_history"]), 1)
+        tk2_id = sc0["take_history"][0]["take_id"]
+        self.assertNotEqual(tk2_id, tk1_id)
         self.assertEqual(sc0["take_history"][0]["render_transcript"]["host_a"], "Take two line")
+
+        # A stale browser PATCH carrying pre-restore take_history must not resurrect tk1_id or clobber tk2_id.
+        stale_scenes = list(reloaded["scenes"])
+        patched = self.client.patch(f"/podcast/api/project?id={pid}", json={"scenes": stale_scenes})
+        self.assertEqual(patched.status_code, 200, patched.text)
+        patched_hist = patched.json()["project"]["scenes"][0]["take_history"]
+        self.assertEqual([tk["take_id"] for tk in patched_hist], [tk2_id])
+
+        # Reversible second swap back to take 2 succeeds cleanly.
+        restored2 = self.client.post(
+            f"/podcast/api/project/scene/restore_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": tk2_id},
+        )
+        self.assertEqual(restored2.status_code, 200, restored2.text)
+        sc0_again = restored2.json()["project"]["scenes"][0]
+        self.assertEqual(sc0_again["render_transcript"]["host_a"], "Take two line")
+        self.assertEqual(len(sc0_again["take_history"]), 1)
+        self.assertEqual(sc0_again["take_history"][0]["render_transcript"]["host_a"], "Take one line")
+
+        # Frontend restore & Gemini Decision handlers must reference defined helpers in app.js.
+        app_js = self.client.get("/podcast/app.js").text
+        for bad_call in ("applyPayload(", "runBusy(", "writerPayload("):
+            self.assertNotIn(bad_call, app_js, f"Undefined helper {bad_call} found in podcast app.js")
+        self.assertIn('/project/scene/restore_take', app_js)
 
     def test_parallel_wave_batch_chains_completed_predecessor(self) -> None:
         import time

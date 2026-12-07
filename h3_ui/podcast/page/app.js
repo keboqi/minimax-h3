@@ -1423,14 +1423,17 @@
               type: "button",
               class: "btn btn-xs",
               text: "Restore",
-              disabled: jobBusy,
+              disabled: jobBusy || isBusy("restore_take"),
               onclick: guard(async () => {
-                const res = await api.post(projectUrl("/project/scene/restore_take"), {
-                  scene_id: sc.scene_id,
-                  take_id: tk.take_id,
+                await withBusyOp("restore_take", null, "", async () => {
+                  await flushDirty();
+                  const res = await api.post(projectUrl("/project/scene/restore_take"), {
+                    scene_id: sc.scene_id,
+                    take_id: tk.take_id,
+                  });
+                  setProjectPayload(res);
+                  toast(res.status || `Restored take ${tk.take_id}.`);
                 });
-                applyPayload(res);
-                toast(res.status || `Restored take ${tk.take_id}.`);
               }),
             }),
           );
@@ -2460,34 +2463,52 @@
   $("btn-check-script")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
     await flushDirty();
-    await runBusy("script_check", async () => {
-      const res = await api.post(projectUrl("/project/script/check"), { writer: writerPayload() });
-      applyPayload(res);
-      toast(res.status || "Script readiness checked with Gemini Decision.");
-      if ((res.warnings || []).length) toast(res.warnings[0], true);
-    });
+    await withBusyOp(
+      "script_check",
+      "btn-check-script",
+      "Checking…",
+      async () => {
+        const res = await api.post(projectUrl("/project/script/check"), { writer: currentWriterPayload() });
+        setProjectPayload(res);
+        toast(res.status || "Script readiness checked with Gemini Decision.");
+        if ((res.warnings || []).length) toast(res.warnings[0], true);
+      },
+      { bannerStage: "Gemini Decision", bannerText: "Checking script readiness with Gemini Decision…" },
+    );
   }));
 
   $("btn-review-all-chapters")?.addEventListener("click", guard(async () => {
     if (!state.project) return;
-    await runBusy("render_review", async () => {
-      const res = await api.post(projectUrl("/project/render/review"), { writer: writerPayload() });
-      applyPayload(res);
-      toast(res.status || "Chapters scored with Gemini Decision.");
-    });
+    await withBusyOp(
+      "render_review",
+      "btn-review-all-chapters",
+      "Scoring…",
+      async () => {
+        const res = await api.post(projectUrl("/project/render/review"), { writer: currentWriterPayload() });
+        setProjectPayload(res);
+        toast(res.status || "Chapters scored with Gemini Decision.");
+      },
+      { bannerStage: "Gemini Decision", bannerText: "Scoring rendered chapters with Gemini Decision…" },
+    );
   }));
 
   $("btn-review-one-chapter")?.addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
-    await runBusy("render_review", async () => {
-      const res = await api.post(projectUrl("/project/render/review"), {
-        scene_id: sc.scene_id,
-        writer: writerPayload(),
-      });
-      applyPayload(res);
-      toast(res.status || `Scored ${sc.scene_id} with Gemini Decision.`);
-    });
+    await withBusyOp(
+      "render_review",
+      "btn-review-one-chapter",
+      "Scoring…",
+      async () => {
+        const res = await api.post(projectUrl("/project/render/review"), {
+          scene_id: sc.scene_id,
+          writer: currentWriterPayload(),
+        });
+        setProjectPayload(res);
+        toast(res.status || `Scored ${sc.scene_id} with Gemini Decision.`);
+      },
+      { bannerStage: "Gemini Decision", bannerText: `Scoring ${sc.scene_id} with Gemini Decision…` },
+    );
   }));
 
   $("btn-apply-decision-hint")?.addEventListener("click", () => {

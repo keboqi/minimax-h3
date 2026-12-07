@@ -1235,8 +1235,8 @@ def restore_scene_take(
         out_a = resolve_project_file(project_dir, scene["stems"]["host_a_wav"])
         out_b = resolve_project_file(project_dir, scene["stems"]["host_b_wav"])
         out_a.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(staged_a, out_a)
-        shutil.copy2(staged_b, out_b)
+        shutil.copyfile(staged_a, out_a)
+        shutil.copyfile(staged_b, out_b)
 
     old_take_dir = resolve_project_file(project_dir, f"scenes/{sid}/takes/{tid}")
     shutil.rmtree(old_take_dir, ignore_errors=True)

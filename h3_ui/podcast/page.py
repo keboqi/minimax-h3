@@ -474,6 +474,21 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         ):
                             inc["words"] = []
                             inc["aligned_stems_sig"] = ""
+                    if prev is not None:
+                        # Server-managed take history, active take metadata, and QC verdicts are tied
+                        # to on-disk WAVs; never let a stale client PATCH resurrect deleted takes or
+                        # clobber newly rendered/restored take state.
+                        inc["take_history"] = list(prev.get("take_history") or [])
+                        inc["render_transcript"] = dict(prev.get("render_transcript") or {"host_a": "", "host_b": ""})
+                        inc["duration_samples"] = int(prev.get("duration_samples") or 0)
+                        if "decision" in prev:
+                            inc["decision"] = dict(prev["decision"])
+                        else:
+                            inc.pop("decision", None)
+                        if "script_decision" in prev:
+                            inc["script_decision"] = dict(prev["script_decision"])
+                        else:
+                            inc.pop("script_decision", None)
                     sanitized_scenes.append(inc)
                 proj["scenes"] = sanitized_scenes
 
