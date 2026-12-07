@@ -7,8 +7,22 @@ from pathlib import Path
 from shutil import copyfile
 from uuid import uuid4
 
-from h3_app.audio.music import INSTRUMENTAL_LYRICS, clean_instrumental_caption
-from h3_app.catalog import MUSIC3_DEFAULTS
+from h3_app import stable_audio
+from h3_app.audio import background_music as bgm_store
+from h3_app.audio.music import (
+    BACKGROUND_MUSIC_MODEL_LABELS,
+    INSTRUMENTAL_LYRICS,
+    MUSIC_MODEL_MUSIC3,
+    MUSIC_MODEL_STABLE_AUDIO,
+    MUSIC_MODEL_YUE2,
+    clamp_music_duration,
+    clean_instrumental_caption,
+    music3_job_values,
+    normalize_music_model,
+    write_background_music_brief,
+    yue2_job_values,
+)
+from h3_app.audio.preset_files import AUDIO_SUFFIXES
 from h3_app.errors import H3Error
 from h3_app.jobs import JobCancelled
 from h3_app.song_brief import BACKGROUND, INSTRUMENTAL
@@ -23,6 +37,7 @@ from h3_app.drama3.music_state import (
     desired_music,
     music_clip,
     music_mix_id,
+    music_model,
     music_settings,
     music_track,
     needs_music_clip,
@@ -32,13 +47,11 @@ from .page_common import run_job, value, writer_service
 from .page_store import editing, project_lock
 
 
-def music_values(caption: str, lyrics: str = INSTRUMENTAL_LYRICS) -> list:
-    defaults = MUSIC3_DEFAULTS
-    return [defaults["model"], caption, lyrics, LOOP_SECONDS, defaults["seed"], defaults["steps"],
-            defaults["cfg"], defaults["ar_cfg"], defaults["top_k"], defaults["tiled_decode"]]
+def music_values(caption: str, lyrics: str = INSTRUMENTAL_LYRICS, *, duration: int | float = LOOP_SECONDS) -> list:
+    return music3_job_values(caption, duration=duration, lyrics=lyrics)
 
 
-def music_caption(write, data: dict, body: dict) -> str:
+def music_caption(write, data: dict, body: dict, *, duration: int | float = LOOP_SECONDS) -> str:
     text = (data.get("text") or "").strip()
     if not text:
         raise H3Error("Write or paste some text on Script first.")
@@ -54,7 +67,7 @@ def music_caption(write, data: dict, body: dict) -> str:
         "or spoken words.\n\n"
         f"Title: {data.get('title') or ''}\n<story>\n{text}\n</story>",
         model, gemini_key, INSTRUMENTAL_LYRICS, None, None, None, backend=backend, openai_api_key=openai_key,
-        openai_model=openai_model, openai_base_url=openai_url, duration=LOOP_SECONDS,
+        openai_model=openai_model, openai_base_url=openai_url, duration=duration,
         vocals=INSTRUMENTAL, use=BACKGROUND,
     )
     if status.startswith("Prompt enhancement failed:"):
@@ -109,32 +122,181 @@ def publish_mix(store, name: str, result, soundtrack: dict, clips: Path, *, stop
             data[APPLIED_MUSIC] = soundtrack
 
 
-def generate_track(run, owner, session, name, data, body, *, write, generate, store, clips, result=None):
-    run.status = "Writing a music brief from the script…"
-    caption = music_caption(write, data, body)
-    run.status = "Waiting for the music model…"
-    path = None
-    for update in run_job(run, owner, session, "music", music_values(caption), generate, output_indices=(0,)):
-        status = value(update[1]) if len(update) > 1 else None
-        if isinstance(status, str):
-            run.status = status.splitlines()[0] if status else run.status
-            if status.startswith("Error:"):
-                raise H3Error(run.status.removeprefix("Error:").strip())
-        output = value(update[0]) if update else None
-        if isinstance(output, (str, Path)):
-            path = Path(output)
+def attach_music_clip(
+    store,
+    name: str,
+    source_path: str | Path,
+    clips: Path,
+    *,
+    result=None,
+    model: str = "upload",
+    preset_name: str = "",
+    prompt: str = "",
+    runtime=None,
+    save_to_library: bool = False,
+    save_name: str = "",
+) -> tuple[str, str]:
+    """Copy an uploaded or saved background music clip into project clips and enable it."""
+    src = Path(source_path)
+    if not src.is_file():
+        raise H3Error("The selected background music file does not exist.")
+    suffix = src.suffix.lower() or ".wav"
+    if suffix not in AUDIO_SUFFIXES:
+        raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio track.")
+    clips.mkdir(parents=True, exist_ok=True)
+    track = clips / f"music_{uuid4().hex}{suffix}"
+    saved_track = False
+    saved_preset = preset_name
+    soundtrack: dict = {}
+    try:
+        copyfile(src, track)
+        if save_to_library and runtime is not None:
+            lib_name = (save_name or preset_name or name or "Background Music").strip()
+            preset = bgm_store.save_background_music(
+                lib_name,
+                track,
+                runtime,
+                description=prompt,
+                model=model,
+                source="uploaded" if model == "upload" else "generated",
+            )
+            saved_preset = preset.name
+        with editing(store, name) as project:
+            remember_applied_music(project)
+            project[MUSIC_FIELD] = track.name
+            project["music_enabled"] = True
+            project["music_model"] = model
+            if saved_preset:
+                project["music_preset"] = saved_preset
+            else:
+                project.pop("music_preset", None)
+            if prompt:
+                project["music_prompt"] = prompt[:2000]
+            soundtrack = desired_music(project)
+        saved_track = True
+    finally:
+        if not saved_track:
+            track.unlink(missing_ok=True)
+    if result and Path(result).is_file() and soundtrack:
+        try:
+            publish_mix(store, name, result, soundtrack, clips, stopped=lambda: False)
+        except H3Error:
+            pass
+    return track.name, saved_preset
+
+
+def generate_track(
+    run,
+    owner,
+    session,
+    name,
+    data,
+    body,
+    *,
+    write=None,
+    generate=None,
+    write_yue2=None,
+    generate_yue2=None,
+    runtime=None,
+    free_gpu=None,
+    hf_token=None,
+    store,
+    clips,
+    result=None,
+    model_id: str | None = None,
+):
+    chosen_model = normalize_music_model(model_id or body.get("model") or data.get("music_model") or MUSIC_MODEL_MUSIC3)
+    duration_s = clamp_music_duration(chosen_model, body.get("duration") if body.get("duration") is not None else LOOP_SECONDS)
+    model_label = BACKGROUND_MUSIC_MODEL_LABELS.get(chosen_model, "Music 3")
+
+    run.status = f"Writing a {model_label} brief from the script…"
+    text = (data.get("text") or "").strip()
+    if not text:
+        raise H3Error("Write or paste some text on Script first.")
+
+    if chosen_model == MUSIC_MODEL_MUSIC3:
+        caption = music_caption(write, data, body, duration=duration_s)
+        lyrics = INSTRUMENTAL_LYRICS
+    else:
+        w_model, gemini_key, backend, openai_key, openai_model, openai_url = writer_service(body)
+        caption, lyrics = write_background_music_brief(
+            chosen_model,
+            title=str(data.get("title") or name or ""),
+            content=text,
+            kind="story",
+            duration=duration_s,
+            writer_model=w_model,
+            gemini_api_key=gemini_key,
+            backend=backend,
+            openai_api_key=openai_key,
+            openai_model=openai_model,
+            openai_base_url=openai_url,
+            write_music3=write,
+            write_yue2=write_yue2,
+            runtime=runtime,
+        )
+
+    run.status = f"Waiting for {model_label}…"
+    path: Path | None = None
+    if chosen_model == MUSIC_MODEL_MUSIC3:
+        for update in run_job(run, owner, session, "music", music_values(caption, lyrics, duration=duration_s), generate, output_indices=(0,)):
+            status = value(update[1]) if len(update) > 1 else None
+            if isinstance(status, str):
+                run.status = status.splitlines()[0] if status else run.status
+                if status.startswith("Error:"):
+                    raise H3Error(run.status.removeprefix("Error:").strip())
+            output = value(update[0]) if update else None
+            if isinstance(output, (str, Path)):
+                path = Path(output)
+    elif chosen_model == MUSIC_MODEL_YUE2:
+        for update in run_job(run, owner, session, "yue2", yue2_job_values(caption, duration=duration_s, lyrics=lyrics), generate_yue2, output_indices=(0,)):
+            status = value(update[1]) if len(update) > 1 else None
+            if isinstance(status, str):
+                run.status = status.splitlines()[0] if status else run.status
+                if status.startswith("Error:"):
+                    raise H3Error(run.status.removeprefix("Error:").strip())
+            output = value(update[0]) if update else None
+            if isinstance(output, (str, Path)):
+                path = Path(output)
+    else:
+        if runtime is None:
+            raise H3Error("Stable Audio 3 Medium is unavailable here.")
+        run.status = f"Generating {duration_s}s underscore with Stable Audio 3 Medium…"
+        tok = hf_token() if callable(hf_token) else hf_token
+        path = stable_audio.generate_sound_reference(
+            caption,
+            duration_s,
+            runtime,
+            free_gpu=free_gpu or (lambda: None),
+            hf_token=tok,
+        )
+
     if run.stop_requested:
         run.status = "Interrupted."
         return None
     if path is None or not path.is_file():
-        raise H3Error("Music 3 returned no audio.")
+        raise H3Error(f"{model_label} returned no audio.")
+
     run.status = "Adding the music to the project…"
     clips.mkdir(parents=True, exist_ok=True)
     track = clips / f"music_{uuid4().hex}{path.suffix}"
     saved = False
-    soundtrack = {}
+    saved_preset_name = ""
+    soundtrack: dict = {}
     try:
         copyfile(path, track)
+        if bool(body.get("save_to_library")) and runtime is not None:
+            lib_name = str(body.get("save_name") or data.get("title") or name or "Background Music").strip()
+            preset = bgm_store.save_background_music(
+                lib_name,
+                track,
+                runtime,
+                description=caption,
+                model=chosen_model,
+                duration=duration_s,
+                source="generated",
+            )
+            saved_preset_name = preset.name
         with editing(store, name) as project:
             if run.stop_requested:
                 run.status = "Interrupted."
@@ -144,6 +306,12 @@ def generate_track(run, owner, session, name, data, body, *, write, generate, st
             remember_applied_music(project)
             project[MUSIC_FIELD] = track.name
             project["music_enabled"] = True
+            project["music_model"] = chosen_model
+            project["music_prompt"] = caption[:2000]
+            if saved_preset_name:
+                project["music_preset"] = saved_preset_name
+            else:
+                project.pop("music_preset", None)
             soundtrack = desired_music(project)
         saved = True
     finally:

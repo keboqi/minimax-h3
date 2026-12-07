@@ -39,6 +39,9 @@ def _export_podcast(plan_out: _ExportPlan, project_id: str, *, runtime) -> str:
     if scenes_dir.is_dir():
         # Skip derived `export/` WAVs/bundles and `.mp3_cache/` (all rebuildable on CPU).
         plan_out.add_dir(scenes_dir, "scenes")
+    music_dir = pdir / "music"
+    if music_dir.is_dir():
+        plan_out.add_dir(music_dir, "music")
 
     speaker_keys = [
         str((project.get("speakers") or {}).get(role, {}).get("preset_id") or "").strip()
@@ -139,6 +142,7 @@ def _import_podcast(
         if target_folder != _contained_path(st.root, target_folder):
             raise H3Error("Unsafe Podcast project directory.")
         scenes_final = _contained_path(target_folder, target_folder / "scenes")
+        music_final = _contained_path(target_folder, target_folder / "music")
 
         normalized["project_id"] = target_id
         normalized["title"] = target_title
@@ -153,6 +157,9 @@ def _import_podcast(
             _work_scenes, extracted_scenes = src.stage_prefix(
                 tx, "scenes", scenes_final, direct_into_new_dir=folder_is_new
             )
+            _work_music, extracted_music = src.stage_prefix(
+                tx, "music", music_final, direct_into_new_dir=folder_is_new
+            )
 
             project_json_dest = _contained_path(target_folder, target_folder / "podcast_project.json")
             project_json_text = json.dumps(normalized, ensure_ascii=False, indent=2)
@@ -166,7 +173,7 @@ def _import_podcast(
                 _schedule_obsolete_deletes(
                     tx,
                     target_folder,
-                    {project_json_dest} | set(extracted_scenes.values()),
+                    {project_json_dest} | set(extracted_scenes.values()) | set(extracted_music.values()),
                 )
             tx.commit()
 

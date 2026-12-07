@@ -12,12 +12,17 @@ from dataclasses import dataclass, field
 from functools import wraps
 import re
 from pathlib import Path
+import tempfile
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import Response
+
+from h3_app.audio import background_music as bgm_store
+from h3_app.audio import music as audio_music
+from h3_app.audio import preset_files
 
 from h3_app.audio.breeze_script import (
     BREEZE_TRANSLATE_MODES,
@@ -48,8 +53,9 @@ from .page_cast import boot_payload as cast_boot_payload, cast_settings, install
 from .page_common import PageRun, apply_fields, file_response, found, not_found, run_job, speech_value, timeline_payload, value
 from .page_script import boot_payload, install_script_routes, rewrite_project, script_payload
 from .page_library import install_library_routes
-from .page_music import (MUSIC_FIELD, applied_music, desired_music, generate_track, mixed_audio, music_clip,
-                         music_mix_id, music_settings, music_track, needs_music_clip, publish_mix, remember_applied_music)
+from .page_music import (MUSIC_FIELD, applied_music, attach_music_clip, desired_music, generate_track, mixed_audio,
+                         music_clip, music_mix_id, music_model, music_settings, music_track, needs_music_clip,
+                         publish_mix, remember_applied_music)
 from .page_store import editing, project_lock
 from .page_video import boot_payload as video_boot_payload, install_video_routes, video_payload
 from .result_view import clean_line
@@ -164,6 +170,9 @@ def project_payload(name: str, data: dict, result, clips: Path, runtime=None, *,
         "result": mix,
         "background_music": bool(track),
         "background_music_file": track,
+        "music_model": music_model(data),
+        "music_preset": str(data.get("music_preset") or ""),
+        "music_prompt": str(data.get("music_prompt") or ""),
         "music_settings": music_settings(data),
         "music_pending": bool(mix) and (mix_id != music_mix_id(desired)
                                          or needs_music_clip(clips, desired)),
@@ -194,7 +203,8 @@ def batch_row(name: str, generated: bool, data: dict, clip, runtime, *, busy: bo
 
 def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_dir: Callable[[], Path],
                             runtime_config: Callable[[], Any] | None = None, gpu: bool = True,
-                            interrupt=None, video_export=None, music=None) -> None:
+                            interrupt=None, video_export=None, music=None, yue2=None,
+                            free_gpu=None, hf_token=None) -> None:
     """Serve the page at ``/soundstage/`` and its API under ``/soundstage/api``.
 
     ``actions`` holds Soundstage's speech actions; ``store`` keeps the saved projects and
@@ -229,6 +239,28 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     runs = Runs(busy="This project is already speaking.", lock=admission_lock, blocked=speak_blocked, shared=True)
     clips = clips_dir(output_dir)
     generate_music = owned_generation(music.generate_music3, "music") if gpu and music is not None else None
+    generate_yue2 = owned_generation(yue2.generate_yue2, "yue2") if gpu and yue2 is not None else None
+
+    def _resolved_runtime():
+        rt = runtime_config() if callable(runtime_config) else runtime_config
+        if rt is not None:
+            return rt
+        root = Path(output_dir)
+        return SimpleNamespace(output_dir=root, outputs_dir=root)
+
+    def _music_models() -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        gpu_ready = has_gpu()
+        for spec in audio_music.BACKGROUND_MUSIC_MODELS:
+            mid = spec["id"]
+            if mid == audio_music.MUSIC_MODEL_MUSIC3:
+                avail = bool(gpu_ready and generate_music is not None)
+            elif mid == audio_music.MUSIC_MODEL_YUE2:
+                avail = bool(gpu_ready and generate_yue2 is not None)
+            else:
+                avail = bool(gpu_ready and runtime_config is not None)
+            rows.append({**spec, "available": avail})
+        return rows
 
     def clip(value) -> str | None:
         return project_clip(clips, value)
@@ -282,8 +314,10 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     @guarded
     def boot(request: Request):
         owner_of(request)
+        music_models = _music_models()
         return {"gpu": has_gpu(),
-                "background_music": has_gpu() and generate_music is not None,
+                "background_music": any(m["available"] for m in music_models),
+                "music_models": music_models,
                 "tts_engines": [{"id": ENGINE_DRAMA3, "label": "Drama 3"},
                                 {"id": ENGINE_BREEZE_TTS2, "label": "Breeze-TTS-2"}],
                 "breeze_translate": {
@@ -339,7 +373,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                                     payload=payload, clips=clips, clip=clip,
                                     runtime=runtime_config, gpu=gpu, interrupt=interrupt, blocked=auto_running, admission_lock=admission_lock)
     install_library_routes(app, actions, api=api, store=store, owner_of=owner_of, session_of=session_of,
-                           payload=payload, runtime=runtime_config, voice_settings=voice_settings, gpu=gpu,
+                           payload=payload, runtime=_resolved_runtime, voice_settings=voice_settings, gpu=gpu,
                            interrupt=interrupt)
     if video_export is not None:
         video_runs = install_video_routes(app, video_export, api=api, store=store, owner_of=owner_of,
@@ -644,24 +678,39 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
     def read_run(name: str, request: Request):
         return {"run": run_payload(owner_of(request), name)}
 
-    def require_music() -> None:
-        if generate_music is None:
-            raise H3Error("Open Soundstage in Studio to generate background music."
-                          if not gpu else "Music 3 is unavailable here.")
+    def require_music(model_id: str = audio_music.MUSIC_MODEL_MUSIC3) -> str:
+        chosen = audio_music.normalize_music_model(model_id)
+        if not has_gpu():
+            raise H3Error("Open Soundstage in Studio to generate background music.")
+        if chosen == audio_music.MUSIC_MODEL_MUSIC3 and generate_music is None:
+            raise H3Error("Music 3 is unavailable here.")
+        if chosen == audio_music.MUSIC_MODEL_YUE2 and generate_yue2 is None:
+            raise H3Error("YuE2 is unavailable here.")
+        if chosen == audio_music.MUSIC_MODEL_STABLE_AUDIO and runtime_config is None:
+            raise H3Error("Stable Audio 3 Medium is unavailable here.")
+        return chosen
 
     @app.post(f"{api}/project/music", include_in_schema=False)
     @guarded
     def start_music(name: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
-        require_music()
         data, result = project(name)
+        chosen = require_music(body.get("model") or data.get("music_model") or audio_music.MUSIC_MODEL_MUSIC3)
         if not (data.get("text") or "").strip():
             raise H3Error("Write or paste some text on Script first.")
         session = session_of(request)
         runs.start(SpeakRun(owner, name, RUN_KIND, task="music"),
-                   lambda run: generate_track(run, owner, session, name, data, body,
-                                              write=music.enhance_music3_prompt, generate=generate_music,
-                                              store=store, clips=clips, result=result))
+                   lambda run: generate_track(
+                       run, owner, session, name, data, body,
+                       write=getattr(music, "enhance_music3_prompt", None) if music is not None else None,
+                       generate=generate_music,
+                       write_yue2=getattr(yue2, "enhance_yue2_prompt", None) if yue2 is not None else None,
+                       generate_yue2=generate_yue2,
+                       runtime=_resolved_runtime(),
+                       free_gpu=free_gpu,
+                       hf_token=hf_token,
+                       store=store, clips=clips, result=result, model_id=chosen,
+                   ))
         return {"run": run_payload(owner, name)}
 
     def _sync_applied_music(name: str, data: dict, result) -> None:
@@ -686,11 +735,116 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                 raise H3Error("Set a volume from 0 to 100 and choose whether to duck the music.")
             apply_fields(settings, body, {"music_enabled": bool, "music_volume": int, "music_ducking": bool},
                          {"music_volume": (0, 100)})
+            if "music_model" in body and body["music_model"]:
+                raw_m = str(body["music_model"]).strip().lower()
+                if raw_m in audio_music.BACKGROUND_MUSIC_MODEL_IDS:
+                    data["music_model"] = raw_m
             remember_applied_music(data)
             data.update(settings)
         data, result = project(name)
         _sync_applied_music(name, data, result)
         return payload(owner, name)
+
+    @app.post(f"{api}/project/music/upload", include_in_schema=False)
+    @guarded
+    async def upload_project_music(
+        name: str,
+        request: Request,
+        music_name: str = Form(""),
+        description: str = Form(""),
+        save_to_library: bool = Form(True),
+        file: UploadFile = File(...),
+    ):
+        owner = owner_of(request)
+        with admission_lock:
+            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
+                raise H3Error("Wait for the project’s current run to finish.")
+            _, result = project(name)
+        suffix = Path(file.filename or "music.wav").suffix.lower() or ".wav"
+        if suffix not in preset_files.AUDIO_SUFFIXES:
+            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio track.")
+        stem = Path(file.filename or "Background Music").stem
+        with tempfile.TemporaryDirectory(prefix="soundstage-bgm-up-") as tmp:
+            raw_path = Path(tmp) / f"upload{suffix}"
+            written = 0
+            with raw_path.open("wb") as out:
+                while chunk := file.file.read(1024 * 256):
+                    written += len(chunk)
+                    if written > 100 * 1024 * 1024:
+                        raise H3Error("Background music upload exceeds the 100 MB limit.")
+                    out.write(chunk)
+            if written == 0:
+                raise H3Error("Uploaded audio file is empty.")
+            _track_name, saved_preset = attach_music_clip(
+                store,
+                name,
+                raw_path,
+                clips,
+                result=result,
+                model="upload",
+                prompt=description,
+                runtime=_resolved_runtime(),
+                save_to_library=save_to_library,
+                save_name=(music_name or "").strip() or stem,
+            )
+        msg = (
+            f'Uploaded background music and saved "{saved_preset}" to the shared library.'
+            if saved_preset
+            else "Uploaded background music to this project."
+        )
+        return {**payload(owner, name), "message": msg, "saved_preset": saved_preset}
+
+    @app.post(f"{api}/project/music/apply", include_in_schema=False)
+    @guarded
+    def apply_project_music(name: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        with admission_lock:
+            if runs.active(owner, name) or (video_runs is not None and video_runs.active(owner, name)):
+                raise H3Error("Wait for the project’s current run to finish.")
+            _, result = project(name)
+        preset_name = str(body.get("preset_name") or body.get("name") or "").strip()
+        preset = bgm_store.load_background_music(preset_name, _resolved_runtime())
+        attach_music_clip(
+            store,
+            name,
+            preset.audio,
+            clips,
+            result=result,
+            model=preset.model or "upload",
+            preset_name=preset.name,
+            prompt=preset.description,
+        )
+        return {**payload(owner, name), "message": f'Applied saved background music "{preset.name}".'}
+
+    @app.post(f"{api}/project/music/save-preset", include_in_schema=False)
+    @guarded
+    def save_project_music_preset(name: str, request: Request, body: dict = Body(default={})):
+        owner = owner_of(request)
+        data, _ = project(name)
+        track = music_clip(clips, data)
+        if track is None:
+            raise H3Error("Generate or upload a background music track before saving it to the library.")
+        preset_name = str(body.get("name") or data.get("music_preset") or data.get("title") or name or "Background Music").strip()
+        description = str(body.get("description") if "description" in body else data.get("music_prompt") or "")
+        model = str(data.get("music_model") or "music")
+        source = "uploaded" if model == "upload" else "generated"
+        saved = bgm_store.save_background_music(
+            preset_name,
+            track,
+            _resolved_runtime(),
+            description=description,
+            model=model,
+            source=source,
+        )
+        with editing(store, name) as latest:
+            latest["music_preset"] = saved.name
+            if description.strip():
+                latest["music_prompt"] = description.strip()[:2000]
+        return {
+            **payload(owner, name),
+            "saved": bgm_store.serialize_background_music(saved),
+            "message": f'Saved "{saved.name}" to the shared background music library.',
+        }
 
     @app.delete(f"{api}/project/music", include_in_schema=False)
     @guarded
@@ -702,6 +856,7 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
             with editing(store, name) as data:
                 remember_applied_music(data)
                 data.pop(MUSIC_FIELD, None)
+                data.pop("music_preset", None)
                 data["music_enabled"] = False
         data, result = project(name)
         _sync_applied_music(name, data, result)
@@ -713,10 +868,19 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
         start_script_rev = int(data.get("_script_rev") or 0)
         soundtrack = desired_music(data) if action != REGENERATE else applied_music(data)
         if action != REGENERATE and needs_music_clip(clips, soundtrack):
-            require_music()
+            chosen = require_music((body or {}).get("model") or data.get("music_model") or audio_music.MUSIC_MODEL_MUSIC3)
             run.stage, run.job_id = "music", None
-            track = generate_track(run, owner, session, name, data, body or {}, write=music.enhance_music3_prompt,
-                                   generate=generate_music, store=store, clips=clips)
+            track = generate_track(
+                run, owner, session, name, data, body or {},
+                write=getattr(music, "enhance_music3_prompt", None) if music is not None else None,
+                generate=generate_music,
+                write_yue2=getattr(yue2, "enhance_yue2_prompt", None) if yue2 is not None else None,
+                generate_yue2=generate_yue2,
+                runtime=_resolved_runtime(),
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                store=store, clips=clips, model_id=chosen,
+            )
             if track is None or run.stop_requested:
                 return
             soundtrack[MUSIC_FIELD] = track

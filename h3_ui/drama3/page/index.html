@@ -262,9 +262,19 @@
                 <output class="num" id="music-volume-value" for="music-volume">18%</output>
               </label>
               <label class="check"><input type="checkbox" id="music-ducking" checked> Lower music under dialogue and sound effects</label>
+              <div class="music-audio-row" id="music-model-row">
+                <label class="field" style="flex:1 1 200px;margin:0">
+                  <span class="label">Generation model</span>
+                  <select id="music-model" aria-label="Background music generation model"></select>
+                </label>
+                <button type="button" class="btn btn-small" id="generate-background-music">Generate track</button>
+                <button type="button" class="btn btn-small" id="upload-background-music">Upload track</button>
+                <input type="file" id="music-upload-input" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm" hidden>
+                <button type="button" class="btn btn-small" id="choose-background-music">From library…</button>
+              </div>
               <div class="music-audio-row" id="music-audio-row">
                 <audio id="music-preview" controls preload="none" hidden></audio>
-                <button type="button" class="btn btn-small" id="generate-background-music">Generate track</button>
+                <button type="button" class="btn btn-small" id="save-background-music" hidden>Save to library</button>
                 <button type="button" class="btn btn-small danger" id="remove-background-music" hidden>Remove track</button>
               </div>
             </div>

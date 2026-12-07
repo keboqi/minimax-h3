@@ -14,8 +14,10 @@ from pathlib import Path
 import tempfile
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, Request
+from fastapi import Body, FastAPI, File, Form, Request, UploadFile
 
+from h3_app.audio import background_music as bgm_store
+from h3_app.audio import preset_files
 from h3_app.errors import H3Error
 
 from ..job_bindings import owned_generation
@@ -72,20 +74,26 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
     @app.get(f"{api}/library/manage", include_in_schema=False)
     @guarded
     def manage(request: Request, group: str = "Global"):
-        """A group's own saved speakers (Global's are listed under Global), and every saved sound."""
+        """A group's own saved speakers (Global's are listed under Global), saved sounds, and saved background music."""
         owner_of(request)
         config = runtime()
         return {"groups": drama3_speakers.list_groups(config),
                 "speakers": [speaker_row(preset) for preset in drama3_speakers.list_speakers(config, group or "Global")],
                 "sounds": [{"name": preset.name, "description": preset.description, "duration": preset.duration}
-                           for preset in drama3_sounds.list_sounds(config)]}
+                           for preset in drama3_sounds.list_sounds(config)],
+                "music": [bgm_store.serialize_background_music(preset)
+                          for preset in bgm_store.list_background_music(config)]}
 
     @app.get(f"{api}/library/clip", include_in_schema=False)
     def library_clip(kind: str, key: str, request: Request):
         with found():
             owner_of(request)
-            saved = (drama3_speakers.load_speaker(key, runtime()) if kind == "voice"
-                     else drama3_sounds.load_sound(key, runtime()))
+            if kind == "voice":
+                saved = drama3_speakers.load_speaker(key, runtime())
+            elif kind == "music":
+                saved = bgm_store.load_background_music(key, runtime())
+            else:
+                saved = drama3_sounds.load_sound(key, runtime())
         return file_response(saved.audio, cache="no-cache")
 
     @app.post(f"{api}/library/speaker/update", include_in_schema=False)
@@ -144,6 +152,71 @@ def install_library_routes(app: FastAPI, actions, *, api: str, store, owner_of, 
                 for key in [key for key, item in data.items() if key.startswith("sound_") and key.endswith("_preset") and item == name]:
                     data[key] = None
         return answer(request, project, f'Deleted saved sound "{name}".')
+
+    @app.post(f"{api}/library/music/upload", include_in_schema=False)
+    @guarded
+    async def upload_library_music(
+        request: Request,
+        name: str = Form(""),
+        description: str = Form(""),
+        file: UploadFile = File(...),
+    ):
+        owner_of(request)
+        suffix = Path(file.filename or "music.wav").suffix.lower() or ".wav"
+        if suffix not in preset_files.AUDIO_SUFFIXES:
+            raise H3Error("Upload a WAV, FLAC, MP3, OGG, M4A, AAC, Opus or WebM audio track.")
+        preset_name = (name or "").strip() or Path(file.filename or "Background Music").stem
+        with tempfile.TemporaryDirectory(prefix="h3-music-lib-up-") as tmp:
+            clip = Path(tmp) / f"music{suffix}"
+            written = 0
+            with clip.open("wb") as out:
+                while chunk := file.file.read(1024 * 256):
+                    written += len(chunk)
+                    if written > 100 * 1024 * 1024:
+                        raise H3Error("Background music upload exceeds the 100 MB limit.")
+                    out.write(chunk)
+            if written == 0:
+                raise H3Error("Uploaded audio file is empty.")
+            saved = bgm_store.save_background_music(
+                preset_name,
+                clip,
+                runtime(),
+                description=description,
+                model="upload",
+                source="uploaded",
+            )
+        return {
+            "saved": bgm_store.serialize_background_music(saved),
+            "message": f'Saved "{saved.name}" to the shared background music library.',
+        }
+
+    @app.post(f"{api}/library/music/update", include_in_schema=False)
+    @guarded
+    def update_library_music(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        old_name = str(body.get("old_name") or body.get("key") or "")
+        new_name = str(body.get("name") or old_name)
+        description = str(body.get("description") or "")
+        saved = bgm_store.update_background_music(old_name, new_name, description, runtime())
+        project = body.get("project")
+        if project and old_name and saved.name != old_name:
+            with editing(store, project) as data:
+                if str(data.get("music_preset") or "").casefold() == old_name.casefold():
+                    data["music_preset"] = saved.name
+        return answer(request, project, f'Saved changes to "{saved.name}".', music_name=saved.name)
+
+    @app.post(f"{api}/library/music/delete", include_in_schema=False)
+    @guarded
+    def delete_library_music(request: Request, body: dict = Body(...)):
+        owner_of(request)
+        name = str(body.get("name") or "")
+        bgm_store.delete_background_music(name, runtime())
+        project = body.get("project")
+        if project:
+            with editing(store, project) as data:
+                if str(data.get("music_preset") or "").casefold() == name.casefold():
+                    data.pop("music_preset", None)
+        return answer(request, project, f'Deleted saved background music "{name}".')
 
     # Try new voices ----------------------------------------------------------
     @app.post(f"{api}/library/speaker/takes", include_in_schema=False)

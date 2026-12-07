@@ -1,4 +1,4 @@
-"""Step 4 (Isolated Stem Alignment + Track 3 SFX) and Step 5 (3-Bus Mixdown, Overlap ASS, Export Bundle)."""
+"""Step 4 (Isolated Stem Alignment + Track 3 SFX) and Step 5 (4-Bus Mixdown, Overlap ASS, Export Bundle)."""
 
 from __future__ import annotations
 
@@ -150,7 +150,7 @@ def ensure_mp3_preview(
 
     effective_bitrate = bitrate or (
         MP3_STEREO_BITRATE
-        if ("master" in src.stem.lower() or "stereo" in src.stem.lower() or "sfx" in src.stem.lower())
+        if ("master" in src.stem.lower() or "stereo" in src.stem.lower() or "sfx" in src.stem.lower() or "music" in src.stem.lower())
         else MP3_MONO_BITRATE
     )
     st = src.stat()
@@ -687,8 +687,60 @@ def _equal_power_pan(mono: np.ndarray, pan: float) -> np.ndarray:
     return np.stack([mono * left_gain, mono * right_gain], axis=1).astype(np.float32)
 
 
+def _build_episode_music_track_24k(
+    project: dict[str, Any],
+    project_dir: Path,
+    full_a_24: np.ndarray,
+    full_b_24: np.ndarray,
+) -> np.ndarray | None:
+    """Build Track 4 background music at 24 kHz stereo, looped to episode length and ducked under dialogue."""
+    from .music import resolve_project_music_file
+
+    music_bus = project.get("music_bus") if isinstance(project.get("music_bus"), dict) else {}
+    if not bool(music_bus.get("enabled", False)):
+        return None
+    music_path = resolve_project_music_file(project_dir, project)
+    if music_path is None:
+        return None
+    cue = _load_stereo_24k(music_path)
+    total_samples = max(len(full_a_24), len(full_b_24))
+    if not len(cue) or total_samples <= 0:
+        return None
+
+    bed = pcm.loop_to_length(cue, total_samples, SAMPLE_RATE_NATIVE, crossfade=0.45)
+    bed = _carve_bed_for_speech(bed, rate=SAMPLE_RATE_NATIVE)
+
+    # Estimate episode dialogue LUFS so Track 4 sits naturally beneath dialogue at 0 dB bus gain.
+    dialogue_mix = 0.5 * (full_a_24[:total_samples] + full_b_24[:total_samples])
+    dialogue_lufs = pcm.integrated_loudness(dialogue_mix, SAMPLE_RATE_NATIVE)
+    ref_lufs = float(dialogue_lufs) if dialogue_lufs is not None else -18.0
+    bed = _normalize_sfx_relative_to_dialogue(
+        bed,
+        dialogue_lufs=ref_lufs,
+        rel_gain_db=-11.5,
+        apply_fade=False,
+    )
+
+    if bool(music_bus.get("ducking", True)):
+        speech_activity = np.maximum(np.abs(full_a_24[:total_samples]), np.abs(full_b_24[:total_samples]))
+        depth_db = max(0.0, min(18.0, float(music_bus.get("duck_depth_db", 7.5))))
+        if depth_db > 0.05 and float(np.max(speech_activity)) > 1e-4:
+            env = pcm.speech_duck_gain(
+                speech_activity,
+                SAMPLE_RATE_NATIVE,
+                depth_db=depth_db,
+                attack=0.08,
+                hold=0.40,
+                release=0.85,
+            )
+            bed = bed * env[:, None]
+
+    bed = _apply_edge_fade(bed, fade_in_s=0.45, fade_out_s=1.10)
+    return np.clip(bed, -0.98, 0.98).astype(np.float32)
+
+
 def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -> dict[str, Any]:
-    """Assemble sample-locked Track 1, Track 2, Track 3, and Stereo Master at 32 kHz or 48 kHz (0 GB VRAM)."""
+    """Assemble sample-locked Track 1, Track 2, Track 3, optional Track 4 Music, and Stereo Master at 32/48 kHz (0 GB VRAM)."""
     scenes = project.get("scenes") or []
     if not scenes:
         raise H3Error("Add and render at least one scene before mixing.")
@@ -732,26 +784,44 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
     full_a_24 = np.concatenate(chunks_a)
     full_b_24 = np.concatenate(chunks_b)
     full_sfx_24 = np.concatenate(chunks_sfx, axis=0)
+    full_music_24 = _build_episode_music_track_24k(project, project_dir, full_a_24, full_b_24)
 
-    # Resample all three tracks identically from 24 kHz native -> export_sr (32 kHz or 48 kHz).
+    # Resample all tracks identically from 24 kHz native -> export_sr (32 kHz or 48 kHz).
     track_a = pcm.resample_audio(full_a_24, SAMPLE_RATE_NATIVE, export_sr)
     track_b = pcm.resample_audio(full_b_24, SAMPLE_RATE_NATIVE, export_sr)
     track_sfx = pcm.resample_audio(full_sfx_24, SAMPLE_RATE_NATIVE, export_sr)
+    track_music = (
+        pcm.resample_audio(full_music_24, SAMPLE_RATE_NATIVE, export_sr)
+        if full_music_24 is not None
+        else None
+    )
 
-    common_len = min(len(track_a), len(track_b), len(track_sfx))
+    lengths = [len(track_a), len(track_b), len(track_sfx)]
+    if track_music is not None:
+        lengths.append(len(track_music))
+    common_len = min(lengths)
     track_a = track_a[:common_len]
     track_b = track_b[:common_len]
     track_sfx = track_sfx[:common_len]
+    if track_music is not None:
+        track_music = track_music[:common_len]
 
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
     out_t1 = pcm.write_wav(track_a, export_sr, export_dir / "track_1_host_a.wav")
     out_t2 = pcm.write_wav(track_b, export_sr, export_dir / "track_2_host_b.wav")
     out_t3 = pcm.write_wav(track_sfx, export_sr, export_dir / "track_3_sfx.wav")
+    t4_path = export_dir / "track_4_music.wav"
+    out_t4: Path | None = None
+    if track_music is not None:
+        out_t4 = pcm.write_wav(track_music, export_sr, t4_path)
+    else:
+        t4_path.unlink(missing_ok=True)
 
     spk_a = project["speakers"]["host_a"]
     spk_b = project["speakers"]["host_b"]
     sfx_bus = project.get("sfx_bus") or {"gain_db": 0.0, "pan": 0.0}
+    music_bus = project.get("music_bus") or {"gain_db": 0.0, "pan": 0.0}
 
     gain_a = float(10.0 ** (float(spk_a.get("volume_db", -0.5)) / 20.0))
     gain_b = float(10.0 ** (float(spk_b.get("volume_db", -0.5)) / 20.0))
@@ -762,10 +832,13 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         + _equal_power_pan(track_b * gain_b, float(spk_b.get("pan", 0.20)))
         + _apply_stereo_pan(track_sfx * gain_sfx, float(sfx_bus.get("pan", 0.0)))
     )
+    if track_music is not None:
+        gain_music = float(10.0 ** (float(music_bus.get("gain_db", 0.0)) / 20.0))
+        stereo = stereo + _apply_stereo_pan(track_music * gain_music, float(music_bus.get("pan", 0.0)))
     mastered = pcm.master(stereo, export_sr, target_lufs=-16.0)
     out_master = pcm.write_wav(mastered, export_sr, export_dir / "podcast_master_stereo.wav")
 
-    return {
+    result_payload: dict[str, Any] = {
         "export_sample_rate": export_sr,
         "duration_samples_native": int(len(full_a_24)),
         "duration_samples_export": int(common_len),
@@ -773,8 +846,10 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         "track_1_host_a": str(out_t1),
         "track_2_host_b": str(out_t2),
         "track_3_sfx": str(out_t3),
+        "track_4_music": str(out_t4) if out_t4 is not None else "",
         "podcast_master_stereo": str(out_master),
     }
+    return result_payload
 
 
 def _ass_time(ms: int) -> str:
@@ -991,11 +1066,18 @@ def build_export_bundle_zip(project: dict[str, Any], project_dir: Path) -> Path:
                 "track_1_host_a.wav",
                 "track_2_host_b.wav",
                 "track_3_sfx.wav",
+                "track_4_music.wav",
                 "podcast_master_stereo.wav",
             ):
                 fpath = export_dir / fname
                 if fpath.is_file():
                     zf.write(fpath, arcname=fname)
+
+            from .music import resolve_project_music_file
+
+            music_src = resolve_project_music_file(project_dir, project)
+            if music_src is not None and music_src.is_file():
+                zf.write(music_src, arcname=f"music/{music_src.name}")
 
             # Per-scene H3-ready isolated splices (scenes/scene_XX/)
             for idx, sc in enumerate(project.get("scenes") or [], start=1):

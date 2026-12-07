@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from h3_app.config import RuntimeConfig
+from h3_app.audio import background_music as bgm_store
 from h3_app.audio import sounds as sound_store
 from h3_app.audio import speakers as speaker_store
+from h3_app.audio.background_music import MusicPreset
 from h3_app.audio.speakers import SpeakerPreset
 from h3_app.audio.sounds import SoundPreset
 
@@ -126,25 +128,83 @@ def serialize_sound(preset: SoundPreset) -> dict[str, Any]:
     }
 
 
+def list_background_music(runtime: RuntimeConfig) -> list[MusicPreset]:
+    return bgm_store.list_background_music(runtime)
+
+
+def load_background_music(name: str, runtime: RuntimeConfig) -> MusicPreset:
+    return bgm_store.load_background_music(name, runtime)
+
+
+def find_background_music(name: str, runtime: RuntimeConfig) -> MusicPreset | None:
+    return bgm_store.find_background_music(name, runtime)
+
+
+def save_background_music(
+    name: str,
+    audio: str | Path,
+    runtime: RuntimeConfig,
+    *,
+    description: str = "",
+    model: str = "",
+    duration: float | int | None = None,
+    source: str = "generated",
+) -> MusicPreset:
+    return bgm_store.save_background_music(
+        name,
+        audio,
+        runtime,
+        description=description,
+        model=model,
+        duration=duration,
+        source=source,
+    )
+
+
+def update_background_music(
+    old_name: str,
+    new_name: str,
+    description: str,
+    runtime: RuntimeConfig,
+) -> MusicPreset:
+    return bgm_store.update_background_music(old_name, new_name, description, runtime)
+
+
+def delete_background_music(name: str, runtime: RuntimeConfig) -> None:
+    bgm_store.delete_background_music(name, runtime)
+
+
+def serialize_background_music(preset: MusicPreset) -> dict[str, Any]:
+    return bgm_store.serialize_background_music(preset)
+
+
 __all__ = [
+    "MusicPreset",
     "SoundPreset",
     "SpeakerPreset",
     "copy_voice",
     "create_voice_group",
+    "delete_background_music",
     "delete_sound_preset",
     "delete_voice",
     "delete_voice_group",
+    "find_background_music",
     "find_sound_preset",
+    "list_background_music",
     "list_sound_presets",
     "list_voice_groups",
     "list_voices",
+    "load_background_music",
     "load_sound_preset",
     "load_voice",
     "match_voice",
+    "save_background_music",
     "save_sound_preset",
     "save_voice",
+    "serialize_background_music",
     "serialize_sound",
     "serialize_voice",
+    "update_background_music",
     "update_voice",
     "voice_choices",
 ]

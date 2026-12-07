@@ -39,6 +39,9 @@
   --sfx: #7c4a03;
   --sfx-soft: #fdf4e3;
   --sfx-line: #e8c47a;
+  --music: #6d28d9;
+  --music-soft: #f3ecff;
+  --music-line: #c4b5fd;
   --stage-bg: #0b1210;
   --stage-panel: #111c19;
   --stage-line: #243831;
@@ -87,6 +90,9 @@
   --sfx: #f4cc7e;
   --sfx-soft: #31240e;
   --sfx-line: #765418;
+  --music: #c4b5fd;
+  --music-soft: #261b3a;
+  --music-line: #6d4ca5;
   --stage-bg: #0b1210;
   --stage-panel: #111c19;
   --stage-line: #243831;
@@ -577,6 +583,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .bus-row.bus-a { border-color: var(--host-a-line); }
 .bus-row.bus-b { border-color: var(--host-b-line); }
 .bus-row.bus-sfx { border-color: var(--sfx-line); }
+.bus-row.bus-music { border-color: var(--music-line); }
 .bus-row.is-silenced { opacity: 0.44; }
 .bus-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 .bus-vu-track {
@@ -590,7 +597,25 @@ textarea { resize: vertical; line-height: 1.5; }
 .bus-row.bus-a .bus-vu-seg.is-lit { background: #74c0fc; }
 .bus-row.bus-b .bus-vu-seg.is-lit { background: #ffa94d; }
 .bus-row.bus-sfx .bus-vu-seg.is-lit { background: #f4cc7e; }
+.bus-row.bus-music .bus-vu-seg.is-lit { background: #c084fc; }
 .bus-row .bus-vu-seg.is-lit.is-peak { background: #f87171; }
+.host-dot.is-music { background: var(--music); }
+.music-text { color: var(--music); }
+
+.music-studio-card .music-current-bar {
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--music-line);
+  background: var(--music-soft); display: flex; flex-direction: column; gap: 8px;
+}
+.music-lib-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; }
+.music-lib-item {
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-soft);
+  background: var(--raised); display: flex; flex-direction: column; gap: 6px;
+}
+.music-lib-item.is-active { border-color: var(--music-line); background: var(--music-soft); }
+.music-lib-edit-box {
+  padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--surface); display: flex; flex-direction: column; gap: 7px;
+}
 .bus-sliders { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .bus-sliders label { display: inline-flex; align-items: center; gap: 6px; }
 .bus-sliders input[type="range"] { width: 80px; accent-color: var(--accent); }

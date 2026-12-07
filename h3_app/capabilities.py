@@ -69,7 +69,7 @@ ENGINES += (
                      "Audio production with scripts, cast voices, sound effects, music, takes and mixing. "
                      "Speech powered by Fish Audio Drama 3."),
     EngineCapability("podcast", "Podcast (Haru 122B)", ("Podcast",),
-                     "Scene-based 3-track podcast workstation (Host A, Host B, SFX) built around "
+                     "Scene-based 4-track podcast workstation (Host A, Host B, SFX, Background Music) built around "
                      "Haru-122B-A10B-Preview's 7.5 Hz full-duplex engine via SGLang-Omni."),
     EngineCapability("dub", "Dubbing", ("Dub",),
                      "Translate a video's speech and dub it with each speaker's cloned voice: transcribe, "

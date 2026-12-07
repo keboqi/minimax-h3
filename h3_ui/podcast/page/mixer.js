@@ -1,29 +1,31 @@
 "use strict";
 
-// Synchronized 3-Bus streaming WebAudio playback engine and karaoke word highlighter for Podcast Studio Step 5.
+// Synchronized 4-Bus streaming WebAudio playback engine and karaoke word highlighter for Podcast Studio Step 5.
 // Uses HTMLAudioElement + MediaElementAudioSourceNode so playback starts immediately via HTTP 206 Range streaming
-// instead of downloading and decoding all 3 full-episode tracks before audio begins.
+// instead of downloading and decoding all 4 full-episode tracks before audio begins.
 window.H3PodcastMixer = (() => {
+  const BUS_KEYS = ["a", "b", "sfx", "music"];
   const TRACK_KINDS = {
     a: "track_1_host_a",
     b: "track_2_host_b",
     sfx: "track_3_sfx",
+    music: "track_4_music",
   };
 
   function createMixer({ $, h, toast, fmtTime, getState }) {
     const mixer = {
       ctx: null,
-      elements: { a: null, b: null, sfx: null },
-      sources: { a: null, b: null, sfx: null },
-      gains: { a: null, b: null, sfx: null },
-      panners: { a: null, b: null, sfx: null },
-      analysers: { a: null, b: null, sfx: null },
-      hasTrack: { a: false, b: false, sfx: false },
+      elements: { a: null, b: null, sfx: null, music: null },
+      sources: { a: null, b: null, sfx: null, music: null },
+      gains: { a: null, b: null, sfx: null, music: null },
+      panners: { a: null, b: null, sfx: null, music: null },
+      analysers: { a: null, b: null, sfx: null, music: null },
+      hasTrack: { a: false, b: false, sfx: false, music: false },
       vuData: null,
-      vol: { a: 0.95, b: 0.95, sfx: 1.0 },
-      pan: { a: -0.2, b: 0.2, sfx: 0.0 },
-      mute: { a: false, b: false, sfx: false },
-      solo: { a: false, b: false, sfx: false },
+      vol: { a: 0.95, b: 0.95, sfx: 1.0, music: 1.0 },
+      pan: { a: -0.2, b: 0.2, sfx: 0.0, music: 0.0 },
+      mute: { a: false, b: false, sfx: false, music: false },
+      solo: { a: false, b: false, sfx: false, music: false },
       playing: false,
       buffering: false,
       offsetSec: 0,
@@ -59,7 +61,7 @@ window.H3PodcastMixer = (() => {
     function _refreshDuration() {
       const state = getState();
       let maxDur = 0;
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         const el = mixer.elements[k];
         if (el && Number.isFinite(el.duration) && el.duration > 0) {
           maxDur = Math.max(maxDur, el.duration);
@@ -80,7 +82,7 @@ window.H3PodcastMixer = (() => {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         mixer.ctx = new AudioCtx();
       }
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         if (mixer.elements[k]) continue;
         const el = document.createElement("audio");
         el.preload = "metadata";
@@ -167,15 +169,17 @@ window.H3PodcastMixer = (() => {
 
     function syncFromProject(project) {
       const { host_a, host_b } = project.speakers;
-      const sfx = project.sfx_bus;
-      mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan };
+      const sfx = project.sfx_bus || { pan: 0.0, gain_db: 0.0 };
+      const music = project.music_bus || { pan: 0.0, gain_db: 0.0 };
+      mixer.pan = { a: host_a.pan, b: host_b.pan, sfx: sfx.pan, music: Number(music.pan || 0) };
       mixer.vol = {
         a: 10 ** (host_a.volume_db / 20),
         b: 10 ** (host_b.volume_db / 20),
         sfx: 10 ** (sfx.gain_db / 20),
+        music: 10 ** (Number(music.gain_db || 0) / 20),
       };
-      mixer.mute = { a: false, b: false, sfx: false };
-      mixer.solo = { a: false, b: false, sfx: false };
+      mixer.mute = { a: false, b: false, sfx: false, music: false };
+      mixer.solo = { a: false, b: false, sfx: false, music: false };
       const state = getState();
       const expectedKey = `${project.project_id}:${_currentStamp(state)}`;
       if (mixer.loadedKey && mixer.loadedKey !== expectedKey) {
@@ -188,7 +192,7 @@ window.H3PodcastMixer = (() => {
 
     function invalidateCache() {
       mixer.loadedKey = "";
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         const el = mixer.elements[k];
         if (!el) continue;
         try { el.pause(); } catch { /* noop */ }
@@ -205,7 +209,7 @@ window.H3PodcastMixer = (() => {
 
     const VU_SEGS = 14;
     function ensureVuMeters() {
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         const track = $(`bus-vu-${k}`);
         if (!track || track.children.length === VU_SEGS) continue;
         const segs = [];
@@ -218,7 +222,7 @@ window.H3PodcastMixer = (() => {
 
     function clearVuMeters() {
       ensureVuMeters();
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         const track = $(`bus-vu-${k}`);
         if (!track) continue;
         for (const seg of track.children) seg.classList.remove("is-lit");
@@ -229,8 +233,8 @@ window.H3PodcastMixer = (() => {
       ensureVuMeters();
       if (!mixer.playing) return;
       if (!mixer.vuData) mixer.vuData = new Uint8Array(128);
-      const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
-      for (const k of ["a", "b", "sfx"]) {
+      const anySolo = BUS_KEYS.some((k) => mixer.solo[k]);
+      for (const k of BUS_KEYS) {
         const track = $(`bus-vu-${k}`);
         const analyser = mixer.analysers[k];
         if (!track) continue;
@@ -254,8 +258,8 @@ window.H3PodcastMixer = (() => {
 
     function applyBusRouting() {
       ensureVuMeters();
-      const anySolo = mixer.solo.a || mixer.solo.b || mixer.solo.sfx;
-      for (const k of ["a", "b", "sfx"]) {
+      const anySolo = BUS_KEYS.some((k) => mixer.solo[k]);
+      for (const k of BUS_KEYS) {
         const silenced = mixer.mute[k] || (anySolo && !mixer.solo[k]);
         if (mixer.gains[k]) {
           mixer.gains[k].gain.value = silenced ? 0 : mixer.vol[k];
@@ -275,7 +279,7 @@ window.H3PodcastMixer = (() => {
       if (mixer.playing) {
         mixer.offsetSec = Math.max(0, _currentPlayheadSec());
       }
-      for (const k of ["a", "b", "sfx"]) {
+      for (const k of BUS_KEYS) {
         const el = mixer.elements[k];
         if (!el) continue;
         try { el.pause(); } catch { /* noop */ }
@@ -296,7 +300,7 @@ window.H3PodcastMixer = (() => {
       const state = getState();
       if (!state.project) return false;
       if (!state.exports.track_1_host_a || !state.exports.track_2_host_b) {
-        toast("Click 'Build 3-Bus Stems & Master' first to load locked stems.", true);
+        toast("Click 'Build 4-Bus Stems & Master' first to load locked stems.", true);
         return false;
       }
       const stamp = _currentStamp(state);
@@ -306,10 +310,12 @@ window.H3PodcastMixer = (() => {
       if (mixer.loadedKey !== key) {
         const id = encodeURIComponent(state.project.project_id);
         const vParam = encodeURIComponent(stamp || String(Date.now()));
-        for (const k of ["a", "b", "sfx"]) {
+        for (const k of BUS_KEYS) {
           const el = mixer.elements[k];
           const kind = TRACK_KINDS[k];
-          const present = k === "sfx" ? Boolean(state.exports.track_3_sfx) : true;
+          const present = k === "sfx"
+            ? Boolean(state.exports.track_3_sfx)
+            : (k === "music" ? Boolean(state.exports.track_4_music) : true);
           mixer.hasTrack[k] = present;
           try { el.pause(); } catch { /* noop */ }
           if (present) {
@@ -327,6 +333,7 @@ window.H3PodcastMixer = (() => {
         _waitForReady(mixer.elements.a, 2, 20000),
         _waitForReady(mixer.elements.b, 2, 20000),
         mixer.hasTrack.sfx ? _waitForReady(mixer.elements.sfx, 2, 1200) : Promise.resolve(false),
+        mixer.hasTrack.music ? _waitForReady(mixer.elements.music, 2, 1200) : Promise.resolve(false),
       ]);
       if (!okA || !okB) {
         mixer.loadedKey = "";
@@ -496,6 +503,9 @@ window.H3PodcastMixer = (() => {
       if (mixer.hasTrack.sfx && mixer.elements.sfx?.readyState >= 1) {
         seekJobs.push(_seekElement(mixer.elements.sfx, mixer.offsetSec, 1500));
       }
+      if (mixer.hasTrack.music && mixer.elements.music?.readyState >= 1) {
+        seekJobs.push(_seekElement(mixer.elements.music, mixer.offsetSec, 1500));
+      }
       await Promise.all(seekJobs);
       if (gen !== mixer._playGen) return;
 
@@ -504,6 +514,9 @@ window.H3PodcastMixer = (() => {
       const startJobs = [mixer.elements.a.play(), mixer.elements.b.play()];
       if (mixer.hasTrack.sfx && mixer.elements.sfx?.getAttribute("src")) {
         startJobs.push(mixer.elements.sfx.play().catch(() => {}));
+      }
+      if (mixer.hasTrack.music && mixer.elements.music?.getAttribute("src")) {
+        startJobs.push(mixer.elements.music.play().catch(() => {}));
       }
       try {
         await Promise.all(startJobs);
@@ -514,7 +527,7 @@ window.H3PodcastMixer = (() => {
         return;
       }
       if (gen !== mixer._playGen) {
-        for (const k of ["a", "b", "sfx"]) {
+        for (const k of BUS_KEYS) {
           try { mixer.elements[k]?.pause(); } catch { /* noop */ }
         }
         return;
@@ -530,6 +543,7 @@ window.H3PodcastMixer = (() => {
         const elA = mixer.elements.a;
         const elB = mixer.elements.b;
         const elSfx = mixer.hasTrack.sfx ? mixer.elements.sfx : null;
+        const elMusic = mixer.hasTrack.music ? mixer.elements.music : null;
 
         if (elA.ended && elB.ended) {
           stop(true);
@@ -546,6 +560,7 @@ window.H3PodcastMixer = (() => {
             if (!aStarved && !elA.paused) elA.pause();
             if (!bStarved && !elB.paused) elB.pause();
             if (elSfx && !elSfx.paused) elSfx.pause();
+            if (elMusic && !elMusic.paused) elMusic.pause();
           }
           mixer.raf = requestAnimationFrame(tick);
           return;
@@ -558,9 +573,13 @@ window.H3PodcastMixer = (() => {
           if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && Math.abs(elSfx.currentTime - anchor) > 0.06) {
             elSfx.currentTime = anchor;
           }
+          if (elMusic && elMusic.readyState >= 2 && !elMusic.ended && Math.abs(elMusic.currentTime - anchor) > 0.06) {
+            elMusic.currentTime = anchor;
+          }
           if (!elA.ended && elA.paused) elA.play().catch(() => {});
           if (!elB.ended && elB.paused) elB.play().catch(() => {});
           if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && elSfx.paused) elSfx.play().catch(() => {});
+          if (elMusic && elMusic.readyState >= 2 && !elMusic.ended && elMusic.paused) elMusic.play().catch(() => {});
           mixer._lastResyncAt = performance.now();
         }
 
@@ -577,6 +596,10 @@ window.H3PodcastMixer = (() => {
           }
           if (elSfx && elSfx.readyState >= 2 && !elSfx.ended && Math.abs(elSfx.currentTime - nowSec) > 0.08) {
             elSfx.currentTime = nowSec;
+            adjusted = true;
+          }
+          if (elMusic && elMusic.readyState >= 2 && !elMusic.ended && Math.abs(elMusic.currentTime - nowSec) > 0.08) {
+            elMusic.currentTime = nowSec;
             adjusted = true;
           }
           if (adjusted) mixer._lastResyncAt = perfNow;

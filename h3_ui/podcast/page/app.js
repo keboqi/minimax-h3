@@ -105,6 +105,11 @@
     project: null,
     timeline: null,
     exports: {},
+    musicReady: false,
+    musicLibrary: [],
+    musicLibQuery: "",
+    musicLibEditing: "",
+    musicLibVersion: 1,
     vram: null,
     step: "script",
     lastEpisodeStep: "script",
@@ -533,12 +538,15 @@
             toast(run.message);
           }
           if (state.project) {
-            const [fresh, spk] = await Promise.all([
+            const [fresh, spk, lib] = await Promise.all([
               api.request("GET", projectUrl("/project")),
               api.request("GET", "/speakers"),
+              api.request("GET", "/music-library").catch(() => null),
             ]);
             if (state.boot) state.boot.speakers = spk.speakers;
+            if (lib && Array.isArray(lib.music_library)) state.musicLibrary = lib.music_library;
             setProjectPayload(fresh);
+            if (run.kind === "music") notifyMusicLibraryChanged();
           } else {
             renderAll();
           }
@@ -645,6 +653,8 @@
     if (data.timeline) state.timeline = data.timeline;
     if (data.sfx_resolved) state.sfxResolved = data.sfx_resolved;
     if (data.exports) state.exports = data.exports;
+    if ("music_ready" in data) state.musicReady = Boolean(data.music_ready);
+    if (Array.isArray(data.music_library)) state.musicLibrary = data.music_library;
     if ("mix_stamp" in data) state.mixStamp = data.mix_stamp || "";
     if (data.vram) state.vram = data.vram;
     if ("script_language" in data) state.scriptLanguage = data.script_language || "en";
@@ -663,6 +673,7 @@
     "serving",
     "speakers",
     "sfx_bus",
+    "music_bus",
     "scenes",
   ];
 
@@ -2061,13 +2072,13 @@
     const buildMixBtn = $("btn-build-mix");
     if (buildMixBtn) {
       buildMixBtn.disabled = !allRendered || isJobActive() || isBusy("mix_build");
-      buildMixBtn.title = !allRendered ? "Render all chapters in Step 3 before building the 3-bus master mix." : (isJobActive() ? JOB_BUSY_TIP : "");
+      buildMixBtn.title = !allRendered ? "Render all chapters in Step 3 before building the 4-bus master mix." : (isJobActive() ? JOB_BUSY_TIP : "");
     }
     const playMixBtn = $("btn-mix-play");
     if (playMixBtn) {
       const hasBuilt = Boolean(state.exports?.track_1_host_a && state.exports?.track_2_host_b);
       playMixBtn.disabled = !hasBuilt || isBusy("mix_build");
-      playMixBtn.title = hasBuilt ? "Play or pause 3-bus mix" : "Click 'Build 3-Bus Stems & Master' first.";
+      playMixBtn.title = hasBuilt ? "Play or pause 4-bus mix" : "Click 'Build 4-Bus Stems & Master' first.";
     }
     const activeSceneId = mixer._renderedSceneId || tlScenes[0]?.scene_id || "";
     $("mix-chapter-markers").replaceChildren(...(state.project.scenes || []).map((sc, idx) => {
@@ -2111,7 +2122,19 @@
       b.setAttribute("aria-pressed", String(Number(b.dataset.rate) === rate));
     });
 
-    for (const k of ["a", "b", "sfx"]) {
+    const mbus = state.project.music_bus || {};
+    const busNameMusic = $("bus-name-music");
+    if (busNameMusic) {
+      if (state.musicReady && mbus.enabled) {
+        busNameMusic.textContent = (mbus.name || "Active").slice(0, 22);
+      } else if (state.musicReady) {
+        busNameMusic.textContent = "Bypassed";
+      } else {
+        busNameMusic.textContent = "Off";
+      }
+    }
+
+    for (const k of ["a", "b", "sfx", "music"]) {
       $(`bus-pan-${k}`).value = String(mixer.pan[k]);
       $(`bus-vol-${k}`).value = String(mixer.vol[k]);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
@@ -2119,6 +2142,7 @@
       $(`bus-db-${k}`).textContent = `${dbVal >= 0 ? "+" : ""}${dbVal.toFixed(1)} dB`;
     }
     mixer.applyBusRouting();
+    renderTrack4Music();
 
     const txBox = $("live-transcript-box");
     const codeBox = $("sub-code-box");
@@ -2151,6 +2175,9 @@
       ["track_1_host_a.mp3", "track_1_host_a", state.exports.track_1_host_a],
       ["track_2_host_b.mp3", "track_2_host_b", state.exports.track_2_host_b],
       ["track_3_sfx.mp3", "track_3_sfx", state.exports.track_3_sfx],
+      ...(state.exports.track_4_music || (state.musicReady && state.project.music_bus?.enabled)
+        ? [["track_4_music.mp3", "track_4_music", state.exports.track_4_music]]
+        : []),
       ["podcast_master_stereo.mp3", "master", state.exports.podcast_master_stereo],
     ];
     $("export-audio-links").replaceChildren(...audioLinks.map(([label, kind, ok]) =>
@@ -2174,6 +2201,254 @@
     else bundle.removeAttribute("href");
     bundle.setAttribute("aria-disabled", String(!ready));
     bundle.textContent = ready ? "Download Production Bundle (.zip)" : "Render all chapters to download the bundle";
+  }
+
+  function musicModelMeta(modelId) {
+    const models = state.boot?.music_models || [];
+    return models.find((m) => m.id === modelId) || models[0] || {
+      id: "music",
+      label: "MiniMax Music 3",
+      description: "",
+      min_duration: 10,
+      max_duration: 300,
+      default_duration: 35,
+      available: hasGpu(),
+    };
+  }
+
+  function musicModelLabel(modelId) {
+    if (modelId === "upload") return "Uploaded";
+    const found = (state.boot?.music_models || []).find((m) => m.id === modelId);
+    return found ? found.label : (modelId || "Music");
+  }
+
+  function notifyMusicLibraryChanged() {
+    try {
+      const ch = new BroadcastChannel("h3_music_library");
+      ch.postMessage({ type: "changed", source: "podcast", at: Date.now() });
+      ch.close();
+    } catch { /* BroadcastChannel unavailable */ }
+  }
+
+  async function refreshMusicLibrary() {
+    try {
+      const res = await api.request("GET", "/music-library");
+      state.musicLibrary = res.music_library || [];
+      state.musicLibVersion += 1;
+      if (state.step === "mix") renderTrack4Music();
+    } catch { /* ignore */ }
+  }
+
+  function syncMusicModelControls() {
+    const sel = $("music-gen-model");
+    if (!sel) return;
+    const meta = musicModelMeta(sel.value);
+    const descEl = $("music-gen-model-desc");
+    if (descEl) descEl.textContent = meta.description || "";
+    const durEl = $("music-gen-duration");
+    if (durEl) {
+      durEl.min = String(meta.min_duration || 5);
+      durEl.max = String(meta.max_duration || 300);
+      const cur = Number(durEl.value || meta.default_duration || 35);
+      if (cur > meta.max_duration) durEl.value = String(meta.max_duration);
+      if (cur < meta.min_duration) durEl.value = String(meta.min_duration);
+    }
+    const hintEl = $("music-gen-duration-hint");
+    if (hintEl) {
+      hintEl.textContent = `Loops seamlessly across the episode (${meta.min_duration}–${meta.max_duration} s).`;
+    }
+    const genBtn = $("btn-music-generate");
+    if (genBtn) {
+      genBtn.disabled = !meta.available || isJobActive();
+      genBtn.title = !hasGpu()
+        ? "Open Podcast Studio on GPU to generate background music (or upload / pick from library on CPU)."
+        : (!meta.available ? `${meta.label} is unavailable here.` : (isJobActive() ? JOB_BUSY_TIP : ""));
+    }
+  }
+
+  function renderTrack4Music() {
+    if (!state.project) return;
+    const bus = state.project.music_bus || {};
+    const pid = encodeURIComponent(state.project.project_id);
+    const hasTrack = Boolean(state.musicReady && bus.file);
+
+    const enabledEl = $("music-bus-enabled");
+    if (enabledEl) {
+      enabledEl.checked = Boolean(bus.enabled);
+      enabledEl.disabled = !hasTrack && !bus.enabled;
+    }
+    const duckEl = $("music-bus-ducking");
+    if (duckEl) duckEl.checked = bus.ducking !== false;
+
+    const chip = $("music-status-chip");
+    if (chip) {
+      if (hasTrack && bus.enabled) {
+        chip.textContent = state.exports.track_4_music ? "Track 4 Active" : "Ready (Build Mix)";
+        chip.className = "chip chip-ok mono";
+      } else if (hasTrack) {
+        chip.textContent = "Track Attached (Bypassed)";
+        chip.className = "chip mono";
+      } else {
+        chip.textContent = "No track";
+        chip.className = "chip mono";
+      }
+    }
+
+    const curBar = $("music-current-bar");
+    if (curBar) {
+      curBar.hidden = !hasTrack;
+      if (hasTrack) {
+        $("music-current-name").textContent = bus.name || "Background music";
+        $("music-current-badge").textContent = bus.preset_name
+          ? `${musicModelLabel(bus.model)} · Library: ${bus.preset_name}`
+          : musicModelLabel(bus.model);
+        const audioEl = $("music-current-audio");
+        const srcUrl = `/podcast/api/project/audio/music_source?id=${pid}&v=${encodeURIComponent(bus.file || "")}`;
+        if (audioEl && audioEl.dataset.src !== srcUrl) {
+          audioEl.src = srcUrl;
+          audioEl.dataset.src = srcUrl;
+        }
+        const saveNameEl = $("music-save-name");
+        if (saveNameEl && document.activeElement !== saveNameEl && !saveNameEl.value) {
+          saveNameEl.value = bus.preset_name || bus.name || state.project.title || "";
+        }
+        const promptEl = $("music-current-prompt");
+        if (promptEl) {
+          const ptext = String(bus.prompt || "").trim();
+          promptEl.textContent = ptext ? `Brief: ${ptext.slice(0, 220)}${ptext.length > 220 ? "…" : ""}` : "";
+          promptEl.hidden = !ptext;
+        }
+      }
+    }
+
+    const sel = $("music-gen-model");
+    if (sel && sel.options.length && bus.model && bus.model !== "upload" && document.activeElement !== sel) {
+      if ([...sel.options].some((o) => o.value === bus.model)) sel.value = bus.model;
+    }
+    syncMusicModelControls();
+
+    const lib = state.musicLibrary || [];
+    const tabCount = $("music-lib-tab-count");
+    if (tabCount) tabCount.textContent = String(lib.length);
+
+    const listEl = $("music-lib-list");
+    if (!listEl) return;
+    const q = (state.musicLibQuery || "").trim().toLowerCase();
+    const filtered = q
+      ? lib.filter((item) => `${item.name} ${item.description || ""} ${item.model || ""}`.toLowerCase().includes(q))
+      : lib;
+    if (!filtered.length) {
+      listEl.replaceChildren(h("p", {
+        class: "small muted",
+        text: lib.length
+          ? `No saved background music matching "${state.musicLibQuery}".`
+          : "No saved background music yet. Generate or upload a track and save it to reuse across both Soundstage and Podcast.",
+      }));
+      return;
+    }
+    listEl.replaceChildren(...filtered.map((item) => {
+      const isCurrent = Boolean(bus.preset_name && bus.preset_name.toLowerCase() === item.name.toLowerCase());
+      const isEditing = state.musicLibEditing === item.name;
+      const metaParts = [
+        musicModelLabel(item.model),
+        item.duration > 0 ? `${Math.round(item.duration)} s` : "",
+        item.source === "uploaded" ? "Uploaded" : "Generated",
+      ].filter(Boolean).join(" · ");
+
+      const children = [
+        h("div", { class: "row-between wrap-gap" },
+          h("div", { class: "row-gap-sm wrap-gap" },
+            h("strong", { text: item.name }),
+            h("span", { class: "chip-outline mono", text: metaParts }),
+            isCurrent ? h("span", { class: "chip chip-ok", text: "In Episode" }) : null,
+          ),
+          h("div", { class: "row-gap-sm wrap-gap" },
+            h("button", {
+              type: "button",
+              class: "btn btn-xs btn-primary",
+              disabled: isJobActive(),
+              text: "Use on Track 4",
+              onclick: guard(async () => {
+                const res = await api.post(projectUrl("/project/music/apply"), { preset_name: item.name });
+                mixer.invalidateCache();
+                setProjectPayload(res);
+                toast(res.status);
+              }),
+            }),
+            h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: isEditing ? "Close" : "Edit",
+              onclick: () => {
+                state.musicLibEditing = isEditing ? "" : item.name;
+                renderTrack4Music();
+              },
+            }),
+            h("button", {
+              type: "button",
+              class: "btn btn-xs danger-btn",
+              text: "Delete",
+              onclick: guard(async () => {
+                if (!confirm(`Delete saved background music "${item.name}" from the shared library?`)) return;
+                const res = await api.post("/music-library/delete", { name: item.name });
+                state.musicLibrary = res.music_library || [];
+                if (state.musicLibEditing === item.name) state.musicLibEditing = "";
+                notifyMusicLibraryChanged();
+                renderTrack4Music();
+                toast(res.status);
+              }),
+            }),
+          ),
+        ),
+        item.description ? h("div", { class: "small muted", text: item.description.slice(0, 180) }) : null,
+        h("audio", {
+          controls: true,
+          preload: "none",
+          class: "audio-bar",
+          src: `/podcast/api/music-library/audio?name=${encodeURIComponent(item.name)}&v=${state.musicLibVersion}`,
+        }),
+      ];
+
+      if (isEditing) {
+        const nameInput = h("input", { type: "text", value: item.name, maxlength: 64, "aria-label": "Rename background music" });
+        const descInput = h("textarea", { rows: 2, value: item.description || "", "aria-label": "Edit background music description" });
+        children.push(h("div", { class: "music-lib-edit-box" },
+          h("label", { class: "field" }, h("span", { class: "label", text: "Name" }), nameInput),
+          h("label", { class: "field" }, h("span", { class: "label", text: "Description / notes" }), descInput),
+          h("div", { class: "row-gap-sm" },
+            h("button", {
+              type: "button",
+              class: "btn btn-xs btn-primary",
+              text: "Save Changes",
+              onclick: guard(async () => {
+                const res = await api.post("/music-library/update", {
+                  old_name: item.name,
+                  name: nameInput.value,
+                  description: descInput.value,
+                });
+                state.musicLibrary = res.music_library || [];
+                state.musicLibEditing = "";
+                state.musicLibVersion += 1;
+                notifyMusicLibraryChanged();
+                renderTrack4Music();
+                toast(res.status);
+              }),
+            }),
+            h("button", {
+              type: "button",
+              class: "btn btn-xs",
+              text: "Cancel",
+              onclick: () => {
+                state.musicLibEditing = "";
+                renderTrack4Music();
+              },
+            }),
+          ),
+        ));
+      }
+
+      return h("div", { class: `music-lib-item ${isCurrent ? "is-active" : ""}` }, ...children.filter(Boolean));
+    }));
   }
 
   function renderAll() {
@@ -3085,7 +3360,7 @@
     else { mixer.offsetSec = targetSec; mixer.updateKaraokeAt(targetSec); }
   });
 
-  for (const k of ["a", "b", "sfx"]) {
+  for (const k of ["a", "b", "sfx", "music"]) {
     $(`bus-vol-${k}`).addEventListener("input", (e) => {
       mixer.vol[k] = Number(e.target.value);
       const dbVal = linearToDb(mixer.vol[k]);
@@ -3098,6 +3373,116 @@
       mixer.applyBusRouting();
     });
   }
+
+  // Track 4 Background Music Studio controls
+  bindTabs([
+    ["tab-music-gen", "panel-music-gen"],
+    ["tab-music-upload", "panel-music-upload"],
+    ["tab-music-library", "panel-music-library"],
+  ]);
+
+  $("music-gen-model")?.addEventListener("change", () => {
+    if (state.project?.music_bus) state.project.music_bus.model = $("music-gen-model").value;
+    syncMusicModelControls();
+  });
+
+  $("music-bus-enabled")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.music_bus = { ...(state.project.music_bus || {}), enabled: e.target.checked };
+    await persistProject({ music_bus: state.project.music_bus });
+  }));
+
+  $("music-bus-ducking")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.music_bus = { ...(state.project.music_bus || {}), ducking: e.target.checked };
+    await persistProject({ music_bus: state.project.music_bus });
+  }));
+
+  $("btn-music-generate")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    if (state.dirty) await persistProject();
+    const model = $("music-gen-model")?.value || "music";
+    const duration_s = Number($("music-gen-duration")?.value || 35);
+    const notes = $("music-gen-notes")?.value || "";
+    const save_to_library = Boolean($("music-gen-save-lib")?.checked);
+    const save_name = $("music-gen-save-name")?.value || "";
+    const res = await api.post(projectUrl("/project/music/generate"), {
+      model,
+      duration_s,
+      notes,
+      save_to_library,
+      save_name,
+      writer: currentWriterPayload(),
+    });
+    state.activeRun = res.run;
+    startPollingRun(res.run.id);
+    toast(`Generating Track 4 background music with ${musicModelLabel(model)}…`);
+  }));
+
+  $("btn-music-upload")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const fileInput = $("music-upload-file");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      toast("Select an audio file to upload first.", true);
+      return;
+    }
+    const fd = new FormData();
+    fd.append("id", state.project.project_id);
+    fd.append("name", $("music-upload-name")?.value || "");
+    fd.append("description", $("music-upload-desc")?.value || "");
+    fd.append("save_to_library", String(Boolean($("music-upload-save-lib")?.checked)));
+    fd.append("file", file);
+    await withBusyOp("music_upload", "btn-music-upload", "Uploading…", async () => {
+      const resp = await fetch("/podcast/api/project/music/upload", {
+        method: "POST",
+        credentials: "same-origin",
+        body: fd,
+      });
+      const payload = await resp.json();
+      if (!resp.ok) throw new Error(payload.error || payload.detail || "Upload failed");
+      if (fileInput) fileInput.value = "";
+      mixer.invalidateCache();
+      setProjectPayload(payload);
+      notifyMusicLibraryChanged();
+      toast(payload.status || "Background music uploaded.");
+    });
+  }));
+
+  $("btn-music-save-preset")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    const name = $("music-save-name")?.value || "";
+    const res = await api.post(projectUrl("/project/music/save-preset"), { name });
+    setProjectPayload(res);
+    notifyMusicLibraryChanged();
+    toast(res.status);
+  }));
+
+  $("btn-music-remove")?.addEventListener("click", guard(async () => {
+    if (!state.project) return;
+    if (!confirm("Remove the background music track from Track 4 of this episode?")) return;
+    const res = await api.request("DELETE", projectUrl("/project/music"));
+    mixer.invalidateCache();
+    setProjectPayload(res);
+    toast(res.status);
+  }));
+
+  $("music-lib-search")?.addEventListener("input", (e) => {
+    state.musicLibQuery = e.target.value;
+    renderTrack4Music();
+  });
+
+  $("btn-music-lib-refresh")?.addEventListener("click", guard(async () => {
+    await refreshMusicLibrary();
+    toast("Background music library refreshed.");
+  }));
+
+  try {
+    const musicChannel = new BroadcastChannel("h3_music_library");
+    musicChannel.onmessage = (ev) => {
+      if (ev?.data?.source !== "podcast") refreshMusicLibrary();
+    };
+  } catch { /* BroadcastChannel unavailable */ }
   document.querySelectorAll("[data-bus][data-ctl]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.dataset.bus;
@@ -3134,7 +3519,7 @@
     await withBusyOp(
       "mix_build",
       "btn-build-mix",
-      "Building 3-Bus Master…",
+      "Building 4-Bus Master…",
       async () => {
         const res = await api.post(projectUrl("/project/mix"), {
           export_sample_rate: state.project.export_sample_rate,
@@ -3143,12 +3528,18 @@
             host_b: { pan: mixer.pan.b, volume_db: linearToDb(mixer.vol.b) },
           },
           sfx_bus: { pan: mixer.pan.sfx, gain_db: linearToDb(mixer.vol.sfx) },
+          music_bus: {
+            enabled: Boolean(state.project.music_bus?.enabled),
+            ducking: state.project.music_bus?.ducking !== false,
+            pan: mixer.pan.music,
+            gain_db: linearToDb(mixer.vol.music),
+          },
         });
         mixer.invalidateCache();
         setProjectPayload(res);
         toast(res.status);
       },
-      { bannerStage: "3-Bus Mixdown", bannerText: "Assembling sample-locked stems & mastering stereo output…" },
+      { bannerStage: "4-Bus Mixdown", bannerText: "Assembling sample-locked stems & mastering stereo output…" },
     );
   }));
 
@@ -3162,8 +3553,16 @@
     const boot = await api.request("GET", "/boot");
     state.boot = boot;
     state.projects = boot.projects || [];
+    state.musicLibrary = boot.music_library || [];
     state.vram = boot.vram;
     liveSim.scenarios = boot.live_scenarios || [];
+
+    const musicModelSel = $("music-gen-model");
+    if (musicModelSel) {
+      musicModelSel.replaceChildren(...(boot.music_models || []).map((m) =>
+        h("option", { value: m.id, text: m.available ? m.label : `${m.label} (Studio GPU)` }),
+      ));
+    }
 
     $("serving-backend").replaceChildren(...(boot.serving_backends || []).map((b) =>
       h("option", { value: b.id, text: b.label }),

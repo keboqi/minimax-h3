@@ -15,6 +15,12 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 import uuid
 
+from h3_app.audio.music import (
+    DEFAULT_LOOP_SECONDS,
+    MUSIC_MODEL_MUSIC3,
+    clamp_music_duration,
+    normalize_music_model,
+)
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, normalize_haru_context_tokens
@@ -264,6 +270,22 @@ def default_serving() -> dict[str, Any]:
     }
 
 
+def default_music_bus() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "file": "",
+        "name": "",
+        "preset_name": "",
+        "model": MUSIC_MODEL_MUSIC3,
+        "prompt": "",
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "ducking": True,
+        "duck_depth_db": 7.5,
+        "duration_s": DEFAULT_LOOP_SECONDS,
+    }
+
+
 def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | None = None) -> dict[str, Any]:
     pid = project_id or _slug_id("pod")
     return {
@@ -285,6 +307,7 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
             "profile": "auto",
             "level": "auto",
         },
+        "music_bus": default_music_bus(),
         "scenes": [],
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -950,6 +973,45 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         "level": normalize_sfx_level(raw_sfx_bus.get("level"), allow_auto=True),
     }
 
+    base_music = default_music_bus()
+    raw_music_bus = raw.get("music_bus") if isinstance(raw.get("music_bus"), dict) else {}
+    raw_music_file = str(raw_music_bus.get("file") or "").strip().replace("\\", "/")
+    if raw_music_file and (
+        raw_music_file.startswith("/")
+        or ".." in Path(raw_music_file).parts
+        or not raw_music_file.startswith("music/")
+    ):
+        raw_music_file = ""
+    raw_music_model = str(raw_music_bus.get("model") or base_music["model"]).strip().lower()
+    music_model = "upload" if raw_music_model == "upload" else normalize_music_model(raw_music_model)
+    try:
+        music_gain = round(_clamp(float(raw_music_bus.get("gain_db") if raw_music_bus.get("gain_db") is not None else base_music["gain_db"]), -24.0, 6.0), 1)
+    except (TypeError, ValueError):
+        music_gain = base_music["gain_db"]
+    try:
+        music_pan = round(_clamp(float(raw_music_bus.get("pan") if raw_music_bus.get("pan") is not None else base_music["pan"]), -1.0, 1.0), 2)
+    except (TypeError, ValueError):
+        music_pan = base_music["pan"]
+    try:
+        music_duck_db = round(_clamp(float(raw_music_bus.get("duck_depth_db") if raw_music_bus.get("duck_depth_db") is not None else base_music["duck_depth_db"]), 0.0, 18.0), 1)
+    except (TypeError, ValueError):
+        music_duck_db = base_music["duck_depth_db"]
+    dur_model = MUSIC_MODEL_MUSIC3 if music_model == "upload" else music_model
+    music_duration = clamp_music_duration(dur_model, raw_music_bus.get("duration_s", base_music["duration_s"]))
+    music_bus = {
+        "enabled": bool(raw_music_bus.get("enabled", False)),
+        "file": raw_music_file,
+        "name": " ".join(str(raw_music_bus.get("name") or "").split())[:120],
+        "preset_name": " ".join(str(raw_music_bus.get("preset_name") or "").split())[:64],
+        "model": music_model,
+        "prompt": str(raw_music_bus.get("prompt") or "").strip()[:2000],
+        "gain_db": music_gain,
+        "pan": music_pan,
+        "ducking": bool(raw_music_bus.get("ducking", True)),
+        "duck_depth_db": music_duck_db,
+        "duration_s": music_duration,
+    }
+
     raw_identity = raw.get("sfx_identity") if isinstance(raw.get("sfx_identity"), dict) else None
     sfx_identity: dict[str, Any] | None = None
     if raw_identity:
@@ -991,6 +1053,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         "serving": serving,
         "speakers": speakers,
         "sfx_bus": sfx_bus,
+        "music_bus": music_bus,
         "scenes": scenes,
         "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
     }

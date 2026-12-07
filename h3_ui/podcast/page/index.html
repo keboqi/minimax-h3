@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Podcast Studio — 3-Track Audio Workstation</title>
+<title>Podcast Studio — 4-Track Audio Workstation</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -96,8 +96,8 @@
           <div class="vram-stages">
             <div class="vram-row"><span>Step 1–2 · LLM + Voice Design</span><span class="mono">0–24 GB · auto-unloads</span></div>
             <div class="vram-row"><span>Step 3 · Haru (haru_vllm)</span><span class="mono" id="vram-haru-state">evicted</span></div>
-            <div class="vram-row"><span>Step 4 · Stem ASR + Stable Audio SFX</span><span class="mono">6–16 GB · post-evict</span></div>
-            <div class="vram-row"><span>Step 5 · 3-Bus Mix &amp; Export</span><span class="mono">CPU · 0 GB</span></div>
+            <div class="vram-row"><span>Step 4 · Stem ASR + Stable Audio SFX / BGM</span><span class="mono">6–16 GB · post-evict</span></div>
+            <div class="vram-row"><span>Step 5 · 4-Bus Mix &amp; Export</span><span class="mono">CPU · 0 GB</span></div>
           </div>
           <div class="popover-actions">
             <button type="button" class="btn btn-small" id="btn-evict-haru">Sleep / Evict Haru</button>
@@ -980,22 +980,22 @@
         </div>
       </main>
 
-      <!-- ================= STEP 5: 3-BUS CONSOLE & EXPORT BUNDLE ================= -->
+      <!-- ================= STEP 5: 4-BUS CONSOLE, TRACK 4 MUSIC & EXPORT BUNDLE ================= -->
       <main class="screen" id="screen-mix" hidden>
         <div class="stack-md">
           <div id="mix-prereq-banner" class="info-banner row-between wrap-gap" role="status" hidden>
-            <span id="mix-prereq-text">Render all chapters in Step 3 before building the 3-bus master mix.</span>
+            <span id="mix-prereq-text">Render all chapters in Step 3 before building the 4-bus master mix.</span>
             <button type="button" class="btn btn-xs" id="btn-mix-goto-render">Go to Step 3 · Render</button>
           </div>
-          <!-- Locked 3-Bus WebAudio Mastering Console -->
+          <!-- Locked 4-Bus WebAudio Mastering Console -->
           <section class="card card-pad stack-sm">
             <!-- Unified Dark Master Transport & Scrubber Deck -->
             <div class="mix-master-deck">
               <div class="row-between wrap-gap">
                 <div class="row-gap">
-                  <button type="button" class="btn-play btn-play-stage" id="btn-mix-play" aria-label="Play or pause 3-bus mix">▶</button>
+                  <button type="button" class="btn-play btn-play-stage" id="btn-mix-play" aria-label="Play or pause 4-bus mix">▶</button>
                   <div>
-                    <h2 class="section-title stage-title">Synchronized 3-Bus WebAudio Console</h2>
+                    <h2 class="section-title stage-title">Synchronized 4-Bus WebAudio Console</h2>
                     <div class="mono small stage-muted"><strong id="mix-clock" class="stage-mint">0:00.00</strong> / <span id="mix-total">0:00.00</span> · CPU Mastering · 0 GB VRAM</div>
                   </div>
                 </div>
@@ -1004,7 +1004,7 @@
                     <button type="button" data-rate="32000" aria-pressed="true">32 kHz WAV</button>
                     <button type="button" data-rate="48000" aria-pressed="false">48 kHz WAV</button>
                   </div>
-                  <button type="button" class="btn btn-stage-primary" id="btn-build-mix">Build 3-Bus Stems &amp; Master</button>
+                  <button type="button" class="btn btn-stage-primary" id="btn-build-mix">Build 4-Bus Stems &amp; Master</button>
                 </div>
               </div>
 
@@ -1075,6 +1075,136 @@
                   <span class="mono small" id="bus-pan-label-sfx">Center</span>
                 </div>
               </div>
+              <!-- Bus 4 -->
+              <div class="bus-row bus-music" id="bus-row-music">
+                <div class="bus-head">
+                  <span class="row-gap-sm">
+                    <span class="host-dot is-music" aria-hidden="true"></span>
+                    <strong class="music-text">Track 4 · Music (<span id="bus-name-music">Off</span>)</strong>
+                  </span>
+                  <div class="row-gap-sm">
+                    <button type="button" class="btn btn-xs mono bus-ctl-mute" data-bus="music" data-ctl="mute" aria-pressed="false">M</button>
+                    <button type="button" class="btn btn-xs mono bus-ctl-solo" data-bus="music" data-ctl="solo" aria-pressed="false">S</button>
+                  </div>
+                </div>
+                <div class="bus-vu-track" id="bus-vu-music" aria-hidden="true"></div>
+                <div class="bus-sliders">
+                  <label class="small muted">Vol <input type="range" id="bus-vol-music" min="0" max="2" step="0.001" value="1.0"></label>
+                  <span class="mono small bus-db" id="bus-db-music">0.0 dB</span>
+                  <label class="small muted">Pan <input type="range" id="bus-pan-music" min="-1" max="1" step="0.05" value="0"></label>
+                  <span class="mono small" id="bus-pan-label-music">Center</span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Track 4 Background Music Studio (3 Models + Upload + Shared Library) -->
+          <section class="card card-pad stack-sm music-studio-card" id="music-studio-card" aria-label="Track 4 Background Music">
+            <div class="row-between wrap-gap">
+              <div class="row-gap wrap-gap">
+                <span class="host-dot is-music" aria-hidden="true"></span>
+                <strong class="section-title">Track 4 · Background Music</strong>
+                <span class="chip mono" id="music-status-chip">No track</span>
+              </div>
+              <div class="row-gap wrap-gap">
+                <label class="inline-field small">
+                  <input type="checkbox" id="music-bus-enabled">
+                  <span>Enable in mix</span>
+                </label>
+                <label class="inline-field small" title="Smoothly duck Track 4 under Host A &amp; Host B dialogue">
+                  <input type="checkbox" id="music-bus-ducking" checked>
+                  <span>Duck under dialogue</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="music-current-bar" class="music-current-bar" hidden>
+              <div class="row-between wrap-gap">
+                <div class="row-gap wrap-gap">
+                  <strong id="music-current-name">Background music</strong>
+                  <span class="chip-outline mono" id="music-current-badge">Music 3</span>
+                </div>
+                <div class="row-gap-sm wrap-gap">
+                  <input type="text" id="music-save-name" class="select-compact" placeholder="Library name…" maxlength="64" aria-label="Save background music preset name">
+                  <button type="button" class="btn btn-xs" id="btn-music-save-preset">Save to Library</button>
+                  <button type="button" class="btn btn-xs danger-btn" id="btn-music-remove">Remove</button>
+                </div>
+              </div>
+              <audio id="music-current-audio" controls class="audio-bar"></audio>
+              <div id="music-current-prompt" class="small muted" hidden></div>
+            </div>
+
+            <div class="tabs-bar" role="tablist" aria-label="Track 4 background music source">
+              <button type="button" role="tab" id="tab-music-gen" aria-selected="true">Generate from Content</button>
+              <button type="button" role="tab" id="tab-music-upload" aria-selected="false">Upload Track</button>
+              <button type="button" role="tab" id="tab-music-library" aria-selected="false">Saved Music Library (<span id="music-lib-tab-count">0</span>)</button>
+            </div>
+
+            <!-- Tab 1: Generate from Episode Content (3 Models) -->
+            <div id="panel-music-gen" class="stack-sm">
+              <div class="grid-2">
+                <label class="field">
+                  <span class="label">Music Generation Model</span>
+                  <select id="music-gen-model" aria-label="Music generation model"></select>
+                  <span class="small muted" id="music-gen-model-desc"></span>
+                </label>
+                <label class="field">
+                  <span class="label">Loop Duration (seconds)</span>
+                  <input type="number" id="music-gen-duration" min="10" max="300" step="5" value="35">
+                  <span class="small muted" id="music-gen-duration-hint">Loops seamlessly across the full episode timeline.</span>
+                </label>
+              </div>
+              <label class="field">
+                <span class="label">Musical direction / mood notes (optional — auto-inferred from episode content if blank)</span>
+                <input type="text" id="music-gen-notes" placeholder="e.g. Warm lo-fi Rhodes &amp; subtle acoustic bass, cozy late-night tech talk vibe">
+              </label>
+              <div class="row-between wrap-gap">
+                <div class="row-gap wrap-gap">
+                  <label class="inline-field small">
+                    <input type="checkbox" id="music-gen-save-lib" checked>
+                    <span>Also save to shared library</span>
+                  </label>
+                  <input type="text" id="music-gen-save-name" class="select-compact" placeholder="Saved name (optional)" maxlength="64" aria-label="Library name for generated music">
+                </div>
+                <button type="button" class="btn btn-primary" id="btn-music-generate">Generate Background Music</button>
+              </div>
+            </div>
+
+            <!-- Tab 2: Upload Custom Background Music -->
+            <div id="panel-music-upload" class="stack-sm" hidden>
+              <div class="grid-2">
+                <label class="field">
+                  <span class="label">Audio file (WAV, MP3, FLAC, M4A, OGG, WebM)</span>
+                  <input type="file" id="music-upload-file" accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm">
+                </label>
+                <label class="field">
+                  <span class="label">Track name</span>
+                  <input type="text" id="music-upload-name" maxlength="64" placeholder="e.g. Midnight Synth Bed">
+                </label>
+              </div>
+              <label class="field">
+                <span class="label">Description / mood note (optional)</span>
+                <input type="text" id="music-upload-desc" placeholder="Warm instrumental loop for tech episodes">
+              </label>
+              <div class="row-between wrap-gap">
+                <label class="inline-field small">
+                  <input type="checkbox" id="music-upload-save-lib" checked>
+                  <span>Save to shared library (Soundstage &amp; Podcast)</span>
+                </label>
+                <button type="button" class="btn btn-primary" id="btn-music-upload">Upload &amp; Attach to Track 4</button>
+              </div>
+            </div>
+
+            <!-- Tab 3: Shared Background Music Library (Soundstage + Podcast) -->
+            <div id="panel-music-library" class="stack-sm" hidden>
+              <div class="row-between wrap-gap">
+                <input type="search" id="music-lib-search" class="select-compact flex-1-min" placeholder="Filter saved background music…" aria-label="Filter saved background music">
+                <div class="row-gap-sm">
+                  <span class="small muted">Shared across Soundstage &amp; Podcast</span>
+                  <button type="button" class="btn btn-xs" id="btn-music-lib-refresh">Refresh</button>
+                </div>
+              </div>
+              <div id="music-lib-list" class="music-lib-list"></div>
             </div>
           </section>
 

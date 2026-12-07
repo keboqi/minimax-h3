@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from h3_app.audio.music import MUSIC_MODEL_MUSIC3, normalize_music_model
+
 MUSIC_FIELD = "background_music"
 MUSIC_SETTINGS = {"music_volume": 18, "music_ducking": True}
 APPLIED_MUSIC = "applied_music"
@@ -12,6 +14,13 @@ LOOP_SECONDS = 35
 
 def music_track(data: dict) -> str:
     return data.get(MUSIC_FIELD) or ""
+
+
+def music_model(data: dict) -> str:
+    raw = str(data.get("music_model") or "").strip().lower()
+    if raw == "upload":
+        return "upload"
+    return normalize_music_model(raw or MUSIC_MODEL_MUSIC3)
 
 
 def music_settings(data: dict) -> dict:

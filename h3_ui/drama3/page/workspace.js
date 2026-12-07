@@ -468,7 +468,8 @@ export function startWorkspace() {
     if (isRunning() || videoRunning() || !state.boot.gpu) return;
     try {
       await flushEdits();
-      const data = await api(named("/project/music"), {method: "POST", body: {writer: writerService()}});
+      const model = $("music-model")?.value || state.project?.music_model || "music";
+      const data = await api(named("/project/music"), {method: "POST", body: {writer: writerService(), model}});
       state.run = data.run;
       renderBackgroundMusic();
       renderActions();
@@ -478,9 +479,64 @@ export function startWorkspace() {
     }
   }
 
+  async function uploadBackgroundMusic(file) {
+    if (!file || isRunning() || videoRunning()) return;
+    try {
+      await flushEdits();
+      const fd = new FormData();
+      fd.append("music_name", file.name.replace(/\.[^.]+$/, ""));
+      fd.append("description", "");
+      fd.append("save_to_library", "true");
+      fd.append("file", file);
+      const resp = await fetch(`${API}${named("/project/music/upload")}`, {method: "POST", credentials: "same-origin", body: fd});
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || data.detail || "Upload failed");
+      reconcile(data);
+      musicUpdated();
+      renderActions();
+      notifyMusicLibrary();
+      toast(data.message || "Background music uploaded.");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      const input = $("music-upload-input");
+      if (input) input.value = "";
+    }
+  }
+
+  async function applySavedBackgroundMusic(presetName) {
+    if (!presetName || isRunning() || videoRunning()) return;
+    try {
+      await flushEdits();
+      const data = await api(named("/project/music/apply"), {method: "POST", body: {preset_name: presetName}});
+      reconcile(data);
+      musicUpdated();
+      renderActions();
+      toast(data.message || `Applied "${presetName}".`);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
+  async function saveBackgroundMusicToLibrary() {
+    if (isRunning() || videoRunning() || !state.project?.background_music) return;
+    const suggested = state.project.music_preset || state.project.title || state.project.name || "Background Music";
+    const name = prompt("Save background music to shared library (Soundstage & Podcast) as:", suggested);
+    if (!name || !name.trim()) return;
+    try {
+      const data = await api(named("/project/music/save-preset"), {method: "POST", body: {name: name.trim()}});
+      reconcile(data);
+      musicUpdated();
+      notifyMusicLibrary();
+      toast(data.message || `Saved "${name.trim()}" to shared library.`);
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+
   async function removeBackgroundMusic() {
     if (isRunning() || videoRunning()) return;
-    if (!confirm("Remove the generated background music track from this project?")) return;
+    if (!confirm("Remove the background music track from this project?")) return;
     try {
       await flushEdits();
       const project = await api(named("/project/music"), {method: "DELETE"});
@@ -504,14 +560,27 @@ export function startWorkspace() {
   function renderBackgroundMusic() {
     const project = state.project;
     const settings = project.music_settings;
-    const available = Boolean(state.boot.background_music || project.background_music);
-    const unavailable = !state.boot.gpu
-      ? "Open Soundstage in Studio to generate background music."
-      : "Music 3 is unavailable here.";
+    const models = state.boot.music_models || [
+      {id: "music", label: "MiniMax Music 3", available: Boolean(state.boot.background_music)},
+      {id: "yue2", label: "YuE2", available: false},
+      {id: "stable_audio", label: "Stable Audio 3 Medium", available: false},
+    ];
     const enabled = $("music-enabled");
     enabled.checked = settings.music_enabled;
-    enabled.disabled = !available && !settings.music_enabled;
+    enabled.disabled = false;
     $("music-controls").hidden = !settings.music_enabled;
+    const modelSel = $("music-model");
+    if (modelSel) {
+      if (modelSel.options.length !== models.length) {
+        modelSel.replaceChildren(...models.map((m) =>
+          h("option", {value: m.id}, m.available ? m.label : `${m.label} (Studio GPU)`)));
+      }
+      const chosen = project.music_model && project.music_model !== "upload" && models.some((m) => m.id === project.music_model)
+        ? project.music_model
+        : (models.find((m) => m.available)?.id || models[0].id);
+      if (document.activeElement !== modelSel) modelSel.value = chosen;
+    }
+    const activeModel = models.find((m) => m.id === (modelSel?.value || project.music_model || "music")) || models[0];
     if (settings.music_enabled) {
       const volume = $("music-volume");
       const ducking = $("music-ducking");
@@ -533,9 +602,19 @@ export function startWorkspace() {
       const genBtn = $("generate-background-music");
       if (genBtn) {
         const makingMusic = isRunning() && (state.run.task === "music" || state.run.stage === "music");
-        genBtn.hidden = !state.boot.background_music;
-        genBtn.disabled = !state.boot.gpu || isRunning() || videoRunning();
+        genBtn.hidden = !state.boot.background_music && !activeModel?.available;
+        genBtn.disabled = !state.boot.gpu || !activeModel?.available || isRunning() || videoRunning();
         genBtn.textContent = makingMusic ? "Generating track…" : project.background_music ? "Generate new track" : "Generate track";
+      }
+      const upBtn = $("upload-background-music");
+      if (upBtn) upBtn.disabled = isRunning() || videoRunning();
+      const libBtn = $("choose-background-music");
+      if (libBtn) libBtn.disabled = isRunning() || videoRunning();
+      const saveBtn = $("save-background-music");
+      if (saveBtn) {
+        saveBtn.hidden = !project.background_music;
+        saveBtn.disabled = isRunning() || videoRunning();
+        saveBtn.textContent = project.music_preset ? `Saved: ${project.music_preset}` : "Save to library";
       }
       const remBtn = $("remove-background-music");
       if (remBtn) {
@@ -544,15 +623,16 @@ export function startWorkspace() {
       }
     }
     const status = $("background-music-status");
-    status.hidden = available && !project.music_pending && !settings.music_enabled;
-    status.textContent = !available ? unavailable
+    const needsMusicGen = settings.music_enabled && !project.background_music;
+    status.hidden = !settings.music_enabled && !project.music_pending;
+    status.textContent = needsMusicGen && !state.boot.background_music
+      ? "Upload a track, pick from the shared Library, or open Soundstage in Studio (GPU) to generate."
       : project.music_pending ? "Remix to apply the changes."
       : !settings.music_volume ? "Background music is muted."
       : project.result ? "Loops under the full timeline." : "Applied when you speak the project.";
     const remix = $("remix-background-music");
     remix.hidden = !project.music_pending;
-    const needsMusicGen = settings.music_enabled && !project.background_music;
-    remix.disabled = isRunning() || videoRunning() || (needsMusicGen && !state.boot.gpu) || (!available && settings.music_enabled);
+    remix.disabled = isRunning() || videoRunning() || (needsMusicGen && (!state.boot.gpu || !activeModel?.available));
     layout.renderCastOverview(project);
   }
 
@@ -1525,7 +1605,7 @@ export function startWorkspace() {
     $("make-missing").addEventListener("click", () => make("prepare"));
     $("cast-interrupt").addEventListener("click", interruptCast);
     $("new-group").addEventListener("click", newGroup);
-    $("open-library").addEventListener("click", openLibrary);
+    $("open-library").addEventListener("click", () => openLibrary());
     $("library-close").addEventListener("click", () => $("library-dialog").close());
     batch.bind();
     $("add-sound").addEventListener("click", () => resizeSlots("sound", true));
@@ -1544,7 +1624,17 @@ export function startWorkspace() {
       saves.queue(state.project.name, "music", {music_enabled}, 0);
       renderBackgroundMusic();
     });
+    $("music-model")?.addEventListener("change", (event) => {
+      const music_model = event.target.value;
+      state.project.music_model = music_model;
+      saves.queue(state.project.name, "music", {music_model}, 0);
+      renderBackgroundMusic();
+    });
     $("generate-background-music")?.addEventListener("click", generateBackgroundMusic);
+    $("upload-background-music")?.addEventListener("click", () => $("music-upload-input")?.click());
+    $("music-upload-input")?.addEventListener("change", (event) => uploadBackgroundMusic(event.target.files?.[0]));
+    $("choose-background-music")?.addEventListener("click", () => openLibrary("music"));
+    $("save-background-music")?.addEventListener("click", saveBackgroundMusicToLibrary);
     $("remove-background-music")?.addEventListener("click", removeBackgroundMusic);
     $("remix-background-music").addEventListener("click", () => { show("mix"); speak("remix"); });
     $("music-volume").addEventListener("input", (event) => {
@@ -1589,6 +1679,12 @@ export function startWorkspace() {
       const libChannel = new BroadcastChannel("h3_voice_library");
       libChannel.addEventListener("message", (ev) => {
         if (ev.data?.source !== "soundstage") refreshExternalLibrary();
+      });
+    } catch { /* BroadcastChannel unavailable */ }
+    try {
+      const musicChannel = new BroadcastChannel("h3_music_library");
+      musicChannel.addEventListener("message", (ev) => {
+        if (ev.data?.source !== "soundstage" && $("library-dialog")?.open) refreshLibrary();
       });
     } catch { /* BroadcastChannel unavailable */ }
     const flushOnLeave = () => { flushScript(); flushSlots(); };
@@ -1797,7 +1893,7 @@ export function startWorkspace() {
   const jump = createJump({
     state, $: (...args) => $(...args), show, pick, seek, toast, showTimeline, visualSource, scriptView,
   });
-  const {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, tryVoices, libraryState, pollTakes} = createLibrary({
+  const {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, tryVoices, libraryState, pollTakes, notifyMusicLibrary} = createLibrary({
     state,
     $: (...args) => $(...args),
     h,
@@ -1809,7 +1905,8 @@ export function startWorkspace() {
     field,
     toast,
     poller,
-    useSaved
+    useSaved,
+    applySavedMusic: applySavedBackgroundMusic,
   });
 
   const batch = createBatch({

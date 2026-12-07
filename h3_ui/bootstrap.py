@@ -333,6 +333,9 @@ def build_ui(
                 takes_dir=lambda: takes_root(services.engine_deps.runtime_config()),
                 runtime_config=lambda: services.engine_deps.runtime_config(), interrupt=services.interrupt,
                 music=engine_handlers.get("music"),
+                yue2=engine_handlers.get("yue2"),
+                free_gpu=(getattr(getattr(services.dubbing_actions, "services", None), "free_gpu", None) or (lambda: None)),
+                hf_token=lambda: getattr(services.engine_deps.generation_services(), "hf_token", lambda: None)() if callable(getattr(services.engine_deps.generation_services(), "hf_token", None)) else getattr(services.engine_deps.generation_services(), "hf_token", None),
                 video_export=video_export))
         from .h3.page import H3PageServices, H3PageState, install_h3_page
         from .image.page import ImagePageState, install_image_page
@@ -382,7 +385,10 @@ def build_ui(
             build_podcast_tab(app_views.podcast)
             demo.h3_routes = (
                 *demo.h3_routes,
-                partial(install_podcast_page, services=PodcastPageServices.from_bootstrap(services)),
+                partial(
+                    install_podcast_page,
+                    services=PodcastPageServices.from_bootstrap(services, engine_handlers=engine_handlers),
+                ),
             )
         ltx_pages = LtxPageState.from_bootstrap(
             services, engine_views["ltx"], engine_handlers["ltx"], library=remake_library,

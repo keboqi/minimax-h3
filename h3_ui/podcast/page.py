@@ -14,6 +14,7 @@ from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFil
 from fastapi.responses import PlainTextResponse, Response
 
 from h3_app import audio_tools
+from h3_app.audio import background_music as bgm_store
 from h3_app.audio import preset_files
 from h3_app.audio import speakers as shared_speakers
 from h3_app.audio import transcribe as audio_transcribe
@@ -23,7 +24,7 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
-from h3_app.podcast import haru_serving, live as podcast_live, planner, post
+from h3_app.podcast import haru_serving, live as podcast_live, music as podcast_music, planner, post
 from h3_app.podcast import schema as podcast_schema
 from h3_app.podcast import sfx_policy
 from h3_app.podcast import speakers as podcast_speakers
@@ -43,6 +44,7 @@ from ..page_routes import (
 )
 from ..page_runs import Runs, guarded
 from .live_routes import LiveSessionManager, install_live_routes
+from .music_routes import install_music_routes, music_models_catalog
 
 STATIC = Path(__file__).with_name("page")
 STATIC_TYPES = {
@@ -62,9 +64,11 @@ class PodcastPageServices:
     free_gpu: Callable[[], None]
     hf_token: Callable[[], str | None] = lambda: None
     interrupt: Callable[..., str] | None = None
+    music_handlers: Any = None
+    yue2_handlers: Any = None
 
     @classmethod
-    def from_bootstrap(cls, app_services) -> "PodcastPageServices":
+    def from_bootstrap(cls, app_services, engine_handlers: dict[str, Any] | None = None) -> "PodcastPageServices":
         runtime_fn = app_services.engine_deps.runtime_config
         dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
         free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
@@ -83,11 +87,14 @@ class PodcastPageServices:
 
             return resolve_hf_token()
 
+        handlers = engine_handlers or {}
         return cls(
             runtime=runtime_fn,
             free_gpu=free_gpu_fn,
             hf_token=_hf_token,
             interrupt=app_services.interrupt,
+            music_handlers=handlers.get("music"),
+            yue2_handlers=handlers.get("yue2"),
         )
 
 
@@ -274,13 +281,19 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def _mix_export_stamp(pdir: Path) -> str:
         export_dir = pdir / "export"
         parts: list[str] = []
-        for fname in ("track_1_host_a.wav", "track_2_host_b.wav", "track_3_sfx.wav", "podcast_master_stereo.wav"):
+        for fname in (
+            "track_1_host_a.wav",
+            "track_2_host_b.wav",
+            "track_3_sfx.wav",
+            "track_4_music.wav",
+            "podcast_master_stereo.wav",
+        ):
             p = export_dir / fname
             try:
                 st_info = p.stat()
             except OSError:
                 continue
-            parts.append(f"{st_info.st_size}:{st_info.st_mtime_ns}")
+            parts.append(f"{fname}:{st_info.st_size}:{st_info.st_mtime_ns}")
         return "|".join(parts)
 
     def _prewarm_mix_mp3s_async(pdir: Path) -> None:
@@ -291,6 +304,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             (export_dir / "track_1_host_a.wav", post.MP3_MONO_BITRATE),
             (export_dir / "track_2_host_b.wav", post.MP3_MONO_BITRATE),
             (export_dir / "track_3_sfx.wav", post.MP3_STEREO_BITRATE),
+            (export_dir / "track_4_music.wav", post.MP3_STEREO_BITRATE),
             (export_dir / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE),
         ]
         existing = [(p, br) for p, br in targets if p.is_file()]
@@ -298,7 +312,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             return
 
         def _warm() -> None:
-            with ThreadPoolExecutor(max_workers=min(4, len(existing)), thread_name_prefix="podcast-mp3") as pool:
+            with ThreadPoolExecutor(max_workers=min(5, len(existing)), thread_name_prefix="podcast-mp3") as pool:
                 futs = [
                     pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
                     for src, br in existing
@@ -321,6 +335,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "track_1_host_a": (export_dir / "track_1_host_a.wav").is_file(),
             "track_2_host_b": (export_dir / "track_2_host_b.wav").is_file(),
             "track_3_sfx": (export_dir / "track_3_sfx.wav").is_file(),
+            "track_4_music": (export_dir / "track_4_music.wav").is_file(),
             "podcast_master_stereo": (export_dir / "podcast_master_stereo.wav").is_file(),
         }
         active = runs.active(owner, project_id)
@@ -331,6 +346,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "timeline": tl,
             "sfx_resolved": sfx_policy.resolve_sfx_settings(proj),
             "exports": exports,
+            "music_ready": podcast_music.resolve_project_music_file(pdir, proj) is not None,
             "mix_stamp": _mix_export_stamp(pdir),
             "vram": haru_serving.vram_lifecycle_status(proj),
             "script_language": podcast_speakers.resolve_project_language(proj),
@@ -393,6 +409,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 e for e in shared_vd.UNIFIED_VOICE_DESIGN_ENGINES if e != shared_vd.ENGINE_DRAMA3
             ],
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
+            "music_models": music_models_catalog(
+                gpu=not is_cpu_only(),
+                music_handlers=services.music_handlers,
+                yue2_handlers=services.yue2_handlers,
+            ),
+            "music_library": [
+                bgm_store.serialize_background_music(p)
+                for p in bgm_store.list_background_music(rt)
+            ],
             **sfx_policy.public_boot_catalog(),
             "writer": {
                 "gemini_models": list(GEMINI_PROMPT_MODELS),
@@ -448,6 +473,13 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         proj["speakers"][role] = {**proj["speakers"][role], **body["speakers"][role]}
             if isinstance(body.get("sfx_bus"), dict):
                 proj["sfx_bus"] = {**proj.get("sfx_bus", {}), **body["sfx_bus"]}
+            if isinstance(body.get("music_bus"), dict):
+                inc_music = body["music_bus"]
+                cur_music = dict(proj.get("music_bus") or {})
+                for field in ("enabled", "gain_db", "pan", "ducking", "duck_depth_db", "model", "prompt", "duration_s", "name"):
+                    if field in inc_music:
+                        cur_music[field] = inc_music[field]
+                proj["music_bus"] = cur_music
             if isinstance(body.get("scenes"), list):
                 pdir = st.project_dir(id)
                 prev_by_id = {
@@ -1484,6 +1516,10 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 for field in ("pan", "gain_db"):
                     if field in body["sfx_bus"]:
                         proj["sfx_bus"][field] = body["sfx_bus"][field]
+            if isinstance(body.get("music_bus"), dict):
+                for field in ("enabled", "pan", "gain_db", "ducking", "duck_depth_db"):
+                    if field in body["music_bus"]:
+                        proj.setdefault("music_bus", {})[field] = body["music_bus"][field]
 
         proj = st.edit(id, apply_mix_settings)
         pdir = st.project_dir(id)
@@ -1497,10 +1533,11 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     sc["duration_samples"] = durations[sc["scene_id"]]
 
         st.edit(id, sync_durations)
+        bus_count = 4 if result.get("track_4_music") else 3
         return {
             **project_payload(owner, id),
             "mix": result,
-            "status": f"Built 3-bus stems + stereo master at {result['export_sample_rate'] // 1000} kHz ({result['duration_seconds']:.2f}s).",
+            "status": f"Built {bus_count}-bus stems + stereo master at {result['export_sample_rate'] // 1000} kHz ({result['duration_seconds']:.2f}s).",
         }
 
     @app.get(f"{API}/project/audio/{{kind}}", include_in_schema=False)
@@ -1525,8 +1562,20 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 "track_1_host_a": (pdir / "export" / "track_1_host_a.wav", post.MP3_MONO_BITRATE, "track_1_host_a"),
                 "track_2_host_b": (pdir / "export" / "track_2_host_b.wav", post.MP3_MONO_BITRATE, "track_2_host_b"),
                 "track_3_sfx": (pdir / "export" / "track_3_sfx.wav", post.MP3_STEREO_BITRATE, "track_3_sfx"),
+                "track_4_music": (pdir / "export" / "track_4_music.wav", post.MP3_STEREO_BITRATE, "track_4_music"),
                 "master": (pdir / "export" / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE, "podcast_master_stereo"),
             }
+            if kind == "music_source":
+                src_path = podcast_music.resolve_project_music_file(pdir, proj)
+                if src_path is None:
+                    raise HTTPException(status_code=404, detail="Background music track not found")
+                return _serve_audio(
+                    src_path,
+                    fmt=format,
+                    cache_dir=mp3_cache,
+                    bitrate=post.MP3_STEREO_BITRATE,
+                    download_stem="background_music" if download else None,
+                )
             if kind in export_map:
                 src_path, br, dl_stem = export_map[kind]
                 has_version = bool(str(request.query_params.get("v") or "").strip())
@@ -1651,6 +1700,21 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         if services.interrupt and family:
             interrupt_active_run(request, run, family, services.interrupt)
         return Response(status_code=204)
+
+    # --- Track 4 Background Music & Shared Library Routes ---
+    install_music_routes(
+        app,
+        api=API,
+        services=services,
+        store=store,
+        runs=runs,
+        project_payload=project_payload,
+        set_run_progress=_set_run_progress,
+        public_run=_public_run,
+        writer_kwargs=_writer_kwargs,
+        serve_audio=_serve_audio,
+        prewarm_mix_mp3s=_prewarm_mix_mp3s_async,
+    )
 
     # --- Live Conversation Simulator Routes ---
     install_live_routes(

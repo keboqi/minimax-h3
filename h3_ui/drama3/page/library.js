@@ -1,6 +1,6 @@
 // Library view and local controls for Soundstage.
-export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary, renderSlotEditor, field, toast, poller, useSaved = null}) {
-  const libraryState = {tab: "speakers", group: "Global", data: null, picked: null, takes: null, drafts: new Map(), query: "", soundQuery: "", clipVersion: 1};
+export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary, renderSlotEditor, field, toast, poller, useSaved = null, applySavedMusic = null}) {
+  const libraryState = {tab: "speakers", group: "Global", data: null, picked: null, pickedMusic: null, takes: null, drafts: new Map(), musicDrafts: new Map(), query: "", soundQuery: "", musicQuery: "", clipVersion: 1};
 
   function restoreSearchFocus(selStart, selEnd) {
     const input = $("library-body")?.querySelector?.(".library-search");
@@ -25,9 +25,13 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     if (Object.keys(draft).length) libraryState.drafts.set(savedKey, draft);
   }
 
-  async function openLibrary() {
+  async function openLibrary(initialTab = null) {
     libraryState.group = state.project.cast_settings.speaker_group || "Global";
+    if (initialTab && ["speakers", "sounds", "music"].includes(initialTab)) {
+      libraryState.tab = initialTab;
+    }
     libraryState.picked = null;
+    libraryState.pickedMusic = null;
     libraryState.takes = null;
     libraryState.clipVersion += 1;
     $("library-dialog").showModal();
@@ -38,10 +42,13 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     try {
       libraryState.data = await api(`/library/manage?group=${encodeURIComponent(libraryState.group)}`);
     } catch (error) {
-      libraryState.data = {groups: ["Global"], speakers: [], sounds: [], error: error.message};
+      libraryState.data = {groups: ["Global"], speakers: [], sounds: [], music: [], error: error.message};
     }
     if (libraryState.picked && !libraryState.data.speakers.some((speaker) => speaker.key === libraryState.picked)) {
       libraryState.picked = null;
+    }
+    if (libraryState.pickedMusic && !(libraryState.data.music || []).some((m) => m.name === libraryState.pickedMusic)) {
+      libraryState.pickedMusic = null;
     }
     renderLibrary();
   }
@@ -54,13 +61,26 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     } catch { /* BroadcastChannel unavailable */ }
   };
 
+  const notifyMusicLibrary = () => {
+    try {
+      const ch = new BroadcastChannel("h3_music_library");
+      ch.postMessage({type: "changed", source: "soundstage", at: Date.now()});
+      ch.close();
+    } catch { /* BroadcastChannel unavailable */ }
+  };
+
   /** A library change also changed the project when it used that voice: show both. */
   async function libraryCall(path, body) {
     try {
       const data = await api(path, {method: "POST", body: {...body, project: state.project.name}});
       if (path === "/library/speaker/update") acknowledgeDraft(body, data.key ?? body.key);
       if (path === "/library/speaker/delete") libraryState.drafts.delete(body.key);
-      if (path === "/library/speaker/use-take" || path === "/library/speaker/update") libraryState.clipVersion += 1;
+      if (path === "/library/speaker/use-take" || path === "/library/speaker/update" || path === "/library/music/update") libraryState.clipVersion += 1;
+      if (path === "/library/music/update") {
+        libraryState.musicDrafts.delete(body.old_name);
+        if (data.music_name) libraryState.pickedMusic = data.music_name;
+      }
+      if (path === "/library/music/delete") libraryState.musicDrafts.delete(body.name);
       if (data.project) castAnswered(data.project, {editor: true});
       if (data.key !== undefined) libraryState.picked = data.key;
       if (data.message) toast(data.message);
@@ -68,6 +88,7 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
       await refreshLibrary();
       if (state.screen === "cast") renderSlotEditor(true);
       notifySharedLibrary();
+      if (path.startsWith("/library/music/")) notifyMusicLibrary();
       return data;
     } catch (error) {
       toast(error.message);
@@ -77,13 +98,16 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
 
   function renderLibrary() {
     const data = libraryState.data;
-    $("library-tabs").replaceChildren(...[["speakers", "Saved speakers"], ["sounds", "Saved sounds"]].map(([id, label]) =>
+    const tabs = [["speakers", "Saved speakers"], ["sounds", "Saved sounds"], ["music", "Background music"]];
+    $("library-tabs").replaceChildren(...tabs.map(([id, label]) =>
       h("button", {type: "button", "aria-pressed": String(libraryState.tab === id),
                    onclick: () => { libraryState.tab = id; renderLibrary(); }}, label)));
     const body = $("library-body");
     if (!data) { body.replaceChildren(h("p", {class: "muted"}, "Loading…")); return; }
     if (data.error) { body.replaceChildren(h("p", {class: "slot-note error"}, data.error)); return; }
-    body.replaceChildren(...(libraryState.tab === "speakers" ? speakerLibrary(data) : soundLibrary(data)));
+    if (libraryState.tab === "speakers") body.replaceChildren(...speakerLibrary(data));
+    else if (libraryState.tab === "sounds") body.replaceChildren(...soundLibrary(data));
+    else body.replaceChildren(...musicLibrary(data));
   }
 
   function speakerLibrary(data) {
@@ -197,6 +221,90 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
         }}, "Delete"))) : h("p", {class: "muted small"}, `No sounds matching “${libraryState.soundQuery}”.`))];
   }
 
+  function musicLibrary(data) {
+    const items = data.music || [];
+    const q = (libraryState.musicQuery || "").trim().toLowerCase();
+    const filtered = q
+      ? items.filter((m) => `${m.name} ${m.description || ""} ${m.model || ""}`.toLowerCase().includes(q))
+      : items;
+    const picked = filtered.find((m) => m.name === libraryState.pickedMusic)
+      || items.find((m) => m.name === libraryState.pickedMusic);
+    const modelLabel = (id) => {
+      if (id === "upload") return "Uploaded";
+      const found = (state.boot?.music_models || []).find((m) => m.id === id);
+      return found ? found.label : (id || "Music");
+    };
+    const fileInput = h("input", {
+      type: "file",
+      accept: ".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.webm",
+      hidden: true,
+      onchange: async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        const fd = new FormData();
+        fd.append("name", file.name.replace(/\.[^.]+$/, ""));
+        fd.append("description", "");
+        fd.append("file", file);
+        try {
+          const resp = await fetch(`${API}/library/music/upload`, {method: "POST", credentials: "same-origin", body: fd});
+          const reply = await resp.json();
+          if (!resp.ok) throw new Error(reply.error || reply.detail || "Upload failed");
+          libraryState.pickedMusic = reply.saved?.name || null;
+          libraryState.clipVersion += 1;
+          notifyMusicLibrary();
+          toast(reply.message || "Saved to background music library.");
+          await refreshLibrary();
+        } catch (error) {
+          toast(error.message);
+        } finally {
+          event.target.value = "";
+        }
+      },
+    });
+    const list = h("div", {class: "library-list"},
+      h("input", {type: "search", class: "library-search", placeholder: "Filter background music…", "aria-label": "Filter saved background music",
+        value: libraryState.musicQuery || "", oninput: (event) => {
+          const {selectionStart, selectionEnd} = event.target;
+          libraryState.musicQuery = event.target.value;
+          renderLibrary();
+          restoreSearchFocus(selectionStart, selectionEnd);
+        }}),
+      fileInput,
+      h("button", {type: "button", class: "btn btn-small", onclick: () => fileInput.click()}, "Upload track to library"),
+      filtered.length ? h("ul", {}, filtered.map((track) => h("li", {},
+        h("button", {type: "button", class: "library-item", "aria-pressed": String(track.name === libraryState.pickedMusic),
+                     onclick: () => { libraryState.pickedMusic = track.name; renderLibrary(); }},
+          h("strong", {}, track.name),
+          h("span", {}, `${modelLabel(track.model)}${track.duration > 0 ? ` · ${Math.round(track.duration)} s` : ""}`)))))
+        : h("p", {class: "muted small"}, q ? `No background music matching “${libraryState.musicQuery}”.` : "No saved background music yet. Shared with Podcast Studio."));
+    if (!picked) {
+      return [list, h("div", {class: "library-detail"}, h("p", {class: "muted"},
+        "Pick a saved background music track to audition, apply to this project, rename, or delete. Tracks saved here are shared across Soundstage and Podcast Studio."))];
+    }
+    const draft = libraryState.musicDrafts.get(picked.name) || {};
+    const updateMusicDraft = (fields) => libraryState.musicDrafts.set(picked.name, {...libraryState.musicDrafts.get(picked.name), ...fields});
+    const nameInput = h("input", {value: draft.name ?? picked.name, maxlength: 64, oninput: (e) => updateMusicDraft({name: e.target.value})});
+    const descInput = h("textarea", {rows: 3, value: draft.description ?? picked.description, oninput: (e) => updateMusicDraft({description: e.target.value})});
+    return [list, h("div", {class: "library-detail"},
+      h("p", {class: "muted small"}, `${modelLabel(picked.model)}${picked.duration > 0 ? ` · ${Math.round(picked.duration)} s` : ""} · ${picked.source === "uploaded" ? "Uploaded" : "Generated"}`),
+      h("audio", {controls: true, preload: "none", src: `${API}/library/clip?kind=music&key=${encodeURIComponent(picked.name)}&v=${libraryState.clipVersion}`}),
+      field("Name", nameInput),
+      field("Description / mood notes", descInput),
+      h("div", {class: "row-buttons"},
+        applySavedMusic ? h("button", {type: "button", class: "btn btn-primary btn-small", onclick: async () => {
+          await applySavedMusic(picked.name);
+          $("library-dialog").close();
+        }}, "Use for project") : null,
+        h("button", {type: "button", class: applySavedMusic ? "btn btn-small" : "btn btn-primary btn-small", onclick: () => libraryCall("/library/music/update", {
+          old_name: picked.name, name: nameInput.value, description: descInput.value,
+        })}, "Save changes"),
+        h("button", {type: "button", class: "btn btn-small danger", onclick: () => {
+          if (confirm(`Delete the saved background music “${picked.name}” from the shared library? This can't be undone.`)) {
+            libraryCall("/library/music/delete", {name: picked.name});
+          }
+        }}, "Delete")))];
+  }
+
   async function tryVoices(picked, count, description, transcript) {
     updateDraft(picked.key, {description, transcript});
     try {
@@ -219,5 +327,5 @@ export function createLibrary({state, $, h, API, api, castAnswered, loadLibrary,
     if (data.takes_run.active) again();
   }, {retry: false});
 
-  return {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, tryVoices, libraryState, pollTakes};
+  return {openLibrary, refreshLibrary, libraryCall, renderLibrary, speakerLibrary, soundLibrary, musicLibrary, tryVoices, libraryState, pollTakes, notifyMusicLibrary};
 }
