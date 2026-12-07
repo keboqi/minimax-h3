@@ -1401,6 +1401,17 @@
     const stamp = Date.now();
     const playDualBtn = $("btn-play-dual-scene");
     if (playDualBtn) playDualBtn.disabled = !row.rendered_stems;
+    const pinActiveBtn = $("btn-pin-active-take");
+    if (pinActiveBtn) {
+      const isActivePinned = Boolean(sc.take_pinned);
+      pinActiveBtn.disabled = !row.rendered_stems || jobBusy || isBusy("pin_take");
+      pinActiveBtn.setAttribute("aria-pressed", String(isActivePinned));
+      pinActiveBtn.classList.toggle("is-pinned", isActivePinned);
+      pinActiveBtn.textContent = isActivePinned ? "Pinned (Secured)" : "Pin Active Take";
+      pinActiveBtn.title = isActivePinned
+        ? "Secured: this take will remain pinned in history and will not be auto-pruned when you regenerate. Click to unpin."
+        : "Secure this active take so it stays pinned in history and is never auto-pruned when regenerating.";
+    }
     if (row.rendered_stems) {
       $("stem-a-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
       $("stem-b-status").textContent = `${(row.duration_samples || 0).toLocaleString()} smp · Ready`;
@@ -1489,14 +1500,27 @@
       const takes = sc.take_history || [];
       if (takes.length) {
         histBox.hidden = false;
-        if (histCount) histCount.textContent = `${takes.length} saved`;
+        const pinnedCount = takes.filter((t) => Boolean(t.pinned)).length;
+        if (histCount) {
+          histCount.textContent = pinnedCount
+            ? `${takes.length} saved · ${pinnedCount} pinned`
+            : `${takes.length} saved`;
+        }
         histList.replaceChildren(...takes.map((tk) => {
           const dec = tk.decision && tk.decision.status === "done" ? tk.decision : null;
+          const isPinned = Boolean(tk.pinned);
           const scoreEl = dec
             ? h("span", {
               class: `chip mono ${dec.pass ? "chip-ok" : (dec.score < 55 ? "chip-danger" : "chip-warn")}`,
               text: `${dec.score}`,
               title: `QC: ${dec.score}/100${dec.label ? ` (${dec.label})` : ""}`,
+            })
+            : null;
+          const pinBadge = isPinned
+            ? h("span", {
+              class: "chip chip-ok mono",
+              text: "Pinned",
+              title: "Secured: never auto-pruned when regenerating",
             })
             : null;
           const playingThis = state.takePreview.sceneId === sc.scene_id && state.takePreview.takeId === tk.take_id;
@@ -1505,13 +1529,15 @@
           const txB = (tk.render_transcript?.host_b || "").trim();
           const tipBits = [
             tk.take_id,
+            isPinned ? "PINNED (secured from auto-pruning)" : "",
             `cfg ${Number(tk.guidance_scale || 1.7).toFixed(2)}`,
             tk.director_tweak ? `tweak: ${tk.director_tweak}` : "",
             txA ? `A: ${txA.slice(0, 90)}` : "",
             txB ? `B: ${txB.slice(0, 90)}` : "",
           ].filter(Boolean).join(" · ");
-          return h("div", { class: "row-between wrap-gap decision-bar", title: tipBits },
+          return h("div", { class: `row-between wrap-gap decision-bar ${isPinned ? "is-take-pinned" : ""}`, title: tipBits },
             h("span", { class: "row-gap-sm small mono" },
+              pinBadge,
               scoreEl,
               h("span", { text: tkTitle }),
             ),
@@ -1521,6 +1547,26 @@
                 class: `btn btn-xs ${playingThis ? "btn-primary" : ""}`,
                 text: playingThis ? "Stop" : "Play",
                 onclick: () => toggleTakePreview(sc.scene_id, tk.take_id),
+              }),
+              h("button", {
+                type: "button",
+                class: `btn btn-xs ${isPinned ? "btn-pin-active" : ""}`,
+                text: isPinned ? "Unpin" : "Pin",
+                "aria-pressed": String(isPinned),
+                title: isPinned ? "Unpin take so it can be pruned normally" : "Secure take so it is never auto-pruned",
+                disabled: jobBusy || isBusy("pin_take"),
+                onclick: guard(async () => {
+                  await withBusyOp("pin_take", null, "", async () => {
+                    await flushDirty();
+                    const res = await api.post(projectUrl("/project/scene/pin_take"), {
+                      scene_id: sc.scene_id,
+                      take_id: tk.take_id,
+                      pinned: !isPinned,
+                    });
+                    setProjectPayload(res);
+                    toast(res.status || (isPinned ? `Unpinned take ${tk.take_id}.` : `Secured take ${tk.take_id}.`));
+                  });
+                }),
               }),
               h("button", {
                 type: "button",
@@ -2690,6 +2736,21 @@
     a.play();
     b.play();
   });
+
+  $("btn-pin-active-take")?.addEventListener("click", guard(async () => {
+    const sc = activeScene();
+    if (!state.project || !sc) return;
+    const nextPinned = !Boolean(sc.take_pinned);
+    await withBusyOp("pin_take", "btn-pin-active-take", nextPinned ? "Pinning…" : "Unpinning…", async () => {
+      await flushDirty();
+      const res = await api.post(projectUrl("/project/scene/pin_take"), {
+        scene_id: sc.scene_id,
+        pinned: nextPinned,
+      });
+      setProjectPayload(res);
+      toast(res.status || (nextPinned ? "Secured active take." : "Unpinned active take."));
+    });
+  }));
 
   // Step 4 Align & SFX controls
   const activateSfxTab = bindTabs([

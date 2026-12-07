@@ -4449,8 +4449,117 @@ class PodcastRoadmapTests(unittest.TestCase):
         app_js = self.client.get("/podcast/app.js").text
         self.assertIn('id="retry-takes"', html_text)
         self.assertIn('id="retry-takes-hint"', html_text)
+        self.assertIn('id="btn-pin-active-take"', html_text)
         self.assertIn("toggleTakePreview", app_js)
         self.assertIn("syncRetryTakesControls", app_js)
+        self.assertIn("/project/scene/pin_take", app_js)
+
+    def test_pin_take_secures_active_and_archived_takes_from_pruning(self) -> None:
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        ref_a = self._write_tone("pin_a.wav", 4.0, 210.0)
+        ref_b = self._write_tone("pin_b.wav", 4.0, 340.0)
+        pa, _ = speakers.save_uploaded_preset("Alex Pin", ref_a, self.runtime, transcript="Hello Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya Pin", ref_b, self.runtime, transcript="Hello Maya.")
+        proj = store.load(pid)
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        store.save(proj)
+
+        # Pinning active take before rendering returns 400.
+        pre_pin = self.client.post(
+            f"/podcast/api/project/scene/pin_take?id={pid}",
+            json={"scene_id": "sc_01", "pinned": True},
+        )
+        self.assertEqual(pre_pin.status_code, 400)
+
+        t_axis = np.linspace(0.0, 1.0, 24000, endpoint=False, dtype=np.float32)
+        wave = (0.2 * np.sin(2.0 * np.pi * 240.0 * t_axis)).astype(np.float32)
+        seq = {"n": 0}
+
+        def fake_stream(_cfg, *, transcript_out=None, **_kw):
+            seq["n"] += 1
+            if transcript_out is not None:
+                transcript_out["host_a"] = f"Take #{seq['n']}"
+                transcript_out["host_b"] = "OK"
+            return wave, wave
+
+        # 1) Render Take #1 and pin it while active.
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_stream):
+            proj = store.load(pid)
+            haru_serving.render_dual_stem_scene(
+                proj, pdir, 0, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False,
+            )
+            store.save(proj)
+
+        pin_active = self.client.post(
+            f"/podcast/api/project/scene/pin_take?id={pid}",
+            json={"scene_id": "sc_01", "pinned": True},
+        )
+        self.assertEqual(pin_active.status_code, 200, pin_active.text)
+        self.assertTrue(pin_active.json()["project"]["scenes"][0]["take_pinned"])
+
+        # Stale browser PATCH cannot clear take_pinned.
+        stale = store.load(pid)
+        stale["scenes"][0]["take_pinned"] = False
+        patched = self.client.patch(f"/podcast/api/project?id={pid}", json={"scenes": stale["scenes"]})
+        self.assertEqual(patched.status_code, 200)
+        self.assertTrue(patched.json()["project"]["scenes"][0]["take_pinned"])
+
+        # 2) Regenerate 12 more times (> MAX_ARCHIVED_TAKES=8): Take #1 was archived with pinned=True and survives ALL pruning!
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_stream):
+            for _ in range(12):
+                proj = store.load(pid)
+                haru_serving.render_dual_stem_scene(
+                    proj, pdir, 0, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False,
+                )
+                store.save(proj)
+
+        reloaded = store.load(pid)
+        sc0 = reloaded["scenes"][0]
+        self.assertFalse(sc0["take_pinned"])
+        self.assertEqual(sc0["render_transcript"]["host_a"], "Take #13")
+        hist = sc0["take_history"]
+        pinned_entries = [tk for tk in hist if tk.get("pinned")]
+        unpinned_entries = [tk for tk in hist if not tk.get("pinned")]
+        self.assertEqual(len(pinned_entries), 1)
+        self.assertEqual(pinned_entries[0]["render_transcript"]["host_a"], "Take #1")
+        self.assertEqual(len(unpinned_entries), schema.MAX_ARCHIVED_TAKES)
+
+        # Pinned Take #1 audio is still on disk and streamable.
+        pinned_id = pinned_entries[0]["take_id"]
+        aud = self.client.get(f"/podcast/api/project/audio/scene_a?id={pid}&scene_id=sc_01&take_id={pinned_id}&format=wav")
+        self.assertEqual(aud.status_code, 200)
+
+        # 3) Pin an archived take too, then restore pinned Take #1 -> take_pinned travels with it to active!
+        second_id = unpinned_entries[0]["take_id"]
+        pin_arch = self.client.post(
+            f"/podcast/api/project/scene/pin_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": second_id, "pinned": True},
+        )
+        self.assertEqual(pin_arch.status_code, 200, pin_arch.text)
+
+        restored = self.client.post(
+            f"/podcast/api/project/scene/restore_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": pinned_id},
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        sc0_restored = restored.json()["project"]["scenes"][0]
+        self.assertEqual(sc0_restored["render_transcript"]["host_a"], "Take #1")
+        self.assertTrue(sc0_restored["take_pinned"])
+
+        # 4) Unpinning archived take succeeds and clears its pinned flag.
+        unpin_arch = self.client.post(
+            f"/podcast/api/project/scene/pin_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": second_id, "pinned": False},
+        )
+        self.assertEqual(unpin_arch.status_code, 200, unpin_arch.text)
+        hist_after = unpin_arch.json()["project"]["scenes"][0]["take_history"]
+        second_after = next(tk for tk in hist_after if tk["take_id"] == second_id)
+        self.assertFalse(bool(second_after.get("pinned", False)))
 
 
 if __name__ == "__main__":

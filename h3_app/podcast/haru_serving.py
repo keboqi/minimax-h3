@@ -2949,6 +2949,7 @@ def render_dual_stem_scene(
     scene["guidance_scale"] = round(best_guidance, 2)
     scene["director_tweak"] = eff_tweak
     scene["render_transcript"] = captured_tx
+    scene["take_pinned"] = False
     # Invalidate stale alignment from any prior take of this chapter.
     scene["words"] = []
     scene["aligned_stems_sig"] = ""
@@ -2974,6 +2975,7 @@ def render_dual_stem_scene(
         "render_transcript": captured_tx,
         "decision": decision_verdict,
         "needs_retake": needs_retake,
+        "take_pinned": False,
         "take_history": list(scene.get("take_history") or []),
         "attempts": attempts_used,
         "num_takes": generated_takes,

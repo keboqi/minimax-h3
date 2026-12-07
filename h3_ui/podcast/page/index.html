@@ -672,10 +672,15 @@
                   </div>
 
                   <div class="stage-transport">
-                    <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
-                      <span>Play Both Stems Together</span>
-                    </button>
+                    <div class="row-gap wrap-gap">
+                      <button type="button" class="btn btn-small btn-stage-primary" id="btn-play-dual-scene">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                        <span>Play Both Stems Together</span>
+                      </button>
+                      <button type="button" class="btn btn-small btn-stage-ghost" id="btn-pin-active-take" aria-pressed="false" title="Secure this active take so it stays pinned in history and is never auto-pruned when regenerating">
+                        <span>Pin Active Take</span>
+                      </button>
+                    </div>
                     <span class="small stage-muted">Sample-locked isolated stems — zero acoustic cross-talk between hosts.</span>
                   </div>
                 </div>

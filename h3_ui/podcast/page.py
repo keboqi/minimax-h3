@@ -479,6 +479,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         # to on-disk WAVs; never let a stale client PATCH resurrect deleted takes or
                         # clobber newly rendered/restored take state.
                         inc["take_history"] = list(prev.get("take_history") or [])
+                        inc["take_pinned"] = bool(prev.get("take_pinned", False))
                         inc["render_transcript"] = dict(prev.get("render_transcript") or {"host_a": "", "host_b": ""})
                         inc["duration_samples"] = int(prev.get("duration_samples") or 0)
                         if "decision" in prev:
@@ -961,6 +962,8 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                             target["decision"] = res["decision"]
                         if isinstance(res.get("take_history"), list):
                             target["take_history"] = res["take_history"]
+                        if "take_pinned" in res:
+                            target["take_pinned"] = bool(res["take_pinned"])
                         if isinstance(res.get("render_transcript"), dict):
                             target["render_transcript"] = res["render_transcript"]
                         if language_override is not None:
@@ -1114,6 +1117,53 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             **project_payload(owner, id),
             "restored_take_id": take_id,
             "status": f"Restored archived take {take_id} for {scene_id} (previous active take saved to history).",
+        }
+
+    @app.post(f"{API}/project/scene/pin_take", include_in_schema=False)
+    @guarded
+    def pin_take_route(id: str, request: Request, body: dict = Body(...)):
+        """Pin or unpin the active take or an archived take so it is never auto-pruned on regeneration."""
+        owner = owner_of(request)
+        st = store()
+        pdir = st.project_dir(id)
+        scene_id = str(body.get("scene_id") or "").strip()
+        take_id = str(body.get("take_id") or "").strip() or None
+        if not scene_id:
+            raise H3Error("Provide scene_id to pin or unpin a take.")
+        if "pinned" not in body:
+            raise H3Error("Provide boolean 'pinned' field.")
+        pinned = bool(body.get("pinned"))
+
+        def _pin(proj: dict[str, Any]) -> None:
+            indices = _resolve_scene_indices(proj, scene_id, require_match=True)
+            idx = indices[0]
+            if not take_id:
+                sc = proj["scenes"][idx]
+                a_ok = podcast_schema.resolve_project_file(pdir, sc["stems"]["host_a_wav"]).is_file()
+                b_ok = podcast_schema.resolve_project_file(pdir, sc["stems"]["host_b_wav"]).is_file()
+                if not (a_ok and b_ok):
+                    raise H3Error(f"Render stems for {scene_id} before pinning the active take.")
+            podcast_schema.set_scene_take_pinned(proj, idx, take_id=take_id, pinned=pinned)
+
+        st.edit(id, _pin)
+        if take_id:
+            status = (
+                f"Secured take {take_id} for {scene_id} (pinned; will not be auto-pruned)."
+                if pinned
+                else f"Unpinned take {take_id} for {scene_id}."
+            )
+        else:
+            status = (
+                f"Secured active take for {scene_id} (will stay pinned in history on regeneration)."
+                if pinned
+                else f"Unpinned active take for {scene_id}."
+            )
+        return {
+            **project_payload(owner, id),
+            "scene_id": scene_id,
+            "take_id": take_id,
+            "pinned": pinned,
+            "status": status,
         }
 
     # --- Step 4: Isolated Stem Alignment & Track 3 SFX ---

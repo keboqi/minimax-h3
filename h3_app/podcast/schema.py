@@ -847,12 +847,18 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
 
     take_history: list[dict[str, Any]] = []
     seen_takes: set[str] = set()
-    for tk in (raw.get("take_history") or [])[:MAX_ARCHIVED_TAKES]:
+    unpinned_kept = 0
+    for tk in raw.get("take_history") or []:
         if not isinstance(tk, dict):
             continue
         tid = str(tk.get("take_id") or "").strip()
         if not tid or not _TAKE_ID_RE.match(tid) or tid in seen_takes:
             continue
+        is_pinned = bool(tk.get("pinned", False))
+        if not is_pinned:
+            if unpinned_kept >= MAX_ARCHIVED_TAKES:
+                continue
+            unpinned_kept += 1
         seen_takes.add(tid)
         tk_samples = max(0, int(tk.get("duration_samples") or 0))
         tk_tx = tk.get("render_transcript") if isinstance(tk.get("render_transcript"), dict) else {}
@@ -873,6 +879,8 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         tk_label = " ".join(str(tk.get("label") or "").split())[:40]
         if tk_label:
             tk_entry["label"] = tk_label
+        if is_pinned:
+            tk_entry["pinned"] = True
         if isinstance(tk.get("decision"), dict) and tk["decision"].get("status"):
             tk_entry["decision"] = dict(tk["decision"])
         take_history.append(tk_entry)
@@ -888,6 +896,7 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
         "guidance_scale": round(guidance, 2),
         "director_tweak": str(raw.get("director_tweak") or "").strip()[:500],
         "needs_retake": bool(raw.get("needs_retake", False)),
+        "take_pinned": bool(raw.get("take_pinned", False)),
         "display_script": display_script,
         "haru_cues": {
             "situation_a": situation_a,
@@ -1170,9 +1179,20 @@ def _trim_scene_take_history(
     *,
     max_takes: int = MAX_ARCHIVED_TAKES,
 ) -> None:
+    """Keep all pinned takes plus up to `max_takes` newest unpinned takes, deleting pruned take directories."""
     sid = str(scene.get("scene_id") or "").strip()
-    kept = history[: max(1, int(max_takes))]
-    dropped = history[len(kept) :]
+    unpinned_limit = max(1, int(max_takes))
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    unpinned_count = 0
+    for item in history:
+        if bool(item.get("pinned", False)):
+            kept.append(item)
+        elif unpinned_count < unpinned_limit:
+            kept.append(item)
+            unpinned_count += 1
+        else:
+            dropped.append(item)
     for old in dropped:
         old_id = str(old.get("take_id") or "").strip()
         if old_id and _TAKE_ID_RE.match(old_id):
@@ -1219,6 +1239,8 @@ def archive_current_scene_take(
         "host_a_wav": rel_a,
         "host_b_wav": rel_b,
     }
+    if bool(scene.get("take_pinned", False)):
+        entry["pinned"] = True
     if isinstance(scene.get("decision"), dict) and scene["decision"].get("status"):
         entry["decision"] = deepcopy(scene["decision"])
 
@@ -1325,6 +1347,7 @@ def restore_scene_take(
     scene["guidance_scale"] = float(target.get("guidance_scale") or scene.get("guidance_scale") or DEFAULT_GUIDANCE_SCALE)
     scene["director_tweak"] = str(target.get("director_tweak") or "")
     scene["render_transcript"] = deepcopy(target.get("render_transcript") or {"host_a": "", "host_b": ""})
+    scene["take_pinned"] = bool(target.get("pinned", False))
     if isinstance(target.get("decision"), dict) and target["decision"].get("status"):
         scene["decision"] = deepcopy(target["decision"])
         scene["needs_retake"] = not bool(scene["decision"].get("pass", True))
@@ -1334,6 +1357,33 @@ def restore_scene_take(
     scene["words"] = []
     scene["aligned_stems_sig"] = ""
     return target
+
+
+def set_scene_take_pinned(
+    project: dict[str, Any],
+    scene_index: int,
+    *,
+    take_id: str | None = None,
+    pinned: bool = True,
+) -> dict[str, Any]:
+    """Pin or unpin the active take or an archived take so it is never auto-pruned on regeneration."""
+    scene = resolve_scene_index(project, scene_index)
+    sid = scene["scene_id"]
+    flag = bool(pinned)
+    tid = str(take_id or "").strip()
+    if not tid:
+        scene["take_pinned"] = flag
+        return {"scene_id": sid, "take_id": None, "pinned": flag}
+    history = list(scene.get("take_history") or [])
+    target = next((tk for tk in history if tk.get("take_id") == tid), None)
+    if target is None:
+        raise H3Error(f'Archived take "{tid}" was not found for {sid}.')
+    if flag:
+        target["pinned"] = True
+    else:
+        target.pop("pinned", None)
+    scene["take_history"] = history
+    return {"scene_id": sid, "take_id": tid, "pinned": flag}
 
 
 class PodcastStore:

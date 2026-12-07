@@ -836,6 +836,22 @@ textarea { resize: vertical; line-height: 1.5; }
   border: 1px solid var(--line);
   background: var(--surface-alt, rgba(255, 255, 255, 0.03));
 }
+.decision-bar.is-take-pinned {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+}
+.btn-pin-active {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok);
+  font-weight: 700;
+}
+#btn-pin-active-take.is-pinned {
+  border-color: rgba(92, 214, 184, 0.7);
+  background: rgba(92, 214, 184, 0.2);
+  color: #5cd6b8;
+  font-weight: 700;
+}
 .decision-card {
   display: flex;
   flex-direction: column;
