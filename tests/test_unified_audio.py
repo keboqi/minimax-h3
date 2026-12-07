@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -22,8 +23,11 @@ from h3_app.audio.serving import (
     BACKEND_SGLANG_OMNI,
     BACKEND_VLLM_OMNI,
     BreezeServingSettings,
+    ComfyBreezeServer,
     OmniBreezeServer,
+    default_breeze_settings,
     load_breeze_settings,
+    resolve_breeze_server,
     save_breeze_settings,
 )
 from h3_app.config import RuntimeConfig
@@ -117,6 +121,7 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             text="(sighs) Hello there.",
             instruction="Warm female alto narrator.",
         )
+        self.assertEqual(design_graph["1"]["inputs"]["model"], "bf16 (best quality)")
         self.assertEqual(design_graph["3"]["class_type"], "BreezeTTS2VoiceDesign")
         self.assertEqual(design_graph[save_id]["class_type"], "SaveAudio")
 
@@ -134,6 +139,27 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
             reference_transcript="Exact reference words.",
         )
         self.assertEqual(dir_graph["3"]["class_type"], "BreezeTTS2VoiceDirection")
+
+    def test_defaults_to_comfyui_and_bf16(self):
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("H3_BREEZE_")}
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, clean_env, clear=True):
+            root = Path(tmp)
+            store = WorkspaceStore(root / "ws")
+            defaults = default_breeze_settings()
+            self.assertEqual(defaults.backend, BACKEND_COMFYUI)
+            self.assertEqual(defaults.comfy_model, "breeze_tts2_bf16")
+            self.assertEqual(BreezeServingSettings().backend, BACKEND_COMFYUI)
+            self.assertEqual(BreezeServingSettings().comfy_model, "breeze_tts2_bf16")
+            loaded = load_breeze_settings(store=store)
+            self.assertEqual(loaded.backend, BACKEND_COMFYUI)
+            self.assertEqual(loaded.comfy_model, "breeze_tts2_bf16")
+            runtime = RuntimeConfig.from_environment(Path(__file__).resolve().parents[1], {
+                "COMFY_DIR": str(root / "comfy"),
+                "GRADIO_OUTPUT_DIR": str(root / "gradio_out"),
+            })
+            server = resolve_breeze_server(runtime, loaded)
+            self.assertIsInstance(server, ComfyBreezeServer)
+            self.assertEqual(server.model_key, "breeze_tts2_bf16")
 
     def test_omni_payload_and_settings_roundtrip(self):
         with TemporaryDirectory() as tmp:
@@ -182,7 +208,7 @@ class BreezeWorkflowAndServingTests(unittest.TestCase):
     def test_unsuccessful_omni_wake_leaves_server_asleep(self):
         from types import SimpleNamespace
 
-        server = OmniBreezeServer(None, BreezeServingSettings())
+        server = OmniBreezeServer(None, BreezeServingSettings(backend=BACKEND_VLLM_OMNI))
         server.sleeping = True
         with patch("requests.post", side_effect=[SimpleNamespace(status_code=404),
                                                  SimpleNamespace(status_code=503)]):

@@ -413,9 +413,9 @@
       seg(
         $("breeze-backend-seg"),
         [
+          ["ComfyUI", "comfyui"],
           ["vLLM-Omni", "vllm_omni"],
           ["SGLang-Omni", "sglang_omni"],
-          ["ComfyUI", "comfyui"],
         ],
         b.backend,
         guard(async (backend) => {

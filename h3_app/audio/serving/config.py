@@ -10,14 +10,14 @@ from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
 from h3_models import BREEZE_TTS2_COMFY_MODELS, DEFAULT_BREEZE_TTS2_COMFY_MODEL
 
+BACKEND_COMFYUI = "comfyui"
 BACKEND_VLLM_OMNI = "vllm_omni"
 BACKEND_SGLANG_OMNI = "sglang_omni"
-BACKEND_COMFYUI = "comfyui"
-BACKENDS = (BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI, BACKEND_COMFYUI)
+BACKENDS = (BACKEND_COMFYUI, BACKEND_VLLM_OMNI, BACKEND_SGLANG_OMNI)
 BACKEND_CHOICES = (
+    ("ComfyUI (sequential, BF16/INT8)", BACKEND_COMFYUI),
     ("vLLM-Omni (parallel, streaming)", BACKEND_VLLM_OMNI),
     ("SGLang-Omni (compatible Omni endpoint)", BACKEND_SGLANG_OMNI),
-    ("ComfyUI (sequential, INT8/BF16)", BACKEND_COMFYUI),
 )
 SETTINGS_KEY = "breeze_tts2.serving"
 DEFAULT_OMNI_PORT = 8099
@@ -25,7 +25,7 @@ DEFAULT_OMNI_PORT = 8099
 
 @dataclass(frozen=True)
 class BreezeServingSettings:
-    backend: str = BACKEND_VLLM_OMNI
+    backend: str = BACKEND_COMFYUI
     comfy_model: str = DEFAULT_BREEZE_TTS2_COMFY_MODEL
     omni_url: str = ""
     omni_port: int = DEFAULT_OMNI_PORT
@@ -54,7 +54,7 @@ class BreezeServingSettings:
 
 def _normalize_backend(raw: str | None) -> str:
     value = str(raw or "").strip().lower()
-    return value if value in BACKENDS else BACKEND_VLLM_OMNI
+    return value if value in BACKENDS else BACKEND_COMFYUI
 
 
 def _normalize_comfy_model(raw: str | None) -> str:
@@ -75,7 +75,7 @@ def default_breeze_settings() -> BreezeServingSettings:
     except ValueError:
         port = DEFAULT_OMNI_PORT
     return BreezeServingSettings(
-        backend=_normalize_backend(env.get("H3_BREEZE_BACKEND") or BACKEND_VLLM_OMNI),
+        backend=_normalize_backend(env.get("H3_BREEZE_BACKEND") or BACKEND_COMFYUI),
         comfy_model=_normalize_comfy_model(env.get("H3_BREEZE_COMFY_MODEL") or DEFAULT_BREEZE_TTS2_COMFY_MODEL),
         omni_url=str(env.get("H3_BREEZE_OMNI_URL") or "").strip(),
         omni_port=port,

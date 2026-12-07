@@ -1519,16 +1519,16 @@ DRAMA3_COMFY_MODEL_KEYS = (
 )
 BREEZE_TTS2_COMFY_CODEC_KEY = "breeze_tts2_codec"
 BREEZE_TTS2_COMFY_MODELS = {
-    "breeze_tts2_int8_hybrid": "INT8 Hybrid + BF16 decoder (~5.5 GB, recommended)",
     "breeze_tts2_bf16": "BF16 combined (~7.5 GB, best quality)",
+    "breeze_tts2_int8_hybrid": "INT8 Hybrid + BF16 decoder (~5.5 GB)",
     "breeze_tts2_int8_convrot": "INT8 ConvRot all linears (~5.2 GB, smallest)",
 }
 BREEZE_TTS2_COMFY_LOADER_LABELS = {
-    "breeze_tts2_int8_hybrid": "int8 hybrid (recommended)",
     "breeze_tts2_bf16": "bf16 (best quality)",
+    "breeze_tts2_int8_hybrid": "int8 hybrid (recommended)",
     "breeze_tts2_int8_convrot": "int8 (smallest, slower)",
 }
-DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_bf16" if is_b300() else "breeze_tts2_int8_hybrid"
+DEFAULT_BREEZE_TTS2_COMFY_MODEL = "breeze_tts2_bf16"
 BREEZE_TTS2_COMFY_MODEL_KEYS = (
     BREEZE_TTS2_COMFY_CODEC_KEY,
     *BREEZE_TTS2_COMFY_MODELS,

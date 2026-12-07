@@ -120,6 +120,7 @@ from pathlib import Path
 from h3_app.catalog import DEFAULT_MOSS_IMAGE_PRESET, DEFAULT_RECAVSR_OPTION, QWEN_IMAGE21_DEFAULTS, UI_DEFAULTS
 from h3_app.settings import DEFAULT_PRESET, preset_settings
 from h3_app.generation.requests import Flux3Request
+from h3_app.audio.serving import default_breeze_settings
 from h3_app.drama3.serving.server import ServerSettings
 from h3_prepare import h3_model_keys
 from h3_models import (
@@ -143,6 +144,7 @@ print(json.dumps(dict(
     music3=DEFAULT_MUSIC3_MODEL, yue2=DEFAULT_YUE2_MODEL,
     moss_preset=DEFAULT_MOSS_IMAGE_PRESET, moss_model=DEFAULT_MOSS_IMAGE_MODEL,
     moss_text=DEFAULT_MOSS_IMAGE_TEXT_ENCODER, breeze=DEFAULT_BREEZE_TTS2_COMFY_MODEL,
+    breeze_backend=default_breeze_settings().backend, breeze_model=default_breeze_settings().comfy_model,
     qwen_preset=QWEN_IMAGE21_DEFAULTS['preset'], qwen_model=QWEN_IMAGE21_DEFAULTS['model'],
     preload=PRELOAD_MODEL_KEYS, prepare=h3_model_keys(), attention=attention_choices(),
 )))
@@ -151,6 +153,8 @@ print(json.dumps(dict(
             env = dict(os.environ, H3_GPU_PROFILE=profile)
             env.pop("H3_DRAMA3_SGLANG_CHECKPOINT", None)
             env.pop("H3_DRAMA3_SGLANG_PREFILL_GRAPH", None)
+            env.pop("H3_BREEZE_BACKEND", None)
+            env.pop("H3_BREEZE_COMFY_MODEL", None)
             result = subprocess.run([sys.executable, "-c", code], env=env, check=True,
                                     capture_output=True, text=True)
             data = json.loads(result.stdout)
@@ -177,7 +181,9 @@ print(json.dumps(dict(
             self.assertEqual(data['moss_preset'], "Balanced" if b300 else "Fast")
             self.assertEqual(data['moss_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
             self.assertEqual(data['moss_text'], "BF16" if b300 else "INT8 ConvRot (recommended)")
-            self.assertEqual(data['breeze'], "breeze_tts2_bf16" if b300 else "breeze_tts2_int8_hybrid")
+            self.assertEqual(data['breeze'], "breeze_tts2_bf16")
+            self.assertEqual(data['breeze_backend'], "comfyui")
+            self.assertEqual(data['breeze_model'], "breeze_tts2_bf16")
             self.assertEqual(data['qwen_preset'], "Normal" if b300 else "Fast")
             self.assertEqual(data['qwen_model'], "BF16" if b300 else "INT8 ConvRot (lower VRAM)")
             expected_te_key = "text_encoder_bf16" if b300 else "text_encoder_int8"
