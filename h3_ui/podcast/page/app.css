@@ -602,6 +602,11 @@ textarea { resize: vertical; line-height: 1.5; }
 .host-dot.is-music { background: var(--music); }
 .music-text { color: var(--music); }
 
+.music-studio-card .music-mix-controls {
+  padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line-soft);
+  background: var(--raised);
+}
+.music-studio-card .music-mix-controls input[type="range"] { width: 100%; accent-color: var(--music); }
 .music-studio-card .music-current-bar {
   padding: 10px 12px; border-radius: 10px; border: 1px solid var(--music-line);
   background: var(--music-soft); display: flex; flex-direction: column; gap: 8px;

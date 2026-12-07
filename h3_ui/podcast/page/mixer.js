@@ -457,23 +457,13 @@ window.H3PodcastMixer = (() => {
       }
       const txBox = $("live-transcript-box");
       if (txBox && !txBox.hidden) {
-        let firstNewlyActive = null;
         for (const node of txBox.children) {
           if (!node.dataset?.startMs) continue;
           const s0 = Number(node.dataset.startMs);
           const s1 = Number(node.dataset.endMs);
           const active = ms >= s0 && ms <= s1;
-          const wasActive = node.classList.contains("is-active-word");
-          if (wasActive !== active) {
+          if (node.classList.contains("is-active-word") !== active) {
             node.classList.toggle("is-active-word", active);
-            if (active && !firstNewlyActive) firstNewlyActive = node;
-          }
-        }
-        if (firstNewlyActive && mixer.playing) {
-          const boxRect = txBox.getBoundingClientRect();
-          const nodeRect = firstNewlyActive.getBoundingClientRect();
-          if (nodeRect.top < boxRect.top + 8 || nodeRect.bottom > boxRect.bottom - 8) {
-            firstNewlyActive.scrollIntoView({ block: "nearest", behavior: "smooth" });
           }
         }
       }

@@ -77,6 +77,12 @@
     return n < 0 ? `L${Math.abs(n)}%` : `R${n}%`;
   };
 
+  const fmtMusicGain = (db) => {
+    const val = Math.max(-24, Math.min(6, Number(db || 0)));
+    const pct = Math.round((10 ** (val / 20)) * 100);
+    return `${val >= 0 ? "+" : ""}${val.toFixed(1)} dB (${pct}%)`;
+  };
+
   const nextUniqueId = (prefix, existingIds) => {
     const taken = new Set(existingIds || []);
     let idx = taken.size + 1;
@@ -2280,6 +2286,21 @@
     const duckEl = $("music-bus-ducking");
     if (duckEl) duckEl.checked = bus.ducking !== false;
 
+    const gainDb = Number.isFinite(Number(bus.gain_db)) ? Number(bus.gain_db) : linearToDb(mixer.vol.music);
+    const gainEl = $("music-bus-gain");
+    if (gainEl && document.activeElement !== gainEl) gainEl.value = String(gainDb);
+    const gainValEl = $("music-bus-gain-val");
+    if (gainValEl) gainValEl.textContent = fmtMusicGain(gainDb);
+
+    const duckDepth = Number.isFinite(Number(bus.duck_depth_db)) ? Number(bus.duck_depth_db) : 7.5;
+    const duckDepthEl = $("music-bus-duck-depth");
+    if (duckDepthEl) {
+      duckDepthEl.disabled = bus.ducking === false;
+      if (document.activeElement !== duckDepthEl) duckDepthEl.value = String(duckDepth);
+    }
+    const duckDepthValEl = $("music-bus-duck-depth-val");
+    if (duckDepthValEl) duckDepthValEl.textContent = bus.ducking === false ? "Off" : `−${duckDepth.toFixed(1)} dB`;
+
     const chip = $("music-status-chip");
     if (chip) {
       if (hasTrack && bus.enabled) {
@@ -3360,13 +3381,44 @@
     else { mixer.offsetSec = targetSec; mixer.updateKaraokeAt(targetSec); }
   });
 
+  const syncMusicGainFromDb = (dbVal) => {
+    const clamped = Math.max(-24, Math.min(6, Number(dbVal || 0)));
+    const lin = Math.max(0, Math.min(2, Number((10 ** (clamped / 20)).toFixed(3))));
+    mixer.vol.music = lin;
+    const busVol = $("bus-vol-music");
+    if (busVol) busVol.value = String(lin);
+    const busDb = $("bus-db-music");
+    if (busDb) busDb.textContent = `${clamped >= 0 ? "+" : ""}${clamped.toFixed(1)} dB`;
+    const cardGain = $("music-bus-gain");
+    if (cardGain) cardGain.value = String(clamped);
+    const cardGainVal = $("music-bus-gain-val");
+    if (cardGainVal) cardGainVal.textContent = fmtMusicGain(clamped);
+    if (state.project?.music_bus) state.project.music_bus.gain_db = Number(clamped.toFixed(1));
+    mixer.applyBusRouting();
+  };
+
   for (const k of ["a", "b", "sfx", "music"]) {
     $(`bus-vol-${k}`).addEventListener("input", (e) => {
       mixer.vol[k] = Number(e.target.value);
       const dbVal = linearToDb(mixer.vol[k]);
       $(`bus-db-${k}`).textContent = `${dbVal >= 0 ? "+" : ""}${dbVal.toFixed(1)} dB`;
+      if (k === "music") {
+        const cardGain = $("music-bus-gain");
+        if (cardGain) cardGain.value = String(dbVal);
+        const cardGainVal = $("music-bus-gain-val");
+        if (cardGainVal) cardGainVal.textContent = fmtMusicGain(dbVal);
+        if (state.project?.music_bus) state.project.music_bus.gain_db = dbVal;
+      }
       mixer.applyBusRouting();
     });
+    if (k === "music") {
+      $(`bus-vol-${k}`).addEventListener("change", guard(async () => {
+        if (!state.project) return;
+        const dbVal = linearToDb(mixer.vol.music);
+        state.project.music_bus = { ...(state.project.music_bus || {}), gain_db: dbVal };
+        await persistProject({ music_bus: state.project.music_bus });
+      }));
+    }
     $(`bus-pan-${k}`).addEventListener("input", (e) => {
       mixer.pan[k] = Number(e.target.value);
       $(`bus-pan-label-${k}`).textContent = fmtPan(mixer.pan[k]);
@@ -3385,6 +3437,32 @@
     if (state.project?.music_bus) state.project.music_bus.model = $("music-gen-model").value;
     syncMusicModelControls();
   });
+
+  $("music-bus-gain")?.addEventListener("input", (e) => {
+    syncMusicGainFromDb(Number(e.target.value));
+  });
+
+  $("music-bus-gain")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    const dbVal = Number(Number(e.target.value).toFixed(1));
+    syncMusicGainFromDb(dbVal);
+    state.project.music_bus = { ...(state.project.music_bus || {}), gain_db: dbVal };
+    await persistProject({ music_bus: state.project.music_bus });
+  }));
+
+  $("music-bus-duck-depth")?.addEventListener("input", (e) => {
+    const depth = Number(e.target.value);
+    const el = $("music-bus-duck-depth-val");
+    if (el) el.textContent = `−${depth.toFixed(1)} dB`;
+    if (state.project?.music_bus) state.project.music_bus.duck_depth_db = depth;
+  });
+
+  $("music-bus-duck-depth")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    const depth = Number(Number(e.target.value).toFixed(1));
+    state.project.music_bus = { ...(state.project.music_bus || {}), duck_depth_db: depth };
+    await persistProject({ music_bus: state.project.music_bus });
+  }));
 
   $("music-bus-enabled")?.addEventListener("change", guard(async (e) => {
     if (!state.project) return;
