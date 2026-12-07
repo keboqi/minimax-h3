@@ -31,6 +31,7 @@ DEFAULT_SERVING_BACKEND = "haru_vllm"
 SERVING_BACKENDS = ("haru_vllm", "haru_llama")
 DEFAULT_PARALLEL_SCENES = 1
 MAX_PARALLEL_SCENES = 4
+MAX_PARALLEL_TAKES = MAX_PARALLEL_SCENES
 DEFAULT_GUIDANCE_SCALE = 1.7
 GUIDANCE_RANGE = (1.5, 1.9)
 DEFAULT_SCENE_DURATION_S = 60
@@ -137,7 +138,7 @@ _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 _SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _CUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _TAKE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
-MAX_ARCHIVED_TAKES = 3
+MAX_ARCHIVED_TAKES = 8
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
 _PATH_LOCKS_GUARD = threading.Lock()
 
@@ -869,6 +870,9 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             "host_a_wav": f"scenes/{scene_id}/takes/{tid}/host_a.wav",
             "host_b_wav": f"scenes/{scene_id}/takes/{tid}/host_b.wav",
         }
+        tk_label = " ".join(str(tk.get("label") or "").split())[:40]
+        if tk_label:
+            tk_entry["label"] = tk_label
         if isinstance(tk.get("decision"), dict) and tk["decision"].get("status"):
             tk_entry["decision"] = dict(tk["decision"])
         take_history.append(tk_entry)
@@ -1151,6 +1155,32 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
     }
 
 
+def _next_take_id(existing_ids: set[str]) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%H%M%S")
+    tid = f"tk_{stamp}_{uuid.uuid4().hex[:4]}"
+    while tid in existing_ids:
+        tid = f"tk_{stamp}_{uuid.uuid4().hex[:4]}"
+    return tid
+
+
+def _trim_scene_take_history(
+    project_dir: Path,
+    scene: dict[str, Any],
+    history: list[dict[str, Any]],
+    *,
+    max_takes: int = MAX_ARCHIVED_TAKES,
+) -> None:
+    sid = str(scene.get("scene_id") or "").strip()
+    kept = history[: max(1, int(max_takes))]
+    dropped = history[len(kept) :]
+    for old in dropped:
+        old_id = str(old.get("take_id") or "").strip()
+        if old_id and _TAKE_ID_RE.match(old_id):
+            old_dir = resolve_project_file(project_dir, f"scenes/{sid}/takes/{old_id}")
+            shutil.rmtree(old_dir, ignore_errors=True)
+    scene["take_history"] = kept
+
+
 def archive_current_scene_take(
     project_dir: Path,
     scene: dict[str, Any],
@@ -1166,7 +1196,9 @@ def archive_current_scene_take(
     if not (cur_a.is_file() and cur_b.is_file()):
         return None
 
-    take_id = f"tk_{datetime.now(timezone.utc).strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    existing = [dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]
+    existing_ids = {str(item.get("take_id") or "") for item in existing}
+    take_id = _next_take_id(existing_ids)
     rel_a = f"scenes/{sid}/takes/{take_id}/host_a.wav"
     rel_b = f"scenes/{sid}/takes/{take_id}/host_b.wav"
     dst_a = resolve_project_file(project_dir, rel_a)
@@ -1190,15 +1222,63 @@ def archive_current_scene_take(
     if isinstance(scene.get("decision"), dict) and scene["decision"].get("status"):
         entry["decision"] = deepcopy(scene["decision"])
 
-    history = [entry, *[dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]]
-    kept = history[: max(1, int(max_takes))]
-    dropped = history[len(kept) :]
-    for old in dropped:
-        old_id = str(old.get("take_id") or "").strip()
-        if old_id and _TAKE_ID_RE.match(old_id):
-            old_dir = resolve_project_file(project_dir, f"scenes/{sid}/takes/{old_id}")
-            shutil.rmtree(old_dir, ignore_errors=True)
-    scene["take_history"] = kept
+    _trim_scene_take_history(project_dir, scene, [entry, *existing], max_takes=max_takes)
+    return entry
+
+
+def save_archived_scene_take(
+    project_dir: Path,
+    scene: dict[str, Any],
+    *,
+    stem_a: Any,
+    stem_b: Any,
+    guidance_scale: float,
+    director_tweak: str = "",
+    render_transcript: dict[str, str] | None = None,
+    decision: dict[str, Any] | None = None,
+    label: str = "",
+    max_takes: int = MAX_ARCHIVED_TAKES,
+) -> dict[str, Any]:
+    """Write an in-memory alternate chapter take directly into `scenes/<sid>/takes/<take_id>/`."""
+    from h3_app.audio import pcm
+
+    sid = str(scene.get("scene_id") or "").strip()
+    if not sid:
+        raise H3Error("Cannot archive take for scene without scene_id.")
+    existing = [dict(item) for item in (scene.get("take_history") or []) if isinstance(item, dict)]
+    existing_ids = {str(item.get("take_id") or "") for item in existing}
+    take_id = _next_take_id(existing_ids)
+    rel_a = f"scenes/{sid}/takes/{take_id}/host_a.wav"
+    rel_b = f"scenes/{sid}/takes/{take_id}/host_b.wav"
+    dst_a = resolve_project_file(project_dir, rel_a)
+    dst_b = resolve_project_file(project_dir, rel_b)
+    dst_a.parent.mkdir(parents=True, exist_ok=True)
+    pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, dst_a)
+    pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, dst_b)
+
+    dur_samples = int(len(stem_a))
+    tx = render_transcript if isinstance(render_transcript, dict) else {"host_a": "", "host_b": ""}
+    entry: dict[str, Any] = {
+        "take_id": take_id,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "duration_samples": dur_samples,
+        "duration_s": round(dur_samples / float(SAMPLE_RATE_NATIVE), 2) if dur_samples > 0 else 0.0,
+        "guidance_scale": round(_clamp(float(guidance_scale), *GUIDANCE_RANGE), 2),
+        "director_tweak": str(director_tweak or "").strip()[:500],
+        "render_transcript": {
+            "host_a": str(tx.get("host_a") or "").strip()[:4000],
+            "host_b": str(tx.get("host_b") or "").strip()[:4000],
+        },
+        "host_a_wav": rel_a,
+        "host_b_wav": rel_b,
+    }
+    clean_label = " ".join(str(label or "").split())[:40]
+    if clean_label:
+        entry["label"] = clean_label
+    if isinstance(decision, dict) and decision.get("status"):
+        entry["decision"] = deepcopy(decision)
+
+    _trim_scene_take_history(project_dir, scene, [entry, *existing], max_takes=max_takes)
     return entry
 
 

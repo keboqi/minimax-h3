@@ -4190,6 +4190,268 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual([p.get("language") for p in seen_payloads], ["English"])
         self.assertEqual([w["word"] for w in words], ["Hello", "world"])
 
+    def test_regenerate_up_to_4_takes_in_parallel_with_qc_and_history(self) -> None:
+        import threading
+        import time
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        ref_a = self._write_tone("par4_a.wav", 4.0, 210.0)
+        ref_b = self._write_tone("par4_b.wav", 4.0, 340.0)
+        pa, _ = speakers.save_uploaded_preset("Alex Par4", ref_a, self.runtime, transcript="Hello Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya Par4", ref_b, self.runtime, transcript="Hello Maya.")
+        proj = store.load(pid)
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        proj["serving"]["backend"] = "haru_vllm"
+        proj = store.save(proj)
+
+        t_axis = np.linspace(0.0, 2.0, 2 * 24000, endpoint=False, dtype=np.float32)
+
+        def _mk_wave(amp: float, freq: float) -> np.ndarray:
+            return (amp * np.sin(2.0 * np.pi * freq * t_axis)).astype(np.float32)
+
+        # Seed an initial active take ("Prior take") so we verify it is preserved alongside 3 new runner-ups.
+        with mock.patch(
+            "h3_app.podcast.haru_serving._run_crosswired_websocket_scene",
+            side_effect=lambda _cfg, *, transcript_out=None, **_kw: (
+                transcript_out.update({"host_a": "Prior take line", "host_b": "Prior B"}) if transcript_out is not None else None,
+                (_mk_wave(0.12, 180.0), _mk_wave(0.12, 180.0)),
+            )[1],
+        ):
+            haru_serving.render_dual_stem_scene(
+                proj, pdir, 0, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False,
+            )
+
+        # Now request num_takes=6 -> clamped to MAX_PARALLEL_TAKES (4) running concurrently!
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        call_counter = 0
+        barrier = threading.Barrier(4, timeout=3.0)
+        scores_by_tag = {1: 68, 2: 81, 3: 94, 4: 75}
+
+        def fake_parallel_stream(_cfg, *, transcript_out=None, **_kw):
+            nonlocal in_flight, max_in_flight, call_counter
+            with lock:
+                call_counter += 1
+                idx = call_counter
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+            try:
+                barrier.wait()
+                time.sleep(0.02)
+            finally:
+                with lock:
+                    in_flight -= 1
+            if transcript_out is not None:
+                transcript_out["host_a"] = f"Parallel take {idx}"
+                transcript_out["host_b"] = f"Reply {idx}"
+            amp = 0.15 + 0.05 * idx
+            return _mk_wave(amp, 200.0 + 40.0 * idx), _mk_wave(amp, 200.0 + 40.0 * idx)
+
+        def fake_eval(_proj, _pdir, _sidx, *, transcript=None, **_kw):
+            tx = str((transcript or {}).get("host_a") or "")
+            take_num = int(tx.rsplit(" ", 1)[-1])
+            sc_val = scores_by_tag[take_num]
+            return {
+                "status": "done",
+                "model": "gemini-decision-1",
+                "score": sc_val,
+                "label": "Strong take" if sc_val >= 85 else "Good take",
+                "pass": sc_val >= 75,
+                "should_retry": sc_val < 75,
+                "scores": {"beats": sc_val},
+                "flags": [],
+            }
+
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_parallel_stream), \
+                mock.patch("h3_app.podcast.decision.evaluate_chapter_take", side_effect=fake_eval):
+            res = haru_serving.render_dual_stem_scene(
+                proj,
+                pdir,
+                0,
+                self.runtime,
+                free_gpu=lambda: None,
+                ensure_server_ready=False,
+                auto_qc=True,
+                num_takes=6,
+            )
+        store.save(proj)
+
+        self.assertEqual(call_counter, schema.MAX_PARALLEL_TAKES)
+        self.assertEqual(max_in_flight, 4)
+        self.assertEqual(res["num_takes"], 4)
+        self.assertEqual(res["kept_take"], 3)
+        self.assertEqual(res["decision"]["score"], 94)
+        self.assertEqual(res["decision"]["parallel_takes"], 4)
+        self.assertEqual(res["decision"]["kept_take"], 3)
+        self.assertEqual(res["render_transcript"]["host_a"], "Parallel take 3")
+
+        reloaded = store.load(pid)
+        hist = reloaded["scenes"][0]["take_history"]
+        # 3 new runner-ups (sorted best-first: 81, 75, 68) + 1 prior active take = 4 archived takes!
+        self.assertEqual(len(hist), 4)
+        self.assertEqual([h_item.get("decision", {}).get("score") for h_item in hist[:3]], [81, 75, 68])
+        self.assertEqual([h_item["render_transcript"]["host_a"] for h_item in hist], [
+            "Parallel take 2",
+            "Parallel take 4",
+            "Parallel take 1",
+            "Prior take line",
+        ])
+        self.assertEqual(hist[0].get("label"), "Take 2/4")
+        self.assertEqual(hist[1].get("label"), "Take 4/4")
+        self.assertEqual(hist[2].get("label"), "Take 1/4")
+
+        # Every archived take's audio streams cleanly and can be reversibly restored.
+        for tk in hist:
+            aud_a = self.client.get(f"/podcast/api/project/audio/scene_a?id={pid}&scene_id=sc_01&take_id={tk['take_id']}&format=wav")
+            aud_b = self.client.get(f"/podcast/api/project/audio/scene_b?id={pid}&scene_id=sc_01&take_id={tk['take_id']}&format=wav")
+            self.assertEqual(aud_a.status_code, 200)
+            self.assertEqual(aud_b.status_code, 200)
+
+        restored = self.client.post(
+            f"/podcast/api/project/scene/restore_take?id={pid}",
+            json={"scene_id": "sc_01", "take_id": hist[0]["take_id"]},
+        )
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(restored.json()["project"]["scenes"][0]["render_transcript"]["host_a"], "Parallel take 2")
+
+    def test_regenerate_parallel_takes_api_and_fallbacks(self) -> None:
+        import threading
+        import time
+
+        created = self.client.post("/podcast/api/projects", json={"example": True}).json()
+        pid = created["project"]["project_id"]
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        pdir = store.project_dir(pid)
+
+        ref_a = self._write_tone("api4_a.wav", 4.0, 220.0)
+        ref_b = self._write_tone("api4_b.wav", 4.0, 330.0)
+        pa, _ = speakers.save_uploaded_preset("Alex Api4", ref_a, self.runtime, transcript="Hello Alex.")
+        pb, _ = speakers.save_uploaded_preset("Maya Api4", ref_b, self.runtime, transcript="Hello Maya.")
+        proj = store.load(pid)
+        proj["speakers"]["host_a"]["preset_id"] = pa.key
+        proj["speakers"]["host_b"]["preset_id"] = pb.key
+        proj["serving"]["backend"] = "haru_vllm"
+        store.save(proj)
+
+        # Invalid takes value returns 400.
+        bad = self.client.post(f"/podcast/api/project/render?id={pid}", json={"scene_id": "sc_01", "takes": "bad"})
+        self.assertEqual(bad.status_code, 400)
+
+        t_axis = np.linspace(0.0, 1.0, 24000, endpoint=False, dtype=np.float32)
+        wave = (0.2 * np.sin(2.0 * np.pi * 240.0 * t_axis)).astype(np.float32)
+
+        class _FakeSrv:
+            def ensure_ready(self, *_a, **_kw):
+                pass
+
+        # 1) API route POST /project/render with scene_id + takes=4 + auto_qc=False runs 4 parallel takes.
+        cnt_lock = threading.Lock()
+        api_calls = 0
+
+        def fake_api_stream(_cfg, *, transcript_out=None, **_kw):
+            nonlocal api_calls
+            with cnt_lock:
+                api_calls += 1
+                k = api_calls
+            if transcript_out is not None:
+                transcript_out["host_a"] = f"API take {k}"
+                transcript_out["host_b"] = "API B"
+            return wave, wave
+
+        with mock.patch("h3_app.podcast.haru_serving.shared_haru_server", return_value=_FakeSrv()), \
+                mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_api_stream):
+            started = self.client.post(
+                f"/podcast/api/project/render?id={pid}",
+                json={"scene_id": "sc_01", "takes": 4, "auto_qc": False},
+            )
+            self.assertEqual(started.status_code, 200, started.text)
+            run_id = started.json()["run"]["id"]
+            deadline = time.monotonic() + 8.0
+            run_state = None
+            while time.monotonic() < deadline:
+                run_state = self.client.get(f"/podcast/api/runs/{run_id}").json()["run"]
+                if not run_state["active"]:
+                    break
+                time.sleep(0.04)
+            self.assertIsNotNone(run_state)
+            self.assertIsNone(run_state["error"], f"Render run failed: {run_state}")
+            self.assertIn("4 takes", run_state["message"])
+
+        self.assertEqual(api_calls, 4)
+        sc0 = store.load(pid)["scenes"][0]
+        self.assertEqual(len(sc0["take_history"]), 3)
+
+        # 2) Partial failure resilience: 1 of 4 parallel takes errors out, surviving 3 still complete cleanly.
+        fail_n = {"i": 0}
+        fail_lock = threading.Lock()
+
+        def fake_partial_fail(_cfg, *, transcript_out=None, **_kw):
+            with fail_lock:
+                fail_n["i"] += 1
+                k = fail_n["i"]
+            if k == 2:
+                raise RuntimeError("transient ws drop")
+            if transcript_out is not None:
+                transcript_out["host_a"] = f"Survivor {k}"
+                transcript_out["host_b"] = "OK"
+            return wave, wave
+
+        proj2 = store.load(pid)
+        proj2["scenes"][1]["take_history"] = []
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_partial_fail):
+            res_partial = haru_serving.render_dual_stem_scene(
+                proj2, pdir, 1, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False, num_takes=4,
+            )
+        self.assertEqual(res_partial["num_takes"], 3)
+        self.assertEqual(len(res_partial["take_history"]), 2)
+
+        # 3) Non-vLLM backend (`haru_llama`) runs multi-take regeneration sequentially (max_in_flight == 1).
+        llama_lock = threading.Lock()
+        llama_active = 0
+        llama_max = 0
+        llama_calls = 0
+
+        def fake_llama_stream(_cfg, *, transcript_out=None, **_kw):
+            nonlocal llama_active, llama_max, llama_calls
+            with llama_lock:
+                llama_calls += 1
+                llama_active += 1
+                llama_max = max(llama_max, llama_active)
+            try:
+                time.sleep(0.02)
+            finally:
+                with llama_lock:
+                    llama_active -= 1
+            if transcript_out is not None:
+                transcript_out["host_a"] = f"Llama {llama_calls}"
+            return wave, wave
+
+        proj3 = store.load(pid)
+        proj3["serving"]["backend"] = "haru_llama"
+        proj3["scenes"][2]["take_history"] = []
+        with mock.patch("h3_app.podcast.haru_serving._run_crosswired_websocket_scene", side_effect=fake_llama_stream):
+            res_llama = haru_serving.render_dual_stem_scene(
+                proj3, pdir, 2, self.runtime, free_gpu=lambda: None, ensure_server_ready=False, auto_qc=False, num_takes=3,
+            )
+        self.assertEqual(llama_calls, 3)
+        self.assertEqual(llama_max, 1)
+        self.assertEqual(res_llama["num_takes"], 3)
+        self.assertEqual(len(res_llama["take_history"]), 2)
+
+        # 4) Frontend HTML & JS expose parallel takes selector and take audio preview.
+        html_text = self.client.get("/podcast/").text
+        app_js = self.client.get("/podcast/app.js").text
+        self.assertIn('id="retry-takes"', html_text)
+        self.assertIn('id="retry-takes-hint"', html_text)
+        self.assertIn("toggleTakePreview", app_js)
+        self.assertIn("syncRetryTakesControls", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

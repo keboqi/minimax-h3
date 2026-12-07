@@ -736,6 +736,18 @@
                   <span class="label">One-line director tweak (optional on retry)</span>
                   <textarea id="retry-tweak" rows="3" placeholder="e.g. Dig deeper into the real-world benchmark numbers and keep the banter lively"></textarea>
                 </label>
+                <label class="field">
+                  <span class="row-between">
+                    <span class="label">Parallel Takes (1–4)</span>
+                    <span class="small muted mono" id="retry-takes-hint">1 take · 2 sessions</span>
+                  </span>
+                  <select id="retry-takes" aria-label="Parallel retake count">
+                    <option value="1" selected>1 Take (Standard · auto-QC retry)</option>
+                    <option value="2">2 Takes in Parallel (4 vLLM sessions · keeps best)</option>
+                    <option value="3">3 Takes in Parallel (6 vLLM sessions · keeps best)</option>
+                    <option value="4">4 Takes in Parallel (8 vLLM sessions · keeps best)</option>
+                  </select>
+                </label>
                 <label class="inline-field small">
                   <input type="checkbox" id="retry-needs-retake">
                   <span>Flag chapter for next Studio GPU pass</span>
@@ -746,7 +758,7 @@
                 </div>
                 <div id="render-take-history-box" class="stack-xs" hidden>
                   <div class="row-between">
-                    <span class="eyebrow">Previous Takes (A/B Rollback)</span>
+                    <span class="eyebrow">Saved Takes (A/B Compare &amp; Rollback)</span>
                     <span class="small muted mono" id="render-take-history-count"></span>
                   </div>
                   <div id="render-take-history" class="stack-xs"></div>

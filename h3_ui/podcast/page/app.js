@@ -121,6 +121,8 @@
     showJson: false,
     showCardPreview: false,
     sfxScope: "all",
+    retryTakes: 1,
+    takePreview: { sceneId: "", takeId: "", a: null, b: null },
     dirty: false,
     busyOps: new Set(),
     activeRun: null,
@@ -132,6 +134,80 @@
 
   const projectUrl = (path) => `${path}?id=${encodeURIComponent(state.project.project_id)}`;
   const hasGpu = () => Boolean(state.boot?.gpu);
+
+  function stopTakePreview() {
+    const prev = state.takePreview;
+    if (!prev) return;
+    for (const key of ["a", "b"]) {
+      const el = prev[key];
+      if (el) {
+        try { el.pause(); } catch { /* ignore */ }
+        try { el.src = ""; } catch { /* ignore */ }
+      }
+      prev[key] = null;
+    }
+    prev.sceneId = "";
+    prev.takeId = "";
+  }
+
+  function toggleTakePreview(sceneId, takeId) {
+    if (!state.project || !sceneId || !takeId) return;
+    const same = state.takePreview.sceneId === sceneId && state.takePreview.takeId === takeId;
+    stopTakePreview();
+    if (same) {
+      renderStep3Render();
+      return;
+    }
+    try { $("audio-scene-a")?.pause(); } catch { /* ignore */ }
+    try { $("audio-scene-b")?.pause(); } catch { /* ignore */ }
+    const pid = encodeURIComponent(state.project.project_id);
+    const sid = encodeURIComponent(sceneId);
+    const tid = encodeURIComponent(takeId);
+    const stamp = Date.now();
+    const audioA = new Audio(`/podcast/api/project/audio/scene_a?id=${pid}&scene_id=${sid}&take_id=${tid}&t=${stamp}`);
+    const audioB = new Audio(`/podcast/api/project/audio/scene_b?id=${pid}&scene_id=${sid}&take_id=${tid}&t=${stamp}`);
+    state.takePreview = { sceneId, takeId, a: audioA, b: audioB };
+    const onEnd = () => {
+      if (state.takePreview.takeId !== takeId) return;
+      if ((audioA.ended || audioA.paused) && (audioB.ended || audioB.paused)) {
+        stopTakePreview();
+        if (state.step === "render") renderStep3Render();
+      }
+    };
+    audioA.addEventListener("ended", onEnd);
+    audioB.addEventListener("ended", onEnd);
+    audioA.play().catch(() => {});
+    audioB.play().catch(() => {});
+    renderStep3Render();
+  }
+
+  function syncRetryTakesControls() {
+    const n = Math.max(1, Math.min(4, Math.round(Number(state.retryTakes || 1))));
+    state.retryTakes = n;
+    const isVllm = (state.project?.serving?.backend || "haru_vllm") === "haru_vllm";
+    const sel = $("retry-takes");
+    if (sel) sel.value = String(n);
+    const hint = $("retry-takes-hint");
+    if (hint) {
+      if (n <= 1) {
+        hint.textContent = "1 take · 2 sessions";
+      } else if (isVllm) {
+        hint.textContent = `${n}× parallel · ${n * 2} vLLM sessions`;
+      } else {
+        hint.textContent = `${n} takes · sequential (llama.cpp)`;
+      }
+    }
+    const btn = $("btn-render-one");
+    if (btn) {
+      if (n <= 1) {
+        btn.textContent = "Regenerate Selected Chapter";
+      } else if (isVllm) {
+        btn.textContent = `Regenerate ${n} Takes in Parallel`;
+      } else {
+        btn.textContent = `Regenerate ${n} Takes`;
+      }
+    }
+  }
   const hasRemoteHaru = () => Boolean((state.project?.serving?.endpoint_url || "").trim());
   const formatCtxK = (tokens) => `${Math.round(Number(tokens || 32768) / 1024)}K`;
   const gpuPeakContextTokens = () => Number(state.vram?.max_context_tokens || state.boot?.haru_max_context_tokens || 32768);
@@ -550,6 +626,7 @@
       $("run-pill").hidden = true;
       showRunProgress("");
       mixer.stop(true);
+      stopTakePreview();
       liveSim.resetForProjectSwitch();
       mixer.syncFromProject(data.project);
     }
@@ -741,6 +818,7 @@
       if (k === state.step) btn.setAttribute("aria-current", "step");
       else btn.removeAttribute("aria-current");
     });
+    if (state.step !== "render" && state.takePreview?.takeId) stopTakePreview();
     for (const k of ["script", "speakers", "render", "align", "mix", "live"]) {
       $(`screen-${k}`).hidden = state.step !== k;
     }
@@ -1243,6 +1321,7 @@
       renderOneBtn.disabled = !canStartRender;
       renderOneBtn.title = renderBlockTip;
     }
+    syncRetryTakesControls();
     const evictRenderBtn = $("btn-render-evict");
     if (evictRenderBtn) {
       evictRenderBtn.disabled = !haruReady || jobBusy;
@@ -1274,7 +1353,7 @@
         type: "button",
         class: `strip-tile ${isRendering ? "is-rendering" : ""}`,
         "aria-pressed": String(idx === state.sceneIdx),
-        onclick: () => { state.sceneIdx = idx; renderStep3Render(); },
+        onclick: () => { stopTakePreview(); state.sceneIdx = idx; renderStep3Render(); },
       },
         h("div", { class: "row-between" },
           h("span", { class: "mono small", text: `${sc.scene_id} · ${effLang}` }),
@@ -1357,9 +1436,11 @@
         if (dec) {
           scoreChip.className = `chip mono ${dec.pass ? "chip-ok" : (dec.score < 55 ? "chip-danger" : "chip-warn")}`;
           scoreChip.textContent = `${dec.score}/100 · ${dec.label || "Scored"}`;
-          const retryNote = dec.attempts > 1
-            ? ` · auto-retried (${dec.kept_attempt === 2 ? `take 2 kept over ${dec.previous_score}` : `take 1 kept over ${dec.retry_score}`})`
-            : "";
+          const retryNote = dec.parallel_takes > 1
+            ? ` · ${dec.parallel_takes}× parallel takes (take #${dec.kept_take || dec.kept_attempt || 1} kept)`
+            : (dec.attempts > 1
+              ? ` · auto-retried (${dec.kept_attempt === 2 ? `take 2 kept over ${dec.previous_score}` : `take 1 kept over ${dec.retry_score}`})`
+              : "");
           modelMeta.textContent = `${dec.model || "gemini-decision-1"}${retryNote}`;
           const scores = dec.scores || {};
           const metricDefs = [
@@ -1400,7 +1481,7 @@
       }
     }
 
-    // Previous Takes (A/B Rollback)
+    // Saved Takes (A/B Compare & Rollback)
     const histBox = $("render-take-history-box");
     const histList = $("render-take-history");
     const histCount = $("render-take-history-count");
@@ -1412,30 +1493,54 @@
         histList.replaceChildren(...takes.map((tk) => {
           const dec = tk.decision && tk.decision.status === "done" ? tk.decision : null;
           const scoreEl = dec
-            ? h("span", { class: `chip mono ${dec.pass ? "chip-ok" : "chip-warn"}`, text: `${dec.score}` })
+            ? h("span", {
+              class: `chip mono ${dec.pass ? "chip-ok" : (dec.score < 55 ? "chip-danger" : "chip-warn")}`,
+              text: `${dec.score}`,
+              title: `QC: ${dec.score}/100${dec.label ? ` (${dec.label})` : ""}`,
+            })
             : null;
-          return h("div", { class: "row-between wrap-gap decision-bar" },
+          const playingThis = state.takePreview.sceneId === sc.scene_id && state.takePreview.takeId === tk.take_id;
+          const tkTitle = tk.label ? `${tk.label} · ${(tk.duration_s || 0).toFixed(1)}s` : `${tk.take_id} · ${(tk.duration_s || 0).toFixed(1)}s`;
+          const txA = (tk.render_transcript?.host_a || "").trim();
+          const txB = (tk.render_transcript?.host_b || "").trim();
+          const tipBits = [
+            tk.take_id,
+            `cfg ${Number(tk.guidance_scale || 1.7).toFixed(2)}`,
+            tk.director_tweak ? `tweak: ${tk.director_tweak}` : "",
+            txA ? `A: ${txA.slice(0, 90)}` : "",
+            txB ? `B: ${txB.slice(0, 90)}` : "",
+          ].filter(Boolean).join(" · ");
+          return h("div", { class: "row-between wrap-gap decision-bar", title: tipBits },
             h("span", { class: "row-gap-sm small mono" },
               scoreEl,
-              h("span", { text: `${tk.take_id} · ${(tk.duration_s || 0).toFixed(1)}s` }),
+              h("span", { text: tkTitle }),
             ),
-            h("button", {
-              type: "button",
-              class: "btn btn-xs",
-              text: "Restore",
-              disabled: jobBusy || isBusy("restore_take"),
-              onclick: guard(async () => {
-                await withBusyOp("restore_take", null, "", async () => {
-                  await flushDirty();
-                  const res = await api.post(projectUrl("/project/scene/restore_take"), {
-                    scene_id: sc.scene_id,
-                    take_id: tk.take_id,
-                  });
-                  setProjectPayload(res);
-                  toast(res.status || `Restored take ${tk.take_id}.`);
-                });
+            h("span", { class: "row-gap-sm" },
+              h("button", {
+                type: "button",
+                class: `btn btn-xs ${playingThis ? "btn-primary" : ""}`,
+                text: playingThis ? "Stop" : "Play",
+                onclick: () => toggleTakePreview(sc.scene_id, tk.take_id),
               }),
-            }),
+              h("button", {
+                type: "button",
+                class: "btn btn-xs",
+                text: "Restore",
+                disabled: jobBusy || isBusy("restore_take"),
+                onclick: guard(async () => {
+                  stopTakePreview();
+                  await withBusyOp("restore_take", null, "", async () => {
+                    await flushDirty();
+                    const res = await api.post(projectUrl("/project/scene/restore_take"), {
+                      scene_id: sc.scene_id,
+                      take_id: tk.take_id,
+                    });
+                    setProjectPayload(res);
+                    toast(res.status || `Restored take ${tk.take_id}.`);
+                  });
+                }),
+              }),
+            ),
           );
         }));
       } else {
@@ -2447,6 +2552,10 @@
     const sc = activeScene();
     if (sc) { sc.needs_retake = Boolean(e.target.checked); markDirty(); }
   });
+  $("retry-takes")?.addEventListener("change", (e) => {
+    state.retryTakes = Math.max(1, Math.min(4, Math.round(Number(e.target.value || 1))));
+    syncRetryTakesControls();
+  });
 
   $("btn-save-retake")?.addEventListener("click", guard(async () => {
     const sc = activeScene();
@@ -2546,8 +2655,11 @@
   $("btn-render-one").addEventListener("click", guard(async () => {
     const sc = activeScene();
     if (!state.project || !sc) return;
+    stopTakePreview();
     await flushDirty();
     const autoQc = $("render-auto-qc") ? Boolean($("render-auto-qc").checked) : true;
+    const takes = Math.max(1, Math.min(4, Math.round(Number($("retry-takes")?.value || state.retryTakes || 1))));
+    state.retryTakes = takes;
     const res = await api.post(projectUrl("/project/render"), {
       scene_id: sc.scene_id,
       language: $("retry-scene-language")?.value ?? (sc.language || ""),
@@ -2555,13 +2667,21 @@
       guidance_scale: Number($("retry-cfg").value),
       director_tweak: $("retry-tweak").value.trim(),
       auto_qc: autoQc,
+      takes,
     });
     state.activeRun = res.run;
     startPollingRun(res.run.id);
-    toast(`Regenerating ${sc.scene_id} (${$("retry-duration-s").value || 60}s window; downstream offsets will ripple automatically).`);
+    const durS = $("retry-duration-s").value || 60;
+    const isVllm = (state.project.serving?.backend || "haru_vllm") === "haru_vllm";
+    if (takes > 1) {
+      toast(`Regenerating ${takes} takes ${isVllm ? "in parallel " : ""}for ${sc.scene_id} (${durS}s window; best active, alternates saved for A/B compare).`);
+    } else {
+      toast(`Regenerating ${sc.scene_id} (${durS}s window; downstream offsets will ripple automatically).`);
+    }
   }));
 
   $("btn-play-dual-scene").addEventListener("click", () => {
+    stopTakePreview();
     const a = $("audio-scene-a");
     const b = $("audio-scene-b");
     if (!a.src || !b.src) { toast("Render this scene first.", true); return; }

@@ -31,7 +31,7 @@ from h3_app import audio_tools, gpu_runtime
 from h3_app.audio import pcm
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
-from h3_app.jobs import JOBS, check_cancelled
+from h3_app.jobs import JOBS, JobCancelled, check_cancelled
 from h3_app.workers import env as worker_env
 from h3_app.workers import vllm_omni as omni_worker
 from h3_gpu import (
@@ -67,6 +67,7 @@ from .schema import (
     FRAME_SAMPLES,
     GUIDANCE_RANGE,
     MAX_PARALLEL_SCENES,
+    MAX_PARALLEL_TAKES,
     MUTUAL_PAD_FRAMES,
     SAMPLE_RATE_NATIVE,
     SCENE_DURATION_RANGE_S,
@@ -76,6 +77,7 @@ from .schema import (
     default_serving,
     resolve_project_file,
     resolve_scene_index,
+    save_archived_scene_take,
 )
 from .speakers import (
     chain_reference_samples,
@@ -2428,15 +2430,17 @@ def render_dual_stem_scene(
     auto_qc: bool = True,
     max_auto_retries: int = 1,
     min_score_to_replace: int | None = None,
+    num_takes: int = 1,
     on_frame_progress: Callable[[float, float], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> dict[str, Any]:
-    """Render (or ripple-safely regenerate) one podcast chapter into isolated Host A & Host B WAV stems."""
+    """Render (or ripple-safely regenerate up to 4 parallel takes of) one podcast chapter into isolated Host A & Host B WAV stems."""
     from . import decision as podcast_decision
 
     scene = resolve_scene_index(project, scene_index)
     scenes = project["scenes"]
     sid = scene["scene_id"]
+    eff_takes = max(1, min(MAX_PARALLEL_TAKES, int(num_takes or 1)))
 
     cfg = HaruServerConfig.from_project(project)
     if ensure_server_ready:
@@ -2489,7 +2493,15 @@ def render_dual_stem_scene(
     next_scene = scenes[scene_index + 1] if not is_final_chapter else None
     next_chapter_title = str(next_scene.get("title") or next_scene.get("scene_id") or "") if next_scene else ""
 
-    def _run_attempt(attempt_tweak: str, attempt_guidance: float, attempt_num: int) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
+    def _run_attempt(
+        attempt_tweak: str,
+        attempt_guidance: float,
+        attempt_num: int,
+        *,
+        take_tag: str = "",
+        frame_progress_cb: Callable[[float, float], None] | None = on_frame_progress,
+        report_cb: Callable[[str], None] = report,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, str], dict[str, Any], str]:
         # Run a single continuous Haru session for the full target window (just like Live Studio)
         # so progress always reflects `eff_duration_s` and Haru keeps natural flow without artificial splits.
         # Only if the session stalls mid-chapter or finishes far short of `eff_duration_s` do we
@@ -2502,8 +2514,11 @@ def render_dual_stem_scene(
             language_override=language_override,
             include_closing=True,
         )
-        prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
-        report(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
+        if take_tag:
+            prefix = f"Rendering {sid} {take_tag} [{lang_code.upper()}]"
+        else:
+            prefix = f"Auto-retry {sid} [{lang_code.upper()}]" if attempt_num > 1 else f"Rendering {sid} [{lang_code.upper()}]"
+        report_cb(f"{prefix} via {cfg.backend} · {eff_duration_s}s window · cfg {attempt_guidance:.2f}")
 
         tx_buf: dict[str, str] = {"host_a": "", "host_b": ""}
         meta_buf: dict[str, Any] = {}
@@ -2523,8 +2538,8 @@ def render_dual_stem_scene(
             report_total_s=float(eff_duration_s),
             transcript_out=tx_buf,
             meta_out=meta_buf,
-            on_frame_progress=on_frame_progress,
-            report=report,
+            on_frame_progress=frame_progress_cb,
+            report=report_cb,
         )
 
         # On-demand seamless continuation: if Haru stalled after real speech OR ended far short of a long
@@ -2583,7 +2598,7 @@ def render_dual_stem_scene(
             ).decode("ascii")
 
             reason_lbl = "recovering pause" if stalled_mid else "continuing"
-            report(
+            report_cb(
                 f"{prefix} · {reason_lbl} ({elapsed_s:.0f}s / {eff_duration_s}s)…"
             )
             leg_tx: dict[str, str] = {"host_a": "", "host_b": ""}
@@ -2604,8 +2619,8 @@ def render_dual_stem_scene(
                 report_total_s=float(eff_duration_s),
                 transcript_out=leg_tx,
                 meta_out=leg_meta,
-                on_frame_progress=on_frame_progress,
-                report=report,
+                on_frame_progress=frame_progress_cb,
+                report=report_cb,
             )
             leg_voiced = int(leg_meta.get("a_spoke_frames") or 0) + int(leg_meta.get("b_spoke_frames") or 0)
             if leg_meta.get("dead_air_stall") and leg_voiced < 4:
@@ -2642,7 +2657,7 @@ def render_dual_stem_scene(
                     last_speaker=str(meta_buf.get("last_speaker") or "host_a"),
                     guidance_scale=attempt_guidance,
                     language_override=language_override,
-                    report=report,
+                    report=report_cb,
                 )
                 if wrapped:
                     meta_buf["wrap_up_appended"] = True
@@ -2654,67 +2669,243 @@ def render_dual_stem_scene(
         st_a, st_b = apply_boundary_pad_and_fade(raw_a, raw_b)
         return st_a, st_b, tx_buf, meta_buf, lang_code
 
-    stem_a, stem_b, captured_tx, run_meta, script_lang = _run_attempt(eff_tweak, eff_guidance, 1)
-    best_guidance = eff_guidance
-    decision_verdict: dict[str, Any] | None = None
-    attempts_used = 1
+    alternate_takes: list[dict[str, Any]] = []
+    kept_take = 1
+    generated_takes = 1
 
-    if auto_qc:
-        qc_label = "Gemini Decision" if podcast_decision.available() else "local QC"
-        report(f"Scoring {sid} take 1 with {qc_label}…")
-        decision_verdict = podcast_decision.evaluate_chapter_take(
-            project,
-            project_dir,
-            scene_index,
-            stem_a=stem_a,
-            stem_b=stem_b,
-            transcript=captured_tx,
-            hit_hard_cap=bool(run_meta.get("hit_hard_cap")),
-            dead_air_stall=bool(run_meta.get("dead_air_stall")),
-            ending_state=str(run_meta.get("ending_state") or ""),
-            preset_a_path=preset_a_path,
-            preset_b_path=preset_b_path,
-        )
-        if decision_verdict.get("should_retry") and max(0, int(max_auto_retries)) > 0:
-            retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
-                decision_verdict,
-                base_guidance=eff_guidance,
-                base_tweak=eff_tweak,
-                lang=script_lang,
-            )
-            flags_summary = "; ".join(decision_verdict.get("flags") or []) or f"score {decision_verdict.get('score')}/100"
-            print(
-                f"[podcast:decision] {sid} take 1 failed QC ({flags_summary}) — auto-retrying once (cfg {retry_guidance:.2f})",
-                flush=True,
-            )
-            report(f"{sid} QC flagged ({flags_summary}) · auto-retrying take 2…")
-            attempts_used = 2
-            cand_a, cand_b, cand_tx, cand_meta, _ = _run_attempt(retry_tweak, retry_guidance, 2)
-            report(f"Scoring {sid} take 2 with {qc_label}…")
-            cand_verdict = podcast_decision.evaluate_chapter_take(
+    if eff_takes == 1:
+        stem_a, stem_b, captured_tx, run_meta, script_lang = _run_attempt(eff_tweak, eff_guidance, 1)
+        best_guidance = eff_guidance
+        decision_verdict: dict[str, Any] | None = None
+        attempts_used = 1
+
+        if auto_qc:
+            qc_label = "Gemini Decision" if podcast_decision.available() else "local QC"
+            report(f"Scoring {sid} take 1 with {qc_label}…")
+            decision_verdict = podcast_decision.evaluate_chapter_take(
                 project,
                 project_dir,
                 scene_index,
-                stem_a=cand_a,
-                stem_b=cand_b,
-                transcript=cand_tx,
-                hit_hard_cap=bool(cand_meta.get("hit_hard_cap")),
-                dead_air_stall=bool(cand_meta.get("dead_air_stall")),
-                ending_state=str(cand_meta.get("ending_state") or ""),
+                stem_a=stem_a,
+                stem_b=stem_b,
+                transcript=captured_tx,
+                hit_hard_cap=bool(run_meta.get("hit_hard_cap")),
+                dead_air_stall=bool(run_meta.get("dead_air_stall")),
+                ending_state=str(run_meta.get("ending_state") or ""),
                 preset_a_path=preset_a_path,
                 preset_b_path=preset_b_path,
             )
-            # Keep whichever take scored higher so an auto-retry can never regress quality.
-            prev_score = int(decision_verdict.get("score") or 0)
-            new_score = int(cand_verdict.get("score") or 0)
-            if new_score >= prev_score:
-                stem_a, stem_b, captured_tx = cand_a, cand_b, cand_tx
-                best_guidance = retry_guidance
-                decision_verdict = {**cand_verdict, "attempts": attempts_used, "kept_attempt": 2, "previous_score": prev_score}
-            else:
-                decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1, "retry_score": new_score}
-        elif decision_verdict is not None:
-            decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1}
+            if decision_verdict.get("should_retry") and max(0, int(max_auto_retries)) > 0:
+                retry_tweak, retry_guidance = podcast_decision.build_retry_plan(
+                    decision_verdict,
+                    base_guidance=eff_guidance,
+                    base_tweak=eff_tweak,
+                    lang=script_lang,
+                )
+                flags_summary = "; ".join(decision_verdict.get("flags") or []) or f"score {decision_verdict.get('score')}/100"
+                print(
+                    f"[podcast:decision] {sid} take 1 failed QC ({flags_summary}) — auto-retrying once (cfg {retry_guidance:.2f})",
+                    flush=True,
+                )
+                report(f"{sid} QC flagged ({flags_summary}) · auto-retrying take 2…")
+                attempts_used = 2
+                cand_a, cand_b, cand_tx, cand_meta, _ = _run_attempt(retry_tweak, retry_guidance, 2)
+                report(f"Scoring {sid} take 2 with {qc_label}…")
+                cand_verdict = podcast_decision.evaluate_chapter_take(
+                    project,
+                    project_dir,
+                    scene_index,
+                    stem_a=cand_a,
+                    stem_b=cand_b,
+                    transcript=cand_tx,
+                    hit_hard_cap=bool(cand_meta.get("hit_hard_cap")),
+                    dead_air_stall=bool(cand_meta.get("dead_air_stall")),
+                    ending_state=str(cand_meta.get("ending_state") or ""),
+                    preset_a_path=preset_a_path,
+                    preset_b_path=preset_b_path,
+                )
+                # Keep whichever take scored higher so an auto-retry can never regress quality.
+                prev_score = int(decision_verdict.get("score") or 0)
+                new_score = int(cand_verdict.get("score") or 0)
+                if new_score >= prev_score:
+                    stem_a, stem_b, captured_tx = cand_a, cand_b, cand_tx
+                    best_guidance = retry_guidance
+                    decision_verdict = {**cand_verdict, "attempts": attempts_used, "kept_attempt": 2, "previous_score": prev_score}
+                else:
+                    decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1, "retry_score": new_score}
+            elif decision_verdict is not None:
+                decision_verdict = {**decision_verdict, "attempts": attempts_used, "kept_attempt": 1}
+    else:
+        take_workers = eff_takes if cfg.backend == "haru_vllm" else 1
+        mode_lbl = f"{take_workers}× parallel" if take_workers > 1 else "sequential"
+        takes_lock = threading.Lock()
+        active_take_status: dict[int, str] = {}
+        active_take_fracs: dict[int, float] = {}
+        done_takes = 0
+
+        def _emit_takes_status() -> None:
+            bits = [f"T{k}: {st}" for k, st in sorted(active_take_status.items())[:take_workers]]
+            tail = " | ".join(bits)
+            base_msg = f"Regenerating {sid} · {eff_takes} takes ({mode_lbl}, {done_takes}/{eff_takes} done)"
+            report(f"{base_msg} · {tail}" if tail else base_msg)
+            if on_frame_progress is not None:
+                in_flight = sum(max(0.0, min(0.96, f)) for f in active_take_fracs.values())
+                frac = min(0.98, (done_takes + in_flight) / float(eff_takes)) if done_takes < eff_takes else 0.99
+                on_frame_progress(frac * float(eff_duration_s), float(eff_duration_s))
+
+        def _take_worker(take_num: int) -> dict[str, Any]:
+            check_cancelled()
+            with takes_lock:
+                active_take_status[take_num] = "starting…"
+                active_take_fracs[take_num] = 0.02
+                _emit_takes_status()
+
+            def _take_report(msg: str) -> None:
+                short = msg.replace("Streaming 7.5 Hz dual stems · ", "").strip()
+                with takes_lock:
+                    active_take_status[take_num] = short
+                    _emit_takes_status()
+
+            def _take_prog(elapsed_s: float, target_s: float) -> None:
+                with takes_lock:
+                    active_take_fracs[take_num] = min(0.96, elapsed_s / max(1.0, target_s))
+                    _emit_takes_status()
+
+            st_a, st_b, tx_b, m_b, l_code = _run_attempt(
+                eff_tweak,
+                eff_guidance,
+                1,
+                take_tag=f"take {take_num}/{eff_takes}",
+                frame_progress_cb=_take_prog,
+                report_cb=_take_report,
+            )
+            return {
+                "take_num": take_num,
+                "stem_a": st_a,
+                "stem_b": st_b,
+                "tx": tx_b,
+                "meta": m_b,
+                "lang": l_code,
+                "guidance": eff_guidance,
+                "decision": None,
+            }
+
+        report(
+            f"Launching {eff_takes} takes for {sid} ({mode_lbl}"
+            + (f" · {take_workers * 2} vLLM-Omni duplex sessions" if take_workers > 1 else "")
+            + ")…"
+        )
+        candidates: list[dict[str, Any]] = []
+        first_err: Exception | None = None
+        with ThreadPoolExecutor(max_workers=take_workers, thread_name_prefix="haru-take") as pool:
+            futures = {
+                pool.submit(contextvars.copy_context().run, _take_worker, k): k
+                for k in range(1, eff_takes + 1)
+            }
+            try:
+                for fut in as_completed(futures):
+                    take_num = futures[fut]
+                    try:
+                        cand = fut.result()
+                    except JobCancelled:
+                        for pending_fut in futures:
+                            pending_fut.cancel()
+                        raise
+                    except Exception as exc:
+                        if first_err is None:
+                            first_err = exc
+                        print(f"[podcast:haru] {sid} take {take_num}/{eff_takes} failed: {exc}", flush=True)
+                        with takes_lock:
+                            active_take_status.pop(take_num, None)
+                            active_take_fracs.pop(take_num, None)
+                            done_takes += 1
+                            _emit_takes_status()
+                        continue
+                    candidates.append(cand)
+                    with takes_lock:
+                        active_take_status.pop(take_num, None)
+                        active_take_fracs.pop(take_num, None)
+                        done_takes += 1
+                        _emit_takes_status()
+            except Exception:
+                for pending_fut in futures:
+                    pending_fut.cancel()
+                raise
+
+        if not candidates:
+            if first_err is not None:
+                raise first_err
+            raise H3Error(f"All {eff_takes} parallel takes failed for {sid}.")
+
+        candidates.sort(key=lambda c: int(c["take_num"]))
+        generated_takes = len(candidates)
+        attempts_used = generated_takes
+        best_guidance = eff_guidance
+        decision_verdict = None
+
+        if auto_qc:
+            qc_label = "Gemini Decision" if podcast_decision.available() else "local QC"
+            report(f"Scoring {generated_takes} take(s) for {sid} with {qc_label}…")
+
+            def _score_candidate(cand: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                check_cancelled()
+                verdict = podcast_decision.evaluate_chapter_take(
+                    project,
+                    project_dir,
+                    scene_index,
+                    stem_a=cand["stem_a"],
+                    stem_b=cand["stem_b"],
+                    transcript=cand["tx"],
+                    hit_hard_cap=bool(cand["meta"].get("hit_hard_cap")),
+                    dead_air_stall=bool(cand["meta"].get("dead_air_stall")),
+                    ending_state=str(cand["meta"].get("ending_state") or ""),
+                    preset_a_path=preset_a_path,
+                    preset_b_path=preset_b_path,
+                )
+                return int(cand["take_num"]), verdict
+
+            verdicts_by_num: dict[int, dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=min(generated_takes, MAX_PARALLEL_TAKES), thread_name_prefix="haru-qc") as qc_pool:
+                qc_futs = {
+                    qc_pool.submit(contextvars.copy_context().run, _score_candidate, cand): int(cand["take_num"])
+                    for cand in candidates
+                }
+                for qc_fut in as_completed(qc_futs):
+                    t_num, verdict = qc_fut.result()
+                    verdicts_by_num[t_num] = verdict
+            for cand in candidates:
+                cand["decision"] = verdicts_by_num.get(int(cand["take_num"]))
+
+            ranked = sorted(
+                candidates,
+                key=lambda c: (
+                    bool((c.get("decision") or {}).get("pass", False)),
+                    int((c.get("decision") or {}).get("score") or 0),
+                    -int(c["take_num"]),
+                ),
+                reverse=True,
+            )
+            winner = ranked[0]
+            alternate_takes = ranked[1:]
+            kept_take = int(winner["take_num"])
+            if isinstance(winner.get("decision"), dict):
+                decision_verdict = {
+                    **winner["decision"],
+                    "attempts": generated_takes,
+                    "kept_attempt": kept_take,
+                    "parallel_takes": generated_takes,
+                    "kept_take": kept_take,
+                }
+        else:
+            winner = candidates[0]
+            alternate_takes = candidates[1:]
+            kept_take = int(winner["take_num"])
+
+        stem_a = winner["stem_a"]
+        stem_b = winner["stem_b"]
+        captured_tx = winner["tx"]
+        run_meta = winner["meta"]
+        script_lang = winner["lang"]
 
     # If a caller supplied `min_score_to_replace` (e.g. post-wave sequential recovery),
     # avoid overwriting an existing better-scoring take on disk.
@@ -2737,6 +2928,21 @@ def render_dual_stem_scene(
     out_b = resolve_project_file(project_dir, scene["stems"]["host_b_wav"])
     pcm.write_wav(stem_a, SAMPLE_RATE_NATIVE, out_a)
     pcm.write_wav(stem_b, SAMPLE_RATE_NATIVE, out_b)
+
+    # Save alternate takes from a multi-take parallel pass at the top of take_history for instant A/B compare.
+    if alternate_takes:
+        for alt in reversed(alternate_takes):
+            save_archived_scene_take(
+                project_dir,
+                scene,
+                stem_a=alt["stem_a"],
+                stem_b=alt["stem_b"],
+                guidance_scale=float(alt.get("guidance") or eff_guidance),
+                director_tweak=eff_tweak,
+                render_transcript=alt.get("tx"),
+                decision=alt.get("decision"),
+                label=f"Take {int(alt['take_num'])}/{generated_takes}",
+            )
 
     scene["duration_samples"] = int(len(stem_a))
     scene["target_duration_s"] = eff_duration_s
@@ -2770,6 +2976,8 @@ def render_dual_stem_scene(
         "needs_retake": needs_retake,
         "take_history": list(scene.get("take_history") or []),
         "attempts": attempts_used,
+        "num_takes": generated_takes,
+        "kept_take": kept_take,
         "frames": int(len(stem_a) // FRAME_SAMPLES),
         "duration_s": round(len(stem_a) / float(SAMPLE_RATE_NATIVE), 3),
         "host_a_wav": str(out_a),
@@ -2786,6 +2994,7 @@ def render_dual_stem_scenes_batch(
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     parallel_scenes: int | None = None,
+    num_takes: int = 1,
     guidance_scale: float | None = None,
     director_tweak: str | None = None,
     target_duration_s: int | None = None,
@@ -2795,16 +3004,18 @@ def render_dual_stem_scenes_batch(
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> list[dict[str, Any]]:
-    """Render 1 or more podcast chapters, running up to `parallel_scenes` concurrently on vLLM-Omni (`haru_vllm`)."""
+    """Render 1 or more podcast chapters, running up to `parallel_scenes` chapters or `num_takes` parallel takes on vLLM-Omni (`haru_vllm`)."""
     if not scene_indices:
         return []
     cfg = HaruServerConfig.from_project(project)
     serving_cfg = project.get("serving") if isinstance(project.get("serving"), dict) else {}
+    eff_takes = max(1, min(MAX_PARALLEL_TAKES, int(num_takes or 1)))
     req_par = parallel_scenes if parallel_scenes is not None else int(serving_cfg.get("parallel_scenes") or DEFAULT_PARALLEL_SCENES)
+    max_ch_par = max(1, MAX_PARALLEL_SCENES // eff_takes)
     eff_parallel = (
         1
         if len(scene_indices) <= 1 or cfg.backend != "haru_vllm"
-        else max(1, min(MAX_PARALLEL_SCENES, int(req_par), len(scene_indices)))
+        else max(1, min(max_ch_par, int(req_par), len(scene_indices)))
     )
     total = len(scene_indices)
 
@@ -2825,12 +3036,16 @@ def render_dual_stem_scenes_batch(
         results: list[dict[str, Any]] = []
         for step_num, idx in enumerate(scene_indices, start=1):
             sid = project["scenes"][idx]["scene_id"]
-            _push_progress(step_num - 1, {sid: 0.02}, stage=f"Rendering {sid}")
-            report(f"Rendering {sid} ({step_num}/{total})…")
+            stage_lbl = f"Regenerating {sid} ({eff_takes}× takes)" if eff_takes > 1 else f"Rendering {sid}"
+            _push_progress(step_num - 1, {sid: 0.02}, stage=stage_lbl)
+            if eff_takes > 1:
+                report(f"Regenerating {sid} ({eff_takes} takes · {step_num}/{total})…")
+            else:
+                report(f"Rendering {sid} ({step_num}/{total})…")
 
-            def _seq_frame_prog(elapsed_s: float, target_s: float, _sid=sid, _done=step_num - 1) -> None:
+            def _seq_frame_prog(elapsed_s: float, target_s: float, _sid=sid, _done=step_num - 1, _stage=stage_lbl) -> None:
                 frac = min(0.96, elapsed_s / max(1.0, target_s))
-                _push_progress(_done, {_sid: frac}, stage=f"Rendering {_sid}")
+                _push_progress(_done, {_sid: frac}, stage=_stage)
 
             res = render_dual_stem_scene(
                 project,
@@ -2846,6 +3061,7 @@ def render_dual_stem_scenes_batch(
                 chain_prev_scene=True,
                 ensure_server_ready=(step_num == 1),
                 auto_qc=auto_qc,
+                num_takes=eff_takes,
                 on_frame_progress=_seq_frame_prog,
                 report=report,
             )
@@ -2922,6 +3138,7 @@ def render_dual_stem_scenes_batch(
             ensure_server_ready=False,
             auto_qc=auto_qc,
             max_auto_retries=0,
+            num_takes=eff_takes,
             on_frame_progress=_par_frame_prog,
             report=_scene_report,
         )

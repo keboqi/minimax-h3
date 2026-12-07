@@ -902,6 +902,14 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         parallel_override = int(body["parallel_scenes"]) if body.get("parallel_scenes") is not None else None
         if parallel_override is not None:
             parallel_override = max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override))
+        raw_takes = body.get("takes") if body.get("takes") is not None else body.get("num_takes")
+        if raw_takes is not None:
+            try:
+                takes_count = max(1, min(podcast_schema.MAX_PARALLEL_TAKES, int(raw_takes)))
+            except (TypeError, ValueError) as exc:
+                raise H3Error(f"takes must be an integer between 1 and {podcast_schema.MAX_PARALLEL_TAKES}.") from exc
+        else:
+            takes_count = 1
 
         indices = _resolve_scene_indices(proj, scene_id, require_match=True)
         if not scene_id and only_pending:
@@ -916,12 +924,18 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             ]
             if not indices:
                 raise H3Error("All chapters are already rendered and none are flagged for retake.")
+        is_vllm = proj["serving"].get("backend") == "haru_vllm"
+        max_ch_par = max(1, podcast_schema.MAX_PARALLEL_SCENES // takes_count)
         eff_par = (
             1
-            if len(indices) <= 1 or proj["serving"].get("backend") != "haru_vllm"
-            else max(1, min(podcast_schema.MAX_PARALLEL_SCENES, parallel_override or int(proj["serving"].get("parallel_scenes") or podcast_schema.DEFAULT_PARALLEL_SCENES), len(indices)))
+            if len(indices) <= 1 or not is_vllm
+            else max(1, min(max_ch_par, parallel_override or int(proj["serving"].get("parallel_scenes") or podcast_schema.DEFAULT_PARALLEL_SCENES), len(indices)))
         )
-        mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"
+        if takes_count > 1:
+            take_mode = f"{takes_count}× parallel takes" if is_vllm else f"{takes_count} sequential takes"
+            mode_note = f"{eff_par}× parallel chapters · {take_mode}" if eff_par > 1 else take_mode
+        else:
+            mode_note = f"{eff_par}× parallel" if eff_par > 1 else "sequential"
 
         def _do(active_run: PageRun):
             cur = st.load(id)
@@ -963,6 +977,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 free_gpu=services.free_gpu,
                 hf_token=services.hf_token(),
                 parallel_scenes=parallel_override,
+                num_takes=takes_count,
                 guidance_scale=float(guidance_override) if guidance_override is not None else None,
                 director_tweak=str(tweak_override) if tweak_override is not None else None,
                 target_duration_s=int(duration_override) if duration_override is not None else None,
@@ -980,9 +995,15 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 report=lambda m: setattr(active_run, "status", m),
             )
             _set_run_progress(active_run.id, stage="Render complete", current=len(indices), total=len(indices), percent=100, active_scenes=[])
-            active_run.message = (
-                f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
-            )
+            if takes_count > 1 and len(indices) == 1:
+                done_sid = cur["scenes"][indices[0]]["scene_id"]
+                active_run.message = (
+                    f"Regenerated {takes_count} takes for {done_sid} ({mode_note}; best active, alternates saved for A/B compare). Downstream offsets rippled automatically."
+                )
+            else:
+                active_run.message = (
+                    f"Rendered {len(indices)} dual-stem chapter(s) ({mode_note}). Downstream offsets rippled automatically."
+                )
             active_run.status = "Done."
             yield active_run.status
 
