@@ -20,7 +20,7 @@ from h3_app.audio.transcribe import TranscriptionResult
 from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_app.jobs import JOBS
-from h3_app.podcast import decision as podcast_decision, haru_serving, live, planner, post, schema, speakers
+from h3_app.podcast import decision as podcast_decision, haru_serving, live, planner, post, schema, sfx_policy, speakers
 from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
 from h3_ui.podcast import PodcastPageServices, install_podcast_page
 
@@ -4560,6 +4560,259 @@ class PodcastRoadmapTests(unittest.TestCase):
         hist_after = unpin_arch.json()["project"]["scenes"][0]["take_history"]
         second_after = next(tk for tk in hist_after if tk["take_id"] == second_id)
         self.assertFalse(bool(second_after.get("pinned", False)))
+
+    def test_content_adaptive_sfx_profiles_and_low_to_rich_level_budgets(self) -> None:
+        # 1) Auto-detection adapts cleanly across Professional, Comedy, Kids, Adults/Chill, and Storytelling (EN + ZH).
+        cases = [
+            (
+                {"title": "Ep 12 · Distributed GPU Architecture", "topic_or_draft": "Deep-dive software engineering benchmarks and enterprise cloud workflows."},
+                "professional",
+            ),
+            (
+                {"title": "Absurd Startup Roast", "topic_or_draft": "Hilarious comedy banter roasting ridiculous Silicon Valley pitches with deadpan jokes."},
+                "comedy",
+            ),
+            (
+                {"title": "睡前故事 · 会飞的小恐龙", "topic_or_draft": "给小朋友讲一个温暖神奇的儿童童话故事，魔法森林里的小动物冒险。"},
+                "kids",
+            ),
+            (
+                {"title": "Midnight Coffee & Modern Relationships", "topic_or_draft": "Candid late-night adult talk about dating, burnout, and pop culture over wine."},
+                "adult_chill",
+            ),
+            (
+                {"title": "Case File 09 · The Europa Signal", "topic_or_draft": "An eerie sci-fi mystery investigation into an unsolved deep-space signal."},
+                "storytelling",
+            ),
+        ]
+        for proj_stub, expected_prof in cases:
+            inferred, reason = sfx_policy.infer_sound_profile(proj_stub)
+            self.assertEqual(inferred, expected_prof, f"Expected {expected_prof} for {proj_stub['title']}, got {inferred} ({reason})")
+            self.assertTrue(reason)
+
+        # 2) SFX level scales monotonically from Low -> Balanced -> Rich and gates roles cleanly.
+        for prof in sfx_policy.SFX_CONCRETE_PROFILES:
+            lo_min, lo_max = sfx_policy.cue_budget_for(prof, "low", 4)
+            bal_min, bal_max = sfx_policy.cue_budget_for(prof, "balanced", 4)
+            rich_min, rich_max = sfx_policy.cue_budget_for(prof, "rich", 4)
+            self.assertLessEqual(lo_max, bal_max)
+            self.assertLess(bal_max, rich_max)
+            self.assertLessEqual(lo_min, bal_min)
+            self.assertLess(bal_min, rich_min)
+
+        # Low level never allows continuous beds; Professional never allows cartoon comic stings.
+        self.assertNotIn("underscore_bed", sfx_policy.SFX_PROFILE_SPECS["kids"]["allowed_roles"]["low"])
+        self.assertIn("underscore_bed", sfx_policy.SFX_PROFILE_SPECS["kids"]["allowed_roles"]["rich"])
+        self.assertIn("story_foley", sfx_policy.SFX_PROFILE_SPECS["kids"]["allowed_roles"]["rich"])
+        self.assertNotIn("comic_sting", sfx_policy.SFX_PROFILE_SPECS["professional"]["allowed_roles"]["rich"])
+        self.assertIn("comic_sting", sfx_policy.SFX_PROFILE_SPECS["comedy"]["allowed_roles"]["balanced"])
+
+        # 3) build_sfx_prompt injects resolved profile, level guidance, overlap bursts, and beat hints.
+        proj = schema.new_project_payload("Funny Roast Night")
+        proj["topic_or_draft"] = "Comedy banter and absurd jokes about over-engineered gadgets."
+        proj["scenes"] = [
+            schema.normalize_scene({
+                "scene_id": "sc_01",
+                "title": "The Wi-Fi Toaster Pitch",
+                "display_script": [
+                    {"speaker": "host_a", "cue": "Deadpan absurd pitch", "text": "Our smart toaster charges a monthly cloud subscription."},
+                    {"speaker": "host_b", "cue": "Laugh + roast", "text": "Haha, wait you pay ten dollars a month to burn bread?"},
+                ],
+                "words": [
+                    {"id": "w_0", "speaker": "host_a", "word": "Smart", "start_ms": 100, "end_ms": 380},
+                    {"id": "w_1", "speaker": "host_a", "word": "toaster", "start_ms": 400, "end_ms": 750},
+                    {"id": "w_2", "speaker": "host_b", "word": "Haha", "start_ms": 500, "end_ms": 820},
+                    {"id": "w_3", "speaker": "host_b", "word": "seriously?", "start_ms": 1400, "end_ms": 1800},
+                ],
+            }, 0)
+        ]
+        prompt_rich = planner.build_sfx_prompt(proj, level="rich")
+        self.assertIn("COMEDY / FUNNY BANTER", prompt_rich)
+        self.assertIn("RICH / IMMERSIVE DENSITY", prompt_rich)
+        self.assertIn("comic_sting", prompt_rich)
+        self.assertIn("[OVERLAP]", prompt_rich)
+        self.assertIn("[GAP 580ms]", prompt_rich)
+        self.assertIn("Beats: Deadpan absurd pitch | Laugh + roast", prompt_rich)
+
+    def test_stereo_sfx_role_layered_ducking_bed_looping_onset_trim_and_motif_reuse(self) -> None:
+        from h3_app.audio.sfx import SoundEffectTake
+
+        store = schema.PodcastStore.for_runtime(self.runtime)
+        proj = store.create(example=True)
+        pdir = store.project_dir(proj["project_id"])
+        proj["scenes"] = proj["scenes"][:2]
+
+        sr = 24000
+        dur_s = 3.0
+        n = int(dur_s * sr)
+        t = np.linspace(0.0, dur_s, n, endpoint=False, dtype=np.float32)
+
+        # Active dialogue across entire scene 0 to verify role-layered ducking (bed ducks deeper than comic_sting).
+        speech = (0.25 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+        for sc in proj["scenes"]:
+            sc["duration_samples"] = n
+            pcm.write_wav(speech, sr, pdir / sc["stems"]["host_a_wav"])
+            pcm.write_wav(np.zeros(n, dtype=np.float32), sr, pdir / sc["stems"]["host_b_wav"])
+            sc["words"] = [{"id": "w_0", "speaker": "host_a", "word": "Hello", "start_ms": 200, "end_ms": 500}]
+
+        # 1) Stereo pan + onset-trimming on comic_sting (0.35 s leading silence should be trimmed so hit lands near 200 ms).
+        sting_raw = np.concatenate([
+            np.zeros(int(0.35 * sr), dtype=np.float32),
+            (0.45 * np.sin(2.0 * np.pi * 880.0 * np.linspace(0.0, 0.5, int(0.5 * sr), endpoint=False, dtype=np.float32))),
+        ])
+        sting_path = pdir / "scenes/sc_01/sfx_01.wav"
+        pcm.write_wav(sting_raw, sr, sting_path)
+
+        proj["scenes"][0]["sfx_cues"] = [{
+            "cue_id": "sfx_01",
+            "role": "comic_sting",
+            "anchor_word_id": "w_0",
+            "offset_ms": 0,
+            "prompt": "Snappy comic rimshot",
+            "duration_s": 0.6,
+            "gain_db": -10.0,
+            "pan": 0.85,  # strong right pan
+            "loop": False,
+            "muted": False,
+            "file": "scenes/sc_01/sfx_01.wav",
+        }]
+        sfx_wav = post.composite_scene_sfx(proj, pdir, 0)
+        stereo, rate = pcm.decode_wav(sfx_wav.read_bytes(), keep_channels=True)
+        self.assertEqual(rate, sr)
+        self.assertEqual(stereo.ndim, 2)
+        self.assertEqual(stereo.shape[1], 2)
+        # Because leading 350ms silence was onset-trimmed, energy should appear right around 220–450ms!
+        window = stereo[int(0.22 * sr) : int(0.45 * sr)]
+        left_rms = speakers.rms(window[:, 0])
+        right_rms = speakers.rms(window[:, 1])
+        self.assertGreater(right_rms, 0.01)
+        self.assertGreater(right_rms, left_rms * 2.5)
+
+        # 2) Seamless looping on underscore_bed: 0.8s clip looped across 2.8s duration produces audio throughout.
+        bed_short = (0.3 * np.sin(2.0 * np.pi * 320.0 * np.linspace(0.0, 0.8, int(0.8 * sr), endpoint=False, dtype=np.float32)))
+        pcm.write_wav(bed_short, sr, pdir / "scenes/_motifs/bed_main.wav")
+        proj["scenes"][0]["sfx_cues"] = [{
+            "cue_id": "sfx_bed",
+            "role": "underscore_bed",
+            "motif_id": "bed_main",
+            "anchor_word_id": "w_0",
+            "offset_ms": -200,
+            "prompt": "Warm steady lo-fi bed",
+            "duration_s": 2.8,
+            "gain_db": -16.0,
+            "pan": 0.0,
+            "loop": True,
+            "muted": False,
+            "file": "scenes/_motifs/bed_main.wav",
+        }]
+        bed_wav = post.composite_scene_sfx(proj, pdir, 0)
+        bed_stereo, _ = pcm.decode_wav(bed_wav.read_bytes(), keep_channels=True)
+        # Looped past 0.8 s -> still clearly audible around 1.8–2.4 s!
+        self.assertGreater(speakers.rms(bed_stereo[int(1.8 * sr) : int(2.4 * sr), 0]), 0.002)
+
+        # 3) Shared episode motif renders ONCE across multiple chapters via rendered_motifs cache.
+        for sc in proj["scenes"]:
+            sc["sfx_cues"] = [{
+                "cue_id": "sfx_bridge",
+                "role": "chapter_transition",
+                "motif_id": "chapter_bridge",
+                "anchor_word_id": "w_0",
+                "offset_ms": 0,
+                "prompt": "Warm marimba bridge",
+                "duration_s": 1.8,
+                "gain_db": -11.0,
+                "pan": 0.0,
+                "loop": False,
+                "muted": False,
+                "file": "scenes/_motifs/chapter_bridge.wav",
+            }]
+        src_clip = self.root / "bridge_gen.wav"
+        src_clip.write_bytes(_tone_wav_bytes(2.0, freq=440.0))
+        gen_calls = {"n": 0}
+
+        def fake_gen(_prompt, dur, **_kw):
+            gen_calls["n"] += 1
+            return [SoundEffectTake(src_clip, "bridge", int(dur))]
+
+        shared_motifs: set[str] = set()
+        with mock.patch("h3_app.podcast.haru_serving.evict_haru_server"), \
+                mock.patch("h3_app.audio.sfx.generate_sfx_takes", side_effect=fake_gen):
+            post.render_scene_sfx_cues(proj, pdir, 0, self.runtime, rendered_motifs=shared_motifs, free_gpu=lambda: None)
+            post.render_scene_sfx_cues(proj, pdir, 1, self.runtime, rendered_motifs=shared_motifs, free_gpu=lambda: None)
+
+        self.assertEqual(gen_calls["n"], 1, "Shared chapter_bridge motif should synthesize once across chapters")
+        self.assertTrue((pdir / "scenes/_motifs/chapter_bridge.wav").is_file())
+
+        # 4) Step 5 mixdown preserves stereo Track 3 WAV.
+        mix_info = post.build_episode_stems_and_master(proj, pdir)
+        t3_samples, _ = pcm.decode_wav(Path(mix_info["track_3_sfx"]).read_bytes(), keep_channels=True)
+        self.assertEqual(t3_samples.ndim, 2)
+        self.assertEqual(t3_samples.shape[1], 2)
+
+    def test_adaptive_sfx_api_routes_and_gate4_level_thresholds(self) -> None:
+        boot = self.client.get("/podcast/api/boot").json()
+        self.assertGreaterEqual(len(boot.get("sfx_profiles") or []), 6)
+        self.assertEqual([x["id"] for x in boot["sfx_levels"]], ["auto", "low", "balanced", "rich"])
+        self.assertGreaterEqual(len(boot.get("sfx_roles") or []), 10)
+        self.assertGreaterEqual(len(boot.get("sfx_presets") or []), 15)
+
+        created = self.client.post("/podcast/api/projects", json={"title": "Kids Dinosaur Adventure"}).json()
+        pid = created["project"]["project_id"]
+        # Update topic to kids storytime & add 2 scenes -> auto-detect resolves to kids + rich!
+        patched = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={
+                "topic_or_draft": "A magical bedtime storytime podcast for kids about a friendly dinosaur.",
+                "scenes": [
+                    {"scene_id": "sc_01", "order": 0, "title": "The Magic Forest", "display_script": [{"speaker": "host_a", "text": "Once upon a time!"}]},
+                    {"scene_id": "sc_02", "order": 1, "title": "Goodnight Dino", "display_script": [{"speaker": "host_b", "text": "Sweet dreams!"}]},
+                ],
+            },
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        pdata = patched.json()
+        self.assertEqual(pdata["sfx_resolved"]["profile"], "kids")
+        self.assertEqual(pdata["sfx_resolved"]["level"], "rich")
+
+        # Manual override to Low level updates cue budget immediately via PATCH sfx_bus.
+        low_patch = self.client.patch(
+            f"/podcast/api/project?id={pid}",
+            json={"sfx_bus": {"profile": "kids", "level": "low"}},
+        ).json()
+        self.assertEqual(low_patch["sfx_resolved"]["level"], "low")
+        self.assertLess(low_patch["sfx_resolved"]["cue_budget"]["max"], pdata["sfx_resolved"]["cue_budget"]["max"])
+
+        # Propose route persists sound_identity and respects level-calibrated Gate 4 thresholds:
+        # a cue scoring 0.42 is kept at Rich (min_fit=0.36) but pruned at Low (min_fit=0.55).
+        reply_json = json.dumps({
+            "sound_identity": {"profile": "kids", "level": "rich", "mood": "Playful magical wonder", "palette": "Glockenspiel and ukulele"},
+            "sfx_cues": [{
+                "scene_id": "sc_01",
+                "cue_id": "sfx_01",
+                "role": "story_foley",
+                "anchor_word_id": "",
+                "offset_ms": 0,
+                "prompt": "Gentle magical forest sparkle chime, clean dry studio mix, no speech, no vocals",
+                "duration_s": 2.0,
+                "gain_db": -12.0,
+            }],
+        })
+
+        def fake_decide(_q, _b, **_kw):
+            return {"fit_sc_01_sfx_01": {"type": "noul", "noul": 0.42}}
+
+        with mock.patch.dict(os.environ, {"H3_DECISION": "1", "GEMINI_API_KEY": "test-key"}), \
+                mock.patch("h3_app.podcast.planner._request_plan", return_value=(reply_json, "ok")), \
+                mock.patch("h3_app.llm.decisions.decide", side_effect=fake_decide):
+            res_rich = self.client.post(f"/podcast/api/project/sfx/propose?id={pid}", json={"profile": "kids", "level": "rich"})
+            res_low = self.client.post(f"/podcast/api/project/sfx/propose?id={pid}", json={"profile": "kids", "level": "low"})
+
+        self.assertEqual(res_rich.status_code, 200, res_rich.text)
+        self.assertEqual(res_low.status_code, 200, res_low.text)
+        self.assertEqual(res_rich.json()["decision"]["kept"], 1)
+        self.assertEqual(res_rich.json()["project"]["sfx_identity"]["mood"], "Playful magical wonder")
+        self.assertEqual(res_low.json()["decision"]["kept"], 0)
+        self.assertEqual(res_low.json()["decision"]["dropped"], 1)
 
 
 if __name__ == "__main__":

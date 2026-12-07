@@ -121,6 +121,8 @@
     showJson: false,
     showCardPreview: false,
     sfxScope: "all",
+    sfxResolved: null,
+    sfxPresetsAll: false,
     retryTakes: 1,
     takePreview: { sceneId: "", takeId: "", a: null, b: null },
     dirty: false,
@@ -280,9 +282,15 @@
 
   const SFX_ROLE_LABELS = {
     intro_stinger: "Intro",
+    intro_bed: "Intro Bed",
     chapter_transition: "Transition",
     reveal_accent: "Reveal",
+    comic_sting: "Comic",
+    story_foley: "Foley",
+    underscore_bed: "Underscore",
+    ambience_bed: "Ambience",
     outro_stinger: "Outro",
+    outro_bed: "Outro Bed",
   };
 
   function markDirty() {
@@ -635,6 +643,7 @@
     if (data.speakers && state.boot) state.boot.speakers = data.speakers;
     if (data.project) state.project = data.project;
     if (data.timeline) state.timeline = data.timeline;
+    if (data.sfx_resolved) state.sfxResolved = data.sfx_resolved;
     if (data.exports) state.exports = data.exports;
     if ("mix_stamp" in data) state.mixStamp = data.mix_stamp || "";
     if (data.vram) state.vram = data.vram;
@@ -1775,16 +1784,79 @@
       tokChip.textContent = `~${_estimateCompactSfxTokens(scoped)} tokens (compact)`;
     }
 
-    // Quick-add zero-token broadcast SFX presets
+    // Adaptive Sound Style & SFX Level (Low -> Rich) controls
+    const sfxBus = state.project.sfx_bus || { profile: "auto", level: "auto", gain_db: 0, pan: 0 };
+    const profileSel = $("sfx-profile-select");
+    if (profileSel) {
+      const profiles = state.boot?.sfx_profiles || [];
+      if (profiles.length && profileSel.options.length !== profiles.length) {
+        profileSel.replaceChildren(...profiles.map((p) => h("option", { value: p.id, text: p.label })));
+      }
+      profileSel.value = sfxBus.profile || "auto";
+      profileSel.disabled = jobBusy;
+    }
+    const levelSel = $("sfx-level-select");
+    if (levelSel) {
+      const levels = state.boot?.sfx_levels || [];
+      if (levels.length && levelSel.options.length !== levels.length) {
+        levelSel.replaceChildren(...levels.map((l) => h("option", { value: l.id, text: l.label })));
+      }
+      levelSel.value = sfxBus.level || "auto";
+      levelSel.disabled = jobBusy;
+    }
+    const resolved = state.sfxResolved || {
+      requested_profile: sfxBus.profile || "auto",
+      requested_level: sfxBus.level || "auto",
+      profile: "professional",
+      profile_short_label: "Professional",
+      level: "balanced",
+      level_short_label: "Balanced",
+      cue_budget: { min: 3, max: 6 },
+      palette: "",
+      reason: "",
+    };
+    const budgetChip = $("sfx-budget-chip");
+    if (budgetChip) {
+      const autoTag = resolved.requested_profile === "auto" ? "Auto → " : "";
+      const bMin = resolved.cue_budget?.min ?? 3;
+      const bMax = resolved.cue_budget?.max ?? 6;
+      budgetChip.textContent = `${autoTag}${resolved.profile_short_label} · ${resolved.level_short_label} · ${bMin}–${bMax} cues`;
+    }
+    const summaryEl = $("sfx-adaptive-summary");
+    if (summaryEl) {
+      const ident = state.project.sfx_identity;
+      const parts = [];
+      if (resolved.reason) parts.push(resolved.reason);
+      if (ident?.mood) parts.push(`Mood: ${ident.mood}`);
+      const pal = ident?.palette || resolved.palette || "";
+      if (pal) parts.push(`Palette: ${pal}`);
+      summaryEl.textContent = parts.join(" · ") || "Auto-adapts instruments, beds, and cue density to episode content.";
+    }
+
+    // Quick-add zero-token style-matched SFX presets
     const presetBar = $("sfx-presets-bar");
+    const presetsHeading = $("sfx-presets-heading");
+    const allStylesBtn = $("btn-sfx-presets-all");
+    if (allStylesBtn) {
+      allStylesBtn.setAttribute("aria-pressed", String(Boolean(state.sfxPresetsAll)));
+    }
+    if (presetsHeading) {
+      presetsHeading.textContent = state.sfxPresetsAll
+        ? "Quick Presets · All Styles"
+        : `Quick Presets · ${resolved.profile_short_label}`;
+    }
     if (presetBar) {
-      const presets = state.boot?.sfx_presets || [];
-      presetBar.replaceChildren(...presets.map((preset) =>
+      const allPresets = state.boot?.sfx_presets || [];
+      const matching = state.sfxPresetsAll
+        ? allPresets
+        : allPresets.filter((p) => !p.profile || p.profile === resolved.profile);
+      const visiblePresets = matching.length ? matching : allPresets;
+      presetBar.replaceChildren(...visiblePresets.map((preset) =>
         h("button", {
           type: "button",
           class: "btn btn-xs",
           disabled: !sc || jobBusy,
-          title: `${preset.reason} (${preset.duration_s}s, ${preset.gain_db} dB)`,
+          title: `${preset.reason} (${preset.duration_s}s, ${preset.gain_db} dB${preset.motif_id ? `, motif: ${preset.motif_id}` : ""})`,
           text: `+ ${preset.label}`,
           onclick: guard(async () => {
             if (!state.project || !sc) return;
@@ -1793,7 +1865,8 @@
             if (preset.anchor_hint === "start" && words.length) anchorId = words[0].id;
             else if (preset.anchor_hint === "end" && words.length) anchorId = words[words.length - 1].id;
             const cid = nextUniqueId("sfx", (sc.sfx_cues || []).map((c) => c.cue_id));
-            sc.sfx_cues.push({
+            const motifId = String(preset.motif_id || "").trim();
+            const newCue = {
               cue_id: cid,
               role: preset.role,
               reason: preset.reason,
@@ -1802,9 +1875,13 @@
               prompt: preset.prompt,
               duration_s: preset.duration_s,
               gain_db: preset.gain_db,
+              pan: Number(preset.pan || 0),
+              loop: Boolean(preset.loop),
               muted: false,
-              file: `scenes/${sc.scene_id}/${cid}.wav`,
-            });
+              file: motifId ? `scenes/_motifs/${motifId}.wav` : `scenes/${sc.scene_id}/${cid}.wav`,
+            };
+            if (motifId) newCue.motif_id = motifId;
+            sc.sfx_cues.push(newCue);
             state.selectedCueIdx = sc.sfx_cues.length - 1;
             activateSfxTab("tab-sfx-cues");
             await persistProject();
@@ -1875,6 +1952,8 @@
     listEl.replaceChildren(...cues.map((c, idx) => {
       const tlCue = tlCueMap.get(c.cue_id);
       const roleLabel = SFX_ROLE_LABELS[c.role] || "";
+      const panNote = Math.abs(Number(c.pan || 0)) >= 0.05 ? ` · ${fmtPan(Number(c.pan))}` : "";
+      const loopNote = c.loop ? " · loop" : "";
       return h("div", { class: `cue-row ${idx === state.selectedCueIdx ? "is-active" : ""} ${c.muted ? "is-muted" : ""}` },
         h("button", {
           type: "button",
@@ -1884,10 +1963,11 @@
           h("div", { class: "row-gap-sm wrap-gap" },
             h("strong", { class: "small", text: c.cue_id }),
             roleLabel ? h("span", { class: "chip", text: roleLabel }) : null,
+            c.motif_id ? h("span", { class: "chip-outline mono", text: `#${c.motif_id}` }) : null,
             h("span", { class: `chip ${tlCue?.rendered ? "chip-ok" : "chip-outline"}`, text: tlCue?.rendered ? "Ready" : "Pending" }),
           ),
           h("div", { class: "small", text: c.reason || c.prompt.slice(0, 48) }),
-          h("div", { class: "mono small muted", text: `${c.anchor_word_id || "start"} (${c.offset_ms >= 0 ? "+" : ""}${c.offset_ms}ms) · ${c.duration_s}s · ${c.gain_db} dB` }),
+          h("div", { class: "mono small muted", text: `${c.anchor_word_id || "start"} (${c.offset_ms >= 0 ? "+" : ""}${c.offset_ms}ms) · ${c.duration_s}s · ${c.gain_db} dB${panNote}${loopNote}` }),
         ),
         h("button", {
           type: "button",
@@ -1915,6 +1995,16 @@
         roleBadge.textContent = lbl;
         roleBadge.hidden = !lbl;
       }
+      const roleSel = $("cue-edit-role");
+      if (roleSel) {
+        const roles = state.boot?.sfx_roles || [];
+        if (roles.length && roleSel.options.length !== roles.length) {
+          roleSel.replaceChildren(...roles.map((r) => h("option", { value: r.id, text: r.label })));
+        }
+        roleSel.value = cue.role || "reveal_accent";
+      }
+      const motifIn = $("cue-edit-motif");
+      if (motifIn) motifIn.value = cue.motif_id || "";
       const reasonEl = $("cue-edit-reason");
       if (reasonEl) {
         reasonEl.textContent = cue.reason || "";
@@ -1941,6 +2031,12 @@
       $("cue-edit-dur").value = String(cue.duration_s || 2.0);
       $("cue-edit-gain").value = String(cue.gain_db ?? -10.0);
       $("cue-edit-gain-val").textContent = `${Number(cue.gain_db ?? -10).toFixed(1)} dB`;
+      const panIn = $("cue-edit-pan");
+      const panVal = $("cue-edit-pan-val");
+      if (panIn) panIn.value = String(cue.pan ?? 0.0);
+      if (panVal) panVal.textContent = fmtPan(Number(cue.pan ?? 0.0));
+      const loopIn = $("cue-edit-loop");
+      if (loopIn) loopIn.checked = Boolean(cue.loop);
     }
   }
 
@@ -2758,6 +2854,27 @@
     ["tab-sfx-llm", "panel-sfx-llm"],
   ]);
 
+  $("sfx-profile-select")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.sfx_bus = { ...(state.project.sfx_bus || {}), profile: e.target.value || "auto" };
+    await persistProject({ sfx_bus: state.project.sfx_bus });
+    const r = state.sfxResolved;
+    toast(`SFX style set to ${r ? `${r.profile_short_label} (${r.level_short_label})` : e.target.value}.`);
+  }));
+
+  $("sfx-level-select")?.addEventListener("change", guard(async (e) => {
+    if (!state.project) return;
+    state.project.sfx_bus = { ...(state.project.sfx_bus || {}), level: e.target.value || "auto" };
+    await persistProject({ sfx_bus: state.project.sfx_bus });
+    const r = state.sfxResolved;
+    toast(`SFX level set to ${r ? `${r.level_short_label} (target ${r.cue_budget?.min}–${r.cue_budget?.max} cues)` : e.target.value}.`);
+  }));
+
+  $("btn-sfx-presets-all")?.addEventListener("click", () => {
+    state.sfxPresetsAll = !state.sfxPresetsAll;
+    renderStep4Align();
+  });
+
   $("sfx-propose-scope")?.addEventListener("change", (e) => {
     state.sfxScope = e.target.value === "scene" ? "scene" : "all";
     renderStep4Align();
@@ -2797,8 +2914,10 @@
     if (!state.project) return;
     const sc = activeScene();
     const scopedId = state.sfxScope === "scene" && sc ? sc.scene_id : null;
+    const reqProfile = $("sfx-profile-select")?.value || state.project.sfx_bus?.profile || "auto";
+    const reqLevel = $("sfx-level-select")?.value || state.project.sfx_bus?.level || "auto";
     const statusText = $("sfx-propose-status-text");
-    if (statusText) statusText.textContent = scopedId ? `Analyzing ${scopedId} pauses & proposing SFX…` : "Analyzing episode pauses & proposing broadcast SFX…";
+    if (statusText) statusText.textContent = scopedId ? `Analyzing ${scopedId} vibe & pauses for adaptive SFX…` : "Analyzing episode vibe & pauses for adaptive SFX…";
     await withBusyOp(
       "sfx_propose",
       "btn-propose-sfx",
@@ -2807,13 +2926,15 @@
         await flushDirty();
         const res = await api.post(projectUrl("/project/sfx/propose"), {
           scene_id: scopedId,
+          profile: reqProfile,
+          level: reqLevel,
           writer: currentWriterPayload(),
         });
         setProjectPayload(res);
         activateSfxTab("tab-sfx-cues");
         toast(res.status);
       },
-      { bannerStage: "SFX Planner", bannerText: scopedId ? `Proposing sparse broadcast SFX for ${scopedId}…` : "Proposing sparse broadcast SFX from compact turn/gap transcript…" },
+      { bannerStage: "SFX Planner", bannerText: scopedId ? `Proposing adaptive SFX for ${scopedId}…` : "Proposing content-adaptive SFX from compact turn/overlap/gap transcript…" },
     );
   }));
 
@@ -2821,10 +2942,17 @@
     if (!state.project) return;
     const sc = activeScene();
     const scopedId = state.sfxScope === "scene" && sc ? sc.scene_id : null;
-    const res = await api.post(projectUrl("/project/sfx/prompt"), { scene_id: scopedId });
+    const reqProfile = $("sfx-profile-select")?.value || state.project.sfx_bus?.profile || "auto";
+    const reqLevel = $("sfx-level-select")?.value || state.project.sfx_bus?.level || "auto";
+    const res = await api.post(projectUrl("/project/sfx/prompt"), {
+      scene_id: scopedId,
+      profile: reqProfile,
+      level: reqLevel,
+    });
     await copyText(res.prompt);
     const tok = res.estimated_tokens ? ` (~${res.estimated_tokens} tokens)` : "";
-    toast(`Compact SFX planner prompt copied${tok}. Paste into any chat model and paste its JSON reply below.`);
+    const tag = res.resolved ? ` [${res.resolved.profile_short_label} · ${res.resolved.level_short_label}]` : "";
+    toast(`Adaptive SFX planner prompt copied${tag}${tok}. Paste into any chat model and paste its JSON reply below.`);
   }));
 
   $("btn-parse-sfx-reply").addEventListener("click", guard(async () => {
@@ -2861,17 +2989,33 @@
   }));
 
   $("cue-edit-gain").addEventListener("input", (e) => { $("cue-edit-gain-val").textContent = `${Number(e.target.value).toFixed(1)} dB`; });
+  $("cue-edit-pan")?.addEventListener("input", (e) => { $("cue-edit-pan-val").textContent = fmtPan(Number(e.target.value)); });
   $("btn-nudge-minus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) - 50); });
   $("btn-nudge-plus").addEventListener("click", () => { $("cue-edit-offset").value = String(Number($("cue-edit-offset").value || 0) + 50); });
+
+  function applyCueEditorTo(cue, sc) {
+    cue.role = $("cue-edit-role")?.value || cue.role || "reveal_accent";
+    const rawMotif = ($("cue-edit-motif")?.value || "").trim().replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^[_-]+|[_-]+$/g, "").slice(0, 40);
+    if (rawMotif) {
+      cue.motif_id = rawMotif;
+      cue.file = `scenes/_motifs/${rawMotif}.wav`;
+    } else {
+      delete cue.motif_id;
+      cue.file = `scenes/${sc.scene_id}/${cue.cue_id}.wav`;
+    }
+    cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
+    cue.offset_ms = Number($("cue-edit-offset").value || 0);
+    cue.duration_s = Number($("cue-edit-dur").value || 2.0);
+    cue.gain_db = Number($("cue-edit-gain").value || -10.5);
+    cue.pan = Number($("cue-edit-pan")?.value || 0);
+    cue.loop = Boolean($("cue-edit-loop")?.checked);
+  }
 
   $("btn-render-one-cue")?.addEventListener("click", guard(async () => {
     const sc = activeScene();
     const cue = sc?.sfx_cues?.[state.selectedCueIdx];
     if (!state.project || !sc || !cue) return;
-    cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
-    cue.offset_ms = Number($("cue-edit-offset").value || 0);
-    cue.duration_s = Number($("cue-edit-dur").value || 2.0);
-    cue.gain_db = Number($("cue-edit-gain").value || -10.5);
+    applyCueEditorTo(cue, sc);
     await persistProject();
     const res = await api.post(projectUrl("/project/sfx/render"), { scene_id: sc.scene_id, cue_id: cue.cue_id });
     state.activeRun = res.run;
@@ -2884,10 +3028,7 @@
     const cue = sc?.sfx_cues?.[state.selectedCueIdx];
     if (!cue) return;
     await withBusyOp("save_cue", "btn-save-cue", "Saving…", async () => {
-      cue.prompt = $("cue-edit-prompt").value.trim() || cue.prompt;
-      cue.offset_ms = Number($("cue-edit-offset").value || 0);
-      cue.duration_s = Number($("cue-edit-dur").value || 1.8);
-      cue.gain_db = Number($("cue-edit-gain").value || -10.5);
+      applyCueEditorTo(cue, sc);
       await persistProject();
       const res = await api.post(projectUrl("/project/sfx/composite"), { scene_id: sc.scene_id });
       setProjectPayload(res);

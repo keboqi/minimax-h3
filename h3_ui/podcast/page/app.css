@@ -531,7 +531,12 @@ textarea { resize: vertical; line-height: 1.5; }
 .cue-row.is-active { border-color: var(--sfx-line); background: var(--sfx-soft); }
 .cue-row.is-muted { opacity: 0.5; }
 .cue-editor-box { padding: 12px; border-radius: 11px; background: var(--raised); border: 1px solid var(--line-soft); }
-.cue-editor-box input, .cue-editor-box textarea { background: var(--surface); }
+.cue-editor-box input, .cue-editor-box textarea, .cue-editor-box select { background: var(--surface); }
+.sfx-direction-box {
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line-soft); background: var(--raised);
+}
+.sfx-direction-box select { background: var(--surface); }
 
 /* Step 5 Mix & Export */
 .mix-master-deck {

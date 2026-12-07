@@ -25,6 +25,7 @@ from h3_app.llm.gemini import owner_context
 from h3_app.podcast import decision as podcast_decision
 from h3_app.podcast import haru_serving, live as podcast_live, planner, post
 from h3_app.podcast import schema as podcast_schema
+from h3_app.podcast import sfx_policy
 from h3_app.podcast import speakers as podcast_speakers
 from h3_app.take_cleanup import register_project_busy_check
 from h3_app.voice_design import LANGUAGES as VOICE_DESIGN_LANGUAGES
@@ -289,7 +290,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
         targets = [
             (export_dir / "track_1_host_a.wav", post.MP3_MONO_BITRATE),
             (export_dir / "track_2_host_b.wav", post.MP3_MONO_BITRATE),
-            (export_dir / "track_3_sfx.wav", post.MP3_MONO_BITRATE),
+            (export_dir / "track_3_sfx.wav", post.MP3_STEREO_BITRATE),
             (export_dir / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE),
         ]
         existing = [(p, br) for p, br in targets if p.is_file()]
@@ -297,7 +298,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             return
 
         def _warm() -> None:
-            with ThreadPoolExecutor(max_workers=min(3, len(existing)), thread_name_prefix="podcast-mp3") as pool:
+            with ThreadPoolExecutor(max_workers=min(4, len(existing)), thread_name_prefix="podcast-mp3") as pool:
                 futs = [
                     pool.submit(post.ensure_mp3_preview, src, bitrate=br, cache_dir=cache_dir)
                     for src, br in existing
@@ -328,6 +329,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             "project": proj,
             "live_take_id": live_manager.take_id_for(owner, project_id),
             "timeline": tl,
+            "sfx_resolved": sfx_policy.resolve_sfx_settings(proj),
             "exports": exports,
             "mix_stamp": _mix_export_stamp(pdir),
             "vram": haru_serving.vram_lifecycle_status(proj),
@@ -391,7 +393,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                 e for e in shared_vd.UNIFIED_VOICE_DESIGN_ENGINES if e != shared_vd.ENGINE_DRAMA3
             ],
             "voice_design_languages": list(VOICE_DESIGN_LANGUAGES),
-            "sfx_presets": list(podcast_schema.PODCAST_SFX_PRESETS),
+            **sfx_policy.public_boot_catalog(),
             "writer": {
                 "gemini_models": list(GEMINI_PROMPT_MODELS),
                 "gemini_model": DEFAULT_GEMINI_PROMPT_MODEL,
@@ -1270,18 +1272,39 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     @guarded
     def sfx_prompt_route(id: str, request: Request, body: dict = Body(default={})):
         owner_of(request)
+        proj = store().load(id)
         scene_id = str(body.get("scene_id") or "").strip() or None
-        prompt = planner.build_sfx_prompt(store().load(id), scene_id=scene_id)
-        return {"prompt": prompt, "estimated_tokens": planner.estimate_prompt_tokens(prompt)}
+        profile = str(body.get("profile") or "").strip() or None
+        level = str(body.get("level") or "").strip() or None
+        target_count = 1 if scene_id else max(1, len(proj.get("scenes") or []))
+        resolved = sfx_policy.resolve_sfx_settings(
+            proj,
+            profile_override=profile,
+            level_override=level,
+            scene_count=target_count,
+        )
+        prompt = planner.build_sfx_prompt(proj, scene_id=scene_id, profile=profile, level=level)
+        return {
+            "prompt": prompt,
+            "estimated_tokens": planner.estimate_prompt_tokens(prompt),
+            "resolved": resolved,
+        }
 
     @app.post(f"{API}/project/sfx/parse", include_in_schema=False)
     @guarded
     def sfx_parse_route(id: str, request: Request, body: dict = Body(...)):
         owner = owner_of(request)
         st = store()
-        by_scene = planner.parse_sfx_reply(str(body.get("reply") or ""), st.load(id))
+        parsed_meta = planner.parse_sfx_reply_with_meta(str(body.get("reply") or ""), st.load(id))
+        by_scene = parsed_meta["by_scene"]
         added = sum(len(cues) for cues in by_scene.values())
-        st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, by_scene))
+
+        def _apply(proj: dict[str, Any]) -> None:
+            _apply_scene_sfx_cues(proj, by_scene)
+            if parsed_meta.get("sound_identity"):
+                proj["sfx_identity"] = parsed_meta["sound_identity"]
+
+        st.edit(id, _apply)
         return {**project_payload(owner, id), "status": f"Parsed {added} scene-relative Track 3 SFX cue(s)."}
 
     @app.post(f"{API}/project/sfx/propose", include_in_schema=False)
@@ -1289,23 +1312,49 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
     def sfx_propose_route(id: str, request: Request, body: dict = Body(default={})):
         owner = owner_of(request)
         st = store()
+        proj_snap = st.load(id)
         scene_id = str(body.get("scene_id") or "").strip() or None
+        profile = str(body.get("profile") or "").strip() or None
+        level = str(body.get("level") or "").strip() or None
         with owner_context(owner):
-            res = planner.propose_sfx_cues(st.load(id), scene_id=scene_id, **_writer_kwargs(body))
-        st.edit(id, lambda proj: _apply_scene_sfx_cues(proj, res["by_scene"]))
+            res = planner.propose_sfx_cues(
+                proj_snap,
+                scene_id=scene_id,
+                profile=profile,
+                level=level,
+                **_writer_kwargs(body),
+            )
+
+        def _apply(proj: dict[str, Any]) -> None:
+            _apply_scene_sfx_cues(proj, res["by_scene"])
+            if profile is not None:
+                proj.setdefault("sfx_bus", {})["profile"] = sfx_policy.normalize_sfx_profile(profile, allow_auto=True)
+            if level is not None:
+                proj.setdefault("sfx_bus", {})["level"] = sfx_policy.normalize_sfx_level(level, allow_auto=True)
+            if res.get("sound_identity"):
+                proj["sfx_identity"] = res["sound_identity"]
+
+        st.edit(id, _apply)
         scope_note = f" for {scene_id}" if scene_id else ""
+        resolved = res.get("resolved") or {}
+        style_tag = (
+            f" {resolved.get('profile_short_label', '')} · {resolved.get('level_short_label', '')}"
+            if resolved
+            else " broadcast"
+        )
         tok_note = f" (~{res.get('estimated_tokens', 0)} prompt tokens)" if res.get("estimated_tokens") else ""
         dec_meta = res.get("decision") if isinstance(res.get("decision"), dict) else None
         dec_note = (
-            f" · Decision vetted ({dec_meta.get('dropped', 0)} noisy cue(s) pruned)"
+            f" · Decision vetted ({dec_meta.get('dropped', 0)} cue(s) pruned)"
             if dec_meta and dec_meta.get("dropped", 0) > 0
             else (" · Decision vetted" if dec_meta else "")
         )
         return {
             **project_payload(owner, id),
             "estimated_tokens": res.get("estimated_tokens", 0),
+            "resolved": resolved,
             "decision": dec_meta,
-            "status": f"Proposed {res['count']} broadcast SFX cue(s){scope_note}{tok_note}{dec_note}.",
+            "status": f"Proposed {res['count']}{style_tag} SFX cue(s){scope_note}{tok_note}{dec_note}.",
         }
 
     @app.post(f"{API}/project/sfx/render", include_in_schema=False)
@@ -1346,6 +1395,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         continue
                     total_cues += 1
             done_cues = 0
+            rendered_motifs: set[str] = set()
             for idx in indices:
                 sid = cur["scenes"][idx]["scene_id"]
                 _set_run_progress(
@@ -1376,6 +1426,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                     services.runtime(),
                     cue_id=str(cue_id) if cue_id else None,
                     only_missing=only_missing,
+                    rendered_motifs=rendered_motifs,
                     free_gpu=services.free_gpu,
                     hf_token=services.hf_token(),
                     on_cue_done=_cue_tick,
@@ -1473,7 +1524,7 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             export_map = {
                 "track_1_host_a": (pdir / "export" / "track_1_host_a.wav", post.MP3_MONO_BITRATE, "track_1_host_a"),
                 "track_2_host_b": (pdir / "export" / "track_2_host_b.wav", post.MP3_MONO_BITRATE, "track_2_host_b"),
-                "track_3_sfx": (pdir / "export" / "track_3_sfx.wav", post.MP3_MONO_BITRATE, "track_3_sfx"),
+                "track_3_sfx": (pdir / "export" / "track_3_sfx.wav", post.MP3_STEREO_BITRATE, "track_3_sfx"),
                 "master": (pdir / "export" / "podcast_master_stereo.wav", post.MP3_STEREO_BITRATE, "podcast_master_stereo"),
             }
             if kind in export_map:

@@ -57,6 +57,7 @@ from .speakers import (
     load_mono_24k,
     resolve_scene_language,
 )
+from . import sfx_policy
 
 DECISION_PASS_SCORE = 65
 DECISION_RETRY_SCORE = 55
@@ -1027,15 +1028,23 @@ def filter_sfx_cues(
     by_scene: Mapping[str, list[dict[str, Any]]],
     *,
     compact_transcript: str = "",
+    profile: str | None = None,
+    level: str | None = None,
     api_key: str = "",
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any] | None]:
-    """Filter LLM-proposed Track 3 SFX cues in one Gemini Decision batch to keep only tasteful broadcast cues."""
+    """Filter LLM-proposed Track 3 SFX cues in one Gemini Decision batch using content-adaptive style & level rules."""
     key = decisions.key_or_none(api_key)
     all_items: list[tuple[str, dict[str, Any]]] = [
         (sid, cue) for sid, cues in by_scene.items() for cue in (cues or [])
     ]
     if key is None or not all_items:
         return {sid: list(cues) for sid, cues in by_scene.items()}, None
+
+    resolved = sfx_policy.resolve_sfx_settings(project, profile_override=profile, level_override=level)
+    prof_spec = sfx_policy.SFX_PROFILE_SPECS[resolved["profile"]]
+    lvl_spec = sfx_policy.SFX_LEVEL_SPECS[resolved["level"]]
+    min_fit = float(resolved.get("decision_min_fit") or SFX_CUE_MIN_FIT)
+    rubric = prof_spec["decision_rubric"]
 
     questions: dict[str, dict[str, Any]] = {}
     cue_lines: list[str] = []
@@ -1047,20 +1056,25 @@ def filter_sfx_cues(
         offset_ms = int(cue.get("offset_ms") or 0)
         prompt = str(cue.get("prompt") or "")
         reason = str(cue.get("reason") or "")
+        motif = str(cue.get("motif_id") or "")
+        motif_note = f" motif={motif}" if motif else ""
         cue_lines.append(
-            f"- {sid}/{cid} [{role} @ {anchor} {offset_ms:+d}ms, {cue.get('duration_s', 2.0)}s]: {prompt}"
+            f"- {sid}/{cid} [{role}{motif_note} @ {anchor} {offset_ms:+d}ms, {cue.get('duration_s', 2.0)}s, {cue.get('gain_db', -10.5)} dB]: {prompt}"
             + (f" (reason: {reason})" if reason else "")
         )
         questions[qkey] = decisions.yes_no(
-            f"Should broadcast podcast SFX cue {sid}/{cid} ({role}: '{prompt[:160]}') be kept at {anchor} ({offset_ms:+d}ms)? "
-            "Answer yes only if it is a tasteful musical stinger, chapter bridge, or subtle reveal accent that improves the episode "
-            "without sounding like distracting foley or cluttering active speech.",
-            yes="Tasteful, sparse broadcast stinger/transition/accent placed cleanly.",
-            no="Distracting foley, redundant clutter, or awkward placement over speech.",
+            f"For this {prof_spec['label']} podcast at {lvl_spec['label']} SFX density, should cue {sid}/{cid} "
+            f"({role}: '{prompt[:160]}') be kept at {anchor} ({offset_ms:+d}ms)? "
+            f"{rubric}",
+            yes=f"Fits the {prof_spec['short_label']} show style and {lvl_spec['short_label']} SFX level cleanly without muddying dialogue.",
+            no="Off-tone for this show style, distracting clutter/foley (desk taps/laugh tracks/vocals), or awkward placement.",
         )
 
     context = (
-        f"Episode: {project.get('title') or 'Untitled Podcast'}\n\n"
+        f"Episode: {project.get('title') or 'Untitled Podcast'}\n"
+        f"Resolved Style Profile: {prof_spec['label']} (Audience: {prof_spec['audience']})\n"
+        f"SFX Density Level: {lvl_spec['label']} ({lvl_spec['description']})\n"
+        f"Sonic Palette: {prof_spec['instrument_palette']}\n\n"
         + (f"Transcript:\n{compact_transcript[:5000]}\n\n" if compact_transcript else "")
         + "Proposed SFX cues:\n"
         + "\n".join(cue_lines)
@@ -1080,7 +1094,7 @@ def filter_sfx_cues(
         for cue in cues or []:
             cid = str(cue.get("cue_id") or "")
             prob = decisions.yes_probability(answers.get(f"fit_{sid}_{cid}"))
-            if prob is not None and prob < SFX_CUE_MIN_FIT:
+            if prob is not None and prob < min_fit:
                 dropped_n += 1
                 continue
             updated = dict(cue)
@@ -1092,6 +1106,9 @@ def filter_sfx_cues(
 
     return filtered, {
         "model": decisions.MODEL,
+        "profile": resolved["profile"],
+        "level": resolved["level"],
+        "min_fit": min_fit,
         "kept": kept_n,
         "dropped": dropped_n,
     }
@@ -1102,6 +1119,7 @@ def pick_best_sfx_take(
     *,
     prompt: str,
     role: str = "",
+    profile: str = "",
     api_key: str = "",
 ) -> tuple[Any, dict[str, Any] | None]:
     """Select the cleanest, speech-free Stable Audio SFX take via Gemini Decision."""
@@ -1115,15 +1133,31 @@ def pick_best_sfx_take(
     if key is None:
         return valid[0], None
 
+    r_spec = sfx_policy.role_spec(role)
+    if r_spec["is_bed"]:
+        role_note = "Must be a smooth, steady, loopable music/atmosphere bed without sudden harsh spikes and ZERO speech or vocals."
+    elif role == "comic_sting":
+        role_note = "Must be a crisp, punchy, well-timed comedic sound accent with clean decay and ZERO speech or vocals."
+    elif role == "story_foley":
+        role_note = "Must be a vivid, clean, non-harsh illustrative sound effect fitting the story moment with ZERO speech or vocals."
+    else:
+        role_note = "Must be clean, musical, dry studio audio with smooth decay and ZERO speech or vocals."
+    prof_label = (
+        sfx_policy.SFX_PROFILE_SPECS[profile]["label"]
+        if profile in sfx_policy.SFX_PROFILE_SPECS
+        else ""
+    )
+
     try:
         with tempfile.TemporaryDirectory(prefix="pod-dec-sfx-") as tmp:
             tmp_dir = Path(tmp)
             blocks: list[dict[str, Any]] = [
                 decisions.text(
-                    "Broadcast Podcast Track 3 SFX audition (Stable Audio 3 Medium).\n"
+                    "Podcast Track 3 SFX audition (Stable Audio 3 Medium).\n"
+                    + (f"Show style: {prof_label}\n" if prof_label else "")
                     + (f"Cue role: {role}\n" if role else "")
                     + f"Target SFX prompt: {prompt[:600]}\n"
-                    "Must be clean, musical, dry studio audio with smooth decay and ZERO speech or vocals."
+                    + role_note
                 )
             ]
             questions: dict[str, dict[str, Any]] = {}

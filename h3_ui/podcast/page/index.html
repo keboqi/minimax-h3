@@ -863,6 +863,25 @@
                 <button type="button" class="btn btn-xs" id="btn-add-sfx-cue">+ Pin to word</button>
               </div>
               <div class="card-body stack-sm scroll-y">
+                <!-- Content-Adaptive Style & SFX Level Guide -->
+                <div class="sfx-direction-box stack-xs">
+                  <div class="row-between wrap-gap">
+                    <span class="eyebrow">Adaptive Sound Design</span>
+                    <span class="chip chip-ok mono" id="sfx-budget-chip">Balanced · 3–6 cues</span>
+                  </div>
+                  <div class="grid-2">
+                    <label class="field">
+                      <span class="label">Show Style</span>
+                      <select id="sfx-profile-select" aria-label="Podcast SFX style profile"></select>
+                    </label>
+                    <label class="field">
+                      <span class="label">SFX Level (Low → Rich)</span>
+                      <select id="sfx-level-select" aria-label="Podcast SFX density level"></select>
+                    </label>
+                  </div>
+                  <div id="sfx-adaptive-summary" class="small muted"></div>
+                </div>
+
                 <div class="tabs-bar" role="tablist" aria-label="SFX planner mode">
                   <button type="button" role="tab" id="tab-sfx-cues" aria-selected="true">Cue Editor</button>
                   <button type="button" role="tab" id="tab-sfx-llm" aria-selected="false">AI Propose / Copy</button>
@@ -870,9 +889,12 @@
 
                 <div id="panel-sfx-cues" class="stack-sm">
                   <div class="preset-strip stack-xs">
-                    <div class="row-between">
-                      <span class="eyebrow">Quick Broadcast Presets</span>
-                      <span class="mono small muted">0 LLM tokens</span>
+                    <div class="row-between wrap-gap">
+                      <span class="eyebrow" id="sfx-presets-heading">Quick Style Presets</span>
+                      <div class="row-gap-sm">
+                        <span class="mono small muted">0 tokens</span>
+                        <button type="button" class="btn btn-xs" id="btn-sfx-presets-all" aria-pressed="false" title="Show presets for all show styles">All styles</button>
+                      </div>
                     </div>
                     <div id="sfx-presets-bar" class="row-gap wrap-gap"></div>
                   </div>
@@ -887,15 +909,35 @@
                     </div>
                     <div id="cue-edit-reason" class="small muted" hidden></div>
                     <audio id="cue-edit-audio" controls class="audio-bar" hidden></audio>
+                    <div class="grid-2">
+                      <label class="field">
+                        <span class="label">Cue Role</span>
+                        <select id="cue-edit-role" aria-label="SFX cue role"></select>
+                      </label>
+                      <label class="field">
+                        <span class="label">Shared Motif ID (optional)</span>
+                        <input type="text" id="cue-edit-motif" placeholder="e.g. chapter_bridge">
+                      </label>
+                    </div>
                     <label class="field"><span class="label">Stable Audio SFX prompt</span><textarea id="cue-edit-prompt" rows="2"></textarea></label>
                     <div class="grid-2">
                       <label class="field"><span class="label">Offset (ms)</span><input type="number" id="cue-edit-offset" step="50"></label>
-                      <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.5" max="6"></label>
+                      <label class="field"><span class="label">Duration (s)</span><input type="number" id="cue-edit-dur" step="0.2" min="0.5" max="45"></label>
                     </div>
                     <label class="field">
-                      <span class="row-between"><span class="label">Gain rel. dialogue LUFS (−14 to −8 dB)</span><strong class="mono" id="cue-edit-gain-val">−10.0 dB</strong></span>
-                      <input type="range" id="cue-edit-gain" min="-14" max="-8" step="0.5" value="-10">
+                      <span class="row-between"><span class="label">Gain rel. dialogue LUFS (−28 to −6 dB)</span><strong class="mono" id="cue-edit-gain-val">−10.0 dB</strong></span>
+                      <input type="range" id="cue-edit-gain" min="-28" max="-6" step="0.5" value="-10">
                     </label>
+                    <div class="row-between wrap-gap">
+                      <label class="field flex-1-min">
+                        <span class="row-between"><span class="label">Stereo Pan</span><strong class="mono" id="cue-edit-pan-val">Center</strong></span>
+                        <input type="range" id="cue-edit-pan" min="-1" max="1" step="0.05" value="0">
+                      </label>
+                      <label class="inline-field small" style="padding-top:14px" title="Seamlessly crossfade-loop bed clips up to Duration (s)">
+                        <input type="checkbox" id="cue-edit-loop">
+                        <span>Loop bed</span>
+                      </label>
+                    </div>
                     <div class="row-gap wrap-gap">
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-minus">−50 ms</button>
                       <button type="button" class="btn btn-xs mono" id="btn-nudge-plus">+50 ms</button>
@@ -907,7 +949,7 @@
                 </div>
 
                 <div id="panel-sfx-llm" class="stack-sm" hidden>
-                  <p class="small muted">Uses compact turn &amp; pause-gap transcripts (~80% fewer tokens) to propose only useful broadcast cues (intro/outro stingers, chapter bridges, reveal accents) — no distracting foley.</p>
+                  <p class="small muted">Auto-adapts SFX style, instruments, beds, and cue count (Low → Rich) to your episode content using compact turn, overlap, and pause-gap transcripts (~80% fewer tokens).</p>
                   <div class="row-between wrap-gap">
                     <label class="inline-field">
                       <span class="small muted">Scope</span>
@@ -924,11 +966,11 @@
                   </div>
                   <div id="sfx-propose-status" class="inline-busy small muted" hidden>
                     <span class="spinner" aria-hidden="true"></span>
-                    <span id="sfx-propose-status-text">Analyzing pauses &amp; proposing broadcast SFX…</span>
+                    <span id="sfx-propose-status-text">Analyzing pauses &amp; proposing adaptive SFX…</span>
                   </div>
                   <label class="field">
                     <span class="label">Pasted SFX JSON reply</span>
-                    <textarea id="sfx-paste-reply" rows="5" placeholder='{"sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "role": "intro_stinger", "anchor_word_id": "w_0", "offset_ms": -200, "prompt": "...", "duration_s": 2.5, "gain_db": -10.5}]}'></textarea>
+                    <textarea id="sfx-paste-reply" rows="5" placeholder='{"sound_identity": {...}, "sfx_cues": [{"scene_id": "sc_01", "cue_id": "sfx_01", "role": "intro_bed", "motif_id": "theme_intro", "anchor_word_id": "w_0", "offset_ms": 0, "prompt": "...", "duration_s": 10.0, "gain_db": -16.0}]}'></textarea>
                   </label>
                   <button type="button" class="btn btn-primary btn-block" id="btn-parse-sfx-reply">Parse &amp; Apply SFX Cues</button>
                 </div>

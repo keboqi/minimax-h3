@@ -22,6 +22,7 @@ from h3_app.errors import H3Error
 from h3_app.media_tools import run_media_process
 
 from . import haru_serving
+from . import sfx_policy
 from .schema import (
     EXPORT_SAMPLE_RATES,
     FRAME_SAMPLES,
@@ -148,7 +149,9 @@ def ensure_mp3_preview(
         return src
 
     effective_bitrate = bitrate or (
-        MP3_STEREO_BITRATE if ("master" in src.stem.lower() or "stereo" in src.stem.lower()) else MP3_MONO_BITRATE
+        MP3_STEREO_BITRATE
+        if ("master" in src.stem.lower() or "stereo" in src.stem.lower() or "sfx" in src.stem.lower())
+        else MP3_MONO_BITRATE
     )
     st = src.stat()
     cache_root = (Path(cache_dir) if cache_dir is not None else (src.parent / MP3_CACHE_DIR)).resolve()
@@ -190,21 +193,123 @@ def _apply_edge_fade(
     fade_in_s: float = 0.02,
     fade_out_s: float = 0.22,
 ) -> np.ndarray:
-    """Apply a smooth cosine attack and musical release fade so SFX never click or chop abruptly."""
-    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    """Apply a smooth cosine attack and musical release fade (mono or stereo) so SFX never click or chop."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(-1)
     n = len(arr)
     if n <= 4:
         return arr
     out = arr.copy()
-    fin = min(n // 5, max(1, int(round(fade_in_s * SAMPLE_RATE_NATIVE))))
+    fin = min(n // 5, max(0, int(round(fade_in_s * SAMPLE_RATE_NATIVE))))
     if fin > 1:
         ramp_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fin, dtype=np.float32)))
-        out[:fin] *= ramp_in
-    fout = min(n // 2, max(1, int(round(fade_out_s * SAMPLE_RATE_NATIVE))))
+        out[:fin] *= pcm.along_frames(ramp_in, out)
+    fout = min(n // 2, max(0, int(round(fade_out_s * SAMPLE_RATE_NATIVE))))
     if fout > 1:
         ramp_out = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fout, dtype=np.float32)))
-        out[-fout:] *= ramp_out
+        out[-fout:] *= pcm.along_frames(ramp_out, out)
     return out
+
+
+def _load_stereo_24k(source: str | Path) -> np.ndarray:
+    """Decode any audio clip into float32 stereo `(frames, 2)` at 24 kHz."""
+    arr = pcm.load_audio_file(Path(source), SAMPLE_RATE_NATIVE, stereo=True)
+    return pcm.as_stereo(arr)
+
+
+def _trim_leading_silence(
+    samples: np.ndarray,
+    *,
+    threshold_db: float = -38.0,
+    cushion_s: float = 0.012,
+    max_trim_s: float = 0.65,
+) -> np.ndarray:
+    """Trim soft leading pad from snappy one-shot SFX hits so word-anchored timing feels crisp."""
+    arr = np.asarray(samples, dtype=np.float32)
+    n = len(arr)
+    if n < int(0.1 * SAMPLE_RATE_NATIVE):
+        return arr
+    mono_env = np.max(np.abs(arr), axis=1) if arr.ndim == 2 else np.abs(arr)
+    peak = float(np.max(mono_env))
+    if peak < 1e-5:
+        return arr
+    thresh = max(1e-4, peak * float(10.0 ** (threshold_db / 20.0)))
+    active = np.flatnonzero(mono_env >= thresh)
+    if len(active) == 0:
+        return arr
+    cushion = int(round(cushion_s * SAMPLE_RATE_NATIVE))
+    max_trim = int(round(max_trim_s * SAMPLE_RATE_NATIVE))
+    cut = min(max_trim, max(0, int(active[0]) - cushion))
+    if cut <= 0 or n - cut < int(0.08 * SAMPLE_RATE_NATIVE):
+        return arr
+    return arr[cut:]
+
+
+def _carve_bed_for_speech(samples: np.ndarray, *, rate: int = SAMPLE_RATE_NATIVE) -> np.ndarray:
+    """Apply an 80 Hz HPF + gentle -3 dB presence dip at 1.6 kHz so music/ambience beds stay out of speech clarity."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if len(arr) < 64:
+        return arr
+    try:
+        from scipy import signal
+
+        # 80 Hz high-pass to clear sub-rumble.
+        sos_hp = signal.butter(2, 80.0 / (0.5 * float(rate)), btype="highpass", output="sos")
+        # Gentle -3.0 dB peaking EQ at 1.6 kHz (Q=0.9) for vocal intelligibility pocket.
+        gain_db = -3.0
+        freq = 1600.0
+        q_val = 0.9
+        a_amp = 10.0 ** (gain_db / 40.0)
+        w0 = 2.0 * math.pi * freq / float(rate)
+        alpha = math.sin(w0) / (2.0 * q_val)
+        cos_w0 = math.cos(w0)
+        b = np.array([1.0 + alpha * a_amp, -2.0 * cos_w0, 1.0 - alpha * a_amp], dtype=np.float64)
+        a = np.array([1.0 + alpha / a_amp, -2.0 * cos_w0, 1.0 - alpha / a_amp], dtype=np.float64)
+        b /= a[0]
+        a /= a[0]
+
+        def _proc_1d(ch: np.ndarray) -> np.ndarray:
+            y = signal.sosfilt(sos_hp, ch.astype(np.float64))
+            y = signal.lfilter(b, a, y)
+            return y.astype(np.float32)
+
+        if arr.ndim == 2:
+            return np.stack([_proc_1d(arr[:, c]) for c in range(arr.shape[1])], axis=1).astype(np.float32)
+        return _proc_1d(arr)
+    except Exception:
+        return arr
+
+
+def _apply_stereo_pan(stereo: np.ndarray, pan: float) -> np.ndarray:
+    """Apply smooth constant-power balance pan to stereo `(frames, 2)` audio (`pan=0` is unity)."""
+    arr = pcm.as_stereo(stereo)
+    p = max(-1.0, min(1.0, float(pan or 0.0)))
+    if abs(p) < 1e-3:
+        return arr
+    lg, rg = equal_power_gains(p)
+    scale = math.sqrt(2.0)
+    out = arr.copy()
+    out[:, 0] *= float(lg * scale)
+    out[:, 1] *= float(rg * scale)
+    return out
+
+
+def _combined_dialogue_activity(project_dir: Path, scene: dict[str, Any], total_samples: int) -> np.ndarray | None:
+    """Return max-envelope mono speech signal across Host A & Host B for sidechain ducking, or None if silent."""
+    if total_samples <= 0:
+        return None
+    speech = np.zeros(total_samples, dtype=np.float32)
+    has_dialogue = False
+    for key in ("host_a_wav", "host_b_wav"):
+        path = resolve_project_file(project_dir, scene["stems"][key])
+        if path.is_file():
+            clip = load_mono_24k(path)
+            m = min(total_samples, len(clip))
+            if m > 0:
+                speech[:m] = np.maximum(speech[:m], np.abs(clip[:m]))
+                has_dialogue = True
+    return speech if has_dialogue else None
 
 
 def _dialogue_duck_envelope(
@@ -213,37 +318,24 @@ def _dialogue_duck_envelope(
     total_samples: int,
     *,
     duck_db: float = -4.5,
+    attack: float = 0.05,
+    hold: float = 0.30,
+    release: float = 0.55,
 ) -> np.ndarray:
-    """Build a smooth per-sample ducking multiplier (1.0 in pauses, ~-4.5 dB under active dialogue)."""
+    """Build a smooth per-sample sidechain ducking multiplier (1.0 in pauses, `duck_db` under active dialogue)."""
     if total_samples <= 0:
         return np.ones(0, dtype=np.float32)
-    speech_energy = np.zeros(total_samples, dtype=np.float32)
-    has_dialogue = False
-    for key in ("host_a_wav", "host_b_wav"):
-        path = resolve_project_file(project_dir, scene["stems"][key])
-        if path.is_file():
-            clip = load_mono_24k(path)
-            m = min(total_samples, len(clip))
-            if m > 0:
-                speech_energy[:m] = np.maximum(speech_energy[:m], np.abs(clip[:m]))
-                has_dialogue = True
-    if not has_dialogue:
+    speech = _combined_dialogue_activity(project_dir, scene, total_samples)
+    if speech is None:
         return np.ones(total_samples, dtype=np.float32)
-
-    # Frame-level activity detection at 50 ms hops, smoothed so ducking glides naturally.
-    hop = max(1, int(round(0.05 * SAMPLE_RATE_NATIVE)))
-    n_frames = int(math.ceil(total_samples / float(hop)))
-    padded = np.pad(speech_energy, (0, n_frames * hop - total_samples))
-    frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, hop) ** 2, axis=1))
-    duck_lin = float(10.0 ** (duck_db / 20.0))
-    target = np.where(frame_rms >= 0.015, duck_lin, 1.0).astype(np.float32)
-    # 3-frame moving average (~150 ms) for smooth attack/release without pumping.
-    if n_frames >= 3:
-        kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
-        target = np.convolve(np.pad(target, (1, 1), mode="edge"), kernel, mode="valid")
-    centers = (np.arange(n_frames, dtype=np.float32) + 0.5) * hop
-    sample_idx = np.arange(total_samples, dtype=np.float32)
-    return np.interp(sample_idx, centers, target).astype(np.float32)
+    return pcm.speech_duck_gain(
+        speech,
+        SAMPLE_RATE_NATIVE,
+        depth_db=abs(float(duck_db)),
+        attack=attack,
+        hold=hold,
+        release=release,
+    )
 
 
 def align_scene_stems(
@@ -361,19 +453,23 @@ def _normalize_sfx_relative_to_dialogue(
     dialogue_lufs: float,
     rel_gain_db: float,
     apply_fade: bool = True,
+    fade_in_s: float = 0.02,
+    fade_out_s: float = 0.22,
 ) -> np.ndarray:
-    """Normalize an SFX hit by perceived loudness to `dialogue_lufs + rel_gain_db` with a -3 dBFS peak ceiling."""
-    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
-    peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
+    """Normalize a mono or stereo SFX hit by perceived loudness to `dialogue_lufs + rel_gain_db`."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(-1)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
     if peak < 1e-6:
         return arr
-    # Measure perceived SFX loudness (LUFS if long enough, else active RMS dBFS) so chimes & synth pads match consistently.
+    # Measure perceived SFX loudness (BS.1770 LUFS if long enough, else RMS dBFS).
     sfx_lufs = pcm.integrated_loudness(arr, SAMPLE_RATE_NATIVE)
     if sfx_lufs is None:
         cur_rms = rms(arr)
         sfx_lufs = float(20.0 * math.log10(max(cur_rms, 1e-6)))
-    target_lufs = max(-38.0, min(-10.0, float(dialogue_lufs) + float(rel_gain_db)))
-    gain_db = max(-24.0, min(18.0, target_lufs - float(sfx_lufs)))
+    target_lufs = max(-48.0, min(-8.0, float(dialogue_lufs) + float(rel_gain_db)))
+    gain_db = max(-30.0, min(18.0, target_lufs - float(sfx_lufs)))
     scaled = arr * float(10.0 ** (gain_db / 20.0))
     # Enforce safe -3 dBFS peak ceiling so sharp transients never clip.
     ceiling = float(10.0 ** (-3.0 / 20.0))
@@ -381,7 +477,7 @@ def _normalize_sfx_relative_to_dialogue(
     if scaled_peak > ceiling:
         scaled = scaled * (ceiling / scaled_peak)
     if apply_fade:
-        scaled = _apply_edge_fade(scaled)
+        scaled = _apply_edge_fade(scaled, fade_in_s=fade_in_s, fade_out_s=fade_out_s)
     return np.clip(scaled, -0.98, 0.98)
 
 
@@ -393,12 +489,13 @@ def render_scene_sfx_cues(
     *,
     cue_id: str | None = None,
     only_missing: bool = False,
+    rendered_motifs: set[str] | None = None,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     on_cue_done: Callable[[int, int, dict[str, Any]], None] | None = None,
     report: Callable[[str], None] = lambda _m: None,
 ) -> Path:
-    """Synthesize Track 3 SFX cues via Stable Audio 3 Medium, save clean 24 kHz hits, and composite."""
+    """Synthesize Track 3 SFX cues via Stable Audio 3 Medium, save clean 24 kHz stereo hits, and composite."""
     scene = resolve_scene_index(project, scene_index)
     cues = scene.get("sfx_cues") or []
     targets = [c for c in cues if cue_id is None or c["cue_id"] == cue_id]
@@ -414,17 +511,31 @@ def render_scene_sfx_cues(
 
     use_decision = podcast_decision.available()
     variations = podcast_decision.SFX_CANDIDATE_COUNT if use_decision else 1
+    resolved_sfx = sfx_policy.resolve_sfx_settings(project)
+    motif_cache = rendered_motifs if rendered_motifs is not None else set()
 
     for idx, cue in enumerate(targets, start=1):
-        req_dur = float(cue.get("duration_s") or 2.0)
-        # Stable Audio rounds to integer seconds; give >= 2s generation headroom so decay tails form naturally.
-        gen_dur = max(2, int(math.ceil(req_dur)))
+        motif_id = str(cue.get("motif_id") or "").strip()
+        dst = resolve_project_file(project_dir, cue["file"])
+        # Reuse a shared episode motif WAV if already synthesized earlier in this batch (unless explicitly re-rolling 1 cue).
+        if motif_id and cue_id is None and motif_id in motif_cache and dst.is_file():
+            report(f"Reusing shared episode motif '{motif_id}' for {scene['scene_id']}/{cue['cue_id']}")
+            if on_cue_done is not None:
+                on_cue_done(idx, len(targets), cue)
+            continue
+
+        cue_role = str(cue.get("role") or "").strip().lower()
+        r_spec = sfx_policy.role_spec(cue_role)
+        req_dur = float(cue.get("duration_s") or r_spec["default_duration_s"])
+        # Stable Audio rounds to integer seconds; cap bed generation at 20 s (seamlessly looped in composite).
+        gen_cap = 20 if r_spec["is_bed"] else int(audio_sfx.MAX_SFX_SECONDS)
+        gen_dur = max(2, min(gen_cap, int(math.ceil(req_dur))))
         report(f"Synthesizing Track 3 SFX {scene['scene_id']}/{cue['cue_id']} ({idx}/{len(targets)}): {cue['prompt'][:60]}")
         takes = audio_sfx.generate_sfx_takes(
             cue["prompt"],
             gen_dur,
             variations=variations,
-            role="cue",
+            role="bed" if r_spec["is_bed"] else "cue",
             publish_to_gallery=False,
             runtime=runtime,
             free_gpu=free_gpu,
@@ -436,7 +547,8 @@ def render_scene_sfx_cues(
             chosen, sfx_verdict = podcast_decision.pick_best_sfx_take(
                 takes,
                 prompt=cue["prompt"],
-                role=str(cue.get("role") or ""),
+                role=cue_role,
+                profile=resolved_sfx["profile"],
             )
             if sfx_verdict and sfx_verdict.get("winner"):
                 w = sfx_verdict["winner"]
@@ -444,15 +556,17 @@ def render_scene_sfx_cues(
         src_path = chosen.audio_path
         if src_path is None or not src_path.is_file():
             raise H3Error(f"SFX generation returned no file for {cue['cue_id']}.")
-        raw_samples = load_mono_24k(src_path)
-        max_len = int(round(req_dur * SAMPLE_RATE_NATIVE))
-        if len(raw_samples) > max_len:
-            raw_samples = raw_samples[:max_len]
-        # Store raw full-scale hit cleanly; dialogue-relative gain + smooth envelope are applied non-destructively in composite_scene_sfx.
-        peak = float(np.max(np.abs(raw_samples))) if len(raw_samples) else 0.0
+        raw_samples = _load_stereo_24k(src_path)
+        if not r_spec["is_bed"]:
+            max_len = int(round(req_dur * SAMPLE_RATE_NATIVE))
+            if len(raw_samples) > max_len:
+                raw_samples = raw_samples[:max_len]
+        # Store raw full-scale stereo hit cleanly; EQ, looping, gain, pan & ducking apply non-destructively in composite_scene_sfx.
+        peak = float(np.max(np.abs(raw_samples))) if raw_samples.size else 0.0
         clean = (raw_samples * (0.9 / peak)) if peak > 1e-6 else raw_samples
-        dst = resolve_project_file(project_dir, cue["file"])
         pcm.write_wav(np.clip(clean, -0.98, 0.98), SAMPLE_RATE_NATIVE, dst)
+        if motif_id:
+            motif_cache.add(motif_id)
         if on_cue_done is not None:
             on_cue_done(idx, len(targets), cue)
 
@@ -460,7 +574,7 @@ def render_scene_sfx_cues(
 
 
 def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index: int) -> Path:
-    """CPU-only composite of non-muted scene SFX hits into isolated `scenes/<scene_id>/sfx.wav`."""
+    """CPU-only stereo composite of non-muted scene SFX cues with role-layered ducking into `scenes/<scene_id>/sfx.wav`."""
     scene = resolve_scene_index(project, scene_index)
 
     total_samples = int(scene.get("duration_samples") or 0)
@@ -471,7 +585,11 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
         else:
             total_samples = estimate_scene_samples(scene, SAMPLE_RATE_NATIVE)
 
-    canvas = np.zeros(total_samples, dtype=np.float32)
+    layers: dict[str, np.ndarray] = {
+        "bed": np.zeros((total_samples, 2), dtype=np.float32),
+        "bridge": np.zeros((total_samples, 2), dtype=np.float32),
+        "punch": np.zeros((total_samples, 2), dtype=np.float32),
+    }
     word_map = {w["id"]: w for w in (scene.get("words") or [])}
     dialogue_lufs = _dialogue_reference_lufs(project_dir, scene)
 
@@ -481,31 +599,79 @@ def composite_scene_sfx(project: dict[str, Any], project_dir: Path, scene_index:
         cue_path = resolve_project_file(project_dir, cue["file"])
         if not cue_path.is_file():
             continue
-        hit = load_mono_24k(cue_path)
-        hit = _normalize_sfx_relative_to_dialogue(
-            hit,
-            dialogue_lufs=dialogue_lufs,
-            rel_gain_db=float(cue.get("gain_db", -10.0)),
-        )
+        role = str(cue.get("role") or "").strip().lower()
+        r_spec = sfx_policy.role_spec(role)
+        layer_name = str(r_spec["layer"])
+
+        hit = _load_stereo_24k(cue_path)
+        if r_spec["onset_trim"]:
+            hit = _trim_leading_silence(hit)
+
         anchor = word_map.get(cue.get("anchor_word_id") or "")
         if anchor:
-            # Outro stingers trail cleanly AFTER the final word (`end_ms`); other cues anchor to word onset (`start_ms`).
-            anchor_ms = int(anchor["end_ms"]) if cue.get("role") == "outro_stinger" else int(anchor["start_ms"])
+            anchor_ms = int(anchor["end_ms"]) if role in sfx_policy.SFX_END_ANCHOR_ROLES else int(anchor["start_ms"])
         else:
             anchor_ms = 0
         trigger_ms = max(0, anchor_ms + int(cue.get("offset_ms") or 0))
         start_idx = int(round(trigger_ms * SAMPLE_RATE_NATIVE / 1000.0))
         if start_idx >= total_samples:
             continue
+        remaining = total_samples - start_idx
+
+        target_len = max(1, int(round(float(cue.get("duration_s") or r_spec["default_duration_s"]) * SAMPLE_RATE_NATIVE)))
+        if bool(cue.get("loop")):
+            # Loopable beds seamlessly fill from their trigger to chapter end; non-bed loops tile to `duration_s`.
+            desired_len = remaining if r_spec["default_loop"] else min(remaining, target_len)
+            if desired_len > len(hit) and len(hit) > 0:
+                hit = pcm.loop_to_length(hit, desired_len, SAMPLE_RATE_NATIVE, crossfade=0.45)
+            elif len(hit) > desired_len:
+                hit = hit[:desired_len]
+        elif len(hit) > target_len:
+            hit = hit[:target_len]
+
+        if r_spec["vocal_eq"]:
+            hit = _carve_bed_for_speech(hit, rate=SAMPLE_RATE_NATIVE)
+
+        fade_in = 0.25 if r_spec["is_bed"] else 0.015
+        fade_out = 0.65 if r_spec["is_bed"] else 0.20
+        hit = _normalize_sfx_relative_to_dialogue(
+            hit,
+            dialogue_lufs=dialogue_lufs,
+            rel_gain_db=float(cue.get("gain_db", r_spec["default_gain_db"])),
+            fade_in_s=fade_in,
+            fade_out_s=fade_out,
+        )
+        hit = _apply_stereo_pan(hit, float(cue.get("pan") or 0.0))
+
         end_idx = min(total_samples, start_idx + len(hit))
         piece = hit[: end_idx - start_idx]
         if end_idx == total_samples and len(piece) < len(hit):
-            # Fade out smoothly if an outro/late stinger reaches the end of the chapter canvas.
-            piece = _apply_edge_fade(piece, fade_in_s=0.0, fade_out_s=0.14)
-        canvas[start_idx:end_idx] += piece
+            piece = _apply_edge_fade(piece, fade_in_s=0.0, fade_out_s=0.30 if r_spec["is_bed"] else 0.14)
+        layers[layer_name][start_idx:end_idx] += piece
 
-    if np.any(canvas != 0.0):
-        canvas *= _dialogue_duck_envelope(project_dir, scene, total_samples)
+    speech = _combined_dialogue_activity(project_dir, scene, total_samples)
+    layer_duck_cfg = {
+        "bed": (10.0, 0.06, 0.35, 0.70),
+        "bridge": (5.0, 0.04, 0.25, 0.45),
+        "punch": (2.5, 0.03, 0.15, 0.30),
+    }
+    canvas = np.zeros((total_samples, 2), dtype=np.float32)
+    for lname, buf in layers.items():
+        if not np.any(buf != 0.0):
+            continue
+        if speech is not None:
+            depth, atk, hold, rel = layer_duck_cfg[lname]
+            env = pcm.speech_duck_gain(
+                speech,
+                SAMPLE_RATE_NATIVE,
+                depth_db=depth,
+                attack=atk,
+                hold=hold,
+                release=rel,
+            )
+            buf = buf * env[:, None]
+        canvas += buf
+
     canvas = np.clip(canvas, -0.98, 0.98)
     out_sfx = resolve_project_file(project_dir, scene["stems"]["sfx_wav"])
     return pcm.write_wav(canvas, SAMPLE_RATE_NATIVE, out_sfx)
@@ -553,9 +719,9 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
         sfx_path = resolve_project_file(project_dir, sc["stems"]["sfx_wav"])
         if not sfx_path.is_file():
             sfx_path = composite_scene_sfx(project, project_dir, idx)
-        ssfx = load_mono_24k(sfx_path)
+        ssfx = _load_stereo_24k(sfx_path)
         if len(ssfx) < n:
-            ssfx = np.pad(ssfx, (0, n - len(ssfx)))
+            ssfx = np.pad(ssfx, ((0, n - len(ssfx)), (0, 0)))
         elif len(ssfx) > n:
             ssfx = ssfx[:n]
 
@@ -565,7 +731,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
 
     full_a_24 = np.concatenate(chunks_a)
     full_b_24 = np.concatenate(chunks_b)
-    full_sfx_24 = np.concatenate(chunks_sfx)
+    full_sfx_24 = np.concatenate(chunks_sfx, axis=0)
 
     # Resample all three tracks identically from 24 kHz native -> export_sr (32 kHz or 48 kHz).
     track_a = pcm.resample_audio(full_a_24, SAMPLE_RATE_NATIVE, export_sr)
@@ -594,7 +760,7 @@ def build_episode_stems_and_master(project: dict[str, Any], project_dir: Path) -
     stereo = (
         _equal_power_pan(track_a * gain_a, float(spk_a.get("pan", -0.20)))
         + _equal_power_pan(track_b * gain_b, float(spk_b.get("pan", 0.20)))
-        + _equal_power_pan(track_sfx * gain_sfx, float(sfx_bus.get("pan", 0.0)))
+        + _apply_stereo_pan(track_sfx * gain_sfx, float(sfx_bus.get("pan", 0.0)))
     )
     mastered = pcm.master(stereo, export_sr, target_lufs=-16.0)
     out_master = pcm.write_wav(mastered, export_sr, export_dir / "podcast_master_stereo.wav")

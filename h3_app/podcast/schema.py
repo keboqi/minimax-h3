@@ -19,6 +19,15 @@ from h3_app.config import RuntimeConfig
 from h3_app.errors import H3Error
 from h3_gpu import HARU_DEFAULT_CONTEXT_TOKENS, normalize_haru_context_tokens
 
+from .sfx_policy import (
+    PODCAST_SFX_PRESETS,
+    SFX_END_ANCHOR_ROLES,
+    SFX_ROLES,
+    normalize_sfx_level,
+    normalize_sfx_profile,
+    role_spec as sfx_role_spec,
+)
+
 SAMPLE_RATE_NATIVE = 24000
 EXPORT_SAMPLE_RATES = (32000, 48000)
 FRAME_SAMPLES = 3200  # 7.5 Hz tick (133.33 ms @ 24 kHz)
@@ -37,61 +46,6 @@ GUIDANCE_RANGE = (1.5, 1.9)
 DEFAULT_SCENE_DURATION_S = 60
 SCENE_DURATION_RANGE_S = (20, 300)
 SFX_GAIN_RANGE_DB = (-14.0, -8.0)
-
-SFX_ROLES: tuple[str, ...] = (
-    "intro_stinger",
-    "chapter_transition",
-    "reveal_accent",
-    "outro_stinger",
-)
-
-# Curated zero-token broadcast presets engineered specifically for Stable Audio 3 Medium.
-PODCAST_SFX_PRESETS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "intro_warm_chime",
-        "label": "Intro · Warm Studio Chime",
-        "role": "intro_stinger",
-        "anchor_hint": "start",
-        "offset_ms": -200,
-        "duration_s": 2.5,
-        "gain_db": -10.5,
-        "reason": "Clean show-opening signature chime that sets studio tone",
-        "prompt": "Warm minimalist podcast intro stinger, soft Rhodes electric piano chord with gentle airy shimmer, smooth fade out, clean dry studio mix, no speech, no vocals",
-    },
-    {
-        "id": "chapter_soft_whoosh",
-        "label": "Transition · Airy Chapter Bridge",
-        "role": "chapter_transition",
-        "anchor_hint": "start",
-        "offset_ms": -180,
-        "duration_s": 1.8,
-        "gain_db": -11.5,
-        "reason": "Smooth chapter-change audio bridge without masking speech",
-        "prompt": "Subtle broadcast podcast chapter transition, soft filtered airy whoosh into a muted warm marimba harmonic tap, gentle decay, clean dry studio mix, no speech, no vocals",
-    },
-    {
-        "id": "reveal_subtle_ping",
-        "label": "Accent · Insight / Reveal Ping",
-        "role": "reveal_accent",
-        "anchor_hint": "selected",
-        "offset_ms": -120,
-        "duration_s": 1.5,
-        "gain_db": -12.0,
-        "reason": "Restrained tonal accent highlighting a key insight or twist",
-        "prompt": "Tasteful minimal documentary podcast reveal accent, soft resonant glass bell harmonic with warm low-mid bloom and smooth natural decay, clean studio mix, no speech, no vocals",
-    },
-    {
-        "id": "outro_warm_swell",
-        "label": "Outro · Warm Closing Swell",
-        "role": "outro_stinger",
-        "anchor_hint": "end",
-        "offset_ms": 150,
-        "duration_s": 3.5,
-        "gain_db": -10.0,
-        "reason": "Polished musical sign-off bed trailing cleanly after goodbye",
-        "prompt": "Warm modern podcast outro stinger, gentle acoustic guitar harmonic and soft analog synth pad resolving into a calm major chord with smooth fade out, clean studio mix, no speech, no vocals",
-    },
-)
 
 # Exact 9 spoken languages supported by higurashi-ai/Haru (`card_templates.json`).
 PODCAST_LANGUAGES: tuple[tuple[str, str], ...] = (
@@ -137,6 +91,7 @@ def normalize_language_code(raw: Any, *, allow_auto: bool = True, allow_inherit:
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
 _SCENE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _CUE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+_MOTIF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 _TAKE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 MAX_ARCHIVED_TAKES = 8
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
@@ -327,6 +282,8 @@ def new_project_payload(title: str = "Untitled Podcast", *, project_id: str | No
         "sfx_bus": {
             "gain_db": 0.0,
             "pan": 0.0,
+            "profile": "auto",
+            "level": "auto",
         },
         "scenes": [],
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -817,19 +774,31 @@ def normalize_scene(raw: dict[str, Any], index: int) -> dict[str, Any]:
             continue
         raw_role = str(cue.get("role") or "").strip().lower()
         role = raw_role if raw_role in SFX_ROLES else ""
+        r_spec = sfx_role_spec(role)
         reason = " ".join(str(cue.get("reason") or "").split()).strip()[:200]
+        raw_motif = re.sub(r"[^A-Za-z0-9_-]+", "_", str(cue.get("motif_id") or "").strip()).strip("_-")[:40]
+        motif_id = raw_motif if (raw_motif and _MOTIF_ID_RE.match(raw_motif)) else ""
+        default_dur = float(r_spec["default_duration_s"]) if role else 2.0
+        default_gain = float(r_spec["default_gain_db"]) if role else -10.0
+        cue_file = f"scenes/_motifs/{motif_id}.wav" if motif_id else f"scenes/{scene_id}/{cue_id}.wav"
+        cue_pan = round(_clamp(float(cue.get("pan") or 0.0), -1.0, 1.0), 2)
+        cue_loop = bool(cue["loop"]) if "loop" in cue else bool(r_spec["default_loop"] if role else False)
         cue_out: dict[str, Any] = {
             "cue_id": cue_id,
             "anchor_word_id": str(cue.get("anchor_word_id") or (words[0]["id"] if words else "")),
             "offset_ms": int(round(float(cue.get("offset_ms") or 0))),
             "prompt": prompt,
-            "duration_s": round(_clamp(float(cue.get("duration_s") or 2.0), 0.3, 15.0), 2),
-            "gain_db": round(_clamp(float(cue.get("gain_db") if cue.get("gain_db") is not None else -10.0), -24.0, 0.0), 1),
+            "duration_s": round(_clamp(float(cue.get("duration_s") or default_dur), 0.3, 45.0), 2),
+            "gain_db": round(_clamp(float(cue.get("gain_db") if cue.get("gain_db") is not None else default_gain), -30.0, 0.0), 1),
+            "pan": cue_pan,
+            "loop": cue_loop,
             "muted": bool(cue.get("muted", False)),
-            "file": f"scenes/{scene_id}/{cue_id}.wav",
+            "file": cue_file,
         }
         if role:
             cue_out["role"] = role
+        if motif_id:
+            cue_out["motif_id"] = motif_id
         if reason:
             cue_out["reason"] = reason
         if cue.get("decision_fit") is not None:
@@ -977,7 +946,24 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
     sfx_bus = {
         "gain_db": round(_clamp(float(raw_sfx_bus.get("gain_db") or 0.0), -24.0, 6.0), 1),
         "pan": round(_clamp(float(raw_sfx_bus.get("pan") or 0.0), -1.0, 1.0), 2),
+        "profile": normalize_sfx_profile(raw_sfx_bus.get("profile"), allow_auto=True),
+        "level": normalize_sfx_level(raw_sfx_bus.get("level"), allow_auto=True),
     }
+
+    raw_identity = raw.get("sfx_identity") if isinstance(raw.get("sfx_identity"), dict) else None
+    sfx_identity: dict[str, Any] | None = None
+    if raw_identity:
+        cleaned_ident: dict[str, Any] = {}
+        if raw_identity.get("profile"):
+            cleaned_ident["profile"] = normalize_sfx_profile(raw_identity.get("profile"), allow_auto=False)
+        if raw_identity.get("level"):
+            cleaned_ident["level"] = normalize_sfx_level(raw_identity.get("level"), allow_auto=False)
+        if raw_identity.get("mood"):
+            cleaned_ident["mood"] = " ".join(str(raw_identity.get("mood") or "").split())[:120]
+        if raw_identity.get("palette"):
+            cleaned_ident["palette"] = " ".join(str(raw_identity.get("palette") or "").split())[:300]
+        if cleaned_ident:
+            sfx_identity = cleaned_ident
 
     raw_scenes = raw.get("scenes") if isinstance(raw.get("scenes"), list) else []
     sorted_scenes = sorted(
@@ -994,7 +980,7 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         seen_scenes.add(norm["scene_id"])
         scenes.append(norm)
 
-    return {
+    out_proj: dict[str, Any] = {
         "project_id": pid,
         "title": " ".join(str(raw.get("title") or "Untitled Podcast").split())[:160] or "Untitled Podcast",
         "language": normalize_language_code(raw.get("language"), allow_auto=True),
@@ -1008,6 +994,9 @@ def normalize_project(raw: dict[str, Any]) -> dict[str, Any]:
         "scenes": scenes,
         "updated_at": str(raw.get("updated_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
     }
+    if sfx_identity:
+        out_proj["sfx_identity"] = sfx_identity
+    return out_proj
 
 
 def estimate_scene_samples(scene: dict[str, Any], sample_rate: int = SAMPLE_RATE_NATIVE) -> int:
@@ -1096,7 +1085,7 @@ def compute_timeline(project: dict[str, Any], project_dir: Path | None = None) -
         for cue in scene.get("sfx_cues") or []:
             anchor = word_index.get(cue.get("anchor_word_id") or "")
             if anchor:
-                anchor_local_ms = anchor["end_ms"] if cue.get("role") == "outro_stinger" else anchor["start_ms"]
+                anchor_local_ms = anchor["end_ms"] if cue.get("role") in SFX_END_ANCHOR_ROLES else anchor["start_ms"]
             else:
                 anchor_local_ms = 0
             local_trigger_ms = max(0, anchor_local_ms + int(cue.get("offset_ms") or 0))

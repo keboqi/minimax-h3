@@ -22,6 +22,7 @@ from .schema import (
     normalize_language_code,
     normalize_scene,
 )
+from . import sfx_policy
 
 _VOICE_SEX_RE = re.compile(
     r"\b(?:fe)?male\b|\bwom[ae]n\b|\bm[ae]n\b|\bgirl|\bboy|\bfeminine\b|\bmasculine\b"
@@ -113,39 +114,9 @@ Respond with ONLY valid JSON (no markdown commentary outside the JSON) matching 
   ]
 }"""
 
-SFX_SYSTEM_PROMPT = """You are a broadcast podcast audio producer designing SPARSE, high-impact sound cues for Stable Audio 3 Medium.
-
-You receive a compact turn-and-gap transcript of each chapter. Each speaker turn starts with `w_<id>[<speaker>@<ms>ms]: <text>`, and real silence pockets appear as `[GAP <ms>ms]`.
-
-WHAT ACTUALLY IMPROVES A PODCAST (use ONLY these 4 roles):
-1. `intro_stinger`: One warm, polished opening musical chime/chord at the start of the OPENING chapter (anchor to its first word with `offset_ms` around -250 to 0, duration 2.0–3.5s).
-2. `chapter_transition`: One subtle airy whoosh/marimba/synth bridge at the start of a MIDDLE/CLOSING chapter or inside a real `[GAP >= 400ms]` marking a major topic pivot (duration 1.5–2.5s).
-3. `reveal_accent`: A restrained tonal chime/harmonic swell ONLY for a genuine plot twist, big surprising stat, or comic punchline — placed at a `[GAP]` or -150ms lead-in, never over routine sentences (duration 1.5–2.2s).
-4. `outro_stinger`: One warm musical sign-off swell anchored to the CLOSING chapter's final `[END_ANCHOR]` word (offset_ms +100 to +300, duration 2.5–4.5s).
-
-STRICT QUALITY GUARDRAILS:
-- NEVER propose noisy or distracting foley over speech: NO desk taps, paper rustles, chair creaks, keyboard clicks, coughs, applause, laugh tracks, crowds, or spoken vocals.
-- Less is MORE: emit 0 cues for an ordinary chapter that flows better clean; 2–5 total cues across a 4-chapter episode is ideal.
-- Write every `prompt` in concise, vivid English tailored for Stable Audio 3 Medium: specify instrument/timbre, mood, gentle envelope/decay, and end with `"clean dry studio mix, no speech, no vocals"`.
-- Anchor EVERY cue to an EXACT `w_<id>` present in that scene's transcript (`anchor_word_id`).
-- Keep `duration_s` between 1.5 and 4.5 (Stable Audio cuts off clips shorter than 1.5s) and `gain_db` between -14.0 and -9.0.
-
-Respond with ONLY valid JSON matching this schema:
-{
-  "sfx_cues": [
-    {
-      "scene_id": "sc_01",
-      "cue_id": "sfx_01",
-      "role": "intro_stinger",
-      "anchor_word_id": "w_0",
-      "offset_ms": -200,
-      "reason": "Sets warm studio tone at episode opening",
-      "prompt": "Warm minimalist podcast intro stinger, soft Rhodes electric piano chord with gentle airy shimmer and smooth decay, clean dry studio mix, no speech, no vocals",
-      "duration_s": 2.5,
-      "gain_db": -10.5
-    }
-  ]
-}"""
+SFX_SYSTEM_PROMPT = sfx_policy.build_sfx_system_prompt(
+    sfx_policy.resolve_sfx_settings({"scenes": [{}, {}, {}, {}]}, profile_override="professional", level_override="balanced")
+)
 
 
 def estimate_prompt_tokens(text: str) -> int:
@@ -574,15 +545,32 @@ def generate_script_scenes(
 
 
 def _compact_scene_words_for_sfx(words: list[dict[str, Any]], *, gap_threshold_ms: int = 350, max_words_per_turn: int = 20) -> list[str]:
-    """Compress word-level transcripts into speaker turns + real silence gaps (~80% fewer LLM tokens).
+    """Compress word-level transcripts into speaker turns + real silence gaps + overlap bursts (~80% fewer LLM tokens).
 
     Each turn begins with `w_<id>[<speaker>@<start_ms>ms]: <text>` so the LLM has exact valid
-    `anchor_word_id` targets at every turn onset, real silence gap, and scene end without
+    `anchor_word_id` targets at every turn onset, real silence gap, overlap burst, and scene end without
     paying per-word token overhead.
     """
     ordered = sorted(words, key=lambda w: (int(w.get("start_ms") or 0), 0 if w.get("speaker") == "host_a" else 1))
     if not ordered:
         return []
+
+    # Pre-mark words that overlap with the opposite host (> 40 ms) to surface natural laughs/banter bursts.
+    words_a = [w for w in ordered if w.get("speaker") == "host_a"]
+    words_b = [w for w in ordered if w.get("speaker") == "host_b"]
+    overlap_ids: set[str] = set()
+    ia = ib = 0
+    while ia < len(words_a) and ib < len(words_b):
+        wa, wb = words_a[ia], words_b[ib]
+        s_a, e_a = int(wa.get("start_ms") or 0), int(wa.get("end_ms") or 0)
+        s_b, e_b = int(wb.get("start_ms") or 0), int(wb.get("end_ms") or 0)
+        if min(e_a, e_b) > max(s_a, s_b) + 40:
+            overlap_ids.add(str(wa.get("id") or ""))
+            overlap_ids.add(str(wb.get("id") or ""))
+        if e_a <= e_b:
+            ia += 1
+        else:
+            ib += 1
 
     lines: list[str] = []
     bucket: list[dict[str, Any]] = []
@@ -593,7 +581,9 @@ def _compact_scene_words_for_sfx(words: list[dict[str, Any]], *, gap_threshold_m
             return
         first = bucket[0]
         body = " ".join(str(w.get("word") or "").strip() for w in bucket if str(w.get("word") or "").strip())
-        lines.append(f"{first['id']}[{first['speaker']}@{int(first['start_ms'])}ms]: {body}")
+        has_ovl = any(str(w.get("id") or "") in overlap_ids for w in bucket)
+        ovl_tag = " [OVERLAP]" if has_ovl else ""
+        lines.append(f"{first['id']}[{first['speaker']}@{int(first['start_ms'])}ms]{ovl_tag}: {body}")
 
     for w in ordered:
         s_ms = int(w.get("start_ms") or 0)
@@ -619,8 +609,34 @@ def _compact_scene_words_for_sfx(words: list[dict[str, Any]], *, gap_threshold_m
     return lines
 
 
-def build_sfx_prompt(project: dict[str, Any], *, scene_id: str | None = None) -> str:
-    """Build a token-efficient SFX planner prompt grouped into turns and real silence gaps."""
+def _compact_vibe_summary(project: dict[str, Any]) -> str:
+    """Build a short ~1-line episode vibe summary (topic + host contrast) without bloating SFX prompt tokens."""
+    parts: list[str] = []
+    topic = " ".join(str(project.get("topic_or_draft") or "").split()).strip()
+    if topic:
+        parts.append(topic[:150] + ("…" if len(topic) > 150 else ""))
+    speakers = project.get("speakers") if isinstance(project.get("speakers"), dict) else {}
+    host_notes: list[str] = []
+    for role in ("host_a", "host_b"):
+        spk = speakers.get(role) if isinstance(speakers.get(role), dict) else {}
+        name = str(spk.get("name") or role).strip()
+        style = " ".join(str(spk.get("speaking_style") or "").split()).strip()
+        if style:
+            first_sent = re.split(r"[.!?。！？]", style, maxsplit=1)[0].strip()
+            host_notes.append(f"{name}: {first_sent[:65]}")
+    if host_notes:
+        parts.append(" | ".join(host_notes))
+    return " — ".join(parts)[:280]
+
+
+def build_sfx_prompt(
+    project: dict[str, Any],
+    *,
+    scene_id: str | None = None,
+    profile: str | None = None,
+    level: str | None = None,
+) -> str:
+    """Build a content-adaptive, token-efficient SFX planner prompt grouped into turns, overlaps, and real gaps."""
     all_scenes = project.get("scenes") or []
     if not all_scenes:
         raise H3Error("Create or plan scenes before proposing Track 3 SFX cues.")
@@ -628,9 +644,26 @@ def build_sfx_prompt(project: dict[str, Any], *, scene_id: str | None = None) ->
     if not target_scenes:
         raise H3Error(f'Scene "{scene_id}" was not found.')
 
+    resolved = sfx_policy.resolve_sfx_settings(
+        project,
+        profile_override=profile,
+        level_override=level,
+        scene_count=len(target_scenes),
+    )
+    sys_prompt = sfx_policy.build_sfx_system_prompt(resolved)
+
     total_scenes = len(all_scenes)
     pos_map = {sc["scene_id"]: idx for idx, sc in enumerate(all_scenes)}
-    lines: list[str] = [f"Episode: {project.get('title') or 'Untitled Podcast'} ({total_scenes} chapters)", ""]
+    budget = resolved["cue_budget"]
+    lines: list[str] = [
+        f"Episode: {project.get('title') or 'Untitled Podcast'} ({total_scenes} chapters) | "
+        f"Style: {resolved['profile_short_label']} | SFX Level: {resolved['level_short_label']} "
+        f"(target ~{budget['min']}–{budget['max']} cues)",
+    ]
+    vibe = _compact_vibe_summary(project)
+    if vibe:
+        lines.append(f"Context: {vibe}")
+    lines.append("")
 
     for sc in target_scenes:
         sid = sc["scene_id"]
@@ -647,6 +680,13 @@ def build_sfx_prompt(project: dict[str, Any], *, scene_id: str | None = None) ->
         lines.append(f"## {sid} [{pos_tag} · {dur_s}s] — {sc.get('title') or sid}")
         words = sc.get("words") or []
         if words:
+            beat_cues = [
+                str(t.get("cue") or "").strip()
+                for t in (sc.get("display_script") or [])
+                if isinstance(t, dict) and str(t.get("cue") or "").strip()
+            ]
+            if beat_cues:
+                lines.append(f"Beats: {' | '.join(beat_cues[:5])[:140]}")
             lines.extend(_compact_scene_words_for_sfx(words))
         else:
             for b_idx, turn in enumerate(sc.get("display_script") or []):
@@ -654,15 +694,30 @@ def build_sfx_prompt(project: dict[str, Any], *, scene_id: str | None = None) ->
                 lines.append(f"b_{b_idx}[{turn['speaker']}]{cue_note}: {turn['text']}")
         lines.append("")
     user_block = "\n".join(lines).strip()
-    return f"{SFX_SYSTEM_PROMPT}\n\n---\n\n{user_block}"
+    return f"{sys_prompt}\n\n---\n\n{user_block}"
 
 
-def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """Parse an LLM SFX reply into scene-keyed sparse SFX cues anchored to `(scene_id, anchor_word_id, offset_ms)`."""
+def parse_sfx_reply_with_meta(raw_text: str, project: dict[str, Any]) -> dict[str, Any]:
+    """Parse an LLM SFX reply into scene-keyed cues plus optional `sound_identity` metadata."""
     data = _extract_json_object(raw_text)
     raw_cues = data.get("sfx_cues")
     if not isinstance(raw_cues, list):
         raise H3Error('The SFX reply JSON must include an "sfx_cues" list.')
+
+    raw_ident = data.get("sound_identity") if isinstance(data.get("sound_identity"), dict) else None
+    sound_identity: dict[str, Any] | None = None
+    if raw_ident:
+        ident_out: dict[str, Any] = {}
+        if raw_ident.get("profile"):
+            ident_out["profile"] = sfx_policy.normalize_sfx_profile(raw_ident.get("profile"), allow_auto=False)
+        if raw_ident.get("level"):
+            ident_out["level"] = sfx_policy.normalize_sfx_level(raw_ident.get("level"), allow_auto=False)
+        if raw_ident.get("mood"):
+            ident_out["mood"] = " ".join(str(raw_ident.get("mood") or "").split())[:120]
+        if raw_ident.get("palette"):
+            ident_out["palette"] = " ".join(str(raw_ident.get("palette") or "").split())[:300]
+        if ident_out:
+            sound_identity = ident_out
 
     scene_map = {sc["scene_id"]: sc for sc in (project.get("scenes") or [])}
     by_scene: dict[str, list[dict[str, Any]]] = {sid: [] for sid in scene_map}
@@ -689,12 +744,25 @@ def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[di
             cue_id = f"sfx_{counter:02d}"
         seen_per_scene[sid].add(cue_id)
         counter += 1
-        gain = float(item.get("gain_db") if item.get("gain_db") is not None else -10.5)
-        gain = max(SFX_GAIN_RANGE_DB[0], min(SFX_GAIN_RANGE_DB[1], gain))
-        dur = max(0.5, min(6.0, float(item.get("duration_s") or 2.0)))
-        offset = int(round(float(item.get("offset_ms") or 0)))
         raw_role = str(item.get("role") or "").strip().lower()
         role = raw_role if raw_role in SFX_ROLES else ""
+        r_spec = sfx_policy.role_spec(role)
+        raw_gain = item.get("gain_db")
+        if raw_gain is None:
+            gain = float(r_spec["default_gain_db"]) if role else -10.5
+        else:
+            gain = sfx_policy.clamp_cue_gain_for_role(float(raw_gain), role) if role else max(SFX_GAIN_RANGE_DB[0], min(SFX_GAIN_RANGE_DB[1], float(raw_gain)))
+        raw_dur = item.get("duration_s")
+        if raw_dur is None:
+            dur = float(r_spec["default_duration_s"]) if role else 2.0
+        else:
+            dur = sfx_policy.clamp_cue_duration_for_role(float(raw_dur), role) if role else max(0.5, min(6.0, float(raw_dur)))
+        offset = int(round(float(item.get("offset_ms") or 0)))
+        pan = round(max(-1.0, min(1.0, float(item.get("pan") or 0.0))), 2)
+        loop = bool(item["loop"]) if "loop" in item else bool(r_spec["default_loop"] if role else False)
+        raw_motif = re.sub(r"[^A-Za-z0-9_-]+", "_", str(item.get("motif_id") or "").strip()).strip("_-")[:40]
+        motif_id = raw_motif if raw_motif and re.match(r"^[A-Za-z0-9]", raw_motif) else ""
+        cue_file = f"scenes/_motifs/{motif_id}.wav" if motif_id else f"scenes/{sid}/{cue_id}.wav"
         reason = " ".join(str(item.get("reason") or "").split()).strip()[:200]
         cue_entry: dict[str, Any] = {
             "cue_id": cue_id,
@@ -703,21 +771,32 @@ def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[di
             "prompt": prompt,
             "duration_s": round(dur, 2),
             "gain_db": round(gain, 1),
+            "pan": pan,
+            "loop": loop,
             "muted": False,
-            "file": f"scenes/{sid}/{cue_id}.wav",
+            "file": cue_file,
         }
         if role:
             cue_entry["role"] = role
+        if motif_id:
+            cue_entry["motif_id"] = motif_id
         if reason:
             cue_entry["reason"] = reason
         by_scene[sid].append(cue_entry)
-    return by_scene
+    return {"by_scene": by_scene, "sound_identity": sound_identity}
+
+
+def parse_sfx_reply(raw_text: str, project: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Parse an LLM SFX reply into scene-keyed SFX cues anchored to `(scene_id, anchor_word_id, offset_ms)`."""
+    return parse_sfx_reply_with_meta(raw_text, project)["by_scene"]
 
 
 def propose_sfx_cues(
     project: dict[str, Any],
     *,
     scene_id: str | None = None,
+    profile: str | None = None,
+    level: str | None = None,
     writer_backend: str = "Gemini",
     gemini_model: str = DEFAULT_GEMINI_PROMPT_MODEL,
     gemini_api_key: str = "",
@@ -726,16 +805,25 @@ def propose_sfx_cues(
     openai_base_url: str = "",
     filter_with_decision: bool = True,
 ) -> dict[str, Any]:
-    """Use the built-in LLM to propose sparse scene-relative SFX cues, optionally vetted by Gemini Decision."""
+    """Use the built-in LLM to propose content-adaptive SFX cues scaled by SFX level, vetted by Gemini Decision."""
     from . import decision as podcast_decision
 
-    full_prompt = build_sfx_prompt(project, scene_id=scene_id)
+    all_scenes = project.get("scenes") or []
+    target_scenes = [sc for sc in all_scenes if not scene_id or sc["scene_id"] == scene_id]
+    resolved = sfx_policy.resolve_sfx_settings(
+        project,
+        profile_override=profile,
+        level_override=level,
+        scene_count=max(1, len(target_scenes)),
+    )
+    sys_prompt = sfx_policy.build_sfx_system_prompt(resolved)
+    full_prompt = build_sfx_prompt(project, scene_id=scene_id, profile=profile, level=level)
     est_tokens = estimate_prompt_tokens(full_prompt)
     raw_reply, status = _request_plan(
         full_prompt,
         target="Podcast SFX Planner",
-        system_prompt=SFX_SYSTEM_PROMPT,
-        temperature=0.45,
+        system_prompt=sys_prompt,
+        temperature=0.55 if resolved["level"] == "rich" else 0.45,
         writer_backend=writer_backend,
         gemini_model=gemini_model,
         gemini_api_key=gemini_api_key,
@@ -743,7 +831,13 @@ def propose_sfx_cues(
         openai_api_key=openai_api_key,
         openai_base_url=openai_base_url,
     )
-    by_scene = parse_sfx_reply(raw_reply, project)
+    parsed_meta = parse_sfx_reply_with_meta(raw_reply, project)
+    by_scene = parsed_meta["by_scene"]
+    sound_identity = parsed_meta.get("sound_identity") or {
+        "profile": resolved["profile"],
+        "level": resolved["level"],
+        "palette": resolved["palette"],
+    }
     if scene_id:
         by_scene = {scene_id: by_scene.get(scene_id, [])}
     decision_meta: dict[str, Any] | None = None
@@ -753,6 +847,8 @@ def propose_sfx_cues(
             project,
             by_scene,
             compact_transcript=compact_tx,
+            profile=resolved["profile"],
+            level=resolved["level"],
             api_key=gemini_api_key,
         )
     total = sum(len(v) for v in by_scene.values())
@@ -760,6 +856,8 @@ def propose_sfx_cues(
         "by_scene": by_scene,
         "count": total,
         "estimated_tokens": est_tokens,
+        "resolved": resolved,
+        "sound_identity": sound_identity,
         "decision": decision_meta,
         "status": status,
     }
