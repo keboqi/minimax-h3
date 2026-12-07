@@ -235,7 +235,7 @@
           seg(h("div", {class: "seg", role: "group", "aria-label": "Prompt writer"}),
             [["Global LLM (System)", "global"], [LOCAL, LOCAL]],
             usingLocal8b ? LOCAL : "global",
-            (next) => changeWriter("prompt_writer_backend", next))));
+            (next) => changeWriter({prompt_writer_backend: next}))));
       rows.push(modeRow);
       if (!usingLocal8b) {
         rows.push(activeLlmBanner(app.s.global_llm, {

@@ -635,8 +635,12 @@ def install_h3_page(app: FastAPI, services: H3PageServices, *, gpu: bool = True,
         defaults = writer_defaults()
         override_keys = {"gemini_prompt_model", "gemini_api_key", "openai_api_key", "openai_model", "openai_base_url"}
 
+        changes = body.get("changes") or {}
+        if not isinstance(changes, dict):
+            raise H3Error("Send the changed writer settings by name.")
+
         def change(state):
-            for name, value in (body.get("changes") or {}).items():
+            for name, value in changes.items():
                 if name not in defaults:
                     raise H3Error(f"Unknown writer setting: {name}")
                 if name == "prompt_writer_backend" and str(value or "").strip().lower() in {"global", "system"}:
