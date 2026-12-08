@@ -472,22 +472,40 @@ class CloudflareTests(unittest.TestCase):
         self.stop(proc)
         proc.wait.assert_called_once_with(timeout=5)
 
+    def test_reader_ignores_reserved_trycloudflare_api_urls(self):
+        stream = io.StringIO(
+            'ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": context deadline exceeded\n'
+            'INF see https://login.trycloudflare.com for details\n'
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            found = self.drain(SimpleNamespace(stdout=stream))
+        self.assertIsNone(found)
+        self.assertNotIn("Public Cloudflare URL:", output.getvalue())
+        self.assertIn("Cloudflare exited without a public URL:", output.getvalue())
+
     def test_launch_merges_streams_and_starts_drain_thread(self):
-        proc = Mock()
-        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(subprocess, "Popen", return_value=proc) as popen, patch.object(threading, "Thread") as thread:
-            self.assertIs(self.launch(9876, cache_dir=Path("cache")), proc)
+        proc = Mock(stdout=io.StringIO("https://fixture.trycloudflare.com\nlater log\n"), returncode=None)
+        proc.poll.return_value = None
+        output = io.StringIO()
+        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(subprocess, "Popen", return_value=proc) as popen, contextlib.redirect_stdout(output):
+            tunnel = self.launch(9876, cache_dir=Path("cache"), attempts=1)
+            self.assertIsInstance(tunnel, public_url.CloudflareTunnel)
+            self.assertEqual(tunnel.wait_for_url(timeout=5), "https://fixture.trycloudflare.com")
+            self.stop(tunnel)
         self.assertEqual(popen.call_args.args[0], ["cloudflared", "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:9876"])
         self.assertEqual(popen.call_args.kwargs["stderr"], subprocess.STDOUT)
-        thread.assert_called_once_with(target=self.drain, args=(proc,), daemon=True)
-        thread.return_value.start.assert_called_once()
+        self.assertIn("Public Cloudflare URL: https://fixture.trycloudflare.com", output.getvalue())
+        proc.terminate.assert_called_once()
 
     def test_interruption_while_starting_log_reader_stops_tunnel(self):
         proc = Mock()
         proc.poll.return_value = None
-        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(subprocess, "Popen", return_value=proc), patch.object(threading, "Thread") as thread:
+        tunnel = public_url.CloudflareTunnel("cloudflared", 7860, attempts=1)
+        with patch.object(subprocess, "Popen", return_value=proc), patch.object(threading, "Thread") as thread:
             thread.return_value.start.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
-                self.launch(7860, cache_dir=Path("cache"))
+                tunnel._run_attempt()
         proc.terminate.assert_called_once()
         proc.wait.assert_called_once_with(timeout=5)
 

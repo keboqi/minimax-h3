@@ -5,13 +5,11 @@ import contextlib
 import io
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from unittest.mock import patch
 
 from playwright.sync_api import sync_playwright, expect
 import requests
@@ -55,27 +53,15 @@ def run(*, cloudflare=False):
                     from h3_app import public_url
 
                     tunnel_output = io.StringIO()
-
-                    def record_tunnel_logs(proc):
-                        with proc.stdout:
-                            for line in proc.stdout:
-                                tunnel_output.write(line)
-
-                    with contextlib.redirect_stdout(tunnel_output), patch.object(public_url, "drain_cloudflare_logs", record_tunnel_logs):
+                    with contextlib.redirect_stdout(tunnel_output):
                         tunnel = public_url.launch_cloudflare(port, cache_dir=ROOT / ".cache" / "cloudflared")
                         if tunnel is None:
                             raise RuntimeError(tunnel_output.getvalue())
-                        deadline = time.monotonic() + 60
-                        while time.monotonic() < deadline:
-                            match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", tunnel_output.getvalue())
-                            if match:
-                                browser_url = match.group(0)
-                                break
+                        browser_url = tunnel.wait_for_url(timeout=60)
+                        if not browser_url:
                             if tunnel.poll() is not None:
                                 raise RuntimeError(tunnel_output.getvalue())
-                            time.sleep(0.2)
-                        else:
-                            raise TimeoutError("Cloudflare did not announce a public URL")
+                            raise TimeoutError(f"Cloudflare did not announce a public URL\n{tunnel_output.getvalue()}")
                     deadline = time.monotonic() + 30
                     last_error = None
                     while time.monotonic() < deadline:

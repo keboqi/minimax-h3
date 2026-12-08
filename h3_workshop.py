@@ -892,7 +892,7 @@ def main() -> None:
                     return
             print(f"[workshop] {TITLE} is ready at http://127.0.0.1:{port}", flush=True)
             if cloudflare_enabled:
-                tunnel = launch_cloudflare(port, cache_dir=cache_dir)
+                tunnel = launch_cloudflare(port, cache_dir=cache_dir, stop=stopped)
             if share_enabled and not stopped.is_set():
                 share_url = start_gradio_share(
                     lambda: gradio_networking.setup_tunnel(
@@ -904,7 +904,7 @@ def main() -> None:
                 )
                 if share_url is None and tunnel is None and not stopped.is_set():
                     print("[workshop] Gradio Share is unavailable; opening a Cloudflare URL instead", flush=True)
-                    tunnel = launch_cloudflare(port, cache_dir=cache_dir)
+                    tunnel = launch_cloudflare(port, cache_dir=cache_dir, stop=stopped)
 
         publisher = threading.Thread(target=publish, name="workshop-public-url", daemon=True)
         publisher.start()

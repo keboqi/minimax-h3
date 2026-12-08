@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from h3_app import public_url
 from h3_app.public_url import public_url_settings, start_gradio_share
 
 
@@ -63,6 +64,7 @@ class PublicUrlStartupTests(unittest.TestCase):
     def test_default_starts_cloudflare_on_selected_port_and_stops_it(self):
         launch, stop, gradio = self.run_launcher({"GRADIO_SERVER_PORT": "9876"})
         self.assertEqual(launch.call_args.args, (9876,))
+        self.assertIn("stop", launch.call_args.kwargs)
         stop.assert_called_once_with(launch.return_value)
         gradio.setup_tunnel.assert_not_called()
 
@@ -211,6 +213,223 @@ class PublicUrlStartupTests(unittest.TestCase):
             setup.reset_mock()
             self.assertIsNone(start_gradio_share(setup, stop=Mock(wait=Mock(return_value=True))))
             self.assertEqual(setup.call_count, 1)
+
+    def test_cloudflare_retries_when_process_exits_without_public_url(self):
+        import subprocess
+
+        first = Mock(
+            stdout=io.StringIO('ERR Post "https://api.trycloudflare.com/tunnel": 502 Bad Gateway\n'),
+            returncode=1,
+        )
+        first.poll.return_value = 1
+        second = Mock(
+            stdout=io.StringIO("INF |  https://retry-works.trycloudflare.com  |\n"),
+            returncode=None,
+        )
+        second.poll.return_value = None
+        output = io.StringIO()
+        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+            subprocess, "Popen", side_effect=[first, second]
+        ) as popen, contextlib.redirect_stdout(output):
+            tunnel = public_url.launch_cloudflare(
+                7860,
+                cache_dir=Path("cache"),
+                attempts=3,
+                delays=(0, 0),
+                attempt_timeout=5.0,
+            )
+            self.assertIsNotNone(tunnel)
+            self.assertEqual(tunnel.wait_for_url(timeout=5), "https://retry-works.trycloudflare.com")
+            public_url.stop_cloudflare(tunnel)
+        self.assertEqual(popen.call_count, 2)
+        first.wait.assert_called()
+        second.terminate.assert_called_once()
+        self.assertIn("Cloudflare attempt 1 of 3 did not return a public URL", output.getvalue())
+        self.assertIn("Public Cloudflare URL: https://retry-works.trycloudflare.com", output.getvalue())
+
+    def test_cloudflare_retries_when_process_stalls_without_public_url(self):
+        import subprocess
+        import threading
+
+        release_stalled = threading.Event()
+
+        class BlockingStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                release_stalled.wait(timeout=5)
+                raise StopIteration
+
+        stalled = Mock(stdout=BlockingStream(), returncode=None)
+        stalled.poll.return_value = None
+        stalled.terminate.side_effect = release_stalled.set
+        healthy = Mock(
+            stdout=io.StringIO("https://after-timeout.trycloudflare.com\n"),
+            returncode=None,
+        )
+        healthy.poll.return_value = None
+        output = io.StringIO()
+        try:
+            with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+                subprocess, "Popen", side_effect=[stalled, healthy]
+            ) as popen, contextlib.redirect_stdout(output):
+                tunnel = public_url.launch_cloudflare(
+                    7860,
+                    cache_dir=Path("cache"),
+                    attempts=2,
+                    delays=(0,),
+                    attempt_timeout=0.05,
+                )
+                self.assertEqual(tunnel.wait_for_url(timeout=5), "https://after-timeout.trycloudflare.com")
+                public_url.stop_cloudflare(tunnel)
+            self.assertEqual(popen.call_count, 2)
+            stalled.terminate.assert_called_once()
+            healthy.terminate.assert_called_once()
+            self.assertIn("timed out after 0.05s", output.getvalue())
+            self.assertIn("Public Cloudflare URL: https://after-timeout.trycloudflare.com", output.getvalue())
+        finally:
+            release_stalled.set()
+
+    def test_cloudflare_stops_promptly_when_cancelled_during_stalled_attempt(self):
+        import subprocess
+        import threading
+        import time
+
+        stop = threading.Event()
+        started = threading.Event()
+        release = threading.Event()
+
+        class BlockingStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                started.set()
+                release.wait(timeout=5)
+                raise StopIteration
+
+        stalled = Mock(stdout=BlockingStream(), returncode=None)
+        stalled.poll.return_value = None
+        stalled.terminate.side_effect = release.set
+        output = io.StringIO()
+        try:
+            with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+                subprocess, "Popen", return_value=stalled
+            ) as popen, contextlib.redirect_stdout(output):
+                tunnel = public_url.launch_cloudflare(
+                    7860,
+                    cache_dir=Path("cache"),
+                    stop=stop,
+                    attempts=3,
+                    delays=(5, 10),
+                    attempt_timeout=10.0,
+                )
+                self.assertTrue(started.wait(timeout=2))
+                t0 = time.monotonic()
+                stop.set()
+                self.assertIsNone(tunnel.wait_for_url(timeout=2))
+                public_url.stop_cloudflare(tunnel)
+                self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(popen.call_count, 1)
+            stalled.terminate.assert_called_once()
+            self.assertNotIn("did not return a public URL", output.getvalue())
+            self.assertNotIn("exited without a public URL", output.getvalue())
+        finally:
+            release.set()
+
+    def test_cloudflare_gives_up_after_exhausting_attempts(self):
+        import subprocess
+
+        def make_failed(*args, **kwargs):
+            proc = Mock(stdout=io.StringIO("ERR failed to request quick Tunnel\n"), returncode=1)
+            proc.poll.return_value = 1
+            return proc
+
+        output = io.StringIO()
+        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+            subprocess, "Popen", side_effect=make_failed
+        ) as popen, contextlib.redirect_stdout(output):
+            tunnel = public_url.launch_cloudflare(
+                7860,
+                cache_dir=Path("cache"),
+                attempts=3,
+                delays=(0, 0),
+                attempt_timeout=5.0,
+            )
+            self.assertIsNone(tunnel.wait_for_url(timeout=5))
+            self.assertEqual(tunnel.poll(), 1)
+            public_url.stop_cloudflare(tunnel)
+        self.assertEqual(popen.call_count, 3)
+        self.assertIn("Cloudflare exited without a public URL after 3 attempts", output.getvalue())
+
+    def test_cloudflare_retries_on_transient_spawn_error(self):
+        import subprocess
+
+        healthy = Mock(
+            stdout=io.StringIO("https://after-spawn-error.trycloudflare.com\n"),
+            returncode=None,
+        )
+        healthy.poll.return_value = None
+        output = io.StringIO()
+        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+            subprocess, "Popen", side_effect=[OSError("temporary failure"), healthy]
+        ) as popen, contextlib.redirect_stdout(output):
+            tunnel = public_url.launch_cloudflare(
+                7860,
+                cache_dir=Path("cache"),
+                attempts=2,
+                delays=(0,),
+                attempt_timeout=5.0,
+            )
+            self.assertEqual(tunnel.wait_for_url(timeout=5), "https://after-spawn-error.trycloudflare.com")
+            public_url.stop_cloudflare(tunnel)
+        self.assertEqual(popen.call_count, 2)
+        self.assertIn("temporary failure", output.getvalue())
+
+    def test_cloudflare_stops_promptly_during_retry_backoff(self):
+        import subprocess
+        import threading
+        import time
+
+        first_started = threading.Event()
+
+        def make_failed(*args, **kwargs):
+            first_started.set()
+            proc = Mock(stdout=io.StringIO("ERR failed\n"), returncode=1)
+            proc.poll.return_value = 1
+            return proc
+
+        output = io.StringIO()
+        with patch.object(public_url, "cloudflared_binary", return_value="cloudflared"), patch.object(
+            subprocess, "Popen", side_effect=make_failed
+        ) as popen, contextlib.redirect_stdout(output):
+            tunnel = public_url.launch_cloudflare(
+                7860,
+                cache_dir=Path("cache"),
+                attempts=3,
+                delays=(30, 30),
+                attempt_timeout=5.0,
+            )
+            self.assertTrue(first_started.wait(timeout=2))
+            # Give the supervisor a moment to enter the 30s backoff wait.
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            public_url.stop_cloudflare(tunnel)
+            self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(popen.call_count, 1)
 
     def test_local_only_starts_no_tunnel(self):
         launch, _, gradio = self.run_launcher({"ENABLE_CLOUDFLARE_TUNNEL": "false"})

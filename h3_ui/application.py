@@ -1312,7 +1312,9 @@ def main() -> None:
         ):
             if cloudflare_enabled:
                 cloudflare_process = launch_cloudflare(
-                    port, cache_dir=SCRIPT_DIR / ".cache" / "cloudflared"
+                    port,
+                    cache_dir=SCRIPT_DIR / ".cache" / "cloudflared",
+                    stop=shutdown_requested,
                 )
             if share_enabled:
                 share_url = start_gradio_share(
@@ -1341,7 +1343,9 @@ def main() -> None:
                         flush=True,
                     )
                     cloudflare_process = launch_cloudflare(
-                        port, cache_dir=SCRIPT_DIR / ".cache" / "cloudflared"
+                        port,
+                        cache_dir=SCRIPT_DIR / ".cache" / "cloudflared",
+                        stop=shutdown_requested,
                     )
         while server_thread.is_alive() and (not shutdown_requested.is_set()):
             server_thread.join(timeout=0.5)
