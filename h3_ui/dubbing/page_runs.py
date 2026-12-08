@@ -143,7 +143,11 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   bool(body.get("rewrite", False)), bool(body.get("shorten_lines", False)),
                   bool(body.get("readings", False)), str(body.get("moss_backend") or ""),
                   str(body.get("moss_model") or "")]
-        if "cohere_transcript_mode" in body:
+        if "cohere_vad" in body:
+            values.append(bool(body.get("drama3_tags", True)))
+            values.append(str(body.get("cohere_transcript_mode") or "verbatim"))
+            values.append(bool(body["cohere_vad"]))
+        elif "cohere_transcript_mode" in body:
             values.append(bool(body.get("drama3_tags", True)))
             values.append(str(body.get("cohere_transcript_mode") or "verbatim"))
         elif "drama3_tags" in body:

@@ -26,6 +26,8 @@ MODEL_ID = "CohereLabs/cohere-transcribe-2.0"
 MODEL_REVISION = "48365bd792a8542f8a833ee468c261106a9dc80d"
 SAMPLE_RATE = 16000
 BATCH_SIZE = 8
+VAD_MERGE_GAP = 0.35
+MIN_SPAN_SECONDS = 0.2
 TRANSCRIPT_MODES = ("verbatim", "clean")
 DEFAULT_TRANSCRIPT_MODE = "verbatim"
 
@@ -95,8 +97,85 @@ MAX_LINE_SECONDS = 12.0
 MAX_LINE_CHARS = 90
 SENTENCE_END = re.compile(r"[.!?。！？…;；]$")
 CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
+KANA = re.compile(r"[぀-ヿ]")
+HANGUL = re.compile(r"[가-힯]")
+HAN = re.compile(r"[㐀-鿿]")
 CJK_OR_PUNCTUATION = re.compile(r"[　-ヿ㐀-鿿가-힯＀-￯]")
 _STANDALONE_PUNCT = re.compile(r"^[,.;:!?%)\]}，。？！；：、…—–]+$")
+_LATIN_WORD_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ']+")
+
+# Lightweight stopwords for Desert Ant Align's 6 Latin languages when Cohere runs with Auto-detect.
+_LATIN_STOPWORDS: dict[str, frozenset[str]] = {
+    "English": frozenset({
+        "the", "and", "that", "this", "with", "for", "are", "was", "have", "you", "they",
+        "from", "not", "but", "what", "when", "there", "been", "would", "could", "your",
+    }),
+    "French": frozenset({
+        "les", "des", "une", "est", "dans", "pour", "pas", "vous", "nous", "mais", "avec",
+        "sur", "tout", "comme", "c'est", "sont", "qui", "elle", "aussi", "très",
+    }),
+    "German": frozenset({
+        "der", "die", "das", "und", "ist", "nicht", "ich", "sie", "wir", "ein", "eine",
+        "mit", "auf", "für", "auch", "aber", "noch", "wie", "sind", "oder",
+    }),
+    "Spanish": frozenset({
+        "los", "las", "una", "por", "para", "pero", "está", "muy", "más", "todo", "esto",
+        "ella", "ellos", "donde", "porque", "también", "nosotros", "ustedes",
+    }),
+    "Portuguese": frozenset({
+        "não", "mais", "isso", "está", "são", "você", "eles", "elas", "muito", "também",
+        "quando", "pelo", "pela", "então", "aqui", "ainda", "sempre",
+    }),
+    "Italian": frozenset({
+        "che", "non", "per", "sono", "anche", "questo", "quello", "molto", "tutto", "dalla",
+        "della", "degli", "delle", "perché", "quando", "degli", "abbiamo", "siamo",
+    }),
+}
+
+
+def merge_spans(spans, gap: float) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for start, end in sorted((float(s), float(e)) for s, e in spans if float(e) > float(s)):
+        if merged and start - merged[-1][1] <= gap:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def infer_language_from_text(text: str) -> str:
+    """Infer a supported Desert Ant Align language from transcript script/stopwords when Auto-detect is used."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if KANA.search(raw):
+        return "Japanese"
+    if HANGUL.search(raw):
+        return "Korean"
+    if HAN.search(raw):
+        return "Chinese"
+    tokens = [w.lower() for w in _LATIN_WORD_RE.findall(raw)]
+    if not tokens:
+        return ""
+    scores: dict[str, int] = {lang: 0 for lang in _LATIN_STOPWORDS}
+    for tok in tokens:
+        for lang, words in _LATIN_STOPWORDS.items():
+            if tok in words:
+                scores[lang] += 1
+    if any(ch in raw for ch in ("¿", "¡", "ñ", "Ñ")):
+        scores["Spanish"] += 2
+    if any(ch in raw for ch in ("ß", "ä", "ö", "ü", "Ä", "Ö", "Ü")):
+        scores["German"] += 2
+    if any(ch in raw for ch in ("ã", "õ", "Ã", "Õ")):
+        scores["Portuguese"] += 2
+    if any(ch in raw for ch in ("œ", "Œ", "ê", "î", "ô", "û")):
+        scores["French"] += 1
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    best_lang, best_score = ranked[0]
+    second_score = ranked[1][1]
+    if best_score >= 1 and best_score > second_score:
+        return best_lang
+    return ""
 
 
 def bundle_dir(models_dir: str | Path) -> Path:
@@ -336,64 +415,89 @@ class Worker:
             samples = librosa.resample(samples, orig_sr=rate, target_sr=SAMPLE_RATE)
         return np.ascontiguousarray(samples, dtype=np.float32)
 
-    def transcribe(self, request: dict, *, emit=None) -> dict:
+    @staticmethod
+    def _speech_spans(audio_16k, duration: float) -> list[tuple[float, float]]:
+        from omnivad import OmniVAD
+
+        vad = OmniVAD()
+        try:
+            result = vad.detect(
+                audio_16k,
+                sample_rate=SAMPLE_RATE,
+                chunk_seconds=600 if duration > 600 else 0,
+                overlap_seconds=2.0,
+            )
+        finally:
+            close = getattr(vad, "close", None)
+            if close is not None:
+                close()
+        return [(max(0.0, float(s)), min(duration, float(e))) for s, e in result.get("timestamps") or [] if e > s]
+
+    def _transcribe_span_window(
+        self,
+        model,
+        processor,
+        samples,
+        span_window: list[tuple[float, float]],
+        *,
+        lang_code: str | None,
+        transcript_mode: str,
+        align_words: bool,
+        batch_size: int,
+        use_vad: bool,
+        window_offset: int,
+        total_spans: int,
+        report,
+    ) -> tuple[list[str], list[dict], list[dict], list[dict]]:
         import torch
 
-        report = emit or (lambda _msg: None)
-        audio_path = Path(str(request["audio"]))
-        if not audio_path.is_file():
-            raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
-        lang_code, supported = resolve_language(request.get("language"))
-        if not supported:
-            raise ValueError(
-                f"Cohere Transcribe 2.0 does not support language {request.get('language')!r}. "
-                f"Supported: {', '.join(sorted(LANGUAGES.values()))}."
-            )
-        transcript_mode = normalize_transcript_mode(request.get("transcript_mode"))
-        align_words = bool(request.get("align_words", True))
-
-        report("Loading audio for Cohere Transcribe 2.0")
-        samples = self._load_audio(audio_path)
-        duration = len(samples) / SAMPLE_RATE
-        lang_name = LANGUAGES.get(lang_code, "") if lang_code else ""
-        if len(samples) == 0:
-            return {"text": "", "language": lang_name, "segments": [], "words": []}
-
-        report("Loading Cohere Transcribe 2.0 weights")
-        model, processor = self.load_model()
-
-        report("Preparing audio features for Cohere Transcribe 2.0")
+        clips = [samples[int(s * SAMPLE_RATE):int(e * SAMPLE_RATE)] for s, e in span_window]
+        audio_arg = clips[0] if len(clips) == 1 else clips
         inputs = processor.apply_transcription_request(
-            samples,
+            audio_arg,
             language=lang_code,
             transcript_mode=transcript_mode,
         )
         input_features = inputs["input_features"]
         attention_mask = inputs["attention_mask"]
         decoder_input_ids = inputs["decoder_input_ids"]
+        total_rows = int(input_features.shape[0])
+
+        raw_chunk_index = inputs.get("audio_chunk_index")
+        if raw_chunk_index is None:
+            if len(span_window) == 1:
+                raw_chunk_index = [(0, i) for i in range(total_rows)]
+            else:
+                raw_chunk_index = [(i, None) for i in range(total_rows)]
 
         hop_duration = processor.feature_extractor.hop_length / processor.feature_extractor.sampling_rate
-        chunk_durations = (attention_mask.sum(-1).float() * hop_duration).tolist()
-        chunk_offsets: list[float] = []
-        cursor = 0.0
-        for dur in chunk_durations:
-            chunk_offsets.append(cursor)
-            cursor += float(dur)
+        row_durations = (attention_mask.sum(-1).float() * hop_duration).tolist()
 
-        total_chunks = int(input_features.shape[0])
-        batch_size = max(1, int(request.get("batch_size") or BATCH_SIZE))
-        all_chunk_texts: list[str] = []
-        all_words: list[dict] = []
-        pending_words: list[dict] = []
-        segments: list[dict] = []
+        per_sample_cursor = [float(s) for s, _ in span_window]
+        row_bounds: list[tuple[int, float, float]] = []
+        for row_idx, (sample_idx, _chunk_idx) in enumerate(raw_chunk_index):
+            s_idx = int(sample_idx)
+            r_start = per_sample_cursor[s_idx]
+            dur = float(row_durations[row_idx])
+            per_sample_cursor[s_idx] = r_start + dur
+            r_end = min(float(span_window[s_idx][1]), r_start + dur)
+            row_bounds.append((s_idx, r_start, r_end))
 
-        for first in range(0, total_chunks, batch_size):
-            stop = min(first + batch_size, total_chunks)
-            report(
-                f"Transcribing audio chunks {first + 1}-{stop} of {total_chunks} with Cohere Transcribe 2.0"
-                + (" (10 ms word timing)" if align_words else "")
-            )
+        per_sample_chunks: list[list[tuple[float, float, str, list[dict]]]] = [[] for _ in span_window]
+        for first in range(0, total_rows, batch_size):
+            stop = min(first + batch_size, total_rows)
+            if use_vad:
+                span_a = window_offset + 1
+                span_b = window_offset + len(span_window)
+                report(
+                    f"Transcribing speech turns {span_a}-{span_b} of {total_spans} with Cohere Transcribe 2.0"
+                    + (" (10 ms word timing)" if align_words else "")
+                )
+            else:
+                report(
+                    f"Transcribing audio chunks {first + 1}-{stop} of {total_rows} with Cohere Transcribe 2.0"
+                    + (" (10 ms word timing)" if align_words else "")
+                )
             b_mask = attention_mask[first:stop]
             max_frames = max(1, int(b_mask.sum(-1).max().item()))
             b_feats = input_features[first:stop, :max_frames].to(device=model.device, dtype=model.dtype)
@@ -411,7 +515,6 @@ class Worker:
             sequences = outputs.sequences if align_words else outputs
             decoded = processor.decode(sequences, skip_special_tokens=True)
             batch_texts = [decoded] if isinstance(decoded, str) else list(decoded)
-            all_chunk_texts.extend(batch_texts)
 
             aligned_batch = None
             if align_words:
@@ -429,9 +532,8 @@ class Worker:
                     aligned_batch = None
 
             for local_idx, chunk_text in enumerate(batch_texts):
-                global_idx = first + local_idx
-                c_start = chunk_offsets[global_idx]
-                c_end = min(duration, c_start + float(chunk_durations[global_idx]))
+                row_idx = first + local_idx
+                s_idx, c_start, c_end = row_bounds[row_idx]
                 chunk_words: list[dict] = []
                 if aligned_batch is not None and local_idx < len(aligned_batch):
                     entry = aligned_batch[local_idx]
@@ -440,27 +542,146 @@ class Worker:
                         offset=c_start,
                         duration_limit=c_end,
                     )
-                if chunk_words:
-                    all_words.extend(chunk_words)
-                    pending_words.extend(chunk_words)
-                elif str(chunk_text or "").strip():
+                per_sample_chunks[s_idx].append((c_start, c_end, str(chunk_text or "").strip(), chunk_words))
+
+        window_texts: list[str] = []
+        window_segments: list[dict] = []
+        window_words: list[dict] = []
+        window_groups: list[dict] = []
+        lang_name = LANGUAGES.get(lang_code, "") if lang_code else ""
+
+        for s_idx, (span_start, span_end) in enumerate(span_window):
+            chunks = per_sample_chunks[s_idx]
+            span_text = join_chunk_texts([text for _, _, text, _ in chunks], lang_code)
+            if not span_text:
+                continue
+            window_texts.append(span_text)
+            if not use_vad and len(chunks) > 1:
+                # Without VAD, keep each ≤35s chunk as its own refinement group so Align windows stay small.
+                for c_start, c_end, c_text, c_words in chunks:
+                    if not c_text:
+                        continue
+                    c_lines = words_to_segments(c_words) if c_words else proportional_lines(c_start, c_end, c_text)
+                    window_segments.extend(c_lines)
+                    window_words.extend(c_words)
+                    window_groups.append({
+                        "start": round(c_start, 3),
+                        "end": round(c_end, 3),
+                        "text": c_text,
+                        "language": lang_name,
+                        "lines": c_lines,
+                        "words": c_words,
+                    })
+                continue
+
+            span_words: list[dict] = []
+            pending_words: list[dict] = []
+            span_lines: list[dict] = []
+            for c_start, c_end, c_text, c_words in chunks:
+                if c_words:
+                    span_words.extend(c_words)
+                    pending_words.extend(c_words)
+                elif c_text:
                     if pending_words:
-                        segments.extend(words_to_segments(pending_words))
+                        span_lines.extend(words_to_segments(pending_words))
                         pending_words = []
-                    segments.extend(proportional_lines(c_start, c_end, chunk_text))
+                    span_lines.extend(proportional_lines(c_start, c_end, c_text))
+            if pending_words:
+                span_lines.extend(words_to_segments(pending_words))
+            if not span_lines:
+                span_lines = proportional_lines(span_start, span_end, span_text)
+            window_segments.extend(span_lines)
+            window_words.extend(span_words)
+            window_groups.append({
+                "start": round(float(span_start), 3),
+                "end": round(float(span_end), 3),
+                "text": span_text,
+                "language": lang_name,
+                "lines": span_lines,
+                "words": span_words,
+            })
 
-        if pending_words:
-            segments.extend(words_to_segments(pending_words))
+        return window_texts, window_segments, window_words, window_groups
 
-        full_text = join_chunk_texts(all_chunk_texts, lang_code)
+    def transcribe(self, request: dict, *, emit=None) -> dict:
+        report = emit or (lambda _msg: None)
+        audio_path = Path(str(request["audio"]))
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+        lang_code, supported = resolve_language(request.get("language"))
+        if not supported:
+            raise ValueError(
+                f"Cohere Transcribe 2.0 does not support language {request.get('language')!r}. "
+                f"Supported: {', '.join(sorted(LANGUAGES.values()))}."
+            )
+        transcript_mode = normalize_transcript_mode(request.get("transcript_mode"))
+        align_words = bool(request.get("align_words", True))
+        use_vad = bool(request.get("use_vad", True))
+        merge_gap = max(0.0, float(request.get("merge_gap", VAD_MERGE_GAP)))
+
+        report("Loading audio for Cohere Transcribe 2.0")
+        samples = self._load_audio(audio_path)
+        duration = len(samples) / SAMPLE_RATE
+        lang_name = LANGUAGES.get(lang_code, "") if lang_code else ""
+        if len(samples) == 0:
+            return {"text": "", "language": lang_name, "segments": [], "words": [], "groups": [], "spans": 0}
+
+        if use_vad:
+            report("Detecting speech turns with OmniVAD")
+            spans = merge_spans(self._speech_spans(samples, duration), merge_gap)
+            spans = [(s, e) for s, e in spans if e - s >= MIN_SPAN_SECONDS]
+            if not spans:
+                return {"text": "", "language": lang_name, "segments": [], "words": [], "groups": [], "spans": 0}
+        else:
+            spans = [(0.0, duration)]
+
+        report("Loading Cohere Transcribe 2.0 weights")
+        model, processor = self.load_model()
+
+        batch_size = max(1, int(request.get("batch_size") or BATCH_SIZE))
+        all_texts: list[str] = []
+        segments: list[dict] = []
+        all_words: list[dict] = []
+        groups: list[dict] = []
+
+        for window_offset in range(0, len(spans), batch_size):
+            span_window = spans[window_offset:window_offset + batch_size]
+            w_texts, w_segments, w_words, w_groups = self._transcribe_span_window(
+                model,
+                processor,
+                samples,
+                span_window,
+                lang_code=lang_code,
+                transcript_mode=transcript_mode,
+                align_words=align_words,
+                batch_size=batch_size,
+                use_vad=use_vad,
+                window_offset=window_offset,
+                total_spans=len(spans),
+                report=report,
+            )
+            all_texts.extend(w_texts)
+            segments.extend(w_segments)
+            all_words.extend(w_words)
+            groups.extend(w_groups)
+
+        full_text = join_chunk_texts(all_texts, lang_code)
+        detected_language = lang_name or infer_language_from_text(full_text)
+        if detected_language:
+            for group in groups:
+                if not group.get("language"):
+                    group["language"] = detected_language
         if not segments and full_text:
             segments = proportional_lines(0.0, duration, full_text)
 
         return {
             "text": full_text,
-            "language": lang_name,
+            "language": detected_language,
             "segments": segments,
             "words": all_words,
+            "groups": groups,
+            "spans": len(spans),
         }
 
     def handle(self, request: dict, *, emit=None) -> dict:

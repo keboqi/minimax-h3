@@ -81,7 +81,7 @@
 
   const ASR_ENGINE_COPY = {
     qwen3_asr: ["Qwen3-ASR", "Fast · Clean speech", "Crisp single-speaker or quiet dialogue transcription."],
-    cohere_transcribe: ["Cohere Transcribe 2.0", "14 langs · 10ms timing", "2B open ASR with native word timestamps and verbatim/clean modes."],
+    cohere_transcribe: ["Cohere Transcribe 2.0", "OmniVAD · 10ms + Align", "2B open ASR across 14 languages with OmniVAD turn splitting and Desert Ant Align."],
     moss_diarize: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
     nemotron_asr: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
   };
@@ -1473,6 +1473,9 @@
         stem_separation: boot.state.transcribe.stem_separation,
         align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
         transcript_mode: $("tr-transcript-mode")?.value || "verbatim",
+        use_vad: $("tr-cohere-vad") ? $("tr-cohere-vad").checked : true,
+        refine_boundaries: !$("tr-align-words").disabled && $("tr-align-words").checked
+          && ($("tr-cohere-refine") ? $("tr-cohere-refine").checked : true),
       });
       await pollRun("transcribe", run.id, (res) => applyAnalysis("transcribe", clip, res));
     } else if (activeMode === "align") {
@@ -2056,8 +2059,10 @@
       const engine = boot.state.transcribe.engine;
       $("tr-language").disabled = engine !== "qwen3_asr" && engine !== "cohere_transcribe";
       $("tr-align-words").disabled = engine === "moss_diarize";
-      const cohereModeWrap = $("tr-transcript-mode-wrap");
-      if (cohereModeWrap) cohereModeWrap.hidden = engine !== "cohere_transcribe";
+      const cohereOpts = $("tr-cohere-options");
+      if (cohereOpts) cohereOpts.hidden = engine !== "cohere_transcribe";
+      const cohereRefine = $("tr-cohere-refine");
+      if (cohereRefine) cohereRefine.disabled = !$("tr-align-words").checked;
       seg(
         $("tr-stems-seg"),
         boot.stem_modes.map((m) => [STEM_LABELS[m.id] || m.label, m.id]),
@@ -2089,6 +2094,7 @@
       }));
     };
     renderAnalyzeControls();
+    $("tr-align-words").addEventListener("change", renderAnalyzeControls);
 
     $("an-upload").addEventListener("change", guard(async (ev) => {
       const file = ev.target.files?.[0];

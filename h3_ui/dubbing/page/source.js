@@ -252,7 +252,7 @@ function transcription(app) {
         <label class="field inline">Transcript style
           <select data-setting="cohere_transcript_mode">${(app.boot.cohere_transcript_modes || []).map((m) => `
             <option value="${esc(m.key)}" ${m.key === (s.cohere_transcript_mode || "verbatim") ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
-          <span class="muted small">14 languages (or Auto-detect) with native 10 ms word timing.</span>
+          <span class="muted small">14 languages (or Auto-detect) with OmniVAD turn splitting, 10 ms word timing, and Desert Ant Align.</span>
         </label>` : ""}
       ${pipe === app.boot.moss_pipeline ? `
         <label class="field inline">MOSS model
@@ -313,10 +313,15 @@ function transcription(app) {
 
 function options(app) {
   const s = app.settings;
-  const local = app.boot.gpu && selectedPipeline(app) === app.boot.pipelines[0].key;
+  const pipe = selectedPipeline(app);
+  const local = app.boot.gpu && pipe === app.boot.pipelines[0].key;
+  const cohere = app.boot.gpu && pipe === app.boot.cohere_pipeline;
+  const cohereVad = s.cohere_vad !== false;
   const summary = [s.separate ? `Separate vocals · ${s.separator_model.split(" (")[0]}` : "No vocal separation",
     s.reuse ? "Reuse earlier results" : "Redo earlier results",
     ...(local ? [s.aligner ? "Word timing" : "No word timing", `Join < ${Number(s.merge_gap).toFixed(2)} s`,
+      ...(s.refine_timestamps ? ["Align"] : [])] : []),
+    ...(cohere ? [cohereVad ? `OmniVAD · Join < ${Number(s.merge_gap).toFixed(2)} s` : "No VAD",
       ...(s.refine_timestamps ? ["Align"] : [])] : [])].join(" · ");
   return `
     <section class="card">
@@ -345,6 +350,18 @@ function options(app) {
               <label class="check"><input type="checkbox" data-setting="refine_timestamps" ${s.refine_timestamps ? "checked" : ""}>
                 <span>Refine speech boundaries with <a href="https://desertant.com/models/align/" target="_blank" rel="noopener">Align</a>
                 (experimental)<br><span class="muted small">Keeps the original timing on failure. Needs Linux and Node.js 22+.</span></span></label>
+            </div>` : ""}
+          ${cohere ? `
+            <div class="sub stack-12">
+              <strong>Cohere Transcribe 2.0</strong>
+              <label class="check"><input type="checkbox" data-setting="cohere_vad" data-redraw ${cohereVad ? "checked" : ""}>
+                <span>Split speech turns with OmniVAD <span class="muted small">· keeps speaker pauses as separate lines</span></span></label>
+              ${cohereVad ? `<label class="slider-row"><span>Join pauses shorter than</span>
+                <input type="range" min="0" max="1.5" step="0.05" value="${s.merge_gap}" data-setting="merge_gap" data-format="s">
+                <output class="mono" data-output="merge_gap">${Number(s.merge_gap).toFixed(2)} s</output></label>` : ""}
+              <label class="check"><input type="checkbox" data-setting="refine_timestamps" ${s.refine_timestamps ? "checked" : ""}>
+                <span>Refine speech boundaries with <a href="https://desertant.com/models/align/" target="_blank" rel="noopener">Align</a>
+                <br><span class="muted small">Runs after Cohere's 10 ms word timing; keeps original timing on failure. Needs Linux and Node.js 22+.</span></span></label>
             </div>` : ""}
         </div>` : ""}
     </section>`;

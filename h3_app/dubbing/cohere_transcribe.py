@@ -77,7 +77,7 @@ def stop() -> bool:
 
 def release_for_job(family: str) -> None:
     """Other GPU job families reclaim VRAM by stopping the worker."""
-    if family not in {FAMILY, tools.FAMILY_ANALYZE}:
+    if family not in {FAMILY, tools.FAMILY_ANALYZE, "podcast_align"}:
         stop()
 
 
@@ -107,11 +107,13 @@ def transcribe(
     language: str | None = "",
     align_words: bool = True,
     transcript_mode: str = DEFAULT_TRANSCRIPT_MODE,
+    use_vad: bool = True,
+    merge_gap: float = layout.VAD_MERGE_GAP,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Transcribe ``audio`` with Cohere Transcribe 2.0 and optional 10 ms native word timestamps."""
+    """Transcribe ``audio`` with Cohere Transcribe 2.0 (+ OmniVAD and 10 ms native word timestamps)."""
     src = Path(audio)
     if not src.is_file():
         raise H3Error(f"Audio file not found: {src}")
@@ -124,6 +126,8 @@ def transcribe(
             "language": lang_code,
             "align_words": bool(align_words),
             "transcript_mode": mode,
+            "use_vad": bool(use_vad),
+            "merge_gap": float(merge_gap),
         },
         runtime=runtime,
         free_gpu=free_gpu,
@@ -139,17 +143,21 @@ def transcribe_for_dubbing(
     *,
     language: str | None = "",
     transcript_mode: str = DEFAULT_TRANSCRIPT_MODE,
+    use_vad: bool = True,
+    merge_gap: float = layout.VAD_MERGE_GAP,
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Transcribe ``audio`` into a Dubbing transcript dict with native 10 ms word timings."""
+    """Transcribe ``audio`` into a Dubbing transcript dict with OmniVAD groups and native 10 ms words."""
     reply = transcribe(
         runtime,
         audio,
         language=language,
         align_words=True,
         transcript_mode=transcript_mode,
+        use_vad=use_vad,
+        merge_gap=merge_gap,
         free_gpu=free_gpu,
         hf_token=hf_token,
         report=report,
@@ -176,6 +184,7 @@ def transcribe_for_dubbing(
     return {
         "segments": segments,
         "words": words,
+        "groups": list(reply.get("groups") or []),
         "speakers": {segment_tools.DEFAULT_SPEAKER: "Single voice (Cohere Transcribe 2.0)"},
         "language": str(reply.get("language") or ""),
     }

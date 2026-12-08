@@ -628,6 +628,8 @@ COHERE_TRANSCRIBE_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     f"torchaudio=={TORCHAUDIO_VERSION}",
     f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
+    "omnivad==0.2.13",
+    "onnxruntime>=1.17",
     "accelerate>=0.34",
     "safetensors>=0.8",
     "huggingface-hub>=1.5",
@@ -639,6 +641,7 @@ COHERE_TRANSCRIBE_REQUIREMENTS = (
 )
 COHERE_TRANSCRIBE_SMOKE = (
     "import torch, torchaudio, soundfile, librosa, hf_xet; "
+    "from omnivad import OmniVAD; "
     "from torchaudio.functional import forced_align, merge_tokens; "
     "from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, "
     "CohereAsrV2ForConditionalGeneration, CohereAsrV2Processor; "

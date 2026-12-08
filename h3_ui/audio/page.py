@@ -203,6 +203,8 @@ class AudioPageState(OwnerPageState):
                 "language": "Auto",
                 "align_words": True,
                 "transcript_mode": "verbatim",
+                "use_vad": True,
+                "refine_boundaries": True,
                 "source_path": "",
                 "source_name": "",
             },

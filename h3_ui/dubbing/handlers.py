@@ -740,7 +740,7 @@ class DubbingHandlers:
                        reuse=True, refine_timestamps=True, translation_context=False, project=None,
                        manual_reply="", style=pipeline.DEFAULT_STYLE, rewrite=False, shorten_lines=False,
                        readings=False, moss_backend="", moss_model="", drama3_tags=True,
-                       cohere_transcript_mode="verbatim"):
+                       cohere_transcript_mode="verbatim", cohere_vad=True):
         """Outputs: session id, board, table rows, status, plan. The plan marks the step running."""
         chosen = source or library
         steps = self._plan_steps(separate, separator_model, reuse, transcription, translate, translator,
@@ -756,7 +756,8 @@ class DubbingHandlers:
                 bool(translation_context), str(manual_reply or ""), not self.services.gpu, str(style or ""),
                 bool(rewrite), shorten_lines=bool(shorten_lines), readings=bool(readings), moss_backend=moss_backend,
                 moss_model=moss_model, drama3_tags=bool(drama3_tags),
-                cohere_transcript_mode=str(cohere_transcript_mode or "verbatim"))
+                cohere_transcript_mode=str(cohere_transcript_mode or "verbatim"),
+                cohere_vad=bool(cohere_vad))
             for update in self._cloud(lambda **kw: pipeline.analyze(request, **kw),
                                       without_gpu=transcription in pipeline.CLOUD_PIPELINES):
                 if isinstance(update, pipeline.Analysis):

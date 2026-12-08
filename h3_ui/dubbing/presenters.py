@@ -272,7 +272,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
                       f"{separator_model} · in Studio, before the first preview or dub" if cloud_only else
                       separator_model + (" · reused when this file was analyzed before" if reuse else "")))
     detail = {pipeline.PIPELINE_LOCAL: "Qwen3-ASR with word timing, on this server",
-              pipeline.PIPELINE_COHERE: "Cohere Transcribe 2.0 with 10 ms word timing, on this server",
+              pipeline.PIPELINE_COHERE: "Cohere Transcribe 2.0 + OmniVAD with 10 ms word timing, on this server",
               pipeline.PIPELINE_MOSS: "MOSS, telling speakers apart, on this server",
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",
@@ -325,6 +325,8 @@ def options_label(*, separate: bool, separator_model: str, reuse: bool, transcri
              "reuse earlier results" if reuse else "redo earlier results"]
     if transcription == pipeline.PIPELINE_LOCAL:
         parts += ["word timing" if aligner else "no word timing", f"join pauses < {float(merge_gap):.2f} s"]
+    elif transcription == pipeline.PIPELINE_COHERE:
+        parts += ["OmniVAD + 10 ms word timing", f"join pauses < {float(merge_gap):.2f} s"]
     return "More options: " + ", ".join(parts)
 
 

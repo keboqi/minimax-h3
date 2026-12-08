@@ -25,7 +25,7 @@ ASR_NEMOTRON = "nemotron_asr"
 
 ASR_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
     ("Qwen3-ASR 1.7B + OmniVAD (fast)", ASR_QWEN3),
-    ("Cohere Transcribe 2.0 (14 langs · 10ms word timing)", ASR_COHERE),
+    ("Cohere Transcribe 2.0 + OmniVAD (14 langs · 10ms timing)", ASR_COHERE),
     ("MOSS-Transcribe-Diarize (speaker-aware, up to 90m)", ASR_MOSS_DIARIZE),
     ("Nemotron 3.5 Transcribe 30B (overlapping speakers)", ASR_NEMOTRON),
 )
@@ -49,6 +49,50 @@ class TranscriptionResult:
     background_path: Path | None = None
 
 
+def _refine_cohere_groups(
+    audio_path: Path,
+    groups: list[dict[str, Any]],
+    runtime,
+    *,
+    duration: float,
+    report: Callable[[str], None],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Optionally refine Cohere word/line boundaries with Desert Ant Align; return None to keep originals."""
+    if not groups or duration <= 0.0:
+        return None
+    from h3_app.dubbing import refinement, tools_worker
+
+    try:
+        refinement.check_runtime()
+        prepared = []
+        for group in groups:
+            prepared.append({
+                **group,
+                "language_code": refinement.language_code(group.get("language")),
+            })
+        if not any(g["language_code"] and g.get("words") for g in prepared):
+            return None
+        root = tools_worker.models_root(dub_tools.models_dir(runtime))
+        timeout = float(getattr(runtime, "generation_timeout", 600))
+        results = refinement.refine(audio_path, prepared, root, timeout=timeout, report=report)
+        if not isinstance(results, list) or len(results) != len(prepared):
+            return None
+    except (H3Error, OSError, ValueError):
+        return None
+
+    refined_segments: list[dict[str, Any]] = []
+    refined_words: list[dict[str, Any]] = []
+    for group, result in zip(prepared, results):
+        try:
+            parts, evidence = refinement.apply_group(group, result, duration)
+            refined_segments.extend(parts)
+            refined_words.extend(evidence.get("words") or group.get("words") or [])
+        except (ValueError, KeyError, TypeError):
+            refined_segments.extend(group.get("lines") or [])
+            refined_words.extend(group.get("words") or [])
+    return refined_segments, refined_words
+
+
 def transcribe_audio(
     source_path: str | Path,
     runtime,
@@ -57,6 +101,9 @@ def transcribe_audio(
     language: str = "",
     align_words: bool = True,
     transcript_mode: str = "verbatim",
+    use_vad: bool = True,
+    merge_gap: float = 0.35,
+    refine_boundaries: bool = True,
     stem_separation: str = "off",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
@@ -139,12 +186,21 @@ def transcribe_audio(
                 language=raw_lang,
                 align_words=bool(align_words),
                 transcript_mode=transcript_mode,
+                use_vad=bool(use_vad),
+                merge_gap=float(merge_gap),
                 free_gpu=free_gpu,
                 hf_token=hf_token,
                 report=report,
             )
             segments = list(reply.get("segments") or [])
             words = list(reply.get("words") or []) if align_words else []
+            groups = list(reply.get("groups") or [])
+            if align_words and refine_boundaries and groups:
+                with wave.open(str(asr_input), "rb") as source:
+                    duration = source.getnframes() / source.getframerate()
+                refined = _refine_cohere_groups(asr_input, groups, runtime, duration=duration, report=report)
+                if refined is not None:
+                    segments, words = refined
             full_text = str(reply.get("text") or "").strip() or " ".join(
                 str(seg.get("text") or "").strip() for seg in segments if seg.get("text")
             ).strip()

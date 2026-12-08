@@ -205,6 +205,7 @@ class AnalyzeRequest:
     moss_model: str = ""
     drama3_tags: bool = True
     cohere_transcript_mode: str = cohere_transcribe.DEFAULT_TRANSCRIPT_MODE
+    cohere_vad: bool = True
 
 
 @dataclass(frozen=True)
@@ -468,6 +469,8 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
                     upload,
                     language=_language(request.source_language),
                     transcript_mode=request.cohere_transcript_mode,
+                    use_vad=bool(request.cohere_vad),
+                    merge_gap=float(request.merge_gap),
                     free_gpu=free_gpu,
                     hf_token=hf_token,
                     report=report,
@@ -475,6 +478,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             )
         finally:
             upload.unlink(missing_ok=True)
+        groups = transcript.pop("groups", [])
     elif request.pipeline == PIPELINE_MOSS:
         duration = float(session.data.get("duration") or 0.0)
         found = yield from blocking(
@@ -544,7 +548,7 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
             "language": reply.get("language") or "",
         }
         groups = reply.get("groups") or []
-    if request.refine_timestamps and request.pipeline == PIPELINE_LOCAL and "refinement" not in transcript:
+    if request.refine_timestamps and request.pipeline in {PIPELINE_LOCAL, PIPELINE_COHERE} and "refinement" not in transcript:
         transcript = yield from _refine_timestamps(
             session, transcript, groups, runtime=runtime)
     if "overlaps" in transcript:
@@ -611,7 +615,12 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             model=cohere_transcribe.MODEL_REPO,
             language=_language(request.source_language),
             transcript_mode=cohere_transcribe.normalize_transcript_mode(request.cohere_transcript_mode),
+            vad=bool(request.cohere_vad),
         )
+        if request.cohere_vad:
+            settings["merge_gap"] = round(float(request.merge_gap), 3)
+        if request.refine_timestamps:
+            settings["refinement"] = refinement.REVISION
     elif request.pipeline == PIPELINE_MAI:
         settings.update(
             model=mai_transcribe.MODEL,
@@ -669,18 +678,33 @@ def _refine_timestamps(session, transcript, groups, *, runtime):
                 runtime.comfy_dir / "models"), timeout=runtime.generation_timeout, report=report))
         if not isinstance(results, list) or len(results) != len(groups):
             raise H3Error("Align returned invalid speech groups.")
-        lines, accepted, corrected = [], 0, 0
+        lines, refined_words, accepted, corrected = [], [], 0, 0
         for index, (group, result) in enumerate(zip(groups, results)):
             try:
                 parts, evidence = refinement.apply_group(group, result, session.data["duration"])
                 accepted += 1
                 corrected += evidence["status"] == "refined"
+                group_words = evidence.get("words") or group.get("words") or []
             except (ValueError, KeyError, TypeError) as exc:
                 parts = group["lines"]
                 evidence = {"status": "original", "error": str(exc), "original_words": group.get("words", [])}
+                group_words = group.get("words") or []
             lines += [{**part, "source": part["text"]} for part in parts]
+            refined_words += [
+                {
+                    "text": str(w["text"]),
+                    "start": float(w["start"]),
+                    "end": float(w["end"]),
+                    "speaker": str(w.get("speaker") or segment_tools.DEFAULT_SPEAKER),
+                }
+                for w in group_words
+                if isinstance(w, dict) and str(w.get("text") or "").strip()
+            ]
             audit["groups"][index].update(evidence)
-        transcript = {**transcript, "segments": segment_tools.normalize(lines)}
+        updated = {**transcript, "segments": segment_tools.normalize(lines)}
+        if "words" in transcript and refined_words:
+            updated["words"] = refined_words
+        transcript = updated
         audit["summary"] = (f"Used acoustic word timing for {accepted}/{len(groups)} speech groups "
                             f"({corrected} refined by Align); the others kept their original cuts.")
     except (H3Error, OSError, ValueError) as exc:
