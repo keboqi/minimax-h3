@@ -622,7 +622,7 @@ import {
   });
 
   const primary = () => {
-    if (state.project && !queue().length) return combine();
+    if (state.mode !== "Vidu S3" && state.project && !queue().length) return combine();
     return startRun();
   };
 
@@ -696,9 +696,11 @@ import {
     if (run && run.revision !== state.runSeen) {
       state.runSeen = run.revision;
       syncProject().then(() => {
-        if (run.result_url && !state.project) {
+        const isViduRun = run.kind === "generate_vidu_s3" || state.mode === "Vidu S3";
+        if (run.result_url && (!state.project || isViduRun)) {
           state.output = run.result_url;
           state.outputSpliced = Boolean(run.spliced);
+          saveDraft();
         }
         if (wasActive && !run.active && !run.error && state.output) state.view = "result";
         renderAll();
@@ -1013,7 +1015,11 @@ import {
     $("next-notes").replaceChildren(...details.notes.map((note) => h("p", {className: "small muted"}, note)));
   };
 
-  const resultSource = () => (state.project?.output ?? (state.project ? openWindow().take : state.output));
+  const resultSource = () => (
+    state.mode === "Vidu S3"
+      ? (state.output ?? state.project?.output ?? null)
+      : (state.project?.output ?? (state.project ? openWindow().take : state.output))
+  );
 
   const seekVideos = () => {
     if (state.view === "full") return;
@@ -1027,7 +1033,7 @@ import {
     if (!state.playing) seek(source, time);
     const result = $("result-video");
     if (!result.hidden && !state.playing) {
-      const whole = Boolean(state.project?.output) || !state.project;
+      const whole = state.mode === "Vidu S3" || Boolean(state.project?.output) || !state.project;
       const resultTime = whole && state.outputSpliced
         ? videoStart() + state.frame / fps()
         : (whole ? state.frame : state.frame - openWindow().render[0]) / fps();
