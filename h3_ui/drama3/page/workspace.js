@@ -641,7 +641,7 @@ export function startWorkspace() {
     const onCast = state.screen === "cast";
     $("estimate").hidden = !onScript;
     $("action-text").hidden = onScript;
-    for (const id of ["speak", "remix", "interrupt"]) if (state.screen !== "mix") $(id).hidden = true;
+    for (const id of ["speak", "remix", "interrupt", "send-to-avatar"]) if (state.screen !== "mix") $(id).hidden = true;
     for (const id of ["to-script", "cast-interrupt", "make-missing"]) $(id).hidden = !onCast;
     for (const id of ["plan-shots", "draw-shots", "video-interrupt", "drawn-chip"]) $(id).hidden = true;
     $("to-mix").hidden = PLAYER_SCREENS.includes(state.screen);
@@ -713,6 +713,8 @@ export function startWorkspace() {
     $("remix").disabled = running || savingVideo || !result;
     $("speak").title = state.boot.gpu ? "" : NO_GPU;
     $("remix").hidden = !result;
+    $("send-to-avatar").hidden = !result;
+    $("send-to-avatar").disabled = running || savingVideo || !result;
     $("interrupt").hidden = !running;
     $("video-interrupt").hidden = !savingVideo;
     const regenerate = $("regenerate");
@@ -1617,6 +1619,20 @@ export function startWorkspace() {
     });
     $("speak").addEventListener("click", () => speak("generate"));
     $("remix").addEventListener("click", () => speak("remix"));
+    $("send-to-avatar")?.addEventListener("click", async () => {
+      if (!state.project?.name) return;
+      try {
+        await post("/project/send-to-avatar", {name: state.project.name});
+        toast("Sent Soundstage mix to Avatar Studio.");
+        try {
+          const pick = [...window.parent.document.querySelectorAll(".h3-task-picker label")]
+            .find((l) => l.textContent.trim() === "Avatar");
+          pick?.querySelector("input")?.click();
+        } catch { window.open("/avatar/", "_blank"); }
+      } catch (err) {
+        toast(err.message || "Could not send Soundstage mix to Avatar.", true);
+      }
+    });
     $("music-enabled").addEventListener("change", (event) => {
       const music_enabled = event.target.checked;
       state.project.music_settings.music_enabled = music_enabled;

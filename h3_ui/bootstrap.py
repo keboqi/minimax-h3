@@ -50,6 +50,7 @@ TASK_OPENS_CREATE_JS = """
     "Image": "image",
     "Audio / Music": "song",
     "Remake": "remake",
+    "Avatar": "avatar",
     "Storyboard": "storyboard",
     "TTS": "drama3",
     "Podcast": "podcast",
@@ -388,6 +389,22 @@ def build_ui(
                 partial(
                     install_podcast_page,
                     services=PodcastPageServices.from_bootstrap(services, engine_handlers=engine_handlers),
+                ),
+            )
+        if app_views.avatar is not None:
+            from .avatar import AvatarPageServices, build_avatar_tab, install_avatar_page
+
+            build_avatar_tab(app_views.avatar)
+            demo.h3_routes = (
+                *demo.h3_routes,
+                partial(
+                    install_avatar_page,
+                    services=AvatarPageServices.from_bootstrap(
+                        services,
+                        library=remake_library,
+                        remake=engine_handlers["remake"].receive_source,
+                        storyboard_handlers=services.storyboard_handlers,
+                    ),
                 ),
             )
         ltx_pages = LtxPageState.from_bootstrap(

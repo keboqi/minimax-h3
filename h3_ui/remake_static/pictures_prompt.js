@@ -10,17 +10,27 @@ export function createPicturesAndPromptUI(ctx) {
     openLibrary, addPicture, changed, autosave, queueCheck,
   } = ctx;
 
+  const isViduS3 = () => state.mode === "Vidu S3";
+  const activeSections = () => (isViduS3() && state.boot?.vidu_s3?.sections?.length
+    ? state.boot.vidu_s3.sections
+    : state.boot.sections);
+
   // Where each section's header and body sit in the prompt, keyed by name. Each body runs to the next header.
   const sectionSpans = (text) => {
-    const found = state.boot.sections.map((name) => {
-      const match = new RegExp(`^[ \\t]*${name}[ \\t]*:[ \\t]*`, "m").exec(text);
+    const vidu = isViduS3();
+    const found = activeSections().map((name) => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const pattern = vidu
+        ? new RegExp(`^[ \\t]*(?:#+[ \\t]*)?${escaped}[ \\t]*:?[ \\t]*(?:\\r?\\n|$)`, "im")
+        : new RegExp(`^[ \\t]*${escaped}[ \\t]*:[ \\t]*`, "m");
+      const match = pattern.exec(text);
       return match ? {name, header: match.index, body: match.index + match[0].length} : null;
     }).filter(Boolean).sort((a, b) => a.header - b.header);
     return Object.fromEntries(found.map((span, index) => [span.name, {...span, end: found[index + 1]?.header ?? text.length}]));
   };
   const presentSections = (text) => {
     const spans = sectionSpans(text);
-    return state.boot.sections.filter((name) => spans[name]);
+    return activeSections().filter((name) => spans[name]);
   };
 
   const bindSlotDrop = (node, slotIndex) => {
@@ -228,6 +238,47 @@ export function createPicturesAndPromptUI(ctx) {
     const selectionStart = focusLabel && typeof active.selectionStart === "number" ? active.selectionStart : null;
     const selectionEnd = focusLabel && typeof active.selectionEnd === "number" ? active.selectionEnd : null;
 
+    if (isViduS3()) {
+      const maxRefs = state.boot?.vidu_s3?.max_references ?? 2;
+      const rows = [];
+      state.slots.forEach((slot, index) => {
+        if (!slot) return;
+        const overLimit = index >= maxRefs;
+        const card = h("div", {className: `pic${overLimit ? " unedited-card" : ""}`},
+          h("div", {className: "thumb-wrap"},
+            h("img", {src: fileUrl(slot.path), alt: `Image ${index + 1}`})),
+          h("div", {className: "body"},
+            h("div", {className: "row tightrow"},
+              h("strong", {className: "small"}, `<Image${index + 1}>`),
+              h("span", {className: overLimit ? "chip warn" : "chip good"},
+                overLimit ? "Ignored (max 2)" : "Reference"),
+              h("span", {className: "grow"}),
+              button(svg(CROSS), () => removeSlotCompacted(index), "btn quiet mini",
+                {"aria-label": `Remove reference ${index + 1}`})),
+            h("div", {className: "row tightrow"},
+              button("Replace from Media", () => openLibrary(index), "btn compact"),
+              button("Upload image", () => { state.target = index; $("picture-input").click(); }, "btn quiet compact"))));
+        bindSlotDrop(card, index);
+        rows.push(card);
+      });
+      const filled = state.slots.filter(Boolean).length;
+      if (filled < maxRefs) {
+        const nextIdx = emptySlot();
+        if (nextIdx >= 0 && nextIdx < maxRefs) {
+          const emptyNode = h("div", {className: "empty-slot"},
+            h("span", {}, `<Image${nextIdx + 1}> optional reference · drop an image`),
+            h("span", {className: "row tightrow"},
+              button("Upload", () => { state.target = nextIdx; $("picture-input").click(); }),
+              button("From Media", () => openLibrary(nextIdx))));
+          bindSlotDrop(emptyNode, nextIdx);
+          rows.push(emptyNode);
+        }
+      }
+      $("pictures").replaceChildren(...rows);
+      $("pic-count").textContent = `${Math.min(filled, maxRefs)} of ${maxRefs}`;
+      return;
+    }
+
     const rows = [];
     if (state.project && state.index > 0 && state.smart) rows.push(carriedRow());
     const filledCount = state.slots.filter(Boolean).length;
@@ -268,19 +319,26 @@ export function createPicturesAndPromptUI(ctx) {
   const renderPromptMeta = () => {
     const text = $("prompt").value;
     const open = openWindow();
+    const sectionsList = activeSections();
     const present = presentSections(text);
-    const missing = state.boot.sections.filter((name) => !present.includes(name));
+    const missing = sectionsList.filter((name) => !present.includes(name));
     renderOutline(text);
     const count = present.length;
-    const written = open.prompt_auto && text === open.prompt;
+    const written = !isViduS3() && open.prompt_auto && text === open.prompt;
     $("origin").textContent = !text.trim() ? "Not written yet" : written ? "Written, replaced on render" : "Typed by you, stays";
     $("origin").className = text.trim() && !written ? "chip good" : "chip";
-    $("sections").textContent = `${count} of 6 sections`;
-    $("sections").className = count === 6 ? "chip good" : "chip";
-    $("sections").title = missing.length ? `Missing sections: ${missing.join(", ")}` : "All 6 Viggle Remake prompt sections present";
-    $("insert-template").hidden = count === 6;
-    $("prompt-label").textContent = state.project ? `Remake prompt for window ${state.index + 1}` : "Remake prompt";
-    $("request-label").textContent = state.project ? "Edit request, for the whole project" : "Edit request";
+    $("sections").textContent = `${count} of ${sectionsList.length} sections`;
+    $("sections").className = count === sectionsList.length ? "chip good" : "chip";
+    $("sections").title = missing.length
+      ? `Missing sections: ${missing.join(", ")}`
+      : `All ${sectionsList.length} ${isViduS3() ? "Vidu S3-Editing" : "Viggle Remake"} prompt sections present`;
+    $("insert-template").hidden = count === sectionsList.length;
+    $("prompt-label").textContent = isViduS3()
+      ? "Vidu S3-Editing prompt (6-section English)"
+      : (state.project ? `Remake prompt for window ${state.index + 1}` : "Remake prompt");
+    $("request-label").textContent = isViduS3()
+      ? "Edit instructions (AI writes Vidu S3 six-section prompt)"
+      : (state.project ? "Edit request, for the whole project" : "Edit request");
     $("suggestion-box").hidden = !state.suggestion;
     $("suggestion").textContent = state.suggestion;
     renderSuggestionSections(text, state.suggestion);
@@ -303,7 +361,8 @@ export function createPicturesAndPromptUI(ctx) {
       const tail = current.slice(end);
       updated = `${current.slice(0, header)}${replacement}${tail ? `\n\n${tail.replace(/^\s+/, "")}` : ""}`;
     } else {
-      const after = state.boot.sections.slice(state.boot.sections.indexOf(name) + 1).find((other) => curSpans[other]);
+      const sectionsList = activeSections();
+      const after = sectionsList.slice(sectionsList.indexOf(name) + 1).find((other) => curSpans[other]);
       if (after) {
         const at = curSpans[after].header;
         updated = `${current.slice(0, at)}${replacement}\n\n${current.slice(at)}`;
@@ -329,7 +388,7 @@ export function createPicturesAndPromptUI(ctx) {
     }
     const curSpans = sectionSpans(currentText);
     const sugSpans = sectionSpans(suggestionText);
-    const diffs = state.boot.sections.filter((name) => {
+    const diffs = activeSections().filter((name) => {
       const sug = sugSpans[name];
       if (!sug) return false;
       const cur = curSpans[name];
@@ -363,8 +422,9 @@ export function createPicturesAndPromptUI(ctx) {
   const addSection = (name) => {
     const text = $("prompt").value;
     const spans = sectionSpans(text);
-    const after = state.boot.sections.slice(state.boot.sections.indexOf(name) + 1).find((other) => spans[other]);
-    const block = `${name}:\n`;
+    const sectionsList = activeSections();
+    const after = sectionsList.slice(sectionsList.indexOf(name) + 1).find((other) => spans[other]);
+    const block = isViduS3() ? `# ${name}\n` : `${name}:\n`;
     let updated;
     let cursor;
     if (after) {
@@ -385,7 +445,7 @@ export function createPicturesAndPromptUI(ctx) {
 
   const renderOutline = (text) => {
     const spans = sectionSpans(text);
-    $("outline").replaceChildren(...state.boot.sections.map((name) => {
+    $("outline").replaceChildren(...activeSections().map((name) => {
       const span = spans[name];
       const body = span ? text.slice(span.body, span.end).trim().replace(/\s+/g, " ") : "";
       const status = !span ? "missing" : body ? "written" : "empty";

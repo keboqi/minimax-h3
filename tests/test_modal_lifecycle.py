@@ -406,6 +406,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
             "KANDINSKY_IMAGESR_VENV": PurePosixPath("/opt/h3/kandinsky-imagesr-venv"),
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
+            "VIDU_S3_VENV": PurePosixPath("/opt/h3/vidu-s3-venv"),
             "NEMOTRON_VENV": PurePosixPath("/opt/h3/nemotron-venv"),
             "NEMOTRON_DATA": PurePosixPath("/data/nemotron-serving"),
             "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
@@ -431,6 +432,7 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")
+            self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
 
 
 if __name__ == "__main__":

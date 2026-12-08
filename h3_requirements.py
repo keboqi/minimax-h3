@@ -122,6 +122,45 @@ UNLIMITED_SVG_SMOKE = (
     "assert torch.version.cuda, 'Unlimited-SVG installed CPU-only Torch'; "
     "assert transformers.__version__ == '4.46.3'"
 )
+# Shengshu Vidu S3 (Avatar + Editing): requires Python 3.14, PyTorch 2.11+cu130,
+# NumPy >=2.2.1, Transformers 4.57.x, and prebuilt cp314 SageAttention/FlashAttention wheels,
+# so it runs in its own isolated venv beside ComfyUI (single-GPU staged inference).
+VIDU_S3_REPO = "https://github.com/shengshu-ai/Vidu-S3.git"
+VIDU_S3_REF = "8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85"
+VIDU_S3_HF_REPO = "GensPI/Vidu-S3"
+VIDU_S3_TEXT_ENCODER_REPO = "google/t5gemma-9b-9b-prefixlm-it"
+VIDU_S3_VIDEO_VAE_REPO = "Wan-AI/Wan2.2-TI2V-5B"
+VIDU_S3_VIDEO_VAE_FILE = "Wan2.2_VAE.pth"
+VIDU_S3_WAV2VEC_REPO = "facebook/wav2vec2-base-960h"
+VIDU_S3_READY_MARKER = "h3-vidu-s3-ready.txt"
+VIDU_S3_PYTHON = "3.14"
+VIDU_S3_TORCH_WHEEL = (
+    "torch @ https://download-r2.pytorch.org/whl/cu130/"
+    "torch-2.11.0%2Bcu130-cp314-cp314-manylinux_2_28_x86_64.whl"
+    "#sha256=6ccc36928fd17c86011b46fb81bd2c85475f1fbf967dde758672d6a8d83a212a"
+)
+VIDU_S3_SAGEATTENTION_WHEEL = (
+    "sageattention @ https://github.com/shengshu-ai/Vidu-S3/releases/download/"
+    "attention-wheels-cu130-cp314-v2/sageattention-2.2.0-cp314-cp314-linux_x86_64.whl"
+    "#sha256=5c788eabb75c23bf5017a5246723780a677160664aa73d44ddaa641f5cc2ead2"
+)
+VIDU_S3_FLASH_ATTN_WHEEL = (
+    "flash-attn @ https://github.com/shengshu-ai/Vidu-S3/releases/download/"
+    "attention-wheels-cu130-cp314-v2/flash_attn-2.8.3.post2-cp314-cp314-linux_x86_64.whl"
+    "#sha256=d18c9a9f7fe9a5f29484e683e8c7f9848c8c053bc63bd42c6310ab0e1a24cb8a"
+)
+VIDU_S3_EXTRA_REQUIREMENTS = (
+    "hf-xet>=1.1",
+)
+VIDU_S3_SMOKE = (
+    "import torch, triton, sageattention, flash_attn, transformers, safetensors, av, soundfile, imageio_ffmpeg; "
+    "from engine.transformer import build_vidu_s3_model, ViduS3AvatarBackboneRequest, ViduS3EditingBackboneRequest; "
+    "from engine.text_encoder import T5GemmaTextEncoder; "
+    "from engine.video_vae.wvae.wvae_processor import WVAEProcessor; "
+    "from engine.timeline import parse_prompt_timeline, load_avatar_reference_timeline; "
+    "assert torch.version.cuda, 'Vidu S3 installed CPU-only Torch'; "
+    "assert callable(build_vidu_s3_model)"
+)
 # Drama 3 backend, isolated from ComfyUI's Torch stack.
 DRAMA3_SGLANG_TORCH_BACKEND = "cu130"
 DRAMA3_SGLANG_PYTHON = "3.12"
@@ -929,6 +968,55 @@ def unlimited_svg_install_commands(venv: str | Path, uv: str | list[str] = "uv")
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *UNLIMITED_SVG_REQUIREMENTS],
         [python, "-c", UNLIMITED_SVG_SMOKE],
+    ]
+
+
+def vidu_s3_src_dir(venv: str | Path) -> Path | PurePath:
+    """Source checkout directory kept beside the isolated Vidu S3 venv."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    return base.parent / f"{base.name}-src"
+
+
+def vidu_s3_fingerprint() -> str:
+    """Match first-use installs and the prebuilt Modal Vidu S3 environment."""
+    import hashlib
+
+    pins = "|".join((
+        VIDU_S3_PYTHON,
+        VIDU_S3_REPO,
+        VIDU_S3_REF,
+        VIDU_S3_TORCH_WHEEL,
+        VIDU_S3_SAGEATTENTION_WHEEL,
+        VIDU_S3_FLASH_ATTN_WHEEL,
+        *VIDU_S3_EXTRA_REQUIREMENTS,
+        TORCH_INDEX,
+        VIDU_S3_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def vidu_s3_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install Shengshu Vidu S3 in an isolated Python 3.14 + cu130 venv for single-GPU inference."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    src_dir = vidu_s3_src_dir(base)
+    src = str(src_dir)
+    clear_src = (
+        "import pathlib, shutil; "
+        f"shutil.rmtree(pathlib.Path({src!r}), ignore_errors=True); "
+        f"pathlib.Path({str(src_dir.parent)!r}).mkdir(parents=True, exist_ok=True)"
+    )
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", VIDU_S3_PYTHON, "--seed", str(base)],
+        [python, "-c", clear_src],
+        ["git", "clone", "--filter=blob:none", VIDU_S3_REPO, src],
+        ["git", "-C", src, "checkout", "--detach", VIDU_S3_REF],
+        [*uv, "pip", "install", "--python", python, "--only-binary=:all:",
+         VIDU_S3_TORCH_WHEEL, VIDU_S3_SAGEATTENTION_WHEEL, VIDU_S3_FLASH_ATTN_WHEEL],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", "-e", src, *VIDU_S3_EXTRA_REQUIREMENTS],
+        [python, "-c", VIDU_S3_SMOKE],
     ]
 
 

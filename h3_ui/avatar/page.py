@@ -1,0 +1,706 @@
+"""Standalone Avatar Studio FastAPI page (`/avatar/`) and JSON REST API.
+
+Runs local single-GPU Vidu S3-Avatar (Mini by default, Pro selectable for
+H200 / B200 / B300) in Studio and full project preparation in CPU Workshop.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+from typing import Any, Callable
+import uuid
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+
+from h3_app.catalog import (
+    AUDIO_EXTENSIONS,
+    DEFAULT_GEMINI_PROMPT_MODEL,
+    DEFAULT_OPENAI_PROMPT_MODEL,
+    IMAGE_EXTENSIONS,
+)
+from h3_app.config import RuntimeConfig
+from h3_app.errors import H3Error
+from h3_app.jobs import JOBS
+from h3_app.llm.config import is_global_backend, load_llm_settings
+from h3_app.media_tools import probe_audio_seconds
+from h3_app.prompt_writers.vidu_s3 import enhance_vidu_s3_avatar_prompt
+from h3_app.provenance import write_snapshot
+from h3_app.vidu_s3 import (
+    ATTRIBUTION_TEXT,
+    AVATAR_SECTIONS,
+    DEFAULT_AVATAR_DURATION_S,
+    DEFAULT_RESOLUTION,
+    DEFAULT_VARIANT,
+    FPS,
+    LICENSE_SUMMARY,
+    MAX_AVATAR_ACTIVE_REFERENCES,
+    MAX_AVATAR_DURATION_S,
+    MIN_AVATAR_DURATION_S,
+    RESOLUTION_PRESETS,
+    TASK_AVATAR,
+    adopt_project_file,
+    default_project,
+    delete_project,
+    list_projects,
+    load_project,
+    normalize_avatar_duration,
+    normalize_prompt_timeline,
+    normalize_reference_timeline,
+    normalize_resolution,
+    normalize_variant,
+    plan_segment_boundaries,
+    pop_handoff,
+    project_dir,
+    record_take,
+    rename_project,
+    run_avatar,
+    save_project,
+    stop as stop_vidu_s3,
+    vram_guidance,
+)
+from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
+
+from ..job_bindings import owned_generation
+from ..page_fields import global_llm_summary, library_items, library_source, spool_upload
+from ..page_routes import (
+    PageRun,
+    install_static_page,
+    interrupt_active_run,
+    owner_of,
+    run_job,
+    session_of,
+)
+from ..page_runs import Runs, guarded
+
+STATIC = Path(__file__).with_name("page")
+STATIC_TYPES = {
+    "app.js": "application/javascript",
+    "app.css": "text/css",
+}
+ROUTE = "/avatar"
+API = f"{ROUTE}/api"
+RUN_KEY = "avatar"
+
+
+@dataclass(frozen=True)
+class AvatarPageServices:
+    runtime: Callable[[], RuntimeConfig]
+    free_gpu: Callable[[], None]
+    hf_token: Callable[[], str | None] = lambda: None
+    interrupt: Callable[..., str] | None = None
+    library: Callable[[], Any] = lambda: None
+    remake: Callable[..., Any] | None = None
+    storyboard_handlers: Any = None
+    gpu: bool = True
+
+    @classmethod
+    def from_bootstrap(
+        cls,
+        app_services,
+        *,
+        library: Callable[[], Any] = lambda: None,
+        remake: Callable[..., Any] | None = None,
+        storyboard_handlers: Any = None,
+    ) -> "AvatarPageServices":
+        runtime_fn = app_services.engine_deps.runtime_config
+        dub_services = getattr(getattr(app_services, "dubbing_actions", None), "services", None)
+        free_gpu_fn = getattr(dub_services, "free_gpu", None) or (lambda: None)
+        gpu = bool(getattr(dub_services, "gpu", not is_cpu_only()))
+
+        def _hf_token() -> str | None:
+            gen_fn = app_services.engine_deps.generation_services
+            gen = gen_fn() if callable(gen_fn) else None
+            tok = getattr(gen, "hf_token", None)
+            if callable(tok):
+                resolved = tok()
+                if resolved:
+                    return str(resolved)
+            elif tok:
+                return str(tok)
+            from h3_models import resolve_hf_token
+
+            return resolve_hf_token()
+
+        return cls(
+            runtime=runtime_fn,
+            free_gpu=free_gpu_fn,
+            hf_token=_hf_token,
+            interrupt=app_services.interrupt,
+            library=library,
+            remake=remake,
+            storyboard_handlers=storyboard_handlers,
+            gpu=gpu,
+        )
+
+
+def _workspace_root(runtime: RuntimeConfig) -> Path:
+    import os
+
+    store = getattr(JOBS, "store", None)
+    db = getattr(store, "database", None)
+    if db is not None:
+        return Path(db).parent
+    env_dir = os.environ.get("H3_WORKSPACE_DIR")
+    if env_dir:
+        return Path(env_dir)
+    return Path(runtime.outputs_dir) / ".h3-workspace"
+
+
+def _probe_duration(path: Path) -> float | None:
+    try:
+        dur = probe_audio_seconds(path)
+        return float(dur) if dur and dur > 0 else None
+    except Exception:
+        return None
+
+
+def _writer_settings(body: dict[str, Any]) -> dict[str, Any]:
+    w = body.get("writer") if isinstance(body.get("writer"), dict) else {}
+    raw_backend = w.get("backend") or "global"
+    cfg = load_llm_settings()
+    if is_global_backend(raw_backend):
+        return {
+            "backend": cfg.backend_name,
+            "model": cfg.gemini_model or DEFAULT_GEMINI_PROMPT_MODEL,
+            "gemini_key": "",
+            "openai_model": cfg.openai_model or DEFAULT_OPENAI_PROMPT_MODEL,
+            "openai_key": "",
+            "openai_url": cfg.openai_base_url or None,
+        }
+    return {
+        "backend": str(raw_backend),
+        "model": str(w.get("model") or cfg.gemini_model or DEFAULT_GEMINI_PROMPT_MODEL),
+        "gemini_key": str(w.get("gemini_key") or ""),
+        "openai_model": str(w.get("openai_model") or cfg.openai_model or DEFAULT_OPENAI_PROMPT_MODEL),
+        "openai_key": str(w.get("openai_key") or ""),
+        "openai_url": str(w.get("openai_url") or "") or None,
+    }
+
+
+def _try_isolate_vocals(audio_path: Path, runtime: RuntimeConfig, free_gpu, report) -> Path | None:
+    """Optionally separate vocals for singing avatars using the existing dubbing separator."""
+    try:
+        from h3_app.dubbing import tools as dub_tools
+
+        if report:
+            report("Separating vocals for cleaner singing lip-sync…")
+        out_dir = Path(runtime.output_dir) / "vidu_s3" / "vocals"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stems = dub_tools.separate_vocals(audio_path, out_dir, runtime=runtime, free_gpu=free_gpu)
+        vocals = stems.get("vocals") if isinstance(stems, dict) else None
+        if vocals and Path(vocals).is_file():
+            return Path(vocals)
+    except Exception as exc:
+        if report:
+            report(f"Vocal separation unavailable ({exc}); driving lip-sync from full track.")
+    return None
+
+
+def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
+    """Mount the `/avatar/` standalone page and `/avatar/api/*` endpoints."""
+    runs = Runs(busy="An Avatar generation is already running.")
+    granted: dict[str, set[str]] = {}
+
+    def grant(owner: str, path: str | Path) -> str:
+        resolved = str(Path(path).resolve())
+        granted.setdefault(owner, set()).add(resolved)
+        return resolved
+
+    def may_read(owner: str, path: str | None) -> bool:
+        if not path:
+            return False
+        try:
+            target = Path(path).resolve()
+        except OSError:
+            return False
+        if not target.is_file():
+            return False
+        if str(target) in granted.get(owner, ()):
+            return True
+        runtime = services.runtime()
+        owner_root = (_workspace_root(runtime) / "avatar").resolve()
+        out_roots = [
+            owner_root,
+            Path(runtime.output_dir).resolve(),
+            Path(runtime.outputs_dir).resolve(),
+            Path(runtime.input_dir).resolve(),
+        ]
+        return any(root == target or root in target.parents for root in out_roots)
+
+    def run_payload(owner: str) -> dict[str, Any] | None:
+        run = runs.latest(owner, RUN_KEY)
+        return run.public(None) if run is not None else None
+
+    def require_gpu() -> None:
+        if not services.gpu or is_cpu_only():
+            raise H3Error(CPU_ONLY_MESSAGE)
+
+    def _storyboards_summary(owner: str) -> list[dict[str, Any]]:
+        sb = services.storyboard_handlers
+        if sb is None or not hasattr(sb, "list_storyboards"):
+            return []
+        try:
+            rows = sb.list_storyboards(owner)
+        except Exception:
+            return []
+        result = []
+        for row in rows or ():
+            bid = row.get("id")
+            if not bid:
+                continue
+            scenes = []
+            try:
+                full = sb.open_storyboard(owner, bid)
+                for idx, sc in enumerate(full.get("scenes") or (), 1):
+                    scenes.append({"id": sc.get("id"), "title": sc.get("title") or f"Scene {idx}", "index": idx})
+            except Exception:
+                pass
+            result.append({"id": bid, "name": row.get("name") or bid, "scenes": scenes})
+        return result
+
+    def _adopt_incoming(owner: str) -> dict[str, Any] | None:
+        incoming = pop_handoff(owner)
+        if not incoming:
+            return None
+        ws = _workspace_root(services.runtime())
+        label = incoming.get("label") or "Avatar Handoff"
+        proj = default_project(label)
+        proj["source_kind"] = incoming.get("source_kind") or "handoff"
+        proj["source_label"] = label
+        proj["isolate_vocals"] = bool(incoming.get("isolate_vocals", False))
+        proj["direction_brief"] = incoming.get("direction_brief") or ""
+        proj["return_storyboard"] = incoming.get("return_storyboard")
+        proj = save_project(ws, owner, proj)
+        if incoming.get("portrait") and Path(incoming["portrait"]).is_file():
+            copied = adopt_project_file(ws, owner, proj["id"], incoming["portrait"], "portrait")
+            proj["portrait"] = grant(owner, copied)
+        if incoming.get("audio") and Path(incoming["audio"]).is_file():
+            copied = adopt_project_file(ws, owner, proj["id"], incoming["audio"], "audio")
+            proj["audio"] = grant(owner, copied)
+            dur = _probe_duration(copied)
+            if dur:
+                proj["audio_duration"] = round(dur, 2)
+                proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
+                proj["prompt_timeline"] = [
+                    {"time_range": [a, b], "prompt": ""}
+                    for a, b in plan_segment_boundaries(proj["duration"])
+                ]
+        return save_project(ws, owner, proj)
+
+    def _generate_avatar_job(
+        owner: str,
+        project_id: str,
+        portrait: str,
+        audio: str,
+        prompt_timeline: list[dict[str, Any]],
+        reference_timeline: list[dict[str, Any]],
+        duration: float,
+        variant: str,
+        precision: str,
+        resolution: str,
+        seed: int,
+        isolate_vocals: bool,
+    ):
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        resolved_variant = normalize_variant(variant)
+        resolved_resolution = normalize_resolution(resolution)
+        resolved_duration = normalize_avatar_duration(duration)
+        resolved_seed = int(seed if seed is not None else 42)
+        normalized_prompts = normalize_prompt_timeline(prompt_timeline, resolved_duration)
+        normalized_refs = normalize_reference_timeline(reference_timeline, resolved_duration)
+
+        driving_audio = Path(audio)
+        mux_audio: Path | None = None
+        yield None, f"Preparing Vidu S3-Avatar ({resolved_variant.title()})…"
+        if isolate_vocals:
+            vocals = _try_isolate_vocals(driving_audio, runtime, services.free_gpu, None)
+            if vocals is not None:
+                mux_audio = driving_audio
+                driving_audio = vocals
+
+        out_dir = Path(runtime.output_dir) / "h3"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"vidu_s3_avatar_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+
+        yield None, f"Running Vidu S3-Avatar ({resolved_variant.title()} · {resolved_resolution} · {resolved_duration:.1f}s)…"
+        reply = run_avatar(
+            image_path=portrait,
+            audio_path=driving_audio,
+            mux_audio_path=mux_audio,
+            output_path=out_path,
+            prompt_timeline=normalized_prompts,
+            reference_timeline=normalized_refs,
+            duration=resolved_duration,
+            variant=resolved_variant,
+            precision=precision,
+            resolution=resolved_resolution,
+            seed=resolved_seed,
+            runtime=runtime,
+            free_gpu=services.free_gpu,
+            hf_token=services.hf_token(),
+        )
+
+        write_snapshot(out_path, {
+            "family": "Avatar",
+            "engine": "Vidu S3-Avatar",
+            "attribution": ATTRIBUTION_TEXT,
+            "avatar": {
+                "project_id": project_id,
+                "variant": resolved_variant,
+                "precision": precision,
+                "resolution": resolved_resolution,
+                "duration": resolved_duration,
+                "seed": resolved_seed,
+                "segments": len(normalized_prompts),
+                "reference_events": len(normalized_refs),
+                "isolated_vocals": bool(mux_audio is not None),
+                "width": reply.get("width"),
+                "height": reply.get("height"),
+                "fps": reply.get("fps", FPS),
+            },
+        })
+        record_take(
+            ws,
+            owner,
+            project_id,
+            video_path=out_path,
+            variant=resolved_variant,
+            resolution=resolved_resolution,
+            duration=resolved_duration,
+            seed=resolved_seed,
+            width=int(reply.get("width") or 0),
+            height=int(reply.get("height") or 0),
+        )
+        grant(owner, out_path)
+        yield str(out_path), f"Vidu S3-Avatar ({resolved_variant.title()}) finished · {ATTRIBUTION_TEXT}"
+
+    avatar_callback = owned_generation(_generate_avatar_job, "vidu_s3_avatar")
+    if services.gpu:
+        JOBS.register_callback("vidu_s3_avatar", avatar_callback)
+
+    install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
+
+    @app.get(f"{API}/boot", include_in_schema=False)
+    @guarded
+    def boot(request: Request):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        incoming_project = _adopt_incoming(owner)
+        projects = list_projects(ws, owner)
+        return {
+            "gpu": bool(services.gpu and not is_cpu_only()),
+            "has_library": services.library() is not None,
+            "has_remake": services.remake is not None,
+            "projects": projects,
+            "incoming_project": incoming_project,
+            "run": run_payload(owner),
+            "default_variant": DEFAULT_VARIANT,
+            "default_resolution": DEFAULT_RESOLUTION,
+            "default_duration": DEFAULT_AVATAR_DURATION_S,
+            "min_duration": MIN_AVATAR_DURATION_S,
+            "max_duration": MAX_AVATAR_DURATION_S,
+            "max_active_references": MAX_AVATAR_ACTIVE_REFERENCES,
+            "sections": list(AVATAR_SECTIONS),
+            "attribution": ATTRIBUTION_TEXT,
+            "license": LICENSE_SUMMARY,
+            "resolutions": [{"id": key, "label": label} for key, label in RESOLUTION_PRESETS],
+            "variants": [
+                {
+                    "id": item.variant,
+                    "label": item.label,
+                    "recommended": item.recommended,
+                    "note": item.note,
+                }
+                for item in vram_guidance(TASK_AVATAR)
+            ],
+            "storyboards": _storyboards_summary(owner),
+            "global_llm": global_llm_summary(owner),
+        }
+
+    @app.get(f"{API}/pulse", include_in_schema=False)
+    @guarded
+    def pulse(request: Request):
+        owner = owner_of(request)
+        incoming_project = _adopt_incoming(owner)
+        ws = _workspace_root(services.runtime())
+        return {
+            "run": run_payload(owner),
+            "incoming_project": incoming_project,
+            "projects": list_projects(ws, owner) if incoming_project else None,
+        }
+
+    @app.get(f"{API}/projects", include_in_schema=False)
+    @guarded
+    def get_projects(request: Request):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        return {"projects": list_projects(ws, owner)}
+
+    @app.post(f"{API}/projects", include_in_schema=False)
+    @guarded
+    def create_or_save_project(request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        if not body.get("id"):
+            created = default_project(str(body.get("name") or "Untitled Avatar"))
+            merged = {**created, **{k: v for k, v in body.items() if k != "id"}}
+            saved = save_project(ws, owner, merged)
+        else:
+            saved = save_project(ws, owner, body)
+        return {"project": saved, "projects": list_projects(ws, owner)}
+
+    @app.get(f"{API}/projects/{{project_id}}", include_in_schema=False)
+    @guarded
+    def get_project(project_id: str, request: Request):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        for take in proj.get("takes") or ():
+            if take.get("video") and Path(take["video"]).is_file():
+                grant(owner, take["video"])
+        return {"project": proj}
+
+    @app.patch(f"{API}/projects/{{project_id}}", include_in_schema=False)
+    @guarded
+    def patch_project(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        updated = rename_project(ws, owner, project_id, str(body.get("name") or ""))
+        return {"project": updated, "projects": list_projects(ws, owner)}
+
+    @app.delete(f"{API}/projects/{{project_id}}", include_in_schema=False)
+    @guarded
+    def remove_project(project_id: str, request: Request):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        delete_project(ws, owner, project_id)
+        return {"projects": list_projects(ws, owner)}
+
+    @app.post(f"{API}/projects/{{project_id}}/upload", include_in_schema=False)
+    @guarded
+    def upload_asset(
+        project_id: str,
+        request: Request,
+        kind: str = Form("portrait"),
+        file: UploadFile = File(...),
+    ):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        kind_clean = str(kind or "portrait").strip().lower()
+        exts = AUDIO_EXTENSIONS if kind_clean == "audio" else IMAGE_EXTENSIONS
+        with TemporaryDirectory(prefix="h3-avatar-") as tmp:
+            spooled = spool_upload(file, tmp, exts)
+            saved_path = adopt_project_file(ws, owner, project_id, spooled, kind_clean)
+        path_str = grant(owner, saved_path)
+        if kind_clean == "portrait":
+            proj["portrait"] = path_str
+            proj = save_project(ws, owner, proj)
+        elif kind_clean == "audio":
+            proj["audio"] = path_str
+            dur = _probe_duration(saved_path)
+            if dur:
+                proj["audio_duration"] = round(dur, 2)
+                proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
+            proj = save_project(ws, owner, proj)
+        return {"path": path_str, "project": proj}
+
+    @app.get(f"{API}/library", include_in_schema=False)
+    @guarded
+    def get_library(request: Request, kind: str = "image", query: str = "", limit: int = 36):
+        owner_of(request)
+        lib = services.library()
+        if lib is None:
+            return {"items": []}
+        mode = "Audio" if str(kind or "").lower() == "audio" else "Image"
+        return library_items(lib, query, limit, mode=mode)
+
+    @app.post(f"{API}/projects/{{project_id}}/library", include_in_schema=False)
+    @guarded
+    def pick_from_library(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        lib = services.library()
+        if lib is None:
+            raise H3Error("Media library is unavailable.")
+        src = library_source(lib, str(body.get("source") or ""))
+        kind_clean = str(body.get("kind") or "portrait").strip().lower()
+        saved_path = adopt_project_file(ws, owner, project_id, src, kind_clean)
+        path_str = grant(owner, saved_path)
+        if kind_clean == "portrait":
+            proj["portrait"] = path_str
+            proj = save_project(ws, owner, proj)
+        elif kind_clean == "audio":
+            proj["audio"] = path_str
+            dur = _probe_duration(saved_path)
+            if dur:
+                proj["audio_duration"] = round(dur, 2)
+                proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
+            proj = save_project(ws, owner, proj)
+        return {"path": path_str, "project": proj}
+
+    @app.post(f"{API}/projects/{{project_id}}/plan-segments", include_in_schema=False)
+    @guarded
+    def plan_segments(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        duration = normalize_avatar_duration(body.get("duration") or proj.get("duration"))
+        ref_timeline = body.get("reference_timeline") if body.get("reference_timeline") is not None else proj.get("reference_timeline") or []
+        ref_times = [float(ev.get("start", 0.0)) for ev in ref_timeline if ev.get("images")]
+        bounds = plan_segment_boundaries(duration, reference_times=ref_times)
+        existing = proj.get("prompt_timeline") or []
+        segments = [
+            {
+                "time_range": [a, b],
+                "prompt": str(existing[idx].get("prompt") or "") if idx < len(existing) else "",
+            }
+            for idx, (a, b) in enumerate(bounds)
+        ]
+        proj["duration"] = duration
+        proj["prompt_timeline"] = segments
+        proj = save_project(ws, owner, proj)
+        return {"project": proj, "segments": segments}
+
+    @app.post(f"{API}/projects/{{project_id}}/rewrite", include_in_schema=False)
+    @guarded
+    def rewrite_timeline(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        duration = normalize_avatar_duration(body.get("duration") or proj.get("duration"))
+        brief = str(body.get("direction_brief") if body.get("direction_brief") is not None else proj.get("direction_brief") or "").strip()
+        ref_timeline = body.get("reference_timeline") if body.get("reference_timeline") is not None else proj.get("reference_timeline") or []
+        w = _writer_settings(body)
+        segments, status = enhance_vidu_s3_avatar_prompt(
+            brief,
+            proj.get("portrait"),
+            duration=duration,
+            reference_timeline=ref_timeline,
+            source_kind=str(proj.get("source_kind") or "upload"),
+            model=w["model"],
+            temporary_api_key=w["gemini_key"],
+            backend=w["backend"],
+            openai_api_key=w["openai_key"],
+            openai_model=w["openai_model"],
+            openai_base_url=w["openai_url"],
+            runtime=services.runtime(),
+        )
+        if segments:
+            proj["direction_brief"] = brief
+            proj["duration"] = duration
+            proj["prompt_timeline"] = segments
+            proj = save_project(ws, owner, proj)
+        return {"segments": segments, "status": status, "project": proj}
+
+    @app.post(f"{API}/projects/{{project_id}}/generate", include_in_schema=False)
+    @guarded
+    def generate(project_id: str, request: Request, body: dict = Body(...)):
+        require_gpu()
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **body, "id": project_id})
+        if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
+            raise H3Error("Add a character portrait image before generating.")
+        if not proj.get("audio") or not Path(proj["audio"]).is_file():
+            raise H3Error("Add a driving audio track before generating.")
+        duration = normalize_avatar_duration(proj.get("duration"))
+        timeline = normalize_prompt_timeline(proj.get("prompt_timeline") or [], duration)
+        ref_timeline = normalize_reference_timeline(proj.get("reference_timeline") or [], duration)
+
+        values = [
+            owner,
+            project_id,
+            proj["portrait"],
+            proj["audio"],
+            timeline,
+            ref_timeline,
+            duration,
+            proj.get("variant") or DEFAULT_VARIANT,
+            proj.get("precision") or "auto",
+            proj.get("resolution") or DEFAULT_RESOLUTION,
+            int(proj.get("seed") if proj.get("seed") is not None else 42),
+            bool(proj.get("isolate_vocals", False)),
+        ]
+        session = session_of(request)
+
+        def work(run: PageRun):
+            for output, status in run_job(
+                run,
+                owner,
+                session,
+                "vidu_s3_avatar",
+                values,
+                JOBS.callbacks["vidu_s3_avatar"],
+                media_indices=(2, 3),
+                output_indices=(0,),
+            ):
+                if status:
+                    run.status = status
+                if output:
+                    run.result_url = grant(owner, output)
+                run.revision += 1
+
+        runs.start(PageRun(owner, RUN_KEY, "generate", project=project_id), work)
+        return {"run": run_payload(owner), "project": proj}
+
+    @app.post(f"{API}/interrupt", include_in_schema=False)
+    @guarded
+    def stop_run(request: Request):
+        require_gpu()
+        owner = owner_of(request)
+        stop_vidu_s3()
+        message = interrupt_active_run(request, runs.active(owner, RUN_KEY, "generate"), "vidu_s3_avatar", services.interrupt)
+        return {"message": message, "run": run_payload(owner)}
+
+    @app.post(f"{API}/projects/{{project_id}}/send-to-storyboard", include_in_schema=False)
+    @guarded
+    def send_to_storyboard(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        sb = services.storyboard_handlers
+        if sb is None or not hasattr(sb, "import_take"):
+            raise H3Error("Storyboard handoff isn't available here.")
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        take_id = body.get("take_id") or proj.get("active_take")
+        take = next((t for t in (proj.get("takes") or ()) if t.get("id") == take_id), None)
+        if not take or not Path(take["video"]).is_file():
+            raise H3Error("Generate or select an Avatar take first.")
+        storyboard_id = str(body.get("storyboard_id") or "").strip()
+        scene_id = str(body.get("scene_id") or "").strip()
+        if not storyboard_id or not scene_id:
+            raise H3Error("Choose a Storyboard and scene to receive this Avatar take.")
+        sb.import_take(owner, storyboard_id, scene_id, Path(take["video"]), filename=f"{proj['name']}.mp4")
+        return {"ok": True, "url": "/storyboard/"}
+
+    @app.post(f"{API}/projects/{{project_id}}/send-to-remake", include_in_schema=False)
+    @guarded
+    def send_to_remake(project_id: str, request: Request, body: dict = Body(...)):
+        owner = owner_of(request)
+        if services.remake is None:
+            raise H3Error("Remake handoff isn't available here.")
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        take_id = body.get("take_id") or proj.get("active_take")
+        take = next((t for t in (proj.get("takes") or ()) if t.get("id") == take_id), None)
+        if not take or not Path(take["video"]).is_file():
+            raise H3Error("Generate or select an Avatar take first.")
+        mode = str(body.get("mode") or "Vidu S3")
+        services.remake(owner, str(take["video"]), f"{proj['name']} (Avatar)", mode=mode)
+        return {"ok": True, "url": "/remake/"}
+
+    @app.get(f"{API}/file", include_in_schema=False)
+    def read_file(path: str, request: Request):
+        try:
+            owner = owner_of(request)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="File not found") from exc
+        if not may_read(owner, path):
+            raise HTTPException(status_code=404, detail="File not found")
+        return FileResponse(Path(path), headers={"Cache-Control": "private, max-age=3600"})

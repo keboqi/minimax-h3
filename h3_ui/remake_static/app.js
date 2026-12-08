@@ -18,6 +18,7 @@ import {
   const state = {
     boot: null, source: null, start: 0, end: 0, lastStart: 0, shortEdge: 480, maxWindow: 226, mix: 0,
     long: false, text: "", project: null, index: 0, frame: 0, mode: "Swap", pinned: true, smart: true, auto: true,
+    viduVariant: "mini", viduResolution: "512", viduSeed: 42,
     keepRest: false, outputSpliced: false, renderFrames: null,
     slots: [null, null, null, null], useCarried: true, suggestion: "", previous: null, view: "source", wipe: 50,
     alignSlot: null, alignView: "Overlay", alignOpacity: 50, alignBlink: false, check: null, run: null, runSeen: -1, output: null, playing: false,
@@ -27,6 +28,7 @@ import {
   const prefs = loadPrefs();
   const savePrefs = () => {
     const kept = {mode: state.mode, outputEdge: state.shortEdge, maxWindow: state.maxWindow, smart: state.smart,
+                  viduVariant: state.viduVariant, viduResolution: state.viduResolution, viduSeed: state.viduSeed,
                   editWith: $("edit-model").value, muted: state.muted,
                   auto: state.auto, pinned: state.pinned};
     try { localStorage.setItem(PREFS, JSON.stringify(kept)); } catch { /* Private windows refuse it. */ }
@@ -64,6 +66,7 @@ import {
     video: state.source?.path, selection: selection(), prompt: $("prompt").value, request: $("request").value,
     pinned: state.pinned, smart: state.smart, auto_prompts: state.auto, keep_rest: state.keepRest,
     window: state.index, mode: state.mode, originals: originals(), before: beforeMap(), use_carried: state.useCarried,
+    vidu_variant: state.viduVariant, vidu_resolution: state.viduResolution, vidu_seed: state.viduSeed,
   });
 
   // Draft recovery for single-window (unsaved) sessions so reloads or Edit in Image round-trips never lose work.
@@ -327,8 +330,12 @@ import {
     stored.remove(SESSION.project);
     stored.remove(SESSION.window);
     clearDraft();
+    if (source.mode) {
+      state.mode = source.mode;
+      savePrefs();
+    }
     state.start = state.lastStart = 0;
-    state.end = source.end;
+    state.end = state.mode === "Vidu S3" ? Number(source.duration || source.end) : source.end;
     state.mix = 0;
     state.frame = 0;
     state.index = 0;
@@ -764,8 +771,10 @@ import {
 
   const SWAP_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
   const EDIT_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
-  const MODES = [["Swap", "Replace a character or subject. Their moves and lip sync stay.", "Swap LoRA · 6 steps", SWAP_SVG],
-                 ["Edit", "Change objects, background, weather or light around the action.", "Edit LoRA · 6 steps", EDIT_SVG]];
+  const VIDU_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/></svg>';
+  const MODES = [["Swap", "Replace a character or subject. Their moves and lip sync stay.", "Viggle · Swap LoRA", SWAP_SVG],
+                 ["Edit", "Change objects, background, weather or light around the action.", "Viggle · Edit LoRA", EDIT_SVG],
+                 ["Vidu S3", "Direct full-clip editing with text and 0–2 raw reference images — no keyframe repainting needed.", "S3-Editing · Mini / Pro", VIDU_SVG]];
   const renderStart = () => {
     const allProjects = state.boot.projects || [];
     $("no-projects").hidden = allProjects.length > 0;
@@ -869,13 +878,17 @@ import {
       ? `${(state.project.frames / fps()).toFixed(1)} s · ${state.project.rendered} of ${windows().length} windows rendered`
       : `${state.source?.info ?? ""}`;
     $("project-button").replaceChildren(h("strong", {}, name, svg(CHEVRON)), h("span", {className: "small muted"}, line));
-    $("mode").replaceChildren(...pressed([["Swap", "Swap"], ["Edit", "Edit"]], state.mode, (mode) => {
+    $("mode").replaceChildren(...pressed([["Swap", "Swap"], ["Edit", "Edit"], ["Vidu S3", "Vidu S3"]], state.mode, (mode) => {
       state.mode = mode;
+      applyModeVisibility();
       renderAction();
+      renderPictures();
+      renderPromptMeta();
       changed();
       autosave();
     }));
     MODES.forEach(([, line], index) => { $("mode").children[index].title = line; });
+    applyModeVisibility();
 
     const check = state.check;
     const step = check?.step;
@@ -902,13 +915,13 @@ import {
 
     const action = $("primary");
     const waiting = queue().length;
-    let label = "Generate remake";
+    let label = state.mode === "Vidu S3" ? "Edit with Vidu S3" : "Generate remake";
     let blocked = !check?.ready;
-    if (state.project) {
+    if (state.mode !== "Vidu S3" && state.project) {
       if (waiting) label = waiting === 1 ? "Render 1 window" : `Render ${waiting} windows`;
       else if (allTaken() && !state.project.output) { label = "Combine final video"; blocked = false; }
       else { label = "All windows rendered"; blocked = true; }
-    } else if (state.output) label = "Generate again";
+    } else if (state.output) label = state.mode === "Vidu S3" ? "Edit again" : "Generate again";
     action.textContent = running() ? "Generating…" : label;
     action.disabled = !gpu() || blocked || running();
     if (!gpu()) action.textContent = "Render in Studio";
@@ -916,9 +929,37 @@ import {
     $("primary-detail").textContent = primaryDetail(waiting);
   };
 
+  const applyModeVisibility = () => {
+    const vidu = state.mode === "Vidu S3";
+    const viduControls = $("vidu-controls");
+    if (viduControls) viduControls.hidden = !vidu;
+    const edgeWrap = $("short-edge-wrap");
+    if (edgeWrap) edgeWrap.hidden = vidu;
+    const pinnedWrap = $("pinned-wrap");
+    if (pinnedWrap) pinnedWrap.hidden = vidu;
+    const editModelRow = $("edit-model-row");
+    if (editModelRow) editModelRow.hidden = vidu;
+    const viduNote = $("vidu-refs-note");
+    if (viduNote) viduNote.hidden = !vidu;
+    const extractBtn = $("extract");
+    if (extractBtn) extractBtn.hidden = vidu;
+    const extractHint = $("extract-hint");
+    if (extractHint) extractHint.hidden = vidu;
+    const maxWinLabel = $("max-window")?.closest("label");
+    if (maxWinLabel) maxWinLabel.hidden = vidu;
+    const winOpts = $("window-options");
+    if (winOpts && vidu) winOpts.hidden = true;
+    const h3Inherit = document.querySelector(".h3-inheritance");
+    if (h3Inherit) h3Inherit.hidden = vidu;
+  };
+
   // What the primary button will render, in seconds of video.
   const primaryDetail = (waiting) => {
     if (running() || !state.source || !gpu()) return "";
+    if (state.mode === "Vidu S3") {
+      const span = Math.max(0, state.end - state.start);
+      return `${span.toFixed(1)} s · Vidu S3 ${state.viduVariant} (${state.viduResolution})`;
+    }
     const seconds = (frames) => `${(frames / fps()).toFixed(1)} s`;
     const reuse = reuseBreakdown();
     if (state.project) {
@@ -1783,15 +1824,36 @@ import {
     $("insert-template").addEventListener("click", () => {
       const current = $("prompt").value;
       const present = presentSections(current);
-      const missing = state.boot.sections.filter((name) => !present.includes(name));
+      const list = state.mode === "Vidu S3" && state.boot?.vidu_s3?.sections?.length
+        ? state.boot.vidu_s3.sections
+        : state.boot.sections;
+      const missing = list.filter((name) => !present.includes(name));
       if (!missing.length) return;
       state.previous = current;
-      const block = missing.map((name) => `${name}:\n`).join("\n");
+      const block = state.mode === "Vidu S3"
+        ? missing.map((name) => `# ${name}\n`).join("\n")
+        : missing.map((name) => `${name}:\n`).join("\n");
       $("prompt").value = current.trim() ? `${current.trimEnd()}\n\n${block}` : block;
       renderPromptMeta();
       queueCheck();
       autosave();
       $("prompt").focus();
+    });
+    $("vidu-variant")?.addEventListener("change", (event) => {
+      state.viduVariant = event.target.value;
+      savePrefs();
+      queueCheck();
+    });
+    $("vidu-resolution")?.addEventListener("change", (event) => {
+      state.viduResolution = event.target.value;
+      savePrefs();
+      queueCheck();
+    });
+    $("vidu-seed")?.addEventListener("change", (event) => {
+      state.viduSeed = Math.max(0, Math.round(Number(event.target.value) || 0));
+      event.target.value = String(state.viduSeed);
+      savePrefs();
+      queueCheck();
     });
     $("open-settings").addEventListener("click", () => {
       window.parent.document.getElementById(BRIDGE.settings)?.click();
@@ -1865,7 +1927,19 @@ import {
       state.shortEdge = prefs.outputEdge ?? state.boot.short_edge;
       state.maxWindow = prefs.maxWindow ?? state.boot.max_window;
       Object.assign(state, {mode: prefs.mode ?? "Swap", smart: prefs.smart ?? true, auto: prefs.auto ?? true,
+                            viduVariant: prefs.viduVariant ?? state.boot.vidu_s3?.default_variant ?? "mini",
+                            viduResolution: prefs.viduResolution ?? state.boot.vidu_s3?.default_resolution ?? "512",
+                            viduSeed: Number.isFinite(Number(prefs.viduSeed)) ? Number(prefs.viduSeed) : 42,
                             pinned: prefs.pinned ?? true, muted: Boolean(prefs.muted)});
+      if (state.boot.vidu_s3) {
+        $("vidu-variant")?.replaceChildren(...state.boot.vidu_s3.variants.map((item) =>
+          h("option", {value: item.id, title: item.note}, item.label)));
+        $("vidu-resolution")?.replaceChildren(...state.boot.vidu_s3.resolutions.map((item) =>
+          h("option", {value: item.id}, item.label)));
+        if ($("vidu-variant")) $("vidu-variant").value = state.viduVariant;
+        if ($("vidu-resolution")) $("vidu-resolution").value = state.viduResolution;
+        if ($("vidu-seed")) $("vidu-seed").value = String(state.viduSeed);
+      }
       updateSizeOptions();
       $("edit-model").replaceChildren(...state.boot.edit_models.map((model) => h("option", {value: model.id}, model.label)));
       // Not `editModel`: that was saved for everyone, so it would hold them on the old default.

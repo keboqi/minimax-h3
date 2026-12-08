@@ -18,7 +18,7 @@
       </div>
       <div>
         <div class="brand-title">Remake</div>
-        <p class="small muted">Edit existing video with Viggle Remake — performance, camera and soundtrack carry over.</p>
+        <p class="small muted">Edit existing video with Viggle Remake (frame-guided) or Vidu S3-Editing (zero keyframe repainting, 0–2 raw references).</p>
       </div>
     </div>
   </header>
@@ -94,7 +94,13 @@
 
     <div class="bar-zone bar-center">
       <div class="seg" role="group" aria-label="Remake type" id="mode"></div>
-      <label class="inline bar-size" title="Auto matches the source's shape and size, up to 1080p, whatever the MiniMax H3 settings. Pick a short edge to save memory."><span class="small muted">Size</span><select id="short-edge" class="field tight" aria-label="Short edge"></select></label>
+      <label class="inline bar-size" id="short-edge-wrap" title="Auto matches the source's shape and size, up to 1080p, whatever the MiniMax H3 settings. Pick a short edge to save memory."><span class="small muted">Size</span><select id="short-edge" class="field tight" aria-label="Short edge"></select></label>
+      <div class="row tightrow" id="vidu-controls" hidden>
+        <label class="inline" title="Mini (INT8) runs on all supported GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300."><span class="small muted">Model</span><select id="vidu-variant" class="field tight" aria-label="Vidu S3 model variant"></select></label>
+        <label class="inline" title="Backbone resolution preset; the refiner upscales 2x to final HD output."><span class="small muted">Res</span><select id="vidu-resolution" class="field tight" aria-label="Vidu S3 resolution"></select></label>
+        <label class="inline" title="Deterministic seed for Vidu S3-Editing."><span class="small muted">Seed</span><input id="vidu-seed" class="field tight mono num" type="number" value="42" min="0" step="1" aria-label="Vidu S3 seed"></label>
+        <span class="chip" id="vidu-attribution">Powered by Vidu S3</span>
+      </div>
     </div>
 
     <div class="action">
@@ -276,10 +282,11 @@
 
       <section class="block frames-block" aria-label="Reference frames">
         <div class="row between">
-          <h3>Reference frames <span class="small muted mono" id="pic-count"></span></h3>
-          <label class="inline check" title="Holds each picture at its frame for the first four steps. Remake needs all pictures pinned or none."><input type="checkbox" id="pinned">Pin to frames</label>
+          <h3 id="frames-heading">Reference frames <span class="small muted mono" id="pic-count"></span></h3>
+          <label class="inline check" id="pinned-wrap" title="Holds each picture at its frame for the first four steps. Remake needs all pictures pinned or none."><input type="checkbox" id="pinned">Pin to frames</label>
         </div>
-        <div class="row tightrow edit-model-row">
+        <p class="small muted" id="vidu-refs-note" hidden>Optional: add 0–2 raw reference images (&lt;Image1&gt;, &lt;Image2&gt;) for outfits, characters, props, or backgrounds. No keyframe repainting or alignment needed.</p>
+        <div class="row tightrow edit-model-row" id="edit-model-row">
           <label class="inline" title="Choose a frame editor. GPT Image uses the API without a GPU."><span class="small muted">Edit with</span><select id="edit-model" class="field tight" aria-label="Edit with"></select></label>
           <span class="small muted" id="quick-edit-note" hidden></span>
         </div>

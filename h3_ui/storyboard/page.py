@@ -848,15 +848,73 @@ def install_storyboard_page(app: FastAPI, handlers: StoryboardHandlers, *, gpu: 
     @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/send-to-remake",
               include_in_schema=False)
     @guarded
-    def send_take_to_remake(storyboard_id: str, scene_id: str, take_id: str, request: Request):
+    def send_take_to_remake(
+        storyboard_id: str,
+        scene_id: str,
+        take_id: str,
+        request: Request,
+        body: dict[str, Any] | None = Body(default=None),
+    ):
         if remake is None:
             raise H3Error("Remake isn't available here.")
         owner = owner_of(request)
         board, index, scene, take = editable_take(owner, storyboard_id, scene_id, take_id)
         number = scene["takes"].index(take_id) + 1
         label = f"{board.get('name') or 'Storyboard'} - Scene {index + 1} Take {number}"
-        remake(owner, str(take["video"]), label)
+        mode = str((body or {}).get("mode") or "").strip() or None
+        if mode:
+            remake(owner, str(take["video"]), label, mode=mode)
+        else:
+            remake(owner, str(take["video"]), label)
         return {"ok": True, "url": "/remake/"}
+
+    @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/send-to-avatar",
+              include_in_schema=False)
+    @guarded
+    def send_scene_to_avatar(storyboard_id: str, scene_id: str, request: Request):
+        from h3_app import vidu_s3
+
+        owner = owner_of(request)
+        board = handlers.service.load(owner, storyboard_id)
+        index = handlers.service.scene_index(board, scene_id)
+        scene = board["scenes"][index]
+        cast_by_id = {c.get("id"): c for c in (board.get("cast") or ()) if isinstance(c, dict)}
+        portrait = None
+        for cid in scene.get("cast") or ():
+            member = cast_by_id.get(cid) or {}
+            cand = member.get("image") or member.get("path")
+            if cand and Path(cand).is_file():
+                portrait = str(cand)
+                break
+        if portrait is None:
+            for key in ("first_frame", "image"):
+                cand = scene.get(key)
+                if cand and Path(cand).is_file():
+                    portrait = str(cand)
+                    break
+        if portrait is None:
+            for img in scene.get("images") or ():
+                cand = img.get("path") if isinstance(img, dict) else img
+                if cand and Path(cand).is_file():
+                    portrait = str(cand)
+                    break
+        audio = None
+        for aud in scene.get("audio") or ():
+            cand = aud.get("path") if isinstance(aud, dict) else aud
+            if cand and Path(cand).is_file():
+                audio = str(cand)
+                break
+        label = f"{board.get('name') or 'Storyboard'} - Scene {index + 1}"
+        vidu_s3.receive_handoff(
+            owner,
+            audio=audio,
+            portrait=portrait,
+            label=label,
+            source_kind="storyboard",
+            direction_brief=str(scene.get("prompt") or "").strip(),
+            return_storyboard={"storyboard_id": storyboard_id, "scene_id": scene_id},
+        )
+        return {"ok": True, "url": "/avatar/"}
 
     if h3_pages is not None:
         @app.post(f"{api}/boards/{{storyboard_id}}/scenes/{{scene_id}}/takes/{{take_id}}/edit-in-h3",

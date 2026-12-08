@@ -74,8 +74,11 @@ ENGINES += (
     EngineCapability("dub", "Dubbing", ("Dub",),
                      "Translate a video's speech and dub it with each speaker's cloned voice: transcribe, "
                      "review every line, then dub with Drama 3."),
+    EngineCapability("avatar", "Vidu S3 Avatar", ("Avatar",),
+                     "Audio-driven talking and acting character video with timed prompts and reference images "
+                     "(Powered by Vidu S3, Mini default / Pro option)."),
 )
-TASKS = ("Video", "Image", "Audio / Music", "Remake", "Storyboard", "TTS", "Podcast", "Dub")
+TASKS = ("Video", "Image", "Audio / Music", "Remake", "Avatar", "Storyboard", "TTS", "Podcast", "Dub")
 # Navigation and preference restoration use the first engine as the default.
 DEFAULT_ENGINES = {"Image": "h3", "Audio / Music": "music"}
 

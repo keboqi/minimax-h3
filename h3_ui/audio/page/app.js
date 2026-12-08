@@ -2145,6 +2145,27 @@
       $("btn-sm-duck-toggle").setAttribute("aria-expanded", "true");
       switchMode("music");
     });
+    $("btn-stage-to-avatar")?.addEventListener("click", async () => {
+      const stage = stageByMode.get(activeMode);
+      if (!stage?.pathHint) return toast("Choose a clip on stage first.", true);
+      const isSong = activeMode === "music" || activeMode === "song" || activeMode === "yue2";
+      try {
+        await api.post("/send-to-avatar", {
+          audio_path: stage.pathHint,
+          label: stage.title || "Audio clip",
+          is_song: isSong,
+          isolate_vocals: isSong,
+        });
+        toast(isSong ? "Sent song to Avatar Studio (vocal isolation enabled)." : "Sent clip to Avatar Studio.");
+        try {
+          const pick = [...window.parent.document.querySelectorAll(".h3-task-picker label")]
+            .find((l) => l.textContent.trim() === "Avatar");
+          pick?.querySelector("input")?.click();
+        } catch { window.open("/avatar/", "_blank"); }
+      } catch (err) {
+        toast(err.message || "Could not send clip to Avatar Studio.", true);
+      }
+    });
 
     for (const ext of ["srt", "vtt", "json"]) {
       $("btn-export-" + ext).addEventListener("click", () => {

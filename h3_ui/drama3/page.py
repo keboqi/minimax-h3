@@ -586,6 +586,38 @@ def install_soundstage_page(app: FastAPI, actions, *, store, output_dir, takes_d
                     path = None
         return file_response(path, cache="private, no-cache")
 
+    @app.post(f"{api}/project/send-to-avatar", include_in_schema=False)
+    @guarded
+    def send_project_to_avatar(request: Request, body: dict = Body(...)):
+        from h3_app import vidu_s3
+
+        owner = owner_of(request)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise H3Error("Select a Soundstage project first.")
+        with project_lock(name):
+            data, result = project(name)
+            if not result:
+                raise H3Error("Generate the Soundstage mix first before animating in Avatar.")
+            soundtrack = applied_music(data)
+            try:
+                audio_path = mixed_audio(result, soundtrack, clips)
+            except H3Error:
+                audio_path = Path(result)
+            portrait = None
+            raw_portrait = body.get("portrait")
+            if raw_portrait and Path(raw_portrait).is_file():
+                portrait = str(raw_portrait)
+            vidu_s3.receive_handoff(
+                owner,
+                audio=str(audio_path),
+                portrait=portrait,
+                label=f"{name} (Soundstage)",
+                source_kind="soundstage",
+                direction_brief=str(body.get("direction_brief") or f"Expressive voice performance for {name}."),
+            )
+        return {"ok": True, "url": "/avatar/"}
+
     @app.get(f"{api}/take", include_in_schema=False)
     def take_audio(name: str, key: str, request: Request):
         """One line's saved take, before staging and effects; only takes of the project's mix."""

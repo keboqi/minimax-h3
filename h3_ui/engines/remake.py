@@ -30,7 +30,23 @@ from h3_app.media_tools import probe_video_metadata
 from h3_app.progress import no_progress
 from h3_app.project_transfer import build_clear_takes_outcome
 from h3_app.prompt_writers.remake import enhance_remake_prompt
+from h3_app.prompt_writers.vidu_s3 import enhance_vidu_s3_editing_prompt
 from h3_app.provenance import read_snapshot, snapshot_path, write_snapshot
+from h3_app.vidu_s3 import (
+    ATTRIBUTION_TEXT as VIDU_S3_ATTRIBUTION,
+    DEFAULT_RESOLUTION as VIDU_S3_DEFAULT_RESOLUTION,
+    DEFAULT_VARIANT as VIDU_S3_DEFAULT_VARIANT,
+    EDITING_SECTIONS as VIDU_S3_EDITING_SECTIONS,
+    LICENSE_SUMMARY as VIDU_S3_LICENSE_SUMMARY,
+    MAX_EDITING_REFERENCES as VIDU_S3_MAX_REFERENCES,
+    RESOLUTION_PRESETS as VIDU_S3_RESOLUTION_PRESETS,
+    TASK_EDITING as VIDU_S3_TASK_EDITING,
+    missing_editing_sections as missing_vidu_s3_editing_sections,
+    normalize_resolution as normalize_vidu_s3_resolution,
+    normalize_variant as normalize_vidu_s3_variant,
+    run_editing as run_vidu_s3_editing,
+    vram_guidance as vidu_s3_vram_guidance,
+)
 from h3_app.remake import (
     AUTO_SHORT_EDGE, DEFAULT_SHORT_EDGE, EDIT, FPS, MAX_PICTURES, MIN_FRAMES, RECOMMENDED_MAX_FRAMES,
     REMAKE_CONTEXT_WINDOW_FRAMES, SHORT_EDGES, SINGLE_WINDOW_MAX_FRAMES, SWAP,
@@ -54,6 +70,8 @@ from .controls import QUIET, bind_generation, generation_actions
 from .feature import EngineDeps, EngineFeature
 
 SLOTS = range(1, MAX_PICTURES + 1)
+VIDU_S3 = "Vidu S3"
+VALID_MODES = (SWAP, EDIT, VIDU_S3)
 FINISHING_CONTROLS = {
     "postprocess": "generation_postprocess",
     "upscale_force_offload": "generation_force_offload",
@@ -240,10 +258,22 @@ def unedited_slot(pictures: Iterable[Any], originals: Mapping[str, str] | None) 
 
 
 def readiness_message(video, start, end, prompt, pin_frames, originals, pictures, pins, *, long=False, window=0,
-                      smart=True, request="", window_frames=None, auto_prompts=True) -> str:
+                      smart=True, request="", window_frames=None, auto_prompts=True, mode=SWAP) -> str:
     """Why Generate is unavailable, or a note beginning with :data:`READY`."""
     if not video:
         return "Add a source video to start."
+    if mode == VIDU_S3:
+        span = float(end or 0) - float(start or 0)
+        if span < 0.4:
+            return "Select at least 0.5 seconds of video to edit with Vidu S3."
+        filled, _ = filled_slots(pictures, pins)
+        if len(filled) > VIDU_S3_MAX_REFERENCES:
+            return f"Vidu S3-Editing accepts at most {VIDU_S3_MAX_REFERENCES} reference images (remove extra slots)."
+        if not str(prompt or "").strip():
+            return "Rewrite your edit request, or write a Vidu S3 six-section prompt."
+        if missing_vidu_s3_editing_sections(prompt):
+            return f"{READY} Tip: use Vidu S3's six-section # headings for the most reliable edits."
+        return READY
     try:
         frames = window_frames or selected_frames(start, end)
     except H3Error as exc:
@@ -275,8 +305,42 @@ def readiness_message(video, start, end, prompt, pin_frames, originals, pictures
 
 
 def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short_edge, picture_count, pin_frames,
-                     max_window: int = 345, keep_rest: bool = False) -> dict[str, Any]:
+                     max_window: int = 345, keep_rest: bool = False, *, vidu_variant: str = VIDU_S3_DEFAULT_VARIANT,
+                     vidu_resolution: str = VIDU_S3_DEFAULT_RESOLUTION, vidu_seed: int = 42) -> dict[str, Any]:
     """What the page's Next run line shows."""
+    if mode == VIDU_S3:
+        variant = normalize_vidu_s3_variant(vidu_variant)
+        resolution = normalize_vidu_s3_resolution(vidu_resolution)
+        guidance = {item.variant: item for item in vidu_s3_vram_guidance(VIDU_S3_TASK_EDITING)}[variant]
+        span = max(0.0, float(end or 0) - float(start or 0))
+        duration = f"{span:.2f} s" if span > 0 else "Full clip"
+        refs = min(int(picture_count or 0), VIDU_S3_MAX_REFERENCES)
+        reused = False
+        if video and keep_rest and span > 0:
+            try:
+                metadata = _source_metadata(Path(video))
+                frames = max(1, round(span * FPS))
+                if any(has_untouched_source(metadata.duration, start, frames)):
+                    reused = True
+                    duration = f"{span:.2f} s edited → {metadata.duration:.2f} s full"
+            except H3Error:
+                pass
+        context = [
+            VIDU_S3_ATTRIBUTION,
+            f"{refs} reference image{'' if refs == 1 else 's'} ({'IV2V' if refs else 'TV2V'})",
+            "continuous single-pass edit (no window cuts)",
+            "source audio kept",
+            f"seed {int(vidu_seed)}",
+        ]
+        if reused:
+            context.append("rest of source reused")
+        return {
+            "profile": f"Vidu S3-Editing {guidance.label}",
+            "output": f"{resolution} backbone → 2× HD · {duration}",
+            "sampling": f"Single-GPU staged · {guidance.gemm_backend.upper()}",
+            "context": context,
+            "notes": [guidance.note, VIDU_S3_LICENSE_SUMMARY],
+        }
     profile = str(captured.get("model_profile") or "Current selection")
     upscale = bool(captured.get("latent_upscale")) if int(short_edge) else False
     size = "Set by the source"
@@ -523,9 +587,11 @@ class RemakeHandlers:
         target.touch()
         return self.source_payload(target, sha, name=raw_name.strip() or target.stem)
 
-    def receive_source(self, owner, path, name=None) -> dict[str, Any]:
+    def receive_source(self, owner, path, name=None, *, mode: str | None = None) -> dict[str, Any]:
         """Accept a video from another page so Remake opens it as its active source."""
         payload = self.adopt_source(owner, path, name)
+        if mode in VALID_MODES:
+            payload = {**payload, "mode": mode}
         self.incoming_source[owner] = payload
         return payload
 
@@ -662,8 +728,8 @@ class RemakeHandlers:
         ``project`` in ``options`` names an open project for autosave, which only
         ever updates it; without one, the selection's project is created if needed.
         """
-        if options.get("mode", SWAP) not in (SWAP, EDIT):
-            raise H3Error("Remake type must be Swap or Edit.")
+        if options.get("mode", SWAP) not in VALID_MODES:
+            raise H3Error("Remake type must be Swap, Edit, or Vidu S3.")
         if not video:
             raise H3Error("Add a source video first.")
         save_order = options.get("save_order")
@@ -787,6 +853,36 @@ class RemakeHandlers:
         pictures, pins = filled_slots(pictures, pins)
         if not video:
             return "", "Add a source video first."
+        if mode == VIDU_S3:
+            start = max(0.0, float(selection.start or 0.0))
+            metadata = _source_metadata(Path(video))
+            end = float(selection.end or metadata.duration)
+            span = max(0.5, min(metadata.duration, end) - start)
+            frames = max(1, round(span * FPS))
+            clip = _scratch_path(".mp4")
+            try:
+                trim_source(video, clip, start=start, frames=frames, width=metadata.width, height=metadata.height)
+            except H3Error as exc:
+                return "", f"Prompt enhancement failed: {exc}"
+            try:
+                suggestion, status = enhance_vidu_s3_editing_prompt(
+                    str(request or "").strip() or "Apply the visual edit from the attached references cleanly.",
+                    str(clip),
+                    pictures[:VIDU_S3_MAX_REFERENCES],
+                    duration=span,
+                    width=metadata.width,
+                    height=metadata.height,
+                    model=writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL,
+                    temporary_api_key=writer.get("gemini_key") or "",
+                    backend=writer.get("backend") or "global",
+                    openai_api_key=writer.get("openai_key") or "",
+                    openai_model=writer.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL,
+                    openai_base_url=writer.get("openai_url"),
+                    runtime=self.deps.runtime_config(),
+                )
+            finally:
+                clip.unlink(missing_ok=True)
+            return ("" if "failed" in status.lower() else suggestion), status
         project = self.runner.saved(owner, selection)
         index = int(index or 0)
         previous, carried = "", None
@@ -957,6 +1053,122 @@ class RemakeHandlers:
                 if extra.is_file():
                     extra.unlink(missing_ok=True)
         yield GenerationUpdate(str(output), f"{last_status} · reused untouched source")
+
+    def generate_vidu_s3_editing(
+        self,
+        source_video,
+        start,
+        end,
+        prompt,
+        reference_1=None,
+        reference_2=None,
+        variant=VIDU_S3_DEFAULT_VARIANT,
+        resolution=VIDU_S3_DEFAULT_RESOLUTION,
+        seed=42,
+        keep_rest=False,
+        progress=gr.Progress(track_tqdm=False),
+    ):
+        """Run local single-GPU Vidu S3-Editing on the selected range with 0–2 raw reference images."""
+        if not source_video:
+            raise H3Error("Add a source video.")
+        prompt_text = str(prompt or "").strip()
+        if not prompt_text:
+            raise H3Error("Write or generate a Vidu S3 editing prompt first.")
+        resolved_variant = normalize_vidu_s3_variant(variant)
+        resolved_resolution = normalize_vidu_s3_resolution(resolution)
+        resolved_seed = int(seed if seed is not None else 42)
+        refs = [str(p) for p in (reference_1, reference_2) if p][:VIDU_S3_MAX_REFERENCES]
+
+        metadata = _source_metadata(Path(source_video))
+        start_s = max(0.0, float(start or 0.0))
+        end_s = float(end) if end is not None and float(end) > start_s else float(metadata.duration)
+        end_s = min(float(metadata.duration), end_s)
+        span_s = end_s - start_s
+        if span_s < 0.4:
+            raise H3Error("Select at least 0.5 seconds of video to edit with Vidu S3.")
+        frames = max(9, round(span_s * FPS))
+        splice_needed = bool(keep_rest) and any(has_untouched_source(metadata.duration, start_s, frames))
+        trim_start = round(start_s * FPS) / FPS if splice_needed else start_s
+
+        runtime = self.deps.runtime_config()
+        out_dir = Path(runtime.output_dir) / "h3"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        final_output = out_dir / f"vidu_s3_edit_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+        raw_output = _scratch_path(".mp4") if splice_needed else final_output
+
+        clip = _scratch_path(".mp4")
+        yield None, "Preparing source clip for Vidu S3-Editing…"
+        try:
+            full_clip = start_s <= 0.05 and end_s >= float(metadata.duration) - 0.05
+            source_for_vidu = Path(source_video)
+            if not full_clip:
+                trim_source(source_video, clip, start=trim_start, frames=frames,
+                            width=metadata.width, height=metadata.height)
+                source_for_vidu = clip
+
+            gen = self.deps.generation_services() if callable(getattr(self.deps, "generation_services", None)) else None
+            hf_tok_attr = getattr(gen, "hf_token", None)
+            hf_token = hf_tok_attr() if callable(hf_tok_attr) else hf_tok_attr
+            free_gpu = getattr(gen, "free_gpu", None) or (lambda: None)
+
+            status_messages: list[str] = []
+
+            def report_progress(msg: str) -> None:
+                status_messages.append(msg)
+                if callable(progress):
+                    try:
+                        progress(0.5, desc=msg)
+                    except Exception:
+                        pass
+
+            yield None, f"Running Vidu S3-Editing ({resolved_variant.title()} · {resolved_resolution})…"
+            reply = run_vidu_s3_editing(
+                video_path=source_for_vidu,
+                output_path=raw_output,
+                prompt=prompt_text,
+                reference_images=refs,
+                variant=resolved_variant,
+                resolution=resolved_resolution,
+                seed=resolved_seed,
+                keep_audio=bool(metadata.has_audio),
+                runtime=runtime,
+                free_gpu=free_gpu,
+                hf_token=str(hf_token) if hf_token else None,
+                report=report_progress,
+            )
+
+            if splice_needed:
+                yield None, "Splicing Vidu S3 edit into untouched source video…"
+                splice_into_source(
+                    source_video, raw_output, start=trim_start, frames=frames,
+                    output=final_output, has_audio=bool(metadata.has_audio),
+                )
+                raw_output.unlink(missing_ok=True)
+        finally:
+            clip.unlink(missing_ok=True)
+
+        write_snapshot(final_output, {
+            "family": "Remake",
+            "engine": "Vidu S3-Editing",
+            "attribution": VIDU_S3_ATTRIBUTION,
+            "remake": {
+                "mode": VIDU_S3,
+                "variant": resolved_variant,
+                "resolution": resolved_resolution,
+                "seed": resolved_seed,
+                "reference_count": len(refs),
+                "reused_rest": splice_needed,
+                "window_start": trim_start,
+                "window_frames": frames,
+                "width": reply.get("width"),
+                "height": reply.get("height"),
+                "fps": reply.get("fps", FPS),
+            },
+        })
+        label = f"Vidu S3-Editing ({resolved_variant.title()}) finished · {VIDU_S3_ATTRIBUTION}"
+        if splice_needed:
+            label += " · reused untouched source"
+        yield str(final_output), label
 
 
 

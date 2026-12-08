@@ -162,6 +162,44 @@ def _haru_spec(checkpoint: str, description: str) -> SnapshotSpec:
     )
 
 
+def _vidu_s3_path(task: str, variant: str, root: Path) -> Path:
+    from h3_app import vidu_s3
+
+    return vidu_s3.backbone_dir(root, task, variant)
+
+
+def _vidu_s3_ready(task: str, variant: str, root: Path) -> bool:
+    from h3_app import vidu_s3
+
+    return vidu_s3.weights_ready(root, task, variant)
+
+
+def _vidu_s3_download(task: str, variant: str, root: Path) -> None:
+    from h3_app import vidu_s3
+
+    vidu_s3.ensure_vidu_s3_models_local(
+        root,
+        task,
+        variant,
+        token=os.environ.get("HF_TOKEN"),
+        log=lambda message: print(f"[workshop] {message}", flush=True),
+    )
+
+
+def _vidu_s3_spec(task: str, variant: str, description: str) -> SnapshotSpec:
+    from h3_app import vidu_s3
+
+    gb = vidu_s3.CHECKPOINT_SIZES_GB[(task, variant)]
+    return SnapshotSpec(
+        "Vidu S3",
+        "GensPI/Vidu-S3",
+        f"{description} (~{gb:.0f} GB + shared T5Gemma/VAE)",
+        partial(_vidu_s3_path, task, variant),
+        partial(_vidu_s3_ready, task, variant),
+        partial(_vidu_s3_download, task, variant),
+    )
+
+
 def _snapshot_specs() -> dict[str, SnapshotSpec]:
     return {
         "drama3_sglang_checkpoint": _drama3_spec("fp8", "Drama 3 official FP8 checkpoint for SGLang-Omni"),
@@ -180,6 +218,10 @@ def _snapshot_specs() -> dict[str, SnapshotSpec]:
         ),
         "haru_122b_nvfp4": _haru_spec("nvfp4", "Haru-122B-A10B-Preview NVFP4 for Podcast Mode (haru_vllm)"),
         "haru_4b": _haru_spec("4b", "Haru-4B lightweight checkpoint for Podcast Mode (haru_vllm)"),
+        "vidu_s3_editing_mini": _vidu_s3_spec("editing", "mini", "Vidu S3-Editing Mini (INT8, default single-GPU)"),
+        "vidu_s3_editing_pro": _vidu_s3_spec("editing", "pro", "Vidu S3-Editing Pro (W4A8 MoE, H200/B200/B300)"),
+        "vidu_s3_avatar_mini": _vidu_s3_spec("avatar", "mini", "Vidu S3-Avatar Mini (INT8, default single-GPU)"),
+        "vidu_s3_avatar_pro": _vidu_s3_spec("avatar", "pro", "Vidu S3-Avatar Pro (W4A8 MoE, H200/B200/B300)"),
     }
 
 
@@ -224,6 +266,7 @@ def catalog_groups() -> dict[str, tuple[str, ...]]:
         "Breeze-TTS-2": ("breeze_tts2_",),
         AUDIO_TOOLS_FAMILY: (),
         "Podcast (Haru)": (),
+        "Vidu S3": (),
         "SeedVR2": ("seedvr2_",),
     }
     groups = {family: [] for family in prefixes}
@@ -295,6 +338,10 @@ def model_presets() -> dict[str, tuple[str, ...]]:
         "Qwen VoiceDesign + Stable Audio": ("qwen_voice_design", "stable_audio3_medium"),
         "Podcast Haru-122B NVFP4": ("haru_122b_nvfp4",),
         "Podcast Haru-4B": ("haru_4b",),
+        "Vidu S3 Editing Mini (default)": ("vidu_s3_editing_mini",),
+        "Vidu S3 Avatar Mini (default)": ("vidu_s3_avatar_mini",),
+        "Vidu S3 Editing Pro (H200/B200/B300)": ("vidu_s3_editing_pro",),
+        "Vidu S3 Avatar Pro (H200/B200/B300)": ("vidu_s3_avatar_pro",),
     }
 
 
@@ -731,6 +778,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
 
     @app.post("/dubbing/api/reload-volume", include_in_schema=False)
     @app.post("/podcast/api/reload-volume", include_in_schema=False)
+    @app.post("/avatar/api/reload-volume", include_in_schema=False)
     async def reload_volume():
         if not ready.is_set() or len(queue) or any(queue.active_jobs):
             raise HTTPException(status_code=409, detail=busy)

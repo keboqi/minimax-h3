@@ -2392,6 +2392,24 @@
     else bundle.removeAttribute("href");
     bundle.setAttribute("aria-disabled", String(!ready));
     bundle.textContent = ready ? "Download Production Bundle (.zip)" : "Render all chapters to download the bundle";
+    for (const [btnId, track] of [["btn-avatar-host-a", "host_a"], ["btn-avatar-host-b", "host_b"], ["btn-avatar-mix", "mix"]]) {
+      const btn = $(btnId);
+      if (!btn) continue;
+      btn.disabled = !ready;
+      btn.onclick = async () => {
+        try {
+          await api.post("/project/send-to-avatar", { id: state.project?.id, track });
+          toast("Sent Podcast track to Avatar Studio.");
+          try {
+            const pick = [...window.parent.document.querySelectorAll(".h3-task-picker label")]
+              .find((l) => l.textContent.trim() === "Avatar");
+            pick?.querySelector("input")?.click();
+          } catch { window.open("/avatar/", "_blank"); }
+        } catch (err) {
+          toast(err.message || "Could not send Podcast track to Avatar.", true);
+        }
+      };
+    }
   }
 
   function musicModelMeta(modelId) {

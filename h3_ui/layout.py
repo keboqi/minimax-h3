@@ -71,6 +71,7 @@ class AppViews:
     models_tab: gr.Tab | None = None
     engine_bar: gr.Column | gr.Row | None = None
     podcast: gr.Column | None = None
+    avatar: gr.Column | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ FORMAT_LAYOUT_OUTPUTS = (
     ("resolution_info", 14),
 )
 # Soundstage, Podcast and Dubbing have no H3 output; their tasks keep the H3 settings on Video.
-FORMAT_FOR_TASK = {"Video": "Video", "Image": "Image", "Audio / Music": "Audio", "Remake": "Video", "Storyboard": "Video",
+FORMAT_FOR_TASK = {"Video": "Video", "Image": "Image", "Audio / Music": "Audio", "Remake": "Video", "Avatar": "Video", "Storyboard": "Video",
                    "TTS": "Video", "Podcast": "Video", "Dub": "Video"}
 TASK_LABELS = {"TTS": "Soundstage", "Audio / Music": "Audio", "Dub": "Dubbing"}
 
@@ -211,6 +212,8 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
                     nemotron_image = gr.Group(elem_classes=["h3-engine-view"])
                 with gr.Tab("Remake", id="remake"):
                     remake = gr.Column(elem_classes=["h3-engine-view"])
+                with gr.Tab("Avatar", id="avatar"):
+                    avatar = gr.Column(elem_classes=["h3-engine-view", "h3-avatar-shell"])
                 with gr.Tab("Storyboard", id="storyboard"):
                     storyboard = gr.Column(elem_classes=["h3-engine-view", "h3-storyboard-shell"])
                 with gr.Tab("Soundstage", id="drama3"):
@@ -273,6 +276,7 @@ def create_workspace_views(*, summary_root=None, task_root=None, engine_root=Non
         models_tab=models_tab,
         engine_bar=engine_bar,
         podcast=podcast,
+        avatar=avatar,
     )
 
 

@@ -861,6 +861,7 @@ button.h3-busy { pointer-events: none; opacity: .6; }
 .h3-dubbing-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 680px; border: 0; border-radius: 8px; }
 .h3-soundstage-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
 .h3-podcast-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
+.h3-avatar-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 640px; border: 0; border-radius: 8px; }
 .h3-storyboard-frame { display: block; width: 100%; height: calc(100vh - 96px); min-height: 860px; border: 0; border-radius: 8px; }
 @media (prefers-reduced-motion: reduce) {
   .h3-workspace *, .h3-workspace *::before, .h3-workspace *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }

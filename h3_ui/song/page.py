@@ -769,4 +769,31 @@ def install_song_page(app: FastAPI, pages: SongPageState, *, gpu: bool = True) -
         )
         return {"message": message, "runs": run_payloads(owner, engine)}
 
+    @app.post(f"{API}/send-to-avatar", include_in_schema=False)
+    @guarded
+    def send_song_to_avatar(request: Request, body: dict[str, Any] = Body(default={})):
+        from h3_app import vidu_s3
+
+        owner = owner_of(request)
+        with pages.lock:
+            state = pages.load(owner)
+            engine = state["engine"]
+            takes = list(state.get("takes") or [])
+        take_id = body.get("take_id")
+        chosen = next((t for t in takes if take_id and t.get("id") == take_id), None) or (takes[0] if takes else None)
+        audio_path = body.get("audio_path") or (chosen.get("path") if isinstance(chosen, dict) else None)
+        if not audio_path or not Path(audio_path).is_file():
+            raise H3Error("Generate a song take first before sending it to Avatar.")
+        isolate = body.get("isolate_vocals", True)
+        label = str(body.get("label") or f"Song ({engine.title()})")
+        vidu_s3.receive_handoff(
+            owner,
+            audio=str(audio_path),
+            label=label,
+            source_kind="song",
+            isolate_vocals=bool(isolate),
+            direction_brief=str(body.get("direction_brief") or "Expressive musical singing performance matched to the vocal phrasing."),
+        )
+        return {"ok": True, "url": "/avatar/"}
+
     return pages

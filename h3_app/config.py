@@ -24,6 +24,8 @@ PROMPT_SYSTEM_FILES: dict[str, str] = {
     "FLUX 3 Image Klein edit": "prompt_flux3_i2i.txt",
     "MOSS-Image": "prompt_moss_image.txt",
     "Viggle Remake": "prompt_remake.txt",
+    "Vidu S3 Editing": "prompt_vidu_s3_editing.txt",
+    "Vidu S3 Avatar": "prompt_vidu_s3_avatar.txt",
     "Drama 3": "prompt_drama3.txt",
     "Drama 3 direction": "prompt_drama3_direction.txt",
     "Drama 3 visuals": "prompt_drama3_visuals.txt",

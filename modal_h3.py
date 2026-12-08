@@ -80,6 +80,7 @@ COHERE_TRANSCRIBE_VENV = ROOT / "cohere-transcribe-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
 KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
+VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
@@ -189,6 +190,9 @@ from h3_requirements import (  # noqa: E402
     UNLIMITED_SVG_READY_MARKER,
     unlimited_svg_fingerprint,
     unlimited_svg_install_commands,
+    VIDU_S3_READY_MARKER,
+    vidu_s3_fingerprint,
+    vidu_s3_install_commands,
     NEMOTRON_READY_MARKER,
     nemotron_fingerprint,
     nemotron_install_commands,
@@ -879,6 +883,14 @@ image = image.run_commands(
     f"{(UNLIMITED_SVG_VENV / UNLIMITED_SVG_READY_MARKER).as_posix()}",
 )
 
+# Shengshu Vidu S3 (Avatar + Editing) requires Python 3.14 + cp314 attention wheels,
+# so it runs in its own isolated single-GPU environment beside ComfyUI. Weights download on first use.
+image = image.run_commands(
+    *(shlex.join(command) for command in vidu_s3_install_commands(VIDU_S3_VENV)),
+    f"echo {vidu_s3_fingerprint()} > "
+    f"{(VIDU_S3_VENV / VIDU_S3_READY_MARKER).as_posix()}",
+)
+
 if IS_LOCAL:
     for local_path, remote_path in _BUILD_LOCAL_MOUNTS:
         image = image.add_local_file(
@@ -1119,6 +1131,7 @@ def service_env() -> dict[str, str]:
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
             "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),
+            "H3_VIDU_S3_VENV": VIDU_S3_VENV.as_posix(),
             "H3_NEMOTRON_VENV": NEMOTRON_VENV.as_posix(),
             "H3_NEMOTRON_DATA": NEMOTRON_DATA.as_posix(),
             "H3_VLLM_OMNI_VENV": VLLM_OMNI_VENV.as_posix(),

@@ -1659,6 +1659,59 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
                         )
             raise HTTPException(status_code=404, detail="Audio stem not found")
 
+    @app.post(f"{API}/project/send-to-avatar", include_in_schema=False)
+    @guarded
+    def send_podcast_to_avatar(request: Request, body: dict = Body(...)):
+        from h3_app import vidu_s3
+
+        owner = owner_of(request)
+        proj_id = str(body.get("id") or "").strip()
+        if not proj_id:
+            raise H3Error("Open a Podcast project first.")
+        st = store()
+        proj = st.load(proj_id)
+        pdir = st.project_dir(proj_id)
+        track = str(body.get("track") or "host_a").strip().lower()
+        scene_id = str(body.get("scene_id") or "").strip() or None
+        audio_path: Path | None = None
+        label_suffix = "Mix"
+        if scene_id:
+            sc = next((s for s in proj.get("scenes") or [] if s.get("scene_id") == scene_id), None)
+            if sc is None:
+                raise H3Error("Selected Podcast scene was not found.")
+            stem_key = "host_b_wav" if track == "host_b" else "host_a_wav"
+            rel = (sc.get("stems") or {}).get(stem_key)
+            if rel:
+                audio_path = podcast_schema.resolve_project_file(pdir, rel)
+            label_suffix = f"{sc.get('title') or scene_id} · {'Host B' if track == 'host_b' else 'Host A'}"
+        else:
+            candidates = {
+                "host_a": (pdir / "export" / "track_1_host_a.wav", "Host A"),
+                "host_b": (pdir / "export" / "track_2_host_b.wav", "Host B"),
+                "mix": (pdir / "export" / "podcast_master_stereo.wav", "Master Mix"),
+            }
+            cand, label_suffix = candidates.get(track, candidates["mix"])
+            if cand.is_file():
+                audio_path = cand
+        if audio_path is None or not audio_path.is_file():
+            raise H3Error("Render or mix the Podcast audio track first before sending to Avatar.")
+        title = str(proj.get("title") or proj_id)
+        host_name = ""
+        if track in {"host_a", "host_b"}:
+            host_name = str((proj.get("speakers") or {}).get(track, {}).get("name") or "").strip()
+        brief = (
+            f"Podcast host {host_name or label_suffix} speaking naturally in a studio setup; "
+            "during silent pauses when the co-host speaks, listen attentively with relaxed closed lips and subtle nods."
+        )
+        vidu_s3.receive_handoff(
+            owner,
+            audio=str(audio_path),
+            label=f"{title} — {host_name or label_suffix}",
+            source_kind="podcast",
+            direction_brief=brief,
+        )
+        return {"ok": True, "url": "/avatar/"}
+
     @app.get(f"{API}/project/subtitles/{{fmt}}", include_in_schema=False)
     @guarded
     def subtitles_route(fmt: str, id: str, request: Request):

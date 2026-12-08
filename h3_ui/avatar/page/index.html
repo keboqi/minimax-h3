@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Avatar — Vidu S3</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="row tight">
+      <div class="brand">
+        <span class="brand-badge">S3</span>
+        <div>
+          <h1>Avatar Studio</h1>
+          <p class="small muted">Audio-driven talking &amp; acting character video · <strong id="attribution-badge">Powered by Vidu S3</strong></p>
+        </div>
+      </div>
+      <div class="row tight project-bar">
+        <select id="project-select" class="field tight" aria-label="Avatar project"></select>
+        <button type="button" class="btn" id="new-project">New</button>
+        <button type="button" class="btn quiet" id="rename-project">Rename</button>
+        <button type="button" class="btn quiet danger-text" id="delete-project">Delete</button>
+        <button type="button" class="btn" id="save-project">Save</button>
+      </div>
+    </div>
+
+    <div class="row tight controls-bar">
+      <label class="inline" title="Mini (INT8) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
+        <span class="small muted">Model</span>
+        <select id="variant" class="field tight" aria-label="Vidu S3 model variant"></select>
+      </label>
+      <label class="inline" title="Backbone resolution preset; the refiner upscales 2× to HD.">
+        <span class="small muted">Resolution</span>
+        <select id="resolution" class="field tight" aria-label="Resolution preset"></select>
+      </label>
+      <label class="inline" title="Clip length in 0.5-second increments (at least 1.0 s).">
+        <span class="small muted">Duration (s)</span>
+        <input id="duration" class="field tight mono num" type="number" min="1" max="120" step="0.5" value="10" aria-label="Duration in seconds">
+      </label>
+      <label class="inline">
+        <span class="small muted">Seed</span>
+        <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
+      </label>
+      <span class="grow"></span>
+      <span id="workshop-pill" class="pill warn" hidden>WORKSHOP · CPU PREP</span>
+      <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
+      <button type="button" class="btn primary h3-primary-action" id="generate-btn">Generate Avatar</button>
+    </div>
+    <p id="variant-note" class="small muted note-line"></p>
+    <p id="run-status" class="status-bar" role="status" hidden></p>
+  </header>
+
+  <main class="grid">
+    <section class="col left">
+      <div class="card">
+        <div class="row between">
+          <h2>1 · Character Portrait</h2>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="upload-portrait">Upload portrait</button>
+            <button type="button" class="btn compact quiet" id="library-portrait" hidden>From Media</button>
+          </div>
+        </div>
+        <div class="portrait-box" id="portrait-box">
+          <img id="portrait-preview" alt="Character portrait" hidden>
+          <p id="portrait-empty" class="small muted">Upload or pick a portrait frame. This defines the opening identity (never labeled &lt;Image1&gt;).</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <h2>2 · Driving Audio</h2>
+          <div class="row tight">
+            <button type="button" class="btn compact" id="upload-audio">Upload audio</button>
+            <button type="button" class="btn compact quiet" id="library-audio" hidden>From Media</button>
+          </div>
+        </div>
+        <p id="audio-meta" class="small muted">No driving audio selected yet. Accepts WAV, MP3, FLAC, or handoffs from Soundstage, Podcast, and Song.</p>
+        <audio id="audio-player" controls hidden></audio>
+        <label class="inline check" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
+          <input type="checkbox" id="isolate-vocals">
+          <span class="small">Isolate vocals for lip-sync (keep full mix in output)</span>
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <h2>Output &amp; Takes</h2>
+          <div class="row tight" id="take-actions" hidden>
+            <button type="button" class="btn compact" id="send-remake">Edit in Remake (Vidu S3)</button>
+            <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
+          </div>
+        </div>
+        <div class="video-box">
+          <video id="result-video" controls playsinline hidden></video>
+          <p id="result-empty" class="small muted">Generated Avatar videos appear here and save automatically to Media.</p>
+        </div>
+        <div id="storyboard-handoff" class="handoff-panel" hidden>
+          <div class="row tight">
+            <select id="sb-board" class="field tight" aria-label="Target Storyboard"></select>
+            <select id="sb-scene" class="field tight" aria-label="Target Scene"></select>
+            <button type="button" class="btn primary compact" id="sb-send-confirm">Import take</button>
+            <button type="button" class="btn quiet compact" id="sb-send-cancel">Cancel</button>
+          </div>
+        </div>
+        <div id="takes-list" class="takes-list"></div>
+      </div>
+    </section>
+
+    <section class="col right">
+      <div class="card">
+        <div class="row between">
+          <div>
+            <h2>3 · Reference Timeline (&lt;Image1&gt;–&lt;Image3&gt;)</h2>
+            <p class="small muted">Optional: introduce or swap props, garments, or backgrounds at specific seconds (max 3 active images per timestamp; empty clears active references).</p>
+          </div>
+          <button type="button" class="btn compact" id="add-ref-event">+ Add timestamp</button>
+        </div>
+        <div id="ref-timeline" class="stack"></div>
+      </div>
+
+      <div class="card">
+        <div class="row between">
+          <div>
+            <h2>4 · Performance Prompt Timeline</h2>
+            <p class="small muted">Vidu S3-Avatar uses 3–5 s seven-section English segments. Lip sync is driven purely by audio — describe expressions, gestures, camera, and props.</p>
+          </div>
+          <div class="row tight">
+            <button type="button" class="btn compact quiet" id="plan-segments">Auto-split 3–5 s</button>
+            <button type="button" class="btn compact" id="add-segment">+ Add segment</button>
+          </div>
+        </div>
+        <label class="stack">
+          <span class="small muted">Direction brief (used by AI timeline writer)</span>
+          <textarea id="direction-brief" class="field" rows="2" placeholder="Warm studio host explaining the launch, picks up the red fan at 5s, smiles warmly at camera."></textarea>
+        </label>
+        <div class="row tight">
+          <button type="button" class="btn primary compact" id="rewrite-timeline">Write 7-section timeline with AI</button>
+          <span id="writer-status" class="small muted"></span>
+        </div>
+        <div id="avatar-llm-banner"></div>
+        <div id="prompt-timeline" class="stack"></div>
+      </div>
+
+      <p id="license-note" class="small muted footer-note"></p>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+<dialog id="library-dialog" class="library" aria-label="Choose from Media"></dialog>
+<input id="portrait-input" type="file" accept="image/*" hidden>
+<input id="audio-input" type="file" accept="audio/*" hidden>
+<input id="ref-input" type="file" accept="image/*" hidden>
+<script src="common.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

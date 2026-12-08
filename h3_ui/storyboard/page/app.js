@@ -975,7 +975,13 @@
       choices.push(button("Remake", () => sendTakeToRemake(item, shown), "btn sm",
         {id: "remake-take", disabled: busy,
           title: "Create a new Remake project with this take as the original and open it"}));
+      choices.push(button("Edit in Vidu S3", () => sendTakeToRemake(item, shown, "Vidu S3"), "btn sm",
+        {id: "vidu-s3-edit-take", disabled: busy,
+          title: "Open this take in Remake with Vidu S3-Editing (0–2 raw reference images, no keyframe repainting)"}));
     }
+    choices.push(button("Avatar scene", () => sendSceneToAvatar(item), "btn sm quiet",
+      {id: "avatar-scene-btn", disabled: busy,
+        title: "Animate this scene's cast portrait + audio in Vidu S3 Avatar and import the take back"}));
     if (shown && !shown.missing) {
       choices.push(button("Inspect review →", openReviewTab, "btn sm quiet",
         {id: "inspect-take-review", title: "Open the Review & Score tab in the right inspector"}));
@@ -1274,10 +1280,16 @@
     toast("Preparing take from Media…");
     await addManualTake(sceneId, boardId, () => request("PUT", `${API}/boards/${boardId}/scenes/${sceneId}/takes`, body));
   };
-  const sendTakeToRemake = async (item, take) => {
-    const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${item.id}/takes/${take.id}/send-to-remake`));
+  const sendTakeToRemake = async (item, take, mode = null) => {
+    const body = mode ? {mode} : {};
+    const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${item.id}/takes/${take.id}/send-to-remake`, body));
     if (!data) return;
     openStudio("Remake", "", () => window.open(data.url || "/remake/", "_blank"));
+  };
+  const sendSceneToAvatar = async (item) => {
+    const data = await act(() => request("POST", `${API}/boards/${state.board.id}/scenes/${item.id}/send-to-avatar`, {}));
+    if (!data) return;
+    openStudio("Avatar", "", () => window.open(data.url || "/avatar/", "_blank"));
   };
   const sendTakeToH3 = async (item, take) => {
     if (state.openingH3Edit) return;

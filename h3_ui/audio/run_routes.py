@@ -418,3 +418,28 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
         return {"message": interrupt_active_run(
             request, run, family, pages.services.interrupt, session=session_of(request),
         )}
+
+    @app.post(f"{api}/send-to-avatar")
+    @guarded
+    def send_audio_to_avatar(request: Request, body: dict = Body(...)):
+        from h3_app import vidu_s3
+
+        owner = owner_of(request)
+        raw_path = str(body.get("audio_path") or "").strip()
+        if not raw_path or not Path(raw_path).is_file():
+            raise H3Error("Choose a generated audio clip on stage first.")
+        is_song = bool(body.get("is_song", False))
+        label = str(body.get("label") or Path(raw_path).stem).strip()
+        vidu_s3.receive_handoff(
+            owner,
+            audio=raw_path,
+            label=label,
+            source_kind="song" if is_song else "audio",
+            isolate_vocals=bool(body.get("isolate_vocals", is_song)),
+            direction_brief=(
+                "Expressive singing performance matched to the vocal phrasing."
+                if is_song
+                else "Natural spoken performance matched to the audio pacing."
+            ),
+        )
+        return {"ok": True, "url": "/avatar/"}

@@ -129,13 +129,14 @@ class ModelManagerTests(unittest.TestCase):
         self.assertEqual((row[1], row[2], row[3]), ("drama3_serving", drama.name + "/", "Installed"))
 
     def test_snapshot_download_calls_runtime_downloaders(self):
-        from h3_app import audio_tools_worker
+        from h3_app import audio_tools_worker, vidu_s3
         from h3_app.drama3.serving import server
         from h3_app.podcast import haru_serving
 
         with patch.object(audio_tools_worker, "download") as audio, \
                 patch.object(server, "ensure_model") as drama, \
                 patch.object(haru_serving, "ensure_haru_checkpoint_local") as haru, \
+                patch.object(vidu_s3, "ensure_vidu_s3_models_local") as vidu, \
                 patch.object(manager_module, "sync_models") as files, \
                 patch.dict("os.environ", {"HF_TOKEN": "token"}):
             result = self.manager.download(list(SNAPSHOT_SPECS))
@@ -152,6 +153,13 @@ class ModelManagerTests(unittest.TestCase):
             ("nvfp4", self.manager.root), ("4b", self.manager.root),
         ])
         self.assertEqual(haru.call_args.kwargs["token"], "token")
+        self.assertEqual([call.args for call in vidu.call_args_list], [
+            (self.manager.root, "editing", "mini"),
+            (self.manager.root, "editing", "pro"),
+            (self.manager.root, "avatar", "mini"),
+            (self.manager.root, "avatar", "pro"),
+        ])
+        self.assertEqual(vidu.call_args.kwargs["token"], "token")
         self.assertEqual(self.volume.commit.call_count, len(SNAPSHOT_SPECS) + 2)
 
     def test_remove_snapshot_deletes_only_its_directory(self):
