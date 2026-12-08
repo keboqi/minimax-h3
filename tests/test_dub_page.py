@@ -885,10 +885,9 @@ class StudioPageTests(PageTests):
                     break
                 time.sleep(0.05)
 
-        self.assertEqual(len(seen_owners), 2)
+        self.assertEqual(len(seen_owners), 1)
         expected = {name: sample_h3[name] for name in H3_REFINEMENT_FIELDS if name in sample_h3}
-        self.assertIsNone(forwarded[0][0])
-        self.assertEqual(forwarded[0][1], expected)
+        self.assertEqual(forwarded[0], (None, None))
         self.assertEqual(forwarded[1], ("h3", expected))
         self.assertEqual(forwarded[2], ("musetalk", None))
 

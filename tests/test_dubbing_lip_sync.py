@@ -895,6 +895,7 @@ class LipSyncTests(unittest.TestCase):
             with patch("h3_app.dubbing.lip_sync.get_or_scan_source") as rescan:
                 updates = list(render_dub_lip_sync(
                     dub=dub, services=services, crop_size=320, reviewed_plan=load_lip_sync_plan(dub),
+                    engine="h3",
                     refinement={"video_encoder": "LightVAE Lite", "lightvae_decoder": "none",
                                 "use_sol_vae": False, "use_int8_vae": False, "use_lynnreal_vae": False},
                 ))
@@ -1078,7 +1079,7 @@ class LipSyncTests(unittest.TestCase):
                     patch("h3_app.dubbing.lip_sync.assemble_lip_sync_video", side_effect=fake_assemble):
                 # Filter out the 5% auto face, rendering only the 30% face.
                 result = list(render_dub_lip_sync(
-                    dub=self.dub, services=services, reviewed_plan=plan, use_cache=False,
+                    dub=self.dub, services=services, reviewed_plan=plan, use_cache=False, engine="h3",
                     min_face_size=0.10, max_face_size=0.80,
                 ))
                 self.assertEqual(len(submitted_shots), 1)
@@ -1092,7 +1093,7 @@ class LipSyncTests(unittest.TestCase):
                 # Reject when every window is filtered out.
                 with self.assertRaisesRegex(H3Error, "face size range"):
                     list(render_dub_lip_sync(
-                        dub=self.dub, services=services, reviewed_plan=plan, use_cache=False,
+                        dub=self.dub, services=services, reviewed_plan=plan, use_cache=False, engine="h3",
                         min_face_size=0.50, max_face_size=0.90,
                     ))
 
@@ -1101,7 +1102,7 @@ class LipSyncTests(unittest.TestCase):
                 revise_lip_sync_plan(self.dub, plan, {(0, "A"): 0}, reset=set())
                 reviewed = load_lip_sync_plan(self.dub)
                 list(render_dub_lip_sync(
-                    dub=self.dub, services=services, reviewed_plan=reviewed, use_cache=False,
+                    dub=self.dub, services=services, reviewed_plan=reviewed, use_cache=False, engine="h3",
                     min_face_size=0.10, max_face_size=0.20,
                 ))
                 self.assertEqual(len(submitted_shots), 1)
@@ -1111,7 +1112,8 @@ class LipSyncTests(unittest.TestCase):
                 self.assertEqual(report2["filtered_windows"], 1)
 
     def test_validate_engine_and_cache_key_isolation(self):
-        self.assertEqual(validate_lip_sync_engine(None), "h3")
+        self.assertEqual(validate_lip_sync_engine(None), "tbdub")
+        self.assertEqual(validate_lip_sync_engine("h3"), "h3")
         self.assertEqual(validate_lip_sync_engine(" MuseTalk "), "musetalk")
         self.assertEqual(validate_lip_sync_engine("LATENTSYNC"), "latentsync")
         self.assertEqual(validate_lip_sync_engine(" TBDub "), "tbdub")
@@ -1593,7 +1595,7 @@ class LipSyncTests(unittest.TestCase):
             with patch("h3_app.dubbing.lip_sync._extract_window_slice", side_effect=fake_slice), \
                     patch("h3_app.dubbing.lip_sync.assemble_lip_sync_video", side_effect=fake_assemble):
                 updates = list(render_dub_lip_sync(
-                    dub=self.dub, services=services, reviewed_plan=plan, use_cache=False,
+                    dub=self.dub, services=services, reviewed_plan=plan, use_cache=False, engine="h3",
                 ))
             self.assertEqual(updates[-1], self.dub.with_name("finished.lipsync.mp4"))
             report = json.loads((folder / REPORT_FILE).read_text(encoding="utf-8"))
@@ -1608,7 +1610,7 @@ class LipSyncTests(unittest.TestCase):
             with patch("h3_app.dubbing.lip_sync._extract_window_slice", side_effect=fake_slice):
                 with self.assertRaisesRegex(H3Error, r"Shot 1 .*A.*\+1 more.*boom on grid"):
                     list(render_dub_lip_sync(
-                        dub=self.dub, services=services, reviewed_plan=plan, use_cache=False,
+                        dub=self.dub, services=services, reviewed_plan=plan, use_cache=False, engine="h3",
                     ))
 
     def test_shot_takes_selective_render_preview_select_delete_and_incremental_assemble(self):

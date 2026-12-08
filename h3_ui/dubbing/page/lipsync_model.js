@@ -3,10 +3,10 @@ import {esc, plural} from "./ui.js";
 
 export const SIZE_PRESETS = [[0, 100, "All"], [8, 100, "8%+"], [15, 100, "15%+"], [25, 100, "25%+"]];
 export const ENGINE_OPTIONS = [
+  ["tbdub", "TBDub · V1.1", "Multilingual 512×512 Wan-DiT dubbing · 2-step Student or 30-step Teacher"],
   ["h3", "MiniMax H3", "Balanced diffusion · MediaPipe landmark mouth mask"],
   ["musetalk", "MuseTalk 1.5 · Fast", "Fast single-step 256×256 inpainting · bbox fallback"],
   ["latentsync", "LatentSync 1.6 · Quality", "High-detail 512×512 Whisper-conditioned diffusion"],
-  ["tbdub", "TBDub · V1.1", "Multilingual 512×512 Wan-DiT dubbing · 2-step Student or 30-step Teacher"],
 ];
 
 export const LS_SETTINGS_KEY = "h3-dubbing-lipsync-settings";
@@ -72,7 +72,7 @@ export const lsState = {
   autoplayPreview: false,
   queueScrollTop: 0,
   videoTime: null,
-  engine: savedLs.engine || "h3",
+  engine: savedLs.engine || "tbdub",
   strength: Number.isFinite(savedLs.strength) ? savedLs.strength : 0.58,
   feather: Number.isFinite(savedLs.feather) ? savedLs.feather : 6,
   bboxShift: Number.isFinite(savedLs.bboxShift) ? savedLs.bboxShift : 0,

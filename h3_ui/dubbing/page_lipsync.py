@@ -12,6 +12,7 @@ from fastapi import Body, FastAPI, Request
 
 from h3_app.dubbing import lip_sync_review, session as sessions
 from h3_app.dubbing.lip_sync import (
+    DEFAULT_LIP_SYNC_ENGINE,
     LipSyncWindow,
     TAKE_ORIGINAL,
     clear_lip_sync_history_takes,
@@ -200,7 +201,7 @@ def install_lipsync_routes(app: FastAPI, ctx) -> None:
             tbdub_mode=body.get("tbdub_mode"),
         )
         h3_refinement = None
-        if h3_values is not None and (engine or "h3") == "h3":
+        if h3_values is not None and (engine or DEFAULT_LIP_SYNC_ENGINE) == "h3":
             from h3_app.refinement import H3_REFINEMENT_FIELDS
 
             raw_h3 = h3_values(owner_of(request)) or {}

@@ -303,7 +303,7 @@ class LipSyncMatchTests(unittest.TestCase):
             )
 
             # Run 1: renders both A (left face) and B (right face).
-            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner))
+            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner, engine="h3"))
             self.assertEqual(submit_mock.call_count, 2)
             model_services.ensure_base_video_vae.assert_called_once_with(model_cfg)
             # Left box center = (0.2*320, 0.4*240) = (64, 96); Right box center = (0.8*320, 0.4*240) = (256, 96).
@@ -314,7 +314,7 @@ class LipSyncMatchTests(unittest.TestCase):
             # Run 2: identical inputs -> 100% cache hit, zero ComfyUI submissions!
             submit_mock.reset_mock()
             model_services.ensure_base_video_vae.reset_mock()
-            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner))
+            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner, engine="h3"))
             self.assertEqual(submit_mock.call_count, 0)
             model_services.ensure_base_video_vae.assert_not_called()
             report2 = json.loads((folder / REPORT_FILE).read_text(encoding="utf-8"))
@@ -324,7 +324,7 @@ class LipSyncMatchTests(unittest.TestCase):
             submit_mock.reset_mock()
             submitted_targets.clear()
             list(render_dub_lip_sync(
-                dub=dub, services=services, crop_size=320, scanner=fake_scanner,
+                dub=dub, services=services, crop_size=320, scanner=fake_scanner, engine="h3",
                 manual_overrides={(0, "B"): 0},
             ))
             self.assertEqual(submit_mock.call_count, 1)
@@ -334,7 +334,7 @@ class LipSyncMatchTests(unittest.TestCase):
 
             # Run 4: re-running without passing overrides again still remembers the saved override (100% cache hit).
             submit_mock.reset_mock()
-            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner))
+            list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, scanner=fake_scanner, engine="h3"))
             self.assertEqual(submit_mock.call_count, 0)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
@@ -405,7 +405,7 @@ class LipSyncMatchTests(unittest.TestCase):
                     poll_comfy_progress=lambda *_: [],
                 ),
             )
-            updates = list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, use_cache=False))
+            updates = list(render_dub_lip_sync(dub=dub, services=services, crop_size=320, use_cache=False, engine="h3"))
             self.assertTrue(updates[-1].is_file())
             report = json.loads((folder / REPORT_FILE).read_text(encoding="utf-8"))
             self.assertEqual((report["total_windows"], report["skipped_windows"], report["rendered_windows"]), (2, 1, 1))
