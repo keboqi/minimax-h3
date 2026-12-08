@@ -412,6 +412,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "BREEZE_OMNI_DATA": PurePosixPath("/data/breeze-serving"),
+            "HARU_SERVING_DATA": PurePosixPath("/data/haru-serving"),
             "BASALT_DIR": PurePosixPath("/opt/h3/basalt"),
             "BASALT_DATA": PurePosixPath("/data/basalt-serving"),
             "GPT_IMAGE_SECRET_ENVS": (),
@@ -431,6 +432,7 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_VLLM_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
+            self.assertEqual(env["H3_PODCAST_HARU_DATA"], "/data/haru-serving")
             self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")
             self.assertEqual(env["H3_VIDU_S3_VENV"], "/opt/h3/vidu-s3-venv")
 

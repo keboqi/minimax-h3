@@ -5403,6 +5403,108 @@ class PodcastRoadmapTests(unittest.TestCase):
         self.assertEqual(stream_calls[1]["target_duration_s"], haru_serving.WRAP_UP_RESCUE_TARGET_S)
         self.assertIn("Clean chapter takeaway wrap-up.", res["render_transcript"]["host_b"])
 
+    def test_haru_vllm_persists_compile_and_jit_caches_per_gpu_profile(self) -> None:
+        fake_venv = self.root / "vllm-omni-venv"
+        fake_vllm = fake_venv / "bin" / "vllm"
+        fake_vllm.parent.mkdir(parents=True, exist_ok=True)
+        fake_vllm.write_text("", encoding="utf-8")
+        deploy_yaml = self.root / "haru_122b_nvfp4.yaml"
+        deploy_yaml.write_text("pipeline: haru\n", encoding="utf-8")
+        model_dir = self.root / "haru_122b_nvfp4"
+        model_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1) Default data dir lives beside ComfyUI; H3_PODCAST_HARU_DATA overrides it.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("H3_PODCAST_HARU_DATA", None)
+            self.assertEqual(
+                haru_serving.haru_data_dir(self.runtime),
+                self.runtime.comfy_dir.parent / "haru-serving",
+            )
+        custom_data = self.root / "vol" / "haru-serving"
+        with mock.patch.dict(os.environ, {"H3_PODCAST_HARU_DATA": str(custom_data)}, clear=False):
+            self.assertEqual(haru_serving.haru_data_dir(self.runtime), custom_data)
+
+        # 2) ManagedHaruServer.ensure_ready() pins every compile/JIT cache under the persistent
+        # data dir, isolates by GPU profile, creates the subdirs, and commits Modal caches on ready.
+        launched_envs: list[dict[str, str]] = []
+
+        def fake_popen(_cmd, **kwargs):
+            launched_envs.append(dict(kwargs["env"]))
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            return proc
+
+        class _PosixOsProxy:
+            name = "posix"
+
+            def __getattr__(self, item: str):
+                return getattr(os, item)
+
+        for profile, expected_sub in (("default", ()), ("b200", ("b200",))):
+            launched_envs.clear()
+            srv = haru_serving.ManagedHaruServer(
+                self.runtime,
+                haru_serving.HaruServerConfig(backend="haru_vllm", model_path=str(model_dir)),
+            )
+            healthy_calls = {"n": 0}
+
+            def fake_healthy(*_args, **_kwargs) -> bool:
+                healthy_calls["n"] += 1
+                # False during initial pre-checks (outside/inside lock), True once spawned.
+                return healthy_calls["n"] >= 3
+
+            try:
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "H3_GPU_PROFILE": profile,
+                            "H3_PODCAST_HARU_DATA": str(custom_data),
+                            "XDG_CACHE_HOME": "/tmp/cache",
+                        },
+                        clear=False,
+                    ),
+                    mock.patch("h3_app.podcast.haru_serving.os", _PosixOsProxy()),
+                    mock.patch("h3_app.podcast.haru_serving._prepare_haru_vllm_venv", return_value=fake_venv),
+                    mock.patch("h3_app.podcast.haru_serving._resolve_deploy_config_path", return_value=deploy_yaml),
+                    mock.patch("h3_app.podcast.haru_serving._ensure_haru_checkpoint", return_value=str(model_dir)),
+                    mock.patch("h3_app.podcast.haru_serving._can_sleep_in_host_ram", return_value=False),
+                    mock.patch("h3_app.podcast.haru_serving.subprocess.Popen", side_effect=fake_popen),
+                    mock.patch.object(srv, "healthy", side_effect=fake_healthy),
+                    mock.patch("h3_app.podcast.haru_serving.gpu_runtime.persist_caches") as persist,
+                ):
+                    srv.ensure_ready(lambda: None, evict_others=False)
+            finally:
+                if srv._log is not None:
+                    srv._log.close()
+                    srv._log = None
+
+            persist.assert_called_once()
+            self.assertEqual(len(launched_envs), 1)
+            env = launched_envs[0]
+            expected_base = custom_data / "cache"
+            for part in expected_sub:
+                expected_base = expected_base / part
+            for key, folder in (
+                ("TRITON_CACHE_DIR", "triton"),
+                ("TORCHINDUCTOR_CACHE_DIR", "torchinductor"),
+                ("CUDA_CACHE_PATH", "cuda"),
+                ("FLASHINFER_WORKSPACE_BASE", "flashinfer"),
+                ("VLLM_CACHE_ROOT", "vllm"),
+                ("XDG_CACHE_HOME", "xdg"),
+            ):
+                expected_path = expected_base / folder
+                self.assertEqual(env[key], str(expected_path), (profile, key))
+                self.assertTrue(expected_path.is_dir(), (profile, key))
+            self.assertEqual(env["CUDA_CACHE_MAXSIZE"], "2147483648")
+            self.assertEqual(env["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
+
+        # 3) run_h3.sh also exports VLLM_CACHE_ROOT, FLASHINFER_WORKSPACE_BASE, and FX graph cache.
+        launcher = (Path(__file__).resolve().parent.parent / "run_h3.sh").read_text(encoding="utf-8")
+        self.assertIn('export FLASHINFER_WORKSPACE_BASE="${FLASHINFER_WORKSPACE_BASE:-$H3_CACHE_BASE/flashinfer}"', launcher)
+        self.assertIn('export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-$H3_CACHE_BASE/vllm}"', launcher)
+        self.assertIn('export TORCHINDUCTOR_FX_GRAPH_CACHE="${TORCHINDUCTOR_FX_GRAPH_CACHE:-1}"', launcher)
+
 
 if __name__ == "__main__":
     unittest.main()

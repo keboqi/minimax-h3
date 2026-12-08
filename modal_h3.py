@@ -84,10 +84,11 @@ VIDU_S3_VENV = ROOT / "vidu-s3-venv"
 # Nemotron transcription: its vLLM environment in the image, compile caches and logs on the volume.
 NEMOTRON_VENV = ROOT / "nemotron-venv"
 NEMOTRON_DATA = DATA / "nemotron-serving"
-# Shared vLLM-Omni 0.34 serving (Breeze-TTS-2 + Haru): isolated env in the image, logs/media on the volume.
+# Shared vLLM-Omni 0.34 serving (Breeze-TTS-2 + Haru): isolated env in the image, compile caches/logs/media on the volume.
 VLLM_OMNI_VENV = ROOT / "vllm-omni-venv"
 BREEZE_OMNI_VENV = VLLM_OMNI_VENV
 BREEZE_OMNI_DATA = DATA / "breeze-serving"
+HARU_SERVING_DATA = DATA / "haru-serving"
 # Basalt local LLM engine (Qwen4-35B-A3B NVFP4 with sleep/wake): prebuilt binary + tiny venv in the image, model packs on the volume.
 BASALT_DIR = ROOT / "basalt"
 BASALT_DATA = DATA / "basalt-serving"
@@ -1140,6 +1141,7 @@ def service_env() -> dict[str, str]:
             "H3_BREEZE_OMNI_MODELS": (MODELS / "breeze_serving").as_posix(),
             "H3_DRAMA3_SGLANG_MODELS": (MODELS / "drama3_serving").as_posix(),
             "H3_PODCAST_HARU_VENV": VLLM_OMNI_VENV.as_posix(),
+            "H3_PODCAST_HARU_DATA": HARU_SERVING_DATA.as_posix(),
             "H3_PODCAST_HARU_MODELS": (MODELS / "haru_serving").as_posix(),
             "H3_BASALT_DIR": BASALT_DIR.as_posix(),
             "H3_BASALT_DATA": BASALT_DATA.as_posix(),

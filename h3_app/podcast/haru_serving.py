@@ -93,6 +93,8 @@ HARU_DEFAULT_PORT = 8098
 HARU_DEFAULT_MODEL = "higurashi-ai/Haru-122B-A10B-Preview-NVFP4"
 HARU_STAGE_INIT_TIMEOUT_S = int(os.getenv("H3_PODCAST_HARU_STARTUP_TIMEOUT", "1800") or "1800")
 HARU_COMPLETE_MARKER = ".h3-complete"
+HARU_CUDA_CACHE_MAXSIZE_BYTES = "2147483648"
+HARU_CACHE_SUBDIRS = ("triton", "torchinductor", "cuda", "flashinfer", "vllm", "xdg")
 
 # Live dead-air stall guards inside the 7.5 Hz duplex tick loop (1 frame = 133.3 ms).
 DEAD_AIR_STARTUP_ABORT_FRAMES = 45  # ~6.0 s of zero speech from either host from tick 0
@@ -226,6 +228,41 @@ def select_deploy_config_name(model_path: str) -> str:
     if "122b" in low:
         return "haru_122b"
     return "haru"
+
+
+def haru_data_dir(runtime: RuntimeConfig | None = None) -> Path:
+    """Return the persistent directory holding Haru vLLM-Omni compile/JIT caches."""
+    configured = os.getenv("H3_PODCAST_HARU_DATA", "").strip()
+    if configured:
+        return Path(configured)
+    if runtime is not None:
+        return runtime.comfy_dir.parent / "haru-serving"
+    return Path("haru-serving")
+
+
+def _haru_cache_env(data_dir: Path) -> dict[str, str]:
+    """Build persistent per-GPU-profile cache env vars for vLLM-Omni Haru.
+
+    Keeps vLLM's torch.compile/Inductor artifacts, FlashInfer JIT modules, Triton
+    kernels, and CUDA driver PTX/CUBIN caches on persistent storage so machine or
+    container restarts reuse compiled artifacts instead of rebuilding from scratch.
+    """
+    profile = gpu_profile()
+    cache_dir = Path(data_dir) / "cache"
+    if profile != "default":
+        cache_dir = cache_dir / profile
+    for sub in HARU_CACHE_SUBDIRS:
+        (cache_dir / sub).mkdir(parents=True, exist_ok=True)
+    return {
+        "TRITON_CACHE_DIR": str(cache_dir / "triton"),
+        "TORCHINDUCTOR_CACHE_DIR": str(cache_dir / "torchinductor"),
+        "TORCHINDUCTOR_FX_GRAPH_CACHE": os.getenv("TORCHINDUCTOR_FX_GRAPH_CACHE", "1"),
+        "CUDA_CACHE_PATH": str(cache_dir / "cuda"),
+        "CUDA_CACHE_MAXSIZE": os.getenv("CUDA_CACHE_MAXSIZE", HARU_CUDA_CACHE_MAXSIZE_BYTES),
+        "FLASHINFER_WORKSPACE_BASE": str(cache_dir / "flashinfer"),
+        "VLLM_CACHE_ROOT": str(cache_dir / "vllm"),
+        "XDG_CACHE_HOME": str(cache_dir / "xdg"),
+    }
 
 
 def _haru_vllm_env(venv: Path) -> dict[str, str]:
@@ -942,6 +979,7 @@ class ManagedHaruServer:
             )
 
             env = _haru_vllm_env(venv)
+            env.update(_haru_cache_env(haru_data_dir(self.runtime)))
             env["HF_XET_HIGH_PERFORMANCE"] = "1"
             if sleep_enabled:
                 env["VLLM_SERVER_DEV_MODE"] = "1"
@@ -980,6 +1018,7 @@ class ManagedHaruServer:
                     )
                 if self.healthy(timeout=1.5):
                     self.sleeping = False
+                    gpu_runtime.persist_caches()
                     elapsed = time.monotonic() - started
                     print(f"[podcast:haru] {model_label} ready after {elapsed:.0f}s at {self.config.base_url}/v1/realtime?duplex=1", flush=True)
                     report(f"haru_vllm {model_label} ready after {elapsed:.0f}s")
