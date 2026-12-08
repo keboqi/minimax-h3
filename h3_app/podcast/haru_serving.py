@@ -921,10 +921,13 @@ class ManagedHaruServer:
             sleep_enabled = self.config.sleep_mode == "auto" and _can_sleep_in_host_ram(self.config.model_path)
             if self.config.sleep_mode == "auto" and not sleep_enabled:
                 avail_gib = omni_worker.available_host_ram_gib()
-                need_gib = _haru_model_weight_gib(self.config.model_path)
+                weight_gib = _haru_model_weight_gib(self.config.model_path)
+                need_gib = weight_gib + max(8.0, weight_gib * 0.12)
+                avail_label = f"{avail_gib:.1f}" if avail_gib is not None else "unknown"
                 print(
-                    f"[podcast:haru] Disabling vLLM-Omni Level-1 sleep: {avail_gib:.1f} GiB host RAM available, "
-                    f"model needs ~{need_gib:.0f} GiB; will stop server on evict instead.",
+                    f"[podcast:haru] Disabling vLLM-Omni Level-1 sleep: {avail_label} GiB host RAM available, "
+                    f"model needs ~{need_gib:.0f} GiB (~{weight_gib:.0f} GiB weights + headroom); "
+                    "will stop server on evict instead.",
                     flush=True,
                 )
 
@@ -998,23 +1001,32 @@ class ManagedHaruServer:
             if self.sleeping:
                 return True
             if self.running() and not self.config.endpoint_url:
-                if (
-                    self.config.sleep_mode == "auto"
-                    and self._sleep_enabled
-                    and _can_sleep_in_host_ram(self.config.model_path)
-                ):
-                    if omni_worker.sleep_vllm_omni(
-                        self.config.base_url,
-                        stage_ids=(0,),
-                        level=1,
-                        timeout=60.0,
-                        post=requests.post,
-                    ):
-                        self.sleeping = True
-                        _invalidate_health_cache(self.config.base_url)
-                        report("Haru weights offloaded to host RAM (vLLM-Omni sleep)")
-                        return True
-                    self._sleep_enabled = False
+                if self.config.sleep_mode == "auto" and self._sleep_enabled:
+                    if _can_sleep_in_host_ram(self.config.model_path):
+                        if omni_worker.sleep_vllm_omni(
+                            self.config.base_url,
+                            stage_ids=(0,),
+                            level=1,
+                            timeout=180.0,
+                            post=requests.post,
+                        ):
+                            self.sleeping = True
+                            _invalidate_health_cache(self.config.base_url)
+                            print("[podcast:haru] Haru weights offloaded to host RAM (vLLM-Omni Level-1 sleep)", flush=True)
+                            report("Haru weights offloaded to host RAM (vLLM-Omni sleep)")
+                            return True
+                        print("[podcast:haru] vLLM-Omni Level-1 sleep failed; falling back to stopping server", flush=True)
+                        self._sleep_enabled = False
+                    else:
+                        avail_gib = omni_worker.available_host_ram_gib()
+                        weight_gib = _haru_model_weight_gib(self.config.model_path)
+                        need_gib = weight_gib + max(8.0, weight_gib * 0.12)
+                        avail_label = f"{avail_gib:.1f}" if avail_gib is not None else "unknown"
+                        print(
+                            f"[podcast:haru] Skipping vLLM-Omni Level-1 sleep: {avail_label} GiB host RAM available, "
+                            f"needs ~{need_gib:.0f} GiB; stopping server instead.",
+                            flush=True,
+                        )
                 self.stop()
                 _invalidate_health_cache(self.config.base_url)
                 report("Stopped managed haru_vllm server and freed VRAM (weights stay cached on disk)")
@@ -1024,7 +1036,7 @@ class ManagedHaruServer:
                     self.config.base_url,
                     stage_ids=(0,),
                     level=1,
-                    timeout=30.0,
+                    timeout=180.0,
                     post=requests.post,
                 ):
                     self.sleeping = True
@@ -1042,11 +1054,12 @@ class ManagedHaruServer:
             if omni_worker.wake_vllm_omni(
                 self.config.base_url,
                 stage_ids=(0,),
-                timeout=60.0,
+                timeout=180.0,
                 post=requests.post,
             ):
                 self.sleeping = False
                 _invalidate_health_cache(self.config.base_url)
+                print("[podcast:haru] Woke Haru server from host RAM", flush=True)
                 report("Woke Haru server from host RAM")
                 return True
             return False

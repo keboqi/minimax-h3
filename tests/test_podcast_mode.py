@@ -468,6 +468,53 @@ class PodcastCoreTests(unittest.TestCase):
         self.assertIn("Stopped the orphaned haru_vllm frontend", err_text)
         self.assertIn("CUDA out of memory in stage 0", err_text)
 
+        # 5) Cgroup v2 page-cache accounting: a 180 GiB container with ~114 GiB of clean cached
+        # safetensors files must still see ~160+ GiB available for Haru-122B-NVFP4 Level-1 sleep,
+        # whereas non-reclaimable anon/shmem stays counted as used.
+        from h3_app.workers import vllm_omni as omni_worker
+
+        gib = 1024 ** 3
+        cg_root = self.root / "fake_cg"
+        proc_dir, cg_dir = cg_root / "proc", cg_root / "cgroup"
+        (proc_dir / "self").mkdir(parents=True)
+        cg_dir.mkdir(parents=True)
+        (proc_dir / "meminfo").write_text(f"MemAvailable: {170 * 1024 * 1024} kB\n", encoding="utf-8")
+        (proc_dir / "self" / "cgroup").write_text("0::/\n", encoding="utf-8")
+        (cg_dir / "memory.max").write_text(str(180 * gib), encoding="utf-8")
+        (cg_dir / "memory.current").write_text(str(119 * gib), encoding="utf-8")
+        (cg_dir / "memory.stat").write_text(
+            f"anon {5 * gib}\n"
+            f"file {114 * gib}\n"
+            f"inactive_file {74 * gib}\n"
+            f"active_file {40 * gib}\n"
+            f"shmem 0\n"
+            f"file_dirty {2 * gib}\n"
+            f"file_writeback 0\n"
+            f"slab_reclaimable {1 * gib}\n",
+            encoding="utf-8",
+        )
+        avail = omni_worker.available_host_ram_gib(proc=proc_dir, cgroup=cg_dir)
+        self.assertEqual(avail, 170.0)  # min(170 MemAvailable, 180 - (119 - 113) = 174)
+        with mock.patch("h3_app.workers.vllm_omni.available_host_ram_gib", return_value=avail):
+            self.assertTrue(haru_serving._can_sleep_in_host_ram(haru_serving.HARU_DEFAULT_MODEL))
+
+        # Non-reclaimable shmem/tmpfs (e.g. RAM-disk models) must NOT be counted as reclaimable.
+        (cg_dir / "memory.stat").write_text(
+            f"anon {5 * gib}\n"
+            f"file {114 * gib}\n"
+            f"inactive_file 0\n"
+            f"active_file 0\n"
+            f"shmem {114 * gib}\n"
+            f"file_dirty 0\n"
+            f"file_writeback 0\n"
+            f"slab_reclaimable 0\n",
+            encoding="utf-8",
+        )
+        avail_shmem = omni_worker.available_host_ram_gib(proc=proc_dir, cgroup=cg_dir)
+        self.assertEqual(avail_shmem, 61.0)
+        with mock.patch("h3_app.workers.vllm_omni.available_host_ram_gib", return_value=avail_shmem):
+            self.assertFalse(haru_serving._can_sleep_in_host_ram(haru_serving.HARU_DEFAULT_MODEL))
+
     def test_isolated_alignment_sfx_mix_overlap_ass_and_export_zip(self) -> None:
         store = schema.PodcastStore.for_runtime(self.runtime)
         proj = store.create(example=True)

@@ -934,10 +934,17 @@ def install_podcast_page(app: FastAPI, *, services: PodcastPageServices) -> None
             }
         cfg = haru_serving.HaruServerConfig.from_project(proj) if proj else None
         evicted = haru_serving.evict_haru_server(config=cfg, force=True)
+        vram = haru_serving.vram_lifecycle_status(proj, fresh=True)
+        if not evicted:
+            status = "Haru server was already stopped."
+        elif vram.get("haru_state") == "sleeping":
+            status = "Put Haru server to sleep (weights offloaded to host RAM) and freed VRAM."
+        else:
+            status = "Stopped Haru server and freed VRAM."
         return {
             "evicted": evicted,
-            "vram": haru_serving.vram_lifecycle_status(proj),
-            "status": "Stopped Haru server and freed VRAM." if evicted else "Haru server was already stopped.",
+            "vram": vram,
+            "status": status,
         }
 
     @app.post(f"{API}/project/render", include_in_schema=False)

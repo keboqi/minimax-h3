@@ -187,6 +187,24 @@ class HostTests(unittest.TestCase):
             (cgroup / 'child/memory.max').write_text('max')
             self.assertEqual(cp.available_ram(proc, cgroup), 20 * cp.GIB)
 
+            # Reclaimable clean file page cache in cgroup v2 memory.stat counts as available,
+            # while shmem/tmpfs and dirty pages remain excluded.
+            (cgroup / 'memory.max').write_text(str(180 * cp.GIB))
+            (cgroup / 'memory.current').write_text(str(119 * cp.GIB))
+            (cgroup / 'memory.stat').write_text(
+                f'anon {5 * cp.GIB}\n'
+                f'file {114 * cp.GIB}\n'
+                f'inactive_file {74 * cp.GIB}\n'
+                f'active_file {30 * cp.GIB}\n'
+                f'shmem {10 * cp.GIB}\n'
+                f'file_dirty {2 * cp.GIB}\n'
+                f'file_writeback 0\n'
+                f'slab_reclaimable {1 * cp.GIB}\n'
+            )
+            (proc / 'meminfo').write_text(f'MemAvailable: {170 * 1024 * 1024} kB\n')
+            # effective_used = 119 - ((74 + 30 - 2) + 1) = 16 GiB -> 180 - 16 = 164 GiB
+            self.assertEqual(cp.available_ram(proc, cgroup), 164 * cp.GIB)
+
     def test_old_driver_does_not_download_helper(self):
         with patch.object(cp.platform, 'system', return_value='Linux'), \
                 patch.object(cp.platform, 'machine', return_value='x86_64'), \
