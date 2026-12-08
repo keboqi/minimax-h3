@@ -1,0 +1,66 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-08T08:18:30Z"
+  },
+  "title": "Vidu S3 Studio UX Redesign",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 1120,
+      "title": "Avatar Studio · Director Workspace",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "RemakeViduS3.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 1120,
+      "title": "Remake · Vidu S3 Continuous Editing",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "PipelineAndCache.dc.html": {
+      "x": 3040,
+      "y": 0,
+      "w": 1440,
+      "h": 1080,
+      "title": "Single-GPU Pipeline & Draft Cache",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "EcosystemHandoffs.dc.html": {
+      "x": 4560,
+      "y": 0,
+      "w": 1440,
+      "h": 1040,
+      "title": "Cross-Workspace Handoffs & Continuity",
+      "expand": "fill",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "RemakeViduS3.dc.html",
+    "PipelineAndCache.dc.html",
+    "EcosystemHandoffs.dc.html"
+  ],
+  "notes": {
+    "row-title": {
+      "x": 0,
+      "y": -260,
+      "text": "Prism Studio · Vidu S3 UI/UX Redesign",
+      "kind": "title1",
+      "maxW": 6000
+    }
+  },
+  "designSystems": []
+}

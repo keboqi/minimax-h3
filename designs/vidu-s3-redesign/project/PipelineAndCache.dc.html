@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Single-GPU Pipeline &amp; Draft Cache</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #6ee3c5; text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button:focus-visible, a:focus-visible { outline: 2px solid #22b595; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 14px;">
+  <div style="width: 100%; max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px;">
+
+    <!-- Header -->
+    <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 14px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="width: 34px; height: 34px; border-radius: 9px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: flex; align-items: center; justify-content: center;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 1px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}};">Single-GPU Execution &amp; Cache Governance</h1>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.muted}}; font-size: 11px; font-weight: 600;">Sequential 4-Stage VRAM Release</span>
+          </div>
+          <span style="font-size: 12px; color: {{t.muted}};">Interactive hardware fit, Draft 1× latent reuse, opt-in Beat KV checkpoints &amp; Workshop CPU prep</span>
+        </div>
+      </div>
+
+      <nav aria-label="Vidu S3 surfaces" style="display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+        <a href="Main.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Avatar</a>
+        <a href="RemakeViduS3.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Remake S3</a>
+        <a href="PipelineAndCache.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 700; text-decoration: none;">GPU &amp; Cache</a>
+        <a href="EcosystemHandoffs.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Handoffs</a>
+      </nav>
+    </header>
+
+    <!-- Interactive Simulator Bar (Task · Run Scenario · GPU Hardware · Model Variant) -->
+    <section aria-label="Pipeline simulation controls" style="padding: 14px 16px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px;">
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Task</span>
+        <div role="group" aria-label="Task selector" style="display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+          <button type="button" onClick="{{taskAvatar}}" style="min-height: 30px; padding: 0 11px; border-radius: 6px; border: 0; background: {{taskAvatarBg}}; color: {{taskAvatarInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Avatar</button>
+          <button type="button" onClick="{{taskEditing}}" style="min-height: 30px; padding: 0 11px; border-radius: 6px; border: 0; background: {{taskEditBg}}; color: {{taskEditInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Editing</button>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Execution Scenario</span>
+        <div role="group" aria-label="Run scenario" style="display: inline-flex; flex-wrap: wrap; gap: 4px;">
+          <sc-for list="{{scenarioBtns}}" as="sb" hint-placeholder-count="4">
+            <button type="button" onClick="{{sb.pick}}" style="min-height: 32px; padding: 0 11px; border-radius: 8px; background: {{sb.bg}}; border: 1px solid {{sb.border}}; color: {{sb.ink}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{sb.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">GPU Profile</span>
+        <div role="group" aria-label="GPU profile" style="display: inline-flex; flex-wrap: wrap; gap: 4px;">
+          <sc-for list="{{gpuBtns}}" as="gb" hint-placeholder-count="4">
+            <button type="button" onClick="{{gb.pick}}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; background: {{gb.bg}}; border: 1px solid {{gb.border}}; color: {{gb.ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; cursor: pointer;">{{gb.label}}</button>
+          </sc-for>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-direction: column; gap: 5px;">
+        <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Variant</span>
+        <div role="group" aria-label="Model variant" style="display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+          <button type="button" onClick="{{pickMini}}" style="min-height: 30px; padding: 0 10px; border-radius: 6px; border: 0; background: {{miniBg}}; color: {{miniInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Mini (Default)</button>
+          <button type="button" onClick="{{pickPro}}" style="min-height: 30px; padding: 0 10px; border-radius: 6px; border: 0; background: {{proBg}}; color: {{proInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Pro (MoE W4A8)</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Stage Sequential Pipeline Card -->
+    <section aria-label="4-stage single-GPU execution pipeline" style="padding: 16px 18px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; gap: 14px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+        <div style="display: flex; flex-direction: column; gap: 2px;">
+          <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 16px; font-weight: 700; color: {{t.text}};">{{scenarioHeadline}}</h2>
+          <span style="font-size: 12.5px; color: {{t.muted}};">{{scenarioSummary}}</span>
+        </div>
+        <span style="padding: 5px 12px; border-radius: 999px; background: {{fitBg}}; border: 1px solid {{fitBorder}}; color: {{fitInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 700;">{{fitBadge}}</span>
+      </div>
+
+      <!-- 4 Stage Cards Grid -->
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px;">
+        <sc-for list="{{stages}}" as="st" hint-placeholder-count="4">
+          <div style="padding: 13px 14px; border-radius: 12px; background: {{st.bg}}; border: {{st.border}}; display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; color: {{st.numInk}};">{{st.step}}</span>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{st.badgeBg}}; color: {{st.badgeInk}}; font-size: 10.5px; font-weight: 700;">{{st.stateLabel}}</span>
+            </div>
+            <strong style="font-family: 'Space Grotesk', sans-serif; font-size: 14.5px; color: {{t.text}};">{{st.title}}</strong>
+            <span style="font-size: 12px; line-height: 1.45; color: {{t.muted}};">{{st.desc}}</span>
+            <div style="margin-top: auto; padding-top: 8px; border-top: 1px solid {{t.border}}; display: flex; align-items: center; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px;">
+              <span style="color: {{t.text}}; font-weight: 700;">{{st.vram}}</span>
+              <span style="color: {{st.releaseInk}};">{{st.releaseText}}</span>
+            </div>
+          </div>
+        </sc-for>
+      </div>
+
+      <!-- Peak Single-Stage VRAM Meter -->
+      <div style="padding: 12px 14px; border-radius: 11px; background: {{t.raised}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 8px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <span style="font-size: 12.5px; font-weight: 700; color: {{t.text}};">Peak Single-Stage VRAM Usage ({{activeGpuName}})</span>
+          <span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 700; color: {{meterTextInk}};">{{peakVramLabel}} · Backend: {{gemmBackend}}</span>
+        </div>
+        <div style="width: 100%; height: 12px; border-radius: 999px; background: {{t.bg}}; border: 1px solid {{t.border}}; overflow: hidden;">
+          <div style="width: {{meterWidth}}; height: 100%; background: {{meterFill}}; border-radius: 999px;"></div>
+        </div>
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: {{t.muted}};">
+          <span>{{vramNote}}</span>
+          <span style="font-family: 'IBM Plex Mono', monospace;">Headroom guard: {{headroomLabel}}</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Lower 2-Column Row: Draft & KV Cache Manager + Checkpoint Readiness & License -->
+    <div style="display: flex; flex-wrap: wrap; gap: 14px; align-items: stretch;">
+
+      <!-- Draft Latent & Opt-in KV Cache Manager -->
+      <section aria-label="Draft latent and KV checkpoint cache manager" style="flex: 999 1 560px; min-width: 0; padding: 16px 18px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: {{t.text}};">Draft Latents &amp; Opt-In Beat KV Cache</h2>
+            <span style="font-size: 12px; color: {{t.muted}};">Auto-deleted on 2× HD Refine, project delete, or after 7 days · Instant manual clear anytime</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <span style="padding: 3px 9px; border-radius: 999px; background: {{cacheStatusBg}}; color: {{cacheStatusInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700;">{{cacheTotalLabel}}</span>
+            <button type="button" onClick="{{toggleCache}}" style="min-height: 30px; padding: 0 11px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12px; font-weight: 700; cursor: pointer;">{{cacheActionLabel}}</button>
+          </div>
+        </div>
+
+        <!-- Cache File List -->
+        <div style="display: flex; flex-direction: column; gap: 7px;">
+          <sc-for list="{{cacheItems}}" as="ci" hint-placeholder-count="4">
+            <div style="padding: 9px 11px; border-radius: 9px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-direction: column; gap: 2px; min-width: 0;">
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 600; color: {{t.text}};">{{ci.path}}</span>
+                <span style="font-size: 11.5px; color: {{t.muted}};">{{ci.role}}</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="padding: 2px 7px; border-radius: 5px; background: {{ci.tagBg}}; color: {{ci.tagInk}}; font-size: 10.5px; font-weight: 700;">{{ci.tag}}</span>
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 700; color: {{t.text}};">{{ci.size}}</span>
+              </div>
+            </div>
+          </sc-for>
+        </div>
+
+        <sc-if value="{{cacheEmpty}}" hint-placeholder-val="{{ false }}">
+          <div style="padding: 16px; border-radius: 10px; background: {{t.raised}}; border: 1px dashed {{t.border}}; text-align: center; font-size: 12.5px; color: {{t.muted}};">
+            Cache clean (0 files · 0.0 MB). Enable <strong>Fast draft (1×)</strong> on any Avatar or Remake run to cache reusable latents.
+          </div>
+        </sc-if>
+      </section>
+
+      <!-- Checkpoint Footprint & License Governance -->
+      <section aria-label="Checkpoint inventory and license" style="flex: 1 1 380px; min-width: 0; padding: 16px 18px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: {{t.text}};">Local Checkpoints &amp; License</h2>
+          <span style="padding: 2px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700;">HF_TOKEN Ready</span>
+        </div>
+
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          <sc-for list="{{checkpoints}}" as="cp" hint-placeholder-count="5">
+            <div style="padding: 8px 10px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}}; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; flex-direction: column; gap: 1px;">
+                <span style="font-size: 12.5px; font-weight: 700; color: {{t.text}};">{{cp.name}}</span>
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{t.muted}};">{{cp.path}}</span>
+              </div>
+              <span style="padding: 2px 7px; border-radius: 999px; background: {{cp.bg}}; color: {{cp.ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700;">{{cp.size}}</span>
+            </div>
+          </sc-for>
+        </div>
+
+        <div style="margin-top: auto; padding: 10px 12px; border-radius: 9px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 4px;">
+          <span style="font-size: 11.5px; font-weight: 700; color: {{t.text}};">Attribution &amp; Compliance · Powered by Vidu S3</span>
+          <span style="font-size: 11.5px; line-height: 1.45; color: {{t.muted}};">Governed by Vidu S3 Community Model License Agreement + Gemma Terms of Use (T5Gemma-9B). Upstream watermarking is preserved; verify Excluded Territories (EU, UK, US, KR) before public hosting.</span>
+        </div>
+      </section>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"$preview":{"width":1440,"height":1080}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      task: 'avatar',
+      scenario: 'draft',
+      gpu: 'rtx6000',
+      variant: 'mini',
+      cacheCleared: false
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const t = isLight ? {
+      bg: '#f2f5f3',
+      surface: '#ffffff',
+      raised: '#eaf2ee',
+      border: '#cfdcd6',
+      text: '#162421',
+      muted: '#425650',
+      accent: '#077664',
+      accentInk: '#ffffff',
+      soft: '#dff0ea',
+      ink: '#044f43',
+      warnBg: '#fbf0d8',
+      warnLine: '#b88424',
+      warnInk: '#633d00',
+      failBg: '#fde9e9',
+      failLine: '#cf5454',
+      failInk: '#941818',
+      infoBg: '#e1f2fc',
+      infoLine: '#4a9bc7',
+      infoInk: '#0e496b'
+    } : {
+      bg: '#0b1310',
+      surface: '#121e1a',
+      raised: '#192923',
+      border: '#273d35',
+      text: '#ecf3ef',
+      muted: '#a3bdb2',
+      accent: '#22b595',
+      accentInk: '#041a15',
+      soft: '#15352d',
+      ink: '#7ce6ca',
+      warnBg: '#35280d',
+      warnLine: '#c99635',
+      warnInk: '#fce3a1',
+      failBg: '#3f191d',
+      failLine: '#d96b6b',
+      failInk: '#fecaca',
+      infoBg: '#11293a',
+      infoLine: '#387ea8',
+      infoInk: '#8cd4f8'
+    };
+
+    const isAvatar = this.state.task === 'avatar';
+    const isPro = this.state.variant === 'pro';
+    const sc = this.state.scenario;
+    const gpuSpecs = {
+      a100: { name: 'A100 · 80 GB', vram: 80, large: false, b300: false },
+      rtx6000: { name: 'RTX PRO 6000 · 96 GB', vram: 96, large: false, b300: false },
+      h200: { name: 'H200 · 141 GB', vram: 141, large: true, b300: false },
+      b300: { name: 'B300 · 288 GB', vram: 288, large: true, b300: true }
+    };
+    const g = gpuSpecs[this.state.gpu];
+
+    const bbGb = isPro ? (isAvatar ? 82.8 : 76.1) : (isAvatar ? 24.5 : 16.8);
+    const rfGb = isAvatar ? 15.6 : 7.9;
+    const vaeGb = isAvatar ? 2.3 : 1.4;
+    const teGb = 18.0;
+
+    const gemmBackend = isPro ? 'W4A8 MoE' : (g.b300 ? 'BF16 (auto on B300)' : 'INT8');
+
+    let peakGb = Math.max(teGb, vaeGb, bbGb, rfGb);
+    let headroomGb = isPro ? (isAvatar ? 86 : 80) : (isAvatar ? 30 : 24);
+    if (sc === 'draft' || sc === 'partial') {
+      peakGb = Math.max(teGb, vaeGb, bbGb);
+    } else if (sc === 'refine') {
+      peakGb = rfGb;
+      headroomGb = isAvatar ? 18 : 12;
+    } else if (sc === 'cpu') {
+      peakGb = 0;
+      headroomGb = 0;
+    }
+
+    const pct = g.vram > 0 ? Math.min(100, Math.round((peakGb / g.vram) * 100)) : 0;
+    const oomRisk = sc !== 'refine' && sc !== 'cpu' && isPro && this.state.gpu === 'a100';
+    const tightFit = sc !== 'refine' && sc !== 'cpu' && isPro && this.state.gpu === 'rtx6000';
+
+    let fitBadge = 'Optimal Single-GPU Fit';
+    let fitBg = t.soft;
+    let fitBorder = t.accent;
+    let fitInk = t.ink;
+    let meterFill = t.accent;
+    if (sc === 'cpu') {
+      fitBadge = 'Workshop · CPU Prep Only';
+      fitBg = t.infoBg;
+      fitBorder = t.infoLine;
+      fitInk = t.infoInk;
+      meterFill = t.infoLine;
+    } else if (oomRisk) {
+      fitBadge = 'OOM Risk · Switch to Mini or H200+';
+      fitBg = t.failBg;
+      fitBorder = t.failLine;
+      fitInk = t.failInk;
+      meterFill = t.failLine;
+    } else if (tightFit) {
+      fitBadge = 'Tight on 96 GB · H200 / B200 / B300 Recommended';
+      fitBg = t.warnBg;
+      fitBorder = t.warnLine;
+      fitInk = t.warnInk;
+      meterFill = t.warnLine;
+    }
+
+    const stageStyle = (mode) => {
+      if (mode === 'active') return { bg: t.soft, border: '1.5px solid ' + t.accent, badgeBg: t.surface, badgeInk: t.ink, numInk: t.ink, releaseInk: t.ink };
+      if (mode === 'partial') return { bg: t.infoBg, border: '1.5px solid ' + t.infoLine, badgeBg: t.surface, badgeInk: t.infoInk, numInk: t.infoInk, releaseInk: t.infoInk };
+      if (mode === 'draft') return { bg: t.warnBg, border: '1.5px solid ' + t.warnLine, badgeBg: t.surface, badgeInk: t.warnInk, numInk: t.warnInk, releaseInk: t.warnInk };
+      return { bg: t.bg, border: '1px dashed ' + t.border, badgeBg: t.raised, badgeInk: t.muted, numInk: t.muted, releaseInk: t.muted };
+    };
+
+    const s1Mode = sc === 'refine' || sc === 'cpu' ? 'skip' : 'active';
+    const s2Mode = sc === 'refine' || sc === 'cpu' ? 'skip' : 'active';
+    const s3Mode = sc === 'refine' || sc === 'cpu' ? 'skip' : (sc === 'partial' ? 'partial' : 'active');
+    const s4Mode = sc === 'cpu' ? 'skip' : (sc === 'draft' || sc === 'partial' ? 'draft' : 'active');
+
+    const st1 = stageStyle(s1Mode);
+    const st2 = stageStyle(s2Mode);
+    const st3 = stageStyle(s3Mode);
+    const st4 = stageStyle(s4Mode);
+
+    const stages = [
+      {
+        step: 'STAGE 1',
+        title: 'T5Gemma-9B Prompt Encoder',
+        desc: sc === 'refine' ? 'Skipped — reuses cached latents directly without re-encoding prompts.' : 'Encodes 6- or 7-section English prompts for every timed segment.',
+        stateLabel: s1Mode === 'skip' ? 'Skipped' : 'Runs → Releases',
+        vram: s1Mode === 'skip' ? '0.0 GB' : '18.0 GB',
+        releaseText: s1Mode === 'skip' ? 'Not loaded' : 'VRAM freed after S1',
+        bg: st1.bg, border: st1.border, badgeBg: st1.badgeBg, badgeInk: st1.badgeInk, numInk: st1.numInk, releaseInk: st1.releaseInk
+      },
+      {
+        step: 'STAGE 2',
+        title: isAvatar ? 'Wan2.2 VAE + Wav2Vec2/AudioVAE' : 'Wan2.2 Video VAE',
+        desc: sc === 'refine' ? 'Skipped — input latents already computed during draft pass.' : (isAvatar ? 'Encodes opening portrait, active <ImageN> refs, and driving vocal track.' : 'Encodes source video clip and per-segment 0–2 raw reference images.'),
+        stateLabel: s2Mode === 'skip' ? 'Skipped' : 'Runs → Releases',
+        vram: s2Mode === 'skip' ? '0.0 GB' : vaeGb.toFixed(1) + ' GB',
+        releaseText: s2Mode === 'skip' ? 'Not loaded' : 'VRAM freed after S2',
+        bg: st2.bg, border: st2.border, badgeBg: st2.badgeBg, badgeInk: st2.badgeInk, numInk: st2.numInk, releaseInk: st2.releaseInk
+      },
+      {
+        step: 'STAGE 3',
+        title: 'Vidu S3 Backbone (' + (isPro ? 'Pro MoE' : 'Mini Dense') + ')',
+        desc: sc === 'refine'
+          ? 'Skipped completely! Refine 2× HD reads cached draft .pt latent bundle.'
+          : (sc === 'partial'
+            ? (isAvatar ? 'Loads Beat N KV checkpoint and resumes seamlessly — skips earlier beats.' : 'Patches ONLY edited segment inside cached draft latent — skips untouched segments.')
+            : 'Single-GPU prefill + chunked decode with zero distributed torchrun overhead.'),
+        stateLabel: s3Mode === 'skip' ? 'Skipped (Cached)' : (s3Mode === 'partial' ? (isAvatar ? 'KV Resume' : 'Seg Patch') : 'Runs → Releases'),
+        vram: s3Mode === 'skip' ? '0.0 GB' : bbGb.toFixed(1) + ' GB',
+        releaseText: s3Mode === 'skip' ? 'Saved ~75% time' : 'VRAM freed after S3',
+        bg: st3.bg, border: st3.border, badgeBg: st3.badgeBg, badgeInk: st3.badgeInk, numInk: st3.numInk, releaseInk: st3.releaseInk
+      },
+      {
+        step: 'STAGE 4',
+        title: sc === 'draft' || sc === 'partial' ? 'LightVAE 1× Decode + Cache' : 'Refiner 2× HD + LightVAE',
+        desc: sc === 'cpu'
+          ? 'CPU Prep mode: edit portraits, timelines, references & AI prompts, then render in Studio.'
+          : (sc === 'draft' || sc === 'partial'
+            ? 'Skips 2× Refiner; decodes fast 1× preview and writes .pt latent (+ opt-in KV ckpts).'
+            : 'Upscales cached latents 2× to HD, muxes full audio, and auto-deletes draft & KV cache.'),
+        stateLabel: s4Mode === 'skip' ? 'Studio GPU Only' : (s4Mode === 'draft' ? '1× Draft + Cache' : '2× HD + Auto-Clean'),
+        vram: s4Mode === 'skip' ? '0.0 GB' : (s4Mode === 'draft' ? '0.6 GB' : rfGb.toFixed(1) + ' GB'),
+        releaseText: s4Mode === 'active' ? 'Auto-clears cache' : (s4Mode === 'draft' ? 'Writes drafts/*.pt' : 'Prep saved to JSON'),
+        bg: st4.bg, border: st4.border, badgeBg: st4.badgeBg, badgeInk: st4.badgeInk, numInk: st4.numInk, releaseInk: st4.releaseInk
+      }
+    ];
+
+    const scenarioMeta = {
+      draft: {
+        h: 'Fast Draft (1×) · Rapid Prototyping with Latent Caching',
+        s: 'Runs Stages 1–3, skips the 2× Refiner, decodes 1× via LightVAE, and caches latents under output/vidu_s3/drafts/*.pt.'
+      },
+      partial: {
+        h: isAvatar ? 'Beat KV Checkpoint Resume · Seamless Mid-Clip Iteration' : 'Single-Segment Partial Patch · In-Place Draft Update',
+        s: isAvatar ? 'Reuses rolling KV snapshot at Beat N boundary so Beats 1..N-1 stay locked with zero motion reset.' : 'Regenerates ONLY the modified segment inside the cached draft latent while untouched segments stay intact.'
+      },
+      refine: {
+        h: 'Refine Cached Draft to 2× HD · Stage 4 Only',
+        s: 'Skips T5Gemma, Wan2.2 VAE, and Backbone completely — loads cached .pt latent straight into 2× HD Refiner and auto-cleans cache.'
+      },
+      cpu: {
+        h: 'Workshop · CPU Preparation Mode (Zero GPU Required)',
+        s: 'Author portraits, audio handoffs, reference timelines, and AI 6/7-section prompts on CPU, then reopen in Studio to render.'
+      }
+    };
+
+    const scenarioBtns = [
+      { id: 'draft', label: 'Draft (1×)' },
+      { id: 'partial', label: isAvatar ? 'KV Beat Resume' : 'Single-Seg Patch' },
+      { id: 'refine', label: 'Refine 2× HD' },
+      { id: 'cpu', label: 'Workshop CPU' }
+    ].map((x) => {
+      const sel = x.id === sc;
+      return {
+        label: x.label,
+        bg: sel ? t.soft : t.raised,
+        border: sel ? t.accent : t.border,
+        ink: sel ? t.ink : t.muted,
+        pick: () => this.setState({ scenario: x.id })
+      };
+    });
+
+    const gpuBtns = [
+      { id: 'a100', label: 'A100 80G' },
+      { id: 'rtx6000', label: 'PRO 6000 96G' },
+      { id: 'h200', label: 'H200 141G' },
+      { id: 'b300', label: 'B300 288G' }
+    ].map((x) => {
+      const sel = x.id === this.state.gpu;
+      return {
+        label: x.label,
+        bg: sel ? t.soft : t.raised,
+        border: sel ? t.accent : t.border,
+        ink: sel ? t.ink : t.muted,
+        pick: () => this.setState({ gpu: x.id })
+      };
+    });
+
+    const rawCacheItems = [
+      { path: 'output/vidu_s3/drafts/avatar_aria_take3.pt', role: 'Avatar Draft 1× latent bundle · Ready for Stage 4 2× Refine', tag: 'Draft Latent', tagBg: t.warnBg, tagInk: t.warnInk, size: '164.8 MB' },
+      { path: 'output/vidu_s3/drafts/kv_aria_take3/seg_1.kv.pt', role: 'Opt-in Beat 2 rolling KV snapshot (@4.0s)', tag: 'KV Ckpt', tagBg: t.infoBg, tagInk: t.infoInk, size: '74.2 MB' },
+      { path: 'output/vidu_s3/drafts/kv_aria_take3/seg_2.kv.pt', role: 'Opt-in Beat 3 rolling KV snapshot (@8.0s)', tag: 'KV Ckpt', tagBg: t.infoBg, tagInk: t.infoInk, size: '73.4 MB' },
+      { path: 'output/vidu_s3/drafts/remake_dancer_02.pt', role: 'Remake Editing Draft 1× latent · Seg 2 patchable', tag: 'Edit Latent', tagBg: t.warnBg, tagInk: t.warnInk, size: '184.2 MB' }
+    ];
+
+    const checkpoints = [
+      { name: 'T5Gemma-9B Text Encoder', path: 'ComfyUI/models/vidu_s3/t5gemma-9b-9b-prefixlm-it/', size: '18.0 GB', bg: t.soft, ink: t.ink },
+      { name: 'Wan2.2 VAE + LightVAE + Audio', path: 'ComfyUI/models/vidu_s3/video_vae/ + lightvae/', size: '2.6 GB', bg: t.soft, ink: t.ink },
+      { name: 'Editing Mini (INT8 + Refiner)', path: 'Vidu-S3/editing-mini/ + refiner/editing/', size: '24.7 GB', bg: t.soft, ink: t.ink },
+      { name: 'Avatar Mini (INT8 + Refiner)', path: 'Vidu-S3/avatar-mini/ + refiner/avatar/', size: '40.1 GB', bg: t.soft, ink: t.ink },
+      { name: 'Pro MoE W4A8 (Optional H200+)', path: 'Vidu-S3/editing-pro/ · avatar-pro/', size: '84–98 GB', bg: t.raised, ink: t.muted }
+    ];
+
+    return {
+      t: t,
+      taskAvatarBg: isAvatar ? t.soft : 'transparent',
+      taskAvatarInk: isAvatar ? t.ink : t.muted,
+      taskEditBg: !isAvatar ? t.soft : 'transparent',
+      taskEditInk: !isAvatar ? t.ink : t.muted,
+      miniBg: !isPro ? t.soft : 'transparent',
+      miniInk: !isPro ? t.ink : t.muted,
+      proBg: isPro ? t.soft : 'transparent',
+      proInk: isPro ? t.ink : t.muted,
+      scenarioBtns: scenarioBtns,
+      gpuBtns: gpuBtns,
+      scenarioHeadline: scenarioMeta[sc].h,
+      scenarioSummary: scenarioMeta[sc].s,
+      fitBadge: fitBadge,
+      fitBg: fitBg,
+      fitBorder: fitBorder,
+      fitInk: fitInk,
+      stages: stages,
+      activeGpuName: g.name,
+      peakVramLabel: sc === 'cpu' ? '0.0 GB / CPU Prep' : peakGb.toFixed(1) + ' GB / ' + g.vram + ' GB (' + pct + '%)',
+      gemmBackend: sc === 'cpu' ? 'CPU Only' : gemmBackend,
+      meterWidth: pct + '%',
+      meterFill: meterFill,
+      meterTextInk: oomRisk ? t.failInk : (tightFit ? t.warnInk : t.ink),
+      vramNote: sc === 'refine'
+        ? 'Refiner-only pass needs just ' + rfGb.toFixed(1) + ' GB VRAM — runs fast on every supported GPU.'
+        : (g.b300 && !isPro ? 'B300 automatically runs Mini in BF16 to avoid INT8 linear dispatch.' : 'Stages execute sequentially with full torch.cuda.empty_cache() release between stages.'),
+      headroomLabel: headroomGb > 0 ? headroomGb + ' GB min free' : 'No GPU required',
+      cacheTotalLabel: this.state.cacheCleared ? '0 files · 0.0 MB' : '4 files · 496.6 MB',
+      cacheStatusBg: this.state.cacheCleared ? t.soft : t.warnBg,
+      cacheStatusInk: this.state.cacheCleared ? t.ink : t.warnInk,
+      cacheActionLabel: this.state.cacheCleared ? 'Restore Demo Cache' : 'Clear All Cache',
+      cacheItems: this.state.cacheCleared ? [] : rawCacheItems,
+      cacheEmpty: this.state.cacheCleared,
+      checkpoints: checkpoints,
+
+      taskAvatar: () => this.setState({ task: 'avatar' }),
+      taskEditing: () => this.setState({ task: 'editing' }),
+      pickMini: () => this.setState({ variant: 'mini' }),
+      pickPro: () => this.setState({ variant: 'pro' }),
+      toggleCache: () => this.setState({ cacheCleared: !this.state.cacheCleared })
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -618,17 +618,64 @@ details summary:hover { color: var(--text); }
 }
 
 /* Vidu S3 Guided Timed-Segment Editing */
+.editor[data-remake-mode="vidu"] .timeline-policy-bar { display: none; }
+.vidu-engine-trigger {
+  background: var(--raised); border-color: var(--line); min-height: 34px; padding: 0 11px;
+}
+.vidu-engine-trigger[aria-expanded="true"] {
+  background: var(--soft); border-color: var(--accent); color: var(--ink);
+}
+.vidu-chevron { transition: transform .15s ease; }
+.vidu-engine-trigger[aria-expanded="true"] .vidu-chevron { transform: rotate(180deg); }
+
+.vidu-engine-drawer {
+  padding: 12px 14px; border-color: var(--accent); background: var(--raised);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.vidu-pipeline-strip {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px;
+}
+.vidu-pipe-stage {
+  padding: 8px 10px; border-radius: 9px; background: var(--surface); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.vidu-pipe-stage.active { border-color: var(--accent); background: var(--soft); }
+.vidu-pipe-stage.draft { border-color: var(--warn-line); background: var(--warn); }
+.vidu-pipe-stage.skipped { border-style: dashed; opacity: 0.72; }
+.vidu-pipe-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+}
+.vidu-pipe-stage strong { font-size: 12px; }
+.vidu-pipe-stage span { font-size: 11.5px; }
+
 .vidu-segments-panel {
   display: flex; flex-direction: column; gap: 10px;
   padding: 12px 14px; border-top: 1px solid var(--line); background: var(--bg);
 }
 .vidu-seg-head { align-items: flex-start; gap: 8px 12px; }
+.vidu-splice-overview {
+  display: flex; flex-direction: column; gap: 4px;
+}
+.vidu-splice-track {
+  height: 18px; border-radius: 6px; background: var(--raised); border: 1px solid var(--line);
+  display: flex; overflow: hidden;
+}
+.vidu-splice-untouched {
+  background: var(--bg); border-right: 1px dashed var(--dash);
+}
+.vidu-splice-active {
+  background: var(--soft); border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
+  color: var(--ink); font-size: 10px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap;
+}
 .vidu-seg-strip {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px;
+  display: flex; flex-wrap: wrap; gap: 8px;
 }
 .vidu-seg-card {
+  min-width: 175px;
   display: flex; flex-direction: column; align-items: flex-start; gap: 5px;
-  width: 100%; padding: 10px 11px; border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 11px; border: 1px solid var(--line); border-radius: 10px;
   background: var(--surface); text-align: left; box-shadow: var(--shadow-sm);
   transition: border-color .14s ease, background-color .14s ease;
 }
@@ -652,4 +699,20 @@ details summary:hover { color: var(--text); }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
   padding: 9px 14px; border-bottom: 1px solid var(--warn-line);
   background: var(--warn); color: var(--warn-ink);
+}
+.vidu-structured-fields {
+  display: flex; flex-direction: column; gap: 7px;
+}
+.vidu-sf-card {
+  padding: 7px 9px; border-radius: 9px; background: var(--bg); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.vidu-sf-card.primary-sec { border-color: var(--accent); }
+.vidu-sf-label {
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted);
+}
+.vidu-sf-card.primary-sec .vidu-sf-label { color: var(--ink); }
+.vidu-sf-input {
+  width: 100%; border: 0; background: transparent; color: var(--text);
+  font-size: 12.5px; line-height: 1.45; resize: vertical; padding: 2px 0; outline: none;
 }

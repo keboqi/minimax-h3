@@ -19,7 +19,7 @@ import {
     boot: null, source: null, start: 0, end: 0, lastStart: 0, shortEdge: 480, maxWindow: 226, mix: 0,
     long: false, text: "", project: null, index: 0, frame: 0, mode: "Swap", pinned: true, smart: true, auto: true,
     viduVariant: "mini", viduResolution: "512", viduSeed: 42, viduDraft: false, viduDraftVideo: null,
-    viduSegments: [], viduSegIndex: 0,
+    viduSegments: [], viduSegIndex: 0, viduEngineDrawerOpen: false, viduPromptView: "structured",
     keepRest: false, outputSpliced: false, renderFrames: null,
     slots: [null, null, null, null], useCarried: true, suggestion: "", previous: null, view: "source", wipe: 50,
     alignSlot: null, alignView: "Overlay", alignOpacity: 50, alignBlink: false, check: null, run: null, runSeen: -1, output: null, playing: false,
@@ -1220,6 +1220,167 @@ import {
     queueCheck();
   };
 
+  const VIDU_EDIT_SECTIONS = [
+    "Multimodal Input Description",
+    "Visual Style",
+    "Static Description",
+    "Retention Analysis",
+    "Shot Overview",
+    "Frame Overlays",
+  ];
+  const parseViduEditingSections = (text) => {
+    const names = state.boot?.vidu_s3?.sections?.length ? state.boot.vidu_s3.sections : VIDU_EDIT_SECTIONS;
+    const map = Object.fromEntries(names.map((n) => [n, ""]));
+    const raw = String(text || "");
+    if (!raw.trim()) return map;
+    const escaped = names.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    const headerRe = new RegExp(`^[ \\t]*(?:#+[ \\t]*)?(${escaped})[ \\t]*:?[ \\t]*(.*)$`, "gim");
+    const matches = [];
+    let m;
+    while ((m = headerRe.exec(raw)) !== null) {
+      const canonical = names.find((n) => n.toLowerCase() === m[1].toLowerCase()) || m[1];
+      matches.push({name: canonical, inline: (m[2] || "").trim(), start: m.index, end: headerRe.lastIndex});
+    }
+    if (!matches.length) {
+      map[names[0]] = raw.trim();
+      return map;
+    }
+    for (let i = 0; i < matches.length; i++) {
+      const cur = matches[i];
+      const nextStart = i + 1 < matches.length ? matches[i + 1].start : raw.length;
+      const body = raw.slice(cur.end, nextStart).trim();
+      map[cur.name] = [cur.inline, body].filter(Boolean).join("\n").trim();
+    }
+    return map;
+  };
+  const serializeViduEditingSections = (map) => {
+    const names = state.boot?.vidu_s3?.sections?.length ? state.boot.vidu_s3.sections : VIDU_EDIT_SECTIONS;
+    return names
+      .map((name) => {
+        const val = String(map[name] || "").trim();
+        return val ? `# ${name}\n${val}` : "";
+      })
+      .filter(Boolean)
+      .join("\n\n");
+  };
+
+  const renderViduEngineSummaryAndPipeline = () => {
+    const variantInfo = (state.boot?.vidu_s3?.variants || []).find((v) => v.id === state.viduVariant);
+    const backend = variantInfo?.gemm_backend ? variantInfo.gemm_backend.toUpperCase() : (state.viduVariant === "pro" ? "W4A8" : "INT8");
+    const resShort = state.viduResolution === "384" ? "384→768" : state.viduResolution === "512" ? "512→1080p" : state.viduResolution === "768" ? "768→1536" : state.viduResolution;
+    if ($("vidu-engine-summary")) {
+      $("vidu-engine-summary").textContent = `${state.viduVariant === "pro" ? "Pro" : "Mini"} ${backend} · ${resShort} · Seed ${state.viduSeed}${state.viduDraft ? " · Draft 1×" : " · 2× HD"}`;
+    }
+    const strip = $("vidu-pipeline-strip");
+    if (!strip) return;
+    const bbGb = variantInfo?.approx_backbone_gb ?? (state.viduVariant === "pro" ? 76.1 : 16.8);
+    const rfGb = variantInfo?.approx_refiner_gb ?? 7.9;
+    const isCpu = !gpu();
+    const stages = [
+      {step: "Stage 1", title: "T5Gemma-9B", meta: isCpu ? "CPU Prep (Deferred)" : "18.0 GB → release VRAM", cls: isCpu ? "skipped" : "active"},
+      {step: "Stage 2", title: "Wan2.2 Video VAE", meta: isCpu ? "CPU Prep (Deferred)" : "1.4 GB → release VRAM", cls: isCpu ? "skipped" : "active"},
+      {step: "Stage 3", title: `Backbone (${state.viduVariant === "pro" ? "Pro MoE" : "Mini"})`, meta: isCpu ? "Renders in Studio GPU" : `${Number(bbGb).toFixed(1)} GB (${backend}) · continuous`, cls: isCpu ? "skipped" : "active"},
+      {step: "Stage 4", title: state.viduDraft ? "LightVAE 1× + Cache" : "Refiner 2× HD + Mux", meta: isCpu ? "Renders in Studio GPU" : (state.viduDraft ? "Skips 2× Refiner · writes .pt" : `${Number(rfGb).toFixed(1)} GB · auto-clears cache`), cls: isCpu ? "skipped" : (state.viduDraft ? "draft" : "active")},
+    ];
+    strip.replaceChildren(...stages.map((st) => h("div", {className: `vidu-pipe-stage ${st.cls}`},
+      h("div", {className: "vidu-pipe-head mono"},
+        h("span", {}, st.step),
+        h("span", {}, st.cls === "draft" ? "1× DRAFT" : st.cls === "skipped" ? "DEFERRED" : "ACTIVE")),
+      h("strong", {}, st.title),
+      h("span", {className: "muted"}, st.meta))));
+  };
+
+  const renderViduSpliceOverview = () => {
+    const box = $("vidu-splice-overview");
+    if (!box) return;
+    const dur = Number(state.source?.duration || 0);
+    if (!dur || state.mode !== "Vidu S3") {
+      box.hidden = true;
+      return;
+    }
+    const startPct = Math.max(0, Math.min(100, (state.start / dur) * 100));
+    const endPct = Math.max(startPct + 1, Math.min(100, (state.end / dur) * 100));
+    const widthPct = Math.max(1, endPct - startPct);
+    const tailPct = Math.max(0, 100 - endPct);
+    const span = viduSpan();
+    box.hidden = false;
+    box.replaceChildren(
+      h("div", {className: "row between small muted mono"},
+        h("span", {}, `0.0s`),
+        h("span", {}, state.keepRest
+          ? `Edit span ${state.start.toFixed(1)}–${state.end.toFixed(1)}s (${span.toFixed(1)}s) · Untouched video spliced back`
+          : `Continuous Vidu S3 span ${state.start.toFixed(1)}–${state.end.toFixed(1)}s (${span.toFixed(1)}s)`),
+        h("span", {}, `${dur.toFixed(1)}s`)),
+      h("div", {className: "vidu-splice-track"},
+        startPct > 0.5 ? h("div", {className: "vidu-splice-untouched", style: `width:${startPct.toFixed(1)}%`}) : null,
+        h("div", {className: "vidu-splice-active mono", style: `width:${widthPct.toFixed(1)}%`}, `VIDU S3 · ${span.toFixed(1)}s`),
+        tailPct > 0.5 ? h("div", {className: "vidu-splice-untouched", style: `width:${tailPct.toFixed(1)}%`}) : null));
+  };
+
+  const renderViduStructuredPrompt = () => {
+    const box = $("vidu-structured-fields");
+    const rawWrap = $("prompt-raw-wrap");
+    const tagChip = $("vidu-tag-check");
+    const pvSeg = $("vidu-prompt-view-seg");
+    const isVidu = state.mode === "Vidu S3";
+    if (pvSeg) pvSeg.hidden = !isVidu;
+    if (tagChip) tagChip.hidden = !isVidu;
+    if (!isVidu) {
+      if (box) box.hidden = true;
+      if (rawWrap) rawWrap.hidden = false;
+      return;
+    }
+    for (const btn of document.querySelectorAll("#vidu-prompt-view-seg [data-vidu-pv]")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.viduPv === state.viduPromptView));
+    }
+    const activeSeg = state.viduSegments[state.viduSegIndex];
+    const refCount = (activeSeg?.references || []).filter(Boolean).length;
+    const promptVal = $("prompt").value || "";
+    if (tagChip) {
+      const tags = [...promptVal.matchAll(/<Image(\d+)>/gi)].map((m) => Number(m[1]));
+      const bad = [...new Set(tags.filter((n) => n < 1 || n > refCount))].sort((a, b) => a - b);
+      if (bad.length) {
+        tagChip.className = "chip warn mono";
+        tagChip.textContent = `Out-of-range ${bad.map((n) => `<Image${n}>`).join(", ")}`;
+      } else {
+        tagChip.className = refCount ? "chip good mono" : "chip mono";
+        tagChip.textContent = refCount ? `${refCount} ref tag${refCount === 1 ? "" : "s"} valid` : "TV2V · 0 refs";
+      }
+    }
+    const structured = state.viduPromptView === "structured";
+    if (rawWrap) rawWrap.hidden = structured;
+    if (!box) return;
+    box.hidden = !structured;
+    if (!structured) return;
+
+    const parsed = parseViduEditingSections(promptVal);
+    const defs = [
+      {name: "Multimodal Input Description", rows: 2, primary: true, placeholder: refCount ? "<Video1>: source clip. <Image1>: outfit/prop/backdrop reference." : "<Video1>: source clip (text-only TV2V, no reference images)."},
+      {name: "Visual Style", rows: 1, primary: false, placeholder: "Lighting, color grade, lens & texture aesthetic…"},
+      {name: "Static Description", rows: 2, primary: false, placeholder: "Target subject appearance, garments, props, and environment…"},
+      {name: "Retention Analysis", rows: 2, primary: false, placeholder: "Exact choreography, camera motion, identity, and elements to preserve…"},
+      {name: "Shot Overview", rows: 1, primary: false, placeholder: "Framing, camera trajectory, and key edit intent…"},
+      {name: "Frame Overlays", rows: 1, primary: false, placeholder: "Preserve or keep clean frame without overlays."},
+    ];
+    box.replaceChildren(...defs.map((d) => h("div", {className: `vidu-sf-card${d.primary ? " primary-sec" : ""}`},
+      h("span", {className: "vidu-sf-label"}, d.name),
+      h("textarea", {
+        className: "vidu-sf-input",
+        rows: d.rows,
+        value: parsed[d.name] || "",
+        placeholder: d.placeholder,
+        "aria-label": `Vidu S3 ${d.name}`,
+        oninput: (e) => {
+          parsed[d.name] = e.target.value;
+          $("prompt").value = serializeViduEditingSections(parsed);
+          syncActiveViduSegment();
+          renderPromptMeta();
+          queueCheck();
+          saveDraft();
+        },
+      }))));
+  };
+
   const renderViduSegments = () => {
     const panel = $("vidu-segments-panel");
     const bar = $("vidu-seg-bar");
@@ -1240,6 +1401,8 @@ import {
         : "Mini · Default Single-GPU";
       gpuBadge.title = variantInfo.note || "";
     }
+    renderViduEngineSummaryAndPipeline();
+    renderViduSpliceOverview();
 
     const strip = $("vidu-segment-strip");
     if (strip) {
@@ -1248,11 +1411,13 @@ import {
         const refCount = (seg.references || []).filter(Boolean).length;
         const modeText = refCount ? `IV2V · ${refCount} ref${refCount === 1 ? "" : "s"}` : "TV2V · Text-only";
         const secCount = presentSections(seg.prompt || "").length;
+        const segDur = Math.max(0.5, Number(seg.end || 0) - Number(seg.start || 0));
         const title = (seg.request || "").trim() || (seg.prompt || "").split(/\r?\n/)[0]?.replace(/^#+\s*/, "") || `Edit segment ${idx + 1}`;
         return h("button", {
           type: "button",
           role: "listitem",
           className: `vidu-seg-card${active ? " active" : ""}`,
+          style: `flex: ${segDur} 1 180px`,
           onclick: () => selectViduSegment(idx, {seek: true}),
         },
           h("div", {className: "vidu-seg-card-top"},
@@ -1289,12 +1454,18 @@ import {
       if ($("vidu-refine-prompt")) $("vidu-refine-prompt").hidden = !hasSegPrompt;
       if ($("vidu-refine-row")) $("vidu-refine-row").hidden = !hasSegPrompt;
     }
+    renderViduStructuredPrompt();
   };
 
   const applyModeVisibility = () => {
     const vidu = state.mode === "Vidu S3";
-    const viduControls = $("vidu-controls");
-    if (viduControls) viduControls.hidden = !vidu;
+    if ($("editor")) $("editor").dataset.remakeMode = vidu ? "vidu" : "viggle";
+    const viduSummary = $("vidu-bar-summary");
+    if (viduSummary) viduSummary.hidden = !vidu;
+    const viduDrawer = $("vidu-engine-drawer");
+    if (viduDrawer) viduDrawer.hidden = !(vidu && state.viduEngineDrawerOpen);
+    const viduZero = $("vidu-zero-repaint-chip");
+    if (viduZero) viduZero.hidden = !vidu;
     const viduPanel = $("vidu-segments-panel");
     if (viduPanel) viduPanel.hidden = !vidu;
     const viduBar = $("vidu-seg-bar");
@@ -1302,6 +1473,7 @@ import {
     if (!vidu) {
       if ($("vidu-refine-prompt")) $("vidu-refine-prompt").hidden = true;
       if ($("vidu-refine-row")) $("vidu-refine-row").hidden = true;
+      renderViduStructuredPrompt();
     }
     const edgeWrap = $("short-edge-wrap");
     if (edgeWrap) edgeWrap.hidden = vidu;
@@ -2064,6 +2236,7 @@ import {
     $("keep-rest").addEventListener("change", (event) => {
       state.keepRest = event.target.checked;
       renderTimeline();
+      renderViduSpliceOverview();
       renderAction();
       changed();
       autosave();
@@ -2290,6 +2463,19 @@ import {
         control.textContent = "Write all with AI";
       }
     }));
+    $("vidu-engine-toggle")?.addEventListener("click", () => {
+      state.viduEngineDrawerOpen = !state.viduEngineDrawerOpen;
+      if ($("vidu-engine-drawer")) $("vidu-engine-drawer").hidden = !state.viduEngineDrawerOpen;
+      $("vidu-engine-toggle").setAttribute("aria-expanded", String(state.viduEngineDrawerOpen));
+      queueFit();
+    });
+    for (const btn of document.querySelectorAll("#vidu-prompt-view-seg [data-vidu-pv]")) {
+      btn.addEventListener("click", () => {
+        state.viduPromptView = btn.dataset.viduPv;
+        renderViduStructuredPrompt();
+        queueFit();
+      });
+    }
     $("vidu-variant")?.addEventListener("change", (event) => {
       state.viduVariant = event.target.value;
       savePrefs();
@@ -2299,17 +2485,20 @@ import {
     $("vidu-resolution")?.addEventListener("change", (event) => {
       state.viduResolution = event.target.value;
       savePrefs();
+      renderViduEngineSummaryAndPipeline();
       queueCheck();
     });
     $("vidu-seed")?.addEventListener("change", (event) => {
       state.viduSeed = Math.max(0, Math.round(Number(event.target.value) || 0));
       event.target.value = String(state.viduSeed);
       savePrefs();
+      renderViduEngineSummaryAndPipeline();
       queueCheck();
     });
     $("vidu-draft")?.addEventListener("change", (event) => {
       state.viduDraft = event.target.checked;
       savePrefs();
+      renderViduEngineSummaryAndPipeline();
       renderAction();
       queueCheck();
     });

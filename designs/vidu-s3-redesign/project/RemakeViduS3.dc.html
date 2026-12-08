@@ -1,0 +1,680 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Remake · Vidu S3 Continuous Editing</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #6ee3c5; text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid #22b595;
+  outline-offset: 2px;
+}
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 14px;">
+  <div style="width: 100%; max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px;">
+
+    <!-- Slim Unified Remake Header -->
+    <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 14px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px;">
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <div style="width: 34px; height: 34px; border-radius: 9px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: flex; align-items: center; justify-content: center;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}};">Remake · Vidu S3</h1>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.muted}}; font-size: 11px; font-weight: 600;">Powered by Vidu S3</span>
+            </div>
+            <span style="font-size: 12px; color: {{t.muted}};">street_dancer_cut02.mp4 · 18.5s source · 0–2 raw refs per segment</span>
+          </div>
+        </div>
+
+        <div style="width: 1px; height: 28px; background: {{t.border}};"></div>
+
+        <!-- Clean Mode Switcher: separates Vidu S3 cleanly from Viggle Swap/Edit -->
+        <div role="group" aria-label="Remake engine mode" style="display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+          <button type="button" onClick="{{modeVidu}}" style="min-height: 30px; padding: 0 11px; border-radius: 6px; border: 0; background: {{modeViduBg}}; color: {{modeViduInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Vidu S3 Editing</button>
+          <button type="button" onClick="{{modeSwap}}" style="min-height: 30px; padding: 0 10px; border-radius: 6px; border: 0; background: {{modeSwapBg}}; color: {{modeSwapInk}}; font-size: 12px; font-weight: 600; cursor: pointer;">Viggle Swap</button>
+          <button type="button" onClick="{{modeEdit}}" style="min-height: 30px; padding: 0 10px; border-radius: 6px; border: 0; background: {{modeEditBg}}; color: {{modeEditInk}}; font-size: 12px; font-weight: 600; cursor: pointer;">Viggle Edit</button>
+        </div>
+      </div>
+
+      <!-- Right Controls & Cross-Board Links -->
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <nav aria-label="Vidu S3 surfaces" style="display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+          <a href="Main.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Avatar</a>
+          <a href="RemakeViduS3.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 700; text-decoration: none;">Remake S3</a>
+          <a href="PipelineAndCache.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">GPU &amp; Cache</a>
+          <a href="EcosystemHandoffs.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Handoffs</a>
+        </nav>
+
+        <button type="button" onClick="{{toggleEngineDrawer}}" aria-expanded="{{engineDrawerOpen}}" style="min-height: 36px; padding: 0 11px; border-radius: 9px; background: {{enginePillBg}}; border: 1px solid {{enginePillBorder}}; color: {{enginePillInk}}; display: inline-flex; align-items: center; gap: 7px; cursor: pointer; font-size: 12px; font-weight: 600;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
+          <span style="font-family: 'IBM Plex Mono', monospace;">{{engineSummary}}</span>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+
+        <button type="button" onClick="{{triggerPrimary}}" style="min-height: 38px; padding: 0 16px; border-radius: 9px; background: {{t.accent}}; border: 1px solid {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; gap: 7px; cursor: pointer; font-size: 13px; font-weight: 700;">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+          <span>{{primaryLabel}}</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Collapsible Vidu S3 Engine & Draft Settings Drawer -->
+    <sc-if value="{{engineDrawerOpen}}" hint-placeholder-val="{{ false }}">
+      <section aria-label="Vidu S3 Editing engine settings" style="padding: 12px 16px; background: {{t.surface}}; border: 1px solid {{t.accent}}; border-radius: 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 18px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 14px;">
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Editing Backbone</span>
+            <div style="display: inline-flex; gap: 4px; padding: 3px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+              <button type="button" onClick="{{pickMini}}" style="min-height: 28px; padding: 0 10px; border-radius: 6px; border: 0; background: {{miniBtnBg}}; color: {{miniBtnInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Mini · 16.8 GB</button>
+              <button type="button" onClick="{{pickPro}}" style="min-height: 28px; padding: 0 10px; border-radius: 6px; border: 0; background: {{proBtnBg}}; color: {{proBtnInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Pro MoE · 76.1 GB</button>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Resolution Preset</span>
+            <div style="display: inline-flex; gap: 4px;">
+              <button type="button" onClick="{{pickRes384}}" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{res384Border}}; background: {{res384Bg}}; color: {{res384Ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600; cursor: pointer;">384 → 768</button>
+              <button type="button" onClick="{{pickRes512}}" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{res512Border}}; background: {{res512Bg}}; color: {{res512Ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600; cursor: pointer;">512 → 1080p</button>
+              <button type="button" onClick="{{pickRes720p}}" style="min-height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid {{res720Border}}; background: {{res720Bg}}; color: {{res720Ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600; cursor: pointer;">720p → 1440p</button>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Seed &amp; Draft Cache</span>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="padding: 4px 9px; border-radius: 7px; background: {{t.bg}}; border: 1px solid {{t.border}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: {{t.text}};">Seed 42</span>
+              <label style="display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 10px; border-radius: 7px; background: {{draftToggleBg}}; border: 1px solid {{draftToggleBorder}}; color: {{draftToggleInk}}; font-size: 12px; font-weight: 600; cursor: pointer;">
+                <input type="checkbox" checked="{{draftMode}}" onChange="{{toggleDraftMode}}" style="accent-color: #22b595;" />
+                <span>Fast draft (1×)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div style="display: flex; align-items: center; gap: 10px;">
+          <span style="padding: 4px 10px; border-radius: 999px; background: {{gpuFitBg}}; border: 1px solid {{gpuFitBorder}}; color: {{gpuFitInk}}; font-size: 12px; font-weight: 600;">{{gpuFitText}}</span>
+          <button type="button" onClick="{{clearCacheAction}}" style="min-height: 32px; padding: 0 10px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.muted}}; font-size: 12px; font-weight: 600; cursor: pointer;">{{cacheBtnLabel}}</button>
+        </div>
+      </section>
+    </sc-if>
+
+    <!-- Mode Comparison Callout when user clicks Viggle Swap/Edit in prototype -->
+    <sc-if value="{{isVigglePreview}}" hint-placeholder-val="{{ false }}">
+      <div style="padding: 10px 14px; border-radius: 10px; background: {{t.infoBg}}; border: 1px solid {{t.infoLine}}; color: {{t.infoInk}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; font-weight: 600;">
+        <span>Viewing Viggle mode contrast: Viggle requires 3.75–14.4s window splits, frame extraction, GPT Image repainting &amp; pinning. Switch back to Vidu S3 for continuous zero-repaint editing.</span>
+        <button type="button" onClick="{{modeVidu}}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; background: {{t.accent}}; border: 0; color: {{t.accentInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Return to Vidu S3</button>
+      </div>
+    </sc-if>
+
+    <!-- Live Action Feedback -->
+    <sc-if value="{{hasToast}}" hint-placeholder-val="{{ false }}">
+      <div role="status" style="padding: 9px 14px; border-radius: 10px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; font-weight: 600;">
+        <span>{{toastText}}</span>
+        <button type="button" onClick="{{dismissToast}}" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid {{t.accent}}; background: transparent; color: {{t.ink}}; font-size: 11.5px; font-weight: 700; cursor: pointer;">Dismiss</button>
+      </div>
+    </sc-if>
+
+    <!-- Main 2-Column Editing Workspace -->
+    <div style="display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start;">
+
+      <!-- LEFT COLUMN: Wipe-Compare Video Stage + Continuous Selection & Timed Segments -->
+      <div style="flex: 999 1 620px; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
+
+        <!-- Viewer Panel -->
+        <section aria-label="Video comparison viewer" style="background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; overflow: hidden; display: flex; flex-direction: column;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid {{t.border}};">
+            <div role="group" aria-label="Viewer tab" style="display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+              <button type="button" onClick="{{tabSource}}" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: 0; background: {{tabSourceBg}}; color: {{tabSourceInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Source</button>
+              <button type="button" onClick="{{tabResult}}" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: 0; background: {{tabResultBg}}; color: {{tabResultInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Result (Draft 1×)</button>
+              <button type="button" onClick="{{tabWipe}}" style="min-height: 28px; padding: 0 11px; border-radius: 6px; border: 0; background: {{tabWipeBg}}; color: {{tabWipeInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Wipe Compare</button>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="padding: 3px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-size: 11.5px; font-weight: 600;">Zero keyframe repainting</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; color: {{t.muted}};">1920×1080 · 24 fps · Audio preserved</span>
+            </div>
+          </div>
+
+          <!-- Draft 1x Cached Banner -->
+          <sc-if value="{{showDraftBanner}}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 9px 14px; background: {{t.warnBg}}; border-bottom: 1px solid {{t.warnLine}}; color: {{t.warnInk}};">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.surface}}; border: 1px solid {{t.warnLine}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; color: {{t.warnInk}};">DRAFT 1× CACHED</span>
+                <span style="font-size: 12.5px; font-weight: 600;">Seg 2 modified — click <strong>Regen only Seg 2</strong> in inspector to patch in place, or refine full clip to 2× HD.</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <button type="button" onClick="{{triggerRefine}}" style="min-height: 30px; padding: 0 12px; border-radius: 7px; background: {{t.accent}}; border: 1px solid {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Refine draft to 2× HD</button>
+                <button type="button" onClick="{{clearCacheAction}}" style="min-height: 30px; padding: 0 10px; border-radius: 7px; background: transparent; border: 1px solid {{t.warnLine}}; color: {{t.warnInk}}; font-size: 12px; font-weight: 600; cursor: pointer;">Clear</button>
+              </div>
+            </div>
+          </sc-if>
+
+          <!-- Interactive Wipe / Video Preview Viewport -->
+          <div style="position: relative; background: #070d0b; min-height: 310px; padding: 18px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px;">
+            <div style="position: relative; width: 100%; height: 266px; border-radius: 11px; overflow: hidden; border: 1px solid #2a463c; display: flex;">
+              <!-- Left Side (Source) -->
+              <div style="width: {{wipeLeftWidth}}; background: #141b1e; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; border-right: {{wipeDividerBorder}};">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <span style="padding: 3px 8px; border-radius: 6px; background: rgba(7,13,11,0.85); color: #dce7e2; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 600;">SOURCE · ORIGINAL</span>
+                </div>
+                <div style="display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;">
+                  <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="#8da8a0" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><path d="M9 10h6l2 5M12 10v6l-3 5M12 16l3 5"/></svg>
+                  <span style="font-size: 12px; color: #b9ccc5;">Dancer in grey hoodie · Concrete alley</span>
+                </div>
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #8da8a0;">Camera + Motion Locked</span>
+              </div>
+
+              <!-- Right Side (Vidu S3 Edited Result) -->
+              <sc-if value="{{showRightPane}}" hint-placeholder-val="{{ true }}">
+                <div style="flex: 1 1 0; background: #0f2420; padding: 14px; display: flex; flex-direction: column; justify-content: space-between; overflow: hidden;">
+                  <div style="display: flex; justify-content: flex-end; gap: 6px;">
+                    <span style="padding: 3px 8px; border-radius: 6px; background: #15352d; border: 1px solid #22b595; color: #7ce6ca; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700;">VIDU S3 · SEG {{activeSegNum}} ({{activeSegModeShort}})</span>
+                  </div>
+                  <div style="display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center;">
+                    <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="#6ee3c5" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><path d="M9 10h6l2 5M12 10v6l-3 5M12 16l3 5"/></svg>
+                    <span style="font-size: 12.5px; font-weight: 600; color: #ecf3ef;">{{activeStageResultDesc}}</span>
+                  </div>
+                  <div style="display: flex; justify-content: flex-end;">
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #7ce6ca;">{{activeSegCacheTag}}</span>
+                  </div>
+                </div>
+              </sc-if>
+            </div>
+
+            <!-- Interactive Wipe Slider Control when in Wipe mode -->
+            <sc-if value="{{isWipeMode}}" hint-placeholder-val="{{ true }}">
+              <div style="display: flex; align-items: center; gap: 10px; padding: 0 4px;">
+                <label for="wipe-slider" style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: #a3bdb2;">Wipe Split</label>
+                <input id="wipe-slider" type="range" min="15" max="85" value="{{wipePct}}" onChange="{{onWipeChange}}" style="flex: 1 1 200px; accent-color: #22b595; cursor: pointer;" />
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: #7ce6ca;">{{wipePct}}%</span>
+              </div>
+            </sc-if>
+          </div>
+
+          <!-- Transport Bar -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-top: 1px solid {{t.border}};">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <button type="button" onClick="{{togglePlay}}" aria-label="Play or pause" style="width: 34px; height: 34px; border-radius: 8px; background: {{t.accent}}; border: 0; color: {{t.accentInk}}; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              </button>
+              <span style="padding: 4px 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.border}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 600; color: {{t.text}};">{{playheadTc}}</span>
+              <span style="font-size: 12px; color: {{t.muted}};">In selection: {{activeSegRange}}</span>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+              <label style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 7px; background: {{spliceBg}}; border: 1px solid {{spliceBorder}}; color: {{spliceInk}}; font-size: 12px; font-weight: 600; cursor: pointer;">
+                <input type="checkbox" checked="{{reuseRest}}" onChange="{{toggleReuseRest}}" style="accent-color: #22b595;" />
+                <span>Reuse rest of video</span>
+              </label>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: {{t.muted}};">{{spliceSummary}}</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Continuous Timed Edit Segments Panel -->
+        <section aria-label="Continuous timed edit segments" style="background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: {{t.text}};">Continuous Timed Edit Segments</h2>
+                <span style="padding: 2px 8px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.border}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{t.muted}};">Selection 2.0–14.0s (12.0s) · No window splits</span>
+              </div>
+              <span style="font-size: 12px; color: {{t.muted}};">Swap prompts &amp; 0–2 raw reference images mid-video while keeping the 2× HD Refiner decode seamless.</span>
+            </div>
+
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+              <button type="button" onClick="{{splitPlayheadAction}}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12px; font-weight: 600; cursor: pointer;">Split at playhead</button>
+              <button type="button" onClick="{{addSegAction}}" style="min-height: 28px; padding: 0 9px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12px; font-weight: 600; cursor: pointer;">+ Add segment</button>
+              <button type="button" onClick="{{writeAllAction}}" style="min-height: 28px; padding: 0 10px; border-radius: 7px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; font-size: 12px; font-weight: 700; cursor: pointer;">Write all with AI</button>
+            </div>
+          </div>
+
+          <!-- Source Span Overview Bar (showing Reuse Rest splice regions) -->
+          <div style="display: flex; flex-direction: column; gap: 4px;">
+            <div style="display: flex; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; color: {{t.muted}};">
+              <span>0.0s (Source Start)</span>
+              <span>[ 2.0s Edit Start</span>
+              <span>6.5s</span>
+              <span>11.0s</span>
+              <span>14.0s Edit End ]</span>
+              <span>18.5s</span>
+            </div>
+            <div style="height: 16px; border-radius: 6px; background: {{t.raised}}; border: 1px solid {{t.border}}; display: flex; overflow: hidden;">
+              <div style="width: 11%; background: {{untouchedBg}}; border-right: 1px dashed {{t.border}};"></div>
+              <div style="width: 65%; background: {{t.soft}}; border-left: 2px solid {{t.accent}}; border-right: 2px solid {{t.accent}}; display: flex; align-items: center; justify-content: center; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700; color: {{t.ink}};">ACTIVE VIDU S3 EDIT SPAN (12.0s)</div>
+              <div style="flex: 1 1 0; background: {{untouchedBg}};"></div>
+            </div>
+          </div>
+
+          <!-- Proportional Timed Segments Strip (37.5% / 37.5% / 25%) -->
+          <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+            <sc-for list="{{segments}}" as="sg" hint-placeholder-count="3">
+              <button type="button" onClick="{{sg.pick}}" style="flex: {{sg.flexWeight}}; min-width: 185px; padding: 10px 12px; border-radius: 10px; background: {{sg.bg}}; border: {{sg.border}}; text-align: left; display: flex; flex-direction: column; gap: 6px; cursor: pointer;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%;">
+                  <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; color: {{t.text}};">{{sg.range}}</span>
+                  <span style="padding: 1px 7px; border-radius: 999px; background: {{sg.statusBg}}; color: {{sg.statusInk}}; font-size: 10.5px; font-weight: 700;">{{sg.status}}</span>
+                </div>
+                <strong style="font-size: 13px; color: {{t.text}};">{{sg.title}}</strong>
+                <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; font-size: 11.5px; color: {{t.muted}};">
+                  <span>{{sg.refMode}}</span>
+                  <span style="font-family: 'IBM Plex Mono', monospace;">6/6 sec</span>
+                </div>
+              </button>
+            </sc-for>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT COLUMN: Focused Segment Inspector (0-2 Raw Refs + 6-Section Contract + Partial Regen) -->
+      <aside aria-label="Segment inspector" style="flex: 1 1 390px; min-width: 0; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; overflow: hidden;">
+
+        <!-- Segment Scope & Fast Iterate Header -->
+        <div style="padding: 12px 15px; border-bottom: 1px solid {{t.border}}; background: {{t.raised}}; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="padding: 3px 8px; border-radius: 999px; background: {{t.soft}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700;">Seg {{activeSegNum}} / 3</span>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 12.5px; font-weight: 700; color: {{t.text}};">{{activeSegRange}}</span>
+            </div>
+            <span style="padding: 3px 8px; border-radius: 999px; background: {{segModePillBg}}; color: {{segModePillInk}}; font-size: 11px; font-weight: 700;">{{activeSegModeFull}}</span>
+          </div>
+
+          <!-- Fast Iterate & Single-Segment Partial Regen -->
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 9px; background: {{t.surface}}; border: 1px solid {{t.border}};">
+            <span style="font-size: 12px; color: {{t.muted}}; flex: 1 1 160px;">{{partialRegenHint}}</span>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <button type="button" onClick="{{testSegAction}}" style="min-height: 30px; padding: 0 10px; border-radius: 7px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12px; font-weight: 600; cursor: pointer;">Test seg (1×)</button>
+              <sc-if value="{{showPartialRegen}}" hint-placeholder-val="{{ true }}">
+                <button type="button" onClick="{{regenOnlySegAction}}" style="min-height: 30px; padding: 0 11px; border-radius: 7px; background: {{t.accent}}; border: 1px solid {{t.accent}}; color: {{t.accentInk}}; font-size: 12px; font-weight: 700; cursor: pointer;">Regen only Seg {{activeSegNum}}</button>
+              </sc-if>
+            </div>
+          </div>
+        </div>
+
+        <!-- 0-2 Raw Reference Slots (Interactive toggle to demonstrate TV2V vs 1-2 Refs) -->
+        <div style="padding: 12px 15px; border-bottom: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 8px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span style="font-size: 12.5px; font-weight: 700; color: {{t.text}};">Raw Reference Images (0–2 · No Repainting)</span>
+            <button type="button" onClick="{{cycleSegRefs}}" style="min-height: 26px; padding: 0 8px; border-radius: 6px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 11.5px; font-weight: 600; cursor: pointer;">Cycle 0 / 1 / 2 refs</button>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;">
+            <!-- Slot 1 -->
+            <div style="padding: 9px 10px; border-radius: 9px; background: {{slot1Bg}}; border: {{slot1Border}}; display: flex; align-items: center; gap: 9px;">
+              <div style="width: 36px; height: 36px; border-radius: 7px; background: {{slot1Swatch}}; border: 1px solid {{t.border}}; flex: none; display: flex; align-items: center; justify-content: center; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700; color: #ecf3ef;">IMG1</div>
+              <div style="display: flex; flex-direction: column; min-width: 0;">
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; color: {{slot1Ink}};">&lt;Image1&gt;</span>
+                <span style="font-size: 11.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{slot1Name}}</span>
+              </div>
+            </div>
+
+            <!-- Slot 2 -->
+            <div style="padding: 9px 10px; border-radius: 9px; background: {{slot2Bg}}; border: {{slot2Border}}; display: flex; align-items: center; gap: 9px;">
+              <div style="width: 36px; height: 36px; border-radius: 7px; background: {{slot2Swatch}}; border: 1px solid {{t.border}}; flex: none; display: flex; align-items: center; justify-content: center; font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700; color: #ecf3ef;">IMG2</div>
+              <div style="display: flex; flex-direction: column; min-width: 0;">
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; color: {{slot2Ink}};">&lt;Image2&gt;</span>
+                <span style="font-size: 11.5px; color: {{t.muted}}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{{slot2Name}}</span>
+              </div>
+            </div>
+          </div>
+          <span style="font-size: 11.5px; color: {{t.muted}};">Drop raw outfit, character, prop, or backdrop assets. Leave empty for pure text-only TV2V.</span>
+        </div>
+
+        <!-- 6-Section Editing Prompt Contract -->
+        <div style="padding: 12px 15px; display: flex; flex-direction: column; gap: 10px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <span style="font-size: 12.5px; font-weight: 700; color: {{t.text}};">6-Section Editing Contract</span>
+            <div role="group" aria-label="Prompt editor view" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+              <button type="button" onClick="{{modeStructured}}" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 0; background: {{structBg}}; color: {{structInk}}; font-size: 11.5px; font-weight: 700; cursor: pointer;">Structured</button>
+              <button type="button" onClick="{{modeRaw}}" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 0; background: {{rawBg}}; color: {{rawInk}}; font-size: 11.5px; font-weight: 700; cursor: pointer;">Raw 6-Section</button>
+            </div>
+          </div>
+
+          <!-- Surgical Refinement Bar -->
+          <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+            <input type="text" value="{{refineHint}}" aria-label="Surgical segment refinement note" style="flex: 1 1 180px; min-height: 34px; padding: 5px 10px; border-radius: 8px; background: {{t.bg}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12.5px;" />
+            <button type="button" onClick="{{refineSegPromptAction}}" style="min-height: 34px; padding: 0 10px; border-radius: 8px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; font-size: 12px; font-weight: 700; cursor: pointer;">Refine Seg {{activeSegNum}}</button>
+          </div>
+
+          <!-- 6-Section Validation Badges -->
+          <div style="display: flex; flex-wrap: wrap; gap: 5px;">
+            <sc-for list="{{sectionPills}}" as="sp" hint-placeholder-count="6">
+              <span style="padding: 2px 7px; border-radius: 5px; background: {{t.soft}}; color: {{t.ink}}; font-size: 10.5px; font-weight: 600;">{{sp.label}}</span>
+            </sc-for>
+            <span style="padding: 2px 7px; border-radius: 5px; background: {{t.infoBg}}; color: {{t.infoInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 600;">{{tagCheckLabel}}</span>
+          </div>
+
+          <sc-if value="{{isStructured}}" hint-placeholder-val="{{ true }}">
+            <div style="display: flex; flex-direction: column; gap: 8px;">
+              <div style="padding: 9px 11px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 3px;">
+                <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: {{t.ink}};">Multimodal Input &amp; Static Description</span>
+                <p style="margin: 0; font-size: 12.5px; line-height: 1.48; color: {{t.text}};">{{segStaticText}}</p>
+              </div>
+              <div style="padding: 9px 11px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 3px;">
+                <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: {{t.muted}};">Retention Analysis &amp; Shot Overview</span>
+                <p style="margin: 0; font-size: 12.5px; line-height: 1.48; color: {{t.text}};">{{segRetentionText}}</p>
+              </div>
+              <div style="padding: 9px 11px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 3px;">
+                <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: {{t.muted}};">Visual Style &amp; Frame Overlays</span>
+                <p style="margin: 0; font-size: 12px; line-height: 1.45; color: {{t.muted}};">{{segStyleText}}</p>
+              </div>
+            </div>
+          </sc-if>
+
+          <sc-if value="{{isRaw}}" hint-placeholder-val="{{ false }}">
+            <pre style="margin: 0; padding: 11px 12px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.border}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; line-height: 1.55; color: {{t.text}}; white-space: pre-wrap;">{{segRawText}}</pre>
+          </sc-if>
+        </div>
+      </aside>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"gpuProfile":{"editor":"enum","options":["rtx6000","h200","b300"],"default":"rtx6000"},"$preview":{"width":1440,"height":1120}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      remakeMode: 'vidu',
+      viewerTab: 'wipe',
+      wipePct: 48,
+      activeSeg: 1,
+      seg2RefOverride: null,
+      promptMode: 'structured',
+      engineDrawerOpen: false,
+      variant: 'mini',
+      resolution: '512',
+      draftMode: true,
+      reuseRest: true,
+      playing: false,
+      cacheCleared: false,
+      seg2Patched: false,
+      toastText: ''
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const gpu = this.props.gpuProfile ?? 'rtx6000';
+    const t = isLight ? {
+      bg: '#f2f5f3',
+      surface: '#ffffff',
+      raised: '#eaf2ee',
+      border: '#cfdcd6',
+      text: '#162421',
+      muted: '#425650',
+      accent: '#077664',
+      accentInk: '#ffffff',
+      soft: '#dff0ea',
+      ink: '#044f43',
+      warnBg: '#fbf0d8',
+      warnLine: '#b88424',
+      warnInk: '#633d00',
+      infoBg: '#e1f2fc',
+      infoLine: '#4a9bc7',
+      infoInk: '#0e496b'
+    } : {
+      bg: '#0b1310',
+      surface: '#121e1a',
+      raised: '#192923',
+      border: '#273d35',
+      text: '#ecf3ef',
+      muted: '#a3bdb2',
+      accent: '#22b595',
+      accentInk: '#041a15',
+      soft: '#15352d',
+      ink: '#7ce6ca',
+      warnBg: '#35280d',
+      warnLine: '#c99635',
+      warnInk: '#fce3a1',
+      infoBg: '#11293a',
+      infoLine: '#387ea8',
+      infoInk: '#8cd4f8'
+    };
+
+    const segData = [
+      {
+        range: '0.0–4.5s',
+        flexWeight: '3 1 190px',
+        title: 'Seg 1 · Techwear Jacket Swap',
+        defaultRefs: 1,
+        slot1: { name: 'cobalt_tech_jacket.png', swatch: '#1d4468' },
+        slot2: null,
+        status: 'Cached 1×',
+        isModified: false,
+        stageDesc: 'Dancer wears <Image1> cobalt techwear jacket · Concrete alley preserved',
+        staticText: '<Image1>: Matte cobalt techwear shell jacket with silver zip seams. Replace dancer hoodie with <Image1> while preserving face, proportions, and footwear.',
+        retentionText: 'Preserve exact choreography, handheld camera whip-pan, natural overcast concrete shadows, and original street ambiance audio.',
+        styleText: 'Visual Style: Documentary street cinema · Frame Overlays: Clean frame without overlays.',
+        refineHint: 'e.g. sharper fabric creases under shoulder movement...',
+        raw: '# Multimodal Input Description\n<Image1>: Cobalt techwear shell jacket.\n# Visual Style\nDocumentary 35mm street cinema.\n# Static Description\nDancer wearing <Image1>, natural concrete alley.\n# Retention Analysis\nKeep original choreography, face, and camera motion.\n# Shot Overview\nLow-angle tracking wide shot.\n# Frame Overlays\nClean frame without overlays.'
+      },
+      {
+        range: '4.5–9.0s',
+        flexWeight: '3 1 190px',
+        title: 'Seg 2 · Cyber Jacket + Rainy Alley',
+        defaultRefs: 2,
+        slot1: { name: 'cobalt_tech_jacket.png', swatch: '#1d4468' },
+        slot2: { name: 'neon_rain_alley.jpg', swatch: '#4a2b5e' },
+        status: this.state.seg2Patched ? 'Patched 1×' : 'Modified · Patch Ready',
+        isModified: !this.state.seg2Patched,
+        stageDesc: 'Dancer in <Image1> jacket inside <Image2> rain-slick neon alley',
+        staticText: '<Image1>: Cobalt techwear jacket. <Image2>: Rain-slick Tokyo side alley with cyan/amber signage. Keep <Image1> outfit and transform street into <Image2> with wet reflections.',
+        retentionText: 'Maintain identical spin timing, foot placement, and tracking dolly speed from source video; only relight floor reflections to match <Image2>.',
+        styleText: 'Visual Style: Night-rain neon cinema · Frame Overlays: Clean frame without overlays.',
+        refineHint: 'e.g. make jacket darker, keep rain reflections subtle...',
+        raw: '# Multimodal Input Description\n<Image1>: Cobalt techwear jacket. <Image2>: Rain-slick neon alley.\n# Visual Style\nAnamorphic night-rain cinema.\n# Static Description\nDancer wearing <Image1> inside <Image2> wet alley.\n# Retention Analysis\nPreserve exact choreography, body silhouette, and tracking camera.\n# Shot Overview\nContinuous mid-wide tracking shot.\n# Frame Overlays\nClean frame without overlays.'
+      },
+      {
+        range: '9.0–12.0s',
+        flexWeight: '2 1 160px',
+        title: 'Seg 3 · Monochrome Freeze Finale',
+        defaultRefs: 0,
+        slot1: null,
+        slot2: null,
+        status: 'Cached 1×',
+        isModified: false,
+        stageDesc: 'High-contrast silver-gelatin monochrome grade (Pure TV2V)',
+        staticText: 'No reference images attached (text-only TV2V). Carry over dancer silhouette and rain droplets in crisp high-contrast silver-gelatin monochrome.',
+        retentionText: 'Preserve final freeze pose, camera slow push-in, and clean drum outro from source clip.',
+        styleText: 'Visual Style: High-contrast 35mm monochrome film grain · Frame Overlays: Clean frame without overlays.',
+        refineHint: 'e.g. softer film grain, brighter rim highlight...',
+        raw: '# Multimodal Input Description\nNone (text-only TV2V).\n# Visual Style\nHigh-contrast silver-gelatin monochrome film.\n# Static Description\nDancer in dramatic rim light, fine rain droplets.\n# Retention Analysis\nMaintain exact final pose and slow push-in.\n# Shot Overview\nMedium close-up final hold.\n# Frame Overlays\nClean frame without overlays.'
+      }
+    ];
+
+    const idx = this.state.activeSeg;
+    const cur = segData[idx];
+    const refCount = idx === 1 && this.state.seg2RefOverride !== null ? this.state.seg2RefOverride : cur.defaultRefs;
+
+    const segments = segData.map((sg, i) => {
+      const sel = i === idx;
+      const rc = i === 1 && this.state.seg2RefOverride !== null ? this.state.seg2RefOverride : sg.defaultRefs;
+      const refMode = rc === 0 ? 'TV2V · Text-only' : (rc === 1 ? '1 Ref · <Image1>' : '2 Refs · <Image1> <Image2>');
+      return {
+        range: sg.range,
+        flexWeight: sg.flexWeight,
+        title: sg.title,
+        refMode: refMode,
+        status: sg.status,
+        bg: sel ? t.soft : t.raised,
+        border: sel ? '1.5px solid ' + t.accent : '1px solid ' + t.border,
+        statusBg: sg.isModified ? t.warnBg : t.surface,
+        statusInk: sg.isModified ? t.warnInk : t.ink,
+        pick: () => this.setState({ activeSeg: i })
+      };
+    });
+
+    const isPro = this.state.variant === 'pro';
+    let gpuFitText = 'RTX PRO 6000 (96 GB) · Mini INT8 (16.8 GB) fits cleanly';
+    let gpuFitBg = t.soft;
+    let gpuFitBorder = t.accent;
+    let gpuFitInk = t.ink;
+    if (gpu === 'rtx6000' && isPro) {
+      gpuFitText = 'RTX PRO 6000 (96 GB) · Pro W4A8 (76.1 GB) tight (H200+ recommended)';
+      gpuFitBg = t.warnBg;
+      gpuFitBorder = t.warnLine;
+      gpuFitInk = t.warnInk;
+    } else if (gpu === 'h200') {
+      gpuFitText = isPro ? 'H200 (141 GB) · Pro MoE W4A8 recommended' : 'H200 (141 GB) · Mini INT8 fast headroom';
+    } else if (gpu === 'b300') {
+      gpuFitText = isPro ? 'B300 (288 GB) · Pro MoE W4A8 ready' : 'B300 (288 GB) · Mini auto-uses BF16';
+    }
+
+    const resMap = { '384': '384 → 768', '512': '512 → 1080p', '720p': '720p → 1440p' };
+    const engineSummary = (isPro ? 'Pro W4A8' : (gpu === 'b300' ? 'Mini BF16' : 'Mini INT8')) + ' · ' + resMap[this.state.resolution] + (this.state.draftMode ? ' · Draft 1×' : ' · 2× HD');
+
+    const isSource = this.state.viewerTab === 'source';
+    const isResult = this.state.viewerTab === 'result';
+    const isWipe = this.state.viewerTab === 'wipe';
+
+    const hasSlot1 = refCount >= 1;
+    const hasSlot2 = refCount >= 2;
+
+    const sectionPills = ['Multimodal', 'Visual Style', 'Static', 'Retention', 'Shot', 'Overlays'].map((label) => ({ label: label }));
+
+    return {
+      t: t,
+      modeViduBg: this.state.remakeMode === 'vidu' ? t.soft : 'transparent',
+      modeViduInk: this.state.remakeMode === 'vidu' ? t.ink : t.muted,
+      modeSwapBg: this.state.remakeMode === 'swap' ? t.soft : 'transparent',
+      modeSwapInk: this.state.remakeMode === 'swap' ? t.ink : t.muted,
+      modeEditBg: this.state.remakeMode === 'edit' ? t.soft : 'transparent',
+      modeEditInk: this.state.remakeMode === 'edit' ? t.ink : t.muted,
+      isVigglePreview: this.state.remakeMode !== 'vidu',
+      engineDrawerOpen: this.state.engineDrawerOpen,
+      engineSummary: engineSummary,
+      enginePillBg: this.state.engineDrawerOpen ? t.soft : t.raised,
+      enginePillBorder: this.state.engineDrawerOpen ? t.accent : t.border,
+      enginePillInk: this.state.engineDrawerOpen ? t.ink : t.text,
+      primaryLabel: !this.state.cacheCleared ? 'Refine draft to 2× HD' : (this.state.draftMode ? 'Draft Edit (1×)' : 'Render 2× HD'),
+      miniBtnBg: !isPro ? t.soft : 'transparent',
+      miniBtnInk: !isPro ? t.ink : t.muted,
+      proBtnBg: isPro ? t.soft : 'transparent',
+      proBtnInk: isPro ? t.ink : t.muted,
+      res384Bg: this.state.resolution === '384' ? t.soft : t.raised,
+      res384Border: this.state.resolution === '384' ? t.accent : t.border,
+      res384Ink: this.state.resolution === '384' ? t.ink : t.muted,
+      res512Bg: this.state.resolution === '512' ? t.soft : t.raised,
+      res512Border: this.state.resolution === '512' ? t.accent : t.border,
+      res512Ink: this.state.resolution === '512' ? t.ink : t.muted,
+      res720Bg: this.state.resolution === '720p' ? t.soft : t.raised,
+      res720Border: this.state.resolution === '720p' ? t.accent : t.border,
+      res720Ink: this.state.resolution === '720p' ? t.ink : t.muted,
+      draftMode: this.state.draftMode,
+      draftToggleBg: this.state.draftMode ? t.soft : t.raised,
+      draftToggleBorder: this.state.draftMode ? t.accent : t.border,
+      draftToggleInk: this.state.draftMode ? t.ink : t.muted,
+      gpuFitText: gpuFitText,
+      gpuFitBg: gpuFitBg,
+      gpuFitBorder: gpuFitBorder,
+      gpuFitInk: gpuFitInk,
+      cacheBtnLabel: this.state.cacheCleared ? 'Cache empty (0 MB)' : 'Clear cache (184.2 MB)',
+      hasToast: Boolean(this.state.toastText),
+      toastText: this.state.toastText,
+      tabSourceBg: isSource ? t.soft : 'transparent',
+      tabSourceInk: isSource ? t.ink : t.muted,
+      tabResultBg: isResult ? t.soft : 'transparent',
+      tabResultInk: isResult ? t.ink : t.muted,
+      tabWipeBg: isWipe ? t.soft : 'transparent',
+      tabWipeInk: isWipe ? t.ink : t.muted,
+      showDraftBanner: !this.state.cacheCleared,
+      wipeLeftWidth: isSource ? '100%' : (isResult ? '0%' : this.state.wipePct + '%'),
+      wipeDividerBorder: isWipe ? '2px solid #22b595' : '0',
+      showRightPane: !isSource,
+      isWipeMode: isWipe,
+      wipePct: this.state.wipePct,
+      activeSegNum: idx + 1,
+      activeSegRange: cur.range,
+      activeSegModeShort: refCount === 0 ? 'TV2V' : refCount + ' REF',
+      activeSegModeFull: refCount === 0 ? 'TV2V · Text-only' : (refCount === 1 ? '1 Ref · <Image1>' : '2 Refs · <Image1> <Image2>'),
+      segModePillBg: refCount === 0 ? t.raised : t.infoBg,
+      segModePillInk: refCount === 0 ? t.muted : t.infoInk,
+      activeStageResultDesc: cur.stageDesc,
+      activeSegCacheTag: this.state.cacheCleared ? 'Ready to render' : (cur.isModified ? 'Edited · Patchable inside cached draft' : 'Cached 1× latent ready'),
+      playheadTc: idx === 0 ? '00:03.8' : (idx === 1 ? '00:08.4' : '00:12.6'),
+      reuseRest: this.state.reuseRest,
+      spliceBg: this.state.reuseRest ? t.soft : t.raised,
+      spliceBorder: this.state.reuseRest ? t.accent : t.border,
+      spliceInk: this.state.reuseRest ? t.ink : t.muted,
+      spliceSummary: this.state.reuseRest ? 'Splices 0–2s + 14–18.5s untouched' : 'Outputs 12.0s selection only',
+      untouchedBg: this.state.reuseRest ? t.raised : t.bg,
+      segments: segments,
+      showPartialRegen: !this.state.cacheCleared,
+      partialRegenHint: !this.state.cacheCleared
+        ? 'Patch ONLY Seg ' + (idx + 1) + ' inside cached draft latent — skips all other segments.'
+        : 'Run a 1× Draft first to enable single-segment in-place patching.',
+      slot1Bg: hasSlot1 ? t.raised : t.bg,
+      slot1Border: hasSlot1 ? '1px solid ' + t.accent : '1px dashed ' + t.border,
+      slot1Swatch: hasSlot1 ? (cur.slot1 ? cur.slot1.swatch : '#1d4468') : t.raised,
+      slot1Ink: hasSlot1 ? t.ink : t.muted,
+      slot1Name: hasSlot1 ? (cur.slot1 ? cur.slot1.name : 'cobalt_tech_jacket.png') : 'Optional · Drop or Media',
+      slot2Bg: hasSlot2 ? t.raised : t.bg,
+      slot2Border: hasSlot2 ? '1px solid ' + t.accent : '1px dashed ' + t.border,
+      slot2Swatch: hasSlot2 ? (cur.slot2 ? cur.slot2.swatch : '#4a2b5e') : t.raised,
+      slot2Ink: hasSlot2 ? t.ink : t.muted,
+      slot2Name: hasSlot2 ? (cur.slot2 ? cur.slot2.name : 'neon_rain_alley.jpg') : 'Optional · Drop or Media',
+      structBg: this.state.promptMode === 'structured' ? t.soft : 'transparent',
+      structInk: this.state.promptMode === 'structured' ? t.ink : t.muted,
+      rawBg: this.state.promptMode === 'raw' ? t.soft : 'transparent',
+      rawInk: this.state.promptMode === 'raw' ? t.ink : t.muted,
+      isStructured: this.state.promptMode === 'structured',
+      isRaw: this.state.promptMode === 'raw',
+      refineHint: cur.refineHint,
+      sectionPills: sectionPills,
+      tagCheckLabel: refCount === 0 ? 'TV2V · 0 tags valid' : (refCount === 1 ? '<Image1> verified' : '<Image1> <Image2> verified'),
+      segStaticText: cur.staticText,
+      segRetentionText: cur.retentionText,
+      segStyleText: cur.styleText,
+      segRawText: cur.raw,
+
+      modeVidu: () => this.setState({ remakeMode: 'vidu' }),
+      modeSwap: () => this.setState({ remakeMode: 'swap' }),
+      modeEdit: () => this.setState({ remakeMode: 'edit' }),
+      toggleEngineDrawer: () => this.setState({ engineDrawerOpen: !this.state.engineDrawerOpen }),
+      pickMini: () => this.setState({ variant: 'mini' }),
+      pickPro: () => this.setState({ variant: 'pro' }),
+      pickRes384: () => this.setState({ resolution: '384' }),
+      pickRes512: () => this.setState({ resolution: '512' }),
+      pickRes720p: () => this.setState({ resolution: '720p' }),
+      toggleDraftMode: () => this.setState({ draftMode: !this.state.draftMode }),
+      toggleReuseRest: () => this.setState({ reuseRest: !this.state.reuseRest }),
+      tabSource: () => this.setState({ viewerTab: 'source' }),
+      tabResult: () => this.setState({ viewerTab: 'result' }),
+      tabWipe: () => this.setState({ viewerTab: 'wipe' }),
+      onWipeChange: (e) => this.setState({ wipePct: Number(e.target.value) }),
+      togglePlay: () => this.setState({ playing: !this.state.playing }),
+      modeStructured: () => this.setState({ promptMode: 'structured' }),
+      modeRaw: () => this.setState({ promptMode: 'raw' }),
+      cycleSegRefs: () => this.setState({ activeSeg: 1, seg2RefOverride: (refCount + 1) % 3 }),
+      clearCacheAction: () => this.setState({ cacheCleared: true, toastText: 'Cleared 184.2 MB of cached Vidu S3-Editing draft latents.' }),
+      dismissToast: () => this.setState({ toastText: '' }),
+      triggerPrimary: () => this.setState({ toastText: !this.state.cacheCleared ? 'Stage 4 Refiner (2× HD) queued on cached draft latent — Backbone skipped, source audio muxed.' : 'Queued continuous Vidu S3-Editing run (' + engineSummary + ').' }),
+      triggerRefine: () => this.setState({ cacheCleared: true, seg2Patched: true, toastText: 'Refined cached draft to 2× HD (1080p) and auto-cleared 184.2 MB draft latent.' }),
+      testSegAction: () => this.setState({ toastText: 'Running isolated 1× draft test for Seg ' + (idx + 1) + ' (' + cur.range + ') only.' }),
+      regenOnlySegAction: () => this.setState({ seg2Patched: true, toastText: 'Patched ONLY Seg ' + (idx + 1) + ' inside cached draft latent — Seg 1 & Seg 3 untouched.' }),
+      splitPlayheadAction: () => this.setState({ toastText: 'Split active segment cleanly at current playhead; inherited active references.' }),
+      addSegAction: () => this.setState({ toastText: 'Appended new timed edit segment with continuity recap from prior segment.' }),
+      writeAllAction: () => this.setState({ toastText: 'Generated continuity-aware 6-section prompts across all 3 timed segments.' }),
+      refineSegPromptAction: () => this.setState({ toastText: 'Surgically refined Seg ' + (idx + 1) + ' prompt while keeping neighboring segments frozen.' })
+    };
+  }
+}
+</script>
+</body>
+</html>

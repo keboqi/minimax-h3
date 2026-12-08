@@ -455,7 +455,22 @@ class AvatarPageApiTests(unittest.TestCase):
             client = TestClient(app)
 
             # First hit the static page to receive the signed owner cookie
-            self.assertEqual(client.get("/avatar/").status_code, 200)
+            page_resp = client.get("/avatar/")
+            self.assertEqual(page_resp.status_code, 200)
+            for dom_id in (
+                "engine-drawer-toggle",
+                "engine-drawer",
+                "avatar-pipeline-strip",
+                "stage-tabs",
+                "cinema-stage",
+                "prompt-view-seg",
+                "prev-beat",
+                "next-beat",
+                "toggle-all-beats",
+                "handoff-pill",
+                "vocal-mode-pill",
+            ):
+                self.assertIn(f'id="{dom_id}"', page_resp.text)
             r0 = client.get("/avatar/api/boot")
             self.assertEqual(r0.status_code, 200)
             boot_data = r0.json()
@@ -689,7 +704,20 @@ class AvatarPageApiTests(unittest.TestCase):
                     self.assertEqual(saved_ref.parent.name, "pictures")
 
                     # Browser user on a different cookie loads the persisted Remake project and reads the stored ref!
-                    self.assertEqual(browser.get("/remake/").status_code, 200)
+                    remake_html = browser.get("/remake/")
+                    self.assertEqual(remake_html.status_code, 200)
+                    for dom_id in (
+                        "vidu-bar-summary",
+                        "vidu-engine-toggle",
+                        "vidu-engine-drawer",
+                        "vidu-pipeline-strip",
+                        "vidu-zero-repaint-chip",
+                        "vidu-splice-overview",
+                        "vidu-prompt-view-seg",
+                        "vidu-tag-check",
+                        "vidu-structured-fields",
+                    ):
+                        self.assertIn(f'id="{dom_id}"', remake_html.text)
                     with patch("h3_ui.engines.remake._source_metadata", return_value=fake_meta):
                         reopened = browser.get(f"/remake/api/vidu/projects/{remake_proj['key']}").json()["project"]
                     self.assertEqual(len(reopened["vidu_segments"]), 2)

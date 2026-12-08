@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cross-Workspace Handoffs &amp; Continuity</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&amp;family=Source+Sans+3:wght@400;500;600;700&amp;family=Space+Grotesk:wght@500;600;700&amp;display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #6ee3c5; text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; color: inherit; }
+button:focus-visible, a:focus-visible { outline: 2px solid #22b595; outline-offset: 2px; }
+</style>
+</helmet>
+
+<div style="width: 100%; min-height: 100vh; background: {{t.bg}}; color: {{t.text}}; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 14px;">
+  <div style="width: 100%; max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px;">
+
+    <!-- Header -->
+    <header style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 14px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px;">
+      <div style="display: flex; align-items: center; gap: 10px;">
+        <div style="width: 34px; height: 34px; border-radius: 9px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; display: flex; align-items: center; justify-content: center;">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 1px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: {{t.text}};">Cross-Workspace Handoffs &amp; Visual Continuity</h1>
+            <span style="padding: 2px 8px; border-radius: 999px; background: {{t.raised}}; border: 1px solid {{t.border}}; color: {{t.muted}}; font-size: 11px; font-weight: 600;">Phase 2 &amp; Phase 3 Ecosystem</span>
+          </div>
+          <span style="font-size: 12px; color: {{t.muted}};">One-click Studio entry points, automatic defaults, Storyboard round-trip &amp; recap.py state tracking</span>
+        </div>
+      </div>
+
+      <nav aria-label="Vidu S3 surfaces" style="display: inline-flex; align-items: center; gap: 3px; padding: 3px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+        <a href="Main.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Avatar</a>
+        <a href="RemakeViduS3.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">Remake S3</a>
+        <a href="PipelineAndCache.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; color: {{t.muted}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; text-decoration: none;">GPU &amp; Cache</a>
+        <a href="EcosystemHandoffs.dc.html" style="min-height: 30px; padding: 0 10px; border-radius: 7px; background: {{t.soft}}; color: {{t.ink}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 700; text-decoration: none;">Handoffs</a>
+      </nav>
+    </header>
+
+    <!-- 4 Source Workspaces Selector Grid -->
+    <section aria-label="Incoming Prism Studio handoff sources" style="display: flex; flex-direction: column; gap: 10px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+        <span style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Select Source Workspace to Preview Handoff Contract</span>
+        <span style="font-size: 12px; color: {{t.muted}};">Every handoff preserves provenance &amp; configures Vidu S3 defaults automatically</span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px;">
+        <sc-for list="{{sources}}" as="src" hint-placeholder-count="4">
+          <button type="button" onClick="{{src.pick}}" style="padding: 13px 14px; border-radius: 12px; background: {{src.bg}}; border: {{src.border}}; text-align: left; display: flex; flex-direction: column; gap: 7px; cursor: pointer;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%;">
+              <strong style="font-family: 'Space Grotesk', sans-serif; font-size: 14.5px; color: {{t.text}};">{{src.name}}</strong>
+              <span style="padding: 2px 8px; border-radius: 999px; background: {{src.pillBg}}; color: {{src.pillInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700;">{{src.target}}</span>
+            </div>
+            <span style="font-size: 12px; line-height: 1.45; color: {{t.muted}};">{{src.summary}}</span>
+            <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{t.ink}}; font-weight: 600;">{{src.cta}}</span>
+          </button>
+        </sc-for>
+      </div>
+    </section>
+
+    <!-- Interactive Handoff Arrival Preview & Round-Trip Spec -->
+    <div style="display: flex; flex-wrap: wrap; gap: 14px; align-items: stretch;">
+
+      <!-- Left: Live Arrival Context Strip & Auto-Wired Defaults -->
+      <section aria-label="Handoff arrival state preview" style="flex: 999 1 580px; min-width: 0; padding: 16px 18px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; gap: 14px;">
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 16px; font-weight: 700; color: {{t.text}};">{{activeSourceTitle}}</h2>
+            <span style="font-size: 12.5px; color: {{t.muted}};">{{activeSourceRoute}}</span>
+          </div>
+          <span style="padding: 4px 10px; border-radius: 999px; background: {{t.infoBg}}; border: 1px solid {{t.infoLine}}; color: {{t.infoInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700;">{{activeAutoRule}}</span>
+        </div>
+
+        <!-- Redesigned In-App Arrival Banner Component -->
+        <div style="padding: 12px 14px; border-radius: 11px; background: {{t.raised}}; border: 1.5px solid {{t.accent}}; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+          <div style="display: flex; flex-direction: column; gap: 3px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span style="padding: 2px 7px; border-radius: 5px; background: {{t.soft}}; color: {{t.ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700;">HANDOFF LINKED</span>
+              <strong style="font-size: 13.5px; color: {{t.text}};">{{arrivalBannerHeadline}}</strong>
+            </div>
+            <span style="font-size: 12px; color: {{t.muted}};">{{arrivalBannerSub}}</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <a href="{{arrivalPrimaryHref}}" style="min-height: 32px; padding: 0 12px; border-radius: 8px; background: {{t.accent}}; color: {{t.accentInk}}; display: inline-flex; align-items: center; font-size: 12px; font-weight: 700; text-decoration: none;">{{arrivalPrimaryCta}}</a>
+            <button type="button" onClick="{{simulateReturn}}" style="min-height: 32px; padding: 0 11px; border-radius: 8px; background: {{t.surface}}; border: 1px solid {{t.border}}; color: {{t.text}}; font-size: 12px; font-weight: 600; cursor: pointer;">{{returnCtaLabel}}</button>
+          </div>
+        </div>
+
+        <!-- Pre-Populated Payload Fields Grid -->
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px;">
+          <sc-for list="{{payloadCards}}" as="pc" hint-placeholder-count="4">
+            <div style="padding: 10px 12px; border-radius: 10px; background: {{t.bg}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: {{t.muted}};">{{pc.k}}</span>
+              <strong style="font-size: 13px; color: {{t.text}};">{{pc.v}}</strong>
+              <span style="font-size: 11.5px; color: {{t.muted}};">{{pc.note}}</span>
+            </div>
+          </sc-for>
+        </div>
+
+        <sc-if value="{{hasReturnFeedback}}" hint-placeholder-val="{{ false }}">
+          <div role="status" style="padding: 9px 12px; border-radius: 9px; background: {{t.soft}}; border: 1px solid {{t.accent}}; color: {{t.ink}}; font-size: 12.5px; font-weight: 600;">
+            {{returnFeedback}}
+          </div>
+        </sc-if>
+      </section>
+
+      <!-- Right: recap.py Visual Continuity State Tracker -->
+      <section aria-label="Visual continuity state tracker" style="flex: 1 1 390px; min-width: 0; padding: 16px 18px; background: {{t.surface}}; border: 1px solid {{t.border}}; border-radius: 14px; display: flex; flex-direction: column; gap: 12px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <div style="display: flex; flex-direction: column; gap: 1px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 15px; font-weight: 700; color: {{t.text}};">Continuity Tracker (recap.py)</h2>
+            <span style="font-size: 12px; color: {{t.muted}};">Persistent state locked across beats; transient pose resets cleanly</span>
+          </div>
+          <div role="group" aria-label="Continuity transition step" style="display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: {{t.raised}}; border: 1px solid {{t.border}};">
+            <button type="button" onClick="{{step12}}" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 0; background: {{s12Bg}}; color: {{s12Ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; cursor: pointer;">B1 → B2</button>
+            <button type="button" onClick="{{step23}}" style="min-height: 26px; padding: 0 8px; border-radius: 6px; border: 0; background: {{s23Bg}}; color: {{s23Ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; cursor: pointer;">B2 → B3</button>
+          </div>
+        </div>
+
+        <!-- Persistent Block -->
+        <div style="padding: 11px 12px; border-radius: 10px; background: {{t.soft}}; border: 1px solid {{t.accent}}; display: flex; flex-direction: column; gap: 7px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.ink}};">Persistent Visual State (Carried Forward)</span>
+            <span style="font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; color: {{t.ink}};">Locked</span>
+          </div>
+          <sc-for list="{{persistentFields}}" as="pf" hint-placeholder-count="4">
+            <div style="display: flex; gap: 8px; font-size: 12px; line-height: 1.4;">
+              <span style="font-family: 'IBM Plex Mono', monospace; font-weight: 700; color: {{t.ink}}; min-width: 82px;">{{pf.k}}</span>
+              <span style="color: {{t.text}};">{{pf.v}}</span>
+            </div>
+          </sc-for>
+        </div>
+
+        <!-- Transient Block -->
+        <div style="padding: 11px 12px; border-radius: 10px; background: {{t.raised}}; border: 1px solid {{t.border}}; display: flex; flex-direction: column; gap: 7px;">
+          <div style="display: flex; align-items: center; justify-content: space-between;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{t.muted}};">Transient Ending State (Handoff Seed Only)</span>
+            <span style="font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; color: {{t.muted}};">{{transitionLabel}}</span>
+          </div>
+          <sc-for list="{{transientFields}}" as="tf" hint-placeholder-count="3">
+            <div style="display: flex; gap: 8px; font-size: 12px; line-height: 1.4;">
+              <span style="font-family: 'IBM Plex Mono', monospace; font-weight: 700; color: {{t.muted}}; min-width: 82px;">{{tf.k}}</span>
+              <span style="color: {{t.text}};">{{tf.v}}</span>
+            </div>
+          </sc-for>
+        </div>
+
+        <span style="font-size: 11.5px; line-height: 1.45; color: {{t.muted}};">Separating persistent attire/props from transient ending poses prevents drift when surgically refining a single beat or patching a Remake segment.</span>
+      </section>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["dark","light"],"default":"dark"},"$preview":{"width":1440,"height":1040}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = {
+      sourceIdx: 0,
+      recapStep: 0,
+      returnFeedback: ''
+    };
+  }
+
+  renderVals() {
+    const isLight = (this.props.theme ?? 'dark') === 'light';
+    const t = isLight ? {
+      bg: '#f2f5f3',
+      surface: '#ffffff',
+      raised: '#eaf2ee',
+      border: '#cfdcd6',
+      text: '#162421',
+      muted: '#425650',
+      accent: '#077664',
+      accentInk: '#ffffff',
+      soft: '#dff0ea',
+      ink: '#044f43',
+      infoBg: '#e1f2fc',
+      infoLine: '#4a9bc7',
+      infoInk: '#0e496b'
+    } : {
+      bg: '#0b1310',
+      surface: '#121e1a',
+      raised: '#192923',
+      border: '#273d35',
+      text: '#ecf3ef',
+      muted: '#a3bdb2',
+      accent: '#22b595',
+      accentInk: '#041a15',
+      soft: '#15352d',
+      ink: '#7ce6ca',
+      infoBg: '#11293a',
+      infoLine: '#387ea8',
+      infoInk: '#8cd4f8'
+    };
+
+    const sourceDefs = [
+      {
+        name: 'Storyboard Round-Trip',
+        target: 'Avatar + Remake S3',
+        summary: 'Preload cast portrait, scene dialogue audio, and prompt into Avatar Studio — or open any generated take straight in Remake Vidu S3.',
+        cta: 'Avatar scene · Edit in Vidu S3',
+        title: 'Storyboard → Avatar Studio & Remake S3 Round-Trip',
+        route: 'POST /storyboard/api/boards/:id/scenes/:sceneId/send-to-avatar',
+        autoRule: '24 fps H.264 return slot pinned',
+        bannerHeadline: 'Linked to Storyboard "Neon Rain" · Scene 04 (Aria Monologue)',
+        bannerSub: 'Cast portrait, 12.0s scene audio, and shot direction preloaded. Rendered take can import directly back into Scene 04.',
+        primaryCta: 'Open in Avatar Studio',
+        primaryHref: 'Main.dc.html',
+        returnCta: 'Import 24fps MP4 to Scene 04',
+        returnMsg: 'Imported 24 fps H.264 Avatar take back into Storyboard "Neon Rain" → Scene 04 as active take.',
+        payload: [
+          { k: 'Opening Portrait', v: 'cast_aria_close.png', note: 'Pulled from Scene 04 cast sheet (not <Image1>)' },
+          { k: 'Driving Audio', v: 'scene04_dialogue.wav · 12.0s', note: 'Direct speech lip-sync (vocal isolation off)' },
+          { k: 'Direction Brief', v: 'Inherited scene shot notes', note: 'Seeds 3× 4.0s seven-section beats' },
+          { k: 'Take Editing Path', v: 'Edit in Vidu S3 → Remake', note: 'Opens rendered take in Remake Vidu S3 mode' }
+        ]
+      },
+      {
+        name: 'Audio / Song Studio',
+        target: 'Avatar Studio',
+        summary: 'Click Animate in Avatar on any MiniMax Music 3, YuE2, or speech take. Songs automatically isolate vocals for crisp singing lip-sync.',
+        cta: 'Animate in Avatar (Auto BS-Roformer)',
+        title: 'Audio / Song Studio → Singing Avatar Handoff',
+        route: 'POST /audio/api/send-to-avatar (auto isolate_vocals=true for songs)',
+        autoRule: 'BS-Roformer vocal isolation ON',
+        bannerHeadline: 'From MiniMax Music 3 · "Midnight Neon" Chorus (12.0s)',
+        bannerSub: 'Vocals isolated automatically for Wav2Vec2 lip-sync while the full mastered instrumental mix is muxed into the final MP4.',
+        primaryCta: 'Open Singing Avatar',
+        primaryHref: 'Main.dc.html',
+        returnCta: 'Preview Vocal Isolation Policy',
+        returnMsg: 'Confirmed: BS-Roformer stem drives Stage 2 Wav2Vec2 lip-sync; Stage 4 muxes the full mastered song into H.264 MP4.',
+        payload: [
+          { k: 'Lip-Sync Track', v: 'Isolated Vocal Stem', note: 'Auto-extracted via BS-Roformer / audio-separator' },
+          { k: 'Final Mux Track', v: 'Full Mastered Song WAV', note: 'Zero music loss in final rendered MP4' },
+          { k: 'Beat Cadence', v: 'Auto-split 3–5s bars', note: 'Aligned to 0.5s / 12-frame Vidu S3 chunks' },
+          { k: 'Speech Takes', v: 'Direct Audio Mode', note: 'Leaves vocal isolation unchecked for voice takes' }
+        ]
+      },
+      {
+        name: 'Podcast Studio',
+        target: 'Avatar Studio',
+        summary: 'Step 5 Export Bundle sends Host A, Host B, or Master Mix straight into Avatar Studio with silence-aware listening prompt cues.',
+        cta: 'Host A · Host B · Master Mix → Avatar',
+        title: 'Podcast Studio Step 5 → Video Podcast Handoff',
+        route: 'POST /podcast/api/project/send-to-avatar (track: host_a | host_b | mix)',
+        autoRule: 'Silence-aware listening cues injected',
+        bannerHeadline: 'From Podcast "AI Craft Ep 14" · Host A Isolated Track (16.0s)',
+        bannerSub: 'Active speech turns drive lip-sync; silent intervals inject attentive nodding & micro-expression guidance automatically.',
+        primaryCta: 'Open Podcast Avatar',
+        primaryHref: 'Main.dc.html',
+        returnCta: 'Queue Host B Track Next',
+        returnMsg: 'Prepared Host B companion Avatar project with matching studio lighting continuity and opposing silence cues.',
+        payload: [
+          { k: 'Track Choice', v: 'Host A / Host B / Master Mix', note: 'Selectable directly in Step 5 Export Bundle' },
+          { k: 'Silent Turns', v: 'Listening Guidance Active', note: 'Prevents dead-eye freeze while co-host speaks' },
+          { k: 'Camera Framing', v: 'Medium Broadcast Close-Up', note: 'Consistent studio desk & mic prop continuity' },
+          { k: 'Multi-Take Sync', v: 'Identical Duration Lock', note: 'Matches 0.5s snapped master episode timeline' }
+        ]
+      },
+      {
+        name: 'Soundstage (Drama 3)',
+        target: 'Avatar Studio',
+        summary: 'Click Animate in Avatar in Mix & Review to turn a rendered Drama 3 dialogue + foley mix into an acted character performance.',
+        cta: 'Animate in Avatar (Mix & Review)',
+        title: 'Soundstage (Drama 3) → Acted Avatar Performance',
+        route: 'POST /drama3/api/project/send-to-avatar',
+        autoRule: 'Rendered mix + emotional tone linked',
+        bannerHeadline: 'From Soundstage "Blackthorn" · Act II Mix (12.0s)',
+        bannerSub: 'Rendered dialogue and spatial atmosphere loaded as driving audio; character acting beats inherit script emotion cues.',
+        primaryCta: 'Open Acted Avatar',
+        primaryHref: 'Main.dc.html',
+        returnCta: 'Open in Remake S3 Polish',
+        returnMsg: 'Chained Avatar output into Remake Vidu S3 for continuous prop/lighting polish without keyframe repainting.',
+        payload: [
+          { k: 'Driving Audio', v: 'blackthorn_act2_mix.wav', note: 'Rendered dialogue + spatial foley from Mix & Review' },
+          { k: 'Vocal Isolation', v: 'Optional Toggle', note: 'Enable if heavy SFX/music bed sits behind dialogue' },
+          { k: 'Acting Brief', v: 'Script emotion & pacing', note: 'Translates stage direction into 7-section dynamics' },
+          { k: 'Downstream Edit', v: 'One-click Remake S3', note: 'Refine wardrobe or backdrop after acting pass' }
+        ]
+      }
+    ];
+
+    const sIdx = this.state.sourceIdx;
+    const active = sourceDefs[sIdx];
+
+    const sources = sourceDefs.map((s, i) => {
+      const sel = i === sIdx;
+      return {
+        name: s.name,
+        target: s.target,
+        summary: s.summary,
+        cta: s.cta,
+        bg: sel ? t.soft : t.surface,
+        border: sel ? '1.5px solid ' + t.accent : '1px solid ' + t.border,
+        pillBg: sel ? t.surface : t.raised,
+        pillInk: sel ? t.ink : t.muted,
+        pick: () => this.setState({ sourceIdx: i, returnFeedback: '' })
+      };
+    });
+
+    const isStep12 = this.state.recapStep === 0;
+    const persistentFields = isStep12 ? [
+      { k: 'Identity', v: 'Aria (initial portrait), warm expressive eyes, shoulder-length dark hair' },
+      { k: 'Attire', v: 'Structured charcoal blazer over cream silk collar' },
+      { k: 'Props', v: '<Image1> Crimson silk folding fan introduced at 4.0s' },
+      { k: 'Environment', v: 'Warm studio backdrop with shallow amber-teal bokeh' }
+    ] : [
+      { k: 'Identity', v: 'Aria (initial portrait), unchanged facial features & hair' },
+      { k: 'Attire', v: 'Structured charcoal blazer over cream silk collar' },
+      { k: 'Props', v: '<Image1> Crimson silk fan held at chest height' },
+      { k: 'Environment', v: '<Image2> Teal-amber concert stage depth introduced at 8.0s' }
+    ];
+
+    const transientFields = isStep12 ? [
+      { k: 'End Pose', v: 'Head tilted slightly right, warm smile, hands resting below frame' },
+      { k: 'Camera', v: 'Eye-level medium close-up, 50mm steady breath' },
+      { k: 'Next Seed', v: 'Beat 2 starts smoothly lifting <Image1> from lower right frame' }
+    ] : [
+      { k: 'End Pose', v: 'Right hand holding open <Image1> fan beside shoulder, direct eye contact' },
+      { k: 'Camera', v: 'Medium shot completing 4% push-in' },
+      { k: 'Next Seed', v: 'Beat 3 begins slow pullback as <Image2> rim lights bloom' }
+    ];
+
+    return {
+      t: t,
+      sources: sources,
+      activeSourceTitle: active.title,
+      activeSourceRoute: active.route,
+      activeAutoRule: active.autoRule,
+      arrivalBannerHeadline: active.bannerHeadline,
+      arrivalBannerSub: active.bannerSub,
+      arrivalPrimaryCta: active.primaryCta,
+      arrivalPrimaryHref: active.primaryHref,
+      returnCtaLabel: active.returnCta,
+      payloadCards: active.payload,
+      hasReturnFeedback: Boolean(this.state.returnFeedback),
+      returnFeedback: this.state.returnFeedback,
+      s12Bg: isStep12 ? t.soft : 'transparent',
+      s12Ink: isStep12 ? t.ink : t.muted,
+      s23Bg: !isStep12 ? t.soft : 'transparent',
+      s23Ink: !isStep12 ? t.ink : t.muted,
+      transitionLabel: isStep12 ? 'Beat 1 → Beat 2' : 'Beat 2 → Beat 3',
+      persistentFields: persistentFields,
+      transientFields: transientFields,
+
+      step12: () => this.setState({ recapStep: 0 }),
+      step23: () => this.setState({ recapStep: 1 }),
+      simulateReturn: () => this.setState({ returnFeedback: active.returnMsg })
+    };
+  }
+}
+</script>
+</body>
+</html>

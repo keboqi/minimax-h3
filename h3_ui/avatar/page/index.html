@@ -8,105 +8,122 @@
 </head>
 <body>
 <div class="shell">
+  <!-- Slim Unified Director Topbar -->
   <header class="topbar">
-    <div class="row tight">
-      <div class="brand">
-        <span class="brand-badge">S3</span>
-        <div>
-          <h1>Avatar Studio</h1>
-          <p class="small muted">Audio-driven talking &amp; acting character video · <strong id="attribution-badge">Powered by Vidu S3</strong></p>
+    <div class="topbar-main">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-badge" aria-hidden="true">S3</span>
+          <div class="brand-copy">
+            <div class="row tight">
+              <h1>Avatar Studio</h1>
+              <span class="pill quiet-pill" id="attribution-badge">Powered by Vidu S3</span>
+            </div>
+            <p class="small muted">Audio-driven acting &amp; lip-sync · Zero motion reset on KV resume</p>
+          </div>
         </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="row tight project-bar">
+          <select id="project-select" class="field tight project-select" aria-label="Avatar project"></select>
+          <button type="button" class="btn compact" id="new-project">New</button>
+          <button type="button" class="btn quiet compact" id="rename-project">Rename</button>
+          <button type="button" class="btn quiet compact danger-text" id="delete-project">Delete</button>
+          <button type="button" class="btn compact" id="save-project">Save</button>
+        </div>
+
+        <span id="handoff-pill" class="pill info" hidden></span>
       </div>
-      <div class="row tight project-bar">
-        <select id="project-select" class="field tight" aria-label="Avatar project"></select>
-        <button type="button" class="btn" id="new-project">New</button>
-        <button type="button" class="btn quiet" id="rename-project">Rename</button>
-        <button type="button" class="btn quiet danger-text" id="delete-project">Delete</button>
-        <button type="button" class="btn" id="save-project">Save</button>
+
+      <div class="topbar-right">
+        <span id="workshop-pill" class="pill warn mono" hidden>WORKSHOP · CPU PREP</span>
+        <button type="button" class="btn engine-trigger" id="engine-drawer-toggle" aria-expanded="false" aria-controls="engine-drawer" title="Configure model variant, resolution, seed, Fast draft (1×), Beat KV checkpoints, and cache">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          <span class="mono" id="engine-summary-text">Mini · 512 → 1080p · 10.0s</span>
+          <svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
+        <button type="button" class="btn primary h3-primary-action" id="generate-btn">Generate Avatar</button>
       </div>
     </div>
 
-    <div class="row tight controls-bar">
-      <label class="inline" title="Mini (INT8) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
-        <span class="small muted">Model</span>
-        <select id="variant" class="field tight" aria-label="Vidu S3 model variant"></select>
-      </label>
-      <label class="inline" title="Backbone resolution preset; the refiner upscales 2× to HD.">
-        <span class="small muted">Resolution</span>
-        <select id="resolution" class="field tight" aria-label="Resolution preset"></select>
-      </label>
-      <label class="inline" title="Clip length in 0.5-second increments (at least 1.0 s).">
-        <span class="small muted">Duration (s)</span>
-        <input id="duration" class="field tight mono num" type="number" min="1" max="120" step="0.5" value="10" aria-label="Duration in seconds">
-      </label>
-      <label class="inline">
-        <span class="small muted">Seed</span>
-        <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
-      </label>
-      <label class="inline toggle-pill" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
-        <input type="checkbox" id="draft-mode">
-        <span class="small">Fast draft (1×)</span>
-      </label>
-      <label class="inline toggle-pill" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
-        <input type="checkbox" id="save-checkpoints">
-        <span class="small">Beat KV checkpoints</span>
-      </label>
-      <button type="button" class="btn quiet compact" id="clear-cache" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
-      <span class="grow"></span>
-      <span id="workshop-pill" class="pill warn" hidden>WORKSHOP · CPU PREP</span>
-      <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
-      <button type="button" class="btn primary h3-primary-action" id="generate-btn">Generate Avatar</button>
+    <!-- Collapsible Engine, Single-GPU 4-Stage Pipeline & Cache Drawer -->
+    <div id="engine-drawer" class="engine-drawer" hidden>
+      <div class="engine-controls-row">
+        <label class="inline" title="Mini (INT8/BF16) fits all GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300.">
+          <span class="small muted">Model</span>
+          <select id="variant" class="field tight" aria-label="Vidu S3 model variant"></select>
+        </label>
+        <label class="inline" title="Backbone resolution preset; the refiner upscales 2× to HD.">
+          <span class="small muted">Resolution</span>
+          <select id="resolution" class="field tight" aria-label="Resolution preset"></select>
+        </label>
+        <label class="inline" title="Clip length in 0.5-second increments (at least 1.0 s).">
+          <span class="small muted">Duration (s)</span>
+          <input id="duration" class="field tight mono num" type="number" min="1" max="120" step="0.5" value="10" aria-label="Duration in seconds">
+        </label>
+        <label class="inline">
+          <span class="small muted">Seed</span>
+          <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
+        </label>
+        <label class="inline toggle-pill" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
+          <input type="checkbox" id="draft-mode">
+          <span class="small">Fast draft (1×)</span>
+        </label>
+        <label class="inline toggle-pill" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
+          <input type="checkbox" id="save-checkpoints">
+          <span class="small">Beat KV checkpoints</span>
+        </label>
+        <span class="grow"></span>
+        <span id="avatar-gpu-pill" class="pill good">Mini · Default Single-GPU</span>
+        <button type="button" class="btn quiet compact" id="clear-cache" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
+      </div>
+
+      <!-- Live 4-Stage Single-GPU Sequential Execution Strip -->
+      <div class="pipeline-strip" id="avatar-pipeline-strip" aria-label="Single-GPU 4-stage execution pipeline"></div>
+      <p id="variant-note" class="small muted note-line"></p>
     </div>
-    <p id="variant-note" class="small muted note-line"></p>
+
     <p id="run-status" class="status-bar" role="status" hidden></p>
   </header>
 
+  <!-- Compact Readiness & Quick-Jump Rail -->
   <section class="readiness-bar" aria-label="Avatar readiness steps">
     <div id="avatar-steps" class="avatar-steps"></div>
-    <span id="avatar-gpu-pill" class="pill good">Mini · Default Single-GPU</span>
+    <div class="row tight" id="readiness-right">
+      <span id="cache-pill" class="pill mono" hidden></span>
+      <span id="readiness-gpu-hint" class="small muted mono">Single-GPU staged VRAM release</span>
+    </div>
   </section>
 
-  <main class="grid">
-    <section class="col left">
-      <div class="card" id="card-portrait">
-        <div class="row between">
-          <h2>1 · Character Portrait</h2>
+  <!-- 2-Column Director Workspace: Left Stage + Synchronized Timeline, Right Focused Beat Inspector -->
+  <main class="director-grid">
+
+    <!-- LEFT COLUMN: Stage + Takes + Synchronized 3-Track Director Timeline -->
+    <section class="col stage-col">
+
+      <!-- Director Stage Card (Portrait / Take / Split View + Output & Takes) -->
+      <div class="card stage-card" id="card-portrait">
+        <div class="stage-head">
+          <div class="seg" role="group" aria-label="Stage view" id="stage-tabs">
+            <button type="button" class="seg-btn" data-stage-tab="take" aria-pressed="true">Active Take</button>
+            <button type="button" class="seg-btn" data-stage-tab="portrait" aria-pressed="false">Opening Portrait</button>
+            <button type="button" class="seg-btn" data-stage-tab="split" aria-pressed="false">Portrait / Take</button>
+          </div>
+
           <div class="row tight">
             <button type="button" class="btn compact" id="upload-portrait">Upload portrait</button>
-            <button type="button" class="btn compact quiet" id="library-portrait" hidden>From Media</button>
+            <button type="button" class="btn compact quiet" id="library-portrait" hidden>Portrait from Media</button>
+            <div class="row tight" id="take-actions" hidden>
+              <button type="button" class="btn primary compact" id="refine-take" title="Run Stage 4 (2× HD Refiner) on this draft take's cached latent bundle." hidden>Refine to 2× HD</button>
+              <button type="button" class="btn compact" id="send-remake">Edit in Remake S3</button>
+              <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
+            </div>
           </div>
         </div>
-        <div class="portrait-box" id="portrait-box">
-          <img id="portrait-preview" alt="Character portrait" hidden>
-          <p id="portrait-empty" class="small muted">Upload or pick a portrait frame. This defines the opening identity (never labeled &lt;Image1&gt;).</p>
-        </div>
-      </div>
 
-      <div class="card" id="card-audio">
-        <div class="row between">
-          <h2>2 · Driving Audio</h2>
-          <div class="row tight">
-            <button type="button" class="btn compact" id="upload-audio">Upload audio</button>
-            <button type="button" class="btn compact quiet" id="library-audio" hidden>From Media</button>
-          </div>
-        </div>
-        <p id="audio-meta" class="small muted">No driving audio selected yet. Accepts WAV, MP3, FLAC, or handoffs from Soundstage, Podcast, and Song.</p>
-        <audio id="audio-player" controls hidden></audio>
-        <label class="inline check" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
-          <input type="checkbox" id="isolate-vocals">
-          <span class="small">Isolate vocals for lip-sync (keep full mix in output)</span>
-        </label>
-      </div>
-
-      <div class="card">
-        <div class="row between">
-          <h2>Output &amp; Takes</h2>
-          <div class="row tight" id="take-actions" hidden>
-            <button type="button" class="btn primary compact" id="refine-take" title="Run Stage 4 (2× HD Refiner) on this draft take's cached latent bundle." hidden>Refine to 2× HD</button>
-            <button type="button" class="btn compact" id="send-remake">Edit in Remake (Vidu S3)</button>
-            <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
-          </div>
-        </div>
+        <!-- Draft 1x Contextual Action Banner -->
         <div class="draft-inspect-bar" id="draft-inspect-bar" hidden>
           <div class="stack" style="gap: 2px;">
             <strong class="small" id="draft-inspect-title">Draft 1× cached</strong>
@@ -114,70 +131,150 @@
           </div>
           <button type="button" class="btn primary compact" id="draft-inspect-refine">Refine to 2× HD</button>
         </div>
-        <div class="video-box">
-          <video id="result-video" controls playsinline hidden></video>
-          <p id="result-empty" class="small muted">Generated Avatar videos appear here and save automatically to Media.</p>
-        </div>
+
+        <!-- Storyboard Return Drawer -->
         <div id="storyboard-handoff" class="handoff-panel" hidden>
           <div class="row tight">
+            <span class="small strong">Import 24 fps H.264 take into Storyboard:</span>
             <select id="sb-board" class="field tight" aria-label="Target Storyboard"></select>
             <select id="sb-scene" class="field tight" aria-label="Target Scene"></select>
             <button type="button" class="btn primary compact" id="sb-send-confirm">Import take</button>
             <button type="button" class="btn quiet compact" id="sb-send-cancel">Cancel</button>
           </div>
         </div>
-        <div id="takes-list" class="takes-list"></div>
-      </div>
-    </section>
 
-    <section class="col right">
-      <div class="card" id="card-unified">
-        <div class="row between">
-          <div>
-            <h2>Unified Performance &amp; Reference Timeline</h2>
-            <p class="small muted">Acting beats (3–5 s) and &lt;Image1&gt;–&lt;Image3&gt; reference swaps aligned on one shared time ruler.</p>
+        <!-- Cinema Viewport (switches cleanly between Take, Portrait, and Side-by-Side Split) -->
+        <div class="cinema-stage" id="cinema-stage" data-view="take">
+          <div class="portrait-box stage-pane" id="portrait-box">
+            <span class="pane-tag mono">OPENING PORTRAIT · I2V BASE (NEVER &lt;Image1&gt;)</span>
+            <img id="portrait-preview" alt="Character portrait" hidden>
+            <div id="portrait-empty" class="empty-stage">
+              <strong>Add opening portrait</strong>
+              <p class="small muted">Defines character identity across the full video. Never labeled &lt;Image1&gt;.</p>
+            </div>
           </div>
-          <span id="unified-summary" class="pill mono">0 beats · 0 swaps</span>
-        </div>
-        <div id="unified-timeline" class="unified-timeline"></div>
-      </div>
-
-      <div class="card" id="card-refs">
-        <div class="row between">
-          <div>
-            <h2>3 · Reference Swaps (&lt;Image1&gt;–&lt;Image3&gt;)</h2>
-            <p class="small muted">Optional: introduce or swap props, garments, or backgrounds at specific seconds (max 3 active images per timestamp; empty clears active references).</p>
+          <div class="video-box stage-pane" id="video-box">
+            <span class="pane-tag mono" id="take-stage-tag">ACTIVE TAKE · 24 FPS H.264</span>
+            <video id="result-video" controls playsinline hidden></video>
+            <div id="result-empty" class="empty-stage">
+              <strong>No Avatar take rendered yet</strong>
+              <p class="small muted">Generated videos appear here and save automatically to Media. Enable Fast draft (1×) for rapid beat testing.</p>
+            </div>
           </div>
-          <button type="button" class="btn compact" id="add-ref-event">+ Add timestamp</button>
         </div>
-        <div id="ref-timeline" class="stack"></div>
+
+        <!-- Compact Takes Strip -->
+        <div class="takes-strip-wrap">
+          <div class="row between">
+            <span class="track-label">Takes</span>
+            <span class="small muted mono" id="takes-count-label">0 takes</span>
+          </div>
+          <div id="takes-list" class="takes-list"></div>
+        </div>
       </div>
 
-      <div class="card" id="card-prompts">
+      <!-- Synchronized 3-Track Director Timeline (Audio + Acting Beats + Reference Swaps) -->
+      <div class="card timeline-card" id="card-unified">
         <div class="row between">
           <div>
-            <h2>4 · Performance Prompt Timeline</h2>
-            <p class="small muted">Vidu S3-Avatar uses 3–5 s seven-section English segments. Lip sync is driven purely by audio — describe expressions, gestures, camera, and props.</p>
+            <div class="row tight">
+              <h2>Synchronized Director Timeline</h2>
+              <span id="unified-summary" class="pill mono">0 beats · 0 swaps</span>
+            </div>
+            <p class="small muted">Driving audio, proportional acting beats (3–5 s), KV checkpoints, and &lt;Image1&gt;–&lt;Image3&gt; swaps on one shared ruler.</p>
           </div>
           <div class="row tight">
             <button type="button" class="btn compact quiet" id="plan-segments">Auto-split 3–5 s</button>
-            <button type="button" class="btn compact" id="add-segment">+ Add segment</button>
+            <button type="button" class="btn compact" id="add-segment">+ Add beat</button>
+            <button type="button" class="btn compact" id="add-ref-event">+ Ref swap</button>
           </div>
         </div>
-        <label class="stack">
-          <span class="small muted">Direction brief (used by AI timeline writer)</span>
-          <textarea id="direction-brief" class="field" rows="2" placeholder="Warm studio host explaining the launch, picks up the red fan at 5s, smiles warmly at camera."></textarea>
-        </label>
-        <div class="row tight">
-          <button type="button" class="btn primary compact" id="rewrite-timeline">Write 7-section timeline with AI</button>
-          <span id="writer-status" class="small muted"></span>
+
+        <!-- Track 1: Driving Audio & Vocal Isolation -->
+        <div class="track-block" id="card-audio">
+          <div class="row between">
+            <div class="row tight">
+              <span class="track-label">Track 1 · Driving Audio &amp; Lip-Sync</span>
+              <span id="vocal-mode-pill" class="pill" hidden>Direct audio</span>
+            </div>
+            <div class="row tight">
+              <label class="inline check compact-check" title="For singing tracks (Music 3 / YuE2), isolate vocals for lip-sync while muxing the full mastered song into the final MP4.">
+                <input type="checkbox" id="isolate-vocals">
+                <span class="small">Isolate vocals for lip-sync</span>
+              </label>
+              <button type="button" class="btn compact" id="upload-audio">Upload audio</button>
+              <button type="button" class="btn compact quiet" id="library-audio" hidden>From Media</button>
+            </div>
+          </div>
+          <p id="audio-meta" class="small muted">No driving audio selected yet. Accepts WAV, MP3, FLAC, or handoffs from Soundstage, Podcast, and Song.</p>
+          <audio id="audio-player" controls hidden></audio>
         </div>
-        <div id="avatar-llm-banner"></div>
-        <div id="prompt-timeline" class="stack"></div>
+
+        <!-- Tracks 2 & 3: Shared Ruler + Proportional Beats + Reference Swaps -->
+        <div id="unified-timeline" class="unified-timeline"></div>
+
+        <!-- Inline Reference Swap Editor Drawer (collapsible / clean) -->
+        <details class="ref-editor-details" id="card-refs">
+          <summary class="row between">
+            <span>Manage Reference Swap Assets (&lt;Image1&gt;–&lt;Image3&gt;)</span>
+            <span class="small muted" id="ref-editor-count">0 swap events</span>
+          </summary>
+          <p class="small muted" style="margin: 6px 0 8px;">Introduce or swap up to 3 active props, garments, or backgrounds at exact timestamps. An empty event clears active references.</p>
+          <div id="ref-timeline" class="stack"></div>
+        </details>
       </div>
 
       <p id="license-note" class="small muted footer-note"></p>
     </section>
+
+    <!-- RIGHT COLUMN: Focused Beat Inspector (Zero vertical wall of expanded textareas) -->
+    <aside class="col inspector-col">
+      <div class="card inspector-card" id="card-prompts">
+        <div class="inspector-top">
+          <div class="row between">
+            <h2>Beat Inspector &amp; AI Writer</h2>
+            <div class="row tight">
+              <div class="seg" role="group" aria-label="Prompt editor view" id="prompt-view-seg">
+                <button type="button" class="seg-btn" data-prompt-view="structured" aria-pressed="true">Structured</button>
+                <button type="button" class="seg-btn" data-prompt-view="raw" aria-pressed="false">Raw 7-Sec</button>
+              </div>
+              <button type="button" class="btn quiet compact" id="toggle-all-beats" title="Switch between focused single-beat view and all beats stacked">All beats</button>
+            </div>
+          </div>
+
+          <!-- Global Direction Brief + Write All with AI -->
+          <div class="brief-box">
+            <label class="stack" style="gap: 4px;">
+              <span class="small muted">Direction brief (seeds AI 7-section timeline writer)</span>
+              <textarea id="direction-brief" class="field" rows="2" placeholder="Warm studio host explaining the launch, picks up the red fan at 5s, smiles warmly at camera."></textarea>
+            </label>
+            <div class="row between tight">
+              <button type="button" class="btn primary compact" id="rewrite-timeline">Write 7-section timeline with AI</button>
+              <span id="writer-status" class="small muted"></span>
+            </div>
+            <div id="avatar-llm-banner"></div>
+          </div>
+        </div>
+
+        <!-- Focused Beat Navigation Strip -->
+        <div class="beat-nav-bar" id="beat-nav-bar">
+          <div class="row tight">
+            <button type="button" class="btn icon" id="prev-beat" aria-label="Previous beat" title="Previous beat">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+            </button>
+            <strong class="small" id="focused-beat-heading">Beat 1 of 1</strong>
+            <button type="button" class="btn icon" id="next-beat" aria-label="Next beat" title="Next beat">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>
+            </button>
+          </div>
+          <span class="small muted mono" id="focused-beat-clock">0.0–10.0s</span>
+        </div>
+
+        <!-- Active Beat Card (or All Beats when expanded) -->
+        <div id="prompt-timeline" class="stack"></div>
+      </div>
+    </aside>
+
   </main>
 </div>
 

@@ -95,13 +95,12 @@
     <div class="bar-zone bar-center">
       <div class="seg" role="group" aria-label="Remake type" id="mode"></div>
       <label class="inline bar-size" id="short-edge-wrap" title="Auto matches the source's shape and size, up to 1080p, whatever the MiniMax H3 settings. Pick a short edge to save memory."><span class="small muted">Size</span><select id="short-edge" class="field tight" aria-label="Short edge"></select></label>
-      <div class="row tightrow" id="vidu-controls" hidden>
-        <label class="inline" title="Mini (INT8) runs on all supported GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300."><span class="small muted">Model</span><select id="vidu-variant" class="field tight" aria-label="Vidu S3 model variant"></select></label>
-        <label class="inline" title="Backbone resolution preset; the refiner upscales 2x to final HD output."><span class="small muted">Res</span><select id="vidu-resolution" class="field tight" aria-label="Vidu S3 resolution"></select></label>
-        <label class="inline" title="Deterministic seed for Vidu S3-Editing."><span class="small muted">Seed</span><input id="vidu-seed" class="field tight mono num" type="number" value="42" min="0" step="1" aria-label="Vidu S3 seed"></label>
-        <label class="inline check toggle-pill" title="Skip the 2× Refiner for a fast 1× preview and cache latents so you can refine to 2× HD without re-running the Backbone."><input type="checkbox" id="vidu-draft">Fast draft (1×)</label>
-        <button type="button" class="btn quiet compact" id="vidu-clear-cache" title="Clear cached Vidu S3 draft latents and KV checkpoints (also auto-cleared after 2× HD refine)." hidden>Clear cache</button>
-        <span class="chip good" id="vidu-gpu-badge" title="Active GPU fit recommendation">Mini · 80–288 GB</span>
+      <div class="row tightrow" id="vidu-bar-summary" hidden>
+        <button type="button" class="btn vidu-engine-trigger" id="vidu-engine-toggle" aria-expanded="false" aria-controls="vidu-engine-drawer" title="Configure Vidu S3 model variant, resolution, seed, Fast draft (1×), and cache">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          <span class="mono" id="vidu-engine-summary">Mini INT8 · 512 → 1080p</span>
+          <svg class="vidu-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
         <span class="chip" id="vidu-attribution">Powered by Vidu S3</span>
       </div>
     </div>
@@ -124,6 +123,20 @@
     </div>
   </section>
 
+  <!-- Collapsible Vidu S3 Engine, 4-Stage Pipeline & Cache Drawer -->
+  <section class="panel vidu-engine-drawer" id="vidu-engine-drawer" aria-label="Vidu S3 engine and single-GPU pipeline" hidden>
+    <div class="row tightrow" id="vidu-controls">
+      <label class="inline" title="Mini (INT8/BF16) runs on all supported GPUs (80–288 GB). Pro (W4A8 MoE) is recommended on H200 / B200 / B300."><span class="small muted">Model</span><select id="vidu-variant" class="field tight" aria-label="Vidu S3 model variant"></select></label>
+      <label class="inline" title="Backbone resolution preset; the refiner upscales 2x to final HD output."><span class="small muted">Res</span><select id="vidu-resolution" class="field tight" aria-label="Vidu S3 resolution"></select></label>
+      <label class="inline" title="Deterministic seed for Vidu S3-Editing."><span class="small muted">Seed</span><input id="vidu-seed" class="field tight mono num" type="number" value="42" min="0" step="1" aria-label="Vidu S3 seed"></label>
+      <label class="inline check toggle-pill" title="Skip the 2× Refiner for a fast 1× preview and cache latents so you can refine to 2× HD without re-running the Backbone."><input type="checkbox" id="vidu-draft">Fast draft (1×)</label>
+      <span class="grow"></span>
+      <span class="chip good" id="vidu-gpu-badge" title="Active GPU fit recommendation">Mini · 80–288 GB</span>
+      <button type="button" class="btn quiet compact" id="vidu-clear-cache" title="Clear cached Vidu S3 draft latents and KV checkpoints (also auto-cleared after 2× HD refine)." hidden>Clear cache</button>
+    </div>
+    <div class="vidu-pipeline-strip" id="vidu-pipeline-strip" aria-label="Vidu S3 4-stage single-GPU execution"></div>
+  </section>
+
   <div class="run-panel" id="run-panel">
     <p class="status" id="run-status" role="status" aria-label="Generation progress" hidden></p>
     <div class="run-bar" id="run-bar" aria-hidden="true" hidden></div>
@@ -135,6 +148,7 @@
         <div class="head">
           <div class="seg" role="group" aria-label="Viewer" id="tabs"></div>
           <div class="viewer-meta">
+            <span class="chip good" id="vidu-zero-repaint-chip" hidden>Zero keyframe repainting</span>
             <span class="small muted mono" id="viewer-line"></span>
             <button type="button" class="btn compact" id="viewer-fullscreen" hidden>Fullscreen</button>
           </div>
@@ -271,6 +285,7 @@
               <button type="button" class="btn primary compact" id="vidu-rewrite-all" title="Generate 6-section prompts for all timed segments using each segment's own references">Write all with AI</button>
             </div>
           </div>
+          <div class="vidu-splice-overview" id="vidu-splice-overview" hidden></div>
           <div class="vidu-seg-strip" id="vidu-segment-strip" role="list" aria-label="Timed edit segments"></div>
         </div>
 
@@ -346,6 +361,11 @@
         <div class="row between">
           <h3>Prompt</h3>
           <div class="row tightrow">
+            <div class="seg" role="group" aria-label="Vidu S3 prompt view" id="vidu-prompt-view-seg" hidden>
+              <button type="button" class="vidu-pv-btn" data-vidu-pv="structured" aria-pressed="true">Structured</button>
+              <button type="button" class="vidu-pv-btn" data-vidu-pv="raw" aria-pressed="false">Raw 6-Sec</button>
+            </div>
+            <span class="chip" id="vidu-tag-check" hidden></span>
             <span class="chip" id="origin"></span>
             <span class="chip" id="sections"></span>
           </div>
@@ -373,7 +393,8 @@
           </div>
         </div>
         <ol class="outline" id="outline" aria-label="Prompt sections"></ol>
-        <label class="stack">
+        <div class="vidu-structured-fields" id="vidu-structured-fields" hidden></div>
+        <label class="stack" id="prompt-raw-wrap">
           <span class="small muted" id="prompt-label">Remake prompt</span>
           <textarea id="prompt" class="field mono prompt" rows="9" aria-label="Remake prompt" placeholder="subject_definitions:&#10;…&#10;&#10;summary:&#10;…"></textarea>
         </label>
