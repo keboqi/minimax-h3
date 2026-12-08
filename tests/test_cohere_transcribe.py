@@ -570,6 +570,44 @@ class CohereIntegrationTests(unittest.TestCase):
         self.assertIn("Cohere Transcribe 2.0", steps[1][2])
         self.assertIn("OmniVAD", steps[1][2])
 
+    def test_refinement_first_install_passes_lock_path_to_setup_lock(self):
+        import json
+        from h3_app.dubbing import refinement
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wav = _tone_wav(root / "clip.wav", seconds=1.0)
+            seen_lock_paths = []
+
+            def fake_run(cmd, *, timeout):
+                if cmd[1:] == ["--version"]:
+                    return SimpleNamespace(stdout="v22.14.0\n")
+                if cmd[0] == "npm":
+                    pkg = root / "align-runtime" / "node_modules" / "@desert-ant-labs" / "align" / "package.json"
+                    pkg.parent.mkdir(parents=True, exist_ok=True)
+                    pkg.write_text(json.dumps({"version": refinement.SDK_VERSION}), encoding="utf-8")
+                    return SimpleNamespace(stdout="")
+                if cmd[0] == "node":
+                    job = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
+                    Path(job["output"]).write_text(json.dumps([{"words": []}]), encoding="utf-8")
+                    return SimpleNamespace(stdout="")
+                return SimpleNamespace(stdout="")
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def fake_lock(path):
+                seen_lock_paths.append(Path(path))
+                yield
+
+            with patch.object(refinement, "check_runtime", return_value=("node", "npm")), \
+                 patch.object(refinement, "_run", side_effect=fake_run), \
+                 patch("h3_app.workers.env.setup_lock", side_effect=fake_lock), \
+                 patch("h3_app.gpu_runtime.persist_caches"):
+                out = refinement.refine(wav, [{"words": [], "language_code": "en"}], root, timeout=30)
+            self.assertEqual(out, [{"words": []}])
+            self.assertEqual(seen_lock_paths, [root / ".align-runtime.lock"])
+
 
 if __name__ == "__main__":
     unittest.main()

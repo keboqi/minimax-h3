@@ -67,7 +67,7 @@ def refine(audio: Path, groups: list[dict], root: Path, *, timeout: float, repor
     if not ready:
         from h3_app.workers.env import setup_lock
 
-        with setup_lock():
+        with setup_lock(runtime.parent / f".{runtime.name}.lock"):
             try:
                 ready = json.loads(package.read_text(encoding="utf-8"))["version"] == SDK_VERSION
             except (OSError, ValueError, KeyError):
