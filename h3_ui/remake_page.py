@@ -37,6 +37,8 @@ from h3_app.vidu_s3 import (
     MAX_EDITING_REFERENCES as VIDU_S3_MAX_REFERENCES,
     RESOLUTION_PRESETS as VIDU_S3_RESOLUTION_PRESETS,
     TASK_EDITING as VIDU_S3_TASK_EDITING,
+    clear_draft_cache as clear_vidu_s3_draft_cache,
+    draft_cache_stats as vidu_s3_draft_cache_stats,
     stop as stop_vidu_s3,
     vram_guidance as vidu_s3_vram_guidance,
 )
@@ -216,6 +218,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                     }
                     for item in vidu_s3_vram_guidance(VIDU_S3_TASK_EDITING)
                 ],
+                "cache": vidu_s3_draft_cache_stats(handlers.deps.runtime_config().output_dir),
             },
         }
 
@@ -528,6 +531,11 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
             first_refs = (vidu_segments[0]["references"] if vidu_segments else [path for path in pictures if path])[:VIDU_S3_MAX_REFERENCES]
             ref_1 = first_refs[0] if len(first_refs) >= 1 else None
             ref_2 = first_refs[1] if len(first_refs) >= 2 else None
+            patch_video = str(body.get("vidu_patch_video") or "").strip() or None
+            patch_seg_raw = body.get("vidu_patch_segment_index")
+            patch_seg_index = int(patch_seg_raw) if (patch_video and patch_seg_raw is not None) else None
+            if patch_video:
+                handlers.require_readable(owner, patch_video)
             vidu_values = [
                 body.get("video"),
                 chosen.start,
@@ -541,6 +549,8 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                 bool(body.get("keep_rest", False)),
                 json.dumps(vidu_segments) if vidu_segments else None,
                 bool(body.get("vidu_draft", False)),
+                patch_video,
+                patch_seg_index,
             ]
 
             def work_vidu(run: RemakeRun):
@@ -618,6 +628,20 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
 
         runs.start(RemakeRun(owner, RUN_KEY, "refine_vidu_s3", project=body.get("project")), work_refine)
         return {"run": run_payload(owner)}
+
+    @app.get(f"{api}/vidu-cache", include_in_schema=False)
+    @guarded
+    def vidu_cache(request: Request):
+        owner_of(request)
+        return {"cache": vidu_s3_draft_cache_stats(handlers.deps.runtime_config().output_dir)}
+
+    @app.post(f"{api}/vidu-cache/clear", include_in_schema=False)
+    @guarded
+    def vidu_cache_clear(request: Request):
+        owner_of(request)
+        out_dir = handlers.deps.runtime_config().output_dir
+        cleared = clear_vidu_s3_draft_cache(out_dir)
+        return {"cleared": cleared, "cache": vidu_s3_draft_cache_stats(out_dir)}
 
     @app.post(f"{api}/interrupt", include_in_schema=False)
     @guarded

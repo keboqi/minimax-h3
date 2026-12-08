@@ -47,6 +47,11 @@
         <input type="checkbox" id="draft-mode">
         <span class="small">Fast draft (1×)</span>
       </label>
+      <label class="inline toggle-pill" title="Opt-in: save rolling KV-cache checkpoints at each beat boundary so you can seamlessly regenerate from Beat 2+ without re-running earlier beats. Auto-deleted on 2× HD refine.">
+        <input type="checkbox" id="save-checkpoints">
+        <span class="small">Beat KV checkpoints</span>
+      </label>
+      <button type="button" class="btn quiet compact" id="clear-cache" title="Clear cached draft latents and beat KV checkpoints" hidden>Clear cache</button>
       <span class="grow"></span>
       <span id="workshop-pill" class="pill warn" hidden>WORKSHOP · CPU PREP</span>
       <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>

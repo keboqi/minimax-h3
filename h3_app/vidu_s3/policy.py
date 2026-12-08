@@ -7,6 +7,8 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
+import time
 from typing import Any, Mapping, Sequence
 
 from h3_gpu import gpu_profile, is_b300, is_large_vram_gpu
@@ -252,10 +254,99 @@ def refiner_headroom_mib(task: str) -> float:
 
 
 def drafts_dir(output_dir: Path | str) -> Path:
-    """Directory storing reusable Vidu S3 draft latent bundles (.pt) outside the Media Library."""
+    """Directory storing reusable Vidu S3 draft latent bundles (.pt) and opt-in KV checkpoints."""
     path = Path(output_dir) / "vidu_s3" / "drafts"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def kv_checkpoint_dir(output_dir: Path | str, stem: str) -> Path:
+    """Per-take directory storing opt-in Avatar beat KV-cache checkpoints."""
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(stem or "take")).strip("_") or "take"
+    return drafts_dir(output_dir) / f"kv_{safe}"
+
+
+def draft_cache_stats(output_dir: Path | str) -> dict[str, Any]:
+    """Return file count and size (bytes / MB) of cached Vidu S3 draft latents and KV checkpoints."""
+    root = Path(output_dir) / "vidu_s3" / "drafts"
+    if not root.is_dir():
+        return {"files": 0, "bytes": 0, "mb": 0.0}
+    total_files = 0
+    total_bytes = 0
+    for item in root.rglob("*"):
+        if item.is_file():
+            total_files += 1
+            try:
+                total_bytes += item.stat().st_size
+            except OSError:
+                pass
+    return {"files": total_files, "bytes": total_bytes, "mb": round(total_bytes / (1024 * 1024), 1)}
+
+
+def remove_draft_artifacts(
+    output_dir: Path | str,
+    *,
+    draft_latent: Path | str | None = None,
+    kv_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Safely remove a specific draft .pt file and/or KV checkpoint directory inside ``drafts_dir``."""
+    root = (Path(output_dir) / "vidu_s3" / "drafts").resolve()
+    removed = 0
+    freed = 0
+    if draft_latent:
+        p = Path(str(draft_latent)).resolve()
+        if root in p.parents and p.is_file():
+            try:
+                freed += p.stat().st_size
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    if kv_dir:
+        d = Path(str(kv_dir)).resolve()
+        if root in d.parents and d.is_dir():
+            for child in d.rglob("*"):
+                if child.is_file():
+                    try:
+                        freed += child.stat().st_size
+                        removed += 1
+                    except OSError:
+                        pass
+            shutil.rmtree(d, ignore_errors=True)
+    return {"deleted_files": removed, "freed_bytes": freed, "freed_mb": round(freed / (1024 * 1024), 1)}
+
+
+def clear_draft_cache(output_dir: Path | str, *, max_age_seconds: float | None = None) -> dict[str, Any]:
+    """Delete cached Vidu S3 draft latents and KV checkpoints (all, or only older than ``max_age_seconds``)."""
+    root = Path(output_dir) / "vidu_s3" / "drafts"
+    if not root.is_dir():
+        return {"deleted_files": 0, "freed_bytes": 0, "freed_mb": 0.0}
+    now = time.time()
+    deleted = 0
+    freed = 0
+    for child in list(root.iterdir()):
+        try:
+            if max_age_seconds is not None and (now - child.stat().st_mtime) < max_age_seconds:
+                continue
+        except OSError:
+            continue
+        if child.is_file():
+            try:
+                freed += child.stat().st_size
+                child.unlink(missing_ok=True)
+                deleted += 1
+            except OSError:
+                pass
+        elif child.is_dir():
+            for f in child.rglob("*"):
+                if f.is_file():
+                    try:
+                        freed += f.stat().st_size
+                        deleted += 1
+                    except OSError:
+                        pass
+            shutil.rmtree(child, ignore_errors=True)
+    return {"deleted_files": deleted, "freed_bytes": freed, "freed_mb": round(freed / (1024 * 1024), 1)}
 
 
 # ---------------------------------------------------------------------------

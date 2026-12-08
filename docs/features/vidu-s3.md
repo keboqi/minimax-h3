@@ -23,6 +23,7 @@ Checkpoints download lazily on first use into `ComfyUI/models/vidu_s3/` (or can 
 In **Create → Remake**, choose the **Vidu S3** mode alongside Viggle Remake's Swap and Edit modes:
 
 - **Zero keyframe repainting & per-segment reference switching:** Upload or select a source video and author one or more **timed edit segments**, each carrying its own **0–2 raw reference images** (`<Image1>`, `<Image2>`) for outfits, characters, props, or backgrounds (0 references runs text-only `TV2V`). Split segments at the playhead or click **+ Add segment** to swap prompts and reference images mid-video while keeping the 2× HD Refiner decode continuous.
+- **Fast Draft (1×) & Single-Segment Partial Regeneration:** Enable **Fast draft (1×)** to skip the 2× Refiner and cache latents (`output/vidu_s3/drafts/*.pt`). Use **Test seg (1×)** to prototype one segment alone, or **Regen only this seg** to patch a single segment inside the cached draft without regenerating other segments. Once approved, click **Refine draft to 2× HD** (auto-deletes the cached draft after refining, or use **Clear cache** anytime).
 - **Continuous full-selection editing:** No 3.75–14.4 s window splits needed; supports `Reuse rest of video` splicing and preserves source audio.
 - **Six-section AI prompt writer:** Uses `prompts/prompt_vidu_s3_editing.txt` derived from Vidu S3's official editing prompt contract — write a single segment or click **Write all with AI** to generate continuity-aware 6-section prompts across all timed segments.
 
@@ -33,6 +34,7 @@ Open **Create → Avatar** (available for CPU preparation in Workshop and single
 - **Inputs:** Initial portrait image + driving audio + optional **Isolate vocals for lip-sync** toggle (uses BS-Roformer/audio-separator for singing lip-sync while muxing the full song mix into the output MP4).
 - **Reference Timeline (`<Image1>`–`<Image3>`):** Schedule up to 3 active reference images at exact timestamps (or clear active references) to introduce/swap props, garments, or backgrounds mid-video.
 - **7-Section Performance Prompt Timeline:** Auto-split into balanced 3–5 s segments or generate the full chronological JSON timeline with AI (`prompts/prompt_vidu_s3_avatar.txt`).
+- **Fast Draft (1×), Isolated Beat Tests & Opt-in KV Checkpoints:** Enable **Fast draft (1×)** for rapid 1× previews and **Beat KV checkpoints** (opt-in, off by default) to snapshot the backbone's exact rolling KV cache at each beat boundary (`kv_<take>/seg_<N>.kv.pt`). Click **Test beat (1×)** on any segment to test that 3–5 s slice in isolation, or **Regen from Beat N** to seamlessly resume from Beat N onward with zero motion reset. Both draft latents and KV checkpoint folders are **auto-deleted after 2× HD Refine**, on project deletion, after 7 days, or immediately via **Clear cache**.
 - **One-click Handoffs into Avatar:**
   - **Soundstage:** Click **Animate in Avatar** in Mix & review to animate a rendered Drama 3 mix.
   - **Podcast:** Send **Host A**, **Host B**, or **Master Mix** from Step 5 Export Bundle to build video podcasts (with silence-aware listening prompt guidance).

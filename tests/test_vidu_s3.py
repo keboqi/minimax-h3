@@ -398,18 +398,48 @@ class AvatarPageApiTests(unittest.TestCase):
             r_no_refine = client.post(f"/avatar/api/projects/{proj['id']}/refine", json={})
             self.assertEqual(r_no_refine.status_code, 400)
 
-            # Record a draft take with cached latent and verify take metadata + refine endpoint validation
+            # Record a draft take with cached latent + KV checkpoints and verify cache & cleanup APIs
             latent_file = vidu_s3.drafts_dir(runtime.output_dir) / "demo_draft.pt"
-            latent_file.write_bytes(b"latent")
+            latent_file.write_bytes(b"x" * 2048)
+            kv_dir = vidu_s3.kv_checkpoint_dir(runtime.output_dir, "demo_draft")
+            kv_dir.mkdir(parents=True, exist_ok=True)
+            kv_file = kv_dir / "seg_1.kv.pt"
+            kv_file.write_bytes(b"k" * 4096)
             draft_video = runtime.output_dir / "h3" / "demo_avatar_draft.mp4"
             draft_video.write_bytes(b"draftmp4")
             updated = vidu_s3.record_take(
                 ws_root, owner_id, proj["id"],
                 video_path=draft_video, variant="mini", resolution="384", duration=10.0, seed=42, width=512, height=288,
                 draft=True, draft_latent=str(latent_file),
+                kv_dir=str(kv_dir), kv_checkpoints=[{"segment_index": 1, "chunk_index": 11, "start": 5.0, "path": str(kv_file)}],
             )
             self.assertTrue(updated["takes"][0]["draft"])
             self.assertEqual(updated["takes"][0]["draft_latent"], str(latent_file))
+            self.assertEqual(len(updated["takes"][0]["kv_checkpoints"]), 1)
+
+            # Cache stats & manual clear endpoint clean disk AND strip stale take cache fields
+            r_cache = client.get("/avatar/api/cache")
+            self.assertEqual(r_cache.status_code, 200)
+            self.assertEqual(r_cache.json()["cache"]["files"], 2)
+
+            # Resume rejects Beat 1 (index 0) and missing checkpoints
+            r_bad_resume = client.post(f"/avatar/api/projects/{proj['id']}/resume", json={"segment_index": 0})
+            self.assertEqual(r_bad_resume.status_code, 400)
+
+            r_clear = client.post("/avatar/api/cache/clear", json={})
+            self.assertEqual(r_clear.status_code, 200)
+            self.assertEqual(r_clear.json()["cache"]["files"], 0)
+            self.assertFalse(latent_file.exists())
+            self.assertFalse(kv_dir.exists())
+            reloaded = client.get(f"/avatar/api/projects/{proj['id']}").json()["project"]
+            self.assertNotIn("draft_latent", reloaded["takes"][0])
+            self.assertNotIn("kv_checkpoints", reloaded["takes"][0])
+
+            # Path confinement check: remove_draft_artifacts never deletes outside drafts_dir
+            outside = root / "keep_me.pt"
+            outside.write_bytes(b"important")
+            vidu_s3.remove_draft_artifacts(runtime.output_dir, draft_latent=outside)
+            self.assertTrue(outside.exists())
             self.assertEqual(remake_calls[0][3], "Vidu S3")
 
             r_sb = client.post(

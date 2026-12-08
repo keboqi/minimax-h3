@@ -673,6 +673,63 @@ import {
     watchRun(run);
   });
 
+  const testActiveViduSegment = safely(async () => {
+    if (state.mode !== "Vidu S3" || !state.source) return;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    const seg = state.viduSegments[state.viduSegIndex];
+    if (!seg) return;
+    const segSpan = Math.max(0.5, Number((seg.end - seg.start).toFixed(2)));
+    const absStart = Number((state.start + seg.start).toFixed(2));
+    const absEnd = Number((absStart + segSpan).toFixed(2));
+    const payload = {
+      ...editor(),
+      selection: {...selection(), start: absStart, end: absEnd},
+      prompt: seg.prompt || "",
+      vidu_draft: true,
+      vidu_segments: [{
+        time_range: [0, segSpan],
+        request: seg.request || "",
+        prompt: seg.prompt || "",
+        references: (seg.references || []).filter(Boolean).slice(0, 2),
+      }],
+      project: state.project?.key,
+    };
+    const {run} = await post("/generate", payload);
+    watchRun(run);
+  });
+
+  const regenActiveViduSegment = safely(async () => {
+    if (state.mode !== "Vidu S3" || !state.source || !state.viduDraftVideo) return;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    const payload = {
+      ...editor(),
+      vidu_draft: true,
+      vidu_patch_video: state.viduDraftVideo,
+      vidu_patch_segment_index: state.viduSegIndex,
+      project: state.project?.key,
+    };
+    const {run} = await post("/generate", payload);
+    watchRun(run);
+  });
+
+  const renderViduCache = (stats) => {
+    const btn = $("vidu-clear-cache");
+    if (!btn) return;
+    const files = Number(stats?.files || 0);
+    const mb = Number(stats?.mb || 0);
+    btn.hidden = files <= 0;
+    btn.textContent = `Clear cache (${mb.toFixed(1)} MB)`;
+  };
+
+  const refreshViduCache = async () => {
+    try {
+      const data = await request("GET", "/vidu-cache");
+      renderViduCache(data.cache);
+    } catch { /* ignore */ }
+  };
+
   const combine = safely(async () => {
     $("run-status").hidden = false;
     $("run-status").textContent = "Joining the windows…";
@@ -768,6 +825,7 @@ import {
           saveDraft();
         }
         if (wasActive && !run.active && !run.error && state.output) state.view = "result";
+        if (isViduRun && !run.active) refreshViduCache();
         renderAll();
         queueCheck();
         refreshProjects();
@@ -1193,6 +1251,15 @@ import {
       if ($("vidu-seg-start")) $("vidu-seg-start").value = String(Number(activeSeg.start || 0).toFixed(1));
       if ($("vidu-seg-end")) $("vidu-seg-end").value = String(Number(activeSeg.end || span).toFixed(1));
       if ($("vidu-seg-rm")) $("vidu-seg-rm").disabled = state.viduSegments.length <= 1;
+      if ($("vidu-test-seg")) {
+        $("vidu-test-seg").hidden = !gpu();
+        $("vidu-test-seg").disabled = running() || !(activeSeg.prompt || "").trim();
+      }
+      if ($("vidu-regen-seg")) {
+        const canPatch = Boolean(state.viduDraftVideo && state.viduSegments.length > 1 && gpu());
+        $("vidu-regen-seg").hidden = !canPatch;
+        $("vidu-regen-seg").disabled = running() || !(activeSeg.prompt || "").trim();
+      }
     }
   };
 
@@ -2191,6 +2258,16 @@ import {
       queueCheck();
     });
     $("vidu-refine-btn")?.addEventListener("click", startViduRefine);
+    $("vidu-test-seg")?.addEventListener("click", testActiveViduSegment);
+    $("vidu-regen-seg")?.addEventListener("click", regenActiveViduSegment);
+    $("vidu-clear-cache")?.addEventListener("click", safely(async () => {
+      const data = await post("/vidu-cache/clear", {});
+      state.viduDraftVideo = null;
+      renderViduCache(data.cache);
+      renderAction();
+      renderViduSegments();
+      toast(`Cleared Vidu S3 cache (${data.cleared?.freed_mb ?? 0} MB freed).`);
+    }));
     $("open-settings").addEventListener("click", () => {
       window.parent.document.getElementById(BRIDGE.settings)?.click();
     });
@@ -2277,6 +2354,7 @@ import {
         if ($("vidu-resolution")) $("vidu-resolution").value = state.viduResolution;
         if ($("vidu-seed")) $("vidu-seed").value = String(state.viduSeed);
         if ($("vidu-draft")) $("vidu-draft").checked = state.viduDraft;
+        renderViduCache(state.boot.vidu_s3.cache);
       }
       updateSizeOptions();
       $("edit-model").replaceChildren(...state.boot.edit_models.map((model) => h("option", {value: model.id}, model.label)));

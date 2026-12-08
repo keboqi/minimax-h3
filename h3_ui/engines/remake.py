@@ -45,12 +45,15 @@ from h3_app.vidu_s3 import (
     MAX_EDITING_REFERENCES as VIDU_S3_MAX_REFERENCES,
     RESOLUTION_PRESETS as VIDU_S3_RESOLUTION_PRESETS,
     TASK_EDITING as VIDU_S3_TASK_EDITING,
+    clear_draft_cache as clear_vidu_s3_draft_cache,
+    draft_cache_stats as vidu_s3_draft_cache_stats,
     drafts_dir as vidu_s3_drafts_dir,
     missing_editing_sections as missing_vidu_s3_editing_sections,
     normalize_editing_timeline as normalize_vidu_s3_editing_timeline,
     normalize_resolution as normalize_vidu_s3_resolution,
     normalize_variant as normalize_vidu_s3_variant,
     refine_editing as refine_vidu_s3_editing_worker,
+    remove_draft_artifacts as remove_vidu_s3_draft_artifacts,
     run_editing as run_vidu_s3_editing,
     vram_guidance as vidu_s3_vram_guidance,
 )
@@ -1188,6 +1191,8 @@ class RemakeHandlers:
         keep_rest=False,
         edit_timeline=None,
         draft=False,
+        patch_draft_video=None,
+        patch_segment_index=None,
         progress=gr.Progress(track_tqdm=False),
     ):
         """Run local single-GPU Vidu S3-Editing on the selected range with single or timed segments (0–2 refs each)."""
@@ -1218,11 +1223,22 @@ class RemakeHandlers:
         if not prompt_text and not parsed_timeline:
             raise H3Error("Write or generate a Vidu S3 editing prompt first.")
 
+        patch_latent_path: Path | None = None
+        patch_seg_idx: int | None = None
+        if patch_draft_video and patch_segment_index is not None:
+            info = self.vidu_draft_info(patch_draft_video)
+            if not info:
+                raise H3Error("No cached draft latent found for in-place segment regeneration. Generate a Draft first.")
+            patch_latent_path = Path(info["draft_latent"])
+            patch_seg_idx = int(patch_segment_index)
+
         frames = max(9, round(span_s * FPS))
         splice_needed = bool(keep_rest) and any(has_untouched_source(metadata.duration, start_s, frames))
         trim_start = round(start_s * FPS) / FPS if splice_needed else start_s
 
         runtime = self.deps.runtime_config()
+        if is_draft:
+            clear_vidu_s3_draft_cache(runtime.output_dir, max_age_seconds=7 * 86400)
         out_dir = Path(runtime.output_dir) / "h3"
         out_dir.mkdir(parents=True, exist_ok=True)
         suffix_tag = "_draft" if is_draft else ""
@@ -1260,7 +1276,11 @@ class RemakeHandlers:
                         pass
 
             seg_count = len(parsed_timeline) if parsed_timeline else 1
-            seg_label = f" · {seg_count} segments" if seg_count > 1 else ""
+            seg_label = (
+                f" · Seg {patch_seg_idx + 1}/{seg_count} patched"
+                if patch_seg_idx is not None
+                else (f" · {seg_count} segments" if seg_count > 1 else "")
+            )
             draft_tag = " · Draft 1×" if is_draft else ""
             yield None, f"Running Vidu S3-Editing ({resolved_variant.title()} · {resolved_resolution}{seg_label}{draft_tag})…"
             reply = run_vidu_s3_editing(
@@ -1275,6 +1295,8 @@ class RemakeHandlers:
                 keep_audio=bool(metadata.has_audio),
                 draft=is_draft,
                 draft_latent_path=draft_latent_file,
+                patch_draft_latent_path=patch_latent_path,
+                patch_segment_index=patch_seg_idx,
                 runtime=runtime,
                 free_gpu=free_gpu,
                 hf_token=str(hf_token) if hf_token else None,
@@ -1290,6 +1312,10 @@ class RemakeHandlers:
                 raw_output.unlink(missing_ok=True)
         finally:
             clip.unlink(missing_ok=True)
+
+        # Auto-remove superseded draft latent when patching in place so disk doesn't accumulate stale .pt files.
+        if patch_latent_path is not None and draft_latent_file is not None and patch_latent_path != draft_latent_file:
+            remove_vidu_s3_draft_artifacts(runtime.output_dir, draft_latent=patch_latent_path)
 
         unique_refs = (
             {p for seg in parsed_timeline for p in (seg.get("references") or ()) if p}
@@ -1326,7 +1352,7 @@ class RemakeHandlers:
             label += " · reused untouched source"
         yield str(final_output), label
 
-    def refine_vidu_s3_editing(self, draft_video_path, progress=gr.Progress(track_tqdm=False)):
+    def refine_vidu_s3_editing(self, draft_video_path, auto_clean: bool = True, progress=gr.Progress(track_tqdm=False)):
         """Run Stage 4 (2× HD Refiner) on a previously cached Vidu S3-Editing draft latent bundle."""
         if not draft_video_path:
             raise H3Error("Generate a Vidu S3 draft first before refining.")
@@ -1400,7 +1426,11 @@ class RemakeHandlers:
                 "fps": reply.get("fps", FPS),
             },
         })
+        if auto_clean:
+            remove_vidu_s3_draft_artifacts(runtime.output_dir, draft_latent=latent_path)
         label = f"Vidu S3-Editing refined to 2× HD ({resolution}) · {VIDU_S3_ATTRIBUTION}"
+        if auto_clean:
+            label += " · draft cache cleared"
         if splice_needed:
             label += " · reused untouched source"
         yield str(final_output), label

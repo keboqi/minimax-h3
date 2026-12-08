@@ -14,10 +14,12 @@ imports strictly inside functions here.
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -126,6 +128,79 @@ def _clear_cuda() -> None:
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _move_nested_tensors(obj: Any, device) -> Any:
+    """Recursively move/clone nested tensors (preserving namedtuples, dataclasses, lists, dicts)."""
+    import torch
+
+    if obj is None or isinstance(obj, (int, float, str, bool)):
+        return obj
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to(device, copy=True)
+    if isinstance(obj, tuple) and hasattr(obj, "_fields"):
+        return type(obj)(*(_move_nested_tensors(v, device) for v in obj))
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return type(obj)(**{f.name: _move_nested_tensors(getattr(obj, f.name), device) for f in dataclasses.fields(obj)})
+    if isinstance(obj, tuple):
+        return tuple(_move_nested_tensors(v, device) for v in obj)
+    if isinstance(obj, list):
+        return [_move_nested_tensors(v, device) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _move_nested_tensors(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _snapshot_avatar_backbone(bb_model, *, variant: str, segment_index: int, start_time: float) -> dict[str, Any]:
+    """Capture the exact rolling KV state of Mini (dense) or Pro (MoE) Avatar backbone to CPU."""
+    is_pro = variant == policy.VARIANT_PRO
+    payload: dict[str, Any] = {
+        "version": 1,
+        "variant": variant,
+        "kind": "moe" if is_pro else "dense",
+        "segment_index": int(segment_index),
+        "start_time": float(start_time),
+        "chunk_index": int(bb_model.chunk_index),
+        "grid": tuple(bb_model.grid) if bb_model.grid is not None else None,
+        "pending_i0_video_kv": _move_nested_tensors(getattr(bb_model, "pending_i0_video_kv", None), "cpu"),
+        "generator_state": bb_model.generator.get_state().clone() if bb_model.generator is not None else None,
+    }
+    if is_pro:
+        payload["history"] = _move_nested_tensors(bb_model.history, "cpu")
+    else:
+        payload["cache"] = _move_nested_tensors(bb_model.cache, "cpu")
+    return payload
+
+
+def _restore_avatar_backbone(bb_model, state: dict[str, Any], device, *, variant: str, seed_override: int | None = None) -> int:
+    """Restore a saved Avatar backbone rolling KV snapshot onto ``device`` and return ``chunk_index``."""
+    import torch
+
+    if state.get("variant") != variant:
+        raise ValueError(
+            f"KV checkpoint was saved with Vidu S3 {state.get('variant')!r}, "
+            f"which cannot be restored on {variant!r}."
+        )
+    bb_model.reset()
+    bb_model.chunk_index = int(state["chunk_index"])
+    bb_model.grid = tuple(state["grid"]) if state.get("grid") is not None else None
+    bb_model.pending_i0_video_kv = _move_nested_tensors(state.get("pending_i0_video_kv"), device)
+    gen = torch.Generator(device="cpu")
+    if seed_override is not None:
+        gen.manual_seed(int(seed_override))
+    elif state.get("generator_state") is not None:
+        gen.set_state(state["generator_state"].clone())
+    else:
+        gen.manual_seed(42)
+    bb_model.generator = gen
+    if variant == policy.VARIANT_PRO:
+        bb_model.history = _move_nested_tensors(state["history"], device)
+        bb_model.caption_cache = []
+        bb_model.avatar_reference_inputs = None
+        bb_model.avatar_reference_cache = []
+    else:
+        bb_model.cache = _move_nested_tensors(state["cache"], device)
+    return int(state["chunk_index"])
 
 
 def _init_single_gpu_wvae(vae, device) -> None:
@@ -478,6 +553,10 @@ class Worker:
         draft = bool(request.get("draft", False))
         draft_latent_raw = request.get("draft_latent_path")
         draft_latent_path = Path(str(draft_latent_raw)) if draft_latent_raw else None
+        patch_latent_raw = request.get("patch_draft_latent_path")
+        patch_latent_path = Path(str(patch_latent_raw)) if patch_latent_raw else None
+        patch_seg_raw = request.get("patch_segment_index")
+        patch_seg_idx = int(patch_seg_raw) if patch_seg_raw is not None else None
 
         raw_timeline = request.get("edit_timeline")
         if raw_timeline:
@@ -485,6 +564,8 @@ class Worker:
         else:
             prompt = str(request.get("prompt") or "").strip()
             edit_timeline = policy.normalize_editing_timeline(prompt, duration, fallback_references=fallback_refs)
+        if patch_seg_idx is not None and not 0 <= patch_seg_idx < len(edit_timeline):
+            raise ValueError(f"Patch segment index {patch_seg_idx} is out of range for {len(edit_timeline)} segment(s).")
 
         bb_path = policy.backbone_dir(self.models_dir, policy.TASK_EDITING, variant, precision)
         rf_path = policy.refiner_dir(self.models_dir, policy.TASK_EDITING)
@@ -495,11 +576,23 @@ class Worker:
         self._active_label = f"vidu_s3_editing_{variant}"
         try:
             with torch.inference_mode():
-                # Stage 1: Prompt encoding (deduplicated across timed segments)
+                existing_low_res: list[torch.Tensor] | None = None
+                if patch_latent_path is not None and patch_seg_idx is not None:
+                    if not patch_latent_path.is_file():
+                        raise FileNotFoundError(f"Cached draft latent not found for partial patch: {patch_latent_path}")
+                    prev_bundle = torch.load(patch_latent_path, map_location="cpu", weights_only=False)
+                    if prev_bundle.get("task") != policy.TASK_EDITING:
+                        raise ValueError("Cached latent bundle is not a Vidu S3-Editing draft.")
+                    existing_low_res = list(prev_bundle["low_res"])
+
+                # Stage 1: Prompt encoding (only target segment when patching in place)
                 unique_prompts: list[str] = []
                 prompt_to_idx: dict[str, int] = {}
                 seg_prompt_indices: list[int] = []
-                for seg in edit_timeline:
+                for idx_s, seg in enumerate(edit_timeline):
+                    if patch_seg_idx is not None and idx_s != patch_seg_idx:
+                        seg_prompt_indices.append(-1)
+                        continue
                     text = seg["prompt"]
                     if text not in prompt_to_idx:
                         prompt_to_idx[text] = len(unique_prompts)
@@ -519,7 +612,9 @@ class Worker:
                     pixels = torch.cat((pixels, last_frame), dim=2)
 
                 unique_ref_paths: list[str] = []
-                for seg in edit_timeline:
+                for idx_s, seg in enumerate(edit_timeline):
+                    if patch_seg_idx is not None and idx_s != patch_seg_idx:
+                        continue
                     for ref in seg.get("references") or ():
                         if ref and ref not in unique_ref_paths:
                             unique_ref_paths.append(ref)
@@ -543,13 +638,22 @@ class Worker:
                     for seg in edit_timeline
                 ]
 
-                # Stage 3: Backbone (single-GPU, no tp_group/cp_group)
+                # Stage 3: Backbone (full clip OR patch only chunks belonging to patch_seg_idx)
                 seg_count = len(edit_timeline)
-                self._emit(
-                    emit,
-                    f"Stage 3/4 · Running Vidu S3-Editing ({variant.title()}) backbone"
-                    + (f" ({seg_count} timed segments)…" if seg_count > 1 else "…"),
-                )
+                chunks = int(source_latent.shape[2])
+                if existing_low_res is not None and len(existing_low_res) != chunks:
+                    raise ValueError(
+                        f"Cached draft has {len(existing_low_res)} chunks, but current clip has {chunks} chunks. "
+                        "Keep the same resolution and clip range when patching a single segment."
+                    )
+                if patch_seg_idx is not None and existing_low_res is not None:
+                    self._emit(emit, f"Stage 3/4 · Regenerating ONLY segment {patch_seg_idx + 1}/{seg_count} (keeping other chunks cached)…")
+                else:
+                    self._emit(
+                        emit,
+                        f"Stage 3/4 · Running Vidu S3-Editing ({variant.title()}) backbone"
+                        + (f" ({seg_count} timed segments)…" if seg_count > 1 else "…"),
+                    )
                 bb_model = build_vidu_s3_model({
                     "role": "backbone",
                     "variant": variant,
@@ -558,12 +662,13 @@ class Worker:
                     "dtype": "bf16",
                     "gemm_backend": policy.backbone_gemm_backend(variant, precision),
                 }, task=policy.TASK_EDITING)
-                low_res: list[torch.Tensor] = []
+                low_res: list[torch.Tensor] = list(existing_low_res) if existing_low_res is not None else []
                 try:
-                    chunks = int(source_latent.shape[2])
                     active_seg_idx: int | None = None
                     for idx in range(chunks):
                         seg_idx = policy.resolve_editing_segment_index(edit_timeline, idx)
+                        if patch_seg_idx is not None and existing_low_res is not None and seg_idx != patch_seg_idx:
+                            continue
                         chunk_source = source_latent[:, :, idx:idx + 1]
                         switching = active_seg_idx is None or seg_idx != active_seg_idx
                         if switching:
@@ -590,7 +695,10 @@ class Worker:
                             seg_note = f" (segment {seg_idx + 1}/{seg_count})" if seg_count > 1 else ""
                             self._emit(emit, f"Stage 3/4 · Editing backbone chunk {idx + 1}/{chunks}{seg_note}…")
                         out = bb_model.infer(req)
-                        low_res.append(out.video_latent.cpu())
+                        if existing_low_res is not None and patch_seg_idx is not None:
+                            low_res[idx] = out.video_latent.cpu()
+                        else:
+                            low_res.append(out.video_latent.cpu())
                 finally:
                     bb_model.release()
                     del bb_model
@@ -711,6 +819,15 @@ class Worker:
         draft = bool(request.get("draft", False))
         draft_latent_raw = request.get("draft_latent_path")
         draft_latent_path = Path(str(draft_latent_raw)) if draft_latent_raw else None
+        save_checkpoints = bool(request.get("save_checkpoints", False))
+        kv_dir_raw = request.get("kv_checkpoint_dir")
+        kv_dir = Path(str(kv_dir_raw)) if (save_checkpoints and kv_dir_raw) else None
+        resume_kv_raw = request.get("resume_kv_path")
+        resume_kv_path = Path(str(resume_kv_raw)) if resume_kv_raw else None
+        resume_draft_raw = request.get("resume_draft_latent_path")
+        resume_draft_path = Path(str(resume_draft_raw)) if resume_draft_raw else None
+        resume_from_kv_dir_raw = request.get("resume_from_kv_dir")
+        resume_from_kv_dir = Path(str(resume_from_kv_dir_raw)) if resume_from_kv_dir_raw else None
 
         timeline = policy.normalize_prompt_timeline(request.get("prompt_timeline") or request.get("prompt") or "", duration)
         ref_timeline = policy.normalize_reference_timeline(request.get("reference_timeline"), duration)
@@ -784,8 +901,42 @@ class Worker:
                     del vae, pixels, hr_image, ref_pixels
                     _clear_cuda()
 
-                # Stage 3: Backbone (single-GPU, no tp_group/cp_group)
-                self._emit(emit, f"Stage 3/4 · Running Vidu S3-Avatar ({variant.title()}) backbone…")
+                # Stage 3: Backbone (full pass OR seamless KV-cache resume from a saved beat checkpoint)
+                chunks = 1 + round(duration * 2)
+                resume_chunk = 0
+                prefix_low_res: list[torch.Tensor] = []
+                resume_state: dict[str, Any] | None = None
+                saved_checkpoints: list[dict[str, Any]] = []
+                if resume_kv_path is not None and resume_draft_path is not None:
+                    if not resume_kv_path.is_file() or not resume_draft_path.is_file():
+                        raise FileNotFoundError("Saved Avatar KV checkpoint or draft latent file was not found.")
+                    resume_state = torch.load(resume_kv_path, map_location="cpu", weights_only=False)
+                    resume_bundle = torch.load(resume_draft_path, map_location="cpu", weights_only=False)
+                    resume_chunk = int(resume_state["chunk_index"])
+                    if resume_chunk <= 0 or resume_chunk >= chunks:
+                        raise ValueError(f"Checkpoint chunk {resume_chunk} is outside clip chunks (0..{chunks - 1}).")
+                    prefix_low_res = list(resume_bundle["low_res"][:resume_chunk])
+                    self._emit(
+                        emit,
+                        f"Stage 3/4 · Resuming Vidu S3-Avatar ({variant.title()}) seamlessly from chunk {resume_chunk}/{chunks}…",
+                    )
+                else:
+                    self._emit(emit, f"Stage 3/4 · Running Vidu S3-Avatar ({variant.title()}) backbone…")
+
+                if kv_dir is not None:
+                    kv_dir.mkdir(parents=True, exist_ok=True)
+                    if resume_from_kv_dir is not None and resume_from_kv_dir.is_dir() and resume_chunk > 0:
+                        for prior in sorted(resume_from_kv_dir.glob("seg_*.kv.pt")):
+                            meta_chunk_seg = int(prior.stem.split("_")[1].split(".")[0])
+                            dest = kv_dir / prior.name
+                            if dest.resolve() != prior.resolve():
+                                shutil.copy2(prior, dest)
+                            if resume_state and meta_chunk_seg <= int(resume_state.get("segment_index", 0)):
+                                saved_checkpoints.append({
+                                    "segment_index": meta_chunk_seg,
+                                    "path": str(dest),
+                                })
+
                 bb_model = build_vidu_s3_model({
                     "role": "backbone",
                     "variant": variant,
@@ -794,30 +945,74 @@ class Worker:
                     "dtype": "bf16",
                     "gemm_backend": policy.backbone_gemm_backend(variant, precision),
                 }, task=policy.TASK_AVATAR)
-                low_res: list[torch.Tensor] = []
+                low_res: list[torch.Tensor] = list(prefix_low_res)
                 try:
-                    caption = captions[0]
-                    req = ViduS3AvatarBackboneRequest(
-                        prompt=caption["hidden"],
-                        prompt_mask=caption["mask"],
-                        audio_ref=audio_ref,
-                        speech_cond=speech_cond,
-                        resolution=(height, width),
-                        duration=duration,
-                        seed=seed,
-                        cond_video_latent=source_latent,
-                        mode="prefill",
-                        cache_references=True,
-                    )
-                    chunks = 1 + round(duration * 2)
                     caption_idx = 0
-                    prev_caption = None
+                    prev_caption: int | None = None
                     ref_iter = iter(ref_timeline)
                     next_ref = next(ref_iter, None)
-                    for idx in range(chunks):
+                    active_refs: tuple[Any, ...] = ()
+
+                    if resume_state is not None:
+                        _restore_avatar_backbone(bb_model, resume_state, device, variant=variant, seed_override=seed)
+                        resume_time = max(0, resume_chunk - 1) * 0.5
+                        while caption_idx + 1 < len(captions) and captions[caption_idx + 1]["start"] <= resume_time:
+                            caption_idx += 1
+                        while next_ref is not None and next_ref["start"] <= resume_time:
+                            active_refs = tuple(ref_latents[p] for p in next_ref["images"])
+                            next_ref = next(ref_iter, None)
+                        req = ViduS3AvatarBackboneRequest(
+                            prompt=captions[caption_idx]["hidden"],
+                            prompt_mask=captions[caption_idx]["mask"],
+                            audio_ref=audio_ref,
+                            speech_cond=speech_cond,
+                            resolution=(height, width),
+                            duration=duration,
+                            seed=seed,
+                            references=active_refs,
+                            mode="decode",
+                            cache_references=True,
+                        )
+                    else:
+                        caption = captions[0]
+                        req = ViduS3AvatarBackboneRequest(
+                            prompt=caption["hidden"],
+                            prompt_mask=caption["mask"],
+                            audio_ref=audio_ref,
+                            speech_cond=speech_cond,
+                            resolution=(height, width),
+                            duration=duration,
+                            seed=seed,
+                            cond_video_latent=source_latent,
+                            mode="prefill",
+                            cache_references=True,
+                        )
+
+                    for idx in range(resume_chunk, chunks):
                         prompt_time = max(0, idx - 1) * 0.5
                         while caption_idx + 1 < len(captions) and captions[caption_idx + 1]["start"] <= prompt_time:
                             caption_idx += 1
+                        # Save opt-in KV checkpoint right before the first chunk of each beat >= 1
+                        if (
+                            kv_dir is not None
+                            and idx > 0
+                            and caption_idx > 0
+                            and caption_idx != prev_caption
+                            and not (resume_state is not None and idx == resume_chunk)
+                        ):
+                            ckpt_file = kv_dir / f"seg_{caption_idx}.kv.pt"
+                            torch.save(
+                                _snapshot_avatar_backbone(
+                                    bb_model, variant=variant, segment_index=caption_idx, start_time=prompt_time,
+                                ),
+                                ckpt_file,
+                            )
+                            saved_checkpoints.append({
+                                "segment_index": caption_idx,
+                                "chunk_index": idx,
+                                "start": round(prompt_time, 3),
+                                "path": str(ckpt_file),
+                            })
                         caption = captions[caption_idx]
                         if caption_idx == prev_caption:
                             req = replace(req, prompt=None, prompt_mask=None)
@@ -830,7 +1025,7 @@ class Worker:
                             next_ref = next(ref_iter, None)
                         if ref_change is not None:
                             req = replace(req, references=tuple(ref_latents[p] for p in ref_change["images"]))
-                        if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == chunks:
+                        if idx == resume_chunk or (idx + 1) % 4 == 0 or idx + 1 == chunks:
                             self._emit(emit, f"Stage 3/4 · Avatar backbone chunk {idx + 1}/{chunks} ({prompt_time:.1f}s)…")
                         out = bb_model.infer(req)
                         low_res.append(out.video_latent.cpu())
@@ -842,29 +1037,29 @@ class Worker:
 
                 # Stage 4: Fast 1x Draft decode (+ save latent bundle) or full 2x Refiner decode
                 saved_latent: str | None = None
+                if (draft or save_checkpoints) and draft_latent_path is not None:
+                    draft_latent_path.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(
+                        {
+                            "version": 1,
+                            "task": policy.TASK_AVATAR,
+                            "low_res": [t.cpu() for t in low_res],
+                            "hr_reference": hr_reference.cpu(),
+                            "audio_ref": audio_ref.cpu(),
+                            "driving_audio": audio.cpu(),
+                            "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
+                            "expected_frames": expected_frames,
+                            "duration": duration,
+                            "seed": seed,
+                            "width": width,
+                            "height": height,
+                            "variant": variant,
+                            "resolution": resolution,
+                        },
+                        draft_latent_path,
+                    )
+                    saved_latent = str(draft_latent_path)
                 if draft:
-                    if draft_latent_path is not None:
-                        draft_latent_path.parent.mkdir(parents=True, exist_ok=True)
-                        torch.save(
-                            {
-                                "version": 1,
-                                "task": policy.TASK_AVATAR,
-                                "low_res": [t.cpu() for t in low_res],
-                                "hr_reference": hr_reference.cpu(),
-                                "audio_ref": audio_ref.cpu(),
-                                "driving_audio": audio.cpu(),
-                                "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
-                                "expected_frames": expected_frames,
-                                "duration": duration,
-                                "seed": seed,
-                                "width": width,
-                                "height": height,
-                                "variant": variant,
-                                "resolution": resolution,
-                            },
-                            draft_latent_path,
-                        )
-                        saved_latent = str(draft_latent_path)
                     windows = [torch.cat(low_res[:2], dim=2), *low_res[2:]]
                     all_frames = self._decode_draft_latents(windows, device, emit)
                     self._emit(emit, "Muxing fast 1× Draft Avatar H.264 MP4 + audio…")
@@ -875,6 +1070,9 @@ class Worker:
                 result["draft"] = draft
                 if saved_latent:
                     result["draft_latent"] = saved_latent
+                if kv_dir is not None and saved_checkpoints:
+                    result["kv_dir"] = str(kv_dir)
+                    result["kv_checkpoints"] = saved_checkpoints
                 return result
         finally:
             self._active_label = None

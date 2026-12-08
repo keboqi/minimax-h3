@@ -268,6 +268,8 @@ def run_editing(
     keep_audio: bool = True,
     draft: bool = False,
     draft_latent_path: Path | str | None = None,
+    patch_draft_latent_path: Path | str | None = None,
+    patch_segment_index: int | None = None,
     runtime,
     free_gpu: Callable[[], object],
     hf_token: str | None = None,
@@ -299,6 +301,9 @@ def run_editing(
     }
     if draft_latent_path:
         payload["draft_latent_path"] = str(draft_latent_path)
+    if patch_draft_latent_path and patch_segment_index is not None:
+        payload["patch_draft_latent_path"] = str(patch_draft_latent_path)
+        payload["patch_segment_index"] = int(patch_segment_index)
     if normalized_timeline:
         payload["edit_timeline"] = normalized_timeline
     return _run_worker_request(
@@ -368,6 +373,11 @@ def run_avatar(
     seed: int = 42,
     draft: bool = False,
     draft_latent_path: Path | str | None = None,
+    save_checkpoints: bool = False,
+    kv_checkpoint_dir: Path | str | None = None,
+    resume_kv_path: Path | str | None = None,
+    resume_draft_latent_path: Path | str | None = None,
+    resume_from_kv_dir: Path | str | None = None,
     runtime,
     free_gpu: Callable[[], object],
     hf_token: str | None = None,
@@ -394,9 +404,17 @@ def run_avatar(
         "resolution": resolution,
         "seed": int(seed),
         "draft": bool(draft),
+        "save_checkpoints": bool(save_checkpoints),
     }
     if draft_latent_path:
         payload["draft_latent_path"] = str(draft_latent_path)
+    if kv_checkpoint_dir:
+        payload["kv_checkpoint_dir"] = str(kv_checkpoint_dir)
+    if resume_kv_path and resume_draft_latent_path:
+        payload["resume_kv_path"] = str(resume_kv_path)
+        payload["resume_draft_latent_path"] = str(resume_draft_latent_path)
+        if resume_from_kv_dir:
+            payload["resume_from_kv_dir"] = str(resume_from_kv_dir)
     return _run_worker_request(
         payload,
         task=policy.TASK_AVATAR,

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import time
 from typing import Any, Callable
@@ -43,9 +45,12 @@ from h3_app.vidu_s3 import (
     RESOLUTION_PRESETS,
     TASK_AVATAR,
     adopt_project_file,
+    clear_draft_cache,
     default_project,
     delete_project,
+    draft_cache_stats,
     drafts_dir,
+    kv_checkpoint_dir,
     list_projects,
     load_project,
     normalize_avatar_duration,
@@ -58,6 +63,7 @@ from h3_app.vidu_s3 import (
     project_dir,
     record_take,
     refine_avatar,
+    remove_draft_artifacts,
     rename_project,
     run_avatar,
     save_project,
@@ -150,6 +156,29 @@ def _workspace_root(runtime: RuntimeConfig) -> Path:
     if env_dir:
         return Path(env_dir)
     return Path(runtime.outputs_dir) / ".h3-workspace"
+
+
+def _slice_audio_segment(src: Path, dest: Path, start: float, duration: float) -> Path:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            ffmpeg = get_ffmpeg_exe()
+        except Exception as exc:
+            raise H3Error("ffmpeg is required to slice audio for single-beat testing.") from exc
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            ffmpeg, "-v", "error", "-y",
+            "-ss", f"{max(0.0, float(start)):.6f}",
+            "-t", f"{max(0.5, float(duration)):.6f}",
+            "-i", str(src),
+            "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
+            str(dest),
+        ],
+        check=True,
+    )
+    return dest
 
 
 def _probe_duration(path: Path) -> float | None:
@@ -307,6 +336,11 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         seed: int,
         isolate_vocals: bool,
         draft: bool = False,
+        save_checkpoints: bool = False,
+        resume_kv_path: str | None = None,
+        resume_draft_latent: str | None = None,
+        resume_from_kv_dir: str | None = None,
+        partial_label: str | None = None,
     ):
         runtime = services.runtime()
         ws = _workspace_root(runtime)
@@ -315,6 +349,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         resolved_duration = normalize_avatar_duration(duration)
         resolved_seed = int(seed if seed is not None else 42)
         is_draft = bool(draft)
+        want_checkpoints = bool(save_checkpoints)
         normalized_prompts = normalize_prompt_timeline(prompt_timeline, resolved_duration)
         normalized_refs = normalize_reference_timeline(reference_timeline, resolved_duration)
 
@@ -327,18 +362,27 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 mux_audio = driving_audio
                 driving_audio = vocals
 
+        if is_draft or want_checkpoints:
+            clear_draft_cache(runtime.output_dir, max_age_seconds=7 * 86400)
+
         out_dir = Path(runtime.output_dir) / "h3"
         out_dir.mkdir(parents=True, exist_ok=True)
         suffix_tag = "_draft" if is_draft else ""
         out_path = out_dir / f"vidu_s3_avatar{suffix_tag}_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
         draft_latent_file = (
             drafts_dir(runtime.output_dir) / f"{out_path.stem}.pt"
-            if is_draft
+            if (is_draft or want_checkpoints)
+            else None
+        )
+        kv_dir_file = (
+            kv_checkpoint_dir(runtime.output_dir, out_path.stem)
+            if want_checkpoints
             else None
         )
 
         draft_label = " · Draft 1×" if is_draft else ""
-        yield None, f"Running Vidu S3-Avatar ({resolved_variant.title()} · {resolved_resolution} · {resolved_duration:.1f}s{draft_label})…"
+        extra_label = f" · {partial_label}" if partial_label else ""
+        yield None, f"Running Vidu S3-Avatar ({resolved_variant.title()} · {resolved_resolution} · {resolved_duration:.1f}s{draft_label}{extra_label})…"
         reply = run_avatar(
             image_path=portrait,
             audio_path=driving_audio,
@@ -353,12 +397,19 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             seed=resolved_seed,
             draft=is_draft,
             draft_latent_path=draft_latent_file,
+            save_checkpoints=want_checkpoints,
+            kv_checkpoint_dir=kv_dir_file,
+            resume_kv_path=resume_kv_path,
+            resume_draft_latent_path=resume_draft_latent,
+            resume_from_kv_dir=resume_from_kv_dir,
             runtime=runtime,
             free_gpu=services.free_gpu,
             hf_token=services.hf_token(),
         )
 
-        saved_latent = str(reply.get("draft_latent") or draft_latent_file) if is_draft else None
+        saved_latent = str(reply.get("draft_latent") or draft_latent_file) if (is_draft or want_checkpoints) else None
+        saved_kv_dir = reply.get("kv_dir")
+        saved_kv_ckpts = reply.get("kv_checkpoints")
         write_snapshot(out_path, {
             "family": "Avatar",
             "engine": "Vidu S3-Avatar",
@@ -372,6 +423,8 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 "seed": resolved_seed,
                 "draft": is_draft,
                 "draft_latent": saved_latent,
+                "kv_dir": saved_kv_dir,
+                "partial_label": partial_label,
                 "segments": len(normalized_prompts),
                 "reference_events": len(normalized_refs),
                 "isolated_vocals": bool(mux_audio is not None),
@@ -393,9 +446,12 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             height=int(reply.get("height") or 0),
             draft=is_draft,
             draft_latent=saved_latent,
+            kv_dir=saved_kv_dir,
+            kv_checkpoints=saved_kv_ckpts,
+            partial_label=partial_label,
         )
         grant(owner, out_path)
-        done_msg = f"Vidu S3-Avatar ({resolved_variant.title()}{draft_label}) finished · {ATTRIBUTION_TEXT}"
+        done_msg = f"Vidu S3-Avatar ({resolved_variant.title()}{draft_label}{extra_label}) finished · {ATTRIBUTION_TEXT}"
         if is_draft:
             done_msg += " · latent cached (click Refine to 2× HD)"
         yield str(out_path), done_msg
@@ -409,6 +465,8 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         resolution: str,
         duration: float,
         seed: int,
+        kv_dir: str | None = None,
+        auto_clean: bool = True,
     ):
         runtime = services.runtime()
         ws = _workspace_root(runtime)
@@ -460,8 +518,23 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             draft=False,
             refined_from=source_take_id,
         )
+        if auto_clean:
+            remove_draft_artifacts(runtime.output_dir, draft_latent=latent_path, kv_dir=kv_dir)
+            try:
+                proj = load_project(ws, owner, project_id)
+                for take in proj.get("takes") or ():
+                    if take.get("id") == source_take_id:
+                        take.pop("draft_latent", None)
+                        take.pop("kv_dir", None)
+                        take.pop("kv_checkpoints", None)
+                save_project(ws, owner, proj)
+            except Exception:
+                pass
         grant(owner, out_path)
-        yield str(out_path), f"Vidu S3-Avatar refined to 2× HD ({resolution}) · {ATTRIBUTION_TEXT}"
+        done_msg = f"Vidu S3-Avatar refined to 2× HD ({resolution}) · {ATTRIBUTION_TEXT}"
+        if auto_clean:
+            done_msg += " · draft & KV cache cleared"
+        yield str(out_path), done_msg
 
     avatar_callback = owned_generation(_generate_avatar_job, "vidu_s3_avatar")
     avatar_refine_callback = owned_generation(_refine_avatar_job, "vidu_s3_avatar_refine")
@@ -506,6 +579,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             ],
             "storyboards": _storyboards_summary(owner),
             "global_llm": global_llm_summary(owner),
+            "cache": draft_cache_stats(services.runtime().output_dir),
         }
 
     @app.get(f"{API}/pulse", include_in_schema=False)
@@ -563,9 +637,20 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
     @guarded
     def remove_project(project_id: str, request: Request):
         owner = owner_of(request)
-        ws = _workspace_root(services.runtime())
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        try:
+            proj = load_project(ws, owner, project_id)
+            for take in proj.get("takes") or ():
+                remove_draft_artifacts(
+                    runtime.output_dir,
+                    draft_latent=take.get("draft_latent"),
+                    kv_dir=take.get("kv_dir"),
+                )
+        except Exception:
+            pass
         delete_project(ws, owner, project_id)
-        return {"projects": list_projects(ws, owner)}
+        return {"projects": list_projects(ws, owner), "cache": draft_cache_stats(runtime.output_dir)}
 
     @app.post(f"{API}/projects/{{project_id}}/upload", include_in_schema=False)
     @guarded
@@ -714,6 +799,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             int(proj.get("seed") if proj.get("seed") is not None else 42),
             bool(proj.get("isolate_vocals", False)),
             bool(proj.get("draft", False)),
+            bool(proj.get("save_checkpoints", False)),
         ]
         session = session_of(request)
 
@@ -761,6 +847,8 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             normalize_resolution(take.get("resolution") or proj.get("resolution")),
             normalize_avatar_duration(take.get("duration") or proj.get("duration")),
             int(take.get("seed") if take.get("seed") is not None else proj.get("seed", 42)),
+            take.get("kv_dir"),
+            bool(body.get("auto_clean", True)),
         ]
         session = session_of(request)
 
@@ -783,6 +871,191 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
 
         runs.start(PageRun(owner, RUN_KEY, "refine", project=project_id), work_refine)
         return {"run": run_payload(owner), "project": proj}
+
+    @app.post(f"{API}/projects/{{project_id}}/resume", include_in_schema=False)
+    @guarded
+    def resume_from_beat(project_id: str, request: Request, body: dict = Body(...)):
+        """Seamlessly regenerate from Beat K onward using a take's opt-in KV-cache checkpoint."""
+        require_gpu()
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        saved_fields = {k: v for k, v in body.items() if k not in {"take_id", "segment_index"}}
+        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **saved_fields, "id": project_id})
+        if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
+            raise H3Error("Add a character portrait image before generating.")
+        if not proj.get("audio") or not Path(proj["audio"]).is_file():
+            raise H3Error("Add a driving audio track before generating.")
+        take_id = body.get("take_id") or proj.get("active_take")
+        seg_idx = int(body.get("segment_index") or 0)
+        if seg_idx <= 0:
+            raise H3Error("Choose Beat 2 or later to resume from a saved KV checkpoint.")
+        take = next((t for t in (proj.get("takes") or ()) if t.get("id") == take_id), None)
+        if not take:
+            raise H3Error("Select an Avatar take with saved beat checkpoints first.")
+        latent = take.get("draft_latent")
+        ckpts = take.get("kv_checkpoints") or []
+        ckpt = next((c for c in ckpts if int(c.get("segment_index", -1)) == seg_idx), None)
+        if not ckpt or not Path(str(ckpt.get("path") or "")).is_file() or not latent or not Path(str(latent)).is_file():
+            raise H3Error(
+                f"No saved KV checkpoint found for Beat {seg_idx + 1} on this take. "
+                "Enable 'Save beat checkpoints' when generating to allow mid-clip partial regeneration."
+            )
+        duration = normalize_avatar_duration(proj.get("duration"))
+        timeline = normalize_prompt_timeline(proj.get("prompt_timeline") or [], duration)
+        ref_timeline = normalize_reference_timeline(proj.get("reference_timeline") or [], duration)
+        values = [
+            owner,
+            project_id,
+            proj["portrait"],
+            proj["audio"],
+            timeline,
+            ref_timeline,
+            duration,
+            take.get("variant") or proj.get("variant") or DEFAULT_VARIANT,
+            proj.get("precision") or "auto",
+            take.get("resolution") or proj.get("resolution") or DEFAULT_RESOLUTION,
+            int(proj.get("seed") if proj.get("seed") is not None else 42),
+            bool(proj.get("isolate_vocals", False)),
+            bool(proj.get("draft", True)),
+            bool(proj.get("save_checkpoints", True)),
+            str(ckpt["path"]),
+            str(latent),
+            take.get("kv_dir"),
+            f"Resumed from Beat {seg_idx + 1}",
+        ]
+        session = session_of(request)
+
+        def work_resume(run: PageRun):
+            for output, status in run_job(
+                run,
+                owner,
+                session,
+                "vidu_s3_avatar",
+                values,
+                JOBS.callbacks["vidu_s3_avatar"],
+                media_indices=(2, 3),
+                output_indices=(0,),
+            ):
+                if status:
+                    run.status = status
+                if output:
+                    run.result_url = grant(owner, output)
+                run.revision += 1
+
+        runs.start(PageRun(owner, RUN_KEY, "generate", project=project_id), work_resume)
+        return {"run": run_payload(owner), "project": proj}
+
+    @app.post(f"{API}/projects/{{project_id}}/test-segment", include_in_schema=False)
+    @guarded
+    def test_single_beat(project_id: str, request: Request, body: dict = Body(...)):
+        """Fast isolated 1× Draft test of a single beat (slices driving audio to that beat's time range)."""
+        require_gpu()
+        owner = owner_of(request)
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        saved_fields = {k: v for k, v in body.items() if k not in {"segment_index"}}
+        proj = save_project(ws, owner, {**load_project(ws, owner, project_id), **saved_fields, "id": project_id})
+        if not proj.get("portrait") or not Path(proj["portrait"]).is_file():
+            raise H3Error("Add a character portrait image first.")
+        if not proj.get("audio") or not Path(proj["audio"]).is_file():
+            raise H3Error("Add a driving audio track first.")
+        full_duration = normalize_avatar_duration(proj.get("duration"))
+        timeline = normalize_prompt_timeline(proj.get("prompt_timeline") or [], full_duration)
+        seg_idx = int(body.get("segment_index") or 0)
+        if not 0 <= seg_idx < len(timeline):
+            raise H3Error("Selected beat does not exist.")
+        seg = timeline[seg_idx]
+        seg_start = float(seg["time_range"][0])
+        seg_end = float(seg["time_range"][1])
+        seg_dur = normalize_avatar_duration(max(MIN_AVATAR_DURATION_S, seg_end - seg_start))
+
+        slice_wav = drafts_dir(runtime.output_dir) / f"beat_audio_{project_id}_{seg_idx}_{uuid.uuid4().hex[:8]}.wav"
+        _slice_audio_segment(Path(proj["audio"]), slice_wav, seg_start, seg_dur)
+
+        full_refs = normalize_reference_timeline(proj.get("reference_timeline") or [], full_duration)
+        active_at_start: list[str] = []
+        shifted_refs: list[dict[str, Any]] = []
+        for ev in full_refs:
+            t = float(ev["start"])
+            if t <= seg_start + 1e-6:
+                active_at_start = list(ev["images"])
+            elif t < seg_start + seg_dur:
+                shifted_refs.append({"start": round(t - seg_start, 3), "images": list(ev["images"])})
+        if active_at_start:
+            shifted_refs.insert(0, {"start": 0.0, "images": active_at_start})
+
+        values = [
+            owner,
+            project_id,
+            proj["portrait"],
+            str(slice_wav),
+            [{"time_range": [0.0, seg_dur], "prompt": seg["prompt"]}],
+            shifted_refs,
+            seg_dur,
+            proj.get("variant") or DEFAULT_VARIANT,
+            proj.get("precision") or "auto",
+            proj.get("resolution") or DEFAULT_RESOLUTION,
+            int(proj.get("seed") if proj.get("seed") is not None else 42),
+            bool(proj.get("isolate_vocals", False)),
+            True,
+            False,
+            None,
+            None,
+            None,
+            f"Test Beat {seg_idx + 1} ({seg_start:.1f}–{seg_end:.1f}s)",
+        ]
+        session = session_of(request)
+
+        def work_test(run: PageRun):
+            try:
+                for output, status in run_job(
+                    run,
+                    owner,
+                    session,
+                    "vidu_s3_avatar",
+                    values,
+                    JOBS.callbacks["vidu_s3_avatar"],
+                    media_indices=(2, 3),
+                    output_indices=(0,),
+                ):
+                    if status:
+                        run.status = status
+                    if output:
+                        run.result_url = grant(owner, output)
+                    run.revision += 1
+            finally:
+                slice_wav.unlink(missing_ok=True)
+
+        runs.start(PageRun(owner, RUN_KEY, "generate", project=project_id), work_test)
+        return {"run": run_payload(owner), "project": proj}
+
+    @app.get(f"{API}/cache", include_in_schema=False)
+    @guarded
+    def cache_info(request: Request):
+        owner_of(request)
+        return {"cache": draft_cache_stats(services.runtime().output_dir)}
+
+    @app.post(f"{API}/cache/clear", include_in_schema=False)
+    @guarded
+    def cache_clear(request: Request):
+        owner = owner_of(request)
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        cleared = clear_draft_cache(runtime.output_dir)
+        for row in list_projects(ws, owner):
+            try:
+                proj = load_project(ws, owner, row["id"])
+                dirty = False
+                for take in proj.get("takes") or ():
+                    for key in ("draft_latent", "kv_dir", "kv_checkpoints"):
+                        if key in take:
+                            take.pop(key, None)
+                            dirty = True
+                if dirty:
+                    save_project(ws, owner, proj)
+            except Exception:
+                pass
+        return {"cleared": cleared, "cache": draft_cache_stats(runtime.output_dir)}
 
     @app.post(f"{API}/interrupt", include_in_schema=False)
     @guarded

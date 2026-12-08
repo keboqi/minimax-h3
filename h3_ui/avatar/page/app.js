@@ -192,21 +192,24 @@
 
     $("takes-list").replaceChildren(...takes.map((t, idx) => {
       const canRefine = Boolean(t.draft && t.draft_latent);
+      const ckptCount = (t.kv_checkpoints || []).length;
       const badge = t.draft
         ? h("span", {className: "pill warn"}, "Draft 1×")
         : h("span", {className: "pill good"}, t.refined_from ? "Refined 2× HD" : "2× HD");
+      const label = `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s${t.partial_label ? ` · ${t.partial_label}` : ""}`;
       return h("div", {
         className: `take-row${active && t.id === active.id ? " active" : ""}`,
       },
         h("div", {className: "row tight"},
           badge,
-          h("span", {className: "small mono"}, `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s`)),
+          ckptCount ? h("span", {className: "pill", title: "Saved beat KV checkpoints available for seamless mid-clip partial regeneration"}, `${ckptCount} KV`) : null,
+          h("span", {className: "small mono"}, label)),
         h("div", {className: "row tight"},
           canRefine && gpu() ? h("button", {
             type: "button",
             className: "btn primary compact",
             disabled: running(),
-            title: "Run Stage 4 (2× HD Refiner) on this draft take's cached latents",
+            title: "Run Stage 4 (2× HD Refiner) on this draft take's cached latents (auto-clears cache after refine)",
             onclick: () => triggerRefineTake(t.id),
           }, "Refine 2× HD") : null,
           h("button", {
@@ -215,6 +218,7 @@
             onclick: () => {
               proj.active_take = t.id;
               renderMedia();
+              renderPromptTimeline();
             },
           }, active && t.id === active.id ? "Playing" : "Play")));
     }));
@@ -275,6 +279,9 @@
     const segments = proj.prompt_timeline || [];
     const sections = state.boot?.sections || [];
     const total = sections.length || 7;
+    const takes = proj.takes || [];
+    const activeTake = takes.find((t) => t.id === proj.active_take) || takes[0] || null;
+    const activeCkpts = new Set((activeTake?.kv_checkpoints || []).map((c) => Number(c.segment_index)));
     $("prompt-timeline").replaceChildren(...segments.map((seg, idx) => {
       const range = seg.time_range || [0, proj.duration || 10];
       const found = countSections(seg.prompt);
@@ -282,6 +289,7 @@
       const activeRefText = activeImgs.length
         ? `Active refs: ${activeImgs.map((_, i) => `<Image${i + 1}>`).join(", ")}`
         : "No extra refs active (portrait only)";
+      const canResumeHere = Boolean(idx > 0 && gpu() && activeTake && activeTake.draft_latent && activeCkpts.has(idx));
       const sectionPills = sections.map((name) => {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const ok = new RegExp(`^[ \\t]*(?:#+[ \\t]*)?${escaped}[ \\t]*:?`, "im").test(seg.prompt || "");
@@ -321,6 +329,18 @@
           h("div", {className: "row tight"},
             h("span", {className: "small muted"}, activeRefText),
             h("span", {className: `pill ${found === total ? "good" : "warn"}`}, `${found}/${total} sections`),
+            gpu() ? h("button", {
+              type: "button", className: "btn compact",
+              disabled: running(),
+              title: "Fast isolated 1× draft test of ONLY this beat (slices driving audio to this segment)",
+              onclick: (e) => { e.stopPropagation(); triggerTestBeat(idx); },
+            }, "Test beat (1×)") : null,
+            canResumeHere ? h("button", {
+              type: "button", className: "btn primary compact",
+              disabled: running(),
+              title: `Seamlessly regenerate from Beat ${idx + 1} onward using the active take's saved KV checkpoint (skips Beats 1–${idx})`,
+              onclick: (e) => { e.stopPropagation(); triggerResumeFromBeat(idx, activeTake.id); },
+            }, `Regen from Beat ${idx + 1}`) : null,
             segments.length > 1 ? h("button", {
               type: "button", className: "btn compact quiet danger-text",
               onclick: () => { segments.splice(idx, 1); renderPromptTimeline(); renderUnifiedTimeline(); renderReadinessRail(); },
@@ -354,10 +374,51 @@
     renderMedia();
   };
 
+  const renderCache = (stats) => {
+    const btn = $("clear-cache");
+    if (!btn) return;
+    const files = Number(stats?.files || 0);
+    const mb = Number(stats?.mb || 0);
+    btn.hidden = files <= 0;
+    btn.textContent = `Clear cache (${mb.toFixed(1)} MB)`;
+  };
+
+  const refreshCache = async () => {
+    try {
+      const data = await request("GET", "/cache");
+      renderCache(data.cache);
+    } catch { /* ignore */ }
+  };
+
   const triggerRefineTake = safely(async (takeId = null) => {
     if (!state.project) return;
     const data = await post(`/projects/${state.project.id}/refine`, {
       take_id: takeId || state.project.active_take,
+    });
+    state.project = data.project;
+    state.run = data.run;
+    renderRun();
+    pollRun();
+  });
+
+  const triggerResumeFromBeat = safely(async (segmentIndex, takeId = null) => {
+    if (!state.project) return;
+    const data = await post(`/projects/${state.project.id}/resume`, {
+      ...collectProjectPayload(),
+      take_id: takeId || state.project.active_take,
+      segment_index: segmentIndex,
+    });
+    state.project = data.project;
+    state.run = data.run;
+    renderRun();
+    pollRun();
+  });
+
+  const triggerTestBeat = safely(async (segmentIndex) => {
+    if (!state.project) return;
+    const data = await post(`/projects/${state.project.id}/test-segment`, {
+      ...collectProjectPayload(),
+      segment_index: segmentIndex,
     });
     state.project = data.project;
     state.run = data.run;
@@ -374,6 +435,7 @@
     $("duration").value = String(proj.duration || state.boot.default_duration);
     $("seed").value = String(proj.seed ?? 42);
     if ($("draft-mode")) $("draft-mode").checked = Boolean(proj.draft);
+    if ($("save-checkpoints")) $("save-checkpoints").checked = Boolean(proj.save_checkpoints);
     $("direction-brief").value = proj.direction_brief || "";
     renderVariantNote();
     renderMedia();
@@ -392,6 +454,7 @@
     seed: Math.max(0, Math.round(Number($("seed").value) || 0)),
     isolate_vocals: $("isolate-vocals").checked,
     draft: Boolean($("draft-mode")?.checked),
+    save_checkpoints: Boolean($("save-checkpoints")?.checked),
     direction_brief: $("direction-brief").value,
   });
 
@@ -459,6 +522,7 @@
           state.project = refreshed.project;
           renderProject();
         }
+        refreshCache();
         return;
       }
       state.pollTimer = setTimeout(pollRun, 1500);
@@ -624,6 +688,19 @@
       if (state.project) state.project.draft = $("draft-mode").checked;
       renderRun();
     });
+    $("save-checkpoints")?.addEventListener("change", () => {
+      if (state.project) state.project.save_checkpoints = $("save-checkpoints").checked;
+    });
+    $("clear-cache")?.addEventListener("click", safely(async () => {
+      const data = await post("/cache/clear", {});
+      renderCache(data.cache);
+      if (state.project) {
+        const refreshed = await request("GET", `/projects/${state.project.id}`);
+        state.project = refreshed.project;
+        renderProject();
+      }
+      toast(`Cleared Vidu S3 cache (${data.cleared?.freed_mb ?? 0} MB freed).`);
+    }));
     $("refine-take")?.addEventListener("click", () => triggerRefineTake());
 
     $("interrupt-btn").addEventListener("click", safely(async () => {
@@ -696,6 +773,7 @@
     $("license-note").textContent = data.license || "";
     $("variant").replaceChildren(...(data.variants || []).map((v) => h("option", {value: v.id}, v.label)));
     $("resolution").replaceChildren(...(data.resolutions || []).map((r) => h("option", {value: r.id}, r.label)));
+    renderCache(data.cache);
 
     const renderLlm = (llm) => {
       $("avatar-llm-banner").replaceChildren(activeLlmBanner(llm, {

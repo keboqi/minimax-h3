@@ -185,6 +185,9 @@ def record_take(
     draft: bool = False,
     draft_latent: str | None = None,
     refined_from: str | None = None,
+    kv_dir: str | None = None,
+    kv_checkpoints: list[dict[str, Any]] | None = None,
+    partial_label: str | None = None,
 ) -> dict[str, Any]:
     data = load_project(workspace_root, owner, project_id)
     take_id = f"take-{uuid.uuid4().hex[:8]}"
@@ -204,6 +207,12 @@ def record_take(
         entry["draft_latent"] = str(draft_latent)
     if refined_from:
         entry["refined_from"] = str(refined_from)
+    if kv_dir:
+        entry["kv_dir"] = str(kv_dir)
+    if kv_checkpoints:
+        entry["kv_checkpoints"] = list(kv_checkpoints)
+    if partial_label:
+        entry["partial_label"] = str(partial_label)
     takes = list(data.get("takes") or [])
     takes.insert(0, entry)
     data["takes"] = takes
