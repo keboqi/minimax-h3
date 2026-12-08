@@ -251,7 +251,7 @@ export function createPicturesAndPromptUI(ctx) {
             h("div", {className: "row tightrow"},
               h("strong", {className: "small"}, `<Image${index + 1}>`),
               h("span", {className: overLimit ? "chip warn" : "chip good"},
-                overLimit ? "Ignored (max 2)" : "Reference"),
+                overLimit ? "Ignored (max 2)" : "Active in segment"),
               h("span", {className: "grow"}),
               button(svg(CROSS), () => removeSlotCompacted(index), "btn quiet mini",
                 {"aria-label": `Remove reference ${index + 1}`})),
@@ -266,7 +266,7 @@ export function createPicturesAndPromptUI(ctx) {
         const nextIdx = emptySlot();
         if (nextIdx >= 0 && nextIdx < maxRefs) {
           const emptyNode = h("div", {className: "empty-slot"},
-            h("span", {}, `<Image${nextIdx + 1}> optional reference · drop an image`),
+            h("span", {}, `<Image${nextIdx + 1}> optional for this segment · drop an image`),
             h("span", {className: "row tightrow"},
               button("Upload", () => { state.target = nextIdx; $("picture-input").click(); }),
               button("From Media", () => openLibrary(nextIdx))));
@@ -276,8 +276,22 @@ export function createPicturesAndPromptUI(ctx) {
       }
       $("pictures").replaceChildren(...rows);
       $("pic-count").textContent = `${Math.min(filled, maxRefs)} of ${maxRefs}`;
+      const heading = $("frames-heading");
+      if (heading?.firstChild) heading.firstChild.textContent = "Segment references ";
+      const note = $("vidu-refs-note");
+      if (note) {
+        const activeSeg = state.viduSegments?.[state.viduSegIndex];
+        const spanText = activeSeg
+          ? `${Number(activeSeg.start || 0).toFixed(1)}–${Number(activeSeg.end || 0).toFixed(1)} s`
+          : "this clip";
+        note.textContent = filled
+          ? `IV2V active for ${spanText}: ${Math.min(filled, maxRefs)} reference image${filled === 1 ? "" : "s"} bound as ${filled === 1 ? "<Image1>" : "<Image1> and <Image2>"}. Swap or clear per segment.`
+          : `TV2V (text-only) for ${spanText}: no reference images attached. Add 1–2 raw references (<Image1>, <Image2>) anytime — no keyframe repainting needed.`;
+      }
       return;
     }
+    const heading = $("frames-heading");
+    if (heading?.firstChild) heading.firstChild.textContent = "Reference frames ";
 
     const rows = [];
     if (state.project && state.index > 0 && state.smart) rows.push(carriedRow());

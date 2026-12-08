@@ -110,6 +110,14 @@ class ReferenceEvent:
     images: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class EditingSegment:
+    start: float
+    end: float
+    prompt: str
+    references: tuple[str, ...] = ()
+
+
 def normalize_task(task: str | None) -> str:
     value = str(task or "").strip().lower()
     if value not in TASKS:
@@ -447,3 +455,115 @@ def normalize_reference_timeline(
         if start < duration:
             result.append({"start": round(start, 3), "images": images})
     return result
+
+
+def editing_chunk_time(chunk_idx: int, *, fps: int = FPS) -> float:
+    """Return the starting timestamp (seconds) of causal Wan2.2 VAE latent chunk ``chunk_idx``."""
+    idx = max(0, int(chunk_idx))
+    if idx == 0:
+        return 0.0
+    # Causal 4x temporal VAE: chunk 0 = frame 0; chunk k >= 1 covers frames [1 + 4*(k-1) .. 4*k].
+    return (1 + 4 * (idx - 1)) / float(fps)
+
+
+def normalize_editing_timeline(
+    segments_or_prompt: str | Sequence[Mapping[str, Any]],
+    duration: float | None = None,
+    *,
+    fallback_references: Sequence[str | Path] = (),
+) -> list[dict[str, Any]]:
+    """Validate and normalize a Vidu S3-Editing timed segment list.
+
+    Each returned item has ``{"time_range": [start, end], "prompt": "...", "references": [p1, p2]}``
+    where ``references`` holds 0–2 image paths active solely for that segment.
+    """
+    clip_duration = float(duration) if duration is not None and math.isfinite(float(duration)) and float(duration) > 0 else None
+    fallback_refs = [str(Path(p)) if isinstance(p, Path) else str(p).strip() for p in fallback_references if str(p or "").strip()]
+    if len(fallback_refs) > MAX_EDITING_REFERENCES:
+        raise ValueError(f"Vidu S3-Editing accepts at most {MAX_EDITING_REFERENCES} active reference images per segment.")
+
+    if isinstance(segments_or_prompt, str):
+        raw = segments_or_prompt.strip()
+        if not raw:
+            raise ValueError("Vidu S3-Editing requires a non-empty edit prompt.")
+        end = round(clip_duration, 3) if clip_duration is not None else 0.0
+        return [{"time_range": [0.0, end], "prompt": raw, "references": fallback_refs}]
+
+    if not segments_or_prompt:
+        raise ValueError("Add at least one timed edit segment.")
+
+    normalized: list[EditingSegment] = []
+    prev_end: float | None = None
+    for idx, item in enumerate(segments_or_prompt):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"Edit segment {idx + 1} must be an object.")
+        if "time_range" in item and isinstance(item["time_range"], (list, tuple)) and len(item["time_range"]) == 2:
+            start, end = float(item["time_range"][0]), float(item["time_range"][1])
+        elif "start" in item and "end" in item:
+            start, end = float(item["start"]), float(item["end"])
+        else:
+            raise ValueError(f"Edit segment {idx + 1} needs start/end or time_range.")
+        prompt = str(item.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError(f"Edit segment {idx + 1} has an empty prompt.")
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            raise ValueError(f"Edit segment {idx + 1} has an invalid range [{start}, {end}].")
+        if prev_end is not None and start < prev_end - 1e-6:
+            raise ValueError(f"Edit segment {idx + 1} overlaps the previous segment.")
+
+        raw_refs = item.get("references")
+        if raw_refs is None:
+            raw_refs = item.get("reference_images")
+        if raw_refs is None:
+            refs: tuple[str, ...] = ()
+        else:
+            if not isinstance(raw_refs, (list, tuple)):
+                raise ValueError(f"Edit segment {idx + 1} references must be a list.")
+            cleaned_refs = [str(Path(p)) if isinstance(p, Path) else str(p).strip() for p in raw_refs if str(p or "").strip()]
+            if len(cleaned_refs) > MAX_EDITING_REFERENCES:
+                raise ValueError(
+                    f"Edit segment {idx + 1} has {len(cleaned_refs)} references; at most {MAX_EDITING_REFERENCES} are allowed per segment."
+                )
+            refs = tuple(cleaned_refs)
+
+        prev_end = end
+        normalized.append(EditingSegment(start, end, prompt, refs))
+
+    if normalized[0].start > 1e-6:
+        first = normalized[0]
+        normalized[0] = EditingSegment(0.0, first.end, first.prompt, first.references)
+    if clip_duration is not None and normalized[-1].end < clip_duration:
+        tail = normalized[-1]
+        normalized[-1] = EditingSegment(tail.start, clip_duration, tail.prompt, tail.references)
+
+    out: list[dict[str, Any]] = []
+    for seg in normalized:
+        if clip_duration is not None and seg.start >= clip_duration:
+            continue
+        seg_end = min(seg.end, clip_duration) if clip_duration is not None else seg.end
+        if seg_end <= seg.start:
+            continue
+        out.append({
+            "time_range": [round(seg.start, 3), round(seg_end, 3)],
+            "prompt": seg.prompt,
+            "references": list(seg.references),
+        })
+    if not out:
+        raise ValueError("Edit timeline has no segment covering the selected video range.")
+    return out
+
+
+def resolve_editing_segment_index(timeline: Sequence[Mapping[str, Any]], chunk_idx: int, *, fps: int = FPS) -> int:
+    """Return the active segment index in ``timeline`` for latent chunk ``chunk_idx``."""
+    if len(timeline) <= 1:
+        return 0
+    t = editing_chunk_time(chunk_idx, fps=fps)
+    chosen = 0
+    for idx, seg in enumerate(timeline):
+        tr = seg.get("time_range") or [0.0, 0.0]
+        start = float(tr[0])
+        if t + 1e-6 >= start:
+            chosen = idx
+        else:
+            break
+    return chosen

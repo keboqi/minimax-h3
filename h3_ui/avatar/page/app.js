@@ -10,6 +10,7 @@
     projects: [],
     run: null,
     pendingRefEvent: null,
+    focusedSegment: 0,
     pollTimer: null,
     pulseTimer: null,
   };
@@ -43,10 +44,112 @@
     if (state.project) sel.value = state.project.id;
   };
 
+  const activeRefsAt = (timeSeconds) => {
+    const events = [...(state.project?.reference_timeline || [])].sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
+    let active = [];
+    for (const ev of events) {
+      if (Number(ev.start || 0) <= timeSeconds + 1e-6) active = ev.images || [];
+      else break;
+    }
+    return active;
+  };
+
+  const renderReadinessRail = () => {
+    const proj = state.project;
+    if (!proj) return;
+    const hasPortrait = Boolean(proj.portrait);
+    const hasAudio = Boolean(proj.audio);
+    const segs = proj.prompt_timeline || [];
+    const filledSegs = segs.filter((s) => (s.prompt || "").trim().length > 0).length;
+    const hasPrompts = segs.length > 0 && filledSegs === segs.length;
+    const steps = [
+      {num: "1", label: hasPortrait ? "Portrait Ready" : "Add Portrait", done: hasPortrait, target: "card-portrait"},
+      {num: "2", label: hasAudio ? `Audio · ${Number(proj.audio_duration || proj.duration || 0).toFixed(1)}s` : "Add Driving Audio", done: hasAudio, target: "card-audio"},
+      {num: "3", label: `${segs.length} Beat${segs.length === 1 ? "" : "s"} · ${(proj.reference_timeline || []).length} Ref Swap${(proj.reference_timeline || []).length === 1 ? "" : "s"}`, done: hasPrompts, target: "card-prompts"},
+      {num: "4", label: hasPortrait && hasAudio && hasPrompts ? "Ready to Render" : "Render Avatar", done: false, target: "generate-btn"},
+    ];
+    const firstPending = steps.findIndex((s) => !s.done);
+    const container = $("avatar-steps");
+    if (container) {
+      container.replaceChildren(...steps.map((s, idx) => h("button", {
+        type: "button",
+        className: `avatar-step${s.done ? " done" : idx === firstPending ? " now" : ""}`,
+        onclick: () => $(s.target)?.scrollIntoView({behavior: "smooth", block: "center"}),
+      },
+        h("span", {className: "avatar-step-num mono"}, s.num),
+        h("span", {}, s.label))));
+    }
+    const v = $("variant").value;
+    const item = (state.boot?.variants || []).find((x) => x.id === v);
+    const pill = $("avatar-gpu-pill");
+    if (pill && item) {
+      pill.className = item.recommended ? "pill good" : "pill warn";
+      pill.textContent = v === "pro"
+        ? (item.recommended ? "Pro MoE · GPU Ready" : "Pro MoE · H200/B200/B300 recommended")
+        : "Mini · Default Single-GPU";
+      pill.title = item.note || "";
+    }
+  };
+
+  const renderUnifiedTimeline = () => {
+    const proj = state.project;
+    const root = $("unified-timeline");
+    if (!proj || !root) return;
+    const duration = Math.max(1, Number($("duration").value) || Number(proj.duration) || 10);
+    const segs = proj.prompt_timeline || [];
+    const refs = [...(proj.reference_timeline || [])].sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
+    if ($("unified-summary")) {
+      $("unified-summary").textContent = `${segs.length} beat${segs.length === 1 ? "" : "s"} · ${refs.length} ref swap${refs.length === 1 ? "" : "s"} · ${duration.toFixed(1)}s`;
+    }
+    const ticks = [0, 0.25, 0.5, 0.75, 1].map((frac) => `${(duration * frac).toFixed(1)}s`);
+    const totalSections = (state.boot?.sections || []).length || 7;
+    const beatNodes = segs.map((seg, idx) => {
+      const range = seg.time_range || [0, duration];
+      const found = countSections(seg.prompt);
+      const activeImgs = activeRefsAt(Number(range[0] || 0));
+      const refLabel = activeImgs.length
+        ? activeImgs.map((_, i) => `<Image${i + 1}>`).join(" ")
+        : "Portrait only";
+      return h("button", {
+        type: "button",
+        className: `ut-beat${state.focusedSegment === idx ? " active" : ""}`,
+        onclick: () => {
+          state.focusedSegment = idx;
+          renderUnifiedTimeline();
+          renderPromptTimeline();
+          document.getElementById(`avatar-seg-${idx}`)?.scrollIntoView({behavior: "smooth", block: "nearest"});
+        },
+      },
+        h("div", {className: "row between", style: "width:100%"},
+          h("span", {className: "mono small", style: "font-weight:700"}, `${Number(range[0] || 0).toFixed(1)}–${Number(range[1] || duration).toFixed(1)}s`),
+          h("span", {className: `pill ${found === totalSections ? "good" : "warn"}`}, `${found}/${totalSections}`)),
+        h("strong", {className: "small"}, `Beat ${idx + 1}`),
+        h("span", {className: "small muted"}, refLabel));
+    });
+    const refNodes = refs.length
+      ? refs.map((ev) => {
+        const imgs = ev.images || [];
+        return h("div", {className: `ut-ref${imgs.length ? " has-refs" : ""}`},
+          h("div", {className: "row between"},
+            h("span", {className: "mono small", style: "font-weight:700"}, `@ ${Number(ev.start || 0).toFixed(1)}s`),
+            h("span", {className: `pill ${imgs.length ? "good" : ""}`}, imgs.length ? `${imgs.length} ref${imgs.length === 1 ? "" : "s"}` : "Clear")),
+          h("span", {className: "small muted"}, imgs.length ? imgs.map((_, i) => `<Image${i + 1}>`).join(" · ") : "Clears active references"));
+      })
+      : [h("p", {className: "small muted", style: "margin:0"}, "No mid-clip reference swaps scheduled — portrait identity drives the full clip.")];
+    root.replaceChildren(
+      h("div", {className: "ut-ruler mono", "aria-hidden": "true"}, ...ticks.map((t) => h("span", {}, t))),
+      h("span", {className: "ut-track-label"}, "Performance Beats (3–5 s)"),
+      h("div", {className: "ut-strip"}, ...beatNodes),
+      h("span", {className: "ut-track-label"}, "Reference Swaps (<Image1>–<Image3>)"),
+      h("div", {className: "ut-strip"}, ...refNodes),
+    );
+  };
+
   const renderVariantNote = () => {
     const v = $("variant").value;
     const item = (state.boot?.variants || []).find((x) => x.id === v);
     $("variant-note").textContent = item ? item.note : "";
+    renderReadinessRail();
   };
 
   const renderMedia = () => {
@@ -113,7 +216,7 @@
               min: "0",
               step: "0.5",
               value: String(ev.start ?? 0),
-              onchange: (e) => { ev.start = Math.max(0, Number(e.target.value) || 0); },
+              onchange: (e) => { ev.start = Math.max(0, Number(e.target.value) || 0); renderUnifiedTimeline(); renderPromptTimeline(); },
             })),
           h("span", {className: "small muted"}, imgs.length ? `${imgs.length}/${maxRefs} active` : "Clears all active references"),
           h("div", {className: "row tight"},
@@ -127,7 +230,7 @@
             }, "+ Media") : null,
             h("button", {
               type: "button", className: "btn compact quiet danger-text",
-              onclick: () => { events.splice(idx, 1); renderRefTimeline(); },
+              onclick: () => { events.splice(idx, 1); renderRefTimeline(); renderUnifiedTimeline(); renderPromptTimeline(); renderReadinessRail(); },
             }, "Remove"))),
         imgs.length ? h("div", {className: "ref-thumbs"}, ...imgs.map((path, imgIdx) =>
           h("div", {className: "ref-thumb"},
@@ -135,7 +238,7 @@
             h("span", {className: "tag mono"}, `<Image${imgIdx + 1}>`),
             h("button", {
               type: "button", className: "rm", "aria-label": `Remove Image ${imgIdx + 1}`,
-              onclick: () => { imgs.splice(imgIdx, 1); renderRefTimeline(); },
+              onclick: () => { imgs.splice(imgIdx, 1); renderRefTimeline(); renderUnifiedTimeline(); renderPromptTimeline(); },
             }, "×")))) : null);
     }));
   };
@@ -144,36 +247,67 @@
     const proj = state.project;
     if (!proj) return;
     const segments = proj.prompt_timeline || [];
+    const sections = state.boot?.sections || [];
+    const total = sections.length || 7;
     $("prompt-timeline").replaceChildren(...segments.map((seg, idx) => {
       const range = seg.time_range || [0, proj.duration || 10];
       const found = countSections(seg.prompt);
-      const total = (state.boot?.sections || []).length || 7;
-      return h("div", {className: "seg-card"},
+      const activeImgs = activeRefsAt(Number(range[0] || 0));
+      const activeRefText = activeImgs.length
+        ? `Active refs: ${activeImgs.map((_, i) => `<Image${i + 1}>`).join(", ")}`
+        : "No extra refs active (portrait only)";
+      const sectionPills = sections.map((name) => {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const ok = new RegExp(`^[ \\t]*(?:#+[ \\t]*)?${escaped}[ \\t]*:?`, "im").test(seg.prompt || "");
+        return h("span", {className: `sec-pill${ok ? " ok" : ""}`}, name.split(" ")[0]);
+      });
+      return h("div", {
+        id: `avatar-seg-${idx}`,
+        className: `seg-card${state.focusedSegment === idx ? " focused" : ""}`,
+        onclick: () => {
+          if (state.focusedSegment !== idx) {
+            state.focusedSegment = idx;
+            renderUnifiedTimeline();
+          }
+        },
+      },
         h("div", {className: "row between"},
           h("div", {className: "row tight"},
             h("strong", {className: "small"}, `Segment ${idx + 1}`),
             h("input", {
               className: "field tight mono num", type: "number", min: "0", step: "0.5",
               value: String(range[0]), "aria-label": `Segment ${idx + 1} start`,
-              onchange: (e) => { seg.time_range = [Math.max(0, Number(e.target.value) || 0), range[1]]; },
+              onchange: (e) => {
+                seg.time_range = [Math.max(0, Number(e.target.value) || 0), range[1]];
+                renderUnifiedTimeline();
+              },
             }),
             h("span", {className: "small muted"}, "to"),
             h("input", {
               className: "field tight mono num", type: "number", min: "0.5", step: "0.5",
               value: String(range[1]), "aria-label": `Segment ${idx + 1} end`,
-              onchange: (e) => { seg.time_range = [range[0], Math.max(range[0] + 0.5, Number(e.target.value) || 1)]; },
+              onchange: (e) => {
+                seg.time_range = [range[0], Math.max(range[0] + 0.5, Number(e.target.value) || 1)];
+                renderUnifiedTimeline();
+              },
             }),
             h("span", {className: "small muted"}, "s")),
           h("div", {className: "row tight"},
+            h("span", {className: "small muted"}, activeRefText),
             h("span", {className: `pill ${found === total ? "good" : "warn"}`}, `${found}/${total} sections`),
             segments.length > 1 ? h("button", {
               type: "button", className: "btn compact quiet danger-text",
-              onclick: () => { segments.splice(idx, 1); renderPromptTimeline(); },
+              onclick: () => { segments.splice(idx, 1); renderPromptTimeline(); renderUnifiedTimeline(); renderReadinessRail(); },
             }, "Remove") : null)),
+        sectionPills.length ? h("div", {className: "sec-pills"}, ...sectionPills) : null,
         h("textarea", {
           className: "field mono", rows: 6, value: seg.prompt || "",
           placeholder: "# Multimodal Input Description\nNone\n# Visual Style\n...\n# Static Description\n<Subject1>: ...\n<Scene1>: ...\n# Retention Analysis\nNone\n# Shot Overview\n...\n# Dynamic Description\nAt 0.0-5.0 seconds, ...\n# Frame Overlays\nClean frame without overlays.",
-          oninput: (e) => { seg.prompt = e.target.value; },
+          oninput: (e) => {
+            seg.prompt = e.target.value;
+            renderReadinessRail();
+          },
+          onchange: () => { renderUnifiedTimeline(); renderPromptTimeline(); },
         }));
     }));
   };
@@ -201,6 +335,8 @@
     renderMedia();
     renderRefTimeline();
     renderPromptTimeline();
+    renderUnifiedTimeline();
+    renderReadinessRail();
     renderRun();
   };
 
@@ -244,6 +380,8 @@
               ev.images = [...(ev.images || []), data.path].slice(0, state.boot.max_active_references || 3);
               await saveCurrent({quiet: true});
               renderRefTimeline();
+              renderUnifiedTimeline();
+              renderPromptTimeline();
             }
           } else {
             state.project = data.project;
@@ -376,6 +514,9 @@
       events.push({start: nextStart, images: []});
       state.project.reference_timeline = events;
       renderRefTimeline();
+      renderUnifiedTimeline();
+      renderPromptTimeline();
+      renderReadinessRail();
     });
 
     $("add-segment").addEventListener("click", () => {
@@ -383,8 +524,12 @@
       const prevEnd = segs.length ? Number(segs[segs.length - 1].time_range?.[1] || 0) : 0;
       segs.push({time_range: [prevEnd, prevEnd + 4.0], prompt: ""});
       state.project.prompt_timeline = segs;
+      state.focusedSegment = segs.length - 1;
       renderPromptTimeline();
+      renderUnifiedTimeline();
+      renderReadinessRail();
     });
+    $("duration").addEventListener("change", () => { renderUnifiedTimeline(); renderReadinessRail(); });
 
     $("plan-segments").addEventListener("click", safely(async () => {
       await saveCurrent({quiet: true});
@@ -413,6 +558,8 @@
         if (data.project) {
           state.project = data.project;
           renderPromptTimeline();
+          renderUnifiedTimeline();
+          renderReadinessRail();
         }
       } finally {
         btn.disabled = false;

@@ -19,6 +19,7 @@ from h3_app.config import PROMPT_SYSTEM_FILES
 from h3_app.prompt_writers.vidu_s3 import (
     enhance_vidu_s3_avatar_prompt,
     enhance_vidu_s3_editing_prompt,
+    enhance_vidu_s3_editing_timeline,
     vidu_s3_avatar_context,
     vidu_s3_editing_context,
 )
@@ -160,6 +161,47 @@ class ViduS3PolicyAndProvisioningTests(unittest.TestCase):
         self.assertIn("Vidu S3 Editing Mini (default)", presets)
         self.assertIn("Vidu S3 Avatar Pro (H200/B200/B300)", presets)
 
+    def test_editing_timeline_per_segment_references_and_chunk_resolution(self):
+        # Single prompt backward compatibility
+        single = vidu_s3.normalize_editing_timeline("Turn coat black", 8.0, fallback_references=["coat.png"])
+        self.assertEqual(single, [{"time_range": [0.0, 8.0], "prompt": "Turn coat black", "references": ["coat.png"]}])
+
+        # Multi-segment timeline: each segment independently carries 0, 1, or 2 references
+        multi = vidu_s3.normalize_editing_timeline(
+            [
+                {"time_range": [0.0, 4.0], "prompt": "Seg 1 coat + bag", "references": ["coat.png", "bag.png"]},
+                {"time_range": [4.0, 8.0], "prompt": "Seg 2 umbrella", "references": ["umbrella.png"]},
+                {"time_range": [8.0, 12.0], "prompt": "Seg 3 sunset TV2V", "references": []},
+            ],
+            12.0,
+        )
+        self.assertEqual(len(multi), 3)
+        self.assertEqual(multi[0]["references"], ["coat.png", "bag.png"])
+        self.assertEqual(multi[1]["references"], ["umbrella.png"])
+        self.assertEqual(multi[2]["references"], [])
+
+        # Chunk-to-segment resolution (24 fps causal 4x VAE: chunk 0 = 0.0s, chunk 25 = 4.04s, chunk 49 = 8.04s)
+        self.assertEqual(vidu_s3.editing_chunk_time(0), 0.0)
+        self.assertEqual(vidu_s3.resolve_editing_segment_index(multi, 0), 0)
+        self.assertEqual(vidu_s3.resolve_editing_segment_index(multi, 24), 0)
+        self.assertEqual(vidu_s3.resolve_editing_segment_index(multi, 25), 1)
+        self.assertEqual(vidu_s3.resolve_editing_segment_index(multi, 49), 2)
+
+        # Validation rejects >2 refs in any segment or overlapping segments
+        with self.assertRaises(ValueError):
+            vidu_s3.normalize_editing_timeline(
+                [{"time_range": [0.0, 5.0], "prompt": "Too many", "references": ["a.png", "b.png", "c.png"]}],
+                5.0,
+            )
+        with self.assertRaises(ValueError):
+            vidu_s3.normalize_editing_timeline(
+                [
+                    {"time_range": [0.0, 5.0], "prompt": "A"},
+                    {"time_range": [4.0, 8.0], "prompt": "Overlap"},
+                ],
+                8.0,
+            )
+
 
 class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
     def test_remake_vidu_s3_readiness_and_next_run(self):
@@ -180,6 +222,27 @@ class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
         self.assertIn("Powered by Vidu S3", details["context"])
         self.assertIn("IV2V", " ".join(details["context"]))
 
+        # Timed multi-segment readiness & next_run details
+        full_edit = "\n".join(f"# {s}\nBody." for s in vidu_s3.EDITING_SECTIONS)
+        timed = [
+            {"time_range": [0.0, 4.0], "prompt": full_edit, "references": ["a.png", "b.png"]},
+            {"time_range": [4.0, 8.0], "prompt": full_edit, "references": ["c.png"]},
+        ]
+        msg_timed = readiness_message("clip.mp4", 0.0, 8.0, "", False, {}, [], [], mode=VIDU_S3, vidu_segments=timed)
+        self.assertEqual(msg_timed, READY)
+        details_timed = next_run_details({}, VIDU_S3, None, 0.0, 8.0, 480, 0, False, vidu_segments=timed)
+        self.assertIn("2 timed segments", " ".join(details_timed["context"]))
+        self.assertIn("3 unique refs", " ".join(details_timed["context"]))
+
+        # Empty prompt in segment 2 blocks readiness with a clear segment error
+        bad_timed = [
+            {"time_range": [0.0, 4.0], "prompt": full_edit, "references": ["a.png"]},
+            {"time_range": [4.0, 8.0], "prompt": "", "references": []},
+        ]
+        msg_bad = readiness_message("clip.mp4", 0.0, 8.0, "", False, {}, [], [], mode=VIDU_S3, vidu_segments=bad_timed)
+        self.assertFalse(msg_bad.startswith(READY))
+        self.assertIn("segment 2", msg_bad.lower())
+
     def test_editing_and_avatar_prompt_writer_wrappers(self):
         ctx_e = vidu_s3_editing_context(duration=8.0, width=1280, height=720, reference_count=1)
         self.assertIn("IV2V", ctx_e)
@@ -199,6 +262,31 @@ class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
             )
             self.assertEqual(out, full_edit)
             self.assertNotIn("missing", status.lower())
+
+        with patch("h3_app.prompt_writers.common.write_prompt", return_value=(full_edit, "Enhanced.")) as mock_wp:
+            out_segs, tl_status = enhance_vidu_s3_editing_timeline(
+                [
+                    {"time_range": [0.0, 4.0], "request": "Swap jacket", "references": ["j1.png", "j2.png"]},
+                    {"time_range": [4.0, 8.0], "request": "Add umbrella", "references": ["u1.png"]},
+                    {"time_range": [8.0, 12.0], "request": "Sunset grade", "references": []},
+                ],
+                None,
+                duration=12.0,
+                model="gemini",
+                temporary_api_key="k",
+                runtime=fake_runtime,
+            )
+            self.assertEqual(len(out_segs), 3)
+            self.assertIn("3 timed segment", tl_status)
+            self.assertEqual(mock_wp.call_count, 3)
+            # Each segment passes ONLY its own 0-2 references and carries forward previous prompt continuity
+            first_media = mock_wp.call_args_list[0].kwargs["media_values"]
+            second_media = mock_wp.call_args_list[1].kwargs["media_values"]
+            third_media = mock_wp.call_args_list[2].kwargs["media_values"]
+            self.assertEqual(len(first_media), 2)
+            self.assertEqual(len(second_media), 1)
+            self.assertEqual(len(third_media), 0)
+            self.assertIn("Previous segment prompt", mock_wp.call_args_list[1].kwargs["context"])
 
         full_avatar_seg = "\n".join(f"# {s}\nBody." for s in vidu_s3.AVATAR_SECTIONS)
         timeline_json = json.dumps([{"time_range": [0.0, 5.0], "prompt": full_avatar_seg}])

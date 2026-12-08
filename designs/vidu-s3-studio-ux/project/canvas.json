@@ -1,0 +1,56 @@
+{
+  "v": 3,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-08T14:12:00Z"
+  },
+  "title": "Vidu S3 Studio Guided UX",
+  "launch": {
+    "view": "canvas"
+  },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": {
+      "x": 0,
+      "y": 0,
+      "w": 1440,
+      "h": 1160,
+      "title": "Remake · Vidu S3 Timed Editing",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "AvatarStudio.dc.html": {
+      "x": 1520,
+      "y": 0,
+      "w": 1440,
+      "h": 1180,
+      "title": "Avatar Studio · Unified Timeline",
+      "expand": "fill",
+      "is_interactive": true
+    },
+    "GuidedStates.dc.html": {
+      "x": 3040,
+      "y": 0,
+      "w": 1440,
+      "h": 1060,
+      "title": "Guided Operations & Edge States",
+      "expand": "fill",
+      "is_interactive": true
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "AvatarStudio.dc.html",
+    "GuidedStates.dc.html"
+  ],
+  "notes": {
+    "row-title": {
+      "x": 0,
+      "y": -260,
+      "text": "Prism Studio · Vidu S3 Guided Workflows (Timed Editing + Avatar Studio)",
+      "kind": "title1",
+      "maxW": 4480
+    }
+  },
+  "designSystems": []
+}

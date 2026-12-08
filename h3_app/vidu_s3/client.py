@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from h3_app import gpu_runtime
 from h3_app.errors import H3Error
@@ -256,8 +256,9 @@ def run_editing(
     *,
     video_path: Path | str,
     output_path: Path | str,
-    prompt: str,
+    prompt: str = "",
     reference_images: Sequence[Path | str] = (),
+    edit_timeline: Sequence[Mapping[str, Any]] | None = None,
     variant: str = policy.DEFAULT_VARIANT,
     precision: str | None = None,
     resolution: str = policy.DEFAULT_RESOLUTION,
@@ -269,25 +270,33 @@ def run_editing(
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run local single-GPU Vidu S3-Editing on ``video_path`` with 0–2 raw reference images."""
+    """Run local single-GPU Vidu S3-Editing with either a single prompt or timed segments (0–2 refs each)."""
     variant = policy.normalize_variant(variant)
     resolved_precision = policy.normalize_precision(precision, variant=variant)
     resolution = policy.normalize_resolution(resolution)
     refs = [str(Path(p)) for p in reference_images if p][:policy.MAX_EDITING_REFERENCES]
+    normalized_timeline = (
+        policy.normalize_editing_timeline(edit_timeline, duration, fallback_references=refs)
+        if edit_timeline
+        else None
+    )
+    payload: dict[str, Any] = {
+        "op": "editing",
+        "video_path": str(video_path),
+        "output_path": str(output_path),
+        "prompt": str(prompt or (normalized_timeline[0]["prompt"] if normalized_timeline else "")),
+        "reference_images": refs,
+        "variant": variant,
+        "precision": resolved_precision,
+        "resolution": resolution,
+        "duration": duration,
+        "seed": int(seed),
+        "keep_audio": bool(keep_audio),
+    }
+    if normalized_timeline:
+        payload["edit_timeline"] = normalized_timeline
     return _run_worker_request(
-        {
-            "op": "editing",
-            "video_path": str(video_path),
-            "output_path": str(output_path),
-            "prompt": str(prompt),
-            "reference_images": refs,
-            "variant": variant,
-            "precision": resolved_precision,
-            "resolution": resolution,
-            "duration": duration,
-            "seed": int(seed),
-            "keep_audio": bool(keep_audio),
-        },
+        payload,
         task=policy.TASK_EDITING,
         variant=variant,
         precision=resolved_precision,

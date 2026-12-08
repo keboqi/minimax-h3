@@ -19,6 +19,7 @@ import {
     boot: null, source: null, start: 0, end: 0, lastStart: 0, shortEdge: 480, maxWindow: 226, mix: 0,
     long: false, text: "", project: null, index: 0, frame: 0, mode: "Swap", pinned: true, smart: true, auto: true,
     viduVariant: "mini", viduResolution: "512", viduSeed: 42,
+    viduSegments: [], viduSegIndex: 0,
     keepRest: false, outputSpliced: false, renderFrames: null,
     slots: [null, null, null, null], useCarried: true, suggestion: "", previous: null, view: "source", wipe: 50,
     alignSlot: null, alignView: "Overlay", alignOpacity: 50, alignBlink: false, check: null, run: null, runSeen: -1, output: null, playing: false,
@@ -62,11 +63,63 @@ import {
     (slot?.original && slot.untouched ? [[index + 1, slot.original]] : [])));
   const beforeMap = () => Object.fromEntries(state.slots.flatMap((slot, index) =>
     (slot?.before?.path ? [[index + 1, {path: slot.before.path, untouched: Boolean(slot.before.untouched)}]] : [])));
+  const viduSpan = () => Math.max(0.5, Number(((state.end || 0) - (state.start || 0)).toFixed(2)));
+  const syncActiveViduSegment = () => {
+    if (state.mode !== "Vidu S3") return;
+    if (!state.viduSegments.length) {
+      state.viduSegments = [{
+        start: 0, end: viduSpan(),
+        request: $("request").value, prompt: $("prompt").value,
+        references: state.slots.filter(Boolean).map((s) => s.path).slice(0, 2),
+      }];
+      state.viduSegIndex = 0;
+      return;
+    }
+    const idx = Math.max(0, Math.min(state.viduSegments.length - 1, state.viduSegIndex));
+    state.viduSegIndex = idx;
+    const seg = state.viduSegments[idx];
+    seg.request = $("request").value;
+    seg.prompt = $("prompt").value;
+    seg.references = state.slots.filter(Boolean).map((s) => s.path).slice(0, 2);
+  };
+  const ensureViduSegments = () => {
+    const span = viduSpan();
+    if (!state.viduSegments.length) {
+      state.viduSegments = [{
+        start: 0, end: span,
+        request: $("request").value, prompt: $("prompt").value,
+        references: state.slots.filter(Boolean).map((s) => s.path).slice(0, 2),
+      }];
+      state.viduSegIndex = 0;
+    } else if (state.viduSegments.length === 1) {
+      state.viduSegments[0].start = 0;
+      state.viduSegments[0].end = span;
+    } else {
+      state.viduSegments[0].start = 0;
+      state.viduSegments[state.viduSegments.length - 1].end = Math.max(
+        state.viduSegments[state.viduSegments.length - 1].start + 0.5, span,
+      );
+    }
+    state.viduSegIndex = Math.max(0, Math.min(state.viduSegments.length - 1, state.viduSegIndex));
+  };
+  const viduSegmentsPayload = () => {
+    if (state.mode !== "Vidu S3") return null;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    return state.viduSegments.map((seg) => ({
+      time_range: [Number(seg.start || 0), Number(seg.end || viduSpan())],
+      request: String(seg.request || ""),
+      prompt: String(seg.prompt || ""),
+      references: (seg.references || []).filter(Boolean).slice(0, 2),
+    }));
+  };
   const editFields = () => ({
     video: state.source?.path, selection: selection(), prompt: $("prompt").value, request: $("request").value,
     pinned: state.pinned, smart: state.smart, auto_prompts: state.auto, keep_rest: state.keepRest,
     window: state.index, mode: state.mode, originals: originals(), before: beforeMap(), use_carried: state.useCarried,
     vidu_variant: state.viduVariant, vidu_resolution: state.viduResolution, vidu_seed: state.viduSeed,
+    vidu_segments: viduSegmentsPayload(),
+    vidu_segment_index: state.mode === "Vidu S3" ? state.viduSegIndex : null,
   });
 
   // Draft recovery for single-window (unsaved) sessions so reloads or Edit in Image round-trips never lose work.
@@ -344,6 +397,8 @@ import {
     state.keepRest = false;
     state.outputSpliced = false;
     state.view = "source";
+    state.viduSegments = [];
+    state.viduSegIndex = 0;
     loadEditor({});
     showSource(source);
     await refreshSelection();
@@ -435,7 +490,9 @@ import {
     measure(index);
   };
   const afterPictures = () => {
+    syncActiveViduSegment();
     renderPictures();
+    renderViduSegments();
     renderTimeline();
     changed();
     autosave();
@@ -881,10 +938,16 @@ import {
       : `${state.source?.info ?? ""}`;
     $("project-button").replaceChildren(h("strong", {}, name, svg(CHEVRON)), h("span", {className: "small muted"}, line));
     $("mode").replaceChildren(...pressed([["Swap", "Swap"], ["Edit", "Edit"], ["Vidu S3", "Vidu S3"]], state.mode, (mode) => {
+      if (state.mode === "Vidu S3" && mode !== "Vidu S3") syncActiveViduSegment();
       state.mode = mode;
+      if (mode === "Vidu S3") {
+        ensureViduSegments();
+        loadActiveViduSegmentIntoEditor();
+      }
       applyModeVisibility();
       renderAction();
       renderPictures();
+      renderViduSegments();
       renderPromptMeta();
       changed();
       autosave();
@@ -896,13 +959,24 @@ import {
     const step = check?.step;
     const order = ["source", "frames", "prompt"];
     const reached = step ? order.indexOf(step) : order.length;
+    const isVidu = state.mode === "Vidu S3";
     const filled = state.slots.filter(Boolean);
     const edited = filled.filter((slot) => !slot.untouched).length;
     const sections = presentSections($("prompt").value).length;
-    const names = ["Source", "Frames", "Prompt"];
-    const labels = [names[0],
-                    filled.length ? `${names[1]} · ${edited} of ${filled.length} edited` : names[1],
-                    `${names[2]} · ${sections} of 6`];
+    const segCount = isVidu ? Math.max(1, state.viduSegments.length) : 1;
+    const totalRefs = isVidu
+      ? new Set(state.viduSegments.flatMap((s) => s.references || []).filter(Boolean)).size
+      : filled.length;
+    const names = isVidu ? ["Source", "Segments & Refs", "6-Section Prompt"] : ["Source", "Frames", "Prompt"];
+    const labels = isVidu
+      ? [
+        names[0],
+        `${segCount} seg${segCount === 1 ? "" : "s"} · ${totalRefs} ref${totalRefs === 1 ? "" : "s"}`,
+        `${names[2]} · ${sections} of 6`,
+      ]
+      : [names[0],
+         filled.length ? `${names[1]} · ${edited} of ${filled.length} edited` : names[1],
+         `${names[2]} · ${sections} of 6`];
     $("steps").replaceChildren(...order.map((key, index) => {
       const done = index < reached;
       const now = index === reached;
@@ -917,13 +991,15 @@ import {
 
     const action = $("primary");
     const waiting = queue().length;
-    let label = state.mode === "Vidu S3" ? "Edit with Vidu S3" : "Generate remake";
+    let label = isVidu
+      ? (segCount > 1 ? `Render ${segCount} segments` : "Edit with Vidu S3")
+      : "Generate remake";
     let blocked = !check?.ready;
-    if (state.mode !== "Vidu S3" && state.project) {
+    if (!isVidu && state.project) {
       if (waiting) label = waiting === 1 ? "Render 1 window" : `Render ${waiting} windows`;
       else if (allTaken() && !state.project.output) { label = "Combine final video"; blocked = false; }
       else { label = "All windows rendered"; blocked = true; }
-    } else if (state.output) label = state.mode === "Vidu S3" ? "Edit again" : "Generate again";
+    } else if (state.output) label = isVidu ? (segCount > 1 ? `Render ${segCount} segments again` : "Edit again") : "Generate again";
     action.textContent = running() ? "Generating…" : label;
     action.disabled = !gpu() || blocked || running();
     if (!gpu()) action.textContent = "Render in Studio";
@@ -931,10 +1007,183 @@ import {
     $("primary-detail").textContent = primaryDetail(waiting);
   };
 
+  const loadActiveViduSegmentIntoEditor = () => {
+    if (state.mode !== "Vidu S3") return;
+    ensureViduSegments();
+    const seg = state.viduSegments[state.viduSegIndex];
+    if (!seg) return;
+    $("request").value = seg.request || "";
+    $("prompt").value = seg.prompt || "";
+    const refs = (seg.references || []).filter(Boolean).slice(0, 2);
+    state.slots = [
+      refs[0] ? {path: refs[0], pin: 0, untouched: false} : null,
+      refs[1] ? {path: refs[1], pin: 0, untouched: false} : null,
+      null,
+      null,
+    ];
+  };
+
+  const selectViduSegment = (index, {seek = false} = {}) => {
+    if (state.mode !== "Vidu S3") return;
+    syncActiveViduSegment();
+    state.viduSegIndex = Math.max(0, Math.min(state.viduSegments.length - 1, index));
+    loadActiveViduSegmentIntoEditor();
+    if (seek && state.source) {
+      const seg = state.viduSegments[state.viduSegIndex];
+      setFrame(Math.round((seg.start || 0) * fps()), {follow: false});
+    }
+    renderPictures();
+    renderViduSegments();
+    renderPromptMeta();
+    queueCheck();
+  };
+
+  const splitViduSegmentAtPlayhead = () => {
+    if (state.mode !== "Vidu S3" || !state.source) return;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    const relTime = Number((state.frame / fps()).toFixed(1));
+    const idx = state.viduSegIndex;
+    const seg = state.viduSegments[idx];
+    const cut = (relTime > seg.start + 0.4 && relTime < seg.end - 0.4)
+      ? relTime
+      : Number(((seg.start + seg.end) / 2).toFixed(1));
+    if (cut <= seg.start + 0.3 || cut >= seg.end - 0.3) {
+      toast("Selected segment is too short to split.", true);
+      return;
+    }
+    const origEnd = seg.end;
+    seg.end = cut;
+    state.viduSegments.splice(idx + 1, 0, {
+      start: cut,
+      end: origEnd,
+      request: "",
+      prompt: "",
+      references: [...(seg.references || [])],
+    });
+    selectViduSegment(idx + 1);
+    toast(`Split segment at ${cut.toFixed(1)} s. Swap or clear references for Segment ${idx + 2}.`);
+  };
+
+  const addViduSegment = () => {
+    if (state.mode !== "Vidu S3") return;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    const last = state.viduSegments[state.viduSegments.length - 1];
+    const span = viduSpan();
+    if (last.end - last.start >= 1.0) {
+      const mid = Number(((last.start + last.end) / 2).toFixed(1));
+      const oldEnd = last.end;
+      last.end = mid;
+      state.viduSegments.push({start: mid, end: Math.max(mid + 0.5, oldEnd, span), request: "", prompt: "", references: []});
+    } else {
+      state.viduSegments.push({start: last.end, end: Number((last.end + 2.0).toFixed(1)), request: "", prompt: "", references: []});
+    }
+    selectViduSegment(state.viduSegments.length - 1);
+  };
+
+  const duplicateViduSegment = () => {
+    if (state.mode !== "Vidu S3") return;
+    ensureViduSegments();
+    syncActiveViduSegment();
+    const seg = state.viduSegments[state.viduSegIndex];
+    const mid = Number(((seg.start + seg.end) / 2).toFixed(1));
+    const origEnd = seg.end;
+    if (origEnd - seg.start < 1.0) {
+      toast("Segment is too short to split-duplicate.", true);
+      return;
+    }
+    seg.end = mid;
+    state.viduSegments.splice(state.viduSegIndex + 1, 0, {
+      start: mid, end: origEnd,
+      request: seg.request, prompt: seg.prompt,
+      references: [...(seg.references || [])],
+    });
+    selectViduSegment(state.viduSegIndex + 1);
+  };
+
+  const removeViduSegment = () => {
+    if (state.mode !== "Vidu S3" || state.viduSegments.length <= 1) return;
+    syncActiveViduSegment();
+    const idx = state.viduSegIndex;
+    const removed = state.viduSegments.splice(idx, 1)[0];
+    if (idx > 0) state.viduSegments[idx - 1].end = removed.end;
+    else state.viduSegments[0].start = 0;
+    state.viduSegIndex = Math.max(0, idx - 1);
+    loadActiveViduSegmentIntoEditor();
+    renderPictures();
+    renderViduSegments();
+    renderPromptMeta();
+    queueCheck();
+  };
+
+  const renderViduSegments = () => {
+    const panel = $("vidu-segments-panel");
+    const bar = $("vidu-seg-bar");
+    const isVidu = state.mode === "Vidu S3";
+    if (panel) panel.hidden = !isVidu;
+    if (bar) bar.hidden = !isVidu;
+    if (!isVidu) return;
+    ensureViduSegments();
+    const span = viduSpan();
+    if ($("vidu-span-pill")) $("vidu-span-pill").textContent = `0.0–${span.toFixed(1)} s`;
+
+    const variantInfo = (state.boot?.vidu_s3?.variants || []).find((v) => v.id === state.viduVariant);
+    const gpuBadge = $("vidu-gpu-badge");
+    if (gpuBadge && variantInfo) {
+      gpuBadge.className = variantInfo.recommended ? "chip good" : "chip warn";
+      gpuBadge.textContent = state.viduVariant === "pro"
+        ? (variantInfo.recommended ? "Pro MoE · GPU Ready" : "Pro MoE · H200/B200/B300 recommended")
+        : "Mini · Default Single-GPU";
+      gpuBadge.title = variantInfo.note || "";
+    }
+
+    const strip = $("vidu-segment-strip");
+    if (strip) {
+      strip.replaceChildren(...state.viduSegments.map((seg, idx) => {
+        const active = idx === state.viduSegIndex;
+        const refCount = (seg.references || []).filter(Boolean).length;
+        const modeText = refCount ? `IV2V · ${refCount} ref${refCount === 1 ? "" : "s"}` : "TV2V · Text-only";
+        const secCount = presentSections(seg.prompt || "").length;
+        const title = (seg.request || "").trim() || (seg.prompt || "").split(/\r?\n/)[0]?.replace(/^#+\s*/, "") || `Edit segment ${idx + 1}`;
+        return h("button", {
+          type: "button",
+          role: "listitem",
+          className: `vidu-seg-card${active ? " active" : ""}`,
+          onclick: () => selectViduSegment(idx, {seek: true}),
+        },
+          h("div", {className: "vidu-seg-card-top"},
+            h("span", {className: "mono small strong"}, `${Number(seg.start || 0).toFixed(1)}–${Number(seg.end || 0).toFixed(1)} s`),
+            h("span", {className: refCount ? "chip good" : "chip"}, modeText)),
+          h("div", {className: "vidu-seg-card-title"}, title),
+          h("div", {className: "vidu-seg-card-meta"},
+            h("span", {}, `${secCount}/6 sections`),
+            h("span", {className: "mono"}, `Seg ${idx + 1}`)));
+      }));
+    }
+
+    const activeSeg = state.viduSegments[state.viduSegIndex];
+    if (activeSeg) {
+      const refCount = (activeSeg.references || []).filter(Boolean).length;
+      if ($("vidu-seg-badge")) $("vidu-seg-badge").textContent = `Seg ${state.viduSegIndex + 1} / ${state.viduSegments.length}`;
+      if ($("vidu-seg-mode-pill")) {
+        $("vidu-seg-mode-pill").className = refCount ? "chip good" : "chip";
+        $("vidu-seg-mode-pill").textContent = refCount ? `IV2V · ${refCount} ref${refCount === 1 ? "" : "s"}` : "TV2V · Text-only";
+      }
+      if ($("vidu-seg-start")) $("vidu-seg-start").value = String(Number(activeSeg.start || 0).toFixed(1));
+      if ($("vidu-seg-end")) $("vidu-seg-end").value = String(Number(activeSeg.end || span).toFixed(1));
+      if ($("vidu-seg-rm")) $("vidu-seg-rm").disabled = state.viduSegments.length <= 1;
+    }
+  };
+
   const applyModeVisibility = () => {
     const vidu = state.mode === "Vidu S3";
     const viduControls = $("vidu-controls");
     if (viduControls) viduControls.hidden = !vidu;
+    const viduPanel = $("vidu-segments-panel");
+    if (viduPanel) viduPanel.hidden = !vidu;
+    const viduBar = $("vidu-seg-bar");
+    if (viduBar) viduBar.hidden = !vidu;
     const edgeWrap = $("short-edge-wrap");
     if (edgeWrap) edgeWrap.hidden = vidu;
     const pinnedWrap = $("pinned-wrap");
@@ -953,6 +1202,7 @@ import {
     if (winOpts && vidu) winOpts.hidden = true;
     const h3Inherit = document.querySelector(".h3-inheritance");
     if (h3Inherit) h3Inherit.hidden = vidu;
+    if (vidu) renderViduSegments();
   };
 
   // What the primary button will render, in seconds of video.
@@ -960,7 +1210,8 @@ import {
     if (running() || !state.source || !gpu()) return "";
     if (state.mode === "Vidu S3") {
       const span = Math.max(0, state.end - state.start);
-      return `${span.toFixed(1)} s · Vidu S3 ${state.viduVariant} (${state.viduResolution})`;
+      const count = Math.max(1, state.viduSegments.length);
+      return `${span.toFixed(1)} s · ${count > 1 ? `${count} segs · ` : ""}Vidu S3 ${state.viduVariant} (${state.viduResolution})`;
     }
     const seconds = (frames) => `${(frames / fps()).toFixed(1)} s`;
     const reuse = reuseBreakdown();
@@ -1792,9 +2043,9 @@ import {
       $("source-video").dataset.failed = "true";
       renderViewer();
     });
-    $("request").addEventListener("input", () => { queueCheck(); saveDraft(); });
+    $("request").addEventListener("input", () => { syncActiveViduSegment(); renderViduSegments(); queueCheck(); saveDraft(); });
     $("request").addEventListener("change", autosave);
-    $("prompt").addEventListener("input", () => { renderPromptMeta(); queueCheck(); saveDraft(); });
+    $("prompt").addEventListener("input", () => { syncActiveViduSegment(); renderViduSegments(); renderPromptMeta(); queueCheck(); saveDraft(); });
     $("prompt").addEventListener("change", autosave);
     $("edit-model").addEventListener("change", () => { savePrefs(); renderPictures(); });
     $("rewrite").addEventListener("click", safely(async (event) => {
@@ -1815,6 +2066,8 @@ import {
       state.previous = $("prompt").value;
       $("prompt").value = state.suggestion;
       state.suggestion = "";
+      syncActiveViduSegment();
+      renderViduSegments();
       renderPromptMeta();
       queueCheck();
       autosave();
@@ -1823,6 +2076,8 @@ import {
     $("undo").addEventListener("click", () => {
       $("prompt").value = state.previous;
       state.previous = null;
+      syncActiveViduSegment();
+      renderViduSegments();
       renderPromptMeta();
       queueCheck();
       autosave();
@@ -1840,14 +2095,62 @@ import {
         ? missing.map((name) => `# ${name}\n`).join("\n")
         : missing.map((name) => `${name}:\n`).join("\n");
       $("prompt").value = current.trim() ? `${current.trimEnd()}\n\n${block}` : block;
+      syncActiveViduSegment();
+      renderViduSegments();
       renderPromptMeta();
       queueCheck();
       autosave();
       $("prompt").focus();
     });
+    $("vidu-split-playhead")?.addEventListener("click", splitViduSegmentAtPlayhead);
+    $("vidu-add-segment")?.addEventListener("click", addViduSegment);
+    $("vidu-seg-dup")?.addEventListener("click", duplicateViduSegment);
+    $("vidu-seg-rm")?.addEventListener("click", removeViduSegment);
+    $("vidu-seg-seek")?.addEventListener("click", () => {
+      const seg = state.viduSegments[state.viduSegIndex];
+      if (seg && state.source) setFrame(Math.round((seg.start || 0) * fps()), {follow: false});
+    });
+    $("vidu-seg-start")?.addEventListener("change", (event) => {
+      const seg = state.viduSegments[state.viduSegIndex];
+      if (!seg) return;
+      const val = Math.max(0, Number(event.target.value) || 0);
+      seg.start = Math.min(val, Math.max(0, seg.end - 0.5));
+      renderViduSegments();
+      queueCheck();
+    });
+    $("vidu-seg-end")?.addEventListener("change", (event) => {
+      const seg = state.viduSegments[state.viduSegIndex];
+      if (!seg) return;
+      const val = Math.max(seg.start + 0.5, Number(event.target.value) || (seg.start + 1));
+      seg.end = Math.min(val, viduSpan());
+      renderViduSegments();
+      queueCheck();
+    });
+    $("vidu-rewrite-all")?.addEventListener("click", safely(async (event) => {
+      const control = event.currentTarget;
+      control.disabled = true;
+      control.textContent = "Writing all…";
+      try {
+        const data = await post("/rewrite", {...editor(), rewrite_all: true});
+        if (Array.isArray(data.segments) && data.segments.length) {
+          data.segments.forEach((item, idx) => {
+            if (state.viduSegments[idx]) state.viduSegments[idx].prompt = item.prompt || "";
+          });
+          loadActiveViduSegmentIntoEditor();
+          renderViduSegments();
+          renderPromptMeta();
+          queueCheck();
+        }
+        toast(data.status || "Updated segment prompts.", !(data.segments && data.segments.length));
+      } finally {
+        control.disabled = false;
+        control.textContent = "Write all with AI";
+      }
+    }));
     $("vidu-variant")?.addEventListener("change", (event) => {
       state.viduVariant = event.target.value;
       savePrefs();
+      renderViduSegments();
       queueCheck();
     });
     $("vidu-resolution")?.addEventListener("change", (event) => {

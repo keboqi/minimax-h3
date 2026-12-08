@@ -319,14 +319,18 @@ class Worker:
         precision = request.get("precision") or policy.PRECISION_QUANTIZED
         resolution = policy.normalize_resolution(request.get("resolution"))
         seed = int(request.get("seed", 42))
-        prompt = str(request.get("prompt") or "").strip()
-        if not prompt:
-            raise ValueError("Vidu S3-Editing requires a non-empty edit prompt.")
         video_path = Path(str(request["video_path"]))
         output_path = Path(str(request["output_path"]))
-        ref_paths = [Path(p) for p in (request.get("reference_images") or []) if p][:policy.MAX_EDITING_REFERENCES]
+        fallback_refs = [str(Path(p)) for p in (request.get("reference_images") or []) if p][:policy.MAX_EDITING_REFERENCES]
         duration = float(request["duration"]) if request.get("duration") is not None else None
         keep_audio = bool(request.get("keep_audio", True))
+
+        raw_timeline = request.get("edit_timeline")
+        if raw_timeline:
+            edit_timeline = policy.normalize_editing_timeline(raw_timeline, duration, fallback_references=fallback_refs)
+        else:
+            prompt = str(request.get("prompt") or "").strip()
+            edit_timeline = policy.normalize_editing_timeline(prompt, duration, fallback_references=fallback_refs)
 
         bb_path = policy.backbone_dir(self.models_dir, policy.TASK_EDITING, variant, precision)
         rf_path = policy.refiner_dir(self.models_dir, policy.TASK_EDITING)
@@ -336,12 +340,20 @@ class Worker:
         self._active_label = f"vidu_s3_editing_{variant}"
         try:
             with torch.inference_mode():
-                # Stage 1: Prompt encoding
-                encoded_prompts = self._encode_prompts([prompt], device, emit)
-                prompt_hidden, prompt_mask = encoded_prompts[0]
+                # Stage 1: Prompt encoding (deduplicated across timed segments)
+                unique_prompts: list[str] = []
+                prompt_to_idx: dict[str, int] = {}
+                seg_prompt_indices: list[int] = []
+                for seg in edit_timeline:
+                    text = seg["prompt"]
+                    if text not in prompt_to_idx:
+                        prompt_to_idx[text] = len(unique_prompts)
+                        unique_prompts.append(text)
+                    seg_prompt_indices.append(prompt_to_idx[text])
+                encoded_prompts = self._encode_prompts(unique_prompts, device, emit)
 
-                # Stage 2: Load video + references and encode via Wan2.2 VAE
-                self._emit(emit, "Stage 2/4 · Encoding source video and references…")
+                # Stage 2: Load video + unique per-segment references and encode via Wan2.2 VAE
+                self._emit(emit, "Stage 2/4 · Encoding source video and segment references…")
                 frame_limit = max(1, round(duration * policy.FPS)) if duration is not None else None
                 pixels, height, width = _load_editing_video_frames(video_path, resolution, frame_limit)
                 expected_frames = int(pixels.shape[2])
@@ -350,23 +362,39 @@ class Worker:
                 if padding := inference_frames - expected_frames:
                     last_frame = pixels[:, :, -1:].expand(-1, -1, padding, -1, -1)
                     pixels = torch.cat((pixels, last_frame), dim=2)
-                ref_pixels = tuple(load_editing_reference(p, resolution) for p in ref_paths)
+
+                unique_ref_paths: list[str] = []
+                for seg in edit_timeline:
+                    for ref in seg.get("references") or ():
+                        if ref and ref not in unique_ref_paths:
+                            unique_ref_paths.append(ref)
+                ref_pixels_by_path = {p: load_editing_reference(Path(p), resolution) for p in unique_ref_paths}
 
                 vae = WVAEProcessor(str(policy.video_vae_path(self.models_dir)), encoder_only=True, parallel=False, dtype="bf16")
                 _init_single_gpu_wvae(vae, device)
                 try:
                     source_latent = vae.encode_only(pixels).transpose(1, 2).cpu()
-                    ref_latents = tuple(
-                        vae.encode_single_image(rp.to(device)).transpose(1, 2).cpu()
-                        for rp in ref_pixels
-                    )
+                    ref_latents_by_path = {
+                        p: vae.encode_single_image(rp.to(device)).transpose(1, 2).cpu()
+                        for p, rp in ref_pixels_by_path.items()
+                    }
                 finally:
                     vae.release()
-                    del vae, pixels, ref_pixels
+                    del vae, pixels, ref_pixels_by_path
                     _clear_cuda()
 
+                seg_ref_latents = [
+                    tuple(ref_latents_by_path[p] for p in (seg.get("references") or ()) if p in ref_latents_by_path)
+                    for seg in edit_timeline
+                ]
+
                 # Stage 3: Backbone (single-GPU, no tp_group/cp_group)
-                self._emit(emit, f"Stage 3/4 · Running Vidu S3-Editing ({variant.title()}) backbone…")
+                seg_count = len(edit_timeline)
+                self._emit(
+                    emit,
+                    f"Stage 3/4 · Running Vidu S3-Editing ({variant.title()}) backbone"
+                    + (f" ({seg_count} timed segments)…" if seg_count > 1 else "…"),
+                )
                 bb_model = build_vidu_s3_model({
                     "role": "backbone",
                     "variant": variant,
@@ -377,22 +405,37 @@ class Worker:
                 }, task=policy.TASK_EDITING)
                 low_res: list[torch.Tensor] = []
                 try:
-                    req = ViduS3EditingBackboneRequest(
-                        source_latent=source_latent,
-                        prompt=prompt_hidden,
-                        prompt_mask=prompt_mask,
-                        reference_latents=ref_latents or (source_latent[:, :, :1],),
-                        seed=seed,
-                        video_latent_size=(height // 16, width // 16),
-                        mode="prefill",
-                    )
                     chunks = int(source_latent.shape[2])
+                    active_seg_idx: int | None = None
                     for idx in range(chunks):
-                        if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == chunks:
-                            self._emit(emit, f"Stage 3/4 · Editing backbone chunk {idx + 1}/{chunks}…")
+                        seg_idx = policy.resolve_editing_segment_index(edit_timeline, idx)
+                        chunk_source = source_latent[:, :, idx:idx + 1]
+                        switching = active_seg_idx is None or seg_idx != active_seg_idx
+                        if switching:
+                            active_seg_idx = seg_idx
+                            prompt_hidden, prompt_mask = encoded_prompts[seg_prompt_indices[seg_idx]]
+                            refs = seg_ref_latents[seg_idx] or (chunk_source,)
+                            req = ViduS3EditingBackboneRequest(
+                                source_latent=chunk_source,
+                                prompt=prompt_hidden,
+                                prompt_mask=prompt_mask,
+                                reference_latents=refs,
+                                seed=seed,
+                                video_latent_size=(height // 16, width // 16),
+                                mode="prefill",
+                            )
+                        else:
+                            req = ViduS3EditingBackboneRequest(
+                                source_latent=chunk_source,
+                                seed=seed,
+                                video_latent_size=(height // 16, width // 16),
+                                mode="decode",
+                            )
+                        if idx == 0 or switching or (idx + 1) % 4 == 0 or idx + 1 == chunks:
+                            seg_note = f" (segment {seg_idx + 1}/{seg_count})" if seg_count > 1 else ""
+                            self._emit(emit, f"Stage 3/4 · Editing backbone chunk {idx + 1}/{chunks}{seg_note}…")
                         out = bb_model.infer(req)
                         low_res.append(out.video_latent.cpu())
-                        req = replace(req, mode="decode")
                 finally:
                     bb_model.release()
                     del bb_model

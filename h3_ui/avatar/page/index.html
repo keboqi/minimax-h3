@@ -52,9 +52,14 @@
     <p id="run-status" class="status-bar" role="status" hidden></p>
   </header>
 
+  <section class="readiness-bar" aria-label="Avatar readiness steps">
+    <div id="avatar-steps" class="avatar-steps"></div>
+    <span id="avatar-gpu-pill" class="pill good">Mini · Default Single-GPU</span>
+  </section>
+
   <main class="grid">
     <section class="col left">
-      <div class="card">
+      <div class="card" id="card-portrait">
         <div class="row between">
           <h2>1 · Character Portrait</h2>
           <div class="row tight">
@@ -68,7 +73,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="card-audio">
         <div class="row between">
           <h2>2 · Driving Audio</h2>
           <div class="row tight">
@@ -109,10 +114,21 @@
     </section>
 
     <section class="col right">
-      <div class="card">
+      <div class="card" id="card-unified">
         <div class="row between">
           <div>
-            <h2>3 · Reference Timeline (&lt;Image1&gt;–&lt;Image3&gt;)</h2>
+            <h2>Unified Performance &amp; Reference Timeline</h2>
+            <p class="small muted">Acting beats (3–5 s) and &lt;Image1&gt;–&lt;Image3&gt; reference swaps aligned on one shared time ruler.</p>
+          </div>
+          <span id="unified-summary" class="pill mono">0 beats · 0 swaps</span>
+        </div>
+        <div id="unified-timeline" class="unified-timeline"></div>
+      </div>
+
+      <div class="card" id="card-refs">
+        <div class="row between">
+          <div>
+            <h2>3 · Reference Swaps (&lt;Image1&gt;–&lt;Image3&gt;)</h2>
             <p class="small muted">Optional: introduce or swap props, garments, or backgrounds at specific seconds (max 3 active images per timestamp; empty clears active references).</p>
           </div>
           <button type="button" class="btn compact" id="add-ref-event">+ Add timestamp</button>
@@ -120,7 +136,7 @@
         <div id="ref-timeline" class="stack"></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="card-prompts">
         <div class="row between">
           <div>
             <h2>4 · Performance Prompt Timeline</h2>

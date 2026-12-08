@@ -40,16 +40,37 @@ def vidu_s3_editing_context(
     width: int | None = None,
     height: int | None = None,
     reference_count: int = 0,
+    time_range: Sequence[float] | None = None,
+    segment_index: int | None = None,
+    segment_total: int | None = None,
+    previous_prompt: str = "",
 ) -> str:
     lines = [
         f"Edit mode: {'IV2V (reference-image-guided)' if reference_count else 'TV2V (text-only, no <ImageN> labels)'}",
-        f"Active reference images: {reference_count} (max 2)",
+        f"Active reference images for this segment: {reference_count} (max 2)",
         "Required sections, in order: " + ", ".join(EDITING_SECTIONS),
     ]
+    if time_range and len(time_range) == 2:
+        start, end = float(time_range[0]), float(time_range[1])
+        seg_label = (
+            f"Segment {segment_index}/{segment_total}"
+            if segment_index and segment_total and segment_total > 1
+            else "Active segment"
+        )
+        lines.append(
+            f"{seg_label} window: [{start:.2f}s, {end:.2f}s] within the selected clip. "
+            "Bind ONLY the active reference images attached to this segment as <Image1>/<Image2>."
+        )
     if duration is not None and duration > 0:
         lines.append(f"Selected video duration: {duration:.2f} seconds (24 fps)")
     if width and height:
         lines.append(f"Source video dimensions: {width}x{height}")
+    if previous_prompt and previous_prompt.strip():
+        snippet = previous_prompt.strip()[:900]
+        lines.append(
+            "Previous segment prompt (maintain identity/style continuity unless this segment intentionally changes it):\n"
+            + snippet
+        )
     return "\n".join(lines)
 
 
@@ -61,6 +82,10 @@ def enhance_vidu_s3_editing_prompt(
     duration: float | None = None,
     width: int | None = None,
     height: int | None = None,
+    time_range: Sequence[float] | None = None,
+    segment_index: int | None = None,
+    segment_total: int | None = None,
+    previous_prompt: str = "",
     model: str,
     temporary_api_key: str,
     backend: str = "Gemini",
@@ -95,6 +120,10 @@ def enhance_vidu_s3_editing_prompt(
             width=width,
             height=height,
             reference_count=len(refs),
+            time_range=time_range,
+            segment_index=segment_index,
+            segment_total=segment_total,
+            previous_prompt=previous_prompt,
         ),
     )
     prompt = _strip_fences(prompt)
@@ -106,6 +135,68 @@ def enhance_vidu_s3_editing_prompt(
     if missing:
         status += " Check this prompt: missing " + ", ".join(missing) + "."
     return prompt, status
+
+
+def enhance_vidu_s3_editing_timeline(
+    segments: Sequence[Mapping[str, Any]],
+    source_clip: Any,
+    *,
+    duration: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    model: str,
+    temporary_api_key: str,
+    backend: str = "Gemini",
+    openai_api_key: str = "",
+    openai_model: str = DEFAULT_OPENAI_PROMPT_MODEL,
+    openai_base_url: str | None = None,
+    runtime: RuntimeConfig,
+) -> tuple[list[dict[str, Any]], str]:
+    """Generate per-segment 6-section Vidu S3-Editing prompts with each segment's own 0–2 references."""
+    if not segments:
+        return [], "Add at least one edit segment first."
+    results: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    prev_prompt = ""
+    total = len(segments)
+    for idx, seg in enumerate(segments, 1):
+        tr = seg.get("time_range") or [seg.get("start", 0.0), seg.get("end", duration or 0.0)]
+        req_text = str(seg.get("request") or seg.get("prompt") or "").strip()
+        refs = [p for p in (seg.get("references") or ()) if p][:2]
+        prompt, status = enhance_vidu_s3_editing_prompt(
+            req_text,
+            source_clip,
+            refs,
+            duration=duration,
+            width=width,
+            height=height,
+            time_range=tr,
+            segment_index=idx,
+            segment_total=total,
+            previous_prompt=prev_prompt,
+            model=model,
+            temporary_api_key=temporary_api_key,
+            backend=backend,
+            openai_api_key=openai_api_key,
+            openai_model=openai_model,
+            openai_base_url=openai_base_url,
+            runtime=runtime,
+        )
+        if "failed" in status.lower():
+            return results, f"Segment {idx}/{total} failed: {status}"
+        if "missing " in status.lower():
+            warnings.append(f"Seg {idx}: {status}")
+        prev_prompt = prompt
+        results.append({
+            "time_range": [float(tr[0]), float(tr[1])],
+            "prompt": prompt,
+            "references": list(refs),
+            "status": status,
+        })
+    summary = f"Wrote 6-section prompts for {len(results)} timed segment(s)."
+    if warnings:
+        summary += " " + " ".join(warnings)
+    return results, summary
 
 
 def vidu_s3_avatar_context(

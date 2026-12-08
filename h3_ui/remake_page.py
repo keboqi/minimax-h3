@@ -243,6 +243,32 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     def selection(request: Request, body: dict = Body(...)):
         return handlers.selection_state(owner_of(request), _selection(body))
 
+    def _vidu_segments(owner: str, body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        raw = body.get("vidu_segments")
+        if not raw or not isinstance(raw, list):
+            return None
+        cleaned: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            refs: list[str] = []
+            for p in (item.get("references") or []):
+                if p:
+                    handlers.require_readable(owner, p)
+                    refs.append(str(p))
+            tr = item.get("time_range")
+            if isinstance(tr, (list, tuple)) and len(tr) == 2:
+                start_v, end_v = float(tr[0]), float(tr[1])
+            else:
+                start_v, end_v = float(item.get("start") or 0.0), float(item.get("end") or 0.0)
+            cleaned.append({
+                "time_range": [start_v, end_v],
+                "request": str(item.get("request") or ""),
+                "prompt": str(item.get("prompt") or ""),
+                "references": refs,
+            })
+        return cleaned or None
+
     @app.post(f"{api}/check", include_in_schema=False)
     @guarded
     def check(request: Request, body: dict = Body(...)):
@@ -251,13 +277,14 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         chosen = _selection(body)
         video = body.get("video")
         mode = body.get("mode") or "Swap"
+        vidu_segments = _vidu_segments(owner, body) if mode == VIDU_S3 else None
         long = False if mode == VIDU_S3 else needs_windows(chosen.start, chosen.end, chosen.max_window)
         message = readiness_message(
             video, chosen.start, chosen.end, body.get("prompt", ""), bool(body.get("pinned")),
             body.get("originals") or {}, pictures, pins, long=long, window=int(body.get("window") or 0),
             smart=bool(body.get("smart")), request=body.get("request", ""),
             window_frames=chosen.max_window if long else None, auto_prompts=bool(body.get("auto_prompts")),
-            mode=mode,
+            mode=mode, vidu_segments=vidu_segments,
         )
         return {
             "ready": message.startswith(READY), "message": message, "step": readiness_step(video, message),
@@ -269,6 +296,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                 vidu_variant=body.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
                 vidu_resolution=body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
                 vidu_seed=int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
+                vidu_segments=vidu_segments,
             ),
         }
 
@@ -429,12 +457,22 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     @guarded
     def rewrite(request: Request, body: dict = Body(...)):
         owner, pictures, pins = editor_of(request, body)
+        mode = body.get("mode")
+        vidu_segments = _vidu_segments(owner, body) if mode == VIDU_S3 else None
+        if mode == VIDU_S3 and vidu_segments and body.get("rewrite_all"):
+            segments, status = handlers.rewrite_vidu_s3_timeline(
+                owner, _selection(body), body.get("video"), vidu_segments, body.get("writer") or {},
+            )
+            return {"segments": segments, "status": status}
+        seg_index = body.get("vidu_segment_index")
         suggestion, status = handlers.rewrite_prompt(
             owner, _selection(body), int(body.get("window") or 0), body.get("request", ""),
-            body.get("mode"), body.get("video"), bool(body.get("pinned")), pictures, pins, body.get("writer") or {},
+            mode, body.get("video"), bool(body.get("pinned")), pictures, pins, body.get("writer") or {},
             smart=bool(body.get("smart")), use_carried=body.get("use_carried", True) is not False,
+            vidu_segments=vidu_segments,
+            vidu_segment_index=int(seg_index) if seg_index is not None else None,
         )
-        return {"suggestion": suggestion, "status": status}
+        return {"suggestion": suggestion, "status": status, "vidu_segment_index": seg_index}
 
     # Files -----------------------------------------------------------------
     @app.get(f"{api}/file", include_in_schema=False)
@@ -476,20 +514,22 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         handlers.set_writer_keys(owner, writer.get("gemini_key"), writer.get("openai_key"), writer.get("openai_url"))
         session = session_of(request)
         if body.get("mode") == VIDU_S3:
-            refs = [path for path in pictures if path][:VIDU_S3_MAX_REFERENCES]
-            ref_1 = refs[0] if len(refs) >= 1 else None
-            ref_2 = refs[1] if len(refs) >= 2 else None
+            vidu_segments = _vidu_segments(owner, body)
+            first_refs = (vidu_segments[0]["references"] if vidu_segments else [path for path in pictures if path])[:VIDU_S3_MAX_REFERENCES]
+            ref_1 = first_refs[0] if len(first_refs) >= 1 else None
+            ref_2 = first_refs[1] if len(first_refs) >= 2 else None
             vidu_values = [
                 body.get("video"),
                 chosen.start,
                 chosen.end,
-                body.get("prompt", ""),
+                body.get("prompt", "") or (vidu_segments[0]["prompt"] if vidu_segments else ""),
                 ref_1,
                 ref_2,
                 body.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
                 body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
                 int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
                 bool(body.get("keep_rest", False)),
+                json.dumps(vidu_segments) if vidu_segments else None,
             ]
 
             def work_vidu(run: RemakeRun):

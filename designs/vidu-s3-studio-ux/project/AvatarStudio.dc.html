@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Avatar Studio · Unified Timeline</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: "Source Sans 3", system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: #05584b; text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid #077664; outline-offset: 2px; }
+</style>
+</helmet>
+<div style="min-height: 1180px; background: {{bg}}; color: {{text}}; padding: 16px 20px 28px; display: flex; flex-direction: column; gap: 14px;">
+  <div style="max-width: 1400px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 14px;">
+
+    <!-- Top Studio Header -->
+    <header style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 12px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;">
+      <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+        <div style="width: 36px; height: 36px; border-radius: 9px; background: {{soft}}; border: 1px solid {{accent}}; color: {{ink}}; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center;">S3</div>
+        <div style="display: flex; flex-direction: column; gap: 1px;">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <span style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 17px; font-weight: 700; letter-spacing: -0.015em;">Avatar Studio</span>
+            <select aria-label="Avatar project" style="min-height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid {{line}}; background: {{bg}}; color: {{text}}; font-size: 12.5px; font-weight: 600;">
+              <option>Launch Host Intro (14.5s)</option>
+              <option>Podcast Episode 12 Clip</option>
+              <option>Music 3 Chorus Performance</option>
+            </select>
+            <span style="font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: {{raised}}; border: 1px solid {{line}}; color: {{muted}};">Powered by Vidu S3</span>
+          </div>
+          <span style="font-size: 12px; color: {{muted}};">Audio-driven talking &amp; acting character video · lip-sync driven purely by speech or isolated vocals</span>
+        </div>
+      </div>
+
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 9px;">
+        <div role="group" aria-label="Avatar model variant" style="display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: {{raised}}; border: 1px solid {{line}};">
+          <button type="button" onClick="{{ selectMini }}" style="min-height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: {{miniBg}}; color: {{miniColor}}; font-size: 12px; font-weight: 700;">Mini · INT8</button>
+          <button type="button" onClick="{{ selectPro }}" style="min-height: 30px; padding: 0 10px; border: 0; border-radius: 6px; background: {{proBg}}; color: {{proColor}}; font-size: 12px; font-weight: 700;">Pro · MoE</button>
+        </div>
+        <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{muted}};">
+          <span>Res</span>
+          <select aria-label="Avatar resolution" style="min-height: 32px; padding: 0 8px; border-radius: 7px; border: 1px solid {{line}}; background: {{bg}}; color: {{text}}; font-size: 12px; font-weight: 600;">
+            <option>540p -> 1080p HD</option>
+            <option>480p -> 960p Fast</option>
+            <option>720p -> 1440p HQ</option>
+          </select>
+        </label>
+        <label style="display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: {{muted}};">
+          <span>Duration</span>
+          <input type="text" value="14.5s" aria-label="Duration seconds" style="width: 60px; min-height: 32px; padding: 0 8px; border-radius: 7px; border: 1px solid {{line}}; background: {{bg}}; color: {{text}}; font-family: 'IBM Plex Mono', monospace; font-size: 12px;">
+        </label>
+        <button type="button" style="min-height: 38px; padding: 0 16px; border-radius: 9px; border: 1px solid {{accentSolid}}; background: {{accentSolid}}; color: {{accentInk}}; font-size: 13px; font-weight: 700;">Generate Avatar</button>
+      </div>
+    </header>
+
+    <!-- Guided 4-Step Readiness Rail -->
+    <section aria-label="Avatar readiness steps" style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 10px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+      <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px;">
+        <span style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 8px; background: {{soft}}; color: {{ink}}; font-size: 12px; font-weight: 600;">
+          <span style="width: 19px; height: 19px; border-radius: 999px; background: {{accentSolid}}; color: {{accentInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">1</span>
+          <span>Portrait Anchor</span>
+        </span>
+        <span style="color: {{muted}}; font-size: 12px;" aria-hidden="true">→</span>
+        <span style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 8px; background: {{soft}}; color: {{ink}}; font-size: 12px; font-weight: 600;">
+          <span style="width: 19px; height: 19px; border-radius: 999px; background: {{accentSolid}}; color: {{accentInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">2</span>
+          <span>Driving Audio · 14.5s</span>
+        </span>
+        <span style="color: {{muted}}; font-size: 12px;" aria-hidden="true">→</span>
+        <span style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 8px; background: {{soft}}; color: {{ink}}; font-size: 12px; font-weight: 600;">
+          <span style="width: 19px; height: 19px; border-radius: 999px; background: {{accentSolid}}; color: {{accentInk}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">3</span>
+          <span>3 Beats · 3 Ref Swaps</span>
+        </span>
+        <span style="color: {{muted}}; font-size: 12px;" aria-hidden="true">→</span>
+        <span style="display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 8px; background: {{raised}}; border: 1px solid {{accent}}; color: {{text}}; font-size: 12px; font-weight: 700;">
+          <span style="width: 19px; height: 19px; border-radius: 999px; background: {{surface}}; border: 1.5px solid {{accent}}; color: {{ink}}; font-family: 'IBM Plex Mono', monospace; font-size: 10.5px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;">4</span>
+          <span>Ready to Render</span>
+        </span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <span style="font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 8px; background: {{gpuBg}}; color: {{gpuInk}}; border: 1px solid {{gpuLine}};">{{gpuText}}</span>
+        <a href="Main.dc.html" style="font-size: 12px; font-weight: 600; color: {{ink}}; padding: 5px 10px; border-radius: 7px; border: 1px solid {{line}}; background: {{surface}};">← Back to Remake S3</a>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Layout -->
+    <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start;">
+
+      <!-- Left Column: Cast & Driving Audio + Output Stage -->
+      <div style="flex: 1 1 400px; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
+
+        <!-- Step 1 & 2 Compact Cast + Driving Audio Card -->
+        <section aria-label="Cast and driving audio" style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700;">1–2 · Cast Portrait &amp; Driving Audio</h2>
+            <span style="font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: {{soft}}; color: {{ink}};">Handoff · Soundstage</span>
+          </div>
+
+          <div style="display: flex; gap: 12px; align-items: stretch; flex-wrap: wrap;">
+            <!-- Portrait Preview -->
+            <div style="flex: 0 0 132px; border-radius: 10px; background: {{raised}}; border: 1px solid {{line}}; padding: 10px; display: flex; flex-direction: column; align-items: center; justify-content: space-between; gap: 8px; text-align: center;">
+              <div style="width: 84px; height: 84px; border-radius: 999px; background: {{soft}}; border: 1.5px solid {{accent}}; color: {{ink}}; display: flex; align-items: center; justify-content: center;">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="8" r="4"></circle>
+                  <path d="M5 20a7 7 0 0 1 14 0"></path>
+                </svg>
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 2px;">
+                <strong style="font-size: 12px;">host-portrait.png</strong>
+                <span style="font-size: 11px; color: {{muted}};">Identity anchor</span>
+              </div>
+              <div style="display: flex; gap: 4px; width: 100%;">
+                <button type="button" style="flex: 1; min-height: 26px; border-radius: 6px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11px; font-weight: 600;">Upload</button>
+                <button type="button" style="flex: 1; min-height: 26px; border-radius: 6px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11px; font-weight: 600;">Media</button>
+              </div>
+            </div>
+
+            <!-- Driving Audio Panel -->
+            <div style="flex: 1 1 210px; min-width: 0; display: flex; flex-direction: column; gap: 8px;">
+              <div style="padding: 10px; border-radius: 9px; background: {{raised}}; border: 1px solid {{line}}; display: flex; flex-direction: column; gap: 7px;">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                  <strong style="font-size: 12.5px;">launch-intro-line01.wav</strong>
+                  <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: {{ink}}; font-weight: 700;">14.5 s</span>
+                </div>
+                <!-- Clean Waveform Track Visual -->
+                <div style="height: 36px; border-radius: 7px; background: {{surface}}; border: 1px solid {{line}}; padding: 6px 8px; display: flex; align-items: center; gap: 3px;" aria-hidden="true">
+                  <span style="flex: 1; height: 38%; border-radius: 2px; background: {{accentSolid}}; opacity: 0.65;"></span>
+                  <span style="flex: 1; height: 75%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 92%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 54%; border-radius: 2px; background: {{accentSolid}}; opacity: 0.7;"></span>
+                  <span style="flex: 1; height: 84%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 32%; border-radius: 2px; background: {{muted}}; opacity: 0.4;"></span>
+                  <span style="flex: 1; height: 70%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 96%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 64%; border-radius: 2px; background: {{accentSolid}}; opacity: 0.8;"></span>
+                  <span style="flex: 1; height: 80%; border-radius: 2px; background: {{accentSolid}};"></span>
+                  <span style="flex: 1; height: 42%; border-radius: 2px; background: {{accentSolid}}; opacity: 0.6;"></span>
+                  <span style="flex: 1; height: 88%; border-radius: 2px; background: {{accentSolid}};"></span>
+                </div>
+                <div style="display: flex; gap: 6px;">
+                  <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 6px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11.5px; font-weight: 600;">Upload audio</button>
+                  <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 6px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11.5px; font-weight: 600;">From Media</button>
+                </div>
+              </div>
+
+              <label style="display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px; border: 1px solid {{line}}; background: {{bg}}; font-size: 12px; cursor: pointer;">
+                <input type="checkbox">
+                <span>Isolate vocals for lip-sync (keep full music mix in MP4)</span>
+              </label>
+
+              <p style="margin: 0; font-size: 11.5px; color: {{muted}}; line-height: 1.4;">Opening portrait defines character identity automatically — never tag it as <span style="font-family: 'IBM Plex Mono', monospace;">&lt;Image1&gt;</span>.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Output Stage & Takes Deck -->
+        <section aria-label="Avatar output and takes" style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 11px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700;">Output &amp; Round-Trip Handoffs</h2>
+            <div style="display: flex; gap: 6px;">
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11.5px; font-weight: 600;">Edit in Remake S3</button>
+              <button type="button" style="min-height: 28px; padding: 0 9px; border-radius: 7px; border: 1px solid {{accent}}; background: {{soft}}; color: {{ink}}; font-size: 11.5px; font-weight: 700;">Send to Storyboard</button>
+            </div>
+          </div>
+
+          <div style="aspect-ratio: 16 / 9; min-height: 210px; border-radius: 10px; background: #101917; padding: 14px; display: flex; flex-direction: column; justify-content: space-between;">
+            <div style="display: flex; justify-content: space-between; align-items: center;">
+              <span style="padding: 3px 8px; border-radius: 6px; background: rgba(16, 25, 23, 0.85); color: #ecf3ef; font-family: 'IBM Plex Mono', monospace; font-size: 11px;">Take #2 · Mini · 540p -> 1080p</span>
+              <span style="padding: 3px 8px; border-radius: 6px; background: rgba(7, 118, 100, 0.9); color: #ffffff; font-family: 'IBM Plex Mono', monospace; font-size: 11px;">Saved to Media</span>
+            </div>
+            <div style="margin: auto; text-align: center; display: flex; flex-direction: column; gap: 4px;">
+              <span style="font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700; color: #ecf3ef;">Synchronized Audio-Driven Take</span>
+              <span style="font-size: 12px; color: #b8cfc6;">14.5 s · 24 fps · seed 42 · seamless prop &amp; camera cues</span>
+            </div>
+            <div style="display: flex; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #7ce6ca;">
+              <span>00:05.2 / 00:14.5</span>
+              <span>Powered by Vidu S3</span>
+            </div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; border: 1.5px solid {{accent}}; background: {{soft}};">
+              <div style="display: flex; flex-direction: column; gap: 1px;">
+                <strong style="font-size: 12.5px; color: {{ink}};">Take #2 · Mini · 540p · seed 42</strong>
+                <span style="font-size: 11.5px; color: {{muted}};">14.5 s · 3 beats · 2 prop cues</span>
+              </div>
+              <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700; color: {{ink}};">Active</span>
+            </div>
+            <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-radius: 8px; border: 1px solid {{line}}; background: {{raised}};">
+              <div style="display: flex; flex-direction: column; gap: 1px;">
+                <strong style="font-size: 12.5px;">Take #1 · Mini · 480p · seed 11</strong>
+                <span style="font-size: 11.5px; color: {{muted}};">14.5 s · draft blocking pass</span>
+              </div>
+              <button type="button" style="min-height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid {{line}}; background: {{surface}}; font-size: 11.5px; font-weight: 600;">Load</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Unified Synchronized Timeline + Active Beat & Ref Inspector -->
+      <div style="flex: 999 1 680px; min-width: 0; display: flex; flex-direction: column; gap: 14px;">
+
+        <!-- Unified Synchronized Visual Timeline -->
+        <section aria-label="Unified performance and reference timeline" style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <div style="display: flex; flex-direction: column; gap: 2px;">
+              <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700;">3 · Unified Performance &amp; Reference Timeline (0.0–14.5 s)</h2>
+              <span style="font-size: 12px; color: {{muted}};">Acting beats (3–5 s) and &lt;Image1&gt;–&lt;Image3&gt; prop/scene swaps share one ruler so you can verify exact alignment.</span>
+            </div>
+            <div style="display: flex; gap: 7px; flex-wrap: wrap;">
+              <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{line}}; background: {{surface}}; font-size: 12px; font-weight: 600;">Auto-split 3–5 s</button>
+              <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{line}}; background: {{surface}}; font-size: 12px; font-weight: 600;">+ Beat</button>
+              <button type="button" style="min-height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid {{accent}}; background: {{soft}}; color: {{ink}}; font-size: 12px; font-weight: 700;">+ Ref swap</button>
+            </div>
+          </div>
+
+          <!-- Shared Time Ruler -->
+          <div style="display: flex; justify-content: space-between; font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: {{muted}}; padding: 0 4px;">
+            <span>0.0s</span><span>2.5s</span><span>5.0s</span><span>7.5s</span><span>10.0s</span><span>12.5s</span><span>14.5s</span>
+          </div>
+
+          <!-- Track A: Performance Beats (3-5 s) -->
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{muted}};">Performance Beats (7-section acting cues)</span>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px;">
+              <sc-for list="{{ beats }}" as="beat" hint-placeholder-count="3">
+                <button type="button" onClick="{{ beat.pick }}" style="text-align: left; padding: 10px 11px; border-radius: 9px; border: {{ beat.border }}; background: {{ beat.bg }}; display: flex; flex-direction: column; gap: 5px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 6px;">
+                    <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; color: {{ beat.timeColor }};">{{ beat.range }}</span>
+                    <span style="font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: {{ beat.badgeBg }}; color: {{ beat.badgeInk }};">{{ beat.sectionCount }}</span>
+                  </div>
+                  <strong style="font-size: 13px; color: {{text}};">{{ beat.title }}</strong>
+                  <span style="font-size: 11.5px; color: {{muted}};">{{ beat.activeRefsLabel }}</span>
+                </button>
+              </sc-for>
+            </div>
+          </div>
+
+          <!-- Track B: Reference Swaps (<Image1>-<Image3>) -->
+          <div style="display: flex; flex-direction: column; gap: 6px;">
+            <span style="font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: {{muted}};">Reference Swaps (&lt;Image1&gt;–&lt;Image3&gt; active at timestamp)</span>
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 8px;">
+              <div style="padding: 9px 11px; border-radius: 9px; border: 1px solid {{line}}; background: {{raised}}; display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; color: {{ink}};">@ 0.0 s</span>
+                  <span style="font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: {{soft}}; color: {{ink}};">1 ref</span>
+                </div>
+                <span style="font-size: 12px; font-weight: 600;">&lt;Image1&gt; Warm studio desk</span>
+              </div>
+              <div style="padding: 9px 11px; border-radius: 9px; border: 1.5px solid {{accent}}; background: {{soft}}; display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; color: {{ink}};">@ 5.0 s</span>
+                  <span style="font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px; background: {{surface}}; color: {{ink}};">2 refs</span>
+                </div>
+                <span style="font-size: 12px; font-weight: 600;">&lt;Image1&gt; Red folding fan · &lt;Image2&gt; Studio desk</span>
+              </div>
+              <div style="padding: 9px 11px; border-radius: 9px; border: 1px dashed {{line}}; background: {{bg}}; display: flex; flex-direction: column; gap: 4px;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                  <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; color: {{muted}};">@ 10.0 s</span>
+                  <span style="font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px; background: {{raised}}; color: {{muted}};">Clear</span>
+                </div>
+                <span style="font-size: 12px; color: {{muted}};">0 active refs · return to clean close-up</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- AI Director Brief + Active Beat Inspector -->
+        <section aria-label="AI director brief and beat inspector" style="background: {{surface}}; border: 1px solid {{line}}; border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+            <h2 style="margin: 0; font-family: 'Space Grotesk', system-ui, sans-serif; font-size: 15px; font-weight: 700;">4 · AI Director Brief &amp; Active Beat Inspector</h2>
+            <button type="button" style="min-height: 32px; padding: 0 13px; border-radius: 8px; border: 1px solid {{accentSolid}}; background: {{accentSolid}}; color: {{accentInk}}; font-size: 12.5px; font-weight: 700;">Write 7-section timeline with AI</button>
+          </div>
+
+          <label style="display: flex; flex-direction: column; gap: 5px;">
+            <span style="font-size: 12px; font-weight: 600; color: {{muted}};">Plain-English direction brief (auto-aligned to your timestamps and active &lt;Image1&gt;–&lt;Image3&gt; swaps)</span>
+            <textarea rows="2" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid {{line}}; background: {{bg}}; color: {{text}}; font-size: 12.5px; line-height: 1.45;">Warm host welcomes viewers from the studio desk, lifts the red folding fan at 5s while explaining the feature, then sets it down at 10s for a warm closing smile.</textarea>
+          </label>
+
+          <!-- Selected Beat Card -->
+          <div style="padding: 12px; border-radius: 10px; border: 1px solid {{line}}; background: {{raised}}; display: flex; flex-direction: column; gap: 10px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">{{activeBeat.range}}</span>
+                <strong style="font-size: 14px;">{{activeBeat.title}}</strong>
+              </div>
+              <span style="font-size: 11.5px; font-weight: 600; color: {{ink}};">Active refs in this beat: {{activeBeat.activeRefsLabel}}</span>
+            </div>
+
+            <!-- 7-Section Completion Pills -->
+            <div style="display: flex; flex-wrap: wrap; gap: 5px;">
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Context</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Character</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Expression</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Gestures</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Camera</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Scene</span>
+              <span style="font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 6px; background: {{soft}}; color: {{ink}};">Style</span>
+            </div>
+
+            <textarea rows="6" aria-label="Selected beat seven-section prompt" style="width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid {{line}}; background: {{surface}}; color: {{text}}; font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; line-height: 1.5;">{{activeBeat.prompt}}</textarea>
+          </div>
+        </section>
+      </div>
+    </div>
+
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"theme":{"editor":"enum","options":["light","dark"],"default":"light"},"accent":{"editor":"color","default":"#077664","options":["#077664","#0f766e","#0b6e82","#1d6355"]},"$preview":{"width":1440,"height":1180}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { beatId: 'b2', model: 'mini' };
+  }
+  renderVals() {
+    var dark = (this.props.theme ?? 'light') === 'dark';
+    var accent = this.props.accent ?? (dark ? '#4fd1b0' : '#077664');
+    var bg = dark ? '#0e1714' : '#f2f5f3';
+    var surface = dark ? '#15211d' : '#ffffff';
+    var raised = dark ? '#1c2d27' : '#eaf2ee';
+    var line = dark ? '#2d4139' : '#d4dfda';
+    var text = dark ? '#ecf3ef' : '#1a2825';
+    var muted = dark ? '#9cb5aa' : '#4a5d57';
+    var soft = dark ? '#183830' : '#dff0ea';
+    var ink = dark ? '#7ce6ca' : '#05584b';
+    var accentSolid = dark ? '#22b595' : accent;
+    var accentInk = dark ? '#061c17' : '#ffffff';
+    var warnBg = dark ? '#3d2f10' : '#fbf0d8';
+    var warnInk = dark ? '#fce3a1' : '#6e4500';
+    var warnLine = dark ? '#c99635' : '#b88424';
+
+    var rawBeats = [
+      {
+        id: 'b1',
+        range: '0.0–5.0s',
+        title: 'Opening Greeting',
+        sectionCount: '7/7 sections',
+        activeRefsLabel: '<Image1> Warm studio desk',
+        prompt: '1. Context: <Image1> is a warm minimalist studio desk with soft key light.\n2. Character: Host seated upright facing lens in relaxed studio posture.\n3. Expression: Warm welcoming smile, bright eye contact, natural blinks.\n4. Gestures: Open-palm introductory gesture near chest level.\n5. Camera: Medium close-up at eye level with gentle micro-breathing.\n6. Scene: Clean desk foreground from <Image1>, soft acoustic panel depth.\n7. Style: Crisp 24 fps broadcast studio lighting with natural skin tone.'
+      },
+      {
+        id: 'b2',
+        range: '5.0–10.0s',
+        title: 'Prop Reveal · Red Fan',
+        sectionCount: '7/7 sections',
+        activeRefsLabel: '<Image1> Red fan · <Image2> Studio desk',
+        prompt: '1. Context: <Image1> is a crimson paper folding fan; <Image2> is the studio desk.\n2. Character: Host leans slightly forward while speaking enthusiastically.\n3. Expression: Lively raised brows, engaged grin synchronized to voice emphasis.\n4. Gestures: Right hand lifts and opens <Image1> gracefully beside shoulder.\n5. Camera: Smooth slight push-in keeping hands and face cleanly framed.\n6. Scene: Consistent warm studio backdrop matching <Image2> lighting.\n7. Style: Natural specular highlights on fan pleats, zero background drift.'
+      },
+      {
+        id: 'b3',
+        range: '10.0–14.5s',
+        title: 'Warm Closing Beat',
+        sectionCount: '7/7 sections',
+        activeRefsLabel: '0 active refs (cleared)',
+        prompt: '1. Context: Clean closing shot without extra reference props.\n2. Character: Host lowers hands calmly and settles shoulders.\n3. Expression: Gentle confident nod and warm lingering smile.\n4. Gestures: Subtle reassuring hand rest on desk edge.\n5. Camera: Steady medium close-up holding crisp focus on eyes.\n6. Scene: Soft warm studio bokeh consistent with opening beats.\n7. Style: Balanced filmic color grade with smooth 24 fps finish.'
+      }
+    ];
+
+    var activeBeat = rawBeats[1];
+    var beats = rawBeats.map((b) => {
+      var sel = b.id === this.state.beatId;
+      if (sel) activeBeat = b;
+      return {
+        id: b.id,
+        range: b.range,
+        title: b.title,
+        sectionCount: b.sectionCount,
+        activeRefsLabel: b.activeRefsLabel,
+        border: sel ? ('1.5px solid ' + accent) : ('1px solid ' + line),
+        bg: sel ? soft : raised,
+        timeColor: sel ? ink : muted,
+        badgeBg: sel ? surface : bg,
+        badgeInk: sel ? ink : muted,
+        pick: () => this.setState({ beatId: b.id })
+      };
+    });
+
+    var isMini = this.state.model === 'mini';
+    return {
+      bg, surface, raised, line, text, muted, soft, ink, accent, accentSolid, accentInk,
+      beats, activeBeat,
+      miniBg: isMini ? soft : 'transparent',
+      miniColor: isMini ? ink : muted,
+      proBg: !isMini ? soft : 'transparent',
+      proColor: !isMini ? ink : muted,
+      gpuText: isMini
+        ? 'Mini (INT8) · Default on 80–288 GB GPUs (auto BF16 on B300)'
+        : 'Pro (W4A8 MoE) · Best on H200 141GB / B200 / B300',
+      gpuBg: isMini ? soft : warnBg,
+      gpuInk: isMini ? ink : warnInk,
+      gpuLine: isMini ? line : warnLine,
+      selectMini: () => this.setState({ model: 'mini' }),
+      selectPro: () => this.setState({ model: 'pro' })
+    };
+  }
+}
+</script>
+</body>
+</html>

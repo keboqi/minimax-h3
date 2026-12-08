@@ -22,9 +22,9 @@ Checkpoints download lazily on first use into `ComfyUI/models/vidu_s3/` (or can 
 
 In **Create → Remake**, choose the **Vidu S3** mode alongside Viggle Remake's Swap and Edit modes:
 
-- **Zero keyframe repainting:** Upload or select a source video and add **0–2 raw reference images** (`<Image1>`, `<Image2>`) for outfits, characters, props, or backgrounds (0 references runs text-only `TV2V`).
+- **Zero keyframe repainting & per-segment reference switching:** Upload or select a source video and author one or more **timed edit segments**, each carrying its own **0–2 raw reference images** (`<Image1>`, `<Image2>`) for outfits, characters, props, or backgrounds (0 references runs text-only `TV2V`). Split segments at the playhead or click **+ Add segment** to swap prompts and reference images mid-video while keeping the 2× HD Refiner decode continuous.
 - **Continuous full-selection editing:** No 3.75–14.4 s window splits needed; supports `Reuse rest of video` splicing and preserves source audio.
-- **Six-section AI prompt writer:** Uses `prompts/prompt_vidu_s3_editing.txt` derived from Vidu S3's official editing prompt contract.
+- **Six-section AI prompt writer:** Uses `prompts/prompt_vidu_s3_editing.txt` derived from Vidu S3's official editing prompt contract — write a single segment or click **Write all with AI** to generate continuity-aware 6-section prompts across all timed segments.
 
 ## Phase 2 · Avatar Studio (`/avatar/`) & Cross-Workspace Handoffs
 
