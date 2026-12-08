@@ -45,6 +45,7 @@ from h3_app.vidu_s3 import (
     adopt_project_file,
     default_project,
     delete_project,
+    drafts_dir,
     list_projects,
     load_project,
     normalize_avatar_duration,
@@ -56,6 +57,7 @@ from h3_app.vidu_s3 import (
     pop_handoff,
     project_dir,
     record_take,
+    refine_avatar,
     rename_project,
     run_avatar,
     save_project,
@@ -304,6 +306,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         resolution: str,
         seed: int,
         isolate_vocals: bool,
+        draft: bool = False,
     ):
         runtime = services.runtime()
         ws = _workspace_root(runtime)
@@ -311,6 +314,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         resolved_resolution = normalize_resolution(resolution)
         resolved_duration = normalize_avatar_duration(duration)
         resolved_seed = int(seed if seed is not None else 42)
+        is_draft = bool(draft)
         normalized_prompts = normalize_prompt_timeline(prompt_timeline, resolved_duration)
         normalized_refs = normalize_reference_timeline(reference_timeline, resolved_duration)
 
@@ -325,9 +329,16 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
 
         out_dir = Path(runtime.output_dir) / "h3"
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"vidu_s3_avatar_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+        suffix_tag = "_draft" if is_draft else ""
+        out_path = out_dir / f"vidu_s3_avatar{suffix_tag}_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+        draft_latent_file = (
+            drafts_dir(runtime.output_dir) / f"{out_path.stem}.pt"
+            if is_draft
+            else None
+        )
 
-        yield None, f"Running Vidu S3-Avatar ({resolved_variant.title()} · {resolved_resolution} · {resolved_duration:.1f}s)…"
+        draft_label = " · Draft 1×" if is_draft else ""
+        yield None, f"Running Vidu S3-Avatar ({resolved_variant.title()} · {resolved_resolution} · {resolved_duration:.1f}s{draft_label})…"
         reply = run_avatar(
             image_path=portrait,
             audio_path=driving_audio,
@@ -340,11 +351,14 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             precision=precision,
             resolution=resolved_resolution,
             seed=resolved_seed,
+            draft=is_draft,
+            draft_latent_path=draft_latent_file,
             runtime=runtime,
             free_gpu=services.free_gpu,
             hf_token=services.hf_token(),
         )
 
+        saved_latent = str(reply.get("draft_latent") or draft_latent_file) if is_draft else None
         write_snapshot(out_path, {
             "family": "Avatar",
             "engine": "Vidu S3-Avatar",
@@ -356,6 +370,8 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 "resolution": resolved_resolution,
                 "duration": resolved_duration,
                 "seed": resolved_seed,
+                "draft": is_draft,
+                "draft_latent": saved_latent,
                 "segments": len(normalized_prompts),
                 "reference_events": len(normalized_refs),
                 "isolated_vocals": bool(mux_audio is not None),
@@ -375,13 +391,83 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             seed=resolved_seed,
             width=int(reply.get("width") or 0),
             height=int(reply.get("height") or 0),
+            draft=is_draft,
+            draft_latent=saved_latent,
         )
         grant(owner, out_path)
-        yield str(out_path), f"Vidu S3-Avatar ({resolved_variant.title()}) finished · {ATTRIBUTION_TEXT}"
+        done_msg = f"Vidu S3-Avatar ({resolved_variant.title()}{draft_label}) finished · {ATTRIBUTION_TEXT}"
+        if is_draft:
+            done_msg += " · latent cached (click Refine to 2× HD)"
+        yield str(out_path), done_msg
+
+    def _refine_avatar_job(
+        owner: str,
+        project_id: str,
+        source_take_id: str,
+        draft_latent: str,
+        variant: str,
+        resolution: str,
+        duration: float,
+        seed: int,
+    ):
+        runtime = services.runtime()
+        ws = _workspace_root(runtime)
+        latent_path = Path(draft_latent)
+        if not latent_path.is_file():
+            raise H3Error("The cached Avatar draft latent file was removed. Re-run Draft to regenerate it.")
+        out_dir = Path(runtime.output_dir) / "h3"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"vidu_s3_avatar_refined_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+
+        yield None, f"Refining Avatar draft to 2× HD ({resolution} · skipping Backbone)…"
+        reply = refine_avatar(
+            draft_latent_path=latent_path,
+            output_path=out_path,
+            seed=seed,
+            variant=variant,
+            runtime=runtime,
+            free_gpu=services.free_gpu,
+            hf_token=services.hf_token(),
+        )
+        write_snapshot(out_path, {
+            "family": "Avatar",
+            "engine": "Vidu S3-Avatar",
+            "attribution": ATTRIBUTION_TEXT,
+            "avatar": {
+                "project_id": project_id,
+                "variant": variant,
+                "resolution": resolution,
+                "duration": duration,
+                "seed": seed,
+                "draft": False,
+                "refined_from": source_take_id,
+                "width": reply.get("width"),
+                "height": reply.get("height"),
+                "fps": reply.get("fps", FPS),
+            },
+        })
+        record_take(
+            ws,
+            owner,
+            project_id,
+            video_path=out_path,
+            variant=variant,
+            resolution=resolution,
+            duration=duration,
+            seed=seed,
+            width=int(reply.get("width") or 0),
+            height=int(reply.get("height") or 0),
+            draft=False,
+            refined_from=source_take_id,
+        )
+        grant(owner, out_path)
+        yield str(out_path), f"Vidu S3-Avatar refined to 2× HD ({resolution}) · {ATTRIBUTION_TEXT}"
 
     avatar_callback = owned_generation(_generate_avatar_job, "vidu_s3_avatar")
+    avatar_refine_callback = owned_generation(_refine_avatar_job, "vidu_s3_avatar_refine")
     if services.gpu:
         JOBS.register_callback("vidu_s3_avatar", avatar_callback)
+        JOBS.register_callback("vidu_s3_avatar_refine", avatar_refine_callback)
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
 
@@ -627,6 +713,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             proj.get("resolution") or DEFAULT_RESOLUTION,
             int(proj.get("seed") if proj.get("seed") is not None else 42),
             bool(proj.get("isolate_vocals", False)),
+            bool(proj.get("draft", False)),
         ]
         session = session_of(request)
 
@@ -650,13 +737,64 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         runs.start(PageRun(owner, RUN_KEY, "generate", project=project_id), work)
         return {"run": run_payload(owner), "project": proj}
 
+    @app.post(f"{API}/projects/{{project_id}}/refine", include_in_schema=False)
+    @guarded
+    def refine_take(project_id: str, request: Request, body: dict = Body(...)):
+        """Refine a cached Avatar draft take's latent bundle to 2× HD without re-running the Backbone."""
+        require_gpu()
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        proj = load_project(ws, owner, project_id)
+        take_id = body.get("take_id") or proj.get("active_take")
+        take = next((t for t in (proj.get("takes") or ()) if t.get("id") == take_id), None)
+        if not take:
+            raise H3Error("Select an Avatar draft take to refine.")
+        latent = take.get("draft_latent")
+        if not latent or not Path(str(latent)).is_file():
+            raise H3Error("This Avatar take has no cached draft latent to refine.")
+        values = [
+            owner,
+            project_id,
+            str(take["id"]),
+            str(latent),
+            normalize_variant(take.get("variant") or proj.get("variant")),
+            normalize_resolution(take.get("resolution") or proj.get("resolution")),
+            normalize_avatar_duration(take.get("duration") or proj.get("duration")),
+            int(take.get("seed") if take.get("seed") is not None else proj.get("seed", 42)),
+        ]
+        session = session_of(request)
+
+        def work_refine(run: PageRun):
+            for output, status in run_job(
+                run,
+                owner,
+                session,
+                "vidu_s3_avatar_refine",
+                values,
+                JOBS.callbacks["vidu_s3_avatar_refine"],
+                media_indices=(),
+                output_indices=(0,),
+            ):
+                if status:
+                    run.status = status
+                if output:
+                    run.result_url = grant(owner, output)
+                run.revision += 1
+
+        runs.start(PageRun(owner, RUN_KEY, "refine", project=project_id), work_refine)
+        return {"run": run_payload(owner), "project": proj}
+
     @app.post(f"{API}/interrupt", include_in_schema=False)
     @guarded
     def stop_run(request: Request):
         require_gpu()
         owner = owner_of(request)
         stop_vidu_s3()
-        message = interrupt_active_run(request, runs.active(owner, RUN_KEY, "generate"), "vidu_s3_avatar", services.interrupt)
+        active_refine = runs.active(owner, RUN_KEY, "refine")
+        if active_refine is not None:
+            message = interrupt_active_run(request, active_refine, "vidu_s3_avatar_refine", services.interrupt)
+        else:
+            message = interrupt_active_run(request, runs.active(owner, RUN_KEY, "generate"), "vidu_s3_avatar", services.interrupt)
         return {"message": message, "run": run_payload(owner)}
 
     @app.post(f"{API}/projects/{{project_id}}/send-to-storyboard", include_in_schema=False)

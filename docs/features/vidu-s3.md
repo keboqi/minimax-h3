@@ -9,7 +9,7 @@ Upstream Vidu S3 CLI scripts launch across 4 GPUs with `torchrun`. Prism Studio'
 1. **Stage 1:** `T5Gemma-9B` prompt encoding → release VRAM
 2. **Stage 2:** `Wan2.2 VAE` encoding (plus `Wav2Vec2` + `AudioVAE` for Avatar) → release VRAM
 3. **Stage 3:** Vidu S3 Backbone (`Mini` or `Pro`) prefill + chunked decode → release VRAM
-4. **Stage 4:** Vidu S3 Refiner (2× HD) + `LightVAE` streaming decode → H.264 MP4 + audio mux
+4. **Stage 4:** Vidu S3 Refiner (2× HD) + `LightVAE` streaming decode → H.264 MP4 + audio mux *(or enable **Fast draft (1×)** to skip the Refiner, decode 1× via `LightVAE`, cache the latent bundle under `output/vidu_s3/drafts/*.pt`, and later click **Refine to 2× HD** on approved drafts without re-running the Backbone)*
 
 | Variant | Editing Backbone + Refiner | Avatar Backbone + Refiner | Recommended GPUs |
 | --- | --- | --- | --- |

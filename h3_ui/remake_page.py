@@ -52,14 +52,21 @@ from .player_fullscreen import FULLSCREEN_SCRIPT
 
 
 class RemakeRun(PageRun):
-    """A Remake run that also remembers whether its final video spliced untouched source."""
+    """A Remake run that also remembers whether its final video spliced untouched source or cached a Vidu draft."""
 
     def __init__(self, owner: str, project_id: str, kind: str, *, project: str | None = None):
         super().__init__(owner, project_id, kind, project=project)
         self.spliced = False
+        self.draft = False
+        self.draft_video: str | None = None
 
     def public(self, scene_id=None) -> dict[str, Any]:
-        return {**super().public(scene_id), "spliced": self.spliced}
+        return {
+            **super().public(scene_id),
+            "spliced": self.spliced,
+            "draft": self.draft,
+            "draft_video": self.draft_video,
+        }
 
 
 LIBRARY_KINDS = {"image": "Image", "video": "Video"}
@@ -108,10 +115,12 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
     register_project_busy_check(app, "remake", _is_remake_busy)
     callback = owned_generation(handlers.generate_remake, "remake")
     vidu_callback = owned_generation(handlers.generate_vidu_s3_editing, "remake_vidu_s3")
+    vidu_refine_callback = owned_generation(handlers.refine_vidu_s3_editing, "remake_vidu_s3_refine")
     # The Gradio bridge registers an equal callback; without it, retries still need one.
     if gpu:
         JOBS.callbacks.setdefault("remake", callback)
         JOBS.register_callback("remake_vidu_s3", vidu_callback)
+        JOBS.register_callback("remake_vidu_s3_refine", vidu_refine_callback)
     edit_callback = owned_generation(handlers.quick_edit, "remake_edit")
     # The Jobs tab retries a quick edit through this.
     JOBS.register_callback("remake_edit", edit_callback)
@@ -297,6 +306,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                 vidu_resolution=body.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
                 vidu_seed=int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
                 vidu_segments=vidu_segments,
+                vidu_draft=bool(body.get("vidu_draft", False)),
             ),
         }
 
@@ -530,6 +540,7 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                 int(body.get("vidu_seed") if body.get("vidu_seed") is not None else 42),
                 bool(body.get("keep_rest", False)),
                 json.dumps(vidu_segments) if vidu_segments else None,
+                bool(body.get("vidu_draft", False)),
             ]
 
             def work_vidu(run: RemakeRun):
@@ -543,6 +554,9 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
                     if output:
                         run.result_url = handlers.grant(owner, output)
                         run.spliced = handlers.is_spliced_output(output)
+                        draft_info = handlers.vidu_draft_info(output)
+                        run.draft = bool(draft_info)
+                        run.draft_video = draft_info["video"] if draft_info else None
                     run.revision += 1
 
             runs.start(RemakeRun(owner, RUN_KEY, "generate_vidu_s3", project=body.get("project")), work_vidu)
@@ -573,15 +587,51 @@ def install_remake_page(app: FastAPI, handlers: RemakeHandlers, *, interrupt=Non
         runs.start(RemakeRun(owner, RUN_KEY, "generate", project=body.get("project")), work)
         return {"run": run_payload(owner)}
 
+    @app.post(f"{api}/vidu-refine", include_in_schema=False)
+    @guarded
+    def vidu_refine(request: Request, body: dict = Body(...)):
+        """Refine a cached Vidu S3-Editing draft latent bundle to 2× HD without re-running the Backbone."""
+        require_gpu()
+        owner = owner_of(request)
+        draft_video = str(body.get("video") or "").strip()
+        if not draft_video:
+            raise H3Error("Select a Vidu S3 draft result to refine.")
+        handlers.require_readable(owner, draft_video)
+        if not handlers.vidu_draft_info(draft_video):
+            raise H3Error("This video has no cached Vidu S3 draft latent to refine.")
+        session = session_of(request)
+
+        def work_refine(run: RemakeRun):
+            for output, status in run_job(
+                run, owner, session, "remake_vidu_s3_refine", [draft_video], JOBS.callbacks["remake_vidu_s3_refine"],
+                media_indices=(0,),
+                output_indices=(0,),
+            ):
+                if status:
+                    run.status = status
+                if output:
+                    run.result_url = handlers.grant(owner, output)
+                    run.spliced = handlers.is_spliced_output(output)
+                    run.draft = False
+                    run.draft_video = None
+                run.revision += 1
+
+        runs.start(RemakeRun(owner, RUN_KEY, "refine_vidu_s3", project=body.get("project")), work_refine)
+        return {"run": run_payload(owner)}
+
     @app.post(f"{api}/interrupt", include_in_schema=False)
     @guarded
     def stop(request: Request):
         require_gpu()
         owner = owner_of(request)
         active_vidu = runs.active(owner, RUN_KEY, "generate_vidu_s3")
+        active_refine = runs.active(owner, RUN_KEY, "refine_vidu_s3")
         if active_vidu is not None:
             stop_vidu_s3()
             message = interrupted(request, active_vidu, "remake_vidu_s3")
+        elif active_refine is not None:
+            stop_vidu_s3()
+            message = interrupted(request, active_refine, "remake_vidu_s3_refine")
         else:
             message = interrupted(request, runs.active(owner, RUN_KEY, "generate"), "remake")
         return {"message": message, "run": run_payload(owner)}

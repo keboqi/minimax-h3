@@ -43,6 +43,10 @@
         <span class="small muted">Seed</span>
         <input id="seed" class="field tight mono num" type="number" min="0" step="1" value="42" aria-label="Seed">
       </label>
+      <label class="inline toggle-pill" title="Skip the 2× Refiner for fast 1× preview and cache latents so you can refine any selected draft take to 2× HD without re-running the Backbone.">
+        <input type="checkbox" id="draft-mode">
+        <span class="small">Fast draft (1×)</span>
+      </label>
       <span class="grow"></span>
       <span id="workshop-pill" class="pill warn" hidden>WORKSHOP · CPU PREP</span>
       <button type="button" class="btn danger" id="interrupt-btn" hidden>Interrupt</button>
@@ -93,6 +97,7 @@
         <div class="row between">
           <h2>Output &amp; Takes</h2>
           <div class="row tight" id="take-actions" hidden>
+            <button type="button" class="btn primary compact" id="refine-take" title="Run Stage 4 (2× HD Refiner) on this draft take's cached latent bundle." hidden>Refine to 2× HD</button>
             <button type="button" class="btn compact" id="send-remake">Edit in Remake (Vidu S3)</button>
             <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
           </div>

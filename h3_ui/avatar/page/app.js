@@ -176,22 +176,48 @@
     $("result-video").hidden = !active;
     $("result-empty").hidden = Boolean(active);
     $("take-actions").hidden = !active;
-    if (active) $("result-video").src = fileUrl(active.video);
+    if (active && $("result-video").dataset.videoPath !== active.video) {
+      $("result-video").dataset.videoPath = active.video;
+      $("result-video").src = fileUrl(active.video);
+    } else if (!active) {
+      delete $("result-video").dataset.videoPath;
+    }
+    const activeCanRefine = Boolean(active && active.draft && active.draft_latent);
+    if ($("refine-take")) {
+      $("refine-take").hidden = !(activeCanRefine && gpu());
+      $("refine-take").disabled = running();
+    }
     $("send-remake").hidden = !state.boot?.has_remake;
     $("send-storyboard").hidden = !(state.boot?.storyboards?.length);
 
-    $("takes-list").replaceChildren(...takes.map((t, idx) => h("div", {
-      className: `take-row${active && t.id === active.id ? " active" : ""}`,
-    },
-      h("span", {className: "small mono"}, `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s`),
-      h("button", {
-        type: "button",
-        className: "btn compact quiet",
-        onclick: () => {
-          proj.active_take = t.id;
-          renderMedia();
-        },
-      }, active && t.id === active.id ? "Playing" : "Play"))));
+    $("takes-list").replaceChildren(...takes.map((t, idx) => {
+      const canRefine = Boolean(t.draft && t.draft_latent);
+      const badge = t.draft
+        ? h("span", {className: "pill warn"}, "Draft 1×")
+        : h("span", {className: "pill good"}, t.refined_from ? "Refined 2× HD" : "2× HD");
+      return h("div", {
+        className: `take-row${active && t.id === active.id ? " active" : ""}`,
+      },
+        h("div", {className: "row tight"},
+          badge,
+          h("span", {className: "small mono"}, `Take ${takes.length - idx} · ${t.variant} · ${t.resolution} · ${Number(t.duration).toFixed(1)}s`)),
+        h("div", {className: "row tight"},
+          canRefine && gpu() ? h("button", {
+            type: "button",
+            className: "btn primary compact",
+            disabled: running(),
+            title: "Run Stage 4 (2× HD Refiner) on this draft take's cached latents",
+            onclick: () => triggerRefineTake(t.id),
+          }, "Refine 2× HD") : null,
+          h("button", {
+            type: "button",
+            className: "btn compact quiet",
+            onclick: () => {
+              proj.active_take = t.id;
+              renderMedia();
+            },
+          }, active && t.id === active.id ? "Playing" : "Play")));
+    }));
   };
 
   const renderRefTimeline = () => {
@@ -314,13 +340,30 @@
 
   const renderRun = () => {
     const active = running();
+    const isDraft = Boolean($("draft-mode")?.checked);
     $("interrupt-btn").hidden = !active;
     $("generate-btn").disabled = !gpu() || active;
-    $("generate-btn").textContent = !gpu() ? "Render in Studio" : active ? "Generating…" : "Generate Avatar";
+    $("generate-btn").textContent = !gpu()
+      ? "Render in Studio"
+      : active
+        ? (state.run?.kind === "refine" ? "Refining to 2× HD…" : "Generating…")
+        : (isDraft ? "Draft Avatar (1×)" : "Generate Avatar");
     const status = state.run?.status || "";
     $("run-status").hidden = !status;
     $("run-status").textContent = status;
+    renderMedia();
   };
+
+  const triggerRefineTake = safely(async (takeId = null) => {
+    if (!state.project) return;
+    const data = await post(`/projects/${state.project.id}/refine`, {
+      take_id: takeId || state.project.active_take,
+    });
+    state.project = data.project;
+    state.run = data.run;
+    renderRun();
+    pollRun();
+  });
 
   const renderProject = () => {
     const proj = state.project;
@@ -330,6 +373,7 @@
     $("resolution").value = proj.resolution || state.boot.default_resolution;
     $("duration").value = String(proj.duration || state.boot.default_duration);
     $("seed").value = String(proj.seed ?? 42);
+    if ($("draft-mode")) $("draft-mode").checked = Boolean(proj.draft);
     $("direction-brief").value = proj.direction_brief || "";
     renderVariantNote();
     renderMedia();
@@ -347,6 +391,7 @@
     duration: Number($("duration").value) || state.boot.default_duration,
     seed: Math.max(0, Math.round(Number($("seed").value) || 0)),
     isolate_vocals: $("isolate-vocals").checked,
+    draft: Boolean($("draft-mode")?.checked),
     direction_brief: $("direction-brief").value,
   });
 
@@ -574,6 +619,12 @@
       renderRun();
       pollRun();
     }));
+
+    $("draft-mode")?.addEventListener("change", () => {
+      if (state.project) state.project.draft = $("draft-mode").checked;
+      renderRun();
+    });
+    $("refine-take")?.addEventListener("click", () => triggerRefineTake());
 
     $("interrupt-btn").addEventListener("click", safely(async () => {
       const data = await post("/interrupt", {});

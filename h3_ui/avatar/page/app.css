@@ -114,6 +114,12 @@ button, input, textarea, select { font: inherit; color: inherit; }
 .grow { flex: 1; }
 .stack { display: flex; flex-direction: column; gap: 8px; }
 .inline { display: inline-flex; align-items: center; gap: 6px; }
+.toggle-pill {
+  padding: 4px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--panel); cursor: pointer; user-select: none;
+}
+.toggle-pill input[type="checkbox"] { accent-color: var(--accent); }
+.toggle-pill:has(input:checked) { border-color: var(--accent); background: var(--soft); color: var(--ink); font-weight: 600; }
 .small { font-size: 12.5px; }
 .muted { color: var(--muted); }
 .mono { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }

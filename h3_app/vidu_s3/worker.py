@@ -184,7 +184,15 @@ def _source_has_audio(video: Path) -> bool:
         return False
 
 
-def _save_editing_output(frames_tensor, expected_frames: int, source_video: Path, output_path: Path, keep_audio: bool) -> dict:
+def _save_editing_output(
+    frames_tensor,
+    expected_frames: int,
+    source_video: Path,
+    output_path: Path,
+    keep_audio: bool,
+    *,
+    audio_start: float = 0.0,
+) -> dict:
     from imageio_ffmpeg import get_ffmpeg_exe
     from engine.apps.media import frames_from_video, save_video
 
@@ -193,13 +201,14 @@ def _save_editing_output(frames_tensor, expected_frames: int, source_video: Path
     output_path.parent.mkdir(parents=True, exist_ok=True)
     height, width = int(video_frames.shape[1]), int(video_frames.shape[2])
 
-    if keep_audio and _source_has_audio(source_video):
+    if keep_audio and source_video.is_file() and _source_has_audio(source_video):
         with tempfile.TemporaryDirectory(prefix="vidu-s3-edit-", dir=output_path.parent) as tmp:
             silent = Path(tmp) / "video.mp4"
             save_video(video_frames, silent, fps=policy.FPS)
+            audio_inputs = ["-ss", f"{max(0.0, float(audio_start)):.6f}", "-i", str(source_video)] if audio_start > 1e-4 else ["-i", str(source_video)]
             subprocess.run([
                 get_ffmpeg_exe(), "-v", "error", "-y",
-                "-i", str(silent), "-i", str(source_video),
+                "-i", str(silent), *audio_inputs,
                 "-map", "0:v:0", "-map", "1:a:0?",
                 "-c:v", "copy", "-c:a", "aac", "-shortest",
                 "-movflags", "+faststart", str(output_path),
@@ -298,14 +307,156 @@ class Worker:
             del te
             _clear_cuda()
 
+    def _decode_draft_latents(self, windows: list[Any], device, emit, *, stage_label: str = "Stage 4/4") -> Any:
+        import torch
+        from engine.video_vae.wvae.wvae_processor import WVAEProcessor
+
+        self._emit(emit, f"{stage_label} · Fast draft 1× decode with LightVAE (skipping 2× Refiner)…")
+        vae_dec = WVAEProcessor(
+            str(policy.video_vae_path(self.models_dir)),
+            parallel=False,
+            use_light_decoder=True,
+            studentPath=str(policy.lightvae_path(self.models_dir)),
+            pruning_rate=0.75,
+            use_ema=True,
+            decoder_only=True,
+            dtype="bf16",
+        )
+        _init_single_gpu_wvae(vae_dec, device)
+        decoded = []
+        try:
+            total_windows = len(windows)
+            for idx, window in enumerate(windows):
+                if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total_windows:
+                    self._emit(emit, f"{stage_label} · Draft decoding chunk {idx + 1}/{total_windows}…")
+                frames = vae_dec.streaming_decode_chunk(window[0].to(device))
+                decoded.append(frames.cpu())
+            vae_dec.streaming_decode_finish()
+        finally:
+            vae_dec.release()
+            del vae_dec
+            _clear_cuda()
+        return torch.cat(decoded)
+
+    def _refine_editing_latents(self, low_res: list[Any], seed: int, rf_path: Path, device, emit, *, stage_label: str = "Stage 4/4") -> Any:
+        import torch
+        from engine.transformer import ViduS3EditingRefinerRequest, build_vidu_s3_model
+        from engine.video_vae.wvae.wvae_processor import WVAEProcessor
+
+        self._emit(emit, f"{stage_label} · Refining to 2× HD and decoding video…")
+        vae_dec = WVAEProcessor(
+            str(policy.video_vae_path(self.models_dir)),
+            parallel=False,
+            use_light_decoder=True,
+            studentPath=str(policy.lightvae_path(self.models_dir)),
+            pruning_rate=0.75,
+            use_ema=True,
+            decoder_only=False,
+            dtype="bf16",
+        )
+        _init_single_gpu_wvae(vae_dec, device)
+        rf_model = build_vidu_s3_model({
+            "role": "refiner",
+            "path": str(rf_path),
+            "gemm_backend": policy.refiner_gemm_backend(policy.PRECISION_QUANTIZED),
+            "device": device,
+            "dtype": "bf16",
+        }, task=policy.TASK_EDITING)
+        decoded = []
+        try:
+            reference = None
+            start = 0
+            total_windows = len(low_res)
+            for idx, window in enumerate(low_res):
+                if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total_windows:
+                    self._emit(emit, f"{stage_label} · Refining & decoding chunk {idx + 1}/{total_windows}…")
+                rf_req = ViduS3EditingRefinerRequest(window, reference, start, seed)
+                refined = rf_model.infer(rf_req).video_latent
+                frames = vae_dec.streaming_decode_chunk(refined[0])
+                if idx + 1 < total_windows:
+                    reference = vae_dec.encode_single_image(frames[-1:]).transpose(1, 2)
+                decoded.append(frames.cpu())
+                start += window.shape[2]
+            vae_dec.streaming_decode_finish()
+        finally:
+            vae_dec.release()
+            rf_model.release()
+            del vae_dec, rf_model
+            _clear_cuda()
+        return torch.cat(decoded)
+
+    def _refine_avatar_latents(
+        self,
+        low_res: list[Any],
+        hr_reference: Any,
+        audio_ref: Any,
+        seed: int,
+        rf_path: Path,
+        device,
+        emit,
+        *,
+        stage_label: str = "Stage 4/4",
+    ) -> Any:
+        import torch
+        from engine.transformer import ViduS3AvatarRefinerRequest, build_vidu_s3_model
+        from engine.video_vae.wvae.wvae_processor import WVAEProcessor
+
+        self._emit(emit, f"{stage_label} · Refining Avatar frames to 2× HD and decoding…")
+        vae_dec = WVAEProcessor(
+            str(policy.video_vae_path(self.models_dir)),
+            parallel=False,
+            use_light_decoder=True,
+            studentPath=str(policy.lightvae_path(self.models_dir)),
+            pruning_rate=0.75,
+            use_ema=True,
+            decoder_only=False,
+            dtype="bf16",
+        )
+        _init_single_gpu_wvae(vae_dec, device)
+        rf_model = build_vidu_s3_model({
+            "role": "refiner",
+            "path": str(rf_path),
+            "gemm_backend": policy.refiner_gemm_backend(policy.PRECISION_QUANTIZED),
+            "device": device,
+            "dtype": "bf16",
+        }, task=policy.TASK_AVATAR)
+        decoded = []
+        try:
+            windows = [torch.cat(low_res[:2], dim=2), *low_res[2:]]
+            reference = hr_reference
+            start = 0
+            total_windows = len(windows)
+            for idx, window in enumerate(windows):
+                if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total_windows:
+                    self._emit(emit, f"{stage_label} · Refining & decoding chunk {idx + 1}/{total_windows}…")
+                audio_start = 8 + idx * 25
+                rf_req = ViduS3AvatarRefinerRequest(
+                    video_latent=window,
+                    audio_ref=audio_ref[..., audio_start:audio_start + 25],
+                    reference_latent=reference,
+                    latent_start=start,
+                    seed=seed,
+                )
+                refined = rf_model.infer(rf_req).video_latent
+                frames = vae_dec.streaming_decode_chunk(refined[0])
+                if idx + 1 < total_windows:
+                    reference = vae_dec.encode_single_image(frames[-1:]).transpose(1, 2)
+                decoded.append(frames.cpu())
+                start += window.shape[2]
+            vae_dec.streaming_decode_finish()
+        finally:
+            vae_dec.release()
+            rf_model.release()
+            del vae_dec, rf_model
+            _clear_cuda()
+        return torch.cat(decoded)
+
     def run_editing(self, request: dict, *, emit=None) -> dict:
-        from dataclasses import replace
         import torch
         from engine.apps.checkpoint_manifest import read_export_manifest
         from engine.apps.media import load_editing_reference
         from engine.transformer import (
             ViduS3EditingBackboneRequest,
-            ViduS3EditingRefinerRequest,
             build_vidu_s3_model,
         )
         from engine.video_vae.wvae.wvae_processor import WVAEProcessor
@@ -324,6 +475,9 @@ class Worker:
         fallback_refs = [str(Path(p)) for p in (request.get("reference_images") or []) if p][:policy.MAX_EDITING_REFERENCES]
         duration = float(request["duration"]) if request.get("duration") is not None else None
         keep_audio = bool(request.get("keep_audio", True))
+        draft = bool(request.get("draft", False))
+        draft_latent_raw = request.get("draft_latent_path")
+        draft_latent_path = Path(str(draft_latent_raw)) if draft_latent_raw else None
 
         raw_timeline = request.get("edit_timeline")
         if raw_timeline:
@@ -335,7 +489,8 @@ class Worker:
         bb_path = policy.backbone_dir(self.models_dir, policy.TASK_EDITING, variant, precision)
         rf_path = policy.refiner_dir(self.models_dir, policy.TASK_EDITING)
         read_export_manifest(bb_path, policy.TASK_EDITING, variant)
-        read_export_manifest(rf_path, policy.TASK_EDITING, "refiner")
+        if not draft:
+            read_export_manifest(rf_path, policy.TASK_EDITING, "refiner")
 
         self._active_label = f"vidu_s3_editing_{variant}"
         try:
@@ -441,51 +596,78 @@ class Worker:
                     del bb_model
                     _clear_cuda()
 
-                # Stage 4: Refiner + LightVAE streaming decode
-                self._emit(emit, "Stage 4/4 · Refining to HD and decoding video…")
-                vae_dec = WVAEProcessor(
-                    str(policy.video_vae_path(self.models_dir)),
-                    parallel=False,
-                    use_light_decoder=True,
-                    studentPath=str(policy.lightvae_path(self.models_dir)),
-                    pruning_rate=0.75,
-                    use_ema=True,
-                    decoder_only=False,
-                    dtype="bf16",
-                )
-                _init_single_gpu_wvae(vae_dec, device)
-                rf_model = build_vidu_s3_model({
-                    "role": "refiner",
-                    "path": str(rf_path),
-                    "gemm_backend": policy.refiner_gemm_backend(policy.PRECISION_QUANTIZED),
-                    "device": device,
-                    "dtype": "bf16",
-                }, task=policy.TASK_EDITING)
-                decoded = []
-                try:
-                    reference = None
-                    start = 0
-                    total_windows = len(low_res)
-                    for idx, window in enumerate(low_res):
-                        if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total_windows:
-                            self._emit(emit, f"Stage 4/4 · Refining & decoding chunk {idx + 1}/{total_windows}…")
-                        rf_req = ViduS3EditingRefinerRequest(window, reference, start, seed)
-                        refined = rf_model.infer(rf_req).video_latent
-                        frames = vae_dec.streaming_decode_chunk(refined[0])
-                        if idx + 1 < total_windows:
-                            reference = vae_dec.encode_single_image(frames[-1:]).transpose(1, 2)
-                        decoded.append(frames.cpu())
-                        start += window.shape[2]
-                    vae_dec.streaming_decode_finish()
-                finally:
-                    vae_dec.release()
-                    rf_model.release()
-                    del vae_dec, rf_model
-                    _clear_cuda()
+                # Stage 4: Either fast 1x Draft decode (+ save latent bundle) or full 2x Refiner decode
+                saved_latent: str | None = None
+                if draft:
+                    if draft_latent_path is not None:
+                        draft_latent_path.parent.mkdir(parents=True, exist_ok=True)
+                        torch.save(
+                            {
+                                "version": 1,
+                                "task": policy.TASK_EDITING,
+                                "low_res": [t.cpu() for t in low_res],
+                                "expected_frames": expected_frames,
+                                "seed": seed,
+                                "width": width,
+                                "height": height,
+                                "variant": variant,
+                                "resolution": resolution,
+                            },
+                            draft_latent_path,
+                        )
+                        saved_latent = str(draft_latent_path)
+                    all_frames = self._decode_draft_latents(low_res, device, emit)
+                    self._emit(emit, "Encoding fast 1× Draft H.264 MP4…")
+                else:
+                    all_frames = self._refine_editing_latents(low_res, seed, rf_path, device, emit)
+                    self._emit(emit, "Encoding final 2× HD H.264 MP4…")
+                result = _save_editing_output(all_frames, expected_frames, video_path, output_path, keep_audio)
+                result["draft"] = draft
+                if saved_latent:
+                    result["draft_latent"] = saved_latent
+                return result
+        finally:
+            self._active_label = None
+            _clear_cuda()
 
-                all_frames = torch.cat(decoded)
-                self._emit(emit, "Encoding final H.264 MP4…")
-                return _save_editing_output(all_frames, expected_frames, video_path, output_path, keep_audio)
+    def refine_editing(self, request: dict, *, emit=None) -> dict:
+        import torch
+        from engine.apps.checkpoint_manifest import read_export_manifest
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("Vidu S3-Editing Refine requires an available CUDA GPU.")
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+
+        latent_path = Path(str(request["draft_latent_path"]))
+        if not latent_path.is_file():
+            raise FileNotFoundError(f"Saved draft latent was not found: {latent_path}")
+        video_path = Path(str(request["video_path"]))
+        output_path = Path(str(request["output_path"]))
+        keep_audio = bool(request.get("keep_audio", True))
+        audio_start = float(request.get("audio_start") or 0.0)
+
+        rf_path = policy.refiner_dir(self.models_dir, policy.TASK_EDITING)
+        read_export_manifest(rf_path, policy.TASK_EDITING, "refiner")
+
+        self._active_label = "vidu_s3_editing_refiner"
+        try:
+            with torch.inference_mode():
+                self._emit(emit, "Loading cached draft latents (skipping Backbone)…")
+                bundle = torch.load(latent_path, map_location="cpu", weights_only=False)
+                if bundle.get("task") != policy.TASK_EDITING:
+                    raise ValueError("Cached latent bundle is not a Vidu S3-Editing draft.")
+                low_res = bundle["low_res"]
+                expected_frames = int(bundle["expected_frames"])
+                seed = int(request.get("seed") if request.get("seed") is not None else bundle.get("seed", 42))
+                all_frames = self._refine_editing_latents(low_res, seed, rf_path, device, emit, stage_label="Refine 2× HD")
+                self._emit(emit, "Encoding refined 2× HD H.264 MP4…")
+                result = _save_editing_output(
+                    all_frames, expected_frames, video_path, output_path, keep_audio, audio_start=audio_start,
+                )
+                result["draft"] = False
+                result["refined_from"] = str(latent_path)
+                return result
         finally:
             self._active_label = None
             _clear_cuda()
@@ -526,6 +708,9 @@ class Worker:
         mux_audio_raw = request.get("mux_audio_path")
         mux_audio_path = Path(str(mux_audio_raw)) if mux_audio_raw else None
         output_path = Path(str(request["output_path"]))
+        draft = bool(request.get("draft", False))
+        draft_latent_raw = request.get("draft_latent_path")
+        draft_latent_path = Path(str(draft_latent_raw)) if draft_latent_raw else None
 
         timeline = policy.normalize_prompt_timeline(request.get("prompt_timeline") or request.get("prompt") or "", duration)
         ref_timeline = policy.normalize_reference_timeline(request.get("reference_timeline"), duration)
@@ -533,7 +718,8 @@ class Worker:
         bb_path = policy.backbone_dir(self.models_dir, policy.TASK_AVATAR, variant, precision)
         rf_path = policy.refiner_dir(self.models_dir, policy.TASK_AVATAR)
         read_export_manifest(bb_path, policy.TASK_AVATAR, variant)
-        read_export_manifest(rf_path, policy.TASK_AVATAR, "refiner")
+        if not draft:
+            read_export_manifest(rf_path, policy.TASK_AVATAR, "refiner")
 
         self._active_label = f"vidu_s3_avatar_{variant}"
         try:
@@ -654,59 +840,85 @@ class Worker:
                     del bb_model
                     _clear_cuda()
 
-                # Stage 4: Refiner + LightVAE streaming decode
-                self._emit(emit, "Stage 4/4 · Refining Avatar frames to HD and decoding…")
-                vae_dec = WVAEProcessor(
-                    str(policy.video_vae_path(self.models_dir)),
-                    parallel=False,
-                    use_light_decoder=True,
-                    studentPath=str(policy.lightvae_path(self.models_dir)),
-                    pruning_rate=0.75,
-                    use_ema=True,
-                    decoder_only=False,
-                    dtype="bf16",
-                )
-                _init_single_gpu_wvae(vae_dec, device)
-                rf_model = build_vidu_s3_model({
-                    "role": "refiner",
-                    "path": str(rf_path),
-                    "gemm_backend": policy.refiner_gemm_backend(policy.PRECISION_QUANTIZED),
-                    "device": device,
-                    "dtype": "bf16",
-                }, task=policy.TASK_AVATAR)
-                decoded = []
-                try:
-                    windows = [torch.cat(low_res[:2], dim=2), *low_res[2:]]
-                    reference = hr_reference
-                    start = 0
-                    total_windows = len(windows)
-                    for idx, window in enumerate(windows):
-                        if idx == 0 or (idx + 1) % 4 == 0 or idx + 1 == total_windows:
-                            self._emit(emit, f"Stage 4/4 · Refining & decoding chunk {idx + 1}/{total_windows}…")
-                        audio_start = 8 + idx * 25
-                        rf_req = ViduS3AvatarRefinerRequest(
-                            video_latent=window,
-                            audio_ref=audio_ref[..., audio_start:audio_start + 25],
-                            reference_latent=reference,
-                            latent_start=start,
-                            seed=seed,
+                # Stage 4: Fast 1x Draft decode (+ save latent bundle) or full 2x Refiner decode
+                saved_latent: str | None = None
+                if draft:
+                    if draft_latent_path is not None:
+                        draft_latent_path.parent.mkdir(parents=True, exist_ok=True)
+                        torch.save(
+                            {
+                                "version": 1,
+                                "task": policy.TASK_AVATAR,
+                                "low_res": [t.cpu() for t in low_res],
+                                "hr_reference": hr_reference.cpu(),
+                                "audio_ref": audio_ref.cpu(),
+                                "driving_audio": audio.cpu(),
+                                "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
+                                "expected_frames": expected_frames,
+                                "duration": duration,
+                                "seed": seed,
+                                "width": width,
+                                "height": height,
+                                "variant": variant,
+                                "resolution": resolution,
+                            },
+                            draft_latent_path,
                         )
-                        refined = rf_model.infer(rf_req).video_latent
-                        frames = vae_dec.streaming_decode_chunk(refined[0])
-                        if idx + 1 < total_windows:
-                            reference = vae_dec.encode_single_image(frames[-1:]).transpose(1, 2)
-                        decoded.append(frames.cpu())
-                        start += window.shape[2]
-                    vae_dec.streaming_decode_finish()
-                finally:
-                    vae_dec.release()
-                    rf_model.release()
-                    del vae_dec, rf_model
-                    _clear_cuda()
+                        saved_latent = str(draft_latent_path)
+                    windows = [torch.cat(low_res[:2], dim=2), *low_res[2:]]
+                    all_frames = self._decode_draft_latents(windows, device, emit)
+                    self._emit(emit, "Muxing fast 1× Draft Avatar H.264 MP4 + audio…")
+                else:
+                    all_frames = self._refine_avatar_latents(low_res, hr_reference, audio_ref, seed, rf_path, device, emit)
+                    self._emit(emit, "Muxing final 2× HD Avatar H.264 MP4 + audio…")
+                result = _save_avatar_output(all_frames, expected_frames, mux_audio_path, audio, output_path)
+                result["draft"] = draft
+                if saved_latent:
+                    result["draft_latent"] = saved_latent
+                return result
+        finally:
+            self._active_label = None
+            _clear_cuda()
 
-                all_frames = torch.cat(decoded)
-                self._emit(emit, "Muxing final Avatar H.264 MP4 + audio…")
-                return _save_avatar_output(all_frames, expected_frames, mux_audio_path, audio, output_path)
+    def refine_avatar(self, request: dict, *, emit=None) -> dict:
+        import torch
+        from engine.apps.checkpoint_manifest import read_export_manifest
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("Vidu S3-Avatar Refine requires an available CUDA GPU.")
+        device = torch.device("cuda", 0)
+        torch.cuda.set_device(device)
+
+        latent_path = Path(str(request["draft_latent_path"]))
+        if not latent_path.is_file():
+            raise FileNotFoundError(f"Saved Avatar draft latent was not found: {latent_path}")
+        output_path = Path(str(request["output_path"]))
+        rf_path = policy.refiner_dir(self.models_dir, policy.TASK_AVATAR)
+        read_export_manifest(rf_path, policy.TASK_AVATAR, "refiner")
+
+        self._active_label = "vidu_s3_avatar_refiner"
+        try:
+            with torch.inference_mode():
+                self._emit(emit, "Loading cached Avatar draft latents (skipping Backbone)…")
+                bundle = torch.load(latent_path, map_location="cpu", weights_only=False)
+                if bundle.get("task") != policy.TASK_AVATAR:
+                    raise ValueError("Cached latent bundle is not a Vidu S3-Avatar draft.")
+                low_res = bundle["low_res"]
+                hr_reference = bundle["hr_reference"]
+                audio_ref = bundle["audio_ref"]
+                driving_audio = bundle["driving_audio"]
+                mux_raw = request.get("mux_audio_path") or bundle.get("mux_audio_path")
+                mux_audio_path = Path(str(mux_raw)) if mux_raw else None
+                expected_frames = int(bundle["expected_frames"])
+                seed = int(request.get("seed") if request.get("seed") is not None else bundle.get("seed", 42))
+                all_frames = self._refine_avatar_latents(
+                    low_res, hr_reference, audio_ref, seed, rf_path, device, emit, stage_label="Refine 2× HD",
+                )
+                self._emit(emit, "Muxing refined 2× HD Avatar H.264 MP4 + audio…")
+                result = _save_avatar_output(all_frames, expected_frames, mux_audio_path, driving_audio, output_path)
+                result["draft"] = False
+                result["refined_from"] = str(latent_path)
+                return result
         finally:
             self._active_label = None
             _clear_cuda()
@@ -715,8 +927,12 @@ class Worker:
         op = request.get("op")
         if op == "editing":
             return self.run_editing(request, emit=emit)
+        if op == "refine_editing":
+            return self.refine_editing(request, emit=emit)
         if op == "avatar":
             return self.run_avatar(request, emit=emit)
+        if op == "refine_avatar":
+            return self.refine_avatar(request, emit=emit)
         if op == "ping":
             return {"loaded": self.loaded}
         raise ValueError(f"Unknown Vidu S3 worker request: {op!r}")

@@ -206,6 +206,7 @@ def _run_worker_request(
     free_gpu: Callable[[], object],
     hf_token: str | None = None,
     report: Callable[[str], None] | None = None,
+    headroom_mib: float | None = None,
 ) -> dict[str, Any]:
     if is_cpu_only():
         raise H3Error(CPU_ONLY_MESSAGE)
@@ -236,7 +237,7 @@ def _run_worker_request(
                 report=worker_progress,
             )
         # Always reclaim ComfyUI / Drama 3 / Haru VRAM before running a staged Vidu S3 job.
-        headroom = policy.load_headroom_mib(task, variant)
+        headroom = headroom_mib if headroom_mib is not None else policy.load_headroom_mib(task, variant)
         gpu_runtime.make_vram_room(headroom, free_gpu)
         if worker is None:
             assert python is not None
@@ -265,6 +266,8 @@ def run_editing(
     duration: float | None = None,
     seed: int = 42,
     keep_audio: bool = True,
+    draft: bool = False,
+    draft_latent_path: Path | str | None = None,
     runtime,
     free_gpu: Callable[[], object],
     hf_token: str | None = None,
@@ -292,7 +295,10 @@ def run_editing(
         "duration": duration,
         "seed": int(seed),
         "keep_audio": bool(keep_audio),
+        "draft": bool(draft),
     }
+    if draft_latent_path:
+        payload["draft_latent_path"] = str(draft_latent_path)
     if normalized_timeline:
         payload["edit_timeline"] = normalized_timeline
     return _run_worker_request(
@@ -304,6 +310,46 @@ def run_editing(
         free_gpu=free_gpu,
         hf_token=hf_token,
         report=report,
+    )
+
+
+def refine_editing(
+    *,
+    draft_latent_path: Path | str,
+    video_path: Path | str,
+    output_path: Path | str,
+    keep_audio: bool = True,
+    audio_start: float = 0.0,
+    seed: int | None = None,
+    variant: str = policy.DEFAULT_VARIANT,
+    runtime,
+    free_gpu: Callable[[], object],
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run Stage 4 (2× HD Refiner + LightVAE) on a cached Vidu S3-Editing draft latent bundle."""
+    variant = policy.normalize_variant(variant)
+    resolved_precision = policy.normalize_precision("auto", variant=variant)
+    payload: dict[str, Any] = {
+        "op": "refine_editing",
+        "draft_latent_path": str(draft_latent_path),
+        "video_path": str(video_path),
+        "output_path": str(output_path),
+        "keep_audio": bool(keep_audio),
+        "audio_start": float(audio_start or 0.0),
+    }
+    if seed is not None:
+        payload["seed"] = int(seed)
+    return _run_worker_request(
+        payload,
+        task=policy.TASK_EDITING,
+        variant=variant,
+        precision=resolved_precision,
+        runtime=runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+        headroom_mib=policy.refiner_headroom_mib(policy.TASK_EDITING),
     )
 
 
@@ -320,6 +366,8 @@ def run_avatar(
     precision: str | None = None,
     resolution: str = policy.DEFAULT_RESOLUTION,
     seed: int = 42,
+    draft: bool = False,
+    draft_latent_path: Path | str | None = None,
     runtime,
     free_gpu: Callable[[], object],
     hf_token: str | None = None,
@@ -332,21 +380,25 @@ def run_avatar(
     resolved_duration = policy.normalize_avatar_duration(duration)
     normalized_prompts = policy.normalize_prompt_timeline(prompt_timeline, resolved_duration)
     normalized_refs = policy.normalize_reference_timeline(reference_timeline, resolved_duration)
+    payload: dict[str, Any] = {
+        "op": "avatar",
+        "image_path": str(image_path),
+        "audio_path": str(audio_path),
+        "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
+        "output_path": str(output_path),
+        "prompt_timeline": normalized_prompts,
+        "reference_timeline": normalized_refs,
+        "duration": resolved_duration,
+        "variant": variant,
+        "precision": resolved_precision,
+        "resolution": resolution,
+        "seed": int(seed),
+        "draft": bool(draft),
+    }
+    if draft_latent_path:
+        payload["draft_latent_path"] = str(draft_latent_path)
     return _run_worker_request(
-        {
-            "op": "avatar",
-            "image_path": str(image_path),
-            "audio_path": str(audio_path),
-            "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
-            "output_path": str(output_path),
-            "prompt_timeline": normalized_prompts,
-            "reference_timeline": normalized_refs,
-            "duration": resolved_duration,
-            "variant": variant,
-            "precision": resolved_precision,
-            "resolution": resolution,
-            "seed": int(seed),
-        },
+        payload,
         task=policy.TASK_AVATAR,
         variant=variant,
         precision=resolved_precision,
@@ -354,6 +406,42 @@ def run_avatar(
         free_gpu=free_gpu,
         hf_token=hf_token,
         report=report,
+    )
+
+
+def refine_avatar(
+    *,
+    draft_latent_path: Path | str,
+    output_path: Path | str,
+    mux_audio_path: Path | str | None = None,
+    seed: int | None = None,
+    variant: str = policy.DEFAULT_VARIANT,
+    runtime,
+    free_gpu: Callable[[], object],
+    hf_token: str | None = None,
+    report: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Run Stage 4 (2× HD Refiner + LightVAE) on a cached Vidu S3-Avatar draft latent bundle."""
+    variant = policy.normalize_variant(variant)
+    resolved_precision = policy.normalize_precision("auto", variant=variant)
+    payload: dict[str, Any] = {
+        "op": "refine_avatar",
+        "draft_latent_path": str(draft_latent_path),
+        "output_path": str(output_path),
+        "mux_audio_path": str(mux_audio_path) if mux_audio_path else None,
+    }
+    if seed is not None:
+        payload["seed"] = int(seed)
+    return _run_worker_request(
+        payload,
+        task=policy.TASK_AVATAR,
+        variant=variant,
+        precision=resolved_precision,
+        runtime=runtime,
+        free_gpu=free_gpu,
+        hf_token=hf_token,
+        report=report,
+        headroom_mib=policy.refiner_headroom_mib(policy.TASK_AVATAR),
     )
 
 
@@ -368,6 +456,8 @@ __all__ = [
     "log_dir",
     "models_dir",
     "prepare",
+    "refine_avatar",
+    "refine_editing",
     "release_for_job",
     "run_avatar",
     "run_editing",

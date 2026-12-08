@@ -182,10 +182,13 @@ def record_take(
     seed: int,
     width: int,
     height: int,
+    draft: bool = False,
+    draft_latent: str | None = None,
+    refined_from: str | None = None,
 ) -> dict[str, Any]:
     data = load_project(workspace_root, owner, project_id)
     take_id = f"take-{uuid.uuid4().hex[:8]}"
-    entry = {
+    entry: dict[str, Any] = {
         "id": take_id,
         "video": str(video_path),
         "created_at": time.time(),
@@ -195,7 +198,12 @@ def record_take(
         "seed": seed,
         "width": width,
         "height": height,
+        "draft": bool(draft),
     }
+    if draft_latent:
+        entry["draft_latent"] = str(draft_latent)
+    if refined_from:
+        entry["refined_from"] = str(refined_from)
     takes = list(data.get("takes") or [])
     takes.insert(0, entry)
     data["takes"] = takes

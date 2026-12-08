@@ -45,10 +45,12 @@ from h3_app.vidu_s3 import (
     MAX_EDITING_REFERENCES as VIDU_S3_MAX_REFERENCES,
     RESOLUTION_PRESETS as VIDU_S3_RESOLUTION_PRESETS,
     TASK_EDITING as VIDU_S3_TASK_EDITING,
+    drafts_dir as vidu_s3_drafts_dir,
     missing_editing_sections as missing_vidu_s3_editing_sections,
     normalize_editing_timeline as normalize_vidu_s3_editing_timeline,
     normalize_resolution as normalize_vidu_s3_resolution,
     normalize_variant as normalize_vidu_s3_variant,
+    refine_editing as refine_vidu_s3_editing_worker,
     run_editing as run_vidu_s3_editing,
     vram_guidance as vidu_s3_vram_guidance,
 )
@@ -328,7 +330,7 @@ def readiness_message(video, start, end, prompt, pin_frames, originals, pictures
 def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short_edge, picture_count, pin_frames,
                      max_window: int = 345, keep_rest: bool = False, *, vidu_variant: str = VIDU_S3_DEFAULT_VARIANT,
                      vidu_resolution: str = VIDU_S3_DEFAULT_RESOLUTION, vidu_seed: int = 42,
-                     vidu_segments=None) -> dict[str, Any]:
+                     vidu_segments=None, vidu_draft: bool = False) -> dict[str, Any]:
     """What the page's Next run line shows."""
     if mode == VIDU_S3:
         variant = normalize_vidu_s3_variant(vidu_variant)
@@ -364,16 +366,20 @@ def next_run_details(captured: Mapping[str, Any], mode, video, start, end, short
         context = [
             VIDU_S3_ATTRIBUTION,
             ref_summary,
-            "continuous single-pass edit (re-prefills on segment cues)" if len(seg_list) > 1 else "continuous single-pass edit (no window cuts)",
+            "fast 1× draft (saves latent for 2× HD refine)" if vidu_draft else (
+                "continuous single-pass edit (re-prefills on segment cues)" if len(seg_list) > 1
+                else "continuous single-pass edit (no window cuts)"
+            ),
             "source audio kept",
             f"seed {int(vidu_seed)}",
         ]
         if reused:
             context.append("rest of source reused")
+        out_label = f"{resolution} 1× draft · {duration}" if vidu_draft else f"{resolution} backbone → 2× HD · {duration}"
         return {
             "profile": f"Vidu S3-Editing {guidance.label}",
-            "output": f"{resolution} backbone → 2× HD · {duration}",
-            "sampling": f"Single-GPU staged · {guidance.gemm_backend.upper()}",
+            "output": out_label,
+            "sampling": f"Single-GPU staged · {guidance.gemm_backend.upper()}" + (" · Draft" if vidu_draft else ""),
             "context": context,
             "notes": [guidance.note, VIDU_S3_LICENSE_SUMMARY],
         }
@@ -524,6 +530,17 @@ class RemakeHandlers:
     def is_spliced_output(output: str | Path | None) -> bool:
         snap = read_snapshot(output)
         return bool(isinstance(snap, dict) and isinstance(snap.get("remake"), dict) and snap["remake"].get("reused_rest"))
+
+    @staticmethod
+    def vidu_draft_info(output: str | Path | None) -> dict[str, Any] | None:
+        snap = read_snapshot(output)
+        remake = snap.get("remake") if isinstance(snap, dict) else None
+        if not isinstance(remake, dict) or not remake.get("draft"):
+            return None
+        latent = remake.get("draft_latent")
+        if not latent or not Path(str(latent)).is_file():
+            return None
+        return {"video": str(output), "draft_latent": str(latent), "resolution": remake.get("resolution"), "variant": remake.get("variant")}
 
     def grant(self, owner, path) -> str:
         self.granted.setdefault(owner, set()).add(str(path))
@@ -1170,6 +1187,7 @@ class RemakeHandlers:
         seed=42,
         keep_rest=False,
         edit_timeline=None,
+        draft=False,
         progress=gr.Progress(track_tqdm=False),
     ):
         """Run local single-GPU Vidu S3-Editing on the selected range with single or timed segments (0–2 refs each)."""
@@ -1178,6 +1196,7 @@ class RemakeHandlers:
         resolved_variant = normalize_vidu_s3_variant(variant)
         resolved_resolution = normalize_vidu_s3_resolution(resolution)
         resolved_seed = int(seed if seed is not None else 42)
+        is_draft = bool(draft)
         refs = [str(p) for p in (reference_1, reference_2) if p][:VIDU_S3_MAX_REFERENCES]
 
         metadata = _source_metadata(Path(source_video))
@@ -1206,8 +1225,14 @@ class RemakeHandlers:
         runtime = self.deps.runtime_config()
         out_dir = Path(runtime.output_dir) / "h3"
         out_dir.mkdir(parents=True, exist_ok=True)
-        final_output = out_dir / f"vidu_s3_edit_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+        suffix_tag = "_draft" if is_draft else ""
+        final_output = out_dir / f"vidu_s3_edit{suffix_tag}_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
         raw_output = _scratch_path(".mp4") if splice_needed else final_output
+        draft_latent_file = (
+            vidu_s3_drafts_dir(runtime.output_dir) / f"{final_output.stem}.pt"
+            if is_draft
+            else None
+        )
 
         clip = _scratch_path(".mp4")
         yield None, "Preparing source clip for Vidu S3-Editing…"
@@ -1236,7 +1261,8 @@ class RemakeHandlers:
 
             seg_count = len(parsed_timeline) if parsed_timeline else 1
             seg_label = f" · {seg_count} segments" if seg_count > 1 else ""
-            yield None, f"Running Vidu S3-Editing ({resolved_variant.title()} · {resolved_resolution}{seg_label})…"
+            draft_tag = " · Draft 1×" if is_draft else ""
+            yield None, f"Running Vidu S3-Editing ({resolved_variant.title()} · {resolved_resolution}{seg_label}{draft_tag})…"
             reply = run_vidu_s3_editing(
                 video_path=source_for_vidu,
                 output_path=raw_output,
@@ -1247,6 +1273,8 @@ class RemakeHandlers:
                 resolution=resolved_resolution,
                 seed=resolved_seed,
                 keep_audio=bool(metadata.has_audio),
+                draft=is_draft,
+                draft_latent_path=draft_latent_file,
                 runtime=runtime,
                 free_gpu=free_gpu,
                 hf_token=str(hf_token) if hf_token else None,
@@ -1277,6 +1305,10 @@ class RemakeHandlers:
                 "variant": resolved_variant,
                 "resolution": resolved_resolution,
                 "seed": resolved_seed,
+                "draft": is_draft,
+                "draft_latent": str(reply.get("draft_latent") or draft_latent_file) if is_draft else None,
+                "source_video": str(source_video),
+                "keep_audio": bool(metadata.has_audio),
                 "segment_count": seg_count,
                 "reference_count": len(unique_refs),
                 "reused_rest": splice_needed,
@@ -1287,7 +1319,88 @@ class RemakeHandlers:
                 "fps": reply.get("fps", FPS),
             },
         })
-        label = f"Vidu S3-Editing ({resolved_variant.title()}{seg_label}) finished · {VIDU_S3_ATTRIBUTION}"
+        label = f"Vidu S3-Editing ({resolved_variant.title()}{seg_label}{draft_tag}) finished · {VIDU_S3_ATTRIBUTION}"
+        if is_draft:
+            label += " · latent cached (click Refine to 2× HD)"
+        elif splice_needed:
+            label += " · reused untouched source"
+        yield str(final_output), label
+
+    def refine_vidu_s3_editing(self, draft_video_path, progress=gr.Progress(track_tqdm=False)):
+        """Run Stage 4 (2× HD Refiner) on a previously cached Vidu S3-Editing draft latent bundle."""
+        if not draft_video_path:
+            raise H3Error("Generate a Vidu S3 draft first before refining.")
+        snap = read_snapshot(draft_video_path)
+        remake_meta = snap.get("remake") if isinstance(snap, dict) else None
+        if not isinstance(remake_meta, dict) or not remake_meta.get("draft_latent"):
+            raise H3Error("This result has no cached draft latent to refine.")
+        latent_path = Path(str(remake_meta["draft_latent"]))
+        if not latent_path.is_file():
+            raise H3Error("The cached draft latent file was removed. Re-run Draft to regenerate it.")
+        source_video = str(remake_meta.get("source_video") or "")
+        keep_audio = bool(remake_meta.get("keep_audio", True))
+        splice_needed = bool(remake_meta.get("reused_rest", False)) and bool(source_video and Path(source_video).is_file())
+        trim_start = float(remake_meta.get("window_start") or 0.0)
+        frames = int(remake_meta.get("window_frames") or 0)
+        variant = normalize_vidu_s3_variant(remake_meta.get("variant"))
+        resolution = normalize_vidu_s3_resolution(remake_meta.get("resolution"))
+        seed = int(remake_meta.get("seed") if remake_meta.get("seed") is not None else 42)
+
+        runtime = self.deps.runtime_config()
+        out_dir = Path(runtime.output_dir) / "h3"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        final_output = out_dir / f"vidu_s3_edit_refined_{int(time.time())}_{uuid.uuid4().hex[:8]}.mp4"
+        raw_output = _scratch_path(".mp4") if splice_needed else final_output
+
+        gen = self.deps.generation_services() if callable(getattr(self.deps, "generation_services", None)) else None
+        hf_tok_attr = getattr(gen, "hf_token", None)
+        hf_token = hf_tok_attr() if callable(hf_tok_attr) else hf_tok_attr
+        free_gpu = getattr(gen, "free_gpu", None) or (lambda: None)
+
+        def report_progress(msg: str) -> None:
+            if callable(progress):
+                try:
+                    progress(0.5, desc=msg)
+                except Exception:
+                    pass
+
+        yield None, "Refining cached Vidu S3-Editing draft to 2× HD (skipping Backbone)…"
+        reply = refine_vidu_s3_editing_worker(
+            draft_latent_path=latent_path,
+            video_path=source_video or draft_video_path,
+            output_path=raw_output,
+            keep_audio=keep_audio,
+            audio_start=trim_start,
+            seed=seed,
+            variant=variant,
+            runtime=runtime,
+            free_gpu=free_gpu,
+            hf_token=str(hf_token) if hf_token else None,
+            report=report_progress,
+        )
+        if splice_needed and frames > 0:
+            yield None, "Splicing refined 2× HD edit into untouched source video…"
+            splice_into_source(
+                source_video, raw_output, start=trim_start, frames=frames,
+                output=final_output, has_audio=keep_audio,
+            )
+            raw_output.unlink(missing_ok=True)
+
+        write_snapshot(final_output, {
+            "family": "Remake",
+            "engine": "Vidu S3-Editing",
+            "attribution": VIDU_S3_ATTRIBUTION,
+            "remake": {
+                **remake_meta,
+                "draft": False,
+                "draft_latent": None,
+                "refined_from": str(latent_path),
+                "width": reply.get("width"),
+                "height": reply.get("height"),
+                "fps": reply.get("fps", FPS),
+            },
+        })
+        label = f"Vidu S3-Editing refined to 2× HD ({resolution}) · {VIDU_S3_ATTRIBUTION}"
         if splice_needed:
             label += " · reused untouched source"
         yield str(final_output), label

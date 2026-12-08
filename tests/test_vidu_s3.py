@@ -234,6 +234,13 @@ class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
         self.assertIn("2 timed segments", " ".join(details_timed["context"]))
         self.assertIn("3 unique refs", " ".join(details_timed["context"]))
 
+        # Draft mode details and headroom helpers
+        details_draft = next_run_details({}, VIDU_S3, None, 0.0, 8.0, 480, 0, False, vidu_draft=True)
+        self.assertIn("1× draft", details_draft["output"])
+        self.assertIn("Draft", details_draft["sampling"])
+        self.assertLess(vidu_s3.refiner_headroom_mib("editing"), vidu_s3.load_headroom_mib("editing", "mini"))
+        self.assertLess(vidu_s3.refiner_headroom_mib("avatar"), vidu_s3.load_headroom_mib("avatar", "mini"))
+
         # Empty prompt in segment 2 blocks readiness with a clear segment error
         bad_timed = [
             {"time_range": [0.0, 4.0], "prompt": full_edit, "references": ["a.png"]},
@@ -386,6 +393,23 @@ class AvatarPageApiTests(unittest.TestCase):
             r_remake = client.post(f"/avatar/api/projects/{proj['id']}/send-to-remake", json={"mode": "Vidu S3"})
             self.assertEqual(r_remake.status_code, 200)
             self.assertEqual(len(remake_calls), 1)
+
+            # Non-draft take cannot be refined (no cached draft_latent)
+            r_no_refine = client.post(f"/avatar/api/projects/{proj['id']}/refine", json={})
+            self.assertEqual(r_no_refine.status_code, 400)
+
+            # Record a draft take with cached latent and verify take metadata + refine endpoint validation
+            latent_file = vidu_s3.drafts_dir(runtime.output_dir) / "demo_draft.pt"
+            latent_file.write_bytes(b"latent")
+            draft_video = runtime.output_dir / "h3" / "demo_avatar_draft.mp4"
+            draft_video.write_bytes(b"draftmp4")
+            updated = vidu_s3.record_take(
+                ws_root, owner_id, proj["id"],
+                video_path=draft_video, variant="mini", resolution="384", duration=10.0, seed=42, width=512, height=288,
+                draft=True, draft_latent=str(latent_file),
+            )
+            self.assertTrue(updated["takes"][0]["draft"])
+            self.assertEqual(updated["takes"][0]["draft_latent"], str(latent_file))
             self.assertEqual(remake_calls[0][3], "Vidu S3")
 
             r_sb = client.post(

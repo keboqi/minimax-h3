@@ -245,6 +245,19 @@ def load_headroom_mib(task: str, variant: str) -> float:
     return (30 if task == TASK_AVATAR else 24) * 1024
 
 
+def refiner_headroom_mib(task: str) -> float:
+    """Minimum free VRAM (MiB) requested before running Stage 4 Refiner-only on cached draft latents."""
+    task = normalize_task(task)
+    return (18 if task == TASK_AVATAR else 12) * 1024
+
+
+def drafts_dir(output_dir: Path | str) -> Path:
+    """Directory storing reusable Vidu S3 draft latent bundles (.pt) outside the Media Library."""
+    path = Path(output_dir) / "vidu_s3" / "drafts"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Checkpoint directory layout under ComfyUI/models/vidu_s3/
 # ---------------------------------------------------------------------------
