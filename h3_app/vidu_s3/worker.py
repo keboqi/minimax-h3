@@ -15,6 +15,7 @@ imports strictly inside functions here.
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -22,7 +23,28 @@ import sys
 import tempfile
 from typing import Any
 
-from h3_app.vidu_s3 import policy
+# The isolated Python 3.14 interpreter launches this file directly by path with
+# PYTHONPATH scrubbed, so add the repository root before any repo imports and
+# load sibling policy.py directly without executing h3_app/vidu_s3/__init__.py.
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+
+def _load_policy():
+    existing = sys.modules.get("h3_app.vidu_s3.policy") or sys.modules.get("vidu_s3_policy")
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location("vidu_s3_policy", Path(__file__).with_name("policy.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not locate sibling policy.py for Vidu S3 worker.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["vidu_s3_policy"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+policy = _load_policy()
 from h3_requirements import (
     VIDU_S3_HF_REPO,
     VIDU_S3_TEXT_ENCODER_REPO,
@@ -664,7 +686,6 @@ def serve(models_dir: str, requests=None, replies=None) -> None:
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "download":
         if len(sys.argv) < 4:

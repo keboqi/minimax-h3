@@ -43,6 +43,30 @@ class ViduS3PolicyAndProvisioningTests(unittest.TestCase):
         self.assertIn("sageattention", joined)
         self.assertIn("flash_attn", joined)
 
+    def test_worker_script_launches_standalone_by_path_without_pythonpath(self):
+        import os
+        import subprocess
+        import sys
+
+        worker_path = Path(__file__).resolve().parents[1] / "h3_app" / "vidu_s3" / "worker.py"
+        env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+        with TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, str(worker_path), "serve", tmp],
+                input=json.dumps({"id": 1, "op": "ping"}) + "\n",
+                capture_output=True,
+                text=True,
+                cwd=tmp,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        reply = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertTrue(reply["ok"])
+        self.assertEqual(reply["id"], 1)
+        self.assertEqual(reply["loaded"], [])
+
     def test_gpu_profile_guidance_defaults_mini_and_recommends_pro_on_large_vram(self):
         mini_rtx, pro_rtx = vidu_s3.vram_guidance("editing", env={"H3_GPU_PROFILE": "default"})
         self.assertEqual(mini_rtx.variant, "mini")
