@@ -483,6 +483,11 @@ def project_payload(project: Mapping[str, Any]) -> dict[str, Any]:
         "mode": project.get("mode") or SWAP, "request": project.get("request") or "",
         "smart": project.get("smart", True), "pinned": project.get("pinned", True),
         "auto_prompts": project.get("auto_prompts", True), "keep_rest": keep_rest,
+        "vidu_segments": project.get("vidu_segments") or [],
+        "vidu_variant": project.get("vidu_variant") or VIDU_S3_DEFAULT_VARIANT,
+        "vidu_resolution": project.get("vidu_resolution") or VIDU_S3_DEFAULT_RESOLUTION,
+        "vidu_seed": int(project.get("vidu_seed") if project.get("vidu_seed") is not None else 42),
+        "vidu_draft": bool(project.get("vidu_draft", False)),
     }
 
 
@@ -801,15 +806,29 @@ class RemakeHandlers:
         if not 0 <= index < len(project["windows"]):
             raise H3Error("That window is no longer part of this project.")
         before_map = options.get("before")
+        save_opts: dict[str, Any] = {
+            "mode": options.get("mode", SWAP),
+            "request": str(options.get("request") or ""),
+            "smart": bool(options.get("smart", True)),
+            "pinned": bool(options.get("pinned", True)),
+            "auto_prompts": bool(options.get("auto_prompts", True)),
+            "keep_rest": bool(options.get("keep_rest", False)),
+        }
+        if options.get("vidu_variant"):
+            save_opts["vidu_variant"] = str(options["vidu_variant"])
+        if options.get("vidu_resolution"):
+            save_opts["vidu_resolution"] = str(options["vidu_resolution"])
+        if options.get("vidu_seed") is not None:
+            save_opts["vidu_seed"] = int(options["vidu_seed"])
+        if "vidu_draft" in options:
+            save_opts["vidu_draft"] = bool(options.get("vidu_draft", False))
         project = runner.store_editor(
             project, index, prompt, use_carried, pictures, pins,
-            options={"mode": options.get("mode", SWAP), "request": str(options.get("request") or ""),
-                     "smart": bool(options.get("smart", True)), "pinned": bool(options.get("pinned", True)),
-                     "auto_prompts": bool(options.get("auto_prompts", True)),
-                     "keep_rest": bool(options.get("keep_rest", False))},
+            options=save_opts,
             originals=options.get("originals") or {},
             before=before_map if isinstance(before_map, Mapping) else None,
             save_order=save_order,
+            vidu_segments=options.get("vidu_segments") if isinstance(options.get("vidu_segments"), list) else None,
         )
         return project_payload(project)
 
@@ -901,8 +920,9 @@ class RemakeHandlers:
 
     # Prompt ----------------------------------------------------------------
     def rewrite_prompt(self, owner, selection, index, request, mode, video, pin_frames, pictures, pins, writer, *,
-                       smart=False, use_carried=True, vidu_segments=None, vidu_segment_index=None):
-        """The writer's suggestion for the open window; the current prompt stays until it's accepted.
+                       smart=False, use_carried=True, vidu_segments=None, vidu_segment_index=None,
+                       prompt_mode: str = "auto", feedback: str = "", partial_regen: bool = False):
+        """The writer's suggestion for the open window or active Vidu S3 segment.
 
         A later window is written as a run writes it: with the pictures it renders with and the prompt before it.
         """
@@ -914,17 +934,30 @@ class RemakeHandlers:
             metadata = _source_metadata(Path(video))
             end = float(selection.end or metadata.duration)
             span = max(0.5, min(metadata.duration, end) - start)
-            frames = max(1, round(span * FPS))
+            clip_start = start
+            clip_span = span
+            if vidu_segments and vidu_segment_index is not None:
+                seg_idx = int(vidu_segment_index)
+                if not 0 <= seg_idx < len(vidu_segments):
+                    return "", "Selected edit segment does not exist."
+                seg = vidu_segments[seg_idx]
+                seg_range = seg.get("time_range") or [seg.get("start", 0.0), seg.get("end", span)]
+                seg_s = max(0.0, float(seg_range[0]))
+                seg_e = max(seg_s + 0.5, min(span, float(seg_range[1])))
+                # Focus the VLM video preview on the active segment window (+0.5 s padding) so it sees exact frames.
+                pad_s = max(0.0, seg_s - 0.5)
+                pad_e = min(span, seg_e + 0.5)
+                clip_start = start + pad_s
+                clip_span = max(0.5, pad_e - pad_s)
+            frames = max(1, round(clip_span * FPS))
             clip = _scratch_path(".mp4")
             try:
-                trim_source(video, clip, start=start, frames=frames, width=metadata.width, height=metadata.height)
+                trim_source(video, clip, start=clip_start, frames=frames, width=metadata.width, height=metadata.height)
             except H3Error as exc:
                 return "", f"Prompt enhancement failed: {exc}"
             try:
                 if vidu_segments and vidu_segment_index is not None:
                     seg_idx = int(vidu_segment_index)
-                    if not 0 <= seg_idx < len(vidu_segments):
-                        return "", "Selected edit segment does not exist."
                     seg = vidu_segments[seg_idx]
                     seg_refs = [p for p in (seg.get("references") or ()) if p][:VIDU_S3_MAX_REFERENCES]
                     seg_req = str(seg.get("request") or request or "").strip() or (
@@ -934,6 +967,10 @@ class RemakeHandlers:
                     )
                     seg_range = seg.get("time_range") or [seg.get("start", 0.0), seg.get("end", span)]
                     prev_prompt = str(vidu_segments[seg_idx - 1].get("prompt") or "") if seg_idx > 0 else ""
+                    prev_refs = [p for p in (vidu_segments[seg_idx - 1].get("references") or ()) if p] if seg_idx > 0 else []
+                    next_prompt = str(vidu_segments[seg_idx + 1].get("prompt") or "") if seg_idx + 1 < len(vidu_segments) else ""
+                    cur_prompt = str(seg.get("prompt") or "").strip()
+                    seg_fb = str(feedback or seg.get("feedback") or "").strip()
                     suggestion, status = enhance_vidu_s3_editing_prompt(
                         seg_req,
                         str(clip),
@@ -945,6 +982,12 @@ class RemakeHandlers:
                         segment_index=seg_idx + 1,
                         segment_total=len(vidu_segments),
                         previous_prompt=prev_prompt,
+                        current_prompt=cur_prompt,
+                        next_prompt=next_prompt,
+                        previous_references=prev_refs,
+                        mode=prompt_mode,
+                        feedback=seg_fb,
+                        partial_regen=partial_regen or (len(vidu_segments) > 1),
                         model=writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL,
                         temporary_api_key=writer.get("gemini_key") or "",
                         backend=writer.get("backend") or "global",
@@ -961,6 +1004,9 @@ class RemakeHandlers:
                         duration=span,
                         width=metadata.width,
                         height=metadata.height,
+                        mode=prompt_mode,
+                        feedback=str(feedback or "").strip(),
+                        partial_regen=partial_regen,
                         model=writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL,
                         temporary_api_key=writer.get("gemini_key") or "",
                         backend=writer.get("backend") or "global",
@@ -973,39 +1019,6 @@ class RemakeHandlers:
                 clip.unlink(missing_ok=True)
             return ("" if "failed" in status.lower() else suggestion), status
 
-    def rewrite_vidu_s3_timeline(self, owner, selection, video, vidu_segments, writer):
-        """Write 6-section Vidu S3-Editing prompts for every timed segment using each segment's 0–2 refs."""
-        if not video:
-            return [], "Add a source video first."
-        if not vidu_segments:
-            return [], "Add at least one edit segment first."
-        start = max(0.0, float(selection.start or 0.0))
-        metadata = _source_metadata(Path(video))
-        end = float(selection.end or metadata.duration)
-        span = max(0.5, min(metadata.duration, end) - start)
-        frames = max(1, round(span * FPS))
-        clip = _scratch_path(".mp4")
-        try:
-            trim_source(video, clip, start=start, frames=frames, width=metadata.width, height=metadata.height)
-        except H3Error as exc:
-            return [], f"Prompt enhancement failed: {exc}"
-        try:
-            return enhance_vidu_s3_editing_timeline(
-                vidu_segments,
-                str(clip),
-                duration=span,
-                width=metadata.width,
-                height=metadata.height,
-                model=writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL,
-                temporary_api_key=writer.get("gemini_key") or "",
-                backend=writer.get("backend") or "global",
-                openai_api_key=writer.get("openai_key") or "",
-                openai_model=writer.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL,
-                openai_base_url=writer.get("openai_url"),
-                runtime=self.deps.runtime_config(),
-            )
-        finally:
-            clip.unlink(missing_ok=True)
         project = self.runner.saved(owner, selection)
         index = int(index or 0)
         previous, carried = "", None
@@ -1046,6 +1059,56 @@ class RemakeHandlers:
             clip.unlink(missing_ok=True)
         # A failed writer hands the request back; it isn't a prompt to accept.
         return ("" if "failed" in status else suggestion), status
+
+    def rewrite_vidu_s3_timeline(
+        self,
+        owner,
+        selection,
+        video,
+        vidu_segments,
+        writer,
+        *,
+        target_indices=None,
+        prompt_mode: str = "auto",
+        feedback: str = "",
+        partial_regen: bool = False,
+    ):
+        """Generate, rewrite, or refine 6-section Vidu S3-Editing prompts for all or selected timed segments."""
+        if not video:
+            return [], "Add a source video first."
+        if not vidu_segments:
+            return [], "Add at least one edit segment first."
+        start = max(0.0, float(selection.start or 0.0))
+        metadata = _source_metadata(Path(video))
+        end = float(selection.end or metadata.duration)
+        span = max(0.5, min(metadata.duration, end) - start)
+        frames = max(1, round(span * FPS))
+        clip = _scratch_path(".mp4")
+        try:
+            trim_source(video, clip, start=start, frames=frames, width=metadata.width, height=metadata.height)
+        except H3Error as exc:
+            return [], f"Prompt enhancement failed: {exc}"
+        try:
+            return enhance_vidu_s3_editing_timeline(
+                vidu_segments,
+                str(clip),
+                duration=span,
+                width=metadata.width,
+                height=metadata.height,
+                target_indices=target_indices,
+                mode=prompt_mode,
+                feedback=feedback,
+                partial_regen=partial_regen,
+                model=writer.get("model") or DEFAULT_GEMINI_PROMPT_MODEL,
+                temporary_api_key=writer.get("gemini_key") or "",
+                backend=writer.get("backend") or "global",
+                openai_api_key=writer.get("openai_key") or "",
+                openai_model=writer.get("openai_model") or DEFAULT_OPENAI_PROMPT_MODEL,
+                openai_base_url=writer.get("openai_url"),
+                runtime=self.deps.runtime_config(),
+            )
+        finally:
+            clip.unlink(missing_ok=True)
 
     # Quick edit ------------------------------------------------------------
     def quick_edit(self, picture, prompt, engine="qwen", progress=no_progress):

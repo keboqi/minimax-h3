@@ -76,6 +76,9 @@ from ..job_bindings import owned_generation
 from ..page_fields import global_llm_summary, library_items, library_source, spool_upload
 from ..page_routes import (
     PageRun,
+    commit_shared_volume,
+    decode_inline_upload,
+    install_agent_capabilities,
     install_static_page,
     interrupt_active_run,
     owner_of,
@@ -543,6 +546,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         JOBS.register_callback("vidu_s3_avatar_refine", avatar_refine_callback)
 
     install_static_page(app, ROUTE, STATIC, STATIC_TYPES)
+    install_agent_capabilities(app, gpu=bool(services.gpu and not is_cpu_only()))
 
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
@@ -612,6 +616,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             saved = save_project(ws, owner, merged)
         else:
             saved = save_project(ws, owner, body)
+        commit_shared_volume(app)
         return {"project": saved, "projects": list_projects(ws, owner)}
 
     @app.get(f"{API}/projects/{{project_id}}", include_in_schema=False)
@@ -679,6 +684,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 proj["audio_duration"] = round(dur, 2)
                 proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
             proj = save_project(ws, owner, proj)
+        commit_shared_volume(app)
         return {"path": path_str, "project": proj}
 
     @app.get(f"{API}/library", include_in_schema=False)
@@ -714,6 +720,7 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
                 proj["audio_duration"] = round(dur, 2)
                 proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
             proj = save_project(ws, owner, proj)
+        commit_shared_volume(app)
         return {"path": path_str, "project": proj}
 
     @app.post(f"{API}/projects/{{project_id}}/plan-segments", include_in_schema=False)
@@ -739,15 +746,26 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         proj = save_project(ws, owner, proj)
         return {"project": proj, "segments": segments}
 
-    @app.post(f"{API}/projects/{{project_id}}/rewrite", include_in_schema=False)
+    @app.post(f"{API}/projects/{{project_id}}/rewrite", include_in_schema=True, tags=["Workshop Agent API"])
     @guarded
     def rewrite_timeline(project_id: str, request: Request, body: dict = Body(...)):
+        """Generate, rewrite, or refine the full Avatar prompt timeline or selected beat indices."""
         owner = owner_of(request)
         ws = _workspace_root(services.runtime())
         proj = load_project(ws, owner, project_id)
         duration = normalize_avatar_duration(body.get("duration") or proj.get("duration"))
         brief = str(body.get("direction_brief") if body.get("direction_brief") is not None else proj.get("direction_brief") or "").strip()
         ref_timeline = body.get("reference_timeline") if body.get("reference_timeline") is not None else proj.get("reference_timeline") or []
+        existing_timeline = body.get("prompt_timeline") if body.get("prompt_timeline") is not None else proj.get("prompt_timeline") or []
+        raw_targets = body.get("target_indices")
+        target_indices: list[int] | None = None
+        if isinstance(raw_targets, (list, tuple)) and len(raw_targets) > 0:
+            target_indices = [int(i) for i in raw_targets]
+        elif body.get("segment_index") is not None:
+            target_indices = [int(body["segment_index"])]
+        prompt_mode = str(body.get("mode") or "auto").strip().lower()
+        feedback = str(body.get("feedback") or "").strip()
+        partial_regen = bool(body.get("partial_regen", False))
         w = _writer_settings(body)
         segments, status = enhance_vidu_s3_avatar_prompt(
             brief,
@@ -755,6 +773,11 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
             duration=duration,
             reference_timeline=ref_timeline,
             source_kind=str(proj.get("source_kind") or "upload"),
+            mode=prompt_mode,
+            existing_timeline=existing_timeline,
+            target_indices=target_indices,
+            feedback=feedback,
+            partial_regen=partial_regen,
             model=w["model"],
             temporary_api_key=w["gemini_key"],
             backend=w["backend"],
@@ -766,9 +789,138 @@ def install_avatar_page(app: FastAPI, *, services: AvatarPageServices) -> None:
         if segments:
             proj["direction_brief"] = brief
             proj["duration"] = duration
+            proj["reference_timeline"] = ref_timeline
             proj["prompt_timeline"] = segments
             proj = save_project(ws, owner, proj)
-        return {"segments": segments, "status": status, "project": proj}
+            commit_shared_volume(app)
+        return {"segments": segments, "status": status, "project": proj, "target_indices": target_indices}
+
+    @app.post(f"{API}/projects/{{project_id}}/prepare", include_in_schema=True, tags=["Workshop Agent API"])
+    @guarded
+    def prepare_project_agent(project_id: str, request: Request, body: dict = Body(...)):
+        """Single-call agent endpoint to create/update an Avatar project, attach inline/path assets, and optionally refine prompts."""
+        owner = owner_of(request)
+        ws = _workspace_root(services.runtime())
+        create_new = str(project_id or "").strip().lower() in {"", "new"}
+        if create_new:
+            proj = save_project(ws, owner, default_project(str(body.get("name") or "Agent Avatar")))
+        else:
+            try:
+                proj = load_project(ws, owner, project_id)
+            except H3Error:
+                proj = save_project(ws, owner, default_project(str(body.get("name") or project_id), project_id=project_id))
+        pid = proj["id"]
+
+        for field in (
+            "name", "direction_brief", "variant", "precision", "resolution", "seed",
+            "isolate_vocals", "source_kind", "source_label", "draft", "save_checkpoints",
+        ):
+            if field in body and body[field] is not None:
+                proj[field] = body[field]
+        if body.get("duration") is not None:
+            proj["duration"] = normalize_avatar_duration(body["duration"])
+
+        # Accept already-uploaded/readable server paths.
+        if body.get("portrait") and may_read(owner, str(body["portrait"])):
+            proj["portrait"] = grant(owner, str(body["portrait"]))
+        if body.get("audio") and may_read(owner, str(body["audio"])):
+            proj["audio"] = grant(owner, str(body["audio"]))
+            dur = _probe_duration(Path(proj["audio"]))
+            if dur:
+                proj["audio_duration"] = round(dur, 2)
+                if body.get("duration") is None:
+                    proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
+
+        ref_timeline = (
+            list(body["reference_timeline"])
+            if isinstance(body.get("reference_timeline"), list)
+            else list(proj.get("reference_timeline") or [])
+        )
+
+        # Decode optional inline base64 assets (for pure-JSON local/online agents).
+        inline = body.get("inline_assets")
+        if isinstance(inline, dict):
+            with TemporaryDirectory(prefix="h3-avatar-agent-") as tmp:
+                if isinstance(inline.get("portrait"), dict):
+                    src = decode_inline_upload(inline["portrait"], tmp, IMAGE_EXTENSIONS, default_ext=".png")
+                    saved_path = adopt_project_file(ws, owner, pid, src, "portrait")
+                    proj["portrait"] = grant(owner, saved_path)
+                if isinstance(inline.get("audio"), dict):
+                    src = decode_inline_upload(inline["audio"], tmp, AUDIO_EXTENSIONS, default_ext=".wav")
+                    saved_path = adopt_project_file(ws, owner, pid, src, "audio")
+                    proj["audio"] = grant(owner, saved_path)
+                    dur = _probe_duration(saved_path)
+                    if dur:
+                        proj["audio_duration"] = round(dur, 2)
+                        if body.get("duration") is None:
+                            proj["duration"] = normalize_avatar_duration(min(dur, MAX_AVATAR_DURATION_S))
+                if isinstance(inline.get("references"), list):
+                    for ev in inline["references"]:
+                        if not isinstance(ev, dict):
+                            continue
+                        start_t = float(ev.get("start", 0.0))
+                        paths: list[str] = [
+                            grant(owner, str(p)) for p in (ev.get("images") or ()) if p and may_read(owner, str(p))
+                        ]
+                        for file_obj in (ev.get("files") or ()):
+                            if len(paths) >= MAX_AVATAR_ACTIVE_REFERENCES:
+                                break
+                            src = decode_inline_upload(file_obj, tmp, IMAGE_EXTENSIONS, default_ext=".png")
+                            saved_path = adopt_project_file(ws, owner, pid, src, "reference")
+                            paths.append(grant(owner, saved_path))
+                        # Replace existing event at same timestamp or append.
+                        ref_timeline = [e for e in ref_timeline if abs(float(e.get("start", -1.0)) - start_t) > 1e-6]
+                        ref_timeline.append({"start": round(start_t, 3), "images": paths[:MAX_AVATAR_ACTIVE_REFERENCES]})
+                    ref_timeline.sort(key=lambda e: float(e.get("start", 0.0)))
+
+        proj["reference_timeline"] = ref_timeline
+        if isinstance(body.get("prompt_timeline"), list):
+            proj["prompt_timeline"] = list(body["prompt_timeline"])
+        elif body.get("plan_segments"):
+            ref_times = [float(ev.get("start", 0.0)) for ev in ref_timeline if ev.get("images")]
+            bounds = plan_segment_boundaries(proj["duration"], reference_times=ref_times)
+            existing = proj.get("prompt_timeline") or []
+            proj["prompt_timeline"] = [
+                {
+                    "time_range": [a, b],
+                    "prompt": str(existing[idx].get("prompt") or "") if idx < len(existing) else "",
+                }
+                for idx, (a, b) in enumerate(bounds)
+            ]
+
+        proj = save_project(ws, owner, proj)
+        status = "Avatar project prepared."
+
+        ai_cfg = body.get("ai_rewrite")
+        if isinstance(ai_cfg, dict) and ai_cfg.get("enabled", True):
+            w = _writer_settings({"writer": ai_cfg.get("writer") or body.get("writer") or {}})
+            raw_targets = ai_cfg.get("target_indices")
+            t_indices = [int(i) for i in raw_targets] if isinstance(raw_targets, (list, tuple)) and raw_targets else None
+            segments, status = enhance_vidu_s3_avatar_prompt(
+                str(ai_cfg.get("direction_brief") or proj.get("direction_brief") or "").strip(),
+                proj.get("portrait"),
+                duration=proj["duration"],
+                reference_timeline=proj.get("reference_timeline") or [],
+                source_kind=str(proj.get("source_kind") or "upload"),
+                mode=str(ai_cfg.get("mode") or "auto"),
+                existing_timeline=proj.get("prompt_timeline") or [],
+                target_indices=t_indices,
+                feedback=str(ai_cfg.get("feedback") or ""),
+                partial_regen=bool(ai_cfg.get("partial_regen", False)),
+                model=w["model"],
+                temporary_api_key=w["gemini_key"],
+                backend=w["backend"],
+                openai_api_key=w["openai_key"],
+                openai_model=w["openai_model"],
+                openai_base_url=w["openai_url"],
+                runtime=services.runtime(),
+            )
+            if segments:
+                proj["prompt_timeline"] = segments
+                proj = save_project(ws, owner, proj)
+
+        commit_shared_volume(app)
+        return {"project": proj, "status": status, "url": f"/avatar/?project={pid}"}
 
     @app.post(f"{API}/projects/{{project_id}}/generate", include_in_schema=False)
     @guarded

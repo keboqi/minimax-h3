@@ -642,3 +642,14 @@ details summary:hover { color: var(--text); }
   margin-top: 8px; padding: 9px 10px; border-radius: 9px;
   background: var(--raised); border: 1px solid var(--line);
 }
+.vidu-seg-iterate {
+  padding-top: 7px; border-top: 1px solid var(--line);
+}
+.vidu-iterate-label {
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+}
+.vidu-draft-banner {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 9px 14px; border-bottom: 1px solid var(--warn-line);
+  background: var(--warn); color: var(--warn-ink);
+}

@@ -779,6 +779,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
     @app.post("/dubbing/api/reload-volume", include_in_schema=False)
     @app.post("/podcast/api/reload-volume", include_in_schema=False)
     @app.post("/avatar/api/reload-volume", include_in_schema=False)
+    @app.post("/remake/api/reload-volume", include_in_schema=False)
     async def reload_volume():
         if not ready.is_set() or len(queue) or any(queue.active_jobs):
             raise HTTPException(status_code=409, detail=busy)
@@ -798,6 +799,7 @@ def _install_dubbing_reload(app, queue, volume) -> None:
 
     app.state.dubbing_volume_reload = True
     app.state.podcast_volume_reload = True
+    app.state.commit_volume = volume.commit
     app.add_middleware(VolumeRequests)
 
 

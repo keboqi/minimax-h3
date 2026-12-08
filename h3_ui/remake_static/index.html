@@ -139,6 +139,16 @@
             <button type="button" class="btn compact" id="viewer-fullscreen" hidden>Fullscreen</button>
           </div>
         </div>
+        <div class="vidu-draft-banner" id="vidu-draft-banner" hidden>
+          <div class="row tightrow">
+            <span class="chip warn mono">DRAFT 1× CACHED</span>
+            <span class="small" id="vidu-draft-banner-text">Latents cached · patch any single segment below or refine to 2× HD (auto-clears cache).</span>
+          </div>
+          <div class="row tightrow">
+            <button type="button" class="btn primary compact" id="vidu-banner-refine">Refine draft to 2× HD</button>
+            <button type="button" class="btn compact" id="vidu-banner-clear">Clear cache</button>
+          </div>
+        </div>
         <div class="stage" id="stage">
           <video id="source-video" playsinline preload="metadata"></video>
           <img id="fallback" alt="Source at this frame" hidden>
@@ -301,6 +311,9 @@
             <label class="inline"><span class="small muted">Start (s)</span><input id="vidu-seg-start" class="field tight mono num" type="number" min="0" step="0.5" aria-label="Segment start seconds"></label>
             <label class="inline"><span class="small muted">End (s)</span><input id="vidu-seg-end" class="field tight mono num" type="number" min="0.5" step="0.5" aria-label="Segment end seconds"></label>
             <button type="button" class="btn quiet compact" id="vidu-seg-seek" title="Move playhead to this segment's start">Seek start</button>
+          </div>
+          <div class="row tightrow vidu-seg-iterate">
+            <span class="vidu-iterate-label">Fast Iterate</span>
             <button type="button" class="btn compact" id="vidu-test-seg" title="Fast 1× draft test of ONLY this segment's time window">Test seg (1×)</button>
             <button type="button" class="btn extract-btn compact" id="vidu-regen-seg" title="Regenerate ONLY this segment in place inside the cached draft latent (skips all other segments)" hidden>Regen only this seg</button>
           </div>
@@ -339,9 +352,13 @@
         </div>
         <label class="stack"><span class="small muted" id="request-label">Edit request</span>
           <textarea id="request" class="field" rows="2" aria-label="Edit request" placeholder="Turn the dancer into a chrome robot. Keep the choreography."></textarea></label>
-        <div class="row">
+        <div class="row tightrow">
           <button type="button" class="btn" id="rewrite">Rewrite / enhance</button>
+          <button type="button" class="btn compact" id="vidu-refine-prompt" title="Surgically refine ONLY this segment's existing 6-section prompt while preserving untouched sections and neighbor continuity" hidden>Refine seg</button>
           <span class="small muted grow" id="writer-line"></span>
+        </div>
+        <div class="row tightrow" id="vidu-refine-row" hidden>
+          <input id="vidu-refine-feedback" class="field tight grow" type="text" placeholder="Surgical refinement note (e.g. make jacket darker, keep background & camera identical)" aria-label="Segment refinement note">
         </div>
         <div id="remake-llm-banner"></div>
         <div class="suggestion" id="suggestion-box" hidden>

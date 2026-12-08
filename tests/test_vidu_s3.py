@@ -293,9 +293,63 @@ class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
             self.assertEqual(len(first_media), 2)
             self.assertEqual(len(second_media), 1)
             self.assertEqual(len(third_media), 0)
-            self.assertIn("Previous segment prompt", mock_wp.call_args_list[1].kwargs["context"])
+            self.assertIn("Previous segment continuity", mock_wp.call_args_list[1].kwargs["context"])
+            self.assertIn("Active reference slots", mock_wp.call_args_list[1].kwargs["context"])
 
-        full_avatar_seg = "\n".join(f"# {s}\nBody." for s in vidu_s3.AVATAR_SECTIONS)
+        # Targeted Editing REFINE updates ONLY selected index [1], keeping Seg 1 & Seg 3 untouched,
+        # and supplies RecapState from Seg 1 + right-neighbor preview from Seg 3 + existing prompt!
+        seg1_prompt = (
+            "# Multimodal Input Description\n<Video1>: The reference source video.\n<Image1>: Red coat.\n"
+            "# Visual Style\nCrisp natural daylight.\n"
+            "# Static Description\n<Subject1>: Woman wearing red coat.\n<Scene1>: City sidewalk.\n"
+            "# Retention Analysis\n<Image1>: Transfer coat.\n<Video1>: Preserve motion.\n"
+            "# Shot Overview\nRed coat edit.\n# Frame Overlays\nPreserve existing screen overlays outside the declared edit scope."
+        )
+        seg2_prompt = seg1_prompt.replace("Red coat", "Blue scarf")
+        seg3_prompt = seg1_prompt.replace("Red coat", "Golden sunset")
+        with patch("h3_app.prompt_writers.common.write_prompt", return_value=(full_edit, "Enhanced.")) as mock_ref:
+            refined_segs, ref_status = enhance_vidu_s3_editing_timeline(
+                [
+                    {"time_range": [0.0, 4.0], "request": "Coat", "prompt": seg1_prompt, "references": ["j1.png"]},
+                    {"time_range": [4.0, 8.0], "request": "Scarf", "prompt": seg2_prompt, "references": ["u1.png"]},
+                    {"time_range": [8.0, 12.0], "request": "Sunset", "prompt": seg3_prompt, "references": []},
+                ],
+                None,
+                duration=12.0,
+                target_indices=[1],
+                mode="refine",
+                feedback="Make the scarf deeper navy and keep coat unchanged.",
+                model="gemini",
+                temporary_api_key="k",
+                runtime=fake_runtime,
+            )
+            self.assertEqual(mock_ref.call_count, 1)
+            self.assertEqual(refined_segs[0]["prompt"], seg1_prompt)
+            self.assertEqual(refined_segs[2]["prompt"], seg3_prompt)
+            self.assertEqual(refined_segs[1]["prompt"], full_edit)
+            self.assertIn("1 of 3 timed segment", ref_status)
+            ctx_mid = mock_ref.call_args.kwargs["context"]
+            self.assertIn("Task mode: REFINE", ctx_mid)
+            self.assertIn("Partial-regen continuity lock: ENABLED", ctx_mid)
+            self.assertIn("Previous segment continuity", ctx_mid)
+            self.assertIn("Next segment preview", ctx_mid)
+            self.assertIn("Existing segment prompt", ctx_mid)
+            self.assertIn("deeper navy", ctx_mid)
+
+        # Prompt validators catch stale <ImageN> references in TV2V / 0-ref Avatar beats
+        tv2v_issues = vidu_s3.validate_editing_prompt(
+            full_edit + "\nUse <Image1> hat.", reference_count=0
+        )
+        self.assertTrue(any("<Image1>" in msg for msg in tv2v_issues))
+        self.assertEqual(vidu_s3.validate_editing_prompt(full_edit, reference_count=0), [])
+
+        full_avatar_seg = (
+            "# Multimodal Input Description\nNone\n# Visual Style\nWarm studio.\n"
+            "# Static Description\n<Subject1>: Host in navy blazer.\n<Scene1>: Studio desk.\n"
+            "# Retention Analysis\nNone\n# Shot Overview\nHost greets viewer.\n"
+            "# Dynamic Description\nAt 0.0-5.0 seconds, the host speaks naturally.\n"
+            "# Frame Overlays\nClean frame."
+        )
         timeline_json = json.dumps([{"time_range": [0.0, 5.0], "prompt": full_avatar_seg}])
         with patch("h3_app.prompt_writers.common.write_prompt", return_value=(timeline_json, "Enhanced.")):
             segs, status = enhance_vidu_s3_avatar_prompt(
@@ -304,6 +358,57 @@ class ViduS3PromptWritersAndRemakeTests(unittest.TestCase):
             self.assertEqual(len(segs), 1)
             self.assertEqual(segs[0]["time_range"], [0.0, 5.0])
             self.assertNotIn("missing", status.lower())
+
+        # Targeted Avatar REFINE updates ONLY Beat 2 (index 1), carries Beat 1 RecapState + Beat 3 preview,
+        # and binds ONLY Beat 2's active <Image1> reference!
+        beat1 = full_avatar_seg
+        beat2_old = full_avatar_seg.replace("At 0.0-5.0", "At 0.0-4.0")
+        beat3 = full_avatar_seg.replace("At 0.0-5.0", "At 0.0-3.0").replace("greets viewer", "waves goodbye")
+        beat2_new = (
+            "# Multimodal Input Description\n<Image1>: Red silk fan.\n# Visual Style\nWarm studio.\n"
+            "# Static Description\n<Subject1>: Host in navy blazer.\n<Scene1>: Studio desk.\n"
+            "# Retention Analysis\n<Image1>: partially_preserved.\n# Shot Overview\nHost raises fan.\n"
+            "# Dynamic Description\nAt 0.0-4.0 seconds, the host raises the red silk fan gracefully.\n"
+            "# Frame Overlays\nClean frame."
+        )
+        with patch("h3_app.prompt_writers.common.write_prompt", return_value=(json.dumps([{"time_range": [5.0, 9.0], "prompt": beat2_new}]), "Enhanced.")) as mock_av:
+            spliced, av_status = enhance_vidu_s3_avatar_prompt(
+                "Warm host",
+                "portrait.png",
+                duration=12.0,
+                reference_timeline=[
+                    {"start": 0.0, "images": ["unused_early.png"]},
+                    {"start": 5.0, "images": ["fan.png"]},
+                    {"start": 9.0, "images": []},
+                ],
+                mode="refine",
+                existing_timeline=[
+                    {"time_range": [0.0, 5.0], "prompt": beat1},
+                    {"time_range": [5.0, 9.0], "prompt": beat2_old},
+                    {"time_range": [9.0, 12.0], "prompt": beat3},
+                ],
+                target_indices=[1],
+                feedback="Raise the fan slightly higher.",
+                partial_regen=True,
+                model="gemini",
+                temporary_api_key="k",
+                runtime=fake_runtime,
+            )
+            self.assertEqual(len(spliced), 3)
+            self.assertEqual(spliced[0]["prompt"], beat1)
+            self.assertEqual(spliced[1]["prompt"], beat2_new)
+            self.assertEqual(spliced[2]["prompt"], beat3)
+            self.assertNotIn("Check Beat", av_status)
+            av_ctx = mock_av.call_args.kwargs["context"]
+            self.assertIn("Task mode: REFINE", av_ctx)
+            self.assertIn("Target segments ONLY", av_ctx)
+            self.assertIn("Carry-over visual baseline", av_ctx)
+            self.assertIn("navy blazer", av_ctx)
+            self.assertIn("Next segment preview", av_ctx)
+            self.assertIn("waves goodbye", av_ctx)
+            av_media = mock_av.call_args.kwargs["media_values"]
+            # Only portrait + Beat 2's active fan.png (NOT Beat 1's unused_early.png)
+            self.assertEqual([p for _lbl, p in av_media], ["portrait.png", "fan.png"])
 
 
 class AvatarPageApiTests(unittest.TestCase):
@@ -448,6 +553,149 @@ class AvatarPageApiTests(unittest.TestCase):
             )
             self.assertEqual(r_sb.status_code, 200)
             sb_mock.import_take.assert_called_once()
+
+    def test_workshop_agent_api_key_auth_cross_owner_sharing_and_vidu_persistence(self):
+        import base64
+        import os
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = Mock()
+            runtime.script_dir = root
+            runtime.comfy_dir = root / "ComfyUI"
+            runtime.output_dir = root / "output"
+            runtime.outputs_dir = root / "outputs"
+            runtime.input_dir = root / "input"
+            runtime.generation_timeout = 60
+            runtime.prompt_systems = {
+                "Vidu S3 Editing": Path("prompts/prompt_vidu_s3_editing.txt"),
+                "Vidu S3 Avatar": Path("prompts/prompt_vidu_s3_avatar.txt"),
+            }
+            for d in (runtime.comfy_dir, runtime.output_dir, runtime.outputs_dir, runtime.input_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            from h3_app.jobs import JOBS
+            from h3_app.workspace_store import WorkspaceStore, install_owner_cookie
+            from h3_ui.engines.feature import EngineDeps
+            from h3_ui.engines.remake import RemakeHandlers
+            from h3_ui.remake_page import install_remake_page
+
+            app = FastAPI()
+            store = WorkspaceStore(runtime.outputs_dir / ".h3-workspace")
+            previous_store = JOBS.store
+            JOBS.store = store
+            self.addCleanup(setattr, JOBS, "store", previous_store)
+            install_owner_cookie(app, store)
+
+            services = AvatarPageServices(runtime=lambda: runtime, free_gpu=lambda: None, gpu=False)
+            install_avatar_page(app, services=services)
+            remake_handlers = RemakeHandlers(EngineDeps(
+                runtime_config=lambda: runtime, generation_services=lambda: None, stage_file=None, interrupt=None,
+            ))
+            install_remake_page(app, remake_handlers, gpu=False)
+
+            with patch.dict(os.environ, {"H3_WORKSHOP_API_KEY": "secret-agent-token"}):
+                # 1. Discovery & API key enforcement
+                anon = TestClient(app)
+                caps = anon.get("/api/agent/capabilities")
+                self.assertEqual(caps.status_code, 200)
+                self.assertTrue(caps.json()["auth"]["api_key_configured"])
+                self.assertFalse(caps.json()["gpu"])
+
+                bad_auth = anon.get("/avatar/api/projects", headers={"Authorization": "Bearer wrong-key"})
+                self.assertEqual(bad_auth.status_code, 401)
+
+                # 2. Stateless agent creates & populates an Avatar project in ONE call (inline base64 portrait + audio + timed ref)
+                png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfakeimg").decode("ascii")
+                wav_b64 = base64.b64encode(b"RIFF\x24\x00\x00\x00WAVEfmt ").decode("ascii")
+                agent_headers = {"Authorization": "Bearer secret-agent-token", "X-H3-Agent-Id": "ci-bot"}
+                prep = anon.post(
+                    "/avatar/api/projects/new/prepare",
+                    headers=agent_headers,
+                    json={
+                        "name": "Agent Prepared Avatar",
+                        "duration": 10.0,
+                        "direction_brief": "Host presents product.",
+                        "inline_assets": {
+                            "portrait": {"filename": "host.png", "base64": png_b64},
+                            "audio": {"filename": "voice.wav", "base64": wav_b64},
+                            "references": [{"start": 5.0, "files": [{"filename": "prop.png", "base64": png_b64}]}],
+                        },
+                        "plan_segments": True,
+                    },
+                )
+                self.assertEqual(prep.status_code, 200, msg=prep.text)
+                proj = prep.json()["project"]
+                self.assertTrue(Path(proj["portrait"]).is_file())
+                self.assertTrue(Path(proj["audio"]).is_file())
+                self.assertEqual(len(proj["reference_timeline"]), 1)
+                self.assertTrue(Path(proj["reference_timeline"][0]["images"][0]).is_file())
+                self.assertGreaterEqual(len(proj["prompt_timeline"]), 2)
+
+                # 3. Cross-owner sharing: a separate browser user (different cookie!) immediately sees & opens the agent's project
+                browser = TestClient(app)
+                self.assertEqual(browser.get("/avatar/").status_code, 200)
+                listed = browser.get("/avatar/api/projects").json()["projects"]
+                self.assertTrue(any(row["id"] == proj["id"] for row in listed))
+                loaded = browser.get(f"/avatar/api/projects/{proj['id']}").json()["project"]
+                self.assertEqual(loaded["name"], "Agent Prepared Avatar")
+                # And browser can fetch the agent-uploaded portrait image!
+                img_resp = browser.get("/avatar/api/file", params={"path": loaded["portrait"]})
+                self.assertEqual(img_resp.status_code, 200)
+
+                # 4. Remake Vidu S3-Editing agent upsert persists vidu_segments + copies ref images into project/pictures/
+                fake_video = root / "sample.mp4"
+                fake_video.write_bytes(b"fake-mp4-video-content")
+                fake_meta = Mock(duration=8.0, width=1280, height=720, fps=24.0, has_audio=True)
+                remake_handlers.grant("agent:ci-bot", fake_video)
+                with patch("h3_app.media_tools.probe_video_metadata", return_value=fake_meta), \
+                     patch("h3_app.remake.runner.probe_video_metadata", return_value=fake_meta), \
+                     patch("h3_app.remake.runner.detect_cuts", return_value=[]):
+                    up = anon.post(
+                        "/remake/api/vidu/projects",
+                        headers=agent_headers,
+                        json={
+                            "name": "Agent Timed Edit",
+                            "video": str(fake_video),
+                            "start": 0.0,
+                            "end": 8.0,
+                            "vidu_variant": "mini",
+                            "vidu_resolution": "384",
+                            "vidu_draft": True,
+                            "vidu_segments": [
+                                {
+                                    "time_range": [0.0, 4.0],
+                                    "request": "Red jacket",
+                                    "prompt": "Seg 1 prompt",
+                                    "inline_references": [{"filename": "jacket.png", "base64": png_b64}],
+                                },
+                                {
+                                    "time_range": [4.0, 8.0],
+                                    "request": "Golden sunset",
+                                    "prompt": "Seg 2 prompt",
+                                    "references": [],
+                                },
+                            ],
+                        },
+                    )
+                    self.assertEqual(up.status_code, 200, msg=up.text)
+                    remake_proj = up.json()["project"]
+                    self.assertEqual(remake_proj["name"], "Agent Timed Edit")
+                    self.assertEqual(remake_proj["vidu_resolution"], "384")
+                    self.assertTrue(remake_proj["vidu_draft"])
+                    self.assertEqual(len(remake_proj["vidu_segments"]), 2)
+                    saved_ref = Path(remake_proj["vidu_segments"][0]["references"][0])
+                    self.assertTrue(saved_ref.is_file())
+                    self.assertEqual(saved_ref.parent.name, "pictures")
+
+                    # Browser user on a different cookie loads the persisted Remake project and reads the stored ref!
+                    self.assertEqual(browser.get("/remake/").status_code, 200)
+                    with patch("h3_ui.engines.remake._source_metadata", return_value=fake_meta):
+                        reopened = browser.get(f"/remake/api/vidu/projects/{remake_proj['key']}").json()["project"]
+                    self.assertEqual(len(reopened["vidu_segments"]), 2)
+                    self.assertEqual(reopened["vidu_segments"][1]["prompt"], "Seg 2 prompt")
+                    ref_resp = browser.get("/remake/api/file", params={"path": str(saved_ref)})
+                    self.assertEqual(ref_resp.status_code, 200)
 
 
 if __name__ == "__main__":

@@ -632,7 +632,48 @@ class WorkspaceStore:
         return destination
 
 
+def _configured_api_key() -> str:
+    return (os.getenv("H3_WORKSHOP_API_KEY") or os.getenv("H3_API_KEY") or "").strip()
+
+
+def _extract_api_key(request) -> str:
+    headers = getattr(request, "headers", None)
+    if not headers:
+        return ""
+    direct = str(headers.get("x-h3-api-key") or "").strip()
+    if direct:
+        return direct
+    auth = str(headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def api_key_owner(request) -> str | None:
+    """Resolve a stable owner for stateless API agents authenticated via ``H3_WORKSHOP_API_KEY``.
+
+    Returns ``None`` when no API key is presented. Raises ``PermissionError`` when a key is
+    presented but does not match the configured server key.
+    """
+    presented = _extract_api_key(request)
+    if not presented:
+        return None
+    expected = _configured_api_key()
+    if not expected or not hmac.compare_digest(presented, expected):
+        raise PermissionError("Invalid Workshop API key.")
+    headers = getattr(request, "headers", None)
+    raw_id = str(headers.get("x-h3-agent-id") or "").strip() if headers else ""
+    if raw_id:
+        safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in raw_id)[:40].strip("_")
+        if safe:
+            return f"agent:{safe}"
+    return "agent"
+
+
 def request_owner(request, store):
+    agent_owner = api_key_owner(request)
+    if agent_owner:
+        return agent_owner
     token = getattr(request, "cookies", {}).get(COOKIE)
     owner = store.verify_owner(token) if store else None
     if owner:
@@ -668,6 +709,14 @@ def install_owner_cookie(app, store):
     @app.middleware("http")
     async def owner_cookie(request, call_next):
         from h3_app.llm.gemini import owner_context
+
+        try:
+            agent_owner = api_key_owner(request)
+        except PermissionError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=401)
+        if agent_owner:
+            with owner_context(agent_owner):
+                return await call_next(request)
 
         token = request.cookies.get(COOKIE)
         owner = store.verify_owner(token)

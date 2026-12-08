@@ -250,3 +250,96 @@ def interrupt_active_run(
     if run.job_id is None:
         return starting
     return interrupt(session or session_of(request), family=family, job_id=run.job_id)
+
+
+def commit_shared_volume(app: FastAPI) -> None:
+    """Commit the Modal shared volume when running in Workshop so GPU Studio sees writes immediately."""
+    fn = getattr(app.state, "commit_volume", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def decode_inline_upload(
+    item: Mapping[str, Any],
+    directory: str | Path,
+    allowed_extensions: set[str] | frozenset[str],
+    *,
+    default_ext: str = ".png",
+    max_bytes: int = 32 * 1024 * 1024,
+) -> Path:
+    """Decode a base64 inline asset payload ``{"filename": "...", "base64": "..."}`` to a temp file."""
+    import base64
+    import binascii
+
+    if not isinstance(item, Mapping):
+        raise H3Error("Inline asset must be an object with 'base64' (and optional 'filename').")
+    raw_b64 = str(item.get("base64") or item.get("data") or "").strip()
+    if not raw_b64:
+        raise H3Error("Inline asset is missing 'base64' content.")
+    if "," in raw_b64 and raw_b64[:64].lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    try:
+        blob = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise H3Error("Inline asset is not valid base64.") from exc
+    if not blob:
+        raise H3Error("Inline asset is empty.")
+    if len(blob) > max_bytes:
+        raise H3Error(f"Inline asset exceeds {max_bytes // (1024 * 1024)} MB limit.")
+
+    filename = str(item.get("filename") or f"asset{default_ext}").strip()
+    ext = Path(filename).suffix.lower() or default_ext
+    allowed = {e.lower() if e.startswith(".") else f".{e.lower()}" for e in allowed_extensions}
+    if ext not in allowed:
+        raise H3Error(f"Unsupported inline file extension '{ext}'. Allowed: {', '.join(sorted(allowed))}.")
+    target = Path(directory) / f"inline-{uuid.uuid4().hex[:10]}{ext}"
+    target.write_bytes(blob)
+    return target
+
+
+def install_agent_capabilities(app: FastAPI, *, gpu: bool) -> None:
+    """Mount an OpenAPI-visible discovery endpoint for local and online coding agents."""
+    if getattr(app.state, "h3_agent_caps_installed", False):
+        return
+    app.state.h3_agent_caps_installed = True
+    app.state.h3_agent_gpu = bool(gpu)
+
+    @app.get("/api/agent/capabilities", include_in_schema=True, tags=["Workshop Agent API"])
+    def agent_capabilities():
+        import os
+
+        key_enabled = bool((os.getenv("H3_WORKSHOP_API_KEY") or os.getenv("H3_API_KEY") or "").strip())
+        return {
+            "service": "Prism Studio Workshop Agent API",
+            "gpu": bool(getattr(app.state, "h3_agent_gpu", False)),
+            "auth": {
+                "api_key_configured": key_enabled,
+                "headers": ["Authorization: Bearer <key>", "X-H3-API-Key: <key>", "X-H3-Agent-Id: <optional-id>"],
+                "cookie_fallback": "h3_workspace_owner (auto-issued on first request; use a cookie jar if no API key is configured)",
+            },
+            "prompt_modes": ["auto", "generate", "rewrite", "refine"],
+            "avatar": {
+                "list": "GET /avatar/api/projects",
+                "get": "GET /avatar/api/projects/{project_id}",
+                "upsert": "POST /avatar/api/projects",
+                "upload_asset": "POST /avatar/api/projects/{project_id}/upload (multipart kind=portrait|audio|reference)",
+                "prepare": "POST /avatar/api/projects/{project_id}/prepare (single-call upsert + inline base64 assets + plan + AI generate/rewrite/refine)",
+                "plan_segments": "POST /avatar/api/projects/{project_id}/plan-segments",
+                "rewrite": "POST /avatar/api/projects/{project_id}/rewrite (supports mode, target_indices, feedback, partial_regen)",
+                "max_active_references": 3,
+                "duration_range_s": [1.0, 120.0],
+            },
+            "remake_vidu_s3": {
+                "list": "GET /remake/api/vidu/projects",
+                "get": "GET /remake/api/vidu/projects/{key}",
+                "prepare": "POST /remake/api/vidu/projects (single-call upsert + inline base64 refs + AI generate/rewrite/refine)",
+                "upload_source": "POST /remake/api/source (multipart video)",
+                "upload_picture": "POST /remake/api/picture (multipart image)",
+                "save": "POST /remake/api/save (persists vidu_segments & copies refs into project)",
+                "rewrite": "POST /remake/api/rewrite (supports mode, target_indices, vidu_segment_index, rewrite_all, feedback, partial_regen)",
+                "max_references_per_segment": 2,
+            },
+        }

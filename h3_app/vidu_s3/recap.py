@@ -127,19 +127,27 @@ def format_continuity_context(state: RecapState) -> str:
     return "\n".join(lines)
 
 
-def extract_recap_from_segment(prompt: str, *, previous: RecapState | None = None) -> RecapState:
+def extract_recap_from_segment(
+    prompt: str,
+    *,
+    previous: RecapState | None = None,
+    active_references: Sequence[str] = (),
+) -> RecapState:
     """Heuristically extract persistent state from a 7-section Avatar or 6-section prompt."""
     base = previous or RecapState()
     lines = [line.strip() for line in str(prompt or "").splitlines() if line.strip()]
     section = ""
     subjects: list[str] = []
     scenes: list[str] = []
+    visual_style: list[str] = []
     dynamic_lines: list[str] = []
     for line in lines:
         if line.startswith("#"):
             section = line.lstrip("#").strip().lower()
             continue
-        if section == "static description":
+        if section == "visual style":
+            visual_style.append(line)
+        elif section == "static description":
             if line.startswith("<Subject"):
                 subjects.append(line)
             elif line.startswith("<Scene"):
@@ -150,14 +158,35 @@ def extract_recap_from_segment(prompt: str, *, previous: RecapState | None = Non
     subject_identity = subjects[0] if subjects else base.subject_identity
     environment = scenes[0] if scenes else base.environment
     props = tuple(subjects[1:]) if len(subjects) > 1 else base.active_props
-    ending_hint = dynamic_lines[-1][:220] if dynamic_lines else base.ending_pose_to_release
+    framing = visual_style[0][:220] if visual_style else base.camera_framing
+    ending_hint = dynamic_lines[-1][:240] if dynamic_lines else base.ending_pose_to_release
+    refs = tuple(str(r).strip() for r in active_references if str(r or "").strip()) or base.active_references
     return RecapState(
         subject_identity=subject_identity,
         attire=base.attire,
         environment=environment,
         active_props=props,
-        camera_framing=base.camera_framing,
+        camera_framing=framing,
         ending_pose_to_release=ending_hint,
-        active_references=base.active_references,
+        active_references=refs,
         segment_index=base.segment_index + 1,
     )
+
+
+def summarize_segment_preview(prompt: str, *, max_chars: int = 420) -> str:
+    """Extract a compact right-neighbor preview (Static Description + Shot Overview) for smooth exit transitions."""
+    lines = [line.strip() for line in str(prompt or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    section = ""
+    picked: list[str] = []
+    for line in lines:
+        if line.startswith("#"):
+            section = line.lstrip("#").strip().lower()
+            continue
+        if section in {"visual style", "static description", "shot overview"}:
+            picked.append(line)
+    summary = " ".join(picked) if picked else " ".join(lines)
+    if len(summary) > max_chars:
+        return summary[: max_chars - 1].rstrip() + "…"
+    return summary

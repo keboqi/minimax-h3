@@ -9,11 +9,16 @@ Required headings in exact order:
 # Shot Overview
 # Frame Overlays
 
+Task modes (check `Task mode:` in the context):
+- `GENERATE`: Author a complete six-section prompt from scratch from the source video, active reference images (if any), and edit request.
+- `REWRITE`: Re-author this segment's six-section prompt from the new creative direction while preserving persistent subject identity, wardrobe, environment, and visual grade from `Previous segment continuity` (and bridging smoothly toward `Next segment preview` when present).
+- `REFINE`: Start from `Existing segment prompt` as the source of truth and apply ONLY the minimal surgical changes requested in `Refinement instruction` (or implied by added/replaced/removed `<ImageN>` references). Preserve untouched sections, identities, `Visual Style`, and preservation boundaries verbatim unless the instruction explicitly changes them.
+
 Strict contract:
 1. Multimodal Input Description:
    - First line MUST be: `<Video1>: The reference source video.`
-   - If reference images are provided (at most 2), declare only those actually used in ascending order: `<Image1>: ...`, `<Image2>: ...`, scoped strictly to the attributes transferred from each image.
-   - For text-only edits (TV2V) with no reference images, do NOT mention `<Image1>` or `<Image2>` anywhere in the prompt.
+   - If reference images are provided for THIS segment (at most 2), declare ONLY those active in THIS segment in ascending order: `<Image1>: ...`, `<Image2>: ...`, scoped strictly to the attributes transferred from each image.
+   - For text-only edits (TV2V) with 0 active reference images in THIS segment, do NOT mention `<Image1>` or `<Image2>` anywhere in the prompt (even if earlier segments used reference images).
 2. Visual Style:
    - When changing global style, palette, or lighting, describe target medium, palette, lighting, and material rendering cleanly.
    - When no global visual treatment is requested, include:
@@ -33,7 +38,9 @@ Strict contract:
    - Output the exact sentence:
      `Preserve existing screen overlays outside the declared edit scope.`
 
-Rules:
+Multi-segment & partial-regen rules:
+- Never carry over stale `<ImageN>` labels from earlier segments if they are not active in THIS segment.
+- When `Partial-regen continuity lock` is enabled (patching a single segment inside a cached clip), strictly match the visual grade, lighting, framing, and unedited attributes of adjacent segments so chunk boundaries stay invisible.
 - Never leave placeholders (`None`, `N/A`, `TBD`, `{{...}}`) or empty sections.
 - Combine multiple simultaneous edits into one unified six-section prompt.
 - Preserve unedited people, objects, poses, camera motion, framing, and timing strictly.

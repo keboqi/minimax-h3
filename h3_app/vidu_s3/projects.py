@@ -25,11 +25,32 @@ def _safe_id(raw: str | None) -> str:
     return cleaned[:64] or f"avatar-{uuid.uuid4().hex[:10]}"
 
 
-def _projects_root(workspace_root: Path, owner: str) -> Path:
-    safe_owner = _SLUG_RE.sub("_", str(owner or "default").strip())[:64] or "default"
-    root = Path(workspace_root) / "avatar" / safe_owner
+def _avatar_base_root(workspace_root: Path) -> Path:
+    root = Path(workspace_root) / "avatar"
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _projects_root(workspace_root: Path, owner: str) -> Path:
+    safe_owner = _SLUG_RE.sub("_", str(owner or "default").strip())[:64] or "default"
+    root = _avatar_base_root(workspace_root) / safe_owner
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _find_project_dir(workspace_root: Path, owner: str, project_id: str) -> Path | None:
+    """Locate an existing Avatar project across owners so Workshop, Studio, and Agents share projects."""
+    pid = _safe_id(project_id)
+    own_root = _projects_root(workspace_root, owner).resolve()
+    direct = (own_root / pid).resolve()
+    if own_root in direct.parents and (direct / "project.json").is_file():
+        return direct
+    base = _avatar_base_root(workspace_root).resolve()
+    for candidate in sorted(base.glob(f"*/{pid}/project.json")):
+        folder = candidate.parent.resolve()
+        if base in folder.parents:
+            return folder
+    return None
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -73,20 +94,29 @@ def default_project(name: str = "Untitled Avatar", *, project_id: str | None = N
 
 
 def list_projects(workspace_root: Path, owner: str) -> list[dict[str, Any]]:
-    root = _projects_root(workspace_root, owner)
+    """List saved Avatar projects shared across the workspace (Workshop, Studio, and API agents)."""
+    base = _avatar_base_root(workspace_root)
+    safe_owner = _SLUG_RE.sub("_", str(owner or "default").strip())[:64] or "default"
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
     with _LOCK:
-        for folder in sorted(root.iterdir()):
-            meta = folder / "project.json"
-            if not meta.is_file():
-                continue
+        metas = sorted(
+            base.glob("*/*/project.json"),
+            key=lambda p: (p.parent.parent.name != safe_owner, -(p.stat().st_mtime if p.is_file() else 0.0)),
+        )
+        for meta in metas:
+            folder = meta.parent
             try:
                 data = json.loads(meta.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            pid = str(data.get("id") or folder.name)
+            if pid in seen:
+                continue
+            seen.add(pid)
             takes = data.get("takes") or []
             rows.append({
-                "id": str(data.get("id") or folder.name),
+                "id": pid,
                 "name": str(data.get("name") or folder.name),
                 "updated_at": float(data.get("updated_at") or 0.0),
                 "variant": str(data.get("variant") or policy.DEFAULT_VARIANT),
@@ -102,6 +132,9 @@ def list_projects(workspace_root: Path, owner: str) -> list[dict[str, Any]]:
 
 
 def project_dir(workspace_root: Path, owner: str, project_id: str) -> Path:
+    existing = _find_project_dir(workspace_root, owner, project_id)
+    if existing is not None:
+        return existing
     root = _projects_root(workspace_root, owner)
     pid = _safe_id(project_id)
     folder = (root / pid).resolve()

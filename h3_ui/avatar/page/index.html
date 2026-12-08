@@ -107,6 +107,13 @@
             <button type="button" class="btn compact" id="send-storyboard">Send to Storyboard</button>
           </div>
         </div>
+        <div class="draft-inspect-bar" id="draft-inspect-bar" hidden>
+          <div class="stack" style="gap: 2px;">
+            <strong class="small" id="draft-inspect-title">Draft 1× cached</strong>
+            <span class="small" id="draft-inspect-note">Refine skips Backbone &amp; auto-clears draft/KV cache on completion.</span>
+          </div>
+          <button type="button" class="btn primary compact" id="draft-inspect-refine">Refine to 2× HD</button>
+        </div>
         <div class="video-box">
           <video id="result-video" controls playsinline hidden></video>
           <p id="result-empty" class="small muted">Generated Avatar videos appear here and save automatically to Media.</p>

@@ -233,6 +233,20 @@ textarea.field { width: 100%; resize: vertical; line-height: 1.5; }
   padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg);
 }
 .take-row.active { border: 1.5px solid var(--accent); background: var(--soft); }
+.draft-inspect-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 11px; border-radius: 9px;
+  background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-fg);
+}
+.beat-iterate-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; border-radius: 8px;
+  background: var(--panel); border: 1px solid var(--border);
+}
+.beat-ai-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.beat-ai-bar .grow { flex: 1 1 180px; min-width: 140px; }
 .handoff-panel { background: var(--raised); border: 1px solid var(--border); border-radius: 9px; padding: 9px; }
 .toast {
   position: fixed; right: 16px; bottom: 16px; background: var(--text); color: var(--panel);

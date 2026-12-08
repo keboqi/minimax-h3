@@ -429,12 +429,31 @@ import {
                           long: data.long, project: data, index: targetWindow,
                           frame: data.windows?.[targetWindow]?.own?.[0] ?? 0, output: data.output,
                           outputSpliced: Boolean(data.output_spliced), view: "source",
+                          viduVariant: data.vidu_variant || state.viduVariant,
+                          viduResolution: data.vidu_resolution || state.viduResolution,
+                          viduSeed: data.vidu_seed != null ? Number(data.vidu_seed) : state.viduSeed,
+                          viduDraft: Boolean(data.vidu_draft),
+                          viduSegments: Array.isArray(data.vidu_segments) && data.vidu_segments.length
+                            ? data.vidu_segments.map((seg) => ({
+                              start: Number(seg.time_range?.[0] ?? seg.start ?? 0),
+                              end: Number(seg.time_range?.[1] ?? seg.end ?? Math.max(0.5, chosen.end - chosen.start)),
+                              request: String(seg.request || ""),
+                              prompt: String(seg.prompt || ""),
+                              references: Array.isArray(seg.references) ? seg.references.filter(Boolean).slice(0, 2) : [],
+                            }))
+                            : [],
+                          viduSegIndex: 0,
                           menu: false, check: null, saveLabel: "All changes saved"});
+    if ($("vidu-variant")) $("vidu-variant").value = state.viduVariant;
+    if ($("vidu-resolution")) $("vidu-resolution").value = state.viduResolution;
+    if ($("vidu-seed")) $("vidu-seed").value = String(state.viduSeed);
+    if ($("vidu-draft")) $("vidu-draft").checked = state.viduDraft;
     stored.set(SESSION.project, data.key);
     stored.set(SESSION.window, String(targetWindow));
     clearDraft();
     $("request").value = data.request;
     loadEditor(openWindow());
+    if (state.mode === "Vidu S3") loadActiveViduSegmentIntoEditor();
     showSource(data.source_info);
     savedEditor = JSON.stringify(saveBody(data.key));
     renderAll();
@@ -1078,9 +1097,15 @@ import {
     if (!gpu()) action.textContent = "Render in Studio";
     $("stop").hidden = !running();
     const refineBtn = $("vidu-refine-btn");
+    const showDraftRefine = Boolean(isVidu && state.viduDraftVideo && gpu() && !running());
     if (refineBtn) {
-      refineBtn.hidden = !(isVidu && state.viduDraftVideo && gpu() && !running());
+      refineBtn.hidden = !showDraftRefine;
       refineBtn.disabled = running();
+    }
+    const draftBanner = $("vidu-draft-banner");
+    if (draftBanner) {
+      draftBanner.hidden = !showDraftRefine;
+      if ($("vidu-banner-refine")) $("vidu-banner-refine").disabled = running();
     }
     $("primary-detail").textContent = primaryDetail(waiting);
   };
@@ -1235,7 +1260,7 @@ import {
             h("span", {className: refCount ? "chip good" : "chip"}, modeText)),
           h("div", {className: "vidu-seg-card-title"}, title),
           h("div", {className: "vidu-seg-card-meta"},
-            h("span", {}, `${secCount}/6 sections`),
+            h("span", {}, state.viduDraftVideo ? `Patchable · ${secCount}/6` : `${secCount}/6 sections`),
             h("span", {className: "mono"}, `Seg ${idx + 1}`)));
       }));
     }
@@ -1260,6 +1285,9 @@ import {
         $("vidu-regen-seg").hidden = !canPatch;
         $("vidu-regen-seg").disabled = running() || !(activeSeg.prompt || "").trim();
       }
+      const hasSegPrompt = Boolean((activeSeg.prompt || "").trim());
+      if ($("vidu-refine-prompt")) $("vidu-refine-prompt").hidden = !hasSegPrompt;
+      if ($("vidu-refine-row")) $("vidu-refine-row").hidden = !hasSegPrompt;
     }
   };
 
@@ -1271,6 +1299,10 @@ import {
     if (viduPanel) viduPanel.hidden = !vidu;
     const viduBar = $("vidu-seg-bar");
     if (viduBar) viduBar.hidden = !vidu;
+    if (!vidu) {
+      if ($("vidu-refine-prompt")) $("vidu-refine-prompt").hidden = true;
+      if ($("vidu-refine-row")) $("vidu-refine-row").hidden = true;
+    }
     const edgeWrap = $("short-edge-wrap");
     if (edgeWrap) edgeWrap.hidden = vidu;
     const pinnedWrap = $("pinned-wrap");
@@ -2140,13 +2172,36 @@ import {
       control.disabled = true;
       control.textContent = "Writing…";
       try {
-        const {suggestion, status} = await post("/rewrite", editor());
+        const payload = state.mode === "Vidu S3"
+          ? {...editor(), prompt_mode: ($("prompt").value.trim() ? "rewrite" : "generate")}
+          : editor();
+        const {suggestion, status} = await post("/rewrite", payload);
         state.suggestion = suggestion;
         renderPromptMeta();
         if (!suggestion) toast(status, true);
       } finally {
         control.disabled = false;
         control.textContent = "Rewrite / enhance";
+      }
+    }));
+    $("vidu-refine-prompt")?.addEventListener("click", safely(async (event) => {
+      const control = event.currentTarget;
+      control.disabled = true;
+      control.textContent = "Refining…";
+      try {
+        const feedback = ($("vidu-refine-feedback")?.value || "").trim() || $("request").value.trim();
+        const {suggestion, status} = await post("/rewrite", {
+          ...editor(),
+          prompt_mode: "refine",
+          feedback,
+          partial_regen: state.viduSegments.length > 1,
+        });
+        state.suggestion = suggestion;
+        renderPromptMeta();
+        if (!suggestion) toast(status, true);
+      } finally {
+        control.disabled = false;
+        control.textContent = "Refine seg";
       }
     }));
     $("accept").addEventListener("click", () => {
@@ -2227,6 +2282,7 @@ import {
           renderViduSegments();
           renderPromptMeta();
           queueCheck();
+          autosave();
         }
         toast(data.status || "Updated segment prompts.", !(data.segments && data.segments.length));
       } finally {
@@ -2258,6 +2314,8 @@ import {
       queueCheck();
     });
     $("vidu-refine-btn")?.addEventListener("click", startViduRefine);
+    $("vidu-banner-refine")?.addEventListener("click", startViduRefine);
+    $("vidu-banner-clear")?.addEventListener("click", () => $("vidu-clear-cache")?.click());
     $("vidu-test-seg")?.addEventListener("click", testActiveViduSegment);
     $("vidu-regen-seg")?.addEventListener("click", regenActiveViduSegment);
     $("vidu-clear-cache")?.addEventListener("click", safely(async () => {
@@ -2377,9 +2435,10 @@ import {
         await useSource(state.boot.incoming_source);
         toast(`Loaded "${state.boot.incoming_source.name}" from Storyboard.`);
       } else {
-        const savedKey = stored.get(SESSION.project);
+        const urlProject = new URLSearchParams(window.location.search).get("project");
+        const savedKey = urlProject || stored.get(SESSION.project);
         if (savedKey && state.boot.projects.some((row) => row.key === savedKey)) {
-          await openProject(savedKey, {initialWindow: Number(stored.get(SESSION.window) || 0)});
+          await openProject(savedKey, {initialWindow: urlProject ? 0 : Number(stored.get(SESSION.window) || 0)});
         } else {
           const rawDraft = stored.get(SESSION.draft);
           if (rawDraft) {

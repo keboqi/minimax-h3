@@ -103,9 +103,13 @@
     }
     const ticks = [0, 0.25, 0.5, 0.75, 1].map((frac) => `${(duration * frac).toFixed(1)}s`);
     const totalSections = (state.boot?.sections || []).length || 7;
+    const takes = proj.takes || [];
+    const activeTake = takes.find((t) => t.id === proj.active_take) || takes[0] || null;
+    const activeCkpts = new Set((activeTake?.kv_checkpoints || []).map((c) => Number(c.segment_index)));
     const beatNodes = segs.map((seg, idx) => {
       const range = seg.time_range || [0, duration];
       const found = countSections(seg.prompt);
+      const kvReady = Boolean(idx > 0 && activeTake?.draft_latent && activeCkpts.has(idx));
       const activeImgs = activeRefsAt(Number(range[0] || 0));
       const refLabel = activeImgs.length
         ? activeImgs.map((_, i) => `<Image${i + 1}>`).join(" ")
@@ -122,7 +126,7 @@
       },
         h("div", {className: "row between", style: "width:100%"},
           h("span", {className: "mono small", style: "font-weight:700"}, `${Number(range[0] || 0).toFixed(1)}–${Number(range[1] || duration).toFixed(1)}s`),
-          h("span", {className: `pill ${found === totalSections ? "good" : "warn"}`}, `${found}/${totalSections}`)),
+          h("span", {className: `pill ${kvReady ? "good" : (found === totalSections ? "good" : "warn")}`}, kvReady ? `KV ready · ${found}/${totalSections}` : `${found}/${totalSections}`)),
         h("strong", {className: "small"}, `Beat ${idx + 1}`),
         h("span", {className: "small muted"}, refLabel));
     });
@@ -186,6 +190,17 @@
     if ($("refine-take")) {
       $("refine-take").hidden = !(activeCanRefine && gpu());
       $("refine-take").disabled = running();
+    }
+    const inspectBar = $("draft-inspect-bar");
+    if (inspectBar) {
+      inspectBar.hidden = !(activeCanRefine && gpu());
+      if (activeCanRefine) {
+        const ckptCount = (active.kv_checkpoints || []).length;
+        if ($("draft-inspect-title")) {
+          $("draft-inspect-title").textContent = `Draft 1× cached${ckptCount ? ` · ${ckptCount} Beat KV checkpoint${ckptCount === 1 ? "" : "s"} saved` : ""}`;
+        }
+        if ($("draft-inspect-refine")) $("draft-inspect-refine").disabled = running();
+      }
     }
     $("send-remake").hidden = !state.boot?.has_remake;
     $("send-storyboard").hidden = !(state.boot?.storyboards?.length);
@@ -329,22 +344,59 @@
           h("div", {className: "row tight"},
             h("span", {className: "small muted"}, activeRefText),
             h("span", {className: `pill ${found === total ? "good" : "warn"}`}, `${found}/${total} sections`),
-            gpu() ? h("button", {
+            segments.length > 1 ? h("button", {
+              type: "button", className: "btn compact quiet danger-text",
+              onclick: () => { segments.splice(idx, 1); renderPromptTimeline(); renderUnifiedTimeline(); renderReadinessRail(); },
+            }, "Remove") : null)),
+        gpu() ? h("div", {className: "beat-iterate-bar"},
+          h("span", {className: "small muted"}, canResumeHere
+            ? `KV checkpoint ready at ${Number(range[0] || 0).toFixed(1)}s — resumes seamlessly (skips Beats 1–${idx}).`
+            : (idx > 0
+              ? "Prototype this beat alone at 1×, or enable Beat KV checkpoints to resume from here."
+              : "Prototype this opening beat alone at 1× before rendering the full timeline.")),
+          h("div", {className: "row tight"},
+            h("button", {
               type: "button", className: "btn compact",
               disabled: running(),
               title: "Fast isolated 1× draft test of ONLY this beat (slices driving audio to this segment)",
               onclick: (e) => { e.stopPropagation(); triggerTestBeat(idx); },
-            }, "Test beat (1×)") : null,
+            }, "Test beat (1×)"),
             canResumeHere ? h("button", {
               type: "button", className: "btn primary compact",
               disabled: running(),
               title: `Seamlessly regenerate from Beat ${idx + 1} onward using the active take's saved KV checkpoint (skips Beats 1–${idx})`,
               onclick: (e) => { e.stopPropagation(); triggerResumeFromBeat(idx, activeTake.id); },
-            }, `Regen from Beat ${idx + 1}`) : null,
-            segments.length > 1 ? h("button", {
-              type: "button", className: "btn compact quiet danger-text",
-              onclick: () => { segments.splice(idx, 1); renderPromptTimeline(); renderUnifiedTimeline(); renderReadinessRail(); },
-            }, "Remove") : null)),
+            }, `Regen from Beat ${idx + 1}`) : null)) : null,
+        h("div", {className: "beat-ai-bar", onclick: (e) => e.stopPropagation()},
+          h("input", {
+            className: "field tight grow", type: "text",
+            id: `avatar-beat-fb-${idx}`,
+            placeholder: (seg.prompt || "").trim()
+              ? `Refine Beat ${idx + 1} (e.g. warmer smile, raise <Image1> higher)`
+              : `Direction idea for Beat ${idx + 1} (optional)`,
+            "aria-label": `Beat ${idx + 1} refinement note`,
+          }),
+          h("button", {
+            type: "button", className: "btn compact",
+            onclick: (e) => {
+              e.stopPropagation();
+              const fb = ($(`avatar-beat-fb-${idx}`)?.value || "").trim();
+              const hasExisting = Boolean((seg.prompt || "").trim());
+              const mode = hasExisting ? (fb ? "refine" : "rewrite") : "generate";
+              triggerRewriteBeats([idx], {mode, feedback: fb, partialRegen: idx > 0, button: e.currentTarget});
+            },
+          }, (seg.prompt || "").trim() ? "Refine beat" : "Write beat"),
+          idx > 0 && idx < segments.length - 1 ? h("button", {
+            type: "button", className: "btn compact quiet",
+            title: `Refine Beats ${idx + 1}–${segments.length} together while keeping Beats 1–${idx} frozen`,
+            onclick: (e) => {
+              e.stopPropagation();
+              const fb = ($(`avatar-beat-fb-${idx}`)?.value || "").trim();
+              const suffix = [];
+              for (let k = idx; k < segments.length; k++) suffix.push(k);
+              triggerRewriteBeats(suffix, {mode: fb ? "refine" : "rewrite", feedback: fb, partialRegen: true, button: e.currentTarget});
+            },
+          }, `Refine ${idx + 1}–${segments.length}`) : null),
         sectionPills.length ? h("div", {className: "sec-pills"}, ...sectionPills) : null,
         h("textarea", {
           className: "field mono", rows: 6, value: seg.prompt || "",
@@ -424,6 +476,39 @@
     state.run = data.run;
     renderRun();
     pollRun();
+  });
+
+  const triggerRewriteBeats = safely(async (targetIndices, {mode = "auto", feedback = "", partialRegen = false, button = null} = {}) => {
+    if (!state.project) return;
+    const prevLabel = button ? button.textContent : "";
+    if (button) { button.disabled = true; button.textContent = "Working…"; }
+    const label = targetIndices.length === 1
+      ? `Beat ${targetIndices[0] + 1}`
+      : `Beats ${targetIndices[0] + 1}–${targetIndices[targetIndices.length - 1] + 1}`;
+    $("writer-status").textContent = `${mode === "refine" ? "Refining" : "Writing"} ${label}…`;
+    try {
+      await saveCurrent({quiet: true});
+      const data = await post(`/projects/${state.project.id}/rewrite`, {
+        direction_brief: $("direction-brief").value,
+        duration: Number($("duration").value) || state.boot.default_duration,
+        reference_timeline: state.project.reference_timeline || [],
+        prompt_timeline: state.project.prompt_timeline || [],
+        target_indices: targetIndices,
+        mode,
+        feedback,
+        partial_regen: partialRegen,
+        writer: {backend: "global"},
+      });
+      $("writer-status").textContent = data.status || `Updated ${label}.`;
+      if (data.project) {
+        state.project = data.project;
+        renderPromptTimeline();
+        renderUnifiedTimeline();
+        renderReadinessRail();
+      }
+    } finally {
+      if (button) { button.disabled = false; button.textContent = prevLabel; }
+    }
   });
 
   const renderProject = () => {
@@ -702,6 +787,7 @@
       toast(`Cleared Vidu S3 cache (${data.cleared?.freed_mb ?? 0} MB freed).`);
     }));
     $("refine-take")?.addEventListener("click", () => triggerRefineTake());
+    $("draft-inspect-refine")?.addEventListener("click", () => triggerRefineTake());
 
     $("interrupt-btn").addEventListener("click", safely(async () => {
       const data = await post("/interrupt", {});
@@ -784,8 +870,12 @@
     renderLlm(data.global_llm);
     watchGlobalLlm(renderLlm);
 
+    const urlProject = new URLSearchParams(window.location.search).get("project");
     if (data.incoming_project) {
       state.project = data.incoming_project;
+    } else if (urlProject && state.projects.some((p) => p.id === urlProject)) {
+      const opened = await request("GET", `/projects/${urlProject}`);
+      state.project = opened.project;
     } else if (state.projects.length) {
       const opened = await request("GET", `/projects/${state.projects[0].id}`);
       state.project = opened.project;

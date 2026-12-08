@@ -468,6 +468,78 @@ def missing_avatar_sections(prompt: str) -> tuple[str, ...]:
     return tuple(missing)
 
 
+_IMAGE_TAG_RE = re.compile(r"<Image(\d+)>", re.IGNORECASE)
+_LOCAL_TIME_RE = re.compile(r"At\s+0(?:\.0)?\s*[-–]\s*(\d+(?:\.\d+)?)\s*seconds?\b", re.IGNORECASE)
+
+
+def active_references_at(
+    reference_timeline: Sequence[Mapping[str, Any]] | None,
+    timestamp: float,
+) -> list[str]:
+    """Return the active reference image paths at global ``timestamp`` seconds."""
+    if not reference_timeline:
+        return []
+    t = float(timestamp)
+    events = sorted(
+        (
+            (float(ev.get("start", 0.0)), [str(p).strip() for p in (ev.get("images") or ()) if str(p or "").strip()])
+            for ev in reference_timeline
+            if isinstance(ev, Mapping)
+        ),
+        key=lambda item: item[0],
+    )
+    active: list[str] = []
+    for start, imgs in events:
+        if start <= t + 1e-6:
+            active = imgs[:MAX_AVATAR_ACTIVE_REFERENCES]
+        else:
+            break
+    return active
+
+
+def validate_editing_prompt(prompt: str, *, reference_count: int = 0) -> list[str]:
+    """Return concise validation warnings for a Vidu S3-Editing six-section prompt."""
+    text = str(prompt or "")
+    warnings: list[str] = []
+    missing = missing_editing_sections(text)
+    if missing:
+        warnings.append("missing " + ", ".join(missing))
+    max_allowed = max(0, int(reference_count))
+    bad_tags = sorted({int(m.group(1)) for m in _IMAGE_TAG_RE.finditer(text) if int(m.group(1)) > max_allowed or int(m.group(1)) < 1})
+    if bad_tags:
+        tag_str = ", ".join(f"<Image{n}>" for n in bad_tags)
+        if max_allowed == 0:
+            warnings.append(f"mentions {tag_str} despite 0 active reference images (TV2V)")
+        else:
+            warnings.append(f"mentions out-of-range reference tag(s) {tag_str} (only {max_allowed} attached)")
+    return warnings
+
+
+def validate_avatar_segment(prompt: str, *, duration: float, active_ref_count: int = 0) -> list[str]:
+    """Return concise validation warnings for one Vidu S3-Avatar seven-section segment prompt."""
+    text = str(prompt or "")
+    warnings: list[str] = []
+    missing = missing_avatar_sections(text)
+    if missing:
+        warnings.append("missing " + ", ".join(missing))
+    max_allowed = max(0, int(active_ref_count))
+    bad_tags = sorted({int(m.group(1)) for m in _IMAGE_TAG_RE.finditer(text) if int(m.group(1)) > max_allowed or int(m.group(1)) < 1})
+    if bad_tags:
+        tag_str = ", ".join(f"<Image{n}>" for n in bad_tags)
+        if max_allowed == 0:
+            warnings.append(f"mentions {tag_str} despite 0 active references in this beat")
+        else:
+            warnings.append(f"mentions out-of-range {tag_str} (only {max_allowed} active)")
+    m_time = _LOCAL_TIME_RE.search(text)
+    if not m_time:
+        warnings.append(f"Dynamic Description should open with 'At 0.0-{duration:.1f} seconds,'")
+    else:
+        stated = float(m_time.group(1))
+        if abs(stated - float(duration)) > 0.6:
+            warnings.append(f"local time 'At 0.0-{stated:.1f}s' differs from beat length {duration:.1f}s")
+    return warnings
+
+
 def normalize_prompt_timeline(
     segments_or_text: str | Sequence[Mapping[str, Any]],
     duration: float,

@@ -53,6 +53,7 @@ from .policy import (
     PromptSegment,
     ReferenceEvent,
     VariantGuidance,
+    active_references_at,
     audio_vae_dir,
     backbone_dir,
     backbone_gemm_backend,
@@ -81,6 +82,8 @@ from .policy import (
     resolve_editing_segment_index,
     root_dir,
     text_encoder_dir,
+    validate_avatar_segment,
+    validate_editing_prompt,
     video_vae_path,
     vram_guidance,
     wav2vec_dir,
@@ -104,6 +107,7 @@ from .recap import (
     extract_recap_from_segment,
     format_continuity_context,
     plan_segment_boundaries,
+    summarize_segment_preview,
 )
 
 __all__ = [
@@ -143,6 +147,7 @@ __all__ = [
     "VARIANTS",
     "VariantGuidance",
     "ViduS3ResidentWorker",
+    "active_references_at",
     "adopt_project_file",
     "audio_vae_dir",
     "backbone_dir",
@@ -196,7 +201,10 @@ __all__ = [
     "run_editing",
     "save_project",
     "stop",
+    "summarize_segment_preview",
     "text_encoder_dir",
+    "validate_avatar_segment",
+    "validate_editing_prompt",
     "venv_dir",
     "video_vae_path",
     "vram_guidance",

@@ -130,8 +130,9 @@ class WindowRunner:
         return self.projects.create(owner, selection.key, video, data, plans)
 
     def store_editor(self, project, index, prompt, use_carried, pictures, pins, *,
-                     options=None, originals=None, before=None, save_order=None) -> dict[str, Any]:
-        """Save the editor's filled slots to a window."""
+                     options=None, originals=None, before=None, save_order=None,
+                     vidu_segments=None) -> dict[str, Any]:
+        """Save the editor's filled slots (and optional Vidu S3 timed segments) to a project."""
         kept = [(slot, path, pin) for slot, (path, pin) in enumerate(zip(pictures, pins), 1) if path]
         stored = [store_picture(project, path) for _slot, path, _pin in kept]
         stored_before: list[dict[str, Any] | None] | None = None
@@ -147,6 +148,28 @@ class WindowRunner:
                 else:
                     stored_before.append(None)
 
+        stored_vidu_segments: list[dict[str, Any]] | None = None
+        if vidu_segments is not None:
+            stored_vidu_segments = []
+            for seg in vidu_segments:
+                if not isinstance(seg, Mapping):
+                    continue
+                tr = seg.get("time_range")
+                if isinstance(tr, (list, tuple)) and len(tr) == 2:
+                    start_v, end_v = float(tr[0]), float(tr[1])
+                else:
+                    start_v, end_v = float(seg.get("start") or 0.0), float(seg.get("end") or 0.0)
+                seg_refs: list[str] = []
+                for ref in (seg.get("references") or ()):
+                    if ref and Path(str(ref)).is_file():
+                        seg_refs.append(store_picture(project, str(ref)))
+                stored_vidu_segments.append({
+                    "time_range": [round(start_v, 3), round(end_v, 3)],
+                    "request": str(seg.get("request") or ""),
+                    "prompt": str(seg.get("prompt") or ""),
+                    "references": seg_refs[:2],
+                })
+
         def update(current):
             window = current["windows"][int(index)]
             if _accept_editor_save(window, save_order):
@@ -158,6 +181,8 @@ class WindowRunner:
                     window["before"] = stored_before
             if options is not None and _accept_editor_save(current, save_order):
                 save_options(current, options)
+            if stored_vidu_segments is not None:
+                current["vidu_segments"] = stored_vidu_segments
 
         return self.projects.edit(project, update)
 
