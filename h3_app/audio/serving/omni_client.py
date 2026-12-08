@@ -255,6 +255,10 @@ class OmniBreezeServer:
                 cmd.extend(["--stage-overrides", BREEZE_SLEEP_STAGE_OVERRIDES])
 
             env = worker_env.worker_env()
+            venv_bin = str(self.venv_dir / ("Scripts" if os.name == "nt" else "bin"))
+            env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
+            env.update(worker_env.compiler_env(env))
+            env.update(worker_env.cuda_toolkit_env(env, venv=self.venv_dir))
             profile = gpu_profile()
             cache_dir = self.data_dir / "cache"
             if profile != "default":

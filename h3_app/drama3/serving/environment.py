@@ -18,7 +18,7 @@ from h3_requirements import (
 )
 
 from h3_app.errors import H3Error
-from h3_app.workers.env import SCRUBBED_ENV, compiler_env, setup_lock, uv_command
+from h3_app.workers.env import SCRUBBED_ENV, compiler_env, cuda_toolkit_env, setup_lock, uv_command
 from h3_gpu import CPU_ONLY_MESSAGE, is_cpu_only
 
 __all__ = ["compiler_env", "install_env", "is_ready", "prepare", "uv_command"]
@@ -65,6 +65,7 @@ def install_env(venv: Path) -> dict[str, str]:
         PATH=str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", ""),
     )
     env.update(compiler_env(env))
+    env.update(cuda_toolkit_env(env, venv=Path(venv)))
     return env
 
 

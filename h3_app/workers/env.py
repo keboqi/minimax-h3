@@ -50,6 +50,212 @@ def compiler_env(env=None) -> dict[str, str]:
     return {}
 
 
+def _path_in_venv(candidate: Path, venv: Path | None) -> bool:
+    if venv is None:
+        return False
+    roots = {venv}
+    try:
+        roots.add(venv.resolve())
+    except OSError:
+        pass
+    probes = {candidate}
+    try:
+        probes.add(candidate.resolve())
+    except OSError:
+        pass
+    for probe in probes:
+        for root in roots:
+            if probe == root or root in probe.parents:
+                return True
+    return False
+
+
+def _has_cuda_headers(root: Path) -> bool:
+    if (root / "include" / "cuda_runtime.h").is_file():
+        return True
+    targets = root / "targets"
+    if targets.is_dir():
+        try:
+            return any((target / "include" / "cuda_runtime.h").is_file()
+                       for target in targets.iterdir() if target.is_dir())
+        except OSError:
+            return False
+    return False
+
+
+def _is_complete_cuda_toolkit(root: Path) -> bool:
+    nvcc = root / "bin" / "nvcc"
+    return nvcc.is_file() and os.access(nvcc, os.X_OK) and _has_cuda_headers(root)
+
+
+def _cuda_version_key(path: Path) -> tuple[int, ...]:
+    suffix = path.name[len("cuda-"):] if path.name.startswith("cuda-") else ""
+    parts: list[int] = []
+    for token in suffix.split("."):
+        if token.isdigit():
+            parts.append(int(token))
+        else:
+            break
+    return tuple(parts)
+
+
+def _default_posix_cuda_roots() -> tuple[Path, ...]:
+    roots: list[Path] = [Path("/usr/local/cuda")]
+    usr_local = Path("/usr/local")
+    try:
+        if usr_local.is_dir():
+            versioned = [p for p in usr_local.glob("cuda-*") if p.is_dir()]
+            versioned.sort(key=_cuda_version_key, reverse=True)
+            roots.extend(versioned)
+    except OSError:
+        pass
+    roots.extend((Path("/opt/cuda"), Path("/usr/lib/cuda"), Path("/usr")))
+    return tuple(roots)
+
+
+def _discover_cuda_toolkit(
+    env: dict[str, str],
+    *,
+    venv: Path | None = None,
+    search_roots: tuple[Path, ...] | None = None,
+) -> Path | None:
+    """Find a complete host CUDA toolkit (``bin/nvcc`` + ``cuda_runtime.h``), adapting to the server's native env."""
+    # 1. Respect an already-configured CUDA_HOME / CUDA_PATH when it is complete and not a headerless venv.
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        raw = str(env.get(key) or "").strip()
+        if raw:
+            cand = Path(raw)
+            if not _path_in_venv(cand, venv) and _is_complete_cuda_toolkit(cand):
+                return cand
+
+    # 2. Discover from the server's native PATH (skipping the isolated venv's own bin/nvcc stub).
+    for entry in str(env.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip()
+        if not entry:
+            continue
+        bin_dir = Path(entry)
+        if _path_in_venv(bin_dir, venv):
+            continue
+        nvcc = bin_dir / "nvcc"
+        if not (nvcc.is_file() and os.access(nvcc, os.X_OK)):
+            continue
+        candidates = [bin_dir.parent]
+        try:
+            resolved_root = nvcc.resolve().parent.parent
+            if resolved_root not in candidates:
+                candidates.append(resolved_root)
+        except OSError:
+            pass
+        for cand in candidates:
+            if not _path_in_venv(cand, venv) and _is_complete_cuda_toolkit(cand):
+                return cand
+
+    # 3. Probe standard system CUDA locations when native PATH omitted CUDA (e.g. systemd / non-login shell).
+    roots = _default_posix_cuda_roots() if search_roots is None else search_roots
+    seen: set[Path] = set()
+    for cand in roots:
+        if cand in seen or _path_in_venv(cand, venv):
+            continue
+        seen.add(cand)
+        if _is_complete_cuda_toolkit(cand):
+            return cand
+    return None
+
+
+def _venv_cuda_wheel_includes(venv: Path) -> list[str]:
+    """Return include dirs containing ``cuda_runtime.h`` from pip NVIDIA wheels inside ``venv``."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for pattern in (
+        "lib/python*/site-packages/nvidia/*/include/cuda_runtime.h",
+        "lib/python*/site-packages/nvidia/*/targets/*/include/cuda_runtime.h",
+    ):
+        try:
+            matches = sorted(venv.glob(pattern))
+        except OSError:
+            continue
+        for header in matches:
+            inc = str(header.parent)
+            if inc not in seen:
+                seen.add(inc)
+                found.append(inc)
+    return found
+
+
+def cuda_toolkit_env(
+    env: dict[str, str] | None = None,
+    *,
+    venv: Path | None = None,
+    search_roots: tuple[Path, ...] | None = None,
+) -> dict[str, str]:
+    """Resolve ``CUDA_HOME`` / ``PATH`` so FlashInfer & PyTorch JIT use the server's native CUDA toolkit.
+
+    Isolated venvs often pull in pip's ``nvidia-cuda-nvcc`` binary into ``venv/bin/nvcc`` without
+    installing ``cuda_runtime.h`` under ``venv/include``. When ``venv/bin`` is prepended to ``PATH``
+    and ``CUDA_HOME`` is unset, FlashInfer resolves ``nvcc`` to ``venv/bin/nvcc`` and fails with
+    ``fatal error: cuda_runtime.h: No such file or directory``.
+
+    Adapts to each host's native setup:
+    1. Preserves valid ``CUDA_HOME`` / ``CUDA_PATH``.
+    2. Otherwise picks the toolkit for the host's native ``PATH`` ``nvcc`` (ignoring ``venv/bin``).
+    3. Otherwise probes standard system CUDA installs (``/usr/local/cuda``, newest ``cuda-*``, etc.).
+    4. On driver-only hosts with no system toolkit, exposes pip wheel CUDA headers via ``CPATH``.
+    """
+    if os.name != "posix" and search_roots is None:
+        return {}
+    base = dict(os.environ if env is None else env)
+    venv_path = Path(venv) if venv is not None else None
+    toolkit = _discover_cuda_toolkit(base, venv=venv_path, search_roots=search_roots)
+
+    if toolkit is not None:
+        updates: dict[str, str] = {}
+        toolkit_str = str(toolkit)
+        if base.get("CUDA_HOME") != toolkit_str:
+            updates["CUDA_HOME"] = toolkit_str
+        raw_cuda_path = str(base.get("CUDA_PATH") or "").strip()
+        if raw_cuda_path and (
+            _path_in_venv(Path(raw_cuda_path), venv_path) or not _is_complete_cuda_toolkit(Path(raw_cuda_path))
+        ):
+            updates["CUDA_PATH"] = toolkit_str
+
+        toolkit_bin = toolkit / "bin"
+        toolkit_bin_str = str(toolkit_bin)
+        entries = [p for p in str(base.get("PATH") or "").split(os.pathsep) if p]
+        venv_shadows_nvcc = venv_path is not None and (venv_path / "bin" / "nvcc").is_file()
+        dedicated_cuda_bin = not any(
+            (toolkit_bin / name).exists() for name in ("python", "python3", "pip", "ninja")
+        )
+        if venv_shadows_nvcc and dedicated_cuda_bin:
+            # Keep the real CUDA bin ahead of venv/bin so bare `nvcc` never hits the headerless wheel stub,
+            # while never shadowing venv's python/pip/ninja.
+            deduped = [toolkit_bin_str] + [p for p in entries if p != toolkit_bin_str]
+            new_path = os.pathsep.join(deduped)
+            if new_path != base.get("PATH"):
+                updates["PATH"] = new_path
+        else:
+            already_present = toolkit_bin_str in entries
+            if not already_present:
+                try:
+                    resolved_bin = toolkit_bin.resolve()
+                    already_present = any(Path(p).resolve() == resolved_bin for p in entries)
+                except OSError:
+                    already_present = False
+            if not already_present:
+                updates["PATH"] = os.pathsep.join(entries + [toolkit_bin_str])
+        return updates
+
+    # Driver-only server fallback: no system CUDA toolkit found, but venv has pip nvcc + wheel headers.
+    if venv_path is not None and (venv_path / "bin" / "nvcc").is_file():
+        wheel_includes = _venv_cuda_wheel_includes(venv_path)
+        if wheel_includes:
+            existing = [p for p in str(base.get("CPATH") or "").split(os.pathsep) if p]
+            merged = existing + [inc for inc in wheel_includes if inc not in existing]
+            new_cpath = os.pathsep.join(merged)
+            if new_cpath != base.get("CPATH"):
+                return {"CPATH": new_cpath}
+    return {}
+
+
 @contextlib.contextmanager
 def setup_lock(path: Path):
     """Serialize setup of one venv across processes (POSIX file lock)."""

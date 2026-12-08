@@ -134,3 +134,130 @@ class WorkerEnvironmentTests(unittest.TestCase):
             self.assertTrue(any("Installing Python packages" in text for text in updates))
             self.assertTrue(any("Checking installed package imports" in text for text in updates))
             self.assertTrue(all(call.kwargs["report"] == updates.append for call in install.call_args_list))
+
+
+def _make_cuda_toolkit(root: Path, *, targets_arch: str | None = None, shared_bin_python: bool = False) -> Path:
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    nvcc = root / "bin" / "nvcc"
+    nvcc.write_text("#!/bin/sh\n", encoding="utf-8")
+    nvcc.chmod(0o755)
+    if shared_bin_python:
+        (root / "bin" / "python3").write_text("", encoding="utf-8")
+    inc = (root / "targets" / targets_arch / "include") if targets_arch else (root / "include")
+    inc.mkdir(parents=True, exist_ok=True)
+    (inc / "cuda_runtime.h").write_text("/* cuda */\n", encoding="utf-8")
+    return root
+
+
+def _make_venv_with_nvcc_stub(venv: Path, *, with_wheel_headers: bool = False) -> Path:
+    (venv / "bin").mkdir(parents=True, exist_ok=True)
+    nvcc = venv / "bin" / "nvcc"
+    nvcc.write_text("#!/bin/sh\n", encoding="utf-8")
+    nvcc.chmod(0o755)
+    (venv / "bin" / "python").write_text("", encoding="utf-8")
+    (venv / "bin" / "ninja").write_text("", encoding="utf-8")
+    if with_wheel_headers:
+        inc = venv / "lib" / "python3.12" / "site-packages" / "nvidia" / "cu13" / "include"
+        inc.mkdir(parents=True, exist_ok=True)
+        (inc / "cuda_runtime.h").write_text("/* wheel cuda */\n", encoding="utf-8")
+    return venv
+
+
+class CudaToolkitEnvTests(unittest.TestCase):
+    def test_native_path_nvcc_wins_over_headerless_venv_nvcc_stub(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cuda = _make_cuda_toolkit(root / "usr_local_cuda")
+            venv = _make_venv_with_nvcc_stub(root / "vllm-omni-venv")
+            base_env = {"PATH": env.os.pathsep.join((str(venv / "bin"), str(cuda / "bin"), "/usr/bin"))}
+            updates = env.cuda_toolkit_env(base_env, venv=venv, search_roots=())
+            self.assertEqual(updates["CUDA_HOME"], str(cuda))
+            path_parts = updates["PATH"].split(env.os.pathsep)
+            self.assertEqual(path_parts[0], str(cuda / "bin"))
+            self.assertEqual(path_parts[1], str(venv / "bin"))
+
+    def test_preserves_valid_explicit_cuda_home_over_native_path(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            custom_cuda = _make_cuda_toolkit(root / "opt_cuda_13_1")
+            other_cuda = _make_cuda_toolkit(root / "usr_local_cuda")
+            venv = _make_venv_with_nvcc_stub(root / "venv")
+            base_env = {
+                "CUDA_HOME": str(custom_cuda),
+                "PATH": env.os.pathsep.join((str(venv / "bin"), str(other_cuda / "bin"))),
+            }
+            updates = env.cuda_toolkit_env(base_env, venv=venv, search_roots=(other_cuda,))
+            self.assertNotIn("CUDA_HOME", updates)  # already set to custom_cuda
+            self.assertEqual(updates["PATH"].split(env.os.pathsep)[0], str(custom_cuda / "bin"))
+
+    def test_shared_bin_toolkit_sets_cuda_home_without_shadowing_venv_python(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            conda_cuda = _make_cuda_toolkit(
+                root / "conda_env", targets_arch="x86_64-linux", shared_bin_python=True
+            )
+            venv = _make_venv_with_nvcc_stub(root / "venv")
+            base_env = {"PATH": env.os.pathsep.join((str(venv / "bin"), str(conda_cuda / "bin")))}
+            updates = env.cuda_toolkit_env(base_env, venv=venv, search_roots=())
+            self.assertEqual(updates["CUDA_HOME"], str(conda_cuda))
+            self.assertNotIn("PATH", updates)  # venv/bin stays first when toolkit bin contains python3
+
+    def test_fallback_probes_standard_roots_when_path_and_cuda_home_are_missing_or_broken(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cuda = _make_cuda_toolkit(root / "cuda-13.0")
+            venv = _make_venv_with_nvcc_stub(root / "venv")
+            base_env = {
+                "CUDA_HOME": str(venv),  # broken: headerless venv
+                "CUDA_PATH": str(root / "nonexistent"),
+                "PATH": str(venv / "bin"),
+            }
+            updates = env.cuda_toolkit_env(base_env, venv=venv, search_roots=(root / "missing", cuda))
+            self.assertEqual(updates["CUDA_HOME"], str(cuda))
+            self.assertEqual(updates["CUDA_PATH"], str(cuda))
+            self.assertEqual(updates["PATH"].split(env.os.pathsep)[0], str(cuda / "bin"))
+
+    def test_driver_only_server_exposes_venv_wheel_cuda_headers_via_cpath(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            venv = _make_venv_with_nvcc_stub(root / "venv", with_wheel_headers=True)
+            base_env = {"PATH": str(venv / "bin")}
+            updates = env.cuda_toolkit_env(base_env, venv=venv, search_roots=())
+            self.assertNotIn("CUDA_HOME", updates)
+            self.assertIn("cuda_runtime.h", str(Path(updates["CPATH"]) / "cuda_runtime.h"))
+            self.assertTrue((Path(updates["CPATH"]) / "cuda_runtime.h").is_file())
+
+    def test_cuda_version_key_orders_newest_first(self):
+        names = [Path("/usr/local/cuda-12.8"), Path("/usr/local/cuda-13.0"), Path("/usr/local/cuda-12.10"), Path("/usr/local/cuda-13")]
+        ordered = sorted(names, key=env._cuda_version_key, reverse=True)
+        self.assertEqual([p.name for p in ordered], ["cuda-13.0", "cuda-13", "cuda-12.10", "cuda-12.8"])
+
+    def test_haru_startup_error_excerpt_preserves_tail_of_long_worker_traceback(self):
+        from h3_app.config import RuntimeConfig
+        from h3_app.podcast.haru_serving import HaruServerConfig, ManagedHaruServer
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_path = root / "haru.log"
+            lines = ["INFO loading weights"]
+            lines.append("(Worker pid=123) ERROR [multiproc_executor.py:1223] WorkerProc hit an exception.")
+            for i in range(90):
+                lines.append(f"(Worker pid=123) ERROR [multiproc_executor.py:1223]   frame {i}")
+            lines.append("(Worker pid=123) ERROR [multiproc_executor.py:1223] fatal error: cuda_runtime.h: No such file or directory")
+            lines.append("(APIServer pid=100) INFO shutting down")
+            log_path.write_text("\n".join(lines), encoding="utf-8")
+
+            runtime = RuntimeConfig(
+                script_dir=root,
+                comfy_url="http://127.0.0.1:8188",
+                comfy_dir=root,
+                models_config=root / "models.yaml",
+                outputs_dir=root,
+            )
+            srv = ManagedHaruServer(runtime, HaruServerConfig())
+            srv.log_path = log_path
+            excerpt = srv.startup_error_excerpt(60)
+            self.assertIn("WorkerProc hit an exception", excerpt)
+            self.assertIn("... (traceback truncated) ...", excerpt)
+            self.assertIn("fatal error: cuda_runtime.h: No such file or directory", excerpt)
+            self.assertNotIn("APIServer", excerpt)

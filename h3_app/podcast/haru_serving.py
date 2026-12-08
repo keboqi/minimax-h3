@@ -233,6 +233,7 @@ def _haru_vllm_env(venv: Path) -> dict[str, str]:
     env["PATH"] = str(Path(venv) / "bin") + os.pathsep + os.environ.get("PATH", "")
     env["VLLM_OMNI_TARGET_DEVICE"] = "cuda"
     env.update(worker_env.compiler_env(env))
+    env.update(worker_env.cuda_toolkit_env(env, venv=Path(venv)))
     return env
 
 
@@ -813,6 +814,25 @@ class ManagedHaruServer:
         )
         for idx, line in enumerate(cleaned):
             if any(m in line for m in markers):
+                # Chained worker tracebacks (e.g. FlashInfer ninja build failures) often exceed 60 lines,
+                # with the actual compiler error at the bottom of the worker block. Preserve both ends.
+                block_end = idx + 1
+                prefix = ""
+                if line.startswith("(") and ")" in line:
+                    prefix = line.split(")", 1)[0] + ")"
+                if prefix:
+                    scan_cap = min(len(cleaned), idx + max(lines * 4, 240))
+                    while block_end < scan_cap and cleaned[block_end].startswith(prefix):
+                        block_end += 1
+                if block_end - idx > lines:
+                    tail_count = min(24, max(8, lines // 2))
+                    head_count = max(1, lines - tail_count - 1)
+                    excerpt = (
+                        cleaned[idx : idx + head_count]
+                        + ["... (traceback truncated) ..."]
+                        + cleaned[block_end - tail_count : block_end]
+                    )
+                    return "\n".join(excerpt)
                 end = min(len(cleaned), idx + lines)
                 return "\n".join(cleaned[idx:end])
         return "\n".join(cleaned[-lines:])
