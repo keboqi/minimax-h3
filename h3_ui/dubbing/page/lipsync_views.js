@@ -47,6 +47,18 @@ export function engineSettingsHtml() {
       </label>
       ${feather}`;
   }
+  if (lsState.engine === "tbdub") {
+    const isTeacher = lsState.tbdubMode === "teacher";
+    return `
+      <div class="field">
+        <span class="field-label">TBDub model</span>
+        <div class="seg" role="group" aria-label="TBDub model variant">
+          <button type="button" data-ls-tbdub-mode="student" aria-pressed="${!isTeacher}">Student · 2-step</button>
+          <button type="button" data-ls-tbdub-mode="teacher" aria-pressed="${isTeacher}">Teacher · 30-step</button>
+        </div>
+      </div>
+      ${feather}`;
+  }
   return `
     <label class="field">
       <span class="field-label">Denoise strength <span class="mono" data-ls-out="strength">${formatSettingOut("strength", lsState.strength)}</span></span>
@@ -407,7 +419,7 @@ export function onboardingHtml(app, ls, data, detectReason) {
           <div class="ls-onboard-step">
             <span class="ls-step-kicker">2 · Per-shot takes</span>
             <strong>Fix faces &amp; render selectively</strong>
-            <span class="muted small">Preview each shot with dubbed audio and mix H3, MuseTalk, or LatentSync takes.</span>
+            <span class="muted small">Preview each shot with dubbed audio and mix H3, MuseTalk, LatentSync, or TBDub takes.</span>
           </div>
           <div class="ls-onboard-step">
             <span class="ls-step-kicker">3 · Fast splice</span>

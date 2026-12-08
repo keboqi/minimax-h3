@@ -998,6 +998,7 @@ function renderShotsPayload(app, shotKeys, {fresh = true, engineOverride = ""} =
     bbox_shift: lsState.bboxShift,
     inference_steps: lsState.inferenceSteps,
     guidance_scale: lsState.guidanceScale,
+    tbdub_mode: lsState.tbdubMode,
   };
 }
 
@@ -1114,6 +1115,20 @@ export function bindLipSync(app) {
         lsState.engine = nextEngine;
         saveLsSettings();
         patchEngineUI();
+      }
+      return;
+    }
+
+    const tbdubModeBtn = event.target.closest("[data-ls-tbdub-mode]");
+    if (tbdubModeBtn) {
+      const nextMode = tbdubModeBtn.dataset.lsTbdubMode === "teacher" ? "teacher" : "student";
+      if (nextMode !== lsState.tbdubMode) {
+        lsState.tbdubMode = nextMode;
+        saveLsSettings();
+        for (const btn of document.querySelectorAll("[data-ls-tbdub-mode]")) {
+          btn.setAttribute("aria-pressed", String(btn.dataset.lsTbdubMode === lsState.tbdubMode));
+        }
+        patchEngineSummaryLabels();
       }
       return;
     }
@@ -1239,6 +1254,7 @@ export function bindLipSync(app) {
         bbox_shift: lsState.bboxShift,
         inference_steps: lsState.inferenceSteps,
         guidance_scale: lsState.guidanceScale,
+        tbdub_mode: lsState.tbdubMode,
         min_face_size: lsState.minFaceSize / 100,
         max_face_size: lsState.maxFaceSize / 100,
       });

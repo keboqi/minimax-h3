@@ -197,6 +197,7 @@ def install_lipsync_routes(app: FastAPI, ctx) -> None:
             bbox_shift=body.get("bbox_shift"),
             inference_steps=body.get("inference_steps"),
             guidance_scale=body.get("guidance_scale"),
+            tbdub_mode=body.get("tbdub_mode"),
         )
         h3_refinement = None
         if h3_values is not None and (engine or "h3") == "h3":
@@ -258,6 +259,7 @@ def install_lipsync_routes(app: FastAPI, ctx) -> None:
                     bbox_shift=validated_options.get("bbox_shift"),
                     inference_steps=validated_options.get("inference_steps"),
                     guidance_scale=validated_options.get("guidance_scale"),
+                    tbdub_mode=validated_options.get("tbdub_mode"),
                     refinement=h3_refinement,
                 ),
                 values, reader(1, file_index=0), session_id=session_id, dub_video=dub.name,
@@ -345,6 +347,7 @@ def install_lipsync_routes(app: FastAPI, ctx) -> None:
                     bbox_shift=validated_options.get("bbox_shift"),
                     inference_steps=validated_options.get("inference_steps"),
                     guidance_scale=validated_options.get("guidance_scale"),
+                    tbdub_mode=validated_options.get("tbdub_mode"),
                     refinement=h3_refinement,
                 ),
                 [session_id, shot_keys, strength, feather, str(dub), revision],

@@ -855,8 +855,8 @@ image = image.run_commands(
     f"{(DUB_TOOLS_VENV / DUB_TOOLS_READY_MARKER).as_posix()}",
 )
 
-# MuseTalk 1.5 and LatentSync 1.6 lip-sync backends share one isolated diffusers 0.32.2
-# environment beside ComfyUI. Model checkpoints download lazily on first use.
+# MuseTalk 1.5, LatentSync 1.6, and TBDub lip-sync backends share one isolated
+# diffusers 0.32.2 environment beside ComfyUI. Model checkpoints download lazily on first use.
 image = image.run_commands(
     *(f"CC=gcc CXX=g++ {shlex.join(command)}" for command in lip_sync_install_commands(LIP_SYNC_VENV)),
     f"echo {lip_sync_fingerprint()} > "

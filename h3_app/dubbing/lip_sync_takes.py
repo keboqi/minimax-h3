@@ -45,7 +45,7 @@ def window_cache_key(
 ) -> str:
     """Deterministic key for caching one rendered window so retries/edits skip unchanged shots."""
     payload = {
-        "version": {"h3": 7, "musetalk": 7}.get(engine, 5),
+        "version": {"h3": 7, "musetalk": 7, "tbdub": 1}.get(engine, 5),
         "engine": str(engine),
         "dub": video_fingerprint(dub),
         "window": [
@@ -217,6 +217,7 @@ def _settings_snapshot(
     bbox_shift: int,
     inference_steps: int,
     guidance_scale: float,
+    tbdub_mode: str = "student",
 ) -> dict[str, Any]:
     return {
         "strength": round(float(strength), 3) if engine == "h3" else None,
@@ -224,6 +225,7 @@ def _settings_snapshot(
         "bbox_shift": int(bbox_shift) if engine == "musetalk" else None,
         "inference_steps": int(inference_steps) if engine == "latentsync" else None,
         "guidance_scale": round(float(guidance_scale), 2) if engine == "latentsync" else None,
+        "tbdub_mode": str(tbdub_mode) if engine == "tbdub" else None,
     }
 
 

@@ -738,9 +738,13 @@ MUSETALK_REPO = "https://github.com/TMElyralab/MuseTalk.git"
 MUSETALK_REF = "2536eaf06b85f775d8e04b7fd81bf6699155a58d"
 LATENTSYNC_REPO = "https://github.com/bytedance/LatentSync.git"
 LATENTSYNC_REF = "a229c3948406bc2cf6eaf4873e662e70c6a04746"
-# MuseTalk 1.5 and LatentSync 1.6 share one CUDA 13 environment on diffusers 0.32.2
-# (ComfyUI uses >=0.36). MuseTalk's OpenMMLab detection is replaced by MediaPipe /
-# InsightFace so no mmcv/mmdet/mmpose C++ extensions are built against Torch 2.11.
+TBDUB_REPO = "https://github.com/TaoLiveAIGC/TBDub.git"
+TBDUB_REF = "19e18e4ba8e2a19e6716cb38110ee2de1dae9bb3"
+# MuseTalk 1.5, LatentSync 1.6, and TBDub V1.1 share one CUDA 13 environment on
+# diffusers 0.32.2 (ComfyUI uses >=0.36). MuseTalk's OpenMMLab detection is
+# replaced by MediaPipe / InsightFace so no mmcv/mmdet/mmpose C++ extensions are
+# built against Torch 2.11. TBDub's vendored diffsynth stack runs cleanly on the
+# same Torch, Transformers, Diffusers, and MediaPipe 0.10.21 stack.
 LIP_SYNC_REQUIREMENTS = (
     f"torch=={TORCH_VERSION}",
     f"torchvision=={TORCHVISION_VERSION}",
@@ -756,6 +760,8 @@ LIP_SYNC_REQUIREMENTS = (
     "omegaconf",
     f"opencv-python-headless=={OPENCV_VERSION}",
     "pillow<13",
+    "scikit-image==0.25.2",
+    "sentencepiece",
     "soundfile",
     "librosa",
     "safetensors",
@@ -784,24 +790,31 @@ LIP_SYNC_REQUIREMENTS = (
 )
 LIP_SYNC_MEDIAPIPE_REQUIREMENT = "mediapipe==0.10.21"
 LIP_SYNC_SMOKE = (
-    "import os, sys, torch, diffusers, transformers, cv2, mediapipe, insightface; "
+    "import os, sys, types, torch, diffusers, transformers, cv2, mediapipe, insightface, skimage.color; "
+    "from mediapipe.tasks import python as _mp_python; "
+    "from mediapipe.tasks.python import vision as _mp_vision; "
     "assert torch.version.cuda, 'Lip-sync runtime installed CPU-only Torch'; "
-    "assert hasattr(mediapipe, 'solutions'), 'mediapipe.solutions is required by LatentSync'; "
+    "assert hasattr(mediapipe, 'solutions'), 'mediapipe.solutions is required by LatentSync and TBDub'; "
+    "assert hasattr(_mp_vision, 'FaceLandmarker'), 'mediapipe FaceLandmarker is required by TBDub'; "
     "mediapipe.solutions.face_mesh.FaceMesh().close(); "
     "mediapipe.solutions.face_detection.FaceDetection().close(); "
     "src = os.environ.get('H3_LIP_SYNC_SRC_DIR'); "
-    "src and [sys.path.insert(0, os.path.join(src, name)) for name in ('musetalk', 'latentsync')]; "
+    "src and [sys.path.insert(0, os.path.join(src, name)) for name in ('musetalk', 'latentsync', 'tbdub')]; "
+    "ms = types.ModuleType('modelscope'); ms.snapshot_download = lambda *a, **k: None; "
+    "sys.modules.setdefault('modelscope', ms); "
     "import musetalk.models.unet, musetalk.models.vae, musetalk.utils.audio_processor, "
     "musetalk.utils.face_parsing, musetalk.utils.blending, "
-    "latentsync.models.unet, latentsync.pipelines.lipsync_pipeline, latentsync.whisper.audio2feature"
+    "latentsync.models.unet, latentsync.pipelines.lipsync_pipeline, latentsync.whisper.audio2feature, "
+    "diffsynth.pipelines.tbdub, diffsynth.models.tbdub_dit, diffsynth.models.wan_video_vae, "
+    "diffsynth.thirdparties.audio_processor, preprocessing, video_utils, runtime_config"
 )
 
 
-def lip_sync_src_dirs(venv: str | Path) -> tuple[Path, Path, Path]:
-    """Return ``(src_root, musetalk_dir, latentsync_dir)`` beside ``venv``."""
+def lip_sync_src_dirs(venv: str | Path) -> tuple[Path, Path, Path, Path]:
+    """Return ``(src_root, musetalk_dir, latentsync_dir, tbdub_dir)`` beside ``venv``."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     source_root = base.with_name(base.name + "-src")
-    return source_root, source_root / "musetalk", source_root / "latentsync"
+    return source_root, source_root / "musetalk", source_root / "latentsync", source_root / "tbdub"
 
 
 def lip_sync_fingerprint() -> str:
@@ -814,6 +827,8 @@ def lip_sync_fingerprint() -> str:
         MUSETALK_REF,
         LATENTSYNC_REPO,
         LATENTSYNC_REF,
+        TBDUB_REPO,
+        TBDUB_REF,
         *LIP_SYNC_REQUIREMENTS,
         LIP_SYNC_MEDIAPIPE_REQUIREMENT,
         TORCH_INDEX,
@@ -823,15 +838,16 @@ def lip_sync_fingerprint() -> str:
 
 
 def lip_sync_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
-    """Install steps for the MuseTalk 1.5 + LatentSync 1.6 worker environment."""
+    """Install steps for the MuseTalk 1.5 + LatentSync 1.6 + TBDub worker environment."""
     base = venv if isinstance(venv, PurePath) else Path(venv)
     python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
-    source_root, musetalk_dir, latentsync_dir = lip_sync_src_dirs(base)
+    source_root, musetalk_dir, latentsync_dir, tbdub_dir = lip_sync_src_dirs(base)
     musetalk = str(musetalk_dir)
     latentsync = str(latentsync_dir)
+    tbdub = str(tbdub_dir)
     clear_sources = (
         "import pathlib, shutil; "
-        f"[shutil.rmtree(p, ignore_errors=True) for p in (pathlib.Path({musetalk!r}), pathlib.Path({latentsync!r}))]; "
+        f"[shutil.rmtree(p, ignore_errors=True) for p in (pathlib.Path({musetalk!r}), pathlib.Path({latentsync!r}), pathlib.Path({tbdub!r}))]; "
         f"pathlib.Path({str(source_root)!r}).mkdir(parents=True, exist_ok=True)"
     )
     smoke = (
@@ -846,6 +862,8 @@ def lip_sync_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> l
         ["git", "-C", musetalk, "checkout", "--detach", MUSETALK_REF],
         ["git", "clone", "--filter=blob:none", LATENTSYNC_REPO, latentsync],
         ["git", "-C", latentsync, "checkout", "--detach", LATENTSYNC_REF],
+        ["git", "clone", "--filter=blob:none", TBDUB_REPO, tbdub],
+        ["git", "-C", tbdub, "checkout", "--detach", TBDUB_REF],
         [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
          "--index-strategy", "unsafe-best-match", *LIP_SYNC_REQUIREMENTS],
         [*uv, "pip", "install", "--python", python, "--no-deps", LIP_SYNC_MEDIAPIPE_REQUIREMENT],
@@ -1141,6 +1159,7 @@ def selftest() -> None:
     assert cmds[0][:2] == ["uv", "venv"]
     assert any("git" in cmd and MUSETALK_REPO in cmd for cmd in cmds)
     assert any("git" in cmd and LATENTSYNC_REPO in cmd for cmd in cmds)
+    assert any("git" in cmd and TBDUB_REPO in cmd for cmd in cmds)
     assert any("diffusers==0.32.2" in cmd for cmd in cmds)
     assert len(kandinsky_imagesr_fingerprint()) == 64
     sr_cmds = kandinsky_imagesr_install_commands(Path("/opt/h3/kandinsky-imagesr-venv"))

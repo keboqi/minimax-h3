@@ -758,6 +758,7 @@ class StudioPageTests(PageTests):
             {"inference_steps": "abc"},
             {"guidance_scale": True},
             {"bbox_shift": "bad"},
+            {"tbdub_mode": "turbo"},
         ):
             bad_opt = self.client.post(f"{API}/lip-sync", json={"session": created.id, **invalid})
             self.assertEqual(bad_opt.status_code, 400)
@@ -770,6 +771,7 @@ class StudioPageTests(PageTests):
                 "bbox_shift": kwargs.get("bbox_shift"),
                 "inference_steps": kwargs.get("inference_steps"),
                 "guidance_scale": kwargs.get("guidance_scale"),
+                "tbdub_mode": kwargs.get("tbdub_mode"),
                 "runtime": kwargs.get("runtime"),
             })
             out = dub_video.with_name("clip.lipsync.mp4")
@@ -792,12 +794,23 @@ class StudioPageTests(PageTests):
             self.assertEqual(ok.status_code, 200)
             self.assertIsNone(self.wait("lip-sync", created.id)["error"])
 
-        self.assertEqual(len(forwarded), 1)
+            ok_tbdub = self.client.post(f"{API}/lip-sync", json={
+                "session": created.id,
+                "engine": "tbdub",
+                "tbdub_mode": "Teacher",
+                "feather": 9,
+            })
+            self.assertEqual(ok_tbdub.status_code, 200)
+            self.assertIsNone(self.wait("lip-sync", created.id)["error"])
+
+        self.assertEqual(len(forwarded), 2)
         self.assertEqual(forwarded[0]["engine"], "latentsync")
         self.assertEqual(forwarded[0]["bbox_shift"], 15)
         self.assertEqual(forwarded[0]["inference_steps"], 50)
         self.assertEqual(forwarded[0]["guidance_scale"], 3.0)
         self.assertIs(forwarded[0]["runtime"], self.runtime)
+        self.assertEqual(forwarded[1]["engine"], "tbdub")
+        self.assertEqual(forwarded[1]["tbdub_mode"], "teacher")
 
     def test_lip_sync_endpoint_forwards_h3_settings_for_h3_engine_only(self):
         import json as _json

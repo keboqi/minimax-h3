@@ -49,11 +49,13 @@ DEFAULT_MAX_GAP_SECONDS = 0.8
 DEFAULT_MAX_WINDOW_SECONDS = 12.0
 DEFAULT_MIN_FACE_SIZE = 0.0
 DEFAULT_MAX_FACE_SIZE = 1.0
-LIP_SYNC_ENGINES = ("h3", "musetalk", "latentsync")
+LIP_SYNC_ENGINES = ("h3", "musetalk", "latentsync", "tbdub")
 DEFAULT_LIP_SYNC_ENGINE = "h3"
 DEFAULT_MUSETALK_BBOX_SHIFT = 0
 DEFAULT_LATENTSYNC_STEPS = 20
 DEFAULT_LATENTSYNC_GUIDANCE = 1.5
+TBDUB_MODES = ("student", "teacher")
+DEFAULT_TBDUB_MODE = "student"
 _MIN_TURN_SECONDS = 1.0 / FPS
 WINDOW_CACHE_DIR = "lip_sync_cache"
 TAKES_DIR = "lip_sync_takes"
@@ -96,6 +98,7 @@ def validate_lip_sync_options(
     bbox_shift: Any = None,
     inference_steps: Any = None,
     guidance_scale: Any = None,
+    tbdub_mode: Any = None,
 ) -> dict[str, Any]:
     """Validate and clamp optional engine-specific lip-sync parameters."""
     options: dict[str, Any] = {}
@@ -105,6 +108,11 @@ def validate_lip_sync_options(
         options["inference_steps"] = max(5, min(50, int(round(_finite_number(inference_steps, "Diffusion steps")))))
     if guidance_scale is not None:
         options["guidance_scale"] = max(1.0, min(3.0, _finite_number(guidance_scale, "Guidance scale")))
+    if tbdub_mode is not None:
+        normalized = str(tbdub_mode).strip().lower()
+        if normalized not in TBDUB_MODES:
+            raise H3Error(f"Unsupported TBDub mode: {tbdub_mode!r}. Choose one of {', '.join(TBDUB_MODES)}.")
+        options["tbdub_mode"] = normalized
     return options
 
 

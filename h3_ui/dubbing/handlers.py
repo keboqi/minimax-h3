@@ -1047,6 +1047,7 @@ class DubbingHandlers:
         bbox_shift=None,
         inference_steps=None,
         guidance_scale=None,
+        tbdub_mode=None,
         min_face_size=None,
         max_face_size=None,
         refinement: dict[str, Any] | None = None,
@@ -1055,6 +1056,7 @@ class DubbingHandlers:
             bbox_shift=bbox_shift,
             inference_steps=inference_steps,
             guidance_scale=guidance_scale,
+            tbdub_mode=tbdub_mode,
         )
         if engine is not None:
             extra["engine"] = validate_lip_sync_engine(engine)
@@ -1098,7 +1100,7 @@ class DubbingHandlers:
                        expected_video=None, reviewed_revision=None, *,
                        min_face_size=None, max_face_size=None, gemini_api_key=None,
                        engine=None, bbox_shift=None, inference_steps=None, guidance_scale=None,
-                       refinement: dict[str, Any] | None = None):
+                       tbdub_mode=None, refinement: dict[str, Any] | None = None):
         """Run automatic one-click lip sync on the session's latest completed video dub."""
         try:
             if self.services.generation_services is None:
@@ -1112,7 +1114,8 @@ class DubbingHandlers:
             extra = self._lip_sync_render_options(
                 engine=engine, strength=strength, feather=feather,
                 bbox_shift=bbox_shift, inference_steps=inference_steps, guidance_scale=guidance_scale,
-                min_face_size=min_face_size, max_face_size=max_face_size, refinement=refinement,
+                tbdub_mode=tbdub_mode, min_face_size=min_face_size, max_face_size=max_face_size,
+                refinement=refinement,
             )
             if isinstance(manual_overrides, list):
                 manual_overrides = {(shot, speaker): track_id for shot, speaker, track_id in manual_overrides}
@@ -1160,6 +1163,7 @@ class DubbingHandlers:
         bbox_shift=None,
         inference_steps=None,
         guidance_scale=None,
+        tbdub_mode=None,
         refinement: dict[str, Any] | None = None,
     ):
         """Render lip-sync takes for only the selected shot(s) without full video assembly."""
@@ -1173,7 +1177,7 @@ class DubbingHandlers:
             extra = self._lip_sync_render_options(
                 engine=engine, strength=strength, feather=feather,
                 bbox_shift=bbox_shift, inference_steps=inference_steps, guidance_scale=guidance_scale,
-                refinement=refinement,
+                tbdub_mode=tbdub_mode, refinement=refinement,
             )
             for update in render_lip_sync_shots(
                 dub=dub,

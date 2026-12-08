@@ -191,6 +191,150 @@ class LipSyncWorkerRenderTests(unittest.TestCase):
         np.testing.assert_array_equal(rendered[1:], synced[1:])
         self.assertTrue(_is_no_face_error(RuntimeError("Face not detected")))
 
+    def test_tbdub_crop_other_faces_audio_and_render_pipeline(self):
+        from PIL import Image
+        import soundfile as sf
+
+        # Pure helper checks (hukikae-style bystander detection, crop smoothing, and audio prep).
+        others = lip_sync_worker.tbdub_other_face_boxes(
+            [(10, 10, 50, 50), (12, 12, 48, 48), (120, 20, 170, 70)],
+            target_box=(10, 10, 50, 50),
+            width=200,
+            height=100,
+        )
+        self.assertEqual(others, [(116, 16, 174, 74)])
+
+        track = lip_sync_worker.tbdub_crop_track([None, (40, 20, 80, 60), (44, 22, 84, 62)])
+        self.assertEqual(len(track), 3)
+        self.assertTrue(all(side >= 96.0 for _, _, side in track))
+        proj = lip_sync_worker.tbdub_project_box_to_crop((40, 20, 80, 60), track[1])
+        self.assertTrue(0 <= proj[0] < proj[2] <= 512 and 0 <= proj[1] < proj[3] <= 512)
+
+        # _prepare_tbdub_audio: audible clip peak-normalized to 0.9 at 16kHz exact length; silence stays zero.
+        audible_in = self.root / "audible.wav"
+        silent_in = self.root / "silent.wav"
+        sf.write(str(audible_in), np.full(4410, 0.2, dtype=np.float32), 44100)
+        sf.write(str(silent_in), np.zeros(4410, dtype=np.float32), 44100)
+        out_audible = lip_sync_worker._prepare_tbdub_audio(audible_in, 5, self.root / "a16.wav")
+        out_silent = lip_sync_worker._prepare_tbdub_audio(silent_in, 5, self.root / "s16.wav")
+        samples_a, sr_a = sf.read(str(out_audible), dtype="float32")
+        samples_s, sr_s = sf.read(str(out_silent), dtype="float32")
+        self.assertEqual((sr_a, len(samples_a)), (16000, 5 * 640))
+        self.assertAlmostEqual(float(np.abs(samples_a).max()), 0.9, delta=0.02)
+        self.assertEqual((sr_s, len(samples_s)), (16000, 5 * 640))
+        self.assertEqual(float(np.abs(samples_s).max()), 0.0)
+
+        # End-to-end mocked _render_tbdub verifying Student 2-step & bystander exclusion & temporal opacity.
+        frames = [np.full((64, 128, 3), 20, dtype=np.uint8) for _ in range(4)]
+        for frame in frames:
+            frame[10:34, 86:110] = 77  # bystander face region
+        target_box = (16, 16, 40, 40)
+        bystander_box = (86, 10, 110, 34)
+
+        pipeline_calls = []
+
+        class FakeTensor:
+            def __init__(self, shape=(1, 48, 20, 32, 32)):
+                self.shape = shape
+
+            def __getitem__(self, _item):
+                return self
+
+            def clone(self):
+                return self
+
+        class FakeVAE:
+            def decode(self, latents, **_kw):
+                return latents
+
+        class FakePipeline:
+            device = "cuda:0"
+            vae = FakeVAE()
+
+            def __call__(self, **kwargs):
+                pipeline_calls.append(kwargs)
+                return None, {"latents": FakeTensor(), "hubert_feat": "cached-hubert"}
+
+            def load_models_to_device(self, _names):
+                pass
+
+            def vae_output_to_video(self, _decoded):
+                # Return enough frames for preroll + real_length, filled with bright RGB=220.
+                return [Image.fromarray(np.full((512, 512, 3), 220, dtype=np.uint8)) for _ in range(12)]
+
+        fake_video_utils = SimpleNamespace(
+            blend_crop_video_with_ref=lambda gen, _ref, **_kw: gen,
+            color_correction_lab=lambda gen, _ref, **_kw: gen,
+            get_audio_length=lambda _path: 4,
+            get_total_length=lambda _path, **_kw: 77,
+            make_pingpong_indices=lambda n, target: [i % n for i in range(target)],
+            paste_video_back=lambda blended, _raw, _bboxes: blended,
+        )
+        fake_torch = SimpleNamespace(
+            inference_mode=contextlib.nullcontext,
+            cat=lambda segs, dim=0: segs[0],
+        )
+        fake_bundle = {
+            "mode": "student",
+            "base": self.root,
+            "tbdub_dir": self.root,
+            "pipeline": FakePipeline(),
+            "prompt_embedding": "null-emb",
+            "cpu_offload": True,
+            "args": SimpleNamespace(
+                num_student_steps=2,
+                num_inference_steps=30,
+                sigma_shift=1.0,
+                motion_from_latents=True,
+                ref_cfg_scale=2.0,
+                audio_cfg_scale=6.0,
+            ),
+        }
+        raw_pil = [Image.fromarray(np.full((512, 512, 3), 20, dtype=np.uint8)) for _ in range(4)]
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "video_utils": fake_video_utils}), \
+                patch.object(self.worker, "_load_tbdub", return_value=fake_bundle), \
+                patch.object(lip_sync_worker, "_read_video_frames", return_value=(frames, 25.0)), \
+                patch.object(
+                    lip_sync_worker, "_detect_faces_per_frame",
+                    return_value=[[target_box, bystander_box]] * 4,
+                ), \
+                patch.object(
+                    lip_sync_worker, "_preprocess_tbdub_crop",
+                    return_value=(raw_pil, raw_pil, [[0, 0, 512, 512]] * 4, 0),
+                ), \
+                patch.object(lip_sync_worker, "_write_cfr_mp4") as write:
+            res = self.worker.handle({
+                "op": "render_tbdub",
+                "video_path": "input.mp4",
+                "audio_path": str(audible_in),
+                "output_path": str(self.root / "out.mp4"),
+                "fps": 25,
+                "active_start_frame": 1,
+                "active_end_frame": 3,
+                "face_target": [28, 28, 1],
+                "feather": 6,
+                "seed": 42,
+                "tbdub_mode": "student",
+            })
+
+        self.assertEqual(res["frames"], 4)
+        self.assertEqual(len(pipeline_calls), 1)
+        self.assertEqual(pipeline_calls[0]["num_inference_steps"], 2)
+        self.assertEqual(pipeline_calls[0]["sigma_shift"], 1.0)
+        self.assertFalse(pipeline_calls[0]["cfg_merge"])
+        self.assertFalse(pipeline_calls[0]["decode_output"])
+        self.assertEqual(pipeline_calls[0]["start_idx"], -5)
+        # Second _write_cfr_mp4 call is the final composited output (first is crop_in.mp4).
+        self.assertEqual(write.call_count, 2)
+        rendered = write.call_args_list[1].args[0]
+        # Inactive padding frames 0 and 3 remain completely untouched.
+        np.testing.assert_array_equal(rendered[0], frames[0])
+        np.testing.assert_array_equal(rendered[3], frames[3])
+        # Active frame 1 modifies the target face center while keeping bystander face pixels exact.
+        self.assertGreater(int(rendered[1][28, 28, 0]), 100)
+        np.testing.assert_array_equal(rendered[1][10:34, 86:110], frames[1][10:34, 86:110])
+
 
 class LipSyncTests(unittest.TestCase):
     def setUp(self):
@@ -970,6 +1114,7 @@ class LipSyncTests(unittest.TestCase):
         self.assertEqual(validate_lip_sync_engine(None), "h3")
         self.assertEqual(validate_lip_sync_engine(" MuseTalk "), "musetalk")
         self.assertEqual(validate_lip_sync_engine("LATENTSYNC"), "latentsync")
+        self.assertEqual(validate_lip_sync_engine(" TBDub "), "tbdub")
         with self.assertRaisesRegex(H3Error, "Unsupported lip-sync engine"):
             validate_lip_sync_engine("ltx25")
 
@@ -985,7 +1130,33 @@ class LipSyncTests(unittest.TestCase):
         k_ls_30 = window_cache_key(
             self.dub, win, audio, engine="latentsync", engine_options={"inference_steps": 30, "guidance_scale": 1.5}, **common
         )
-        self.assertEqual(len({k_h3, k_mt_0, k_mt_5, k_ls_20, k_ls_30}), 5)
+        k_tb_student = window_cache_key(
+            self.dub, win, audio, engine="tbdub", engine_options={"feather": 6, "tbdub_mode": "student"}, **common
+        )
+        k_tb_teacher = window_cache_key(
+            self.dub, win, audio, engine="tbdub", engine_options={"feather": 6, "tbdub_mode": "teacher"}, **common
+        )
+        self.assertEqual(len({k_h3, k_mt_0, k_mt_5, k_ls_20, k_ls_30, k_tb_student, k_tb_teacher}), 7)
+
+    def test_tbdub_requirements_and_src_dirs(self):
+        from h3_requirements import (
+            LIP_SYNC_REQUIREMENTS,
+            TBDUB_REF,
+            TBDUB_REPO,
+            lip_sync_fingerprint,
+            lip_sync_install_commands,
+            lip_sync_src_dirs,
+        )
+
+        self.assertEqual(len(lip_sync_fingerprint()), 64)
+        self.assertIn("scikit-image==0.25.2", LIP_SYNC_REQUIREMENTS)
+        src_root, musetalk_dir, latentsync_dir, tbdub_dir = lip_sync_src_dirs(Path("/opt/h3/lip-sync-venv"))
+        self.assertEqual(tbdub_dir, src_root / "tbdub")
+        self.assertEqual(musetalk_dir, src_root / "musetalk")
+        self.assertEqual(latentsync_dir, src_root / "latentsync")
+        cmds = lip_sync_install_commands(Path("/opt/h3/lip-sync-venv"))
+        self.assertTrue(any("git" in cmd and TBDUB_REPO in cmd for cmd in cmds))
+        self.assertTrue(any("git" in cmd and TBDUB_REF in cmd for cmd in cmds))
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
     def test_extract_window_slice_pad_false_keeps_exact_source_frames(self):
@@ -1087,6 +1258,26 @@ class LipSyncTests(unittest.TestCase):
             self.assertEqual(calls[1][1]["guidance_scale"], 2.0)
             self.assertEqual(calls[1][1]["feather"], 10)
             self.assertEqual(json.loads((folder / REPORT_FILE).read_text(encoding="utf-8"))["engine"], "latentsync")
+
+            # Switching to TBDub misses prior cache and forwards tbdub_mode cleanly.
+            list(render_dub_lip_sync(
+                dub=self.dub, services=None, reviewed_plan=plan, engine="tbdub",
+                tbdub_mode="student", feather=7, runtime=runtime, free_gpu=free_gpu, hf_token="hf-secret",
+            ))
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[2][0], "render_tbdub")
+            self.assertEqual(calls[2][1]["tbdub_mode"], "student")
+            self.assertEqual(calls[2][1]["feather"], 7)
+            self.assertEqual(json.loads((folder / REPORT_FILE).read_text(encoding="utf-8"))["engine"], "tbdub")
+
+            # Switching TBDub from Student to Teacher misses Student cache.
+            list(render_dub_lip_sync(
+                dub=self.dub, services=None, reviewed_plan=plan, engine="tbdub",
+                tbdub_mode="teacher", feather=7, runtime=runtime, free_gpu=free_gpu, hf_token="hf-secret",
+            ))
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls[3][0], "render_tbdub")
+            self.assertEqual(calls[3][1]["tbdub_mode"], "teacher")
 
             # No-face error skips gracefully and fails when zero windows render.
             with patch("h3_app.dubbing.lip_sync.lip_sync_runtime.run", side_effect=RuntimeError("No detected face")):

@@ -1,6 +1,6 @@
-"""MuseTalk 1.5 and LatentSync 1.6 resident worker and isolated venv manager.
+"""MuseTalk 1.5, LatentSync 1.6, and TBDub resident worker and isolated venv manager.
 
-Both engines share one diffusers 0.32.2 / CUDA 13 environment (separate from
+All three engines share one diffusers 0.32.2 / CUDA 13 environment (separate from
 ComfyUI's >=0.36 stack). Models load lazily on first use and stay in VRAM
 between windows until another GPU job runs or another model needs room.
 """
@@ -31,10 +31,12 @@ WORKER = Path(__file__).with_name("lip_sync_worker.py")
 LOAD_HEADROOM_MIB = {
     "render_musetalk": 6 * 1024,
     "render_latentsync": 20 * 1024,
+    "render_tbdub": 24 * 1024,
 }
 OP_MODELS = {
     "render_musetalk": "musetalk_v15",
     "render_latentsync": "latentsync_16",
+    "render_tbdub": "tbdub",
 }
 
 
@@ -132,11 +134,11 @@ def run(
             venv = venv_dir(runtime)
             python = prepare(runtime, logs / f"setup_{time.strftime('%Y%m%d-%H%M%S')}.log", report=report)
             models = models_dir(runtime)
-            src_root, musetalk_dir, latentsync_dir = lip_sync_src_dirs(venv)
+            src_root, musetalk_dir, latentsync_dir, tbdub_dir = lip_sync_src_dirs(venv)
             env = {
                 "HF_HOME": str(layout.models_root(models) / "hf"),
                 "HF_XET_HIGH_PERFORMANCE": "1",
-                "PYTHONPATH": os.pathsep.join((str(musetalk_dir), str(latentsync_dir))),
+                "PYTHONPATH": os.pathsep.join((str(musetalk_dir), str(latentsync_dir), str(tbdub_dir))),
                 "H3_LIP_SYNC_SRC_DIR": str(src_root),
                 **({"HF_TOKEN": hf_token} if hf_token else {}),
             }
@@ -153,9 +155,11 @@ def run(
         def make_room_and_request():
             report("Making GPU room for lip sync")
             _make_room(op, worker, free_gpu)
+            tbdub_variant = "Teacher" if payload.get("tbdub_mode") == "teacher" else "Student"
             step = {
                 "render_musetalk": "Rendering lip sync with MuseTalk 1.5",
                 "render_latentsync": "Rendering lip sync with LatentSync 1.6",
+                "render_tbdub": f"Rendering lip sync with TBDub ({tbdub_variant})",
             }.get(op, op)
             report(step)
             print(f"[{LABEL}] {step}; worker log: {worker.log_path}", flush=True)

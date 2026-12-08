@@ -1,9 +1,9 @@
 """Standalone entry point: run only with the isolated lip-sync interpreter.
 
-``serve`` keeps MuseTalk 1.5 and LatentSync 1.6 resident: each loads on its
-first request and stays in VRAM until the parent stops the process or unloads
-it. Both rely on diffusers 0.32.2 and upstream model code cloned beside the
-venv, so they run outside ComfyUI's interpreter.
+``serve`` keeps MuseTalk 1.5, LatentSync 1.6, and TBDub V1.1 resident: each
+loads on its first request and stays in VRAM until the parent stops the process
+or unloads it. All three share diffusers 0.32.2 and upstream model code cloned
+beside the venv, so they run outside ComfyUI's interpreter.
 
 Requests arrive one JSON line at a time on stdin; replies go to the original
 stdout and library output goes to stderr (the log). Weights download lazily into
@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import hashlib
 import inspect
+import json
 import math
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 from typing import Any, Sequence
 import urllib.request
 
@@ -34,6 +37,25 @@ LATENTSYNC_REPO_ID = "ByteDance/LatentSync-1.6"
 SD_VAE_REPO_ID = "stabilityai/sd-vae-ft-mse"
 WHISPER_TINY_REPO_ID = "openai/whisper-tiny"
 LATENTSYNC_FPS = 25
+
+TBDUB_REPO_ID = "TaoLiveAIGC/TBDub"
+TBDUB_VAE_REPO_ID = "KlingTeam/X-Dub"
+TBDUB_HUBERT_REPO_ID = "facebook/hubert-large-ll60k"
+TBDUB_LANDMARKER_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/"
+    "face_landmarker.task"
+)
+TBDUB_LANDMARKER_SHA256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+TBDUB_FPS = 25
+TBDUB_AUDIO_RATE = 16000
+TBDUB_CROP_SIZE = 512
+TBDUB_CROP_SCALE = 2.6
+TBDUB_MASK_SCALE = 1.35
+TBDUB_SAME_FACE_OVERLAP = 0.5
+TBDUB_BLUR_MARGIN = 0.12
+TBDUB_CLIP_FRAMES = 77
+TBDUB_MOTION_FRAMES = 5
+TBDUB_MOTION_LATENT_FRAMES = 2
 
 
 def models_root(models_dir: str | Path) -> Path:
@@ -179,6 +201,167 @@ def resample_frame_indices(src_count: int, dst_count: int) -> list[int]:
     return [min(src_count - 1, round(idx * (src_count - 1) / (dst_count - 1))) for idx in range(dst_count)]
 
 
+def _box_overlap_min_area(
+    a: Sequence[float | int],
+    b: Sequence[float | int],
+) -> float:
+    """Fraction of the smaller box covered by the other (matches hukikae.lipsync.overlap)."""
+    w = min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0]))
+    h = min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1]))
+    if w <= 0.0 or h <= 0.0:
+        return 0.0
+    area = min(
+        max(0.0, float(a[2]) - float(a[0])) * max(0.0, float(a[3]) - float(a[1])),
+        max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1])),
+    )
+    return (w * h / area) if area > 0.0 else 0.0
+
+
+def tbdub_other_face_boxes(
+    frame_detections: Sequence[Sequence[float | int]],
+    target_box: Sequence[float | int] | None,
+    width: int,
+    height: int,
+) -> list[tuple[int, int, int, int]]:
+    """Return expanded boxes for every face other than ``target_box`` in one frame.
+
+    Non-target faces inside the 512x512 TBDub crop are blurred so TBDub never
+    locks onto a bystander, and these same boxes are masked out on paste-back.
+    """
+    out: list[tuple[int, int, int, int]] = []
+    for raw in frame_detections:
+        box = _normalize_box(raw)
+        if target_box is not None and _box_overlap_min_area(box, target_box) >= TBDUB_SAME_FACE_OVERLAP:
+            continue
+        x1 = max(0, box[0] - 4)
+        y1 = max(0, box[1] - 4)
+        x2 = min(width, box[2] + 4)
+        y2 = min(height, box[3] + 4)
+        if x2 > x1 and y2 > y1:
+            out.append((x1, y1, x2, y2))
+    return out
+
+
+def _boxcar_smooth_1d(values: Sequence[float], window: int) -> list[float]:
+    n = len(values)
+    if n < 3 or window <= 1:
+        return [float(v) for v in values]
+    half = window // 2
+    out: list[float] = []
+    for idx in range(n):
+        acc = 0.0
+        for offset in range(-half, half + 1):
+            clamped = max(0, min(n - 1, idx + offset))
+            acc += float(values[clamped])
+        out.append(acc / (2 * half + 1))
+    return out
+
+
+def tbdub_crop_track(
+    boxes: Sequence[tuple[int, int, int, int] | None],
+    *,
+    crop_scale: float = TBDUB_CROP_SCALE,
+    min_size: float = 96.0,
+) -> list[tuple[float, float, float]]:
+    """Build a smoothed ``(cx, cy, size)`` square crop track for TBDub (from hukikae.lipsync.crop_track)."""
+    valid_indices = [idx for idx, box in enumerate(boxes) if box is not None]
+    if not valid_indices:
+        raise ValueError("tbdub_crop_track requires at least one detected face box.")
+    filled = [
+        boxes[idx] if boxes[idx] is not None else boxes[min(valid_indices, key=lambda v: abs(v - idx))]
+        for idx in range(len(boxes))
+    ]
+    raw_cx = [(b[0] + b[2]) * 0.5 for b in filled]
+    raw_cy = [(b[1] + b[3]) * 0.5 for b in filled]
+    raw_side = [max(b[2] - b[0], b[3] - b[1]) * float(crop_scale) for b in filled]
+    smooth_cx = _boxcar_smooth_1d(raw_cx, 9)
+    smooth_cy = _boxcar_smooth_1d(raw_cy, 9)
+    smooth_side = [max(float(min_size), s) for s in _boxcar_smooth_1d(raw_side, 15)]
+    return [
+        (round(cx, 2), round(cy, 2), round(side, 2))
+        for cx, cy, side in zip(smooth_cx, smooth_cy, smooth_side)
+    ]
+
+
+def tbdub_project_box_to_crop(
+    box: Sequence[float | int],
+    crop: Sequence[float],
+    out_size: int = TBDUB_CROP_SIZE,
+) -> tuple[int, int, int, int]:
+    """Project a full-frame face box into the ``out_size x out_size`` crop coordinates."""
+    cx, cy, sz = float(crop[0]), float(crop[1]), max(1.0, float(crop[2]))
+    sc = float(out_size) / sz
+    ox = out_size * 0.5 - cx * sc
+    oy = out_size * 0.5 - cy * sc
+    x1 = max(0, min(out_size - 2, int(round(float(box[0]) * sc + ox))))
+    y1 = max(0, min(out_size - 2, int(round(float(box[1]) * sc + oy))))
+    x2 = max(x1 + 2, min(out_size, int(round(float(box[2]) * sc + ox))))
+    y2 = max(y1 + 2, min(out_size, int(round(float(box[3]) * sc + oy))))
+    return (x1, y1, x2, y2)
+
+
+def _tbdub_blurred_area_mask(
+    other_boxes_per_frame: Sequence[Sequence[tuple[int, int, int, int]]],
+    frame_index: int,
+    region: tuple[int, int, int, int],
+) -> Any | None:
+    """Exclusion mask (1 where another face was blurred) matching hukikae.paste.blurred_area."""
+    import cv2
+    import numpy as np
+
+    rx0, ry0, rx1, ry1 = region
+    total = len(other_boxes_per_frame)
+    boxes = [
+        b
+        for idx in (frame_index - 1, frame_index, frame_index + 1)
+        if 0 <= idx < total
+        for b in other_boxes_per_frame[idx]
+    ]
+    if not boxes:
+        return None
+    hard = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.float32)
+    soft = np.zeros_like(hard)
+    feather = 0.0
+    for x1, y1, x2, y2 in boxes:
+        margin = max(6, int(TBDUB_BLUR_MARGIN * (x2 - x1)))
+        feather = max(feather, margin * 0.5)
+        for arr, grow in ((hard, margin), (soft, 2 * margin)):
+            a0 = max(0, x1 - grow - rx0)
+            b0 = max(0, y1 - grow - ry0)
+            a1 = min(rx1 - rx0, x2 + grow - rx0)
+            b1 = min(ry1 - ry0, y2 + grow - ry0)
+            if a1 > a0 and b1 > b0:
+                arr[b0:b1, a0:a1] = 1.0
+    if not soft.any():
+        return None
+    return np.maximum(hard, cv2.GaussianBlur(soft, (0, 0), feather))
+
+
+def _prepare_tbdub_audio(audio_path: Path, dst_count: int, output_wav: Path) -> Path:
+    """Write 16 kHz mono WAV matching ``dst_count`` 25fps frames, peak-normalized when audible."""
+    import numpy as np
+    from scipy.signal import resample_poly
+    import soundfile as sf
+
+    samples, sr = sf.read(str(audio_path), dtype="float32")
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    if int(sr) != TBDUB_AUDIO_RATE:
+        divisor = math.gcd(int(sr), TBDUB_AUDIO_RATE)
+        samples = resample_poly(samples, TBDUB_AUDIO_RATE // divisor, int(sr) // divisor).astype(np.float32)
+    target_samples = max(1, int(dst_count)) * (TBDUB_AUDIO_RATE // TBDUB_FPS)
+    if len(samples) < target_samples:
+        samples = np.pad(samples, (0, target_samples - len(samples)), mode="constant")
+    else:
+        samples = samples[:target_samples]
+    peak = float(np.abs(samples).max(initial=0.0))
+    if peak >= 0.01:
+        samples = (samples * (0.9 / peak)).astype(np.float32)
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(output_wav), samples, TBDUB_AUDIO_RATE, subtype="PCM_16")
+    return output_wav
+
+
 # ---------------------------------------------------------------------------
 # Runtime & upstream helpers
 # ---------------------------------------------------------------------------
@@ -225,11 +408,32 @@ def _ensure_src_on_path() -> Path | None:
     root = _src_root()
     if root is None:
         return None
-    for name in ("latentsync", "musetalk"):
+    for name in ("tbdub", "latentsync", "musetalk"):
         pkg = root / name
         if pkg.is_dir() and str(pkg) not in sys.path:
             sys.path.insert(0, str(pkg))
     return root
+
+
+def _ensure_modelscope_shim() -> None:
+    """TBDub's diffsynth loader imports modelscope at module load even for local checkpoints."""
+    if "modelscope" in sys.modules:
+        return
+    stub = types.ModuleType("modelscope")
+
+    def _disabled_snapshot_download(*_args, **_kwargs):
+        raise RuntimeError("ModelScope downloads are disabled; TBDub loads local Hugging Face weights.")
+
+    stub.snapshot_download = _disabled_snapshot_download
+    sys.modules["modelscope"] = stub
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 22):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _download_url_atomic(url: str, destination: Path) -> Path:
@@ -602,6 +806,208 @@ def _ensure_latentsync_weights(root: Path, progress) -> Path:
     return base
 
 
+def _ensure_tbdub_weights(root: Path, mode: str, progress) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    normalized_mode = "teacher" if str(mode).strip().lower() == "teacher" else "student"
+    base = root / "tbdub"
+    base.mkdir(parents=True, exist_ok=True)
+
+    for filename in ("config.json", "null_prompt_emb.pt"):
+        if not (base / filename).is_file():
+            progress("Downloading TBDub configuration and prompt embedding")
+            hf_hub_download(TBDUB_REPO_ID, filename, local_dir=str(base))
+
+    dit_name = f"tbdub_{normalized_mode}.safetensors"
+    if not (base / dit_name).is_file():
+        label = "Teacher (30-step)" if normalized_mode == "teacher" else "Student (2-step)"
+        progress(f"Downloading TBDub {label} checkpoint (~12.6 GB)")
+        hf_hub_download(TBDUB_REPO_ID, dit_name, local_dir=str(base))
+
+    if not (base / "Wan2.2_VAE.safetensors").is_file():
+        progress("Downloading Wan2.2 VAE weights for TBDub")
+        hf_hub_download(TBDUB_VAE_REPO_ID, "Wan2.2_VAE.safetensors", local_dir=str(base))
+
+    hubert_dir = base / "hubert-large-ll60k"
+    hubert_files = ("config.json", "preprocessor_config.json", "pytorch_model.bin")
+    if any(not (hubert_dir / name).is_file() for name in hubert_files):
+        progress("Downloading HuBERT Large weights for TBDub")
+        for name in hubert_files:
+            if not (hubert_dir / name).is_file():
+                hf_hub_download(TBDUB_HUBERT_REPO_ID, name, local_dir=str(hubert_dir))
+
+    landmarker = base / "face_landmarker.task"
+    if not landmarker.is_file() or landmarker.stat().st_size == 0:
+        progress("Downloading MediaPipe Face Landmarker bundle for TBDub")
+        _download_url_atomic(TBDUB_LANDMARKER_URL, landmarker)
+        if _sha256_file(landmarker) != TBDUB_LANDMARKER_SHA256:
+            landmarker.unlink(missing_ok=True)
+            raise RuntimeError("Downloaded face_landmarker.task failed SHA-256 verification.")
+
+    return base
+
+
+def _tbdub_preprocess_crop_in_process(
+    video_path: str,
+    model_path: str,
+    report_path: str,
+    fallback_boxes_path: str | None = None,
+) -> None:
+    """Isolated CPU MediaPipe landmark pass with near-face + tracked-box fallback.
+
+    Mirrors TaoLiveAIGC/TBDub's preprocessing_mediapipe.py subprocess isolation
+    (preventing MediaPipe/CUDA native clashes) while incorporating hukikae's
+    short-range near-face fallback (model_selection=0) and a final fallback to
+    our tracked face box inside the 512x512 crop.
+    """
+    from types import SimpleNamespace
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision as mp_vision
+    import numpy as np
+
+    _ensure_src_on_path()
+    from preprocessing import build_face_bbox_from_landmarks, frames_bgr_to_pil_from_video, process_bbox
+    from preprocessing_mediapipe import crop_detected_face
+
+    frames = frames_bgr_to_pil_from_video(video_path)
+    if not frames:
+        raise ValueError("The cropped video contains no readable frames.")
+    fallback_boxes: list[list[int] | None] = []
+    if fallback_boxes_path and Path(fallback_boxes_path).is_file():
+        fallback_boxes = json.loads(Path(fallback_boxes_path).read_text(encoding="utf-8"))
+
+    face_inputs = []
+    with (
+        mp.solutions.face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5) as far,
+        mp.solutions.face_detection.FaceDetection(model_selection=0, min_detection_confidence=0.5) as near,
+    ):
+        for index, frame in enumerate(frames):
+            pixels = np.asarray(frame)
+            result = far.process(pixels)
+            detections = result.detections or near.process(pixels).detections or []
+            box = None
+            if detections:
+                detection = max(detections, key=lambda item: item.score[0])
+                rel = detection.location_data.relative_bounding_box
+                width, height = frame.size
+                box = SimpleNamespace(
+                    origin_x=int(rel.xmin * width),
+                    origin_y=int(rel.ymin * height),
+                    width=int(rel.width * width),
+                    height=int(rel.height * height),
+                )
+            elif index < len(fallback_boxes) and fallback_boxes[index]:
+                fx1, fy1, fx2, fy2 = fallback_boxes[index]
+                box = SimpleNamespace(
+                    origin_x=int(fx1),
+                    origin_y=int(fy1),
+                    width=max(2, int(fx2 - fx1)),
+                    height=max(2, int(fy2 - fy1)),
+                )
+            face_inputs.append(crop_detected_face(pixels, box) if box is not None else None)
+
+    options = mp_vision.FaceLandmarkerOptions(
+        base_options=mp_python.BaseOptions(
+            model_asset_path=str(Path(model_path).expanduser().resolve()),
+            delegate=mp_python.BaseOptions.Delegate.CPU,
+        ),
+        num_faces=1,
+    )
+    landmarks: list[Any] = []
+    with mp_vision.FaceLandmarker.create_from_options(options) as landmarker:
+        for index, face_input in enumerate(face_inputs):
+            points = None
+            if face_input is not None:
+                crop, matrix = face_input
+                result = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=crop))
+                if result.face_landmarks:
+                    local = np.array(
+                        [(pt.x * 256, pt.y * 256, 1) for pt in result.face_landmarks[0]],
+                        dtype=np.float32,
+                    )
+                    points = (local @ matrix.T) / np.array(frames[index].size, dtype=np.float32)
+            landmarks.append(points)
+
+    valid = np.array([pts is not None for pts in landmarks], dtype=bool)
+    indices = np.flatnonzero(valid)
+    if not len(indices):
+        report = {"success": False, "error": "No face detected by MediaPipe FaceLandmarker in TBDub crop."}
+        Path(report_path).write_text(json.dumps(report), encoding="utf-8")
+        raise RuntimeError(report["error"])
+
+    stacked = np.stack([landmarks[i] for i in indices])
+    interpolated = np.empty((len(landmarks), *stacked.shape[1:]), dtype=np.float32)
+    x_grid = np.arange(len(landmarks))
+    for pt_idx in range(stacked.shape[1]):
+        for coord in range(stacked.shape[2]):
+            interpolated[:, pt_idx, coord] = np.interp(x_grid, indices, stacked[:, pt_idx, coord])
+
+    width, height = frames[0].size
+    boxes = build_face_bbox_from_landmarks(interpolated, width, height)
+    boxes, case_flag = process_bbox(boxes, width, height, force_fix=False)
+    report = {
+        "success": True,
+        "frames": len(frames),
+        "bboxes": boxes,
+        "crop_mode": int(case_flag),
+        "missing_frames": np.flatnonzero(~valid).tolist(),
+    }
+    Path(report_path).write_text(json.dumps(report), encoding="utf-8")
+
+
+def _preprocess_tbdub_crop(
+    crop_video: Path,
+    landmarker_path: Path,
+    fallback_boxes: Sequence[tuple[int, int, int, int] | None],
+    tbdub_dir: Path,
+) -> tuple[list[Any], list[Any], list[list[int]], int]:
+    """Run MediaPipe preprocessing on the 512x512 crop in an isolated CPU subprocess."""
+    from preprocessing import crop_and_resize_frames, frames_bgr_to_pil_from_video
+
+    with tempfile.TemporaryDirectory(prefix="tbdub-mp-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        report_path = tmp / "report.json"
+        fallback_path = tmp / "fallback.json"
+        fallback_path.write_text(
+            json.dumps([list(b) if b is not None else None for b in fallback_boxes]),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{tbdub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(tbdub_dir)
+        )
+        cmd = [
+            sys.executable,
+            "-X",
+            "faulthandler",
+            str(Path(__file__).resolve()),
+            "tbdub-preprocess",
+            "--video",
+            str(crop_video),
+            "--model",
+            str(landmarker_path),
+            "--report",
+            str(report_path),
+            "--fallback-boxes",
+            str(fallback_path),
+        ]
+        completed = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        report = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else {}
+        if completed.returncode != 0 or not report.get("success"):
+            detail = report.get("error") or (completed.stderr or completed.stdout or "").strip()[-300:]
+            raise RuntimeError(detail or "TBDub MediaPipe preprocessing failed.")
+
+    raw_frames = frames_bgr_to_pil_from_video(str(crop_video))
+    boxes = report["bboxes"]
+    if len(raw_frames) != len(boxes):
+        raise RuntimeError("Video frame count changed during TBDub preprocessing.")
+    ref_frames = crop_and_resize_frames(raw_frames, boxes)
+    return raw_frames, ref_frames, boxes, int(report.get("crop_mode", 0))
+
+
 # ---------------------------------------------------------------------------
 # Worker process
 # ---------------------------------------------------------------------------
@@ -754,6 +1160,73 @@ class Worker:
             "pipeline": pipeline,
         }
         self._models["latentsync_16"] = bundle
+        return bundle
+
+    def _load_tbdub(self, mode: str) -> dict[str, Any]:
+        normalized_mode = "teacher" if str(mode).strip().lower() == "teacher" else "student"
+        model_key = f"tbdub_{normalized_mode}"
+        if model_key in self._models:
+            return self._models[model_key]
+        # Never keep both 12.6 GB TBDub variants loaded simultaneously.
+        for existing in list(self._models):
+            if existing.startswith("tbdub_") and existing != model_key:
+                self._unload(existing)
+
+        src_root = _ensure_src_on_path()
+        if src_root is None or not (src_root / "tbdub").is_dir():
+            raise RuntimeError("TBDub source checkout was not found beside the lip-sync venv.")
+        tbdub_dir = src_root / "tbdub"
+        base = _ensure_tbdub_weights(self.root, normalized_mode, self.progress)
+
+        _ensure_modelscope_shim()
+        import torch
+
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        env_offload = os.environ.get("H3_TBDUB_CPU_OFFLOAD", "").strip().lower()
+        if env_offload in ("1", "true", "yes"):
+            cpu_offload = True
+        elif env_offload in ("0", "false", "no"):
+            cpu_offload = False
+        elif torch.cuda.is_available():
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(0)
+            needed_gib = 36.0 if normalized_mode == "student" else 44.0
+            cpu_offload = (free_bytes / float(1024 ** 3)) < needed_gib
+        else:
+            cpu_offload = False
+
+        label = "Teacher (30-step)" if normalized_mode == "teacher" else "Student (2-step)"
+        mode_note = " with CPU offload" if cpu_offload else ""
+        self.progress(f"Loading TBDub {label} models{mode_note}")
+
+        with _cwd(tbdub_dir):
+            import inference as tbdub_inference
+
+            argv = [
+                "--video",
+                str(base / "config.json"),
+                "--audio",
+                str(base / "config.json"),
+                "--inference-mode",
+                normalized_mode,
+                "--checkpoint-dir",
+                str(base),
+                "--device",
+                device,
+                "--cpu-offload" if cpu_offload else "--no-cpu-offload",
+            ]
+            args = tbdub_inference.parse_args(argv)
+            pipeline, prompt_embedding = tbdub_inference.build_pipeline(args)
+
+        bundle = {
+            "mode": normalized_mode,
+            "base": base,
+            "tbdub_dir": tbdub_dir,
+            "pipeline": pipeline,
+            "prompt_embedding": prompt_embedding,
+            "cpu_offload": cpu_offload,
+            "args": args,
+        }
+        self._models[model_key] = bundle
         return bundle
 
     def _render_musetalk(self, request: dict) -> dict:
@@ -972,6 +1445,269 @@ class Worker:
         _write_cfr_mp4(out_frames, output_path, src_fps)
         return {"output_path": str(output_path), "frames": len(out_frames)}
 
+    def _render_tbdub(self, request: dict) -> dict:
+        import cv2
+        import numpy as np
+        import torch
+
+        video_path = Path(request["video_path"])
+        audio_path = Path(request["audio_path"])
+        output_path = Path(request["output_path"])
+        src_fps = float(request.get("fps", 24))
+        active_start = int(request.get("active_start_frame", 0))
+        active_end = int(request.get("active_end_frame", -1))
+        face_target = request.get("face_target")
+        feather = max(1, int(request.get("feather", 6)))
+        seed = int(request.get("seed", 42))
+        tbdub_mode = "teacher" if str(request.get("tbdub_mode") or "student").strip().lower() == "teacher" else "student"
+
+        frames_24, _ = _read_video_frames(video_path)
+        src_count = len(frames_24)
+        height, width = frames_24[0].shape[:2]
+
+        # TBDub operates at 25 fps (50 Hz HuBERT = 2 audio steps per video frame).
+        dst_count = max(1, round(src_count * TBDUB_FPS / src_fps))
+        idx_24_to_25 = resample_frame_indices(src_count, dst_count)
+        frames_25 = [frames_24[i] for i in idx_24_to_25]
+        scaled_target = None
+        if face_target is not None:
+            tf = max(0, min(dst_count - 1, round(int(face_target[2]) * TBDUB_FPS / src_fps)))
+            scaled_target = (int(face_target[0]), int(face_target[1]), tf)
+
+        detections_25 = _detect_faces_per_frame(frames_25, get_analyzer=self._get_face_analyzer)
+        boxes_25 = _smooth_boxes(select_target_face(detections_25, scaled_target), width, height)
+        if not any(box is not None for box in boxes_25):
+            raise RuntimeError("No detected face in lip-sync window.")
+
+        crop_track = tbdub_crop_track(boxes_25)
+        other_faces_25 = [
+            tbdub_other_face_boxes(dets, box, width, height)
+            for dets, box in zip(detections_25, boxes_25)
+        ]
+
+        # Build smoothed 512x512 25fps face crops with bystander faces blurred (hukikae strategy).
+        crop_frames_bgr: list[Any] = []
+        fallback_boxes: list[tuple[int, int, int, int] | None] = []
+        for frame, crop, box, others in zip(frames_25, crop_track, boxes_25, other_faces_25):
+            work = frame.copy() if others else frame
+            for ox1, oy1, ox2, oy2 in others:
+                work[oy1:oy2, ox1:ox2] = cv2.GaussianBlur(
+                    work[oy1:oy2, ox1:ox2], (0, 0), max(4.0, (ox2 - ox1) / 6.0),
+                )
+            cx, cy, sz = crop
+            sc = TBDUB_CROP_SIZE / sz
+            matrix = np.array([[sc, 0.0, TBDUB_CROP_SIZE * 0.5 - cx * sc], [0.0, sc, TBDUB_CROP_SIZE * 0.5 - cy * sc]])
+            warped = cv2.warpAffine(
+                work, matrix, (TBDUB_CROP_SIZE, TBDUB_CROP_SIZE),
+                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+            )
+            crop_frames_bgr.append(warped)
+            fallback_boxes.append(tbdub_project_box_to_crop(box, crop) if box is not None else None)
+
+        bundle = self._load_tbdub(tbdub_mode)
+        tbdub_dir = bundle["tbdub_dir"]
+        base = bundle["base"]
+        pipeline = bundle["pipeline"]
+        prompt_embedding = bundle["prompt_embedding"]
+        args = bundle["args"]
+
+        _ensure_src_on_path()
+        _ensure_modelscope_shim()
+        from video_utils import (
+            blend_crop_video_with_ref,
+            color_correction_lab,
+            get_audio_length,
+            get_total_length,
+            make_pingpong_indices,
+            paste_video_back,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="tbdub-window-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            crop_in = tmp_path / "crop_in.mp4"
+            audio_16k = tmp_path / "audio_16k.wav"
+            _write_cfr_mp4(crop_frames_bgr, crop_in, TBDUB_FPS)
+            _prepare_tbdub_audio(audio_path, dst_count, audio_16k)
+
+            self.progress("Aligning face landmarks for TBDub")
+            raw_video, reference_video, bboxes, _case_flag = _preprocess_tbdub_crop(
+                crop_in, base / "face_landmarker.task", fallback_boxes, tbdub_dir,
+            )
+
+            is_student = tbdub_mode == "student"
+            first_clip_preroll = is_student
+            stride = TBDUB_CLIP_FRAMES - TBDUB_MOTION_FRAMES
+            total_length = get_total_length(
+                str(audio_16k),
+                clip_num_frames=TBDUB_CLIP_FRAMES,
+                motion_num_frames=TBDUB_MOTION_FRAMES,
+            )
+            audio_length = get_audio_length(str(audio_16k))
+            real_length = min(dst_count, audio_length, total_length)
+            if real_length <= 0:
+                raise RuntimeError(f"Driving audio has no usable TBDub frames ({audio_length}).")
+
+            if first_clip_preroll:
+                num_clips = max(1, (real_length + stride - 1) // stride)
+                required_video_length = num_clips * stride
+            else:
+                num_clips = 1 + max(0, total_length - TBDUB_CLIP_FRAMES) // stride
+                required_video_length = total_length
+
+            indices = make_pingpong_indices(len(reference_video), required_video_length)
+            ref_seq = [reference_video[i] for i in indices]
+            raw_seq = [raw_video[i] for i in indices]
+            bbox_seq = [bboxes[i] for i in indices]
+            model_ref = ([ref_seq[0]] * TBDUB_MOTION_FRAMES + ref_seq) if first_clip_preroll else ref_seq
+
+            num_steps = int(getattr(args, "num_student_steps", 2)) if is_student else int(getattr(args, "num_inference_steps", 30))
+            sigma_shift = float(getattr(args, "sigma_shift", 1.0 if is_student else 5.0))
+            motion_from_latents = bool(getattr(args, "motion_from_latents", is_student))
+            ref_cfg_scale = float(getattr(args, "ref_cfg_scale", 2.0))
+            audio_cfg_scale = float(getattr(args, "audio_cfg_scale", 6.0))
+            mode_label = "Student" if is_student else "Teacher"
+
+            motion_video = model_ref[:TBDUB_MOTION_FRAMES] if first_clip_preroll else None
+            motion_latents = None
+            hubert_features = None
+            latent_segments = []
+            clip_start = 0
+
+            with _cwd(tbdub_dir), torch.inference_mode():
+                for clip_index in range(num_clips):
+                    self.progress(
+                        f"Denoising TBDub {mode_label} (clip {clip_index + 1}/{num_clips}, {num_steps} steps)"
+                    )
+                    audio_start = clip_start - TBDUB_MOTION_FRAMES if first_clip_preroll else clip_start
+                    clip_seed = seed + clip_index if is_student else seed
+                    reference_clip = model_ref[clip_start : clip_start + TBDUB_CLIP_FRAMES]
+                    generated_clip, outputs = pipeline(
+                        ref_video=reference_clip,
+                        start_idx=audio_start,
+                        audio_npy_path=None,
+                        audio_wav_path=str(audio_16k),
+                        hubert_feat=hubert_features,
+                        per_chunk_audio=False,
+                        prompt="",
+                        prompt_emb=prompt_embedding,
+                        motion_video=motion_video,
+                        motion_latents=motion_latents,
+                        height=TBDUB_CROP_SIZE,
+                        width=TBDUB_CROP_SIZE,
+                        num_frames=TBDUB_CLIP_FRAMES,
+                        motion_latents_num_frames=TBDUB_MOTION_LATENT_FRAMES,
+                        ref_cfg_scale=ref_cfg_scale,
+                        audio_cfg_scale=audio_cfg_scale,
+                        num_inference_steps=num_steps,
+                        sigma_shift=sigma_shift,
+                        seed=clip_seed,
+                        use_dynamic_cfg=not is_student,
+                        cfg_merge=not is_student,
+                        replace_border_latents=True,
+                        replace_border_latents_width=1,
+                        replace_border_each_step=not is_student,
+                        decode_output=not motion_from_latents,
+                    )
+                    if hubert_features is None:
+                        hubert_features = outputs.get("hubert_feat")
+                    output_latents = outputs["latents"]
+                    if motion_from_latents:
+                        motion_video = None
+                        motion_latents = output_latents[:, :, -TBDUB_MOTION_LATENT_FRAMES:].clone()
+                    else:
+                        generated_clip = color_correction_lab(generated_clip, reference_clip)
+                        motion_video = generated_clip[-TBDUB_MOTION_FRAMES:]
+                    latent_segments.append(
+                        output_latents if clip_index == 0 else output_latents[:, :, TBDUB_MOTION_LATENT_FRAMES:]
+                    )
+                    clip_start += stride
+
+                self.progress(f"Decoding TBDub {mode_label} video")
+                all_latents = torch.cat(latent_segments, dim=2)
+                pipeline.load_models_to_device(["vae"])
+                decoded = pipeline.vae.decode(
+                    all_latents,
+                    device=pipeline.device,
+                    tiled=False,
+                    tile_size=(32, 32),
+                    tile_stride=(16, 16),
+                )
+                generated_video = pipeline.vae_output_to_video(decoded)
+                if bundle.get("cpu_offload"):
+                    pipeline.load_models_to_device([])
+
+            if first_clip_preroll:
+                generated_video = generated_video[TBDUB_MOTION_FRAMES:]
+            generated_video = generated_video[:real_length]
+            generated_video = color_correction_lab(generated_video, ref_seq[:real_length])
+            blended_video = blend_crop_video_with_ref(
+                generated_video, ref_seq[:real_length], replace_border_latents_width=1,
+            )
+            pasted_crop_pil = paste_video_back(blended_video, raw_seq[:real_length], bbox_seq[:real_length])
+            synced_crops_25 = [
+                cv2.cvtColor(np.asarray(frame.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2BGR)
+                for frame in pasted_crop_pil
+            ]
+
+        # Paste synced 512x512 25fps crops back onto 24fps source frames (hukikae.paste strategy).
+        idx_25_to_24 = resample_frame_indices(dst_count, src_count)
+        weights_24 = temporal_opacity_weights(src_count, active_start, active_end)
+        out_frames = []
+        rendered = 0
+        feather_scale = max(0.3, float(feather) / 6.0)
+        for orig, j, weight in zip(frames_24, idx_25_to_24, weights_24):
+            box = boxes_25[j]
+            if box is None or j >= len(synced_crops_25) or weight <= 0.0:
+                out_frames.append(orig)
+                continue
+            x1, y1, x2, y2 = box
+            bw = max(2.0, float(x2 - x1))
+            bh = max(2.0, float(y2 - y1))
+            fcx = (x1 + x2) * 0.5
+            fcy = (y1 + y2) * 0.5 + 0.05 * bh
+            ax = max(2.0, bw * 0.5 * TBDUB_MASK_SCALE)
+            ay = max(2.0, bh * 0.5 * TBDUB_MASK_SCALE)
+            sigma = max(2.0, 0.12 * bw * feather_scale)
+            rx0 = max(0, int(fcx - ax - 3.0 * sigma))
+            ry0 = max(0, int(fcy - ay - 3.0 * sigma))
+            rx1 = min(width, int(fcx + ax + 3.0 * sigma) + 1)
+            ry1 = min(height, int(fcy + ay + 3.0 * sigma) + 1)
+            if rx1 <= rx0 or ry1 <= ry0:
+                out_frames.append(orig)
+                continue
+
+            cx, cy, sz = crop_track[j]
+            s = sz / float(TBDUB_CROP_SIZE)
+            m_inv = np.array([[s, 0.0, cx - sz * 0.5 - rx0], [0.0, s, cy - sz * 0.5 - ry0]])
+            back = cv2.warpAffine(
+                synced_crops_25[j], m_inv, (rx1 - rx0, ry1 - ry0),
+                flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+            ).astype(np.float32)
+
+            mask = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.float32)
+            cv2.ellipse(
+                mask,
+                (int(round(fcx - rx0)), int(round(fcy - ry0))),
+                (int(round(ax)), int(round(ay))),
+                0, 0, 360, 1.0, -1,
+            )
+            mask = cv2.GaussianBlur(mask, (0, 0), sigma)
+            away = _tbdub_blurred_area_mask(other_faces_25, j, (rx0, ry0, rx1, ry1))
+            if away is not None:
+                mask *= 1.0 - away
+            alpha = np.clip(mask * float(weight), 0.0, 1.0)[..., None]
+
+            frame_out = orig.copy()
+            roi = frame_out[ry0:ry1, rx0:rx1].astype(np.float32)
+            frame_out[ry0:ry1, rx0:rx1] = np.clip(back * alpha + roi * (1.0 - alpha) + 0.5, 0, 255).astype(np.uint8)
+            out_frames.append(frame_out)
+            rendered += 1
+
+        if not rendered:
+            raise RuntimeError("No face detected for TBDub rendering in active lip-sync frames.")
+        _write_cfr_mp4(out_frames, output_path, src_fps)
+        return {"output_path": str(output_path), "frames": len(out_frames)}
+
     def handle(self, request: dict, *, emit=None) -> dict:
         self._report = emit
         op = request.get("op")
@@ -981,6 +1717,8 @@ class Worker:
             return self._render_musetalk(request)
         if op == "render_latentsync":
             return self._render_latentsync(request)
+        if op == "render_tbdub":
+            return self._render_tbdub(request)
         raise ValueError(f"Unknown lip-sync worker operation: {op}")
 
 
@@ -998,5 +1736,15 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     if sys.argv[1] == "serve":
         serve(sys.argv[2])
+    elif sys.argv[1] == "tbdub-preprocess":
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--video", required=True)
+        parser.add_argument("--model", required=True)
+        parser.add_argument("--report", required=True)
+        parser.add_argument("--fallback-boxes", default=None)
+        opts = parser.parse_args(sys.argv[2:])
+        _tbdub_preprocess_crop_in_process(opts.video, opts.model, opts.report, opts.fallback_boxes)
     else:
         raise SystemExit(f"Unknown command: {sys.argv[1]}")

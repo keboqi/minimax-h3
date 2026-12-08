@@ -56,7 +56,9 @@ from .lip_sync_plan import (
     DEFAULT_MIN_FACE_SIZE,
     DEFAULT_MUSETALK_BBOX_SHIFT,
     DEFAULT_SHOT_THRESHOLD,
+    DEFAULT_TBDUB_MODE,
     LIP_SYNC_ENGINES,
+    TBDUB_MODES,
     LipSyncWindow,
     OVERRIDES_FILE,
     PLAN_FILE,
@@ -124,6 +126,7 @@ def _engine_options(
     bbox_shift: int,
     inference_steps: int,
     guidance_scale: float,
+    tbdub_mode: str = DEFAULT_TBDUB_MODE,
 ) -> dict[str, Any]:
     if engine == "musetalk":
         return {"feather": int(feather), "bbox_shift": int(bbox_shift)}
@@ -132,6 +135,11 @@ def _engine_options(
             "feather": int(feather),
             "inference_steps": int(inference_steps),
             "guidance_scale": round(float(guidance_scale), 4),
+        }
+    if engine == "tbdub":
+        return {
+            "feather": int(feather),
+            "tbdub_mode": str(tbdub_mode),
         }
     return {}
 
@@ -148,6 +156,7 @@ def _render_window_via_worker(
     bbox_shift: int,
     inference_steps: int,
     guidance_scale: float,
+    tbdub_mode: str = DEFAULT_TBDUB_MODE,
     runtime: Any,
     free_gpu: Any,
     hf_token: str | None,
@@ -166,6 +175,11 @@ def _render_window_via_worker(
     }
     if engine == "musetalk":
         payload["bbox_shift"] = int(bbox_shift)
+    elif engine == "tbdub":
+        payload.update(
+            seed=int(seed),
+            tbdub_mode=str(tbdub_mode),
+        )
     else:
         payload.update(
             seed=int(seed),
@@ -277,7 +291,8 @@ class _WindowRenderError(Exception):
 
 
 def _window_renderer(dub, plan, cache_dir, *, services, engine, runtime, free_gpu, hf_token,
-                     refinement, crop_size, strength, feather, bbox_shift, inference_steps, guidance_scale):
+                     refinement, crop_size, strength, feather, bbox_shift, inference_steps, guidance_scale,
+                     tbdub_mode=DEFAULT_TBDUB_MODE):
     """Prepare the backend once and return a renderer yielding progress for each window.
 
     It returns the rendered file and its optional cache destination. On a cache hit
@@ -306,6 +321,7 @@ def _window_renderer(dub, plan, cache_dir, *, services, engine, runtime, free_gp
         bbox_shift=bbox_shift,
         inference_steps=inference_steps,
         guidance_scale=guidance_scale,
+        tbdub_mode=tbdub_mode,
     )
 
     def render(window: LipSyncWindow, work_dir: Path, stem: str, *, index, total, seed_offset, cache, reuse,
@@ -382,6 +398,7 @@ def _window_renderer(dub, plan, cache_dir, *, services, engine, runtime, free_gp
                     bbox_shift=bbox_shift,
                     inference_steps=inference_steps,
                     guidance_scale=guidance_scale,
+                    tbdub_mode=tbdub_mode,
                     runtime=runtime,
                     free_gpu=free_gpu_cb,
                     hf_token=hf_token,
@@ -423,6 +440,7 @@ def render_dub_lip_sync(
     bbox_shift: int = DEFAULT_MUSETALK_BBOX_SHIFT,
     inference_steps: int = DEFAULT_LATENTSYNC_STEPS,
     guidance_scale: float = DEFAULT_LATENTSYNC_GUIDANCE,
+    tbdub_mode: str = DEFAULT_TBDUB_MODE,
     runtime: Any = None,
     free_gpu: Any = None,
     hf_token: str | None = None,
@@ -434,6 +452,7 @@ def render_dub_lip_sync(
         bbox_shift=bbox_shift,
         inference_steps=inference_steps,
         guidance_scale=guidance_scale,
+        tbdub_mode=tbdub_mode,
     )
     min_size, max_size = validate_face_size_range(min_face_size, max_face_size)
     if reviewed_plan is None:
@@ -597,6 +616,7 @@ def render_lip_sync_shots(
     bbox_shift: int = DEFAULT_MUSETALK_BBOX_SHIFT,
     inference_steps: int = DEFAULT_LATENTSYNC_STEPS,
     guidance_scale: float = DEFAULT_LATENTSYNC_GUIDANCE,
+    tbdub_mode: str = DEFAULT_TBDUB_MODE,
     runtime: Any = None,
     free_gpu: Any = None,
     hf_token: str | None = None,
@@ -608,6 +628,7 @@ def render_lip_sync_shots(
         bbox_shift=bbox_shift,
         inference_steps=inference_steps,
         guidance_scale=guidance_scale,
+        tbdub_mode=tbdub_mode,
     )
 
     parsed_keys = dict.fromkeys(parse_shot_key(raw) for raw in shot_keys or ())

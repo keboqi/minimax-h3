@@ -6,6 +6,7 @@ export const ENGINE_OPTIONS = [
   ["h3", "MiniMax H3", "Balanced diffusion · MediaPipe landmark mouth mask"],
   ["musetalk", "MuseTalk 1.5 · Fast", "Fast single-step 256×256 inpainting · bbox fallback"],
   ["latentsync", "LatentSync 1.6 · Quality", "High-detail 512×512 Whisper-conditioned diffusion"],
+  ["tbdub", "TBDub · V1.1", "Multilingual 512×512 Wan-DiT dubbing · 2-step Student or 30-step Teacher"],
 ];
 
 export const LS_SETTINGS_KEY = "h3-dubbing-lipsync-settings";
@@ -28,6 +29,7 @@ export function saveLsSettings() {
       bboxShift: lsState.bboxShift,
       inferenceSteps: lsState.inferenceSteps,
       guidanceScale: lsState.guidanceScale,
+      tbdubMode: lsState.tbdubMode,
       minFaceSize: lsState.minFaceSize,
       maxFaceSize: lsState.maxFaceSize,
       hideSkipped: lsState.hideSkipped,
@@ -76,6 +78,7 @@ export const lsState = {
   bboxShift: Number.isFinite(savedLs.bboxShift) ? savedLs.bboxShift : 0,
   inferenceSteps: Number.isFinite(savedLs.inferenceSteps) ? savedLs.inferenceSteps : 20,
   guidanceScale: Number.isFinite(savedLs.guidanceScale) ? savedLs.guidanceScale : 1.5,
+  tbdubMode: savedLs.tbdubMode === "teacher" ? "teacher" : "student",
   minFaceSize: savedMinFaceSize,
   maxFaceSize: savedMaxFaceSize,
   rafId: null,
@@ -184,12 +187,14 @@ export function isUncheckableItem(it, plan) {
 export function formatEngineShort(engine) {
   if (engine === "musetalk") return "MuseTalk 1.5";
   if (engine === "latentsync") return "LatentSync 1.6";
+  if (engine === "tbdub") return "TBDub";
   return "MiniMax H3";
 }
 
 export function formatEngineTiny(engine) {
   if (engine === "musetalk") return "MuseTalk";
   if (engine === "latentsync") return "LatentSync";
+  if (engine === "tbdub") return "TBDub";
   return "H3";
 }
 
@@ -200,6 +205,10 @@ export function enginePillSummary() {
   }
   if (lsState.engine === "latentsync") {
     return `LatentSync · ${lsState.inferenceSteps}st · ${lsState.feather}px`;
+  }
+  if (lsState.engine === "tbdub") {
+    const variant = lsState.tbdubMode === "teacher" ? "Teacher 30st" : "Student 2st";
+    return `TBDub · ${variant} · ${lsState.feather}px`;
   }
   return `H3 · ${Number(lsState.strength).toFixed(2)} · ${lsState.feather}px`;
 }
@@ -212,7 +221,9 @@ export function formatTakeMeta(take, shot) {
     ? `${eng} ${Number(take.settings.strength).toFixed(2)}`
     : take.engine === "latentsync" && take.settings?.inference_steps != null
       ? `${eng} ${take.settings.inference_steps}st`
-      : eng;
+      : take.engine === "tbdub"
+        ? `${eng} ${take.settings?.tbdub_mode === "teacher" ? "Teacher" : "Student"}`
+        : eng;
   return `${detail} · ${face}`;
 }
 
