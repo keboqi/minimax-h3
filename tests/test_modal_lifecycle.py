@@ -43,7 +43,8 @@ class ModalImageSetupTests(unittest.TestCase):
     def test_prebuilt_workers_publish_current_readiness_markers(self):
         for prefix, fingerprint in (("DRAMA3_SGLANG", "drama3_sglang"), ("AUDIO_TOOLS", "audio_tools"),
                                     ("DUB_TOOLS", "dub_tools"), ("LIP_SYNC", "lip_sync"),
-                                    ("NEMOTRON", "nemotron"), ("MOSS_PYTHON", "moss_python")):
+                                    ("NEMOTRON", "nemotron"), ("MOSS_PYTHON", "moss_python"),
+                                    ("COHERE_TRANSCRIBE", "cohere_transcribe")):
             ns = self.namespace
             marker = (ns[f"{prefix}_VENV"] / ns[f"{prefix}_READY_MARKER"]).as_posix()
             self.assertIn(f"echo {ns[f'{fingerprint}_fingerprint']()} > {marker}", self.commands)
@@ -401,6 +402,7 @@ class ModalLifecycleTests(unittest.TestCase):
             "AUDIO_TOOLS_VENV": PurePosixPath("/opt/h3/audio-tools-venv"),
             "DUB_TOOLS_VENV": PurePosixPath("/opt/h3/dub-tools-venv"),
             "MOSS_PYTHON_VENV": PurePosixPath("/opt/h3/moss-python-venv"),
+            "COHERE_TRANSCRIBE_VENV": PurePosixPath("/opt/h3/cohere-transcribe-venv"),
             "LIP_SYNC_VENV": PurePosixPath("/opt/h3/lip-sync-venv"),
             "KANDINSKY_IMAGESR_VENV": PurePosixPath("/opt/h3/kandinsky-imagesr-venv"),
             "UNLIMITED_SVG_VENV": PurePosixPath("/opt/h3/unlimited-svg-venv"),
@@ -409,6 +411,8 @@ class ModalLifecycleTests(unittest.TestCase):
             "VLLM_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "BREEZE_OMNI_VENV": PurePosixPath("/opt/h3/vllm-omni-venv"),
             "BREEZE_OMNI_DATA": PurePosixPath("/data/breeze-serving"),
+            "BASALT_DIR": PurePosixPath("/opt/h3/basalt"),
+            "BASALT_DATA": PurePosixPath("/data/basalt-serving"),
             "GPT_IMAGE_SECRET_ENVS": (),
         }
         exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), ns)
@@ -426,6 +430,7 @@ class ModalLifecycleTests(unittest.TestCase):
             self.assertEqual(env["H3_VLLM_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_BREEZE_OMNI_VENV"], "/opt/h3/vllm-omni-venv")
             self.assertEqual(env["H3_PODCAST_HARU_VENV"], "/opt/h3/vllm-omni-venv")
+            self.assertEqual(env["H3_COHERE_TRANSCRIBE_VENV"], "/opt/h3/cohere-transcribe-venv")
 
 
 if __name__ == "__main__":

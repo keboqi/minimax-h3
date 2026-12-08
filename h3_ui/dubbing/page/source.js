@@ -204,6 +204,7 @@ function pipelineBadge(p) {
   if (p.cloud || label.includes("gemini")) return "CLOUD · ALL-IN-1";
   if (label.includes("nemotron") || key.includes("nemotron")) return "NVFP4 · OVERLAP";
   if (label.includes("moss") || key.includes("moss")) return "LOCAL · MULTI";
+  if (label.includes("cohere") || key.includes("cohere")) return "LOCAL · 2B";
   return "LOCAL · 1 SPK";
 }
 
@@ -247,6 +248,12 @@ function transcription(app) {
           <span class="dot"></span><span><span class="pipe-head"><strong>${esc(p.label)}</strong><span class="pipe-badge">${pipelineBadge(p)}</span></span><span class="muted small">${esc(p.desc)}</span></span>
         </button>`).join("")}
       </div>
+      ${pipe === app.boot.cohere_pipeline ? `
+        <label class="field inline">Transcript style
+          <select data-setting="cohere_transcript_mode">${(app.boot.cohere_transcript_modes || []).map((m) => `
+            <option value="${esc(m.key)}" ${m.key === (s.cohere_transcript_mode || "verbatim") ? "selected" : ""}>${esc(m.label)}</option>`).join("")}</select>
+          <span class="muted small">14 languages (or Auto-detect) with native 10 ms word timing.</span>
+        </label>` : ""}
       ${pipe === app.boot.moss_pipeline ? `
         <label class="field inline">MOSS model
           <select data-setting="moss_model">${app.boot.moss_models.map((m) => `

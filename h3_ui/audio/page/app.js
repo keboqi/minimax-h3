@@ -81,6 +81,7 @@
 
   const ASR_ENGINE_COPY = {
     qwen3_asr: ["Qwen3-ASR", "Fast · Clean speech", "Crisp single-speaker or quiet dialogue transcription."],
+    cohere_transcribe: ["Cohere Transcribe 2.0", "14 langs · 10ms timing", "2B open ASR with native word timestamps and verbatim/clean modes."],
     moss_diarize: ["MOSS Diarize", "Speaker turns · 90m", "Labels each speaker turn automatically across long scenes."],
     nemotron_asr: ["Nemotron 3.5", "Overlapping speech", "Handles cross-talk, background noise, and dense rooms."],
   };
@@ -1471,6 +1472,7 @@
         language: $("tr-language").value,
         stem_separation: boot.state.transcribe.stem_separation,
         align_words: !$("tr-align-words").disabled && $("tr-align-words").checked,
+        transcript_mode: $("tr-transcript-mode")?.value || "verbatim",
       });
       await pollRun("transcribe", run.id, (res) => applyAnalysis("transcribe", clip, res));
     } else if (activeMode === "align") {
@@ -2052,8 +2054,10 @@
     // Shared Source Clip + Transcribe & Word Align Controls
     const renderAnalyzeControls = () => {
       const engine = boot.state.transcribe.engine;
-      $("tr-language").disabled = engine !== "qwen3_asr";
+      $("tr-language").disabled = engine !== "qwen3_asr" && engine !== "cohere_transcribe";
       $("tr-align-words").disabled = engine === "moss_diarize";
+      const cohereModeWrap = $("tr-transcript-mode-wrap");
+      if (cohereModeWrap) cohereModeWrap.hidden = engine !== "cohere_transcribe";
       seg(
         $("tr-stems-seg"),
         boot.stem_modes.map((m) => [STEM_LABELS[m.id] || m.label, m.id]),

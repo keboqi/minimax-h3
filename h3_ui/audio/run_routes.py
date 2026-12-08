@@ -277,6 +277,7 @@ def install_run_routes(app: FastAPI, pages: AudioPageState, api: str) -> None:
                     engine=str(body.get("engine") or audio_transcribe.ASR_QWEN3),
                     language=str(body.get("language") or ""),
                     align_words=bool(body.get("align_words", True)),
+                    transcript_mode=str(body.get("transcript_mode") or "verbatim"),
                     stem_separation=str(body.get("stem_separation") or "off"),
                     free_gpu=pages.services.free_gpu,
                     hf_token=pages.services.hf_token(),

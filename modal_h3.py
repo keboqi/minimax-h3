@@ -76,6 +76,7 @@ DRAMA3_SGLANG_DATA = DATA / "drama3-serving"
 AUDIO_TOOLS_VENV = ROOT / "audio-tools-venv"
 DUB_TOOLS_VENV = ROOT / "dub-tools-venv"
 MOSS_PYTHON_VENV = ROOT / "moss-python-venv"
+COHERE_TRANSCRIBE_VENV = ROOT / "cohere-transcribe-venv"
 LIP_SYNC_VENV = ROOT / "lip-sync-venv"
 KANDINSKY_IMAGESR_VENV = ROOT / "kandinsky-imagesr-venv"
 UNLIMITED_SVG_VENV = ROOT / "unlimited-svg-venv"
@@ -176,6 +177,9 @@ from h3_requirements import (  # noqa: E402
     MOSS_PYTHON_READY_MARKER,
     moss_python_fingerprint,
     moss_python_install_commands,
+    COHERE_TRANSCRIBE_READY_MARKER,
+    cohere_transcribe_fingerprint,
+    cohere_transcribe_install_commands,
     LIP_SYNC_READY_MARKER,
     lip_sync_fingerprint,
     lip_sync_install_commands,
@@ -955,6 +959,13 @@ image = image.run_commands(
     f"echo {basalt_fingerprint('linux-x64', BASALT_VERSION)} > {(BASALT_DIR / BASALT_READY_MARKER).as_posix()}",
 )
 
+# Cohere Transcribe 2.0 requires transformers main (`cohere_asr_v2`), isolated from ComfyUI and dub-tools.
+# Weights download lazily to the volume on first use.
+image = image.run_commands(
+    *(shlex.join(command) for command in cohere_transcribe_install_commands(COHERE_TRANSCRIBE_VENV)),
+    f"echo {cohere_transcribe_fingerprint()} > {(COHERE_TRANSCRIBE_VENV / COHERE_TRANSCRIBE_READY_MARKER).as_posix()}",
+)
+
 # Local bytecode is rewritten by every test run or import. Mounting it changes the
 # function's content hash, which makes Modal discard memory snapshots on each deploy.
 _BYTECODE_IGNORE = ["**/__pycache__", "**/*.pyc"]
@@ -1104,6 +1115,7 @@ def service_env() -> dict[str, str]:
             "H3_AUDIO_TOOLS_VENV": AUDIO_TOOLS_VENV.as_posix(),
             "H3_DUB_TOOLS_VENV": DUB_TOOLS_VENV.as_posix(),
             "H3_MOSS_PYTHON_VENV": MOSS_PYTHON_VENV.as_posix(),
+            "H3_COHERE_TRANSCRIBE_VENV": COHERE_TRANSCRIBE_VENV.as_posix(),
             "H3_LIP_SYNC_VENV": LIP_SYNC_VENV.as_posix(),
             "H3_KANDINSKY_IMAGESR_VENV": KANDINSKY_IMAGESR_VENV.as_posix(),
             "H3_UNLIMITED_SVG_VENV": UNLIMITED_SVG_VENV.as_posix(),

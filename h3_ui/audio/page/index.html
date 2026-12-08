@@ -610,10 +610,17 @@
                   <option value="English">English</option>
                   <option value="Chinese">Chinese</option>
                   <option value="Japanese">Japanese</option>
+                  <option value="Korean">Korean</option>
                   <option value="Spanish">Spanish</option>
                   <option value="French">French</option>
                   <option value="German">German</option>
-                  <option value="Korean">Korean</option>
+                  <option value="Italian">Italian</option>
+                  <option value="Portuguese">Portuguese</option>
+                  <option value="Dutch">Dutch</option>
+                  <option value="Polish">Polish</option>
+                  <option value="Greek">Greek</option>
+                  <option value="Arabic">Arabic</option>
+                  <option value="Vietnamese">Vietnamese</option>
                 </select>
               </label>
               <label class="check-row">
@@ -621,6 +628,13 @@
                 <input type="checkbox" id="tr-align-words" checked>
               </label>
             </div>
+            <label class="stack tight" id="tr-transcript-mode-wrap" hidden>
+              <span class="small muted">Transcript style (Cohere Transcribe 2.0)</span>
+              <select id="tr-transcript-mode" class="field">
+                <option value="verbatim" selected>Verbatim (keeps fillers &amp; repetitions)</option>
+                <option value="clean">Clean (removes fillers for dictation)</option>
+              </select>
+            </label>
           </section>
 
           <section class="composer-section top-rule" aria-labelledby="an-stage-heading">

@@ -272,6 +272,7 @@ def plan_steps(*, separate: bool, separator_model: str, reuse: bool, transcripti
                       f"{separator_model} · in Studio, before the first preview or dub" if cloud_only else
                       separator_model + (" · reused when this file was analyzed before" if reuse else "")))
     detail = {pipeline.PIPELINE_LOCAL: "Qwen3-ASR with word timing, on this server",
+              pipeline.PIPELINE_COHERE: "Cohere Transcribe 2.0 with 10 ms word timing, on this server",
               pipeline.PIPELINE_MOSS: "MOSS, telling speakers apart, on this server",
               pipeline.PIPELINE_NEMOTRON: "Nemotron, with speakers, overlaps and word timing, on this server",
               pipeline.PIPELINE_GEMINI: "Gemini, telling speakers apart",

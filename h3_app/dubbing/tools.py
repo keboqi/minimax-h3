@@ -95,6 +95,9 @@ def _make_room(op: str, worker, free_gpu) -> None:
         return
     free_gpu()
     audio_tools.stop()
+    from . import cohere_transcribe
+
+    cohere_transcribe.stop()
     if short():
         release_idle_servers()
     if short():

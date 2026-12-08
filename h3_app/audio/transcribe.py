@@ -19,11 +19,13 @@ from h3_app.errors import H3Error
 from . import pcm
 
 ASR_QWEN3 = "qwen3_asr"
+ASR_COHERE = "cohere_transcribe"
 ASR_MOSS_DIARIZE = "moss_diarize"
 ASR_NEMOTRON = "nemotron_asr"
 
 ASR_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
     ("Qwen3-ASR 1.7B + OmniVAD (fast)", ASR_QWEN3),
+    ("Cohere Transcribe 2.0 (14 langs · 10ms word timing)", ASR_COHERE),
     ("MOSS-Transcribe-Diarize (speaker-aware, up to 90m)", ASR_MOSS_DIARIZE),
     ("Nemotron 3.5 Transcribe 30B (overlapping speakers)", ASR_NEMOTRON),
 )
@@ -54,6 +56,7 @@ def transcribe_audio(
     engine: str = ASR_QWEN3,
     language: str = "",
     align_words: bool = True,
+    transcript_mode: str = "verbatim",
     stem_separation: str = "off",
     free_gpu: Callable[[], None],
     hf_token: str | None = None,
@@ -70,6 +73,11 @@ def transcribe_audio(
     raw_lang = str(language or "").strip()
     resolved_lang = dub_tools.layout.asr_language(raw_lang)
     lang_arg = resolved_lang if resolved_lang is not None else raw_lang
+    if engine == ASR_COHERE:
+        from h3_app.dubbing import cohere_transcribe
+
+        cohere_transcribe.resolve_language(raw_lang)
+        cohere_transcribe.normalize_transcript_mode(transcript_mode)
 
     with tempfile.TemporaryDirectory(prefix="unified-asr-") as tmp:
         tmp_dir = Path(tmp)
@@ -120,6 +128,35 @@ def transcribe_audio(
                 f"{seg.get('speaker', 'Speaker')}: {seg['text']}" for seg in segments if seg.get("text")
             )
             return TranscriptionResult(full_text, "", segments, words, engine, vocals_out, bg_out)
+
+        if engine == ASR_COHERE:
+            from h3_app.dubbing import cohere_transcribe
+
+            report("Transcribing speech with Cohere Transcribe 2.0")
+            reply = cohere_transcribe.transcribe(
+                runtime,
+                asr_input,
+                language=raw_lang,
+                align_words=bool(align_words),
+                transcript_mode=transcript_mode,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            )
+            segments = list(reply.get("segments") or [])
+            words = list(reply.get("words") or []) if align_words else []
+            full_text = str(reply.get("text") or "").strip() or " ".join(
+                str(seg.get("text") or "").strip() for seg in segments if seg.get("text")
+            ).strip()
+            return TranscriptionResult(
+                text=full_text,
+                language=str(reply.get("language") or raw_lang or ""),
+                segments=segments,
+                words=words,
+                engine=ASR_COHERE,
+                vocals_path=vocals_out,
+                background_path=bg_out,
+            )
 
         # Default: Qwen3-ASR 1.7B + OmniVAD (+ Qwen3-ForcedAligner when align_words=True)
         reply = dub_tools.run(

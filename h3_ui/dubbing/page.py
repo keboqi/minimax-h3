@@ -255,7 +255,7 @@ def install_dubbing_page(
     @app.get(f"{API}/boot", include_in_schema=False)
     @guarded
     def boot(request: Request):
-        owner_of(request)
+        owner = owner_of(request)
         return {
             "gpu": gpu, "same": pipeline.SAME_LANGUAGE, "lip_sync": lip_sync_available,
             "reload_volume": getattr(request.app.state, "dubbing_volume_reload", False),
@@ -267,6 +267,12 @@ def install_dubbing_page(
                           if (gpu or key in pipeline.CLOUD_PIPELINES)
                           and (key != pipeline.PIPELINE_NEMOTRON or nemotron.supported())],
             "moss_pipeline": pipeline.PIPELINE_MOSS,
+            "cohere_pipeline": pipeline.PIPELINE_COHERE,
+            "cohere_transcript_modes": [
+                {"key": "verbatim", "label": "Verbatim (keeps fillers & repetitions)"},
+                {"key": "clean", "label": "Clean (removes fillers)"},
+            ],
+            "default_cohere_transcript_mode": "verbatim",
             "mai_pipeline": pipeline.PIPELINE_MAI,
             "mai_configured": mai_transcribe.available(),
             "moss_backends": [{"key": key, "label": "Python" if key == moss.BACKEND_PYTHON else "SGLang-Omni"}

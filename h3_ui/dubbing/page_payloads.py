@@ -37,7 +37,7 @@ DEFAULT_SEPARATOR = "Balanced (BS-Roformer)"
 UPLOAD_DAYS = 14
 # Never kept with a project: API keys. Edited lines and speaker voices live in the session itself.
 PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipeline", "moss_backend", "moss_model",
-                "translate", "translator",
+                "cohere_transcript_mode", "translate", "translator",
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
@@ -45,6 +45,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "shorten_lines", "readings", "drama3_tags", "enhance_target")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "One speaker, with word timing."),
+    (pipeline.PIPELINE_COHERE, "Cohere Transcribe 2.0", "14 languages, native 10 ms word timing, verbatim or clean."),
     (pipeline.PIPELINE_MOSS, "MOSS", "Speakers take turns. Up to 90 minutes."),
     (pipeline.PIPELINE_NEMOTRON, "Nemotron", "Overlapping speakers, with word timing. Up to 60 minutes."),
     (pipeline.PIPELINE_GEMINI, "Gemini (cloud)", "Uploads the vocals. Needs an API key."),

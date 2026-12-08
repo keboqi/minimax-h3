@@ -192,7 +192,7 @@ class CpuStudioTests(unittest.TestCase):
         import h3_prompt_rewriter
         from h3_app import audio_tools, model_service
         from h3_app.drama3.serving import environment as drama3_env, generate as drama3_generate
-        from h3_app.dubbing import moss, nemotron, tools as dub_tools
+        from h3_app.dubbing import cohere_transcribe, moss, nemotron, tools as dub_tools
         from h3_app.generation import h3 as h3_generation
         from h3_app.generation.requests import H3Request
         from h3_app.model_types import ModelConfig
@@ -218,6 +218,8 @@ class CpuStudioTests(unittest.TestCase):
                 audio_vae="audio.safetensors",
             )
             no_free = Mock(side_effect=AssertionError("unexpected free_gpu"))
+            clip_wav = root / "clip.wav"
+            clip_wav.write_bytes(b"RIFF")
 
             for fn in (
                 lambda: app.wait_for_comfy(timeout=1.0),
@@ -238,6 +240,7 @@ class CpuStudioTests(unittest.TestCase):
                 lambda: drama3_env.prepare(root / "sglang-venv"),
                 lambda: list(drama3_generate._ready_server(None, None, "SGLang-Omni", no_free, None)),
                 lambda: moss.transcribe(runtime, root / "clip.wav", duration=1.0, free_gpu=no_free),
+                lambda: cohere_transcribe.transcribe(runtime, clip_wav, free_gpu=no_free),
                 lambda: nemotron.prepare(root / "nemotron-venv"),
                 lambda: nemotron.transcribe(runtime, root / "clip.wav", duration=1.0, free_gpu=no_free),
             ):

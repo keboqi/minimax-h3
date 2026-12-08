@@ -42,6 +42,7 @@ from h3_app.media_tools import probe_audio_seconds, run_media_process
 from h3_app.provenance import read_snapshot, write_snapshot
 
 from . import (
+    cohere_transcribe,
     gemini,
     mai_transcribe,
     moss,
@@ -110,6 +111,7 @@ from .timing import (
 from .voices import (
     MIN_REFERENCE_SECONDS,
     ORIGINAL_VOICE,
+    PIPELINE_COHERE as PIPELINE_COHERE,
     PIPELINE_GEMINI as PIPELINE_GEMINI,
     PIPELINE_LOCAL as PIPELINE_LOCAL,
     PIPELINE_MAI as PIPELINE_MAI,
@@ -143,7 +145,7 @@ TRANSLATORS = (TRANSLATOR_HYMT, TRANSLATOR_GEMINI)
 SEPARATOR_MODELS = tuple(tools.layout.SEPARATOR_MODELS)
 SOURCE_LANGUAGES = ("Auto-detect", "English", "Chinese", "Cantonese", "Japanese", "Korean", "French", "German",
                     "Spanish", "Portuguese", "Italian", "Russian", "Arabic", "Hindi", "Indonesian", "Thai",
-                    "Vietnamese", "Turkish", "Malay", "Dutch")
+                    "Vietnamese", "Turkish", "Malay", "Dutch", "Polish", "Greek")
 # Drama 3 sampling (temperature, top_p, top_k); Soundstage offers the same three.
 VOICE_PRESETS = {"Strict": (0.7, 0.7, 30), "Balance": (1.0, 0.9, 0), "Expressive": (2.0, 1.0, 30)}
 # Why a line keeps its original voice; the server does not identify the underlying cause.
@@ -202,6 +204,7 @@ class AnalyzeRequest:
     moss_backend: str = ""
     moss_model: str = ""
     drama3_tags: bool = True
+    cohere_transcript_mode: str = cohere_transcribe.DEFAULT_TRANSCRIPT_MODE
 
 
 @dataclass(frozen=True)
@@ -439,6 +442,9 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
         raise H3Error("Enable Qwen3 word timing before refining it with Align.")
     if request.pipeline == PIPELINE_NEMOTRON:
         nemotron.require_supported()
+    if request.pipeline == PIPELINE_COHERE:
+        cohere_transcribe.resolve_language(_language(request.source_language))
+        cohere_transcribe.normalize_transcript_mode(request.cohere_transcript_mode)
     if request.pipeline == PIPELINE_MAI:
         mai_transcribe.api_key()
     key = _transcript_key(request)
@@ -451,6 +457,24 @@ def analyze(request: AnalyzeRequest, *, runtime, free_gpu, hf_token=None) -> Ite
     if transcript is not None:
         yield "Reusing the transcript from an earlier analysis of this file"
         reused.append("transcript")
+    elif request.pipeline == PIPELINE_COHERE:
+        upload = _ffmpeg(["-i", str(speech), "-ac", "1", "-ar", str(cohere_transcribe.layout.SAMPLE_RATE), "-c:a", "pcm_s16le"],
+                         session.root / "speech-cohere-16k.wav", action="Preparing audio for Cohere Transcribe 2.0")
+        try:
+            transcript = yield from blocking(
+                "Transcribing speech with Cohere Transcribe 2.0",
+                lambda report: cohere_transcribe.transcribe_for_dubbing(
+                    runtime,
+                    upload,
+                    language=_language(request.source_language),
+                    transcript_mode=request.cohere_transcript_mode,
+                    free_gpu=free_gpu,
+                    hf_token=hf_token,
+                    report=report,
+                ),
+            )
+        finally:
+            upload.unlink(missing_ok=True)
     elif request.pipeline == PIPELINE_MOSS:
         duration = float(session.data.get("duration") or 0.0)
         found = yield from blocking(
@@ -582,6 +606,12 @@ def _transcript_key(request: AnalyzeRequest) -> str:
             settings["backend"] = backend
     elif request.pipeline == PIPELINE_NEMOTRON:
         settings.update(model=nemotron.MODEL_REPO)
+    elif request.pipeline == PIPELINE_COHERE:
+        settings.update(
+            model=cohere_transcribe.MODEL_REPO,
+            language=_language(request.source_language),
+            transcript_mode=cohere_transcribe.normalize_transcript_mode(request.cohere_transcript_mode),
+        )
     elif request.pipeline == PIPELINE_MAI:
         settings.update(
             model=mai_transcribe.MODEL,

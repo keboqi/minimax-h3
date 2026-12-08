@@ -202,6 +202,7 @@ class AudioPageState(OwnerPageState):
                 "stem_separation": "off",
                 "language": "Auto",
                 "align_words": True,
+                "transcript_mode": "verbatim",
                 "source_path": "",
                 "source_name": "",
             },

@@ -615,6 +615,67 @@ def moss_python_install_commands(venv: PurePath, uv: str | list[str] = "uv") -> 
     ]
 
 
+# Cohere Transcribe 2.0 (`CohereLabs/cohere-transcribe-2.0`, 2B Conformer ASR with native 10 ms
+# word timestamps) uses `cohere_asr_v2`, added on transformers main (PR #51833), so it runs in its
+# own isolated venv beside ComfyUI and Dub & Translate tools.
+COHERE_TRANSCRIBE_HF_REPO = "CohereLabs/cohere-transcribe-2.0"
+COHERE_TRANSCRIBE_HF_REVISION = "48365bd792a8542f8a833ee468c261106a9dc80d"
+COHERE_TRANSCRIBE_TRANSFORMERS_REPO = "https://github.com/huggingface/transformers.git"
+COHERE_TRANSCRIBE_TRANSFORMERS_REF = "581cb5576f975c0d36a1d05a23ea41d0b5b7cc16"
+COHERE_TRANSCRIBE_READY_MARKER = "h3-cohere-transcribe-ready.txt"
+COHERE_TRANSCRIBE_PYTHON = "3.12"
+COHERE_TRANSCRIBE_REQUIREMENTS = (
+    f"torch=={TORCH_VERSION}",
+    f"torchaudio=={TORCHAUDIO_VERSION}",
+    f"transformers @ git+{COHERE_TRANSCRIBE_TRANSFORMERS_REPO}@{COHERE_TRANSCRIBE_TRANSFORMERS_REF}",
+    "accelerate>=0.34",
+    "safetensors>=0.8",
+    "huggingface-hub>=1.5",
+    "hf-xet>=1.1",
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "soundfile",
+    "librosa>=0.10",
+)
+COHERE_TRANSCRIBE_SMOKE = (
+    "import torch, torchaudio, soundfile, librosa, hf_xet; "
+    "from torchaudio.functional import forced_align, merge_tokens; "
+    "from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, "
+    "CohereAsrV2ForConditionalGeneration, CohereAsrV2Processor; "
+    "assert torch.version.cuda, 'Cohere Transcribe installed CPU-only Torch'; "
+    "assert callable(CohereAsrV2Processor.apply_transcription_request) "
+    "and callable(CohereAsrV2Processor.align_word_timestamps)"
+)
+
+
+def cohere_transcribe_fingerprint() -> str:
+    """Match first-use installs and the prebuilt Modal Cohere Transcribe 2.0 environment."""
+    import hashlib
+
+    pins = "|".join((
+        COHERE_TRANSCRIBE_PYTHON,
+        COHERE_TRANSCRIBE_TRANSFORMERS_REPO,
+        COHERE_TRANSCRIBE_TRANSFORMERS_REF,
+        *COHERE_TRANSCRIBE_REQUIREMENTS,
+        TORCH_INDEX,
+        COHERE_TRANSCRIBE_SMOKE,
+    ))
+    return hashlib.sha256(pins.encode("utf-8")).hexdigest()
+
+
+def cohere_transcribe_install_commands(venv: str | Path, uv: str | list[str] = "uv") -> list[list[str]]:
+    """Install Cohere Transcribe 2.0 in an isolated Transformers main + CUDA Torch venv."""
+    base = venv if isinstance(venv, PurePath) else Path(venv)
+    python = str(base / ("Scripts/python.exe" if isinstance(base, PureWindowsPath) else "bin/python"))
+    uv = [uv] if isinstance(uv, str) else list(uv)
+    return [
+        [*uv, "venv", "--python", COHERE_TRANSCRIBE_PYTHON, "--seed", str(base)],
+        [*uv, "pip", "install", "--python", python, "--extra-index-url", TORCH_INDEX,
+         "--index-strategy", "unsafe-best-match", *COHERE_TRANSCRIBE_REQUIREMENTS],
+        [python, "-c", COHERE_TRANSCRIBE_SMOKE],
+    ]
+
+
 DUB_TOOLS_READY_MARKER = "h3-dub-tools-ready.txt"
 DUB_TOOLS_PYTHON = "3.12"
 SR_CORRNET_REVISION = "7340365b9cc9a021bf7d400f52fce4b88593b67a"
@@ -1092,6 +1153,10 @@ def selftest() -> None:
     assert len(vllm_omni_fingerprint()) == 64
     omni_cmds = vllm_omni_install_commands(Path("/opt/h3/vllm-omni-venv"))
     assert omni_cmds[0][:2] == ["uv", "venv"]
+    assert len(cohere_transcribe_fingerprint()) == 64
+    cohere_cmds = cohere_transcribe_install_commands(Path("/opt/h3/cohere-transcribe-venv"))
+    assert cohere_cmds[0][:2] == ["uv", "venv"]
+    assert any(COHERE_TRANSCRIBE_TRANSFORMERS_REF in part for cmd in cohere_cmds for part in cmd)
     print("h3_requirements selftest OK")
 
 
