@@ -1,4 +1,5 @@
 import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths, preloadRegionMasks} from "./effects.js";
+import {createStageInteractor} from "./stage_interact.js";
 
 const CATEGORIES = [
   {id: "camera", label: "Camera movement", scene: "Forest bridge"},
@@ -121,6 +122,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   let sourceRequest = 0;
   let showDepth = false;
   let depthPainted = false;
+  let previewParallax = false;
   const motion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 
   const title = h("h2", {id: "effects-title"}, `Visual effects · Shot ${row.index + 1}`);
@@ -139,6 +141,13 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   const canvas = h("canvas", {width: 640, height: 360, "aria-hidden": "true"});
   const depthCanvas = depthUrl ? h("canvas", {class: "pass-depth-overlay", "aria-hidden": "true"}) : null;
   const stage = h("div", {class: "effect-preview-frame", "data-show-depth": "false"}, image, canvas, depthCanvas);
+  const parallaxToggle = depthUrl ? h("button", {
+    type: "button",
+    class: "btn btn-small pass-seg-toggle",
+    "aria-pressed": "false",
+    title: "Move cursor over the shot preview to inspect 2.5D depth parallax",
+    onclick: toggleParallax,
+  }, "3D Look") : null;
   const depthToggle = depthUrl ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle",
     "aria-pressed": "false", onclick: toggleDepth}, "Show depth") : null;
   const shotLabel = `Shot ${row.index + 1}`;
@@ -185,6 +194,24 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value));
   };
 
+  const pickerShotView = () => ({
+    shot_id: row.shot_id ?? row.index,
+    index: row.index,
+    url: row.image || "",
+    depth_url: depthUrl,
+    depth_meta: depthMeta,
+    regions,
+  });
+  const pickerInteractor = depthUrl ? createStageInteractor({
+    getShot: pickerShotView,
+    getStill: () => image,
+    isEnabled: () => Boolean(dialog.open && !saving && sourceReady && source.value === "shot"),
+    onUpdate: () => { if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value)); },
+    initialMode: "off",
+    initialParallax: false,
+  }) : null;
+  pickerInteractor?.bind(stage);
+
   function setTime(seconds) {
     const clamped = Math.min(DURATION, Math.max(0, seconds));
     scrubber.value = String(clamped);
@@ -192,12 +219,16 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     if (sourceReady) {
       const isShot = source.value === "shot";
       if (!isShot) clearEffectPreview(canvas);
+      const interaction = isShot ? pickerInteractor?.getState(pickerShotView()) : null;
       paintEffectPreview(canvas, image, effects(), clamped, DURATION, isShot ? {
         useWebGPU: true,
         shotIndex: row.index,
         depthUrl,
         depthMeta,
         regions,
+        pointer: interaction?.pointer || null,
+        parallax: interaction?.parallax ?? previewParallax,
+        focusZ: interaction?.focusZ || 0,
         onReady: onWebGpuReady,
       } : null);
     }
@@ -280,6 +311,22 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     }
   }
 
+  function syncParallaxControl() {
+    if (!parallaxToggle) return;
+    const isShot = source.value === "shot";
+    const on = Boolean(previewParallax && isShot);
+    parallaxToggle.disabled = saving || !isShot;
+    parallaxToggle.setAttribute("aria-pressed", String(on));
+    parallaxToggle.textContent = on ? "3D Look: On" : "3D Look";
+    pickerInteractor?.setParallax(on);
+  }
+
+  function toggleParallax() {
+    previewParallax = !previewParallax;
+    syncParallaxControl();
+    if (sourceReady && source.value === "shot") setTime(Number(scrubber.value));
+  }
+
   function toggleDepth() {
     showDepth = !showDepth;
     syncDepthOverlay();
@@ -292,6 +339,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     scrubber.disabled = saving || !sourceReady || !active.length;
     reset.disabled = saving || unchanged;
     apply.disabled = saving || unchanged;
+    syncParallaxControl();
     syncDepthOverlay();
   }
 
@@ -391,6 +439,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
       h("section", {class: "effect-preview", "aria-label": "Combined preview"},
         h("div", {class: "effect-preview-controls"},
           h("label", {class: "field"}, h("span", {class: "label"}, "Preview source"), source),
+          parallaxToggle,
           depthToggle),
         stage, timeline, chips, sourceStatus, hint),
       h("section", {class: "effect-options", "aria-label": "Effect options"},
@@ -405,6 +454,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
   dialog.onclose = () => {
     stopPreview();
     stopHover();
+    pickerInteractor?.unbind();
     clearEffectPreview(canvas);
     sourceRequest++;
     motion?.removeEventListener("change", updateMotion);

@@ -1126,3 +1126,158 @@ test("WebGPU permanent HDR, multi-scale bloom, crisp detail, and optimized host 
   assert.ok(webgpuSrc.includes("POST_PRESENT_SLOT"));
 });
 
+test("2.5D simulation shaders expose smooth heightfield, advancing-cliff wedge, 63px deeper-only inpaint, VOGEL12, and moving-eye 3D speculars", async () => {
+  const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {readFileSync} = await import("node:fs");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+
+  assert.ok(WGSL.includes("fn decodeNormInvDepthSmooth("));
+  assert.ok(WGSL.includes("fn cameraEyePos3D("));
+  assert.ok(WGSL.includes("const VOGEL12"));
+  assert.ok(WGSL.includes("steadyEngage"));
+  assert.ok(WGSL.includes("let wedgeD = prevSurfD;"));
+  assert.ok(WGSL.includes("crossedBackWall"));
+  assert.ok(WGSL.includes("phaseBoost"));
+  assert.ok(WGSL_PREP.includes("@group(0) @binding(4) var texC: texture_2d<f32>;"));
+  assert.ok(WGSL_PREP.includes("let mustBeDeeper = cur.a > 0.002;"));
+  assert.ok(webgpuSrc.includes("[32, 0]"));
+  assert.ok(webgpuSrc.includes("[3, 1], [1, 1]"));
+  assert.ok(webgpuSrc.includes("sceneSegView"));
+});
+
+test("stage_interact cushions letterbox margins smoothly and converges with zero overshoot via critically-damped spring", async (t) => {
+  const {clientPointToImageUv, createStageInteractor} = await import("../h3_ui/drama3/page/stage_interact.js");
+  const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
+  const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
+  let rafQueue = [];
+  Object.defineProperty(globalThis, "requestAnimationFrame", {
+    value: (cb) => { rafQueue.push(cb); return rafQueue.length; },
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "cancelAnimationFrame", {
+    value: () => { rafQueue = []; },
+    configurable: true,
+  });
+  t.after(() => {
+    prevRaf ? Object.defineProperty(globalThis, "requestAnimationFrame", prevRaf) : delete globalThis.requestAnimationFrame;
+    prevCaf ? Object.defineProperty(globalThis, "cancelAnimationFrame", prevCaf) : delete globalThis.cancelAnimationFrame;
+  });
+
+  // 200x200 square stage displaying a 200x100 (2:1) landscape still -> 50px top/bottom letterbox bars.
+  const fakeStage = {
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 200, height: 200}),
+    listeners: new Map(),
+    addEventListener(ev, fn) { this.listeners.set(ev, fn); },
+    removeEventListener(ev) { this.listeners.delete(ev); },
+  };
+  const still = {naturalWidth: 200, naturalHeight: 100};
+  const ptBar = clientPointToImageUv(180, 42, fakeStage, still);
+  assert.equal(ptBar.inside, false, "y=42 lies inside top letterbox bar");
+  assert.equal(ptBar.stageInside, true, "y=42 is still inside stage container");
+  assert.ok(ptBar.marginDist > 0 && ptBar.marginDist < 0.22, `expected gentle marginDist, got ${ptBar.marginDist}`);
+
+  const shot = {shot_id: "s1", url: "s1.jpg", depth_meta: {subject_z: 3.5}};
+  const interactor = createStageInteractor({
+    getShot: () => shot,
+    getStill: () => still,
+    initialParallax: true,
+  });
+  interactor.bind(fakeStage);
+
+  // Move pointer to right edge inside image (x=200, y=100 -> targetPx = +1.0) and step spring frames.
+  fakeStage.listeners.get("pointermove")({clientX: 200, clientY: 100, altKey: false, shiftKey: false});
+  let now = 1000;
+  let prevPx = 0;
+  for (let step = 0; step < 30 && rafQueue.length; step++) {
+    const fn = rafQueue.shift();
+    now += 16;
+    fn(now);
+    const curPx = interactor.getState(shot)?.pointer?.parallaxX ?? 0;
+    assert.ok(curPx >= prevPx - 1e-6, `spring should advance monotonically: ${curPx} < ${prevPx}`);
+    assert.ok(curPx <= 1.0001, `critically-damped spring must never overshoot +1.0: got ${curPx}`);
+    prevPx = curPx;
+  }
+  assert.ok(prevPx > 0.99, `expected spring to converge to +1.0, got ${prevPx}`);
+
+  // Touching slightly into the top letterbox bar (y=42) cushions smoothly instead of dropping straight to 0.
+  fakeStage.listeners.get("pointermove")({clientX: 200, clientY: 42, altKey: false, shiftKey: false});
+  for (let step = 0; step < 25 && rafQueue.length; step++) {
+    const fn = rafQueue.shift();
+    now += 16;
+    fn(now);
+  }
+  const cushionedPx = interactor.getState(shot)?.pointer?.parallaxX ?? 0;
+  assert.ok(cushionedPx > 0.2 && cushionedPx < 0.95, `expected cushioned letterbox parallax, got ${cushionedPx}`);
+  interactor.unbind();
+});
+
+test("stage preserves explicit look_3d/dolly_focus parallax when manual 3D Look is Off, and Visual Effects editors toggle 3D Look", async (t) => {
+  const {readFileSync} = await import("node:fs");
+  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
+  const pickerSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_picker.js", import.meta.url), "utf8");
+  assert.ok(stageSrc.includes('explicit3dMove'));
+  assert.ok(pickerSrc.includes('"3D Look: On" : "3D Look"'));
+
+  // Verify DOM toggle in Visual Effects editor (createEffectsPass) switches "3D Look" <-> "3D Look: On".
+  const makeNode = (tag) => ({
+    tag, style: {}, dataset: {}, children: [],
+    removeAttribute() {}, setAttribute(k, v) { this[k] = v; },
+    decode: () => Promise.resolve(),
+    getContext: () => null,
+    replaceChildren(...nodes) { this.children = nodes; },
+    querySelector: (selector) => selector === ".style-body" ? {scrollTop: 0} : null,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  const previousDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const previousImg = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  Object.defineProperty(globalThis, "document", {value: {createElement: makeNode}, configurable: true});
+  Object.defineProperty(globalThis, "Image", {value: class { set src(v) { this._src = v; } decode() { return Promise.resolve(); } }, configurable: true});
+  t.after(() => {
+    previousDoc ? Object.defineProperty(globalThis, "document", previousDoc) : delete globalThis.document;
+    previousImg ? Object.defineProperty(globalThis, "Image", previousImg) : delete globalThis.Image;
+  });
+
+  const h = (tag, attrs = {}, ...children) => ({tag, ...attrs,
+    children: children.flat(Infinity).filter((child) => child != null && child !== false)});
+  const walk = (node) => typeof node === "object" ? [node, ...(node.children || []).flatMap(walk)] : [];
+  const text = (node) => typeof node === "object" ? (node.children || []).map(text).join("") : String(node);
+  const dialog = makeNode("dialog");
+  const $ = (id) => id === "effect-pass-dialog" ? dialog : null;
+
+  const catalog = {look_3d: {kind: "camera", label: "3D Look", modes: ["full_frame"]}};
+  const shot = {
+    shot_id: "shot_1", index: 0, image: "shot_1.jpg", segmented: false,
+    regions: [], effects: [{preset: "look_3d", mode: "full_frame"}],
+    default: [{preset: "look_3d", mode: "full_frame"}], proposal: null,
+  };
+  const state = {
+    boot: {gpu: true, video: {enhancement_presets: catalog, enhancement_max_layers: 16}},
+    project: {
+      name: "Stage 3D",
+      result: {sounds: []},
+      video: {
+        orientation: "landscape",
+        plan: {rows: [{index: 0, start: 0, end: 4, image: "/still/shot_1.jpg"}]},
+        stills: {shots: [{index: 0, shot_id: "shot_1", depth_url: "/depth/shot_1.png", depth_meta: {inv_min: 0, inv_max: 0.5}}]},
+        effect_enhancement: {shots: [shot]},
+      },
+    },
+  };
+  const pass = createEffectsPass({
+    state, $, h,
+    call: async () => ({}),
+    copy: () => {},
+    writer: () => ({}),
+    interrupt: () => {},
+    busy: () => false,
+  });
+  pass.open(shot);
+  const lookBtnOff = walk(dialog).find((n) => n.tag === "button" && text(n) === "3D Look");
+  assert.ok(lookBtnOff, "expected 3D Look toggle button in Visual Effects editor");
+  assert.equal(lookBtnOff["aria-pressed"], "false");
+  lookBtnOff.onclick();
+  const lookBtnOn = walk(dialog).find((n) => n.tag === "button" && text(n) === "3D Look: On");
+  assert.ok(lookBtnOn, "expected clicking 3D Look toggle to activate 3D Look: On");
+  assert.equal(lookBtnOn["aria-pressed"], "true");
+});

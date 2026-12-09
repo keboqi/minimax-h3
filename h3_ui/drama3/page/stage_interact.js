@@ -78,7 +78,11 @@ export function clientPointToImageUv(clientX, clientY, stageEl, stillImg) {
     v = (stageV - 0.5) / scaleY + 0.5;
   }
   const inside = u >= 0 && u <= 1 && v >= 0 && v <= 1;
-  return {u: clamp01(u), v: clamp01(v), stageU: clamp01(stageU), stageV: clamp01(stageV), inside};
+  const stageInside = stageU >= 0 && stageU <= 1 && stageV >= 0 && stageV <= 1;
+  const overU = Math.max(0, -u, u - 1);
+  const overV = Math.max(0, -v, v - 1);
+  const marginDist = Math.hypot(overU, overV);
+  return {u: clamp01(u), v: clamp01(v), stageU: clamp01(stageU), stageV: clamp01(stageV), inside, stageInside, marginDist};
 }
 
 /** Decode metric depth (meters) and sky flag at normalized image UV from a cached RG8 Depth Pro 2 PNG. */
@@ -192,6 +196,7 @@ export function createStageInteractor({
   let curU = 0.5, curV = 0.5;
   let targetPx = 0, targetPy = 0;
   let curPx = 0, curPy = 0;
+  let velPx = 0, velPy = 0;
   let targetActive = 0, curActive = 0;
   let ptrDepthZ = 0;
   let hoveredRegion = null;
@@ -211,22 +216,34 @@ export function createStageInteractor({
   function stepAnimation(now) {
     rafId = null;
     if (!isEnabled()) {
-      curPx = curPy = curActive = 0;
+      curPx = curPy = velPx = velPy = curActive = 0;
       return;
     }
     const dt = lastTs ? Math.min(0.05, Math.max(0.004, (now - lastTs) / 1000)) : 0.016;
     lastTs = now;
+    // Closed-form critically-damped 2nd-order spring (zeta = 1.0, zero overshoot, C1 smooth velocity start).
+    const omega = 19.5;
+    const expTerm = Math.exp(-omega * dt);
+    const dx = curPx - targetPx;
+    const dy = curPy - targetPy;
+    const tempX = (velPx + omega * dx) * dt;
+    const tempY = (velPy + omega * dy) * dt;
+    curPx = targetPx + (dx + tempX) * expTerm;
+    curPy = targetPy + (dy + tempY) * expTerm;
+    velPx = (velPx - omega * tempX) * expTerm;
+    velPy = (velPy - omega * tempY) * expTerm;
+
     const ease = 1 - Math.exp(-dt * 16.5);
     const focusEase = 1 - Math.exp(-dt * 8.5);
-    curPx += (targetPx - curPx) * ease;
-    curPy += (targetPy - curPy) * ease;
     curU += (targetU - curU) * ease;
     curV += (targetV - curV) * ease;
     curActive += (targetActive - curActive) * ease;
 
     let moving =
-      Math.abs(targetPx - curPx) > 0.0015 ||
-      Math.abs(targetPy - curPy) > 0.0015 ||
+      Math.abs(targetPx - curPx) > 0.0012 ||
+      Math.abs(targetPy - curPy) > 0.0012 ||
+      Math.abs(velPx) > 0.008 ||
+      Math.abs(velPy) > 0.008 ||
       Math.abs(targetActive - curActive) > 0.004 ||
       Math.abs(targetU - curU) > 0.0015 ||
       Math.abs(targetV - curV) > 0.0015;
@@ -247,6 +264,8 @@ export function createStageInteractor({
     if (!moving && !hovering && curActive < 0.005) {
       curPx = 0;
       curPy = 0;
+      velPx = 0;
+      velPy = 0;
       curActive = 0;
     }
     onUpdate();
@@ -293,9 +312,13 @@ export function createStageInteractor({
     const parallaxGain = !parallaxEnabled ? 0
       : activeMode === INTERACT_MODES.focus ? 0.25
         : activeMode === INTERACT_MODES.light ? 0.38 : 1;
-    targetPx = (info.inside && parallaxEnabled) ? (info.u - 0.5) * 2 * parallaxGain : 0;
-    targetPy = (info.inside && parallaxEnabled) ? (info.v - 0.5) * 2 * parallaxGain : 0;
-    targetActive = info.inside ? 1 : 0;
+    // Cushion letterbox/pillarbox crossings smoothly across a 22% margin instead of snapping from +-1 to 0.
+    const tMargin = info.stageInside ? Math.min(1, (info.marginDist || 0) / 0.22) : 1;
+    const edgeCushion = info.inside ? 1 : (1 - tMargin * tMargin * (3 - 2 * tMargin));
+    hovering = Boolean(info.inside || (parallaxEnabled && edgeCushion > 0.01));
+    targetPx = parallaxEnabled ? (info.u - 0.5) * 2 * parallaxGain * edgeCushion : 0;
+    targetPy = parallaxEnabled ? (info.v - 0.5) * 2 * parallaxGain * edgeCushion : 0;
+    targetActive = info.inside ? 1 : (parallaxEnabled ? edgeCushion : 0);
     if (info.z > 0) ptrDepthZ = info.z;
     const prevId = hoveredRegion?.id ?? null;
     hoveredRegion = info.region;
@@ -364,6 +387,8 @@ export function createStageInteractor({
       targetPy = 0;
       curPx = 0;
       curPy = 0;
+      velPx = 0;
+      velPy = 0;
     }
     onUpdate();
   }
