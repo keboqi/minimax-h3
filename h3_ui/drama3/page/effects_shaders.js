@@ -52,8 +52,6 @@ struct Uniforms {
   lightStyleParams: vec4f,
   // x: camOrbitX (-1..1), y: camOrbitY (-1..1), z: backCamOrbitX (-1..1), w: backCamOrbitY (-1..1)
   camera3dParams: vec4f,
-  // x: hdrPipeline, y: multiBloom, z: crispDetail, w: hdrPassOut (0/1)
-  qualityParams: vec4f,
 };
 
 struct SurfaceInfo {
@@ -355,10 +353,10 @@ fn sampleRgbWithCa(tex: texture_2d<f32>, uv: vec2f, radial: vec2f, caAmt: f32) -
 // 5-tap CAS-style contrast-adaptive sharpening to recover artwork sharpness after parallax/zoom sampling.
 fn sampleCrispStill(tex: texture_2d<f32>, uv: vec2f, texSize: vec2f, c: vec3f) -> vec3f {
   let inv = vec2f(1.0) / max(vec2f(64.0), texSize);
-  let n = textureSampleLevel(tex, texSampler, mirrorClampUv(uv + vec2f(0.0, -inv.y)), 0.0).rgb;
-  let s = textureSampleLevel(tex, texSampler, mirrorClampUv(uv + vec2f(0.0,  inv.y)), 0.0).rgb;
-  let w = textureSampleLevel(tex, texSampler, mirrorClampUv(uv + vec2f(-inv.x, 0.0)), 0.0).rgb;
-  let e = textureSampleLevel(tex, texSampler, mirrorClampUv(uv + vec2f( inv.x, 0.0)), 0.0).rgb;
+  let n = textureSampleLevel(tex, texSampler, uv + vec2f(0.0, -inv.y), 0.0).rgb;
+  let s = textureSampleLevel(tex, texSampler, uv + vec2f(0.0,  inv.y), 0.0).rgb;
+  let w = textureSampleLevel(tex, texSampler, uv + vec2f(-inv.x, 0.0), 0.0).rgb;
+  let e = textureSampleLevel(tex, texSampler, uv + vec2f( inv.x, 0.0), 0.0).rgb;
   let minC = min(c, min(min(n, s), min(w, e)));
   let maxC = max(c, max(max(n, s), max(w, e)));
   let amp = clamp(min(minC, vec3f(1.0) - maxC) / max(maxC, vec3f(1e-4)), vec3f(0.0), vec3f(1.0));
@@ -375,10 +373,6 @@ fn unpackParallaxAt(pxTex: texture_2d<f32>, pixelPos: vec2f, uv: vec2f, dp: Dept
 const VOGEL8 = array<vec2f, 8>(
   vec2f( 0.250,  0.000), vec2f(-0.320,  0.295), vec2f( 0.048, -0.555), vec2f( 0.420,  0.520),
   vec2f(-0.745, -0.125), vec2f( 0.675, -0.470), vec2f(-0.215,  0.860), vec2f(-0.510, -0.785)
-);
-
-const BLOOM_TAPS4 = array<vec2f, 4>(
-  vec2f( 0.380,  0.460), vec2f(-0.618, -0.145), vec2f( 0.564, -0.420), vec2f(-0.340,  0.660)
 );
 `;
 
@@ -1593,63 +1587,6 @@ fn computeDistortion(
   return vec3f(offset, ca);
 }
 
-fn effectNeedsBloom(atmo: u32, light: u32, distCa: f32, cueT: f32) -> bool {
-  let bright3d = (light == 11u || light == 12u) && u.lightStyleParams.w > 0.5 && u.lightStyleParams.x > 2.5;
-  return (light == 1u && distCa > 0.0) || (light == 2u && cueT < 0.45) ||
-    light == 3u || light == 5u || light == 8u || light == 10u || bright3d || atmo == 6u || atmo == 9u;
-}
-
-fn applyHighlightBloom(
-  rgb_in: vec3f,
-  blur: vec3f,
-  t: f32,
-  cueT: f32,
-  lightCueT: f32,
-  atmo: u32,
-  light: u32,
-  shotSeed: f32,
-  weight: f32
-) -> vec3f {
-  var rgb = rgb_in;
-  let w = clamp(weight, 0.0, 1.0);
-  let luma = dot(blur, vec3f(0.299, 0.587, 0.114));
-  let highlight = blur * smoothstep(0.42, 0.92, luma);
-  if (light == 8u) {
-    let pulse = 0.34 + sin(t * 0.55) * 0.06;
-    rgb = mix(rgb, blur, 0.14 * w);
-    rgb += highlight * vec3f(1.05, 0.88, 1.02) * (pulse * w);
-  } else if (light == 3u) {
-    let pulse = 0.24 + sin(t * 0.8) * 0.06;
-    rgb += highlight * vec3f(1.08, 0.82, 0.52) * (pulse * w);
-  } else if (light == 5u) {
-    let wave = 0.5 + 0.3 * sin(t * 7.3) + 0.2 * sin(t * 13.1);
-    rgb += highlight * vec3f(1.1, 0.72, 0.35) * ((0.12 + wave * 0.22) * w);
-  } else if (light == 1u) {
-    let env = lightningEnvelope(t, shotSeed, lightCueT);
-    rgb += highlight * vec3f(0.85, 0.94, 1.15) * (env.x * 1.4 * w);
-  } else if (light == 2u) {
-    let a = max(0.0, 1.0 - cueT / 0.45);
-    rgb += highlight * vec3f(1.0, 0.98, 0.95) * (a * 0.36 * w);
-  } else if (light == 10u) {
-    let spotTint = select(vec3f(1.05, 0.95, 0.78), u.lightColorParams.xyz * 1.05, u.lightColorParams.w > 0.5);
-    rgb += highlight * spotTint * (0.22 * w);
-  } else if (light == 11u) {
-    let keyTint = select(vec3f(1.06, 0.90, 0.68), u.lightColorParams.xyz * 1.08, u.lightColorParams.w > 0.5);
-    let bloomAmt = selectLevel(i32(round(u.lightStyleParams.x)), 0.16, 0.09, 0.20, 0.34);
-    rgb += highlight * keyTint * (bloomAmt * w);
-  } else if (light == 12u) {
-    let envTint = select(vec3f(0.95, 0.92, 0.88), u.lightColorParams.xyz * 1.05, u.lightColorParams.w > 0.5);
-    let bloomAmt = selectLevel(i32(round(u.lightStyleParams.x)), 0.12, 0.07, 0.14, 0.28);
-    rgb += highlight * envTint * (bloomAmt * w);
-  }
-  if (atmo == 6u) {
-    rgb += highlight * vec3f(1.05, 0.92, 0.68) * (0.18 * w);
-  } else if (atmo == 9u) {
-    rgb += highlight * vec3f(0.45, 0.92, 1.05) * (0.16 * w);
-  }
-  return rgb;
-}
-
 fn applyColorGrade(
   rgb_in: vec3f,
   uv: vec2f,
@@ -1665,7 +1602,6 @@ fn applyColorGrade(
 ) -> vec3f {
   var rgb = rgb_in;
   let w = clamp(weight, 0.0, 1.0);
-  let hdrMode = u.qualityParams.x > 0.5;
   if (atmo == 9u && hasDepth) {
     let depthSpan = max(2.5, mix(dp.zP50, dp.zP90, 0.55) - dp.zP10);
     let optDepth = clamp(max(0.0, zScene - dp.zP10) / depthSpan, 0.0, 2.2);
@@ -1675,21 +1611,12 @@ fn applyColorGrade(
     rgb = mix(rgb, rgb * transmittance + inscatter, dp.depthStrength * 0.78 * w);
   }
   if (light == 4u) {
-    if (hdrMode) {
-      let lin = select(srgbToLinear(rgb), max(rgb, vec3f(0.0)), isLinear);
-      let luma = dot(linearToSrgb(min(lin, vec3f(1.0))), vec3f(0.299, 0.587, 0.114));
-      let hiKeep = smoothstep(0.62, 0.94, luma);
-      let coolMul = mix(vec3f(0.76, 0.88, 1.12), vec3f(1.0), hiKeep * 0.80);
-      let graded = lin * mix(vec3f(1.0), coolMul, 0.55 * w);
-      rgb = select(linearToSrgb(graded), graded, isLinear);
-    } else {
-      let luma = dot(rgb, vec3f(0.299, 0.587, 0.114));
-      let hiKeep = smoothstep(0.62, 0.94, luma);
-      let desat = mix(rgb, vec3f(luma), (0.18 * (1.0 - hiKeep * 0.85)) * w);
-      let moonTint = mix(vec3f(0.14, 0.28, 0.54), vec3f(0.86, 0.93, 1.0), smoothstep(0.05, 0.92, luma));
-      let shadowWeight = (0.18 * (1.0 - hiKeep * 0.85)) * w;
-      rgb = mix(desat, moonTint, shadowWeight);
-    }
+    let lin = select(srgbToLinear(rgb), max(rgb, vec3f(0.0)), isLinear);
+    let luma = sqrt(dot(min(lin, vec3f(1.0)), vec3f(0.2126, 0.7152, 0.0722)));
+    let hiKeep = smoothstep(0.62, 0.94, luma);
+    let coolMul = mix(vec3f(0.76, 0.88, 1.12), vec3f(1.0), hiKeep * 0.80);
+    let graded = lin * mix(vec3f(1.0), coolMul, 0.55 * w);
+    rgb = select(linearToSrgb(graded), graded, isLinear);
   } else if (light == 7u) {
     let baseSrgb = select(rgb, linearToSrgb(min(max(rgb, vec3f(0.0)), vec3f(1.0))), isLinear);
     let luma = dot(baseSrgb, vec3f(0.299, 0.587, 0.114));
@@ -1769,12 +1696,11 @@ fn applyCursorLight(
   if (probeAmt <= 0.01 || u.pointerParams.w < 0.5 || u.pointerParams.w > 1.5) {
     return rgb_in;
   }
-  let hdrMode = u.qualityParams.x > 0.5;
   let aspect = res.x / max(1.0, res.y);
   let ptrUv = u.pointerParams.xy;
   let dist2D = length((screenUv - ptrUv) * vec2f(aspect, 1.0));
   let ds = select(0.0, dp.depthStrength, dp.hasDepth > 0.5);
-  var rgb = select(rgb_in, linearToSrgb(tonemapHdr(rgb_in)), hdrMode);
+  var rgb = linearToSrgb(tonemapHdr(rgb_in));
 
   if (ds > 0.01) {
     var px = cachedPx;
@@ -1822,12 +1748,12 @@ fn applyCursorLight(
       let specCol = vec3f(1.0, 0.95, 0.85) * (pl.spec * pl.falloff * pl.shadow * probeAmt * ds);
       let coreGlow = vec3f(1.0, 0.91, 0.74) * (invSmooth(0.0, 0.14, dist2D) * 0.14 * probeAmt * (0.25 + 0.75 * pl.shadow));
       let outRgb = clamp(max(baseLit, softClipKnee(relit + specCol + coreGlow, 0.88)), vec3f(0.0), vec3f(1.0));
-      return select(outRgb, srgbToLinear(outRgb), hdrMode);
+      return srgbToLinear(outRgb);
     }
   }
   let fallbackGlow = invSmooth(0.0, 0.42, dist2D) * 0.22 * probeAmt;
   let outRgb = clamp(rgb + vec3f(1.0, 0.90, 0.74) * fallbackGlow * (vec3f(1.0) - rgb), vec3f(0.0), vec3f(1.0));
-  return select(outRgb, srgbToLinear(outRgb), hdrMode);
+  return srgbToLinear(outRgb);
 }
 
 // Sample a still texture with 2.5D relief parallax, adaptive IGN-rotated optical thin-lens bokeh, UV refraction, CA, bloom, and grading.
@@ -1877,7 +1803,7 @@ fn sampleScene(
 
   let radial = (uv - vec2f(0.5)) * dist.z;
   var rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
-  if (allowCrisp && u.qualityParams.z > 0.5) {
+  if (allowCrisp) {
     rgb = sampleCrispStill(tex, tuv, texSize, rgb);
   }
 
@@ -1911,13 +1837,10 @@ fn sampleScene(
     }
   }
   let opticalDof = hasDepth && (camBlur > 0.001 || rackActive > 0.5 || dp.focusZ > 0.0);
-  let needsBloom = applyGrading && u.qualityParams.y < 0.5 && effectNeedsBloom(atmo, light, dist.z, cueT);
 
-  if ((needsBloom || camBlur > 0.001 || opticalDof) && inside > 0.0) {
-    let linBlur = u.qualityParams.x > 0.5;
+  if ((camBlur > 0.001 || opticalDof) && inside > 0.0) {
     let pxStep = vec2f(1.0) / max(vec2f(64.0), res);
     let dofBaseUv = select(tuv, mapped.bgUv, useBgForDof);
-    var blur = rgb;
     var ranBlur = false;
 
     if (opticalDof) {
@@ -1938,10 +1861,7 @@ fn sampleScene(
         let cs = cos(ang);
         let sn = sin(ang);
         let centerWeight = select(0.0, 0.25, coc < 0.35);
-        var centerAcc = rgb;
-        if (linBlur) {
-          centerAcc = srgbToLinear(rgb);
-        }
+        let centerAcc = srgbToLinear(rgb);
         var dofSum = centerAcc * centerWeight;
         var dofWeight = max(0.0001, centerWeight);
         for (var i: i32 = 0; i < 8; i++) {
@@ -1975,27 +1895,16 @@ fn sampleScene(
             depthW = 0.04;
           }
           let w = depthW * bokehBoost;
-          var tapAcc = tapRgb;
-          if (linBlur) {
-            tapAcc = srgbToLinear(tapRgb);
-          }
-          dofSum += tapAcc * w;
+          dofSum += srgbToLinear(tapRgb) * w;
           dofWeight += w;
         }
         let dofMix = smoothstep(0.05, 0.42, coc) * 0.84;
-        if (linBlur) {
-          let blurLin = dofSum / dofWeight;
-          blur = linearToSrgb(blurLin);
-          rgb = linearToSrgb(mix(centerAcc, blurLin, dofMix));
-        } else {
-          blur = dofSum / dofWeight;
-          rgb = mix(rgb, blur, dofMix);
-        }
+        rgb = linearToSrgb(mix(centerAcc, dofSum / dofWeight, dofMix));
         ranBlur = true;
       }
     }
 
-    if (!ranBlur && (needsBloom || (camBlur > 0.001 && !opticalDof))) {
+    if (!ranBlur && camBlur > 0.001 && !opticalDof) {
       let maxRadius = pxStep * (9.5 + camBlur * 16.0);
       var bSum = vec3f(0.0);
       for (var i: i32 = 0; i < 4; i++) {
@@ -2007,28 +1916,9 @@ fn sampleScene(
         } else {
           bTap = textureSampleLevel(tex, texSampler, sUv, 0.0).rgb;
         }
-        if (linBlur) {
-          bSum += srgbToLinear(bTap);
-        } else {
-          bSum += bTap;
-        }
+        bSum += srgbToLinear(bTap);
       }
-      if (linBlur) {
-        let blurLin = bSum * 0.25;
-        blur = linearToSrgb(blurLin);
-        if (camBlur > 0.001 && !opticalDof) {
-          rgb = linearToSrgb(mix(srgbToLinear(rgb), blurLin, clamp(camBlur * 0.80, 0.0, 0.80)));
-        }
-      } else {
-        blur = bSum * 0.25;
-        if (camBlur > 0.001 && !opticalDof) {
-          rgb = mix(rgb, blur, clamp(camBlur * 0.80, 0.0, 0.80));
-        }
-      }
-    }
-
-    if (applyGrading && needsBloom) {
-      rgb = applyHighlightBloom(rgb, blur, t, cueT, lightCueT, atmo, light, shotSeed, 1.0);
+      rgb = linearToSrgb(mix(srgbToLinear(rgb), bSum * 0.25, clamp(camBlur * 0.80, 0.0, 0.80)));
     }
   }
 
@@ -2953,57 +2843,39 @@ fn renderLayer(
 
 fn applyLayerToBase(base: vec4f, lo: LayerOut, weight: f32, origRgb: vec3f, baseIsLinear: bool) -> vec4f {
   let w = clamp(weight, 0.0, 1.0);
-  let hdrMode = u.qualityParams.x > 0.5;
   let origLuma = dot(origRgb, vec3f(0.299, 0.587, 0.114));
-  let curRgbApprox = select(base.rgb, linearToSrgb(min(max(base.rgb, vec3f(0.0)), vec3f(1.0))), baseIsLinear);
-  let curLuma = dot(curRgbApprox, vec3f(0.299, 0.587, 0.114));
+  let baseLin = select(srgbToLinear(base.rgb), max(base.rgb, vec3f(0.0)), baseIsLinear);
+  let origLin = srgbToLinear(origRgb);
+  let origLinLuma = dot(origLin, vec3f(0.2126, 0.7152, 0.0722));
+  let curLinLuma = dot(min(baseLin, vec3f(1.0)), vec3f(0.2126, 0.7152, 0.0722));
   // Protect bright artwork highlights & painted practical lights from ambient/dark-veil crushing.
   let hiProtect = smoothstep(0.60, 0.94, origLuma);
   let effAmb = mix(lo.ambient, vec3f(1.0), hiProtect * 0.72);
   // Prevent serial lighting passes from compounding ambient darkening on top of already-darkened pixels.
-  let priorRatio = clamp(curLuma / max(0.02, origLuma), 0.0, 1.0);
+  let priorRatio = clamp(sqrt(curLinLuma / max(0.0004, origLinLuma)), 0.0, 1.0);
   let compoundDamp = mix(0.24, 1.0, smoothstep(0.48, 0.92, priorRatio));
   let finalAmb = mix(vec3f(1.0), effAmb, w * compoundDamp);
 
-  let baseLin = select(srgbToLinear(base.rgb), max(base.rgb, vec3f(0.0)), baseIsLinear);
-  let origLin = srgbToLinear(origRgb);
   var lin = baseLin * finalAmb;
 
   let albedoRef = max(baseLin, origLin * 0.72);
-  let albedoFloor = vec3f(select(0.014, 0.0025, hdrMode)) * smoothstep(0.006, 0.055, max(origRgb.r, max(origRgb.g, origRgb.b)));
-  let litBoost = (albedoRef + albedoFloor) * lo.relight * w;
-  if (hdrMode) {
-    lin += litBoost;
-  } else if (max(litBoost.r, max(litBoost.g, litBoost.b)) > 0.0005) {
-    lin = max(lin, softClipKnee(lin + litBoost, 0.86));
-  }
+  let albedoFloor = vec3f(0.0025) * smoothstep(0.006, 0.055, max(origRgb.r, max(origRgb.g, origRgb.b)));
+  lin += (albedoRef + albedoFloor) * lo.relight * w;
 
   let overA = clamp(lo.over.a * w, 0.0, 1.0);
-  var overCol = vec3f(0.0);
-  var effOverA = 0.0;
   if (overA > 0.0005) {
-    overCol = lo.over.rgb / max(1e-4, lo.over.a);
+    let overCol = lo.over.rgb / max(1e-4, lo.over.a);
     let overLuma = dot(overCol, vec3f(0.299, 0.587, 0.114));
     let darkVeilDamp = select(1.0, 1.0 - hiProtect * 0.58, overLuma < 0.42);
-    let shadowKeep = select(1.0, mix(0.62, 1.0, smoothstep(0.006, 0.09, dot(origLin, vec3f(0.2126, 0.7152, 0.0722)))), hdrMode && overLuma >= 0.42);
-    effOverA = overA * darkVeilDamp * shadowKeep;
+    let shadowKeep = select(1.0, mix(0.62, 1.0, smoothstep(0.006, 0.09, origLinLuma)), overLuma >= 0.42);
+    let effOverA = overA * darkVeilDamp * shadowKeep;
+    lin = srgbToLinear(overCol) * effOverA + lin * (1.0 - effOverA);
   }
   let scr = clamp(lo.screen * w, vec3f(0.0), vec3f(1.0));
-  if (hdrMode) {
-    if (effOverA > 0.0005) {
-      lin = srgbToLinear(overCol) * effOverA + lin * (1.0 - effOverA);
-    }
-    if (max(scr.r, max(scr.g, scr.b)) > 0.0005) {
-      lin += srgbToLinear(scr) * 1.15;
-    }
-    return vec4f(max(lin, vec3f(0.0)) * base.a, base.a);
+  if (max(scr.r, max(scr.g, scr.b)) > 0.0005) {
+    lin += srgbToLinear(scr) * 1.15;
   }
-  var rgb = linearToSrgb(lin);
-  if (effOverA > 0.0005) {
-    rgb = overCol * effOverA + rgb * (1.0 - effOverA);
-  }
-  rgb = rgb + scr * (vec3f(1.0) - rgb);
-  return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)) * base.a, base.a);
+  return vec4f(max(lin, vec3f(0.0)) * base.a, base.a);
 }
 
 fn flattenLayerOverlay(lo: LayerOut) -> vec4f {
@@ -3015,14 +2887,6 @@ fn flattenLayerOverlay(lo: LayerOut) -> vec4f {
 `;
 
 const WGSL_ENTRY_POINTS = /* wgsl */ `
-fn finalizeColor(c: vec4f, pixelPos: vec2f) -> vec4f {
-  if (u.qualityParams.w > 0.5) { return c; }
-  if (u.qualityParams.x > 0.5) {
-    return ditherOut(vec4f(linearToSrgb(tonemapHdr(c.rgb)) * c.a, c.a), pixelPos);
-  }
-  return ditherOut(c, pixelPos);
-}
-
 // Entry 1: Single-pass standard shots and cross-dissolves.
 fn fsMain(in: VSOut) -> vec4f {
   let uv = in.uv;
@@ -3133,7 +2997,7 @@ fn fs(in: VSOut) -> @location(0) vec4f {
   if (u.mixParams.w < 0.5) {
     return ditherOut(out, in.pos.xy);
   }
-  return finalizeColor(out, in.pos.xy);
+  return out;
 }
 
 // Entry 2 (Unified SAM Layer Pass 1): Base still with 3D parallax, camera shake CA, optical rack-focus + MRT parallax cache.
@@ -3146,8 +3010,7 @@ fn fsBase(in: VSOut) -> BaseOut {
     backTex, backDepthTex, backBgTex, u.texSizes.xy, in.uv, res, u.cam, u.camExtra.x, u.camExtra.y, u.cueParams.z,
     t, max(0.0, u.cueParams.x), u.lightningParams.x, 0u, 0u, u.mixParams.y, dp, false, false, u.camera3dParams.xy, true
   );
-  let baseRgb = select(baseRes.color.rgb, srgbToLinear(baseRes.color.rgb), u.qualityParams.x > 0.5);
-  return BaseOut(vec4f(baseRgb, baseRes.color.a), packParallaxData(baseRes.px, in.uv));
+  return BaseOut(vec4f(srgbToLinear(baseRes.color.rgb), baseRes.color.a), packParallaxData(baseRes.px, in.uv));
 }
 
 // Entry 3 (Unified SAM Layer Pass 2): Ping-pong masked & depth-occluded layer reusing fsBase's MRT parallax cache in 1 texel load.
@@ -3203,12 +3066,10 @@ fn fsLayerMain(in: VSOut) -> vec4f {
   }
 
   let weight = maskW * intensity;
-  let forceOpaque = u.mixParams.w >= 1.5;
   if (weight <= 0.001) {
-    return vec4f(dst.rgb, select(dst.a, 1.0, forceOpaque));
+    return dst;
   }
 
-  let hdrMode = u.qualityParams.x > 0.5;
   var rgb = dst.rgb;
   if (inside > 0.0) {
     let effMaskMode = select(maskMode, 0.0, isEmitterMode);
@@ -3225,50 +3086,21 @@ fn fsLayerMain(in: VSOut) -> vec4f {
       }
     }
 
-    if (u.qualityParams.y < 0.5 && effectNeedsBloom(atmo, light, dist.z, cueT)) {
-      let texel = vec2f(1.0) / max(vec2f(64.0), res * 0.45);
-      let rBlur = texel * 6.5;
-      var blur = vec3f(0.0);
-      for (var i: i32 = 0; i < 4; i++) {
-        let bTap = textureSampleLevel(backTex, texSampler, clamp(sampleUv + BLOOM_TAPS4[i] * rBlur, vec2f(0.001), vec2f(0.999)), 0.0).rgb;
-        if (hdrMode) {
-          blur += linearToSrgb(tonemapHdr(bTap));
-        } else {
-          blur += bTap;
-        }
-      }
-      blur *= 0.25;
-      if (hdrMode) {
-        let sRgb = linearToSrgb(tonemapHdr(rgb));
-        rgb = max(rgb, srgbToLinear(applyHighlightBloom(sRgb, blur, t, cueT, lightCueT, atmo, light, shotSeed, weight)));
-      } else {
-        rgb = applyHighlightBloom(rgb, blur, t, cueT, lightCueT, atmo, light, shotSeed, weight);
-      }
-    }
-
-    rgb = applyColorGrade(rgb, in.uv, res, t, atmo, light, weight, zScene, dp, hasDepth, hdrMode);
+    rgb = applyColorGrade(rgb, in.uv, res, t, atmo, light, weight, zScene, dp, hasDepth, true);
   }
 
-  let frontStillRgb = textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb;
-  let dstApproxSrgb = select(dst.rgb, linearToSrgb(min(max(dst.rgb, vec3f(0.0)), vec3f(1.0))), hdrMode);
-  let origRgb = select(dstApproxSrgb, frontStillRgb, inside > 0.5);
+  let origRgb = select(vec3f(0.0), textureSampleLevel(frontTex, texSampler, tuv, 0.0).rgb, inside > 0.5);
   let lo = renderLayer(
     in.uv, res, t, cueT, lightCueT, atmo, light, u.cam, u.camExtra.x, shotSeed,
     true, backDepthTex, backBgTex, backNormalAoTex, u.texSizes.xy, dp, u.layerAnchor, select(maskMode, 0.0, isEmitterMode), maskRefZ, select(hasMask, false, isEmitterMode), hasSceneSeg, px, u.camera3dParams.xy
   );
-  let baseRgbIn = select(clamp(rgb, vec3f(0.0), vec3f(1.0)), max(rgb, vec3f(0.0)), hdrMode);
-  let composited = applyLayerToBase(vec4f(baseRgbIn, max(inside, dst.a)), lo, weight, origRgb, hdrMode);
-  return vec4f(composited.rgb, select(max(composited.a, dst.a), 1.0, forceOpaque));
+  let composited = applyLayerToBase(vec4f(max(rgb, vec3f(0.0)), max(inside, dst.a)), lo, weight, origRgb, true);
+  return vec4f(composited.rgb, max(composited.a, dst.a));
 }
 
 @fragment
 fn fsLayer(in: VSOut) -> @location(0) vec4f {
   return fsLayerMain(in);
-}
-
-@fragment
-fn fsLayerPresent(in: VSOut) -> @location(0) vec4f {
-  return finalizeColor(fsLayerMain(in), in.pos.xy);
 }
 
 // Entry 4 (Unified SAM Layer Pass 3): Present single RT or cross-dissolve backRT -> frontRT + interactive 3D cursor light.
@@ -3306,7 +3138,7 @@ fn fsCompositeMain(in: VSOut) -> vec4f {
 
 @fragment
 fn fsComposite(in: VSOut) -> @location(0) vec4f {
-  return finalizeColor(fsCompositeMain(in), in.pos.xy);
+  return fsCompositeMain(in);
 }
 `;
 
@@ -3767,12 +3599,6 @@ fn fsBgInpaint(in: VSOut) -> @location(0) vec4f {
   return vec4f(rgbSum / wSum, encodeBgAlpha(dSum / wSum));
 }
 
-fn prepSrgbToLinear(c: vec3f) -> vec3f {
-  let lo = c / 12.92;
-  let hi = pow(max((c + vec3f(0.055)) / 1.055, vec3f(0.0)), vec3f(2.4));
-  return select(hi, lo, c <= vec3f(0.04045));
-}
-
 fn prepLinearToSrgb(c: vec3f) -> vec3f {
   let cl = max(c, vec3f(0.0));
   let lo = cl * 12.92;
@@ -3812,12 +3638,6 @@ fn prepKarisBox(c0: vec3f, c1: vec3f, c2: vec3f, c3: vec3f) -> vec3f {
   return avg * (1.0 / (1.0 + max(0.0, luma)));
 }
 
-fn prepSampleBloomSrc(uv: vec2f, isLinear: bool) -> vec3f {
-  let c = max(textureSampleLevel(texA, prepSampler, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0).rgb, vec3f(0.0));
-  if (isLinear) { return c; }
-  return prepSrgbToLinear(min(c, vec3f(1.0)));
-}
-
 // 13-tap Jimenez downsample with Karis firefly suppression and soft-knee bright-pass on pass 0.
 @fragment
 fn fsBloomDown(in: VSOut) -> @location(0) vec4f {
@@ -3825,29 +3645,41 @@ fn fsBloomDown(in: VSOut) -> @location(0) vec4f {
   let tx = p.params.xy;
   let thresh = p.params.z;
   let knee = p.params.w;
-  let isLinear = p.geom.w > 0.5;
 
-  let a = prepSampleBloomSrc(uv + vec2f(-2.0, -2.0) * tx, isLinear);
-  let b = prepSampleBloomSrc(uv + vec2f( 0.0, -2.0) * tx, isLinear);
-  let c = prepSampleBloomSrc(uv + vec2f( 2.0, -2.0) * tx, isLinear);
-  let d = prepSampleBloomSrc(uv + vec2f(-1.0, -1.0) * tx, isLinear);
-  let e = prepSampleBloomSrc(uv + vec2f( 1.0, -1.0) * tx, isLinear);
-  let f = prepSampleBloomSrc(uv + vec2f(-2.0,  0.0) * tx, isLinear);
-  let g = prepSampleBloomSrc(uv, isLinear);
-  let h = prepSampleBloomSrc(uv + vec2f( 2.0,  0.0) * tx, isLinear);
-  let i = prepSampleBloomSrc(uv + vec2f(-1.0,  1.0) * tx, isLinear);
-  let j = prepSampleBloomSrc(uv + vec2f( 1.0,  1.0) * tx, isLinear);
-  let k = prepSampleBloomSrc(uv + vec2f(-2.0,  2.0) * tx, isLinear);
-  let l = prepSampleBloomSrc(uv + vec2f( 0.0,  2.0) * tx, isLinear);
-  let m = prepSampleBloomSrc(uv + vec2f( 2.0,  2.0) * tx, isLinear);
+  let a = max(textureSampleLevel(texA, prepSampler, uv + vec2f(-2.0, -2.0) * tx, 0.0).rgb, vec3f(0.0));
+  let b = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 0.0, -2.0) * tx, 0.0).rgb, vec3f(0.0));
+  let c = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 2.0, -2.0) * tx, 0.0).rgb, vec3f(0.0));
+  let d = max(textureSampleLevel(texA, prepSampler, uv + vec2f(-1.0, -1.0) * tx, 0.0).rgb, vec3f(0.0));
+  let e = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 1.0, -1.0) * tx, 0.0).rgb, vec3f(0.0));
+  let f = max(textureSampleLevel(texA, prepSampler, uv + vec2f(-2.0,  0.0) * tx, 0.0).rgb, vec3f(0.0));
+  let g = max(textureSampleLevel(texA, prepSampler, uv, 0.0).rgb, vec3f(0.0));
+  let h = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 2.0,  0.0) * tx, 0.0).rgb, vec3f(0.0));
+  let i = max(textureSampleLevel(texA, prepSampler, uv + vec2f(-1.0,  1.0) * tx, 0.0).rgb, vec3f(0.0));
+  let j = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 1.0,  1.0) * tx, 0.0).rgb, vec3f(0.0));
+  let k = max(textureSampleLevel(texA, prepSampler, uv + vec2f(-2.0,  2.0) * tx, 0.0).rgb, vec3f(0.0));
+  let l = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 0.0,  2.0) * tx, 0.0).rgb, vec3f(0.0));
+  let m = max(textureSampleLevel(texA, prepSampler, uv + vec2f( 2.0,  2.0) * tx, 0.0).rgb, vec3f(0.0));
 
   var outCol: vec3f;
   if (thresh > 0.0) {
-    let g0 = prepKarisBox(prepBloomThresh(d, thresh, knee), prepBloomThresh(e, thresh, knee), prepBloomThresh(i, thresh, knee), prepBloomThresh(j, thresh, knee));
-    let g1 = prepKarisBox(prepBloomThresh(a, thresh, knee), prepBloomThresh(b, thresh, knee), prepBloomThresh(f, thresh, knee), prepBloomThresh(g, thresh, knee));
-    let g2 = prepKarisBox(prepBloomThresh(b, thresh, knee), prepBloomThresh(c, thresh, knee), prepBloomThresh(g, thresh, knee), prepBloomThresh(h, thresh, knee));
-    let g3 = prepKarisBox(prepBloomThresh(f, thresh, knee), prepBloomThresh(g, thresh, knee), prepBloomThresh(k, thresh, knee), prepBloomThresh(l, thresh, knee));
-    let g4 = prepKarisBox(prepBloomThresh(g, thresh, knee), prepBloomThresh(h, thresh, knee), prepBloomThresh(l, thresh, knee), prepBloomThresh(m, thresh, knee));
+    let ta = prepBloomThresh(a, thresh, knee);
+    let tb = prepBloomThresh(b, thresh, knee);
+    let tc = prepBloomThresh(c, thresh, knee);
+    let td = prepBloomThresh(d, thresh, knee);
+    let te = prepBloomThresh(e, thresh, knee);
+    let tf = prepBloomThresh(f, thresh, knee);
+    let tg = prepBloomThresh(g, thresh, knee);
+    let th = prepBloomThresh(h, thresh, knee);
+    let ti = prepBloomThresh(i, thresh, knee);
+    let tj = prepBloomThresh(j, thresh, knee);
+    let tk = prepBloomThresh(k, thresh, knee);
+    let tl = prepBloomThresh(l, thresh, knee);
+    let tm = prepBloomThresh(m, thresh, knee);
+    let g0 = prepKarisBox(td, te, ti, tj);
+    let g1 = prepKarisBox(ta, tb, tf, tg);
+    let g2 = prepKarisBox(tb, tc, tg, th);
+    let g3 = prepKarisBox(tf, tg, tk, tl);
+    let g4 = prepKarisBox(tg, th, tl, tm);
     outCol = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
   } else {
     outCol = g * 0.125 + (a + c + k + m) * 0.03125 + (b + f + h + l) * 0.0625 + (d + e + i + j) * 0.125;
@@ -3855,35 +3687,33 @@ fn fsBloomDown(in: VSOut) -> @location(0) vec4f {
   return vec4f(max(outCol, vec3f(0.0)), 1.0);
 }
 
-// 9-tap tent filter upsample accumulating texA into texB.
+// 9-tap tent filter upsample (accumulates in-place via hardware additive blend).
 @fragment
 fn fsBloomUp(in: VSOut) -> @location(0) vec4f {
   let uv = in.uv;
   let r = p.params.xy * p.params.z;
   let w = p.params.w;
-  var acc = textureSampleLevel(texA, prepSampler, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0).rgb * 4.0;
-  acc += (textureSampleLevel(texA, prepSampler, clamp(uv + vec2f(-r.x, 0.0), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-        + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f( r.x, 0.0), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-        + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f(0.0, -r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-        + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f(0.0,  r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb) * 2.0;
-  acc += textureSampleLevel(texA, prepSampler, clamp(uv + vec2f(-r.x, -r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-       + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f( r.x, -r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-       + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f(-r.x,  r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb
-       + textureSampleLevel(texA, prepSampler, clamp(uv + vec2f( r.x,  r.y), vec2f(0.0), vec2f(1.0)), 0.0).rgb;
-  let prev = textureSampleLevel(texB, prepSampler, clamp(uv, vec2f(0.0), vec2f(1.0)), 0.0).rgb;
-  return vec4f(max(prev + acc * (w / 16.0), vec3f(0.0)), 1.0);
+  var acc = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb * 4.0;
+  acc += (textureSampleLevel(texA, prepSampler, uv + vec2f(-r.x, 0.0), 0.0).rgb
+        + textureSampleLevel(texA, prepSampler, uv + vec2f( r.x, 0.0), 0.0).rgb
+        + textureSampleLevel(texA, prepSampler, uv + vec2f(0.0, -r.y), 0.0).rgb
+        + textureSampleLevel(texA, prepSampler, uv + vec2f(0.0,  r.y), 0.0).rgb) * 2.0;
+  acc += textureSampleLevel(texA, prepSampler, uv + vec2f(-r.x, -r.y), 0.0).rgb
+       + textureSampleLevel(texA, prepSampler, uv + vec2f( r.x, -r.y), 0.0).rgb
+       + textureSampleLevel(texA, prepSampler, uv + vec2f(-r.x,  r.y), 0.0).rgb
+       + textureSampleLevel(texA, prepSampler, uv + vec2f( r.x,  r.y), 0.0).rgb;
+  return vec4f(max(acc * (w / 16.0), vec3f(0.0)), 1.0);
 }
 
-// Final combine: scene (HDR linear or sRGB) + multi-scale bloom -> filmic shoulder tone-map -> sRGB -> dither.
+// Final combine: HDR linear scene + multi-scale bloom -> filmic shoulder tone-map -> sRGB -> dither.
 @fragment
 fn fsPostPresent(in: VSOut) -> @location(0) vec4f {
-  let uv = clamp(in.uv, vec2f(0.0), vec2f(1.0));
-  let scene = textureSampleLevel(texA, prepSampler, uv, 0.0);
-  let bloom = max(textureSampleLevel(texB, prepSampler, uv, 0.0).rgb, vec3f(0.0));
-  let hdrMode = p.params.y > 0.5;
-  var lin = select(prepSrgbToLinear(clamp(scene.rgb, vec3f(0.0), vec3f(1.0))), max(scene.rgb, vec3f(0.0)), hdrMode);
-  lin += bloom * p.params.x;
-  let mapped = select(prepLinearToSrgb(clamp(lin, vec3f(0.0), vec3f(1.0))), prepLinearToSrgb(prepTonemapHdr(lin)), hdrMode);
+  let dims = vec2i(textureDimensions(texA));
+  let coord = clamp(vec2i(in.pos.xy), vec2i(0), dims - vec2i(1));
+  let scene = textureLoad(texA, coord, 0);
+  let bloom = max(textureSampleLevel(texB, prepSampler, in.uv, 0.0).rgb, vec3f(0.0));
+  let lin = max(scene.rgb, vec3f(0.0)) + bloom * p.params.x;
+  let mapped = prepLinearToSrgb(prepTonemapHdr(lin));
   let f = floor(max(0.0, p.params.z) * 24.0);
   let o = vec2f(fract(f * 0.61803) * 97.0, fract(f * 0.38197) * 61.0);
   let n = prepHash21(in.pos.xy + o) + prepHash21(in.pos.xy.yx + o.yx + vec2f(31.7, 11.3)) - 1.0;

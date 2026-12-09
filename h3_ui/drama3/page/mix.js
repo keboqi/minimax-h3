@@ -1,5 +1,5 @@
 import {stageLayers} from "./stage.js";
-import {RENDER_QUALITY_OPTIONS, effectsEnabled, getRenderQuality, setEffectsRenderQuality} from "./effects.js";
+import {effectsEnabled} from "./effects.js";
 import {bindFullscreen} from "./fullscreen.js";
 import {readPref, writePref} from "./layout.js";
 
@@ -145,25 +145,6 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       }, "Reset focus") : null,
       visualSource() === "stills" ? h("span", {id: "effects-motion-hint", class: "muted small", hidden: !motionPaused},
         "Reduced motion") : null,
-      visualSource() === "stills" ? (() => {
-        const q = getRenderQuality();
-        return h("div", {class: "seg stage-quality-seg", id: "stage-quality", role: "group", "aria-label": "Render quality A/B"},
-          h("span", {class: "muted small stage-quality-label"}, "A/B"),
-          RENDER_QUALITY_OPTIONS.map((opt) => h("button", {
-            type: "button",
-            "data-quality": opt.id,
-            "aria-pressed": String(q[opt.id]),
-            disabled: !effectsOn,
-            title: opt.title,
-            onclick: (event) => {
-              const on = !getRenderQuality()[opt.id];
-              setEffectsRenderQuality(opt.id, on);
-              const btn = event.currentTarget;
-              btn.setAttribute("aria-pressed", String(on));
-              sync();
-            },
-          }, opt.label)));
-      })() : null,
       fullscreen ? fullscreenButton : null);
   }
 

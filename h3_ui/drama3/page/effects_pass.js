@@ -1,4 +1,4 @@
-import {RENDER_QUALITY_OPTIONS, clearEffectPreview, getRenderQuality, paintDepthVisualization, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks, setEffectsRenderQuality} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks} from "./effects.js";
 import {EFFECT_CATEGORIES, openEffectPresetPopup} from "./effects_picker.js";
 import {paintStage, showStageStills, stageFrame, stageLayers, stageTimeline} from "./stage.js";
 import {clientPointToImageUv, createStageInteractor, formatDepthLabel} from "./stage_interact.js";
@@ -1162,7 +1162,6 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       : flatLayers;
     const countEffects = flatLayers.length;
     const hasDepth = Boolean(stillOf(shot)?.depth_url);
-    const qualityState = getRenderQuality();
     return [
       h("div", {class: "effects-picker-body pass-edit-grid"},
         h("section", {class: "effect-preview", "aria-label": "Layer preview"},
@@ -1178,19 +1177,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               showDepth ? "Hide depth" : "Show depth") : null,
               shot.regions.length ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(showSegments),
                 onclick: () => { showSegments = !showSegments; render(true); }},
-              showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null,
-              h("span", {class: "muted small"}, "A/B:"),
-              ...RENDER_QUALITY_OPTIONS.map((opt) => h("button", {
-                type: "button",
-                class: "btn btn-small pass-seg-toggle pass-quality-toggle",
-                "aria-pressed": String(qualityState[opt.id]),
-                "data-quality": opt.id,
-                title: opt.title,
-                onclick: () => {
-                  setEffectsRenderQuality(opt.id, !getRenderQuality()[opt.id]);
-                  render(true);
-                },
-              }, `${opt.label}: ${qualityState[opt.id] ? "On" : "Off"}`)))),
+              showSegments ? `Hide segments (${shot.regions.length})` : `Show segments (${shot.regions.length})`) : null)),
           preview(shot, withMasks(shot, previewLayers), {editableSets: draftSets, catalog}),
           shot.regions.length || canRefine ? h("div", {class: "pass-segments"},
             h("div", {class: "pass-segments-head"},

@@ -24,47 +24,40 @@ from tests.test_drama3_page_video import API, NAME, PLAN, Drama3PageVideoTests
 
 def check_webgpu_composite(page):
     sizes = page.evaluate("""async () => {
-      const {probeWebGPU, renderWebGPU, setRenderQuality, ATMO_IDS, LIGHT_IDS} = await import('/soundstage/effects_webgpu.js');
-      setRenderQuality('hdrPipeline', false);
-      setRenderQuality('multiBloom', false);
-      try {
-        await probeWebGPU();
-        const host = document.createElement('canvas');
-        const probe = document.createElement('div');
-        probe.id = 'composite-probe';
-        probe.style = 'position: fixed; top: 0; left: 0; z-index: 9999; width: 160px; height: 90px';
-        probe.append(host);
-        document.body.append(probe);
-        async function still(color) {
-          const source = document.createElement('canvas');
-          source.width = 160;
-          source.height = 90;
-          const context = source.getContext('2d');
-          context.fillStyle = color;
-          context.fillRect(0, 0, 160, 90);
-          const image = new Image();
-          image.src = source.toDataURL();
-          await image.decode();
-          return image;
-        }
-        const back = await still('#f00'), front = await still('#0f0');
-        renderWebGPU(host, ATMO_IDS.snow, 0, 1, 160, 90, {stillBack: back});
-        const canvas = probe.querySelector('.still-effects-gpu');
-        const overlay = canvas.width;
-        renderWebGPU(host, 0, LIGHT_IDS.flash, 1, 160, 90, {
-          stillBack: back, stillFront: front, fading: true, fadeMix: 0.5,
-          backLightId: LIGHT_IDS.vignette, cueElapsed: 1,
-        });
-        return [overlay, canvas.width];
-      } finally {
-        setRenderQuality('hdrPipeline', true);
-        setRenderQuality('multiBloom', true);
+      const {probeWebGPU, renderWebGPU, ATMO_IDS, LIGHT_IDS} = await import('/soundstage/effects_webgpu.js');
+      await probeWebGPU();
+      const host = document.createElement('canvas');
+      const probe = document.createElement('div');
+      probe.id = 'composite-probe';
+      probe.style = 'position: fixed; top: 0; left: 0; z-index: 9999; width: 160px; height: 90px';
+      probe.append(host);
+      document.body.append(probe);
+      async function still(color) {
+        const source = document.createElement('canvas');
+        source.width = 160;
+        source.height = 90;
+        const context = source.getContext('2d');
+        context.fillStyle = color;
+        context.fillRect(0, 0, 160, 90);
+        const image = new Image();
+        image.src = source.toDataURL();
+        await image.decode();
+        return image;
       }
+      const back = await still('#f00'), front = await still('#0f0');
+      renderWebGPU(host, ATMO_IDS.snow, 0, 1, 160, 90, {stillBack: back});
+      const canvas = probe.querySelector('.still-effects-gpu');
+      const overlay = canvas.width;
+      renderWebGPU(host, 0, LIGHT_IDS.flash, 1, 160, 90, {
+        stillBack: back, stillFront: front, fading: true, fadeMix: 0.5,
+        backLightId: LIGHT_IDS.vignette, cueElapsed: 1,
+      });
+      return [overlay, canvas.width];
     }""")
     assert sizes == [320, 320], sizes
     frame = Image.open(BytesIO(page.locator("#composite-probe").screenshot())).convert("RGB")
     red, green, blue = frame.getpixel((4, 4))
-    assert red < 100 and 125 <= green <= 130 and blue == 0, (red, green, blue)
+    assert red < green - 15 and 180 <= green <= 196 and blue == 0, (red, green, blue)
     page.locator("#composite-probe").evaluate("node => node.remove()")
 
 

@@ -784,9 +784,6 @@ button.link { padding: 0; border: 0; background: none; color: var(--accent); fon
 .player:fullscreen .video-stage.portrait { width: min(100cqw, calc((100cqh - 52px) * 9 / 16)); max-height: 100%; }
 .player:fullscreen .stage-controls { justify-self: center; width: auto; }
 .player:fullscreen .player-timeline-wrap { display: none; }
-.stage-quality-seg { display: none; }
-.player:fullscreen .stage-quality-seg { display: inline-flex; align-items: center; gap: 2px; }
-.stage-quality-seg .stage-quality-label { padding: 0 6px; }
 .video-stage video { display: block; width: 100%; height: 100%; object-fit: contain; cursor: pointer; }
 /* The stills: the current shot behind, the next dissolving in over it. */
 .stills { position: absolute; inset: 0; cursor: pointer; }

@@ -853,7 +853,7 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   assert.ok(WGSL_PREP.includes("fn fsBgInpaint("));
   const {readFileSync} = await import("node:fs");
   const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
-  assert.ok(webgpuSrc.includes("gpuLayerPresentPipeline"));
+  assert.ok(webgpuSrc.includes("gpuCompositeHdrPipeline"));
   assert.ok(webgpuSrc.includes("gpuBakeNormalAoPipeline"));
   assert.ok(webgpuSrc.includes("parallaxMotionActive"));
   assert.ok(webgpuSrc.includes("rgba16float"));
@@ -1061,7 +1061,7 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
   assert.ok(effectsSrc.includes("probeWebGPU(repaintLast, { layers: true })"));
   assert.ok(webgpuSrc.includes("memo.invMin === invMin"));
   assert.ok(webgpuSrc.includes("l.focus_regions?.length"));
-  assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    layerPassOps.length = 0;\n  }"));
+  assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    layerPassOps.length = 0;\n    resolvedLayers.length = 0;\n  }"));
 });
 
 test("WebGPU pipeline preserves highlights in linear light, jitters floor splashes, avoids 720p cap, and prompts respect baked lighting", async () => {
@@ -1087,36 +1087,26 @@ test("WebGPU pipeline preserves highlights in linear light, jitters floor splash
   assert.match(shotPrompt, /baked lighting/i);
 });
 
-test("WebGPU A/B render quality options expose defaults, persistence helper, and WGSL entry points", async () => {
+test("WebGPU permanent HDR, multi-scale bloom, crisp detail, and optimized host pipelines", async () => {
   const {WGSL, WGSL_PREP} = await import("../h3_ui/drama3/page/effects_shaders.js");
-  const {RENDER_QUALITY_OPTIONS, getRenderQuality, setRenderQuality} = await import("../h3_ui/drama3/page/effects_webgpu.js");
   const {readFileSync} = await import("node:fs");
   const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
 
-  assert.ok(WGSL.includes("qualityParams: vec4f"));
+  assert.ok(!WGSL.includes("qualityParams"));
+  assert.ok(!WGSL.includes("BLOOM_TAPS4"));
+  assert.ok(!WGSL.includes("applyHighlightBloom"));
+  assert.ok(!WGSL.includes("fsLayerPresent"));
+  assert.ok(!webgpuSrc.includes("RENDER_QUALITY_OPTIONS"));
+  assert.ok(!webgpuSrc.includes("gpuLayerPresentPipeline"));
+  assert.ok(!webgpuSrc.includes("gpuCompositePipeline"));
+
   assert.ok(WGSL.includes("fn ditherOut("));
   assert.ok(WGSL.includes("fn tonemapHdr("));
   assert.ok(WGSL.includes("fn sampleCrispStill("));
-  assert.ok(WGSL.includes("fn fsLayerPresent("));
   assert.ok(WGSL_PREP.includes("fn fsBloomDown("));
   assert.ok(WGSL_PREP.includes("fn fsBloomUp("));
   assert.ok(WGSL_PREP.includes("fn fsPostPresent("));
-  assert.ok(webgpuSrc.includes('createFragmentPipeline(device, layout, module, "vs", "fsLayerPresent", [gpuFormat])'));
-
-  assert.deepEqual(
-    RENDER_QUALITY_OPTIONS.map((o) => o.id),
-    ["hdrPipeline", "multiBloom", "crispDetail"]
-  );
-  assert.deepEqual(getRenderQuality(), {
-    hdrPipeline: true,
-    multiBloom: true,
-    crispDetail: true,
-  });
-
-  const updated = setRenderQuality("multiBloom", false);
-  assert.equal(updated.multiBloom, false);
-  assert.deepEqual(setRenderQuality("unknownFlag", false), updated);
-  setRenderQuality("multiBloom", true);
-  assert.equal(getRenderQuality().multiBloom, true);
+  assert.ok(webgpuSrc.includes("ADDITIVE_RGB_BLEND"));
+  assert.ok(webgpuSrc.includes("POST_PRESENT_SLOT"));
 });
 
