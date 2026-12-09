@@ -814,9 +814,20 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   const {camMoves, pointerEngaged} = await import("../h3_ui/drama3/page/effects_webgpu.js");
   assert.ok(WGSL.includes("struct ParallaxSample"));
   assert.ok(WGSL.includes("struct ParallaxHit"));
+  assert.ok(WGSL.includes("struct SurfaceInfo"));
+  assert.ok(WGSL.includes("struct DepthStrata"));
   assert.ok(WGSL.includes("backBgTex"));
   assert.ok(WGSL.includes("frontBgTex"));
   assert.ok(WGSL.includes("fn decodeNormInvDepthFast("));
+  assert.ok(WGSL.includes("fn resolveSurfaceInfo("));
+  assert.ok(WGSL.includes("fn computeDepthStrata("));
+  assert.ok(WGSL.includes("fn rainLayerDepth("));
+  assert.ok(WGSL.includes("fn rainEdgeSplash("));
+  assert.ok(WGSL.includes("fn rainGlassBeads("));
+  assert.ok(WGSL.includes("fn emberLayerDepth("));
+  assert.ok(WGSL.includes("fn bubbleLayerDepth("));
+  assert.ok(WGSL.includes("fn petalLayerDepth("));
+  assert.ok(WGSL.includes("fn fireflyLayerDepth("));
   assert.ok(WGSL.includes("fn fbm3("));
   assert.ok(WGSL_PREP.includes("fn fsRefineDepth("));
   assert.ok(WGSL_PREP.includes("fn fsBgSeed("));
@@ -827,6 +838,20 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   assert.equal(pointerEngaged(null), false);
   assert.equal(pointerEngaged({active: 0.5, mode: 1, parallaxX: 0, parallaxY: 0}), true);
   assert.equal(pointerEngaged({active: 0, mode: 0, parallaxX: 0.2, parallaxY: 0}), true);
+});
+
+test("stage, effects, and export pipeline forward SAM regions for full-frame scene segment occlusion", async () => {
+  const {readFileSync} = await import("node:fs");
+  const stage = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
+  const effects = readFileSync(new URL("../h3_ui/drama3/page/effects.js", import.meta.url), "utf8");
+  const webgpu = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const exportHtml = readFileSync(new URL("../h3_ui/drama3/page/export_stage.html", import.meta.url), "utf8");
+  assert.ok(stage.includes("regions: shot.regions || null"));
+  assert.ok(stage.includes("backRegions: fading ? (background.regions || null) : null"));
+  assert.ok(effects.includes("attachRegionAssets"));
+  assert.ok(webgpu.includes("syncSceneRegionsTexture"));
+  assert.ok(webgpu.includes("hasSceneSeg"));
+  assert.ok(exportHtml.includes("preloadRegionMasks"));
 });
 
 

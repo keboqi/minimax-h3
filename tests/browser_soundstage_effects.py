@@ -366,6 +366,137 @@ def check_webgpu_depth_and_layers(page):
     )
     assert stuck_fringe_pixels == 0, f"expected clean inpainted background left of silhouette, found {stuck_fringe_pixels} stuck pixels"
 
+    # 10) Rain respects depth map: far right (25m) accumulates noticeably more rain streaks & mist than near left (1.5m).
+    def _half_means(img_rgb):
+        iw, ih = img_rgb.size
+        left_vals = [
+            sum(img_rgb.getpixel((x, y))) / 3.0
+            for x in range(iw // 10, iw * 4 // 10, 2)
+            for y in range(ih // 10, ih * 9 // 10, 2)
+        ]
+        right_vals = [
+            sum(img_rgb.getpixel((x, y))) / 3.0
+            for x in range(iw * 6 // 10, iw * 9 // 10, 2)
+            for y in range(ih // 10, ih * 9 // 10, 2)
+        ]
+        return sum(left_vals) / len(left_vals), sum(right_vals) / len(right_vals)
+
+    rain_depth_left, rain_depth_right = 0.0, 0.0
+    for ts in (0.7, 1.4, 2.1):
+        assert page.evaluate("""({meta, t}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, ATMO_IDS}) => {
+          const p = window.__depthProbe;
+          return renderWebGPU(p.host, ATMO_IDS.rain, 0, t, 160, 90, {
+            stillBack: p.dark, depthImage: p.depth, depthMeta: meta,
+          });
+        })""", {"meta": fog_meta, "t": ts})
+        rf = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+        lm, rm = _half_means(rf)
+        rain_depth_left += lm
+        rain_depth_right += rm
+    assert rain_depth_right > rain_depth_left + 12.0, (rain_depth_left, rain_depth_right)
+
+    # 11) Rain respects SAM scene segments even when the depth map is flat far background (25m everywhere):
+    #     a solid foreground segment ('person' at 1.5m) on the left cleanly occludes midground/far rain,
+    #     while an opening segment ('window') does not block rain as a solid occluder.
+    flat_far_depth, flat_far_meta = _encode_split_depth_png((160, 90), z_left=25.0, z_right=25.0)
+    flat_far_meta = {**flat_far_meta, "z_p10": 1.5, "z_p25": 2.0, "z_p50": 5.0, "subject_z": 2.5}
+    flat_far_url = _to_data_url(flat_far_depth)
+    seg_left_sum, seg_right_sum = 0.0, 0.0
+    for ts in (0.7, 1.4, 2.1):
+        assert page.evaluate("""async ({meta, flatUrl, t}) => {
+          const p = window.__depthProbe;
+          if (!p.flatFar) {
+            const im = new Image(); im.src = flatUrl; await im.decode(); p.flatFar = im;
+          }
+          const {renderWebGPU, ATMO_IDS} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPU(p.host, ATMO_IDS.rain, 0, t, 160, 90, {
+            stillBack: p.dark,
+            depthImage: p.flatFar,
+            depthMeta: meta,
+            regionAssets: [{url: 'seg-person-left', label: 'person', depth_m: 1.5, box: [0, 0, 0.5, 1], maskImage: p.mask}],
+          });
+        }""", {"meta": flat_far_meta, "flatUrl": flat_far_url, "t": ts})
+        sf = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+        lm, rm = _half_means(sf)
+        seg_left_sum += lm
+        seg_right_sum += rm
+    assert seg_right_sum > seg_left_sum + 10.0, (seg_left_sum, seg_right_sum)
+
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, ATMO_IDS}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, ATMO_IDS.rain, 0, 1.4, 160, 90, {
+        stillBack: p.dark,
+        depthImage: p.flatFar,
+        depthMeta: meta,
+        regionAssets: [{url: 'seg-window-left', label: 'window', depth_m: 1.5, box: [0, 0, 0.5, 1], maskImage: p.mask}],
+      });
+    })""", {"meta": flat_far_meta})
+    win_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    win_l, win_r = _half_means(win_frame)
+    assert abs(win_l - win_r) < 12.0 and win_l > 26.0, (win_l, win_r)
+
+    # 12) Rain in `behind` mode (left mask, region_depth_m=3.0) stays cleanly occluded on the masked left
+    #     and falls behind on the right; `inside` mode on a flat glass plane (6.0m) still renders visible rain inside the mask.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [
+        {preset: 'rain', mode: 'behind', intensity: 1, feather: 0, region_depth_m: 3.0, maskImages: [p.mask], maskUrls: ['left']},
+      ];
+      return renderWebGPULayers(p.host, layers, 1.4, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta, layers,
+      });
+    })""", {"meta": fog_meta})
+    behind_rain = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    br_l, br_r = _half_means(behind_rain)
+    assert abs(br_l - 24.0) < 1.0, f"expected leak-free masked foreground in behind rain, got left luma {br_l}"
+    assert br_r > br_l + 6.0, (br_l, br_r)
+
+    flat_win_depth, flat_win_meta = _encode_split_depth_png((160, 90), z_left=6.0, z_right=6.0)
+    flat_win_meta = {**flat_win_meta, "z_p10": 1.5, "z_p25": 2.5, "z_p50": 6.0, "subject_z": 2.5}
+    assert page.evaluate("""async ({meta, winUrl}) => {
+      const p = window.__depthProbe;
+      const im = new Image(); im.src = winUrl; await im.decode();
+      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+      const layers = [
+        {preset: 'rain', mode: 'inside', intensity: 1, feather: 0, region_depth_m: 6.0, maskImages: [p.mask], maskUrls: ['left']},
+      ];
+      return renderWebGPULayers(p.host, layers, 1.4, 160, 90, {
+        stillBack: p.dark, depthImage: im, depthMeta: meta, layers,
+      });
+    }""", {"meta": flat_win_meta, "winUrl": _to_data_url(flat_win_depth)})
+    inside_rain = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    ir_l, ir_r = _half_means(inside_rain)
+    assert ir_l > ir_r + 5.0 and abs(ir_r - 24.0) < 1.0, (ir_l, ir_r)
+
+    # 13) Refined atmosphere effects (snow, embers, smoke) respect depth occlusion & behind mode cleanly.
+    for atmo_name in ("snow", "embers"):
+        a_left, a_right = 0.0, 0.0
+        for ts in (0.6, 1.5, 2.4):
+            assert page.evaluate("""({meta, name, t}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, ATMO_IDS}) => {
+              const p = window.__depthProbe;
+              return renderWebGPU(p.host, ATMO_IDS[name], 0, t, 160, 90, {
+                stillBack: p.dark, depthImage: p.depth, depthMeta: meta,
+              });
+            })""", {"meta": fog_meta, "name": atmo_name, "t": ts})
+            af = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+            lm, rm = _half_means(af)
+            a_left += lm
+            a_right += rm
+        assert a_right > a_left + 4.0, (atmo_name, a_left, a_right)
+
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPULayers}) => {
+      const p = window.__depthProbe;
+      const layers = [
+        {preset: 'smoke', mode: 'behind', intensity: 1, feather: 0, region_depth_m: 3.0, maskImages: [p.mask], maskUrls: ['left']},
+      ];
+      return renderWebGPULayers(p.host, layers, 1.5, 160, 90, {
+        stillBack: p.dark, depthImage: p.depth, depthMeta: meta, layers,
+      });
+    })""", {"meta": fog_meta})
+    behind_smoke = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    bs_l, bs_r = _half_means(behind_smoke)
+    assert abs(bs_l - 24.0) < 1.0 and bs_r > bs_l + 6.0, (bs_l, bs_r)
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();

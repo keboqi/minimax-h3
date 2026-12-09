@@ -362,11 +362,13 @@ function paintPetals(ctx, t, w, h, shiftX = 0, shiftY = 0) {
     const x = fraction(PHASES[i] + t * 0.06 * depth + Math.sin(t * 1.1 + i) * 0.035) * w + shiftX * depth;
     const r = (4.2 + seed * 3.0) * depth * scale;
     const angle = t * (1.2 + seed * 1.4) + i;
-    const tumble = 0.28 + 0.72 * Math.abs(Math.cos(t * (1.5 + seed * 1.3) + i * 0.9));
+    const flip = Math.cos(t * (1.5 + seed * 1.3) + i * 0.9);
+    const tumble = 0.28 + 0.72 * Math.abs(flip);
+    const shade = 0.80 + 0.20 * (flip * 0.5 + 0.5);
     ctx.beginPath();
     ctx.fillStyle = i % 3 === 0
-      ? `rgba(245,154,108,${round3(depth * 0.72)})`
-      : `rgba(250,188,204,${round3(depth * 0.75)})`;
+      ? `rgba(${Math.round(245 * shade)},${Math.round(154 * shade)},${Math.round(108 * shade)},${round3(depth * 0.74)})`
+      : `rgba(${Math.round(250 * shade)},${Math.round(188 * shade)},${Math.round(204 * shade)},${round3(depth * 0.78)})`;
     if (ctx.ellipse) {
       ctx.ellipse(x, y, r, r * 0.62 * tumble, angle, 0, Math.PI * 2);
     } else {
@@ -439,9 +441,13 @@ function paintFireflies(ctx, t, w, h, shiftX = 0, shiftY = 0) {
     for (let i = 0; i < count; i++) {
       const seed = SEEDS[i], depth = DEPTHS[i];
       const phase = PHASES[i] * Math.PI * 2;
-      const x = fraction(PHASES[i] + Math.sin(t * (0.35 + seed * 0.3) + phase) * 0.08) * w + shiftX * depth;
+      const x = fraction(PHASES[i] + Math.sin(t * (0.35 + seed * 0.3) + phase) * 0.08 + Math.sin(t * 0.9 + phase * 2) * 0.015) * w + shiftX * depth;
       const y = fraction(seed + Math.cos(t * (0.28 + seed * 0.25) + i) * 0.07 - t * 0.015 * depth) * h + shiftY * depth;
-      const pulse = 0.2 + 0.8 * Math.pow(0.5 + 0.5 * Math.sin(t * (1.7 + seed * 2.0) + phase), 2);
+      const period = 2.6 + seed * 2.8;
+      const cyc = fraction(t / period + PHASES[i] * 1.37);
+      const rise = Math.min(1, Math.max(0, (cyc - 0.04) / 0.12));
+      const decay = Math.exp(-Math.max(0, cyc - 0.16) * 5.2) * (1 - Math.min(1, Math.max(0, (cyc - 0.68) / 0.24)));
+      const pulse = 0.10 + 0.90 * rise * decay;
       const radius = (2.0 + seed * 1.8) * depth * scale;
       const alpha = round3(depth * pulse * 0.88);
       if (useSprite) {
@@ -480,6 +486,7 @@ const RAIN_LAYERS = [
 }));
 
 function paintRain(ctx, t, w, h, shiftX, shiftY, scale) {
+  const gust = Math.sin(t * 0.42) * 0.55;
   for (const layer of RAIN_LAYERS) {
     ctx.beginPath();
     ctx.strokeStyle = layer.style;
@@ -490,7 +497,7 @@ function paintRain(ctx, t, w, h, shiftX, shiftY, scale) {
       const y = fraction(seed + t * layer.speed * depth) * (h + 40) - 20 + shiftY * depth;
       const x = fraction(PHASES[i] - t * 0.13 * depth) * w + shiftX * depth;
       ctx.moveTo(x, y);
-      ctx.lineTo(x - layer.slant * depth * scale, y + (15 + seed * 12) * depth * scale);
+      ctx.lineTo(x - (layer.slant + gust) * depth * scale, y + (15 + seed * 12) * depth * scale);
     }
     ctx.stroke();
   }

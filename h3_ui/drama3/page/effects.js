@@ -349,6 +349,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
         cueElapsed: t,
         depthImage,
         depthMeta: options.depthMeta ?? null,
+        regionAssets: attachRegionAssets(options.regions),
         rackActive: Boolean(effects?.includes?.("rack_focus")),
       })) {
         return;
@@ -405,6 +406,16 @@ const attachLayerAssets = (items) => (items || []).map((layer) => {
   const imgs = maskUrls.map((url) => maskImages.get(url)?.image).filter((img) => img?.naturalWidth);
   return { ...layer, maskUrls, maskImages: imgs };
 });
+
+const attachRegionAssets = (regions) => {
+  if (!Array.isArray(regions) || !regions.length) return null;
+  const attached = [];
+  for (const region of regions) {
+    const img = readyPoolImage(maskImages, region?.url);
+    if (img) attached.push({ ...region, maskImage: img });
+  }
+  return attached.length ? attached : null;
+};
 
 export function getCachedDepthImage(url) {
   return readyDepthImage(url);
@@ -599,6 +610,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       cueElapsed: cueT,
       depthImage,
       backDepthImage,
+      regionAssets: attachRegionAssets(scene?.regions),
+      backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
       layers: gpuLayers,
       backLayers: gpuBackLayers,
     };
@@ -645,6 +658,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backLightId,
     depthImage,
     backDepthImage,
+    regionAssets: attachRegionAssets(scene?.regions),
+    backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
     rackActive: Boolean(effects?.includes?.("rack_focus")),
     backRackActive: Boolean(fading && scene.backEffects?.includes?.("rack_focus")),
   } : null;

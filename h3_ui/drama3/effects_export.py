@@ -5,7 +5,7 @@ from functools import lru_cache
 from hashlib import sha256
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from h3_app.drama3.visuals import FPS
 from h3_app.errors import H3Error
@@ -135,6 +135,22 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                     masks_by_url[path] = Path(image).parent / MASK_FOLDER / mask
                     layer = {**layer, "mask_url": path}
                 entry["effect_layers"].append(layer)
+        if "regions" in shot and isinstance(shot["regions"], list):
+            entry_regions = []
+            for region in shot["regions"]:
+                if not isinstance(region, dict):
+                    continue
+                mask_name = region.get("mask")
+                if not mask_name and isinstance(region.get("url"), str):
+                    mask_name = (parse_qs(urlsplit(region["url"]).query).get("file") or [None])[0]
+                if mask_name:
+                    mask_path = Path(image).parent / MASK_FOLDER / mask_name
+                    if mask_path.is_file():
+                        url_path = f"/masks/{mask_name}"
+                        masks_by_url[url_path] = mask_path
+                        entry_regions.append({**region, "url": url_path})
+            if entry_regions:
+                entry["regions"] = entry_regions
         timeline.append(entry)
 
     def serve(route):

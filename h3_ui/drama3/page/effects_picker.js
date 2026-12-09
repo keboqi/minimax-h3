@@ -1,4 +1,4 @@
-import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths} from "./effects.js";
+import {clearEffectPreview, paintDepthVisualization, paintEffectPreview, preloadEffectDepths, preloadRegionMasks} from "./effects.js";
 
 const CATEGORIES = [
   {id: "camera", label: "Camera movement", scene: "Forest bridge"},
@@ -69,7 +69,7 @@ function createHoverController(canPlay) {
   return {playHover, stopHover};
 }
 
-export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, openEnhanceEditor = null, save, restoreFocus}) {
+export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
   const initial = row.effects || [];
   const selected = new Map(initial.map((id) => [presets[id]?.kind, id]));
   const choices = Object.entries(presets);
@@ -156,6 +156,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
         shotIndex: row.index,
         depthUrl,
         depthMeta,
+        regions,
         onReady: onWebGpuReady,
       } : null);
     }
@@ -376,8 +377,11 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     motion?.removeEventListener("change", updateMotion);
     restoreFocus();
   };
-  if (depthUrl) {
-    preloadEffectDepths([{depth_url: depthUrl}]).then(() => {
+  if (depthUrl || regions?.length) {
+    const loads = [];
+    if (depthUrl) loads.push(preloadEffectDepths([{depth_url: depthUrl}]));
+    if (regions?.length) loads.push(preloadRegionMasks(regions));
+    Promise.all(loads).then(() => {
       if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value));
     });
   }

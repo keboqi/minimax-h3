@@ -492,6 +492,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
             openEffectsPicker({h, dialog: $("effects-dialog"), row, orientation: video.orientation, presets,
               depthUrl: stillShot?.depth_url ?? null,
               depthMeta: stillShot?.depth_meta ?? null,
+              regions: stillShot?.regions ?? null,
               openEnhanceEditor: enhancement ? () => effectPass.open(enhancement) : null,
               save: (effects) => editShot({index: row.index, effects}),
               restoreFocus: () => $("shot-effects")?.focus()});

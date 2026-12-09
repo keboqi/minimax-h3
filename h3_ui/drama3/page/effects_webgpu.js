@@ -19,6 +19,8 @@ const UNIFORM_SLOT_FLOATS = UNIFORM_STRIDE / 4;
 const MAX_UNIFORM_SLOTS = 48;
 const MAX_BIND_GROUP_CACHE = 64;
 const MAX_MASK_CACHE = 32;
+const MAX_SCENE_SEG_CACHE = 16;
+const OPENING_REGION_RE = /\b(window(?:s|pane)?|skylight|door(?:way)?|arch(?:way)?|balcony|porch|glass|pane|opening|sky)\b|(窗|门|天窗|拱门|阳台|玻璃|天空)/i;
 const PREP_UNIFORM_STRIDE = 256;
 const PREP_INPAINT_STEPS = [
   [1, 0], [2, 0], [4, 0], [8, 0], [10, 0],
@@ -49,6 +51,8 @@ let gpuDummyMaskView = null;
 let gpuDummyTextures = [];
 let maskScratchA = null;
 let maskScratchB = null;
+let segScratchA = null;
+let segScratchB = null;
 let probePromise = null;
 let layerPipelinesPromise = null;
 const probeListeners = new Set();
@@ -79,6 +83,7 @@ const parallaxPrepSlots = {
 let bgScratchTarget = null;
 
 const maskTextureCache = new Map();
+const sceneSegTextureCache = new Map();
 const bindGroupCache = new Map();
 let viewIds = new WeakMap();
 let nextViewId = 1;
@@ -135,6 +140,10 @@ function resetGpuResources() {
     destroyTextureEntry(entry);
   }
   maskTextureCache.clear();
+  for (const entry of sceneSegTextureCache.values()) {
+    destroyTextureEntry(entry);
+  }
+  sceneSegTextureCache.clear();
   bindGroupCache.clear();
   viewIds = new WeakMap();
   nextViewId = 1;
@@ -590,6 +599,105 @@ function syncMaskTexture(hostDoc, maskImages, feather, maskUrls) {
   return entry;
 }
 
+function resolveRegionDepth(region, depthMeta) {
+  if (Number.isFinite(region?.depth_m) && region.depth_m > 0) return Number(region.depth_m);
+  if (region?.depth_band === "foreground") return depthMeta?.z_p10 ?? 2.0;
+  if (region?.depth_band === "background") return depthMeta?.z_p90 ?? 18.0;
+  if (region?.depth_band === "midground") return depthMeta?.z_p50 ?? 6.0;
+  return depthMeta?.subject_z ?? 4.0;
+}
+
+function regionBoxArea(region) {
+  const b = region?.box;
+  if (!Array.isArray(b) || b.length !== 4) return 1;
+  return Math.max(1e-4, Math.abs(b[2] - b[0]) * Math.abs(b[3] - b[1]));
+}
+
+// Build a compact premultiplied Scene Segment Map (R=uSeg, G=isOpening, B=isSolid, A=coverage)
+// sorted far-to-near so full-frame rain & atmosphere effects respect crisp SAM silhouettes.
+function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, stillHeight) {
+  if (!hostDoc?.createElement || !Array.isArray(regionAssets) || !regionAssets.length) return null;
+  const ready = regionAssets.filter((r) => readyStill(r?.maskImage));
+  if (!ready.length) return null;
+  const invMin = Number(depthMeta?.inv_min ?? 0);
+  const invMax = Number(depthMeta?.inv_max ?? 1);
+  const hasRange = invMax > invMin + 1e-5;
+  const invSpan = hasRange ? invMax - invMin : 1;
+
+  const prepared = ready.map((r) => {
+    const z = Math.max(0.15, resolveRegionDepth(r, depthMeta));
+    const uSeg = hasRange
+      ? Math.max(0, Math.min(1, ((1 / z) - invMin) / invSpan))
+      : Math.max(0, Math.min(1, 1 / (1 + z * 0.25)));
+    const isOpening = OPENING_REGION_RE.test(String(r.label || ""));
+    return {
+      img: r.maskImage,
+      src: r.url || r.maskImage.currentSrc || r.maskImage.src,
+      z,
+      area: regionBoxArea(r),
+      uSeg,
+      isOpening,
+    };
+  });
+  // Paint far-to-near (and larger areas before smaller foreground props) so nearest segment wins.
+  prepared.sort((a, b) => (b.z - a.z) || (b.area - a.area));
+
+  const baseW = stillWidth || prepared[0].img.naturalWidth;
+  const baseH = stillHeight || prepared[0].img.naturalHeight;
+  const scale = Math.min(1, 640 / Math.max(1, baseW, baseH));
+  const sw = Math.max(1, Math.round(baseW * scale));
+  const sh = Math.max(1, Math.round(baseH * scale));
+  const key = `${sw}x${sh}|${invMin.toFixed(4)}:${invMax.toFixed(4)}|` +
+    prepared.map((p) => `${p.src}@${Math.round(p.uSeg * 255)}:${p.isOpening ? 1 : 0}`).join("|");
+  const cached = sceneSegTextureCache.get(key);
+  if (cached) {
+    sceneSegTextureCache.delete(key);
+    sceneSegTextureCache.set(key, cached);
+    return cached;
+  }
+
+  if (!segScratchA) {
+    segScratchA = hostDoc.createElement("canvas").getContext("2d");
+    segScratchB = hostDoc.createElement("canvas").getContext("2d");
+  }
+  if (!segScratchA || !segScratchB) return null;
+  ensureCanvasSize(segScratchA.canvas, sw, sh);
+  ensureCanvasSize(segScratchB.canvas, sw, sh);
+  segScratchA.clearRect(0, 0, sw, sh);
+  for (const item of prepared) {
+    segScratchB.globalCompositeOperation = "source-over";
+    segScratchB.clearRect(0, 0, sw, sh);
+    segScratchB.drawImage(item.img, 0, 0, sw, sh);
+    segScratchB.globalCompositeOperation = "source-in";
+    const rByte = Math.round(item.uSeg * 255);
+    const gByte = item.isOpening ? 255 : 0;
+    const bByte = item.isOpening ? 0 : 255;
+    segScratchB.fillStyle = `rgb(${rByte},${gByte},${bByte})`;
+    segScratchB.fillRect(0, 0, sw, sh);
+    segScratchB.globalCompositeOperation = "source-over";
+    segScratchA.drawImage(segScratchB.canvas, 0, 0);
+  }
+
+  const texture = gpuDevice.createTexture({
+    size: [sw, sh],
+    format: "rgba8unorm",
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+  gpuDevice.queue.copyExternalImageToTexture(
+    { source: segScratchA.canvas },
+    { texture, premultipliedAlpha: true },
+    [sw, sh]
+  );
+  const entry = { texture, view: texture.createView(), width: sw, height: sh };
+  sceneSegTextureCache.set(key, entry);
+  while (sceneSegTextureCache.size > MAX_SCENE_SEG_CACHE) {
+    const oldest = sceneSegTextureCache.keys().next().value;
+    destroyTextureEntry(sceneSegTextureCache.get(oldest));
+    sceneSegTextureCache.delete(oldest);
+  }
+  return entry;
+}
+
 function getCachedBindGroup(backView, frontView, backDepthView, frontDepthView, maskView, backBgView = null, frontBgView = null) {
   const v2 = backView || gpuDummyView;
   const v3 = frontView || gpuDummyView;
@@ -723,7 +831,7 @@ function writeShotUniformSlot(slotIdx, {
   lightningCueTime = -1, backLightningCueTime = -1,
   atmoId = 0, lightId = 0, backAtmoId = 0, backLightId = 0,
   depthMeta = null, hasDepth = false, backDepthMeta = null, hasBackDepth = false,
-  intensity = 1, maskMode = 0, maskRefZ = 0, hasMask = false,
+  intensity = 1, maskMode = 0, maskRefZ = 0, hasMask = false, hasSceneSeg = false,
   layerAnchor = null, pointer = null,
 }) {
   const b = slotIdx * UNIFORM_SLOT_FLOATS;
@@ -794,10 +902,10 @@ function writeShotUniformSlot(slotIdx, {
   uniformFloats[b + 88] = pointer?.parallaxX ?? 0;
   uniformFloats[b + 89] = pointer?.parallaxY ?? 0;
   uniformFloats[b + 90] = pointer?.depthZ ?? 0;
-  uniformFloats[b + 91] = 0;
+  uniformFloats[b + 91] = hasSceneSeg ? 1 : 0;
 }
 
-const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
+const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
 const IMAGE_LIGHT = new Set(Object.values(LIGHT_IDS).filter((id) => id !== LIGHT_IDS.vignette));
 
 export function camMoves(cam, effects = null) {
@@ -823,13 +931,14 @@ export function pointerEngaged(pointer) {
   );
 }
 
-const usesImage = (atmo, light, cam, hasDepth, rackActive, pointer) =>
+const usesImage = (atmo, light, cam, hasDepth, rackActive, pointer, hasRegions = false) =>
   IMAGE_ATMOSPHERE.has(atmo) ||
   IMAGE_LIGHT.has(light) ||
   cam?.blur ||
   cam?.shake ||
   rackActive ||
   (Boolean(pointer) && (pointer.active ?? 0) > 0.01 && pointer.mode === 1) ||
+  (Boolean(hasRegions) && atmo > 0) ||
   (Boolean(hasDepth) && (atmo > 0 || light > 0 || camMoves(cam) || pointerEngaged(pointer)));
 
 function scaleTargetDims(w, h, back, front, texMode) {
@@ -867,11 +976,13 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   const backRackActive = Boolean(scene?.backRackActive);
 
   const pointer = scene?.pointer || null;
+  const frontRegions = scene?.regionAssets || null;
+  const backRegions = fading ? (scene?.backRegionAssets || null) : frontRegions;
   let back = null, front = null, backDepth = null, frontDepth = null, backPrep = null, frontPrep = null;
   if (
     backSrc && (!fading || frontSrc) && (
-      usesImage(atmoId, lightId, scene?.cam, fading ? hasFrontDepth : hasBackDepth, rackActive || scene?.depthMeta?.focus_z, pointer) ||
-      (fading && usesImage(backAtmoId, backLightId, scene?.backCam, hasBackDepth, backRackActive || scene?.backDepthMeta?.focus_z, pointer))
+      usesImage(atmoId, lightId, scene?.cam, fading ? hasFrontDepth : hasBackDepth, rackActive || scene?.depthMeta?.focus_z, pointer, Boolean(frontRegions?.length)) ||
+      (fading && usesImage(backAtmoId, backLightId, scene?.backCam, hasBackDepth, backRackActive || scene?.backDepthMeta?.focus_z, pointer, Boolean(backRegions?.length)))
     )
   ) {
     try {
@@ -900,6 +1011,12 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
 
   const texMode = front ? 2 : back ? 1 : 0;
   [w, h] = scaleTargetDims(w, h, back, front, texMode);
+
+  const activeStill = front || back;
+  const activeDepthMeta = fading ? depthFrontMeta : depthBackMeta;
+  const sceneSeg = texMode > 0 && atmoId > 0 && frontRegions?.length
+    ? syncSceneRegionsTexture(hostCanvas.ownerDocument, frontRegions, activeDepthMeta, activeStill?.width, activeStill?.height)
+    : null;
 
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
@@ -930,10 +1047,11 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     lightId,
     backAtmoId,
     backLightId,
-    depthMeta: fading ? depthFrontMeta : depthBackMeta,
+    depthMeta: activeDepthMeta,
     hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
     backDepthMeta: depthBackMeta,
     hasBackDepth: Boolean(backDepth),
+    hasSceneSeg: Boolean(sceneSeg),
     pointer,
   });
   gpuDevice.queue.writeBuffer(gpuUniformBuffer, 0, uniformBytes, 0, UNIFORM_STRUCT_BYTES);
@@ -943,7 +1061,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     front?.view,
     backPrep?.refinedDepth?.view || backDepth?.view,
     frontPrep?.refinedDepth?.view || frontDepth?.view,
-    null,
+    sceneSeg?.view || null,
     backPrep?.bg?.view,
     frontPrep?.bg?.view
   );
@@ -1046,13 +1164,19 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   let nextSlot = 0;
   const passOps = [];
 
-  function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers) {
+  function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null) {
     const rtA = syncRenderTarget(`${prefix}A`, w, h);
     let currentRt = rtA;
     let scratchRt = null;
     const rackActive = Boolean((shotLayers || []).some((l) => l.preset === "rack_focus"));
     const depthView = prepSlot?.refinedDepth?.view || depthSlot?.view;
     const bgView = prepSlot?.bg?.view || null;
+    const hasFullFrameAtmo = Boolean(shotRegions?.length && (shotLayers || []).some(
+      (l) => (MASK_MODE_IDS[l.mode || "full_frame"] ?? 0) === 0 && ATMO_IDS[l.preset]
+    ));
+    const sceneSeg = hasFullFrameAtmo
+      ? syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height)
+      : null;
     const baseSlot = nextSlot++;
     if (baseSlot >= MAX_UNIFORM_SLOTS) return null;
     writeShotUniformSlot(baseSlot, {
@@ -1090,6 +1214,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
       }
       if (maskMode > 0 && !maskEntry) continue;
+      const useSceneSeg = maskMode === 0 && atmoId > 0 && Boolean(sceneSeg);
+      const boundMaskView = maskMode > 0 ? maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
       writeShotUniformSlot(slot, {
         w, h,
         seconds: shotT,
@@ -1110,10 +1236,11 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         maskMode,
         maskRefZ: layer.region_depth_m ?? 0,
         hasMask: Boolean(maskEntry),
+        hasSceneSeg: useSceneSeg,
         layerAnchor: resolveLayerAnchor(layer, maskMode),
         pointer,
       });
-      const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, maskEntry?.view, bgView, null);
+      const layerBind = getCachedBindGroup(currentRt.view, stillSlot.view, depthView, null, boundMaskView, bgView, null);
       passOps.push({ kind: "layer", rtView: dstRt.view, slot, bindGroup: layerBind });
       currentRt = dstRt;
     }
@@ -1127,14 +1254,15 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const backLightCueT = fading ? (scene.backLightningCueElapsed ?? -1) : (scene?.lightningCueElapsed ?? -1);
   const backSeed = fading ? (scene.backShotIndex ?? 0) : (scene?.shotIndex ?? 0);
   const backMeta = fading ? (scene.backDepthMeta ?? null) : scene?.depthMeta;
+  const backRegions = fading ? (scene?.backRegionAssets ?? null) : (scene?.regionAssets ?? null);
 
-  const finalBackView = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers);
+  const finalBackView = scheduleShot("back", stillBack, backDepth, backPrep, backMeta, backCam, backT, backCueT, backLightCueT, backSeed, backLayers, backRegions);
   if (!finalBackView) return false;
 
   let finalFrontView = null;
   if (fading) {
     finalFrontView = scheduleShot("front", stillFront, frontDepth, frontPrep, scene?.depthMeta, scene?.cam, Math.max(0, seconds),
-      Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? []);
+      Math.max(0, scene?.cueElapsed ?? seconds), scene?.lightningCueElapsed ?? -1, scene?.shotIndex ?? 0, layers ?? [], scene?.regionAssets ?? null);
     if (!finalFrontView) return false;
   }
 

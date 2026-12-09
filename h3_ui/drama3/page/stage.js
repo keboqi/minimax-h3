@@ -97,6 +97,8 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
       backShotIndex: background.index, backCam,
       layers: enabled && elapsed >= 0 ? shot.effect_layers : null,
       backLayers: enabled && fading ? background.effect_layers : null,
+      regions: shot.regions || null,
+      backRegions: fading ? (background.regions || null) : null,
       depthUrl: shot.depth_url || null,
       depthMeta,
       backDepthUrl: fading ? (background.depth_url || null) : null,
