@@ -381,8 +381,12 @@ const readyPoolImage = (pool, url) => {
 const readyDepthImage = (url) => readyPoolImage(depthImages, url);
 
 const MAX_CACHED_IMAGES = 48;
+const layerAssetMemo = new WeakMap();
+const regionAssetMemo = new WeakMap();
+let maskPoolVersion = 0;
 
 function preloadImagePool(pool, urls, { swallowErrors = false } = {}) {
+  const isMaskPool = pool === maskImages;
   const ready = [...new Set(urls.filter(Boolean))].map((url) => {
     let entry = pool.get(url);
     if (entry) {
@@ -391,30 +395,52 @@ function preloadImagePool(pool, urls, { swallowErrors = false } = {}) {
       const image = new Image();
       image.src = url;
       const decoded = image.decode();
+      if (isMaskPool) {
+        maskPoolVersion++;
+        decoded.then(() => { maskPoolVersion++; }, () => {});
+      }
       entry = { image, ready: swallowErrors ? decoded.catch(() => null) : decoded };
     }
     pool.set(url, entry);
     return entry.ready;
   });
   // The player can seek across a long project without holding all decoded assets.
-  while (pool.size > MAX_CACHED_IMAGES) pool.delete(pool.keys().next().value);
+  while (pool.size > MAX_CACHED_IMAGES) {
+    pool.delete(pool.keys().next().value);
+    if (isMaskPool) maskPoolVersion++;
+  }
   return Promise.all(ready);
 }
 
-const attachLayerAssets = (items) => (items || []).map((layer) => {
-  const maskUrls = layerMaskUrls(layer);
-  const imgs = maskUrls.map((url) => maskImages.get(url)?.image).filter((img) => img?.naturalWidth);
-  return { ...layer, maskUrls, maskImages: imgs };
-});
+const attachLayerAssets = (items) => {
+  if (!Array.isArray(items) || !items.length) return [];
+  const cached = layerAssetMemo.get(items);
+  if (cached && cached.version === maskPoolVersion && cached.allReady) return cached.result;
+  let allReady = true;
+  const result = items.map((layer) => {
+    const maskUrls = layerMaskUrls(layer);
+    const imgs = maskUrls.map((url) => maskImages.get(url)?.image).filter((img) => img?.naturalWidth);
+    if (imgs.length !== maskUrls.length) allReady = false;
+    return { ...layer, maskUrls, maskImages: imgs };
+  });
+  layerAssetMemo.set(items, { version: maskPoolVersion, allReady, result });
+  return result;
+};
 
 const attachRegionAssets = (regions) => {
   if (!Array.isArray(regions) || !regions.length) return null;
+  const cached = regionAssetMemo.get(regions);
+  if (cached && cached.version === maskPoolVersion && cached.allReady) return cached.result;
+  let allReady = true;
   const attached = [];
   for (const region of regions) {
     const img = readyPoolImage(maskImages, region?.url);
     if (img) attached.push({ ...region, maskImage: img });
+    else if (region?.url) allReady = false;
   }
-  return attached.length ? attached : null;
+  const result = attached.length ? attached : null;
+  regionAssetMemo.set(regions, { version: maskPoolVersion, allReady, result });
+  return result;
 };
 
 export function getCachedDepthImage(url) {

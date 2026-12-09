@@ -19,6 +19,32 @@ for (let i = 0; i < MAX_PARTICLES; i++) {
 
 let sprites = null;
 const patternCache = new WeakMap();
+const gradientCache = new WeakMap();
+
+const PETAL_SHADE_STEPS = 6;
+const PETAL_PALETTE = [0, 1].map((kind) =>
+  Array.from({length: PETAL_SHADE_STEPS}, (_, step) => {
+    const shade = 0.80 + 0.20 * (step / (PETAL_SHADE_STEPS - 1));
+    const base = kind === 0 ? [245, 154, 108] : [250, 188, 204];
+    return `rgb(${Math.round(base[0] * shade)},${Math.round(base[1] * shade)},${Math.round(base[2] * shade)})`;
+  })
+);
+
+function getCachedGradient(ctx, key, dimsKey, build) {
+  if (typeof CanvasRenderingContext2D !== "function" || !(ctx instanceof CanvasRenderingContext2D)) {
+    return build();
+  }
+  let perCtx = gradientCache.get(ctx);
+  if (!perCtx) {
+    perCtx = {};
+    gradientCache.set(ctx, perCtx);
+  }
+  const entry = perCtx[key];
+  if (entry && entry.dimsKey === dimsKey) return entry.grad;
+  const grad = build();
+  if (grad) perCtx[key] = { dimsKey, grad };
+  return grad;
+}
 
 function makeSprite(width, height, paint) {
   const c = globalThis.document?.createElement?.("canvas");
@@ -104,16 +130,19 @@ export function withComposite(ctx, mode, draw) {
 }
 
 function withPreservedAlpha(ctx, draw) {
-  const prevAlpha = ctx.globalAlpha ?? 1;
+  const prevAlpha = typeof ctx.globalAlpha === "number" && Number.isFinite(ctx.globalAlpha) ? ctx.globalAlpha : 1;
   try { draw(prevAlpha); } finally { ctx.globalAlpha = prevAlpha; }
 }
 
 function paintVignette(ctx, _t, _cueT, w, h) {
-  const gradient = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.22,
-    w / 2, h / 2, Math.max(w, h) * 0.68);
-  gradient.addColorStop(0, "rgba(0,0,0,0)");
-  gradient.addColorStop(0.55, "rgba(0,0,0,0.14)");
-  gradient.addColorStop(1, "rgba(0,0,0,0.54)");
+  const gradient = getCachedGradient(ctx, "vignette", `${w}x${h}`, () => {
+    const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.22,
+      w / 2, h / 2, Math.max(w, h) * 0.68);
+    g.addColorStop(0, "rgba(0,0,0,0)");
+    g.addColorStop(0.55, "rgba(0,0,0,0.14)");
+    g.addColorStop(1, "rgba(0,0,0,0.54)");
+    return g;
+  });
   ctx.fillStyle = gradient;
   ctx.fillRect(0, 0, w, h);
 }
@@ -355,27 +384,29 @@ function paintSunbeams(ctx, t, w, h, shiftX = 0, shiftY = 0) {
 function paintPetals(ctx, t, w, h, shiftX = 0, shiftY = 0) {
   const scale = Math.max(0.5, w / 960);
   const count = 36;
-  for (let i = 0; i < count; i++) {
-    const seed = SEEDS[i];
-    const depth = DEPTHS[i];
-    const y = fraction(seed + t * 0.11 * depth) * (h + 36) - 18 + shiftY * depth;
-    const x = fraction(PHASES[i] + t * 0.06 * depth + Math.sin(t * 1.1 + i) * 0.035) * w + shiftX * depth;
-    const r = (4.2 + seed * 3.0) * depth * scale;
-    const angle = t * (1.2 + seed * 1.4) + i;
-    const flip = Math.cos(t * (1.5 + seed * 1.3) + i * 0.9);
-    const tumble = 0.28 + 0.72 * Math.abs(flip);
-    const shade = 0.80 + 0.20 * (flip * 0.5 + 0.5);
-    ctx.beginPath();
-    ctx.fillStyle = i % 3 === 0
-      ? `rgba(${Math.round(245 * shade)},${Math.round(154 * shade)},${Math.round(108 * shade)},${round3(depth * 0.74)})`
-      : `rgba(${Math.round(250 * shade)},${Math.round(188 * shade)},${Math.round(204 * shade)},${round3(depth * 0.78)})`;
-    if (ctx.ellipse) {
-      ctx.ellipse(x, y, r, r * 0.62 * tumble, angle, 0, Math.PI * 2);
-    } else {
-      ctx.arc(x, y, r * 0.7, 0, Math.PI * 2);
+  withPreservedAlpha(ctx, (baseAlpha) => {
+    for (let i = 0; i < count; i++) {
+      const seed = SEEDS[i];
+      const depth = DEPTHS[i];
+      const y = fraction(seed + t * 0.11 * depth) * (h + 36) - 18 + shiftY * depth;
+      const x = fraction(PHASES[i] + t * 0.06 * depth + Math.sin(t * 1.1 + i) * 0.035) * w + shiftX * depth;
+      const r = (4.2 + seed * 3.0) * depth * scale;
+      const angle = t * (1.2 + seed * 1.4) + i;
+      const flip = Math.cos(t * (1.5 + seed * 1.3) + i * 0.9);
+      const tumble = 0.28 + 0.72 * Math.abs(flip);
+      const shadeIdx = Math.min(PETAL_SHADE_STEPS - 1, Math.max(0, Math.round((flip * 0.5 + 0.5) * (PETAL_SHADE_STEPS - 1))));
+      const kind = i % 3 === 0 ? 0 : 1;
+      ctx.globalAlpha = baseAlpha * clamp01(depth * (kind === 0 ? 0.74 : 0.78));
+      ctx.beginPath();
+      ctx.fillStyle = PETAL_PALETTE[kind][shadeIdx];
+      if (ctx.ellipse) {
+        ctx.ellipse(x, y, r, r * 0.62 * tumble, angle, 0, Math.PI * 2);
+      } else {
+        ctx.arc(x, y, r * 0.7, 0, Math.PI * 2);
+      }
+      ctx.fill();
     }
-    ctx.fill();
-  }
+  });
 }
 
 function paintUnderwater(ctx, t, w, h, shiftX = 0, shiftY = 0) {
@@ -502,10 +533,14 @@ function paintRain(ctx, t, w, h, shiftX, shiftY, scale) {
     ctx.stroke();
   }
   if (ctx.createLinearGradient) {
-    const mist = ctx.createLinearGradient(0, h * 0.72, 0, h);
+    const mist = getCachedGradient(ctx, "rainMist", String(h), () => {
+      const g = ctx.createLinearGradient(0, h * 0.72, 0, h);
+      if (!g) return null;
+      g.addColorStop(0, "rgba(185,205,220,0)");
+      g.addColorStop(1, "rgba(185,205,220,0.12)");
+      return g;
+    });
     if (mist) {
-      mist.addColorStop(0, "rgba(185,205,220,0)");
-      mist.addColorStop(1, "rgba(185,205,220,0.12)");
       ctx.fillStyle = mist;
       ctx.fillRect(0, h * 0.72, w, h * 0.28);
     }
