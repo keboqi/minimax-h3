@@ -38,11 +38,11 @@ LAYER_FIELDS = {
 }
 NEW_REGION_FIELDS = {
     "id": "temporary ID such as `new_1` referenced by `region_id` or `region_ids` in `effects`",
-    "label": "short display label for the segmented object (for example `brass lantern`)",
-    "prompt": "concise ASCII English visual noun phrase (1–4 words) for SAM 3.1 text detection",
-    "box": "normalized `[x0, y0, x1, y1]` bounding box in 0–1 coordinates framing the object in <Shot Image>",
-    "include": "required 2–4 (up to 8) distinct normalized `[x, y]` interior points spread across different parts of the object in <Shot Image> so SAM segments the complete object instead of a subpart",
-    "exclude": "optional normalized `[x, y]` points on adjacent background or occluders to exclude",
+    "label": "short display label using clear physical object nouns (for example `brass lantern`, `red umbrella`, `stone pillar`)",
+    "prompt": "concise ASCII English visual noun phrase (1–4 words: optional color/material + object noun, never proper names) for SAM 3.1 text detection",
+    "box": "normalized `[x0, y0, x1, y1]` bounding box in 0–1 coordinates tightly framing the complete object in <Shot Image>",
+    "include": "required 2–4 (up to 8) distinct normalized `[x, y]` interior points spread across structurally distinct parts of the object in <Shot Image> so SAM 3.1 segments the full silhouette",
+    "exclude": "optional normalized `[x, y]` points just outside the silhouette on adjacent background or occluders for razor-sharp SAM 3.1 edges",
     "merge": "optional boolean (`true` only when combining multiple matching instances into one mask)",
 }
 

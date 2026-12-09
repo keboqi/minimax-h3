@@ -497,6 +497,135 @@ def check_webgpu_depth_and_layers(page):
     bs_l, bs_r = _half_means(behind_smoke)
     assert abs(bs_l - 24.0) < 1.0 and bs_r > bs_l + 6.0, (bs_l, bs_r)
 
+    # 14) 3D Cursor Light casts real dark shadows behind a SAM 3.1 solid 'person' segment (not just brightening).
+    mid_gray_img = Image.new("RGB", (160, 90), (140, 140, 140))
+    wall_depth, wall_meta = _encode_split_depth_png((160, 90), z_left=5.0, z_right=5.0)
+    wall_meta = {**wall_meta, "z_p10": 2.0, "z_p25": 2.5, "z_p50": 4.2, "z_p90": 8.0, "subject_z": 2.0}
+    pillar_mask = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
+    ImageDraw.Draw(pillar_mask).rectangle((67, 40, 90, 88), fill=(255, 255, 255, 255))
+
+    def _box_mean(img_rgb, x0_f, x1_f, y0_f, y1_f):
+        iw, ih = img_rgb.size
+        vals = [
+            sum(img_rgb.getpixel((x, y))) / 3.0
+            for x in range(int(iw * x0_f), int(iw * x1_f), 2)
+            for y in range(int(ih * y0_f), int(ih * y1_f), 2)
+        ]
+        return sum(vals) / max(1, len(vals))
+
+    assert page.evaluate("""async ({grayUrl, wallUrl, pillarUrl, meta}) => {
+      const load = (src) => new Promise((ok, bad) => {
+        const im = new Image(); im.onload = () => ok(im); im.onerror = bad; im.src = src;
+      });
+      const p = window.__depthProbe;
+      [p.midGray, p.wallDepth, p.pillarMask] = await Promise.all([load(grayUrl), load(wallUrl), load(pillarUrl)]);
+      const {renderWebGPU} = await import('/soundstage/effects_webgpu.js');
+      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        stillBack: p.midGray,
+        depthImage: p.wallDepth,
+        depthMeta: meta,
+        regionAssets: [{url: 'seg-pillar-person', label: 'person', is_person: true, depth_m: 2.0, box: [0.42, 0.44, 0.56, 0.98], maskImage: p.pillarMask}],
+        pointer: {u: 0.22, v: 0.62, active: 1, mode: 1, parallaxX: 0, parallaxY: 0, depthZ: 2.6},
+      });
+    }""", {
+        "grayUrl": _to_data_url(mid_gray_img),
+        "wallUrl": _to_data_url(wall_depth),
+        "pillarUrl": _to_data_url(pillar_mask),
+        "meta": wall_meta,
+    })
+    cursor_shadow_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    lit_left = _box_mean(cursor_shadow_frame, 0.16, 0.30, 0.50, 0.72)
+    shadow_right = _box_mean(cursor_shadow_frame, 0.62, 0.78, 0.55, 0.78)
+    unocc_top_right = _box_mean(cursor_shadow_frame, 0.62, 0.78, 0.04, 0.16)
+    # Also render without the SAM occluder for an exact same-pixel cast-shadow comparison.
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, 0, 1.0, 160, 90, {
+        stillBack: p.midGray,
+        depthImage: p.wallDepth,
+        depthMeta: meta,
+        pointer: {u: 0.22, v: 0.62, active: 1, mode: 1, parallaxX: 0, parallaxY: 0, depthZ: 2.6},
+      });
+    })""", {"meta": wall_meta})
+    cursor_unocc_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    no_seg_right = _box_mean(cursor_unocc_frame, 0.62, 0.78, 0.55, 0.78)
+    assert lit_left > 148.0, f"expected lit left wall to brighten above 140 gray, got {lit_left}"
+    assert shadow_right < 115.0, f"expected cast shadow behind SAM person to darken below base 140 gray, got {shadow_right}"
+    assert no_seg_right > shadow_right + 30.0, (lit_left, shadow_right, no_seg_right, unocc_top_right)
+    assert unocc_top_right > shadow_right + 16.0, (lit_left, shadow_right, no_seg_right, unocc_top_right)
+
+    # 15) warm_glow lighting preset also casts a visibly dark shadow behind the SAM 3.1 solid segment.
+    warm_meta = {**wall_meta, "warm_anchor": {"u": 0.22, "v": 0.62, "z": 2.6, "strength": 1.0}}
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, LIGHT_IDS}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, LIGHT_IDS.warm_glow, 1.0, 160, 90, {
+        stillBack: p.midGray,
+        depthImage: p.wallDepth,
+        depthMeta: meta,
+        regionAssets: [{url: 'seg-pillar-person', label: 'person', is_person: true, depth_m: 2.0, box: [0.42, 0.44, 0.56, 0.98], maskImage: p.pillarMask}],
+      });
+    })""", {"meta": warm_meta})
+    warm_shadow_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    warm_lit = _box_mean(warm_shadow_frame, 0.16, 0.30, 0.50, 0.72)
+    warm_shadow = _box_mean(warm_shadow_frame, 0.62, 0.78, 0.55, 0.78)
+    assert page.evaluate("""({meta}) => import('/soundstage/effects_webgpu.js').then(({renderWebGPU, LIGHT_IDS}) => {
+      const p = window.__depthProbe;
+      return renderWebGPU(p.host, 0, LIGHT_IDS.warm_glow, 1.0, 160, 90, {
+        stillBack: p.midGray,
+        depthImage: p.wallDepth,
+        depthMeta: meta,
+      });
+    })""", {"meta": warm_meta})
+    warm_unocc_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    warm_no_seg = _box_mean(warm_unocc_frame, 0.62, 0.78, 0.55, 0.78)
+    assert warm_lit > warm_shadow + 25.0, (warm_lit, warm_shadow, warm_no_seg)
+    assert warm_shadow < 130.0 and warm_no_seg > warm_shadow + 18.0, (warm_lit, warm_shadow, warm_no_seg)
+
+    # 16) 3D Rain differentiates exposed horizontal floors (world-space 3D puddle ripples + wet sheen)
+    #     from foreground SAM character segments (occluded behind-character rain, no flat floor puddles on body).
+    floor_depth = Image.new("RGB", (160, 90))
+    inv_min_f, inv_max_f = 0.0, 1.0 / 1.2
+    f_pixels = []
+    for y in range(90):
+        if y < 44:
+            z_val = 22.0
+        else:
+            # Smooth perspective floor plane: z = camH / ((y - horizon) / f_px)
+            z_val = max(1.6, min(18.0, 1.55 / ((y - 38.0) / 52.0)))
+        u_f = max(0.0, min(1.0, ((1.0 / z_val) - inv_min_f) / (inv_max_f - inv_min_f)))
+        q_f = int(round(u_f * 65535.0))
+        px_f = (q_f >> 8, q_f & 0xFF, 0)
+        f_pixels.extend([px_f] * 160)
+    floor_depth.putdata(f_pixels)
+    floor_meta = {
+        "inv_min": inv_min_f, "inv_max": inv_max_f, "width": 160, "height": 90,
+        "f_px": 176.0, "depth_strength": 1.0, "parallax_scale": 1.0,
+        "z_p10": 1.8, "z_p25": 2.4, "z_p50": 5.0, "z_p90": 22.0,
+        "subject_z": 2.0, "subject_uv": [0.25, 0.65], "rack_start_z": 22.0,
+        "warm_anchor": {"u": 0.75, "v": 0.4, "z": 4.0, "strength": 0.6},
+        "sky_dir": {"u": 0.5, "v": 0.1},
+    }
+    floor_depth_url = _to_data_url(floor_depth)
+    char_body_sum, floor_exposed_sum = 0.0, 0.0
+    for ts in (0.7, 1.4, 2.1):
+        assert page.evaluate("""async ({floorUrl, meta, t}) => {
+          const p = window.__depthProbe;
+          if (!p.floorDepth) {
+            const im = new Image(); im.src = floorUrl; await im.decode(); p.floorDepth = im;
+          }
+          const {renderWebGPU, ATMO_IDS} = await import('/soundstage/effects_webgpu.js');
+          return renderWebGPU(p.host, ATMO_IDS.rain, 0, t, 160, 90, {
+            stillBack: p.dark,
+            depthImage: p.floorDepth,
+            depthMeta: meta,
+            regionAssets: [{url: 'seg-char-left', label: 'person', is_person: true, depth_m: 1.8, box: [0, 0, 0.5, 1], maskImage: p.mask}],
+          });
+        }""", {"floorUrl": floor_depth_url, "meta": floor_meta, "t": ts})
+        rf3d = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+        char_body_sum += _box_mean(rf3d, 0.12, 0.38, 0.58, 0.88)
+        floor_exposed_sum += _box_mean(rf3d, 0.60, 0.88, 0.58, 0.88)
+    assert floor_exposed_sum > char_body_sum + 10.0, (char_body_sum, floor_exposed_sum)
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();

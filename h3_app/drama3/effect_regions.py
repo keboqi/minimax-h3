@@ -15,17 +15,41 @@ MODEL = "soundstage_sam31"
 MASK_OUTPUT_NODE = "H3SaveDetectedMasks"
 MASK_FOLDER = ".effect-masks"
 OBJECTS = (
-    "window", "door", "lamp", "candle", "screen", "mirror", "fire", "tree",
-    "vehicle", "sign", "table", "chair", "book", "cup", "microphone", "telephone",
+    "window", "skylight", "door", "archway", "lamp", "lantern", "candle", "fire",
+    "fireplace", "umbrella", "awning", "pillar", "puddle", "screen", "mirror",
+    "tree", "vehicle", "sign", "table", "chair", "book", "cup", "microphone", "telephone",
 )
+_EN_EXTRA_PATTERNS = {
+    "window": r"\b(?:windows?|casement|porthole|windowpane|storefront glass)\b",
+    "skylight": r"\b(?:skylights?|roof window|transom)\b",
+    "door": r"\b(?:doors?|doorways?|gate|gates|hatch|entryway)\b",
+    "archway": r"\b(?:archways?|arches|colonnade|alcove|balcony)\b",
+    "lamp": r"\b(?:lamps?|streetlamp|streetlight|sconce|chandelier|headlight)\b",
+    "lantern": r"\b(?:lanterns?)\b",
+    "candle": r"\b(?:candles?|candlestick|taper)\b",
+    "fire": r"\b(?:fires?|flames?|bonfire|campfire|torch|torches|brazier)\b",
+    "fireplace": r"\b(?:fireplaces?|hearth)\b",
+    "umbrella": r"\b(?:umbrellas?|parasol|brolly)\b",
+    "awning": r"\b(?:awnings?|canopy|canopies|overhang|eaves|porch roof)\b",
+    "pillar": r"\b(?:pillars?|columns?|post|posts)\b",
+    "puddle": r"\b(?:puddles?|rainwater|wet pavement|wet street)\b",
+    "vehicle": r"\b(?:vehicles?|car|cars|truck|train|tram|boat|ship|carriage|bicycle|motorcycle)\b",
+}
 _CJK_OBJECT_PATTERNS = (
-    ("window", r"窗户|窗子|舷窗|窗框|落地窗|天窗|窗外|窗前|窗边|窗台"),
-    ("door", r"大门|木门|铁门|舱门|房门|车门|拱门|门口|门框|门帘"),
+    ("window", r"窗户|窗子|舷窗|窗框|落地窗|窗外|窗前|窗边|窗台|玻璃窗"),
+    ("skylight", r"天窗|采光顶"),
+    ("door", r"大门|木门|铁门|舱门|房门|车门|门口|门框|门帘"),
+    ("archway", r"拱门|拱廊|门廊|牌楼|阳台|廊柱"),
     ("lamp", r"灯笼|台灯|路灯|壁灯|吊灯|油灯|提灯|汽灯|霓虹灯|探照灯|车灯|灯光"),
     ("candle", r"蜡烛|烛火|烛台|烛光"),
+    ("fire", r"火焰|篝火|炉火|炭火|火把|火苗|火光|火盆"),
+    ("fireplace", r"壁炉|炉膛"),
+    ("umbrella", r"雨伞|油纸伞|阳伞|黑伞|长柄伞|伞面"),
+    ("awning", r"雨棚|遮阳棚|屋檐|檐廊|凉亭|棚子"),
+    ("pillar", r"柱子|石柱|木柱|立柱|门柱|电线杆"),
+    ("puddle", r"水洼|积水|雨水倒影"),
     ("screen", r"屏幕|显示器|监视器|荧光屏|电脑屏|手机屏|大屏"),
     ("mirror", r"镜子|铜镜|后视镜|穿衣镜|玻璃镜"),
-    ("fire", r"火焰|篝火|炉火|炭火|火把|火苗|火光|壁炉|火盆"),
     ("tree", r"大树|古树|松树|柳树|竹林|树林|树枝|树干|树冠"),
     ("vehicle", r"汽车|轿车|卡车|列车|火车|电车|船只|渔船|木船|潜艇|飞船|马车"),
     ("sign", r"招牌|路牌|指示牌|告示牌|灯牌|站牌"),
@@ -38,11 +62,47 @@ _CJK_OBJECT_PATTERNS = (
 )
 _CJK_BY_LABEL = {label: re.compile(pattern) for label, pattern in _CJK_OBJECT_PATTERNS}
 _OBJECT_PATTERNS = tuple(
-    (label, re.compile(rf"\b{label}(?:s|es)?\b"), _CJK_BY_LABEL.get(label))
+    (
+        label,
+        re.compile(_EN_EXTRA_PATTERNS.get(label, rf"\b{label}(?:s|es)?\b")),
+        _CJK_BY_LABEL.get(label),
+    )
     for label in OBJECTS
 )
-MERGE_LABELS = frozenset({"window", "lamp", "candle", "fire", "tree"})
+MERGE_LABELS = frozenset({"window", "skylight", "lamp", "lantern", "candle", "fire", "tree", "pillar", "awning", "puddle"})
 MAX_REGIONS = 12
+
+_ROLE_PATTERNS = (
+    ("opening", re.compile(r"\b(?:window|skylight|door|doorway|archway|porthole|balcony|gate|aperture|glass pane|storefront)\b")),
+    ("light_source", re.compile(r"\b(?:lamp|lantern|candle|fire|flame|fireplace|hearth|torch|chandelier|sconce|neon|streetlight|headlight|bulb)\b")),
+    ("shelter", re.compile(r"\b(?:umbrella|parasol|brolly|awning|canopy|roof|eaves|overhang|gazebo|porch)\b")),
+    ("surface", re.compile(r"\b(?:floor|ground|road|street|sidewalk|pavement|cobblestone|puddle|water|pond|river|lake|pool)\b")),
+    ("display", re.compile(r"\b(?:screen|monitor|television|tv|display|phone|tablet|laptop|radar)\b")),
+    ("character", re.compile(r"\b(?:person|woman|man|boy|girl|child|kid|elder|figure|silhouette|character|detective|guard|soldier|monk|traveler|stranger|pilot|singer|dancer|actor|rider|driver|host|guest)\b")),
+)
+
+
+def classify_region_role(label: str | None, *, is_person: bool = False) -> str:
+    """Classify a SAM region into a physical/semantic role for 3D shadows, rain, and VLM reasoning."""
+    if is_person:
+        return "character"
+    text = str(label or "").strip().lower()
+    if not text:
+        return "object"
+    for role, pattern in _ROLE_PATTERNS:
+        if pattern.search(text):
+            return role
+    return "object"
+
+
+def sam_detection_params(label: str | None) -> tuple[float, int]:
+    """Return tuned (threshold, refine_iterations) for SAM 3.1 based on semantic region role."""
+    role = classify_region_role(label)
+    if role in ("light_source", "opening", "display"):
+        return 0.42, 3
+    if role in ("character", "shelter"):
+        return 0.48, 3
+    return 0.46, 3
 
 
 def concepts_with_people(row, subjects):

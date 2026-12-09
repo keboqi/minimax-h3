@@ -373,3 +373,42 @@ class SoundStageEffectRegionsTests(unittest.TestCase):
             "merge": False,
         }
         self.assertIsNone(effect_regions._select_best_new_mask([stray], [], req, 100, 100))
+
+    def test_classify_region_role_expanded_concepts_and_mask_haze_cleanup(self):
+        self.assertEqual(effect_regions.classify_region_role("person"), "character")
+        self.assertEqual(effect_regions.classify_region_role("a tired traveler", is_person=True), "character")
+        self.assertEqual(effect_regions.classify_region_role("arched skylight"), "opening")
+        self.assertEqual(effect_regions.classify_region_role("brass lantern"), "light_source")
+        self.assertEqual(effect_regions.classify_region_role("red paper umbrella"), "shelter")
+        self.assertEqual(effect_regions.classify_region_role("wet cobblestone road"), "surface")
+        self.assertEqual(effect_regions.classify_region_role("computer monitor"), "display")
+        self.assertEqual(effect_regions.classify_region_role("stone pillar"), "object")
+
+        # Tuned SAM 3.1 thresholds favor small light sources / openings and use 3 refine iterations.
+        light_t, light_r = effect_regions.sam_detection_params("brass lantern")
+        char_t, char_r = effect_regions.sam_detection_params("woman")
+        self.assertLess(light_t, char_t)
+        self.assertEqual((light_r, char_r), (3, 3))
+
+        # Expanded EN + CJK architectural/weather concepts extract umbrella, pillar, awning, skylight, puddle.
+        row = {
+            "subjects": [],
+            "prompt": "Rain pours past a tall stone pillar and shop awning; she holds a red umbrella beside a glowing puddle under a skylight.",
+            "beat": "雨夜屋檐下，撑着油纸伞走过拱廊和石柱旁的水洼。",
+        }
+        labels = effect_regions.concepts(row, {})
+        for expected in ("skylight", "archway", "umbrella", "awning", "pillar", "puddle"):
+            self.assertIn(expected, labels, labels)
+
+        # Low-alpha SAM decoder haze (< 16/255) is stripped cleanly while preserving foreground pixels.
+        hazy = Image.new("L", (16, 16), 8)
+        ImageDraw.Draw(hazy).rectangle((4, 4, 11, 11), fill=240)
+        cleaned = effect_regions._clean_mask(hazy)
+        self.assertEqual(cleaned.getpixel((0, 0)), 0)
+        self.assertEqual(cleaned.getpixel((8, 8)), 240)
+
+        # describe() includes semantic role automatically.
+        desc = effect_regions.describe({"id": "region_1", "label": "skylight", "box": [0.2, 0.05, 0.8, 0.3]})
+        self.assertEqual(desc["role"], "opening")
+        char_desc = effect_regions.describe({"id": "region_2", "label": "hero", "box": [0.3, 0.2, 0.6, 0.9]}, is_person=True)
+        self.assertEqual(char_desc["role"], "character")

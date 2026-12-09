@@ -819,9 +819,15 @@ test("WebGPU shader module exposes optimized parallax and normal sharing helpers
   assert.ok(WGSL.includes("backBgTex"));
   assert.ok(WGSL.includes("frontBgTex"));
   assert.ok(WGSL.includes("fn decodeNormInvDepthFast("));
+  assert.ok(WGSL.includes("fn projectPosToUv("));
   assert.ok(WGSL.includes("fn resolveSurfaceInfo("));
   assert.ok(WGSL.includes("fn computeDepthStrata("));
+  assert.ok(WGSL.includes("fn sampleSoftShadow("));
+  assert.ok(WGSL.includes("wetGloss"));
+  assert.ok(WGSL.includes("charCov"));
   assert.ok(WGSL.includes("fn rainLayerDepth("));
+  assert.ok(WGSL.includes("fn rainFloorSplash3D("));
+  assert.ok(WGSL.includes("fn rainWallRunnels3D("));
   assert.ok(WGSL.includes("fn rainEdgeSplash("));
   assert.ok(WGSL.includes("fn rainGlassBeads("));
   assert.ok(WGSL.includes("fn emberLayerDepth("));
@@ -850,6 +856,7 @@ test("stage, effects, and export pipeline forward SAM regions for full-frame sce
   assert.ok(stage.includes("backRegions: fading ? (background.regions || null) : null"));
   assert.ok(effects.includes("attachRegionAssets"));
   assert.ok(webgpu.includes("syncSceneRegionsTexture"));
+  assert.ok(webgpu.includes("CHARACTER_REGION_RE"));
   assert.ok(webgpu.includes("hasSceneSeg"));
   assert.ok(exportHtml.includes("preloadRegionMasks"));
 });

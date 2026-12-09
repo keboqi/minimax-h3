@@ -128,7 +128,10 @@ def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | Non
 
     warm_candidates = [
         region for region in regions
-        if region.get("label") in _WARM_SOURCE_PRIORITY
+        if (
+            region.get("label") in _WARM_SOURCE_PRIORITY
+            or effects_pass.effect_regions.classify_region_role(region.get("label")) == "light_source"
+        )
         and region.get("depth_m") is not None
         and _region_center(region) is not None
         and 0.15 <= float(region["depth_m"]) <= 60.0
@@ -136,7 +139,7 @@ def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | Non
     if warm_candidates:
         warm_best = min(
             warm_candidates,
-            key=lambda r: (_WARM_SOURCE_PRIORITY[r["label"]], float(r["depth_m"])),
+            key=lambda r: (_WARM_SOURCE_PRIORITY.get(r["label"], 3), float(r["depth_m"])),
         )
         wu, wv = _region_center(warm_best)
         meta["warm_anchor"] = {
@@ -149,7 +152,10 @@ def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | Non
     if float(meta.get("sky_fraction") or 0.0) < 0.08:
         opening_candidates = [
             region for region in regions
-            if region.get("label") in ("window", "door")
+            if (
+                region.get("label") in ("window", "skylight", "door", "archway")
+                or effects_pass.effect_regions.classify_region_role(region.get("label")) == "opening"
+            )
             and _region_center(region) is not None
             and _region_center(region)[1] <= 0.62
         ]
@@ -273,10 +279,12 @@ def stills_payload(
                 "effects": row.get("effects", []), "shot_id": shot_id}
         enhanced = by_id.get(shot_id)
         if enhanced and enhanced["image"] == item["image"] and enhanced.get("regions"):
+            person_set = set(enhanced.get("person_labels") or ("person", "woman", "man"))
             shot["regions"] = [
                 {
-                    **effects_pass.effect_regions.describe(region),
+                    **effects_pass.effect_regions.describe(region, is_person=region.get("label") in person_set),
                     "url": effects_pass.region_url(name, region["mask"]),
+                    **({"is_person": True} if region.get("label") in person_set else {}),
                 }
                 for region in enhanced["regions"]
             ]

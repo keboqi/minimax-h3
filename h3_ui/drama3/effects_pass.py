@@ -95,12 +95,13 @@ def prompt_input(items, sounds, include_manual=False):
     for item in items:
         if not item["regions"] or (item["manual"] and not include_manual):
             continue
+        person_set = set(item.get("person_labels") or ("person", "woman", "man"))
         shot = {"shot_id": item["shot_id"], "beat": item["beat"],
                 "speech": [{"speaker": s["speaker"], "text": s["text"]} for s in item["speech"]],
                 "effects": item["applied"] if item["applied"] is not None else item["default"],
                 "sounds": [sound["name"] for sound in sounds
                            if sound["start"] is not None and item["start"] <= sound["start"] < item["end"]],
-                "regions": [effect_regions.describe(region) for region in item["regions"]]}
+                "regions": [effect_regions.describe(region, is_person=region.get("label") in person_set) for region in item["regions"]]}
         if item.get("depth_meta"):
             meta = item["depth_meta"]
             shot["depth_summary"] = {
@@ -159,6 +160,7 @@ def shot_prompt_input(
             cue_entry["description"] = sound["description"]
         shot_sounds.append(cue_entry)
 
+    person_set = set(item.get("person_labels") or ("person", "woman", "man"))
     shot = {
         "shot_id": item["shot_id"],
         "shot_number": item["index"] + 1,
@@ -174,7 +176,7 @@ def shot_prompt_input(
         "sounds": shot_sounds,
         "effects": current_effects,
         "segmented": item["regions"] is not None,
-        "regions": [effect_regions.describe(region) for region in item["regions"] or ()],
+        "regions": [effect_regions.describe(region, is_person=region.get("label") in person_set) for region in item["regions"] or ()],
     }
     if item.get("depth_meta"):
         meta = item["depth_meta"]

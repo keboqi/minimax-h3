@@ -15,10 +15,12 @@ from h3_app.drama3.effect_regions import (
     MERGE_LABELS,
     MODEL,
     OBJECTS,
+    classify_region_role,
     concepts,
     concepts_with_people,
     manifest_path,
     read_regions,
+    sam_detection_params,
 )
 from h3_app.errors import H3Error
 from h3_app.graph import Graph
@@ -43,26 +45,38 @@ def _graph(image, labels, prefix, clicks=None):
         if clicks is None:
             text = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=label)
             inputs["conditioning"] = Graph.out(text)
+            threshold, refine_iters = sam_detection_params(label)
         else:
             inputs["positive_coords"] = json.dumps(clicks["include"])
             inputs["negative_coords"] = json.dumps(clicks["exclude"])
+            threshold, refine_iters = 0.48, 3
         mask = graph.add("SAM3_Detect", model=Graph.out(checkpoint), image=Graph.out(source),
-                         individual_masks=clicks is None, refine_iterations=2, threshold=0.5, **inputs)
+                         individual_masks=clicks is None, refine_iterations=refine_iters, threshold=threshold, **inputs)
         output = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(mask), filename_prefix=f"{prefix}/{index}")
         outputs[output] = label
     return graph.nodes, outputs
 
 
 _BINARY_LUT = [255 if n >= 128 else 0 for n in range(256)]
+_CLEAN_ALPHA_LUT = [0 if n < 16 else n for n in range(256)]
 _DIM_RGB_LUT = [int(n * 0.55) for n in range(256)] * 3
 _FILL_ALPHA_LUT = [92 if n else 0 for n in range(256)]
 _EDGE_ALPHA_LUT = [240 if n else 0 for n in range(256)]
 
 
-def _same_mask(first, second):
+def _mask_iou(first, second) -> float:
     overlap = ImageChops.multiply(first, second).histogram()[255]
     union = ImageChops.lighter(first, second).histogram()[255]
-    return bool(union and overlap / union >= 0.8)
+    return float(overlap / union) if union else 0.0
+
+
+def _same_mask(first, second):
+    return _mask_iou(first, second) >= 0.8
+
+
+def _clean_mask(mask: Image.Image) -> Image.Image:
+    """Zero out faint SAM decoder background haze (< 16/255) while preserving crisp edges and anti-aliased fringes."""
+    return mask.point(_CLEAN_ALPHA_LUT)
 
 
 def _valid_mask(mask, total_pixels, filter_full_frame):
@@ -81,7 +95,7 @@ def _collect_masks(assets, output_folder, total_pixels, *, merge, filter_full_fr
     for asset in assets:
         name = Path(asset["filename"]).name
         with Image.open(output_folder / name) as image:
-            mask = image.convert("L")
+            mask = _clean_mask(image.convert("L"))
         box = _valid_mask(mask, total_pixels, filter_full_frame)
         if box:
             valid.append((mask, box))
@@ -168,8 +182,8 @@ def segment(path, labels, services, runtime, *, clicks=None):
                     region_id = f"region_{len(regions) + 1}"
                     filename = f"{path.name}.{client}.{region_id}.png"
                     _save_rgba_mask(mask, scratch / filename)
-                    regions.append({"id": region_id, "label": label, "mask": filename,
-                                    "box": _norm_box(box, width, height)})
+                    regions.append({"id": region_id, "label": label, "role": classify_region_role(label),
+                                    "mask": filename, "box": _norm_box(box, width, height)})
                     if len(regions) >= MAX_REGIONS:
                         break
                 if len(regions) >= MAX_REGIONS:
@@ -186,11 +200,12 @@ def segment(path, labels, services, runtime, *, clicks=None):
     return _execute_mask_graph(graph, client, output_folder, services, build_regions)
 
 
-def describe(region, depth=None):
+def describe(region, depth=None, *, is_person: bool = False):
     x0, y0, x1, y1 = region["box"]
     column = ("left", "center", "right")[min(2, int((x0 + x1) * 1.5))]
     row = ("upper", "middle", "lower")[min(2, int((y0 + y1) * 1.5))]
-    described = {key: region[key] for key in ("id", "label", "box")} | {"position": f"{row} {column}"}
+    role = "character" if is_person else (region.get("role") or classify_region_role(region.get("label")))
+    described = {key: region[key] for key in ("id", "label", "box")} | {"position": f"{row} {column}", "role": role}
     if depth is None:
         for key in ("depth_m", "depth_band"):
             if key in region:
@@ -288,31 +303,38 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
         if pbox:
             return combined, _norm_box(pbox, width, height)
 
-    def score_candidate(mask, nbox, *, source_bonus: float) -> tuple[float, bool]:
-        score = source_bonus
+    def score_candidate(mask, nbox, *, source_bonus: float, consensus_bonus: float = 0.0) -> tuple[float, bool]:
+        score = source_bonus + consensus_bonus
         matched = not include and hint_box is None
         if include:
             hits = _mask_point_hits(mask, include, width, height)
-            score += 2.0 * hits
+            score += 2.2 * hits
             if hits > 0.0:
                 matched = True
         if exclude:
-            score -= 2.0 * _mask_point_hits(mask, exclude, width, height)
+            score -= 2.4 * _mask_point_hits(mask, exclude, width, height)
         if hint_box is not None:
             iou = _box_iou(nbox, hint_box)
             contain = _box_containment(nbox, hint_box)
-            score += 1.5 * iou + 0.5 * contain
+            hx0, hy0, hx1, hy1 = hint_box
+            hint_area = max(1e-6, (hx1 - hx0) * (hy1 - hy0))
+            ix0, iy0 = max(nbox[0], hx0), max(nbox[1], hy0)
+            ix1, iy1 = min(nbox[2], hx1), min(nbox[3], hy1)
+            recall = (max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)) / hint_area
+            score += 1.6 * iou + 0.45 * contain + 0.35 * recall
             if iou >= 0.05 or contain >= 0.2:
                 matched = True
         return score, matched
 
-    scored = [
-        (*score_candidate(mask, nbox, source_bonus=0.25), mask, nbox)
-        for mask, nbox in valid_text
-    ] + [
-        (*score_candidate(mask, nbox, source_bonus=0.0), mask, nbox)
-        for mask, nbox in valid_point
-    ]
+    text_small = [mask.resize((96, 96)).point(_BINARY_LUT) for mask, _ in valid_text]
+    point_small = [mask.resize((96, 96)).point(_BINARY_LUT) for mask, _ in valid_point]
+    scored = []
+    for idx, (mask, nbox) in enumerate(valid_text):
+        agree = max((_mask_iou(text_small[idx], ps) for ps in point_small), default=0.0)
+        scored.append((*score_candidate(mask, nbox, source_bonus=0.25, consensus_bonus=0.55 if agree >= 0.45 else 0.0), mask, nbox))
+    for idx, (mask, nbox) in enumerate(valid_point):
+        agree = max((_mask_iou(point_small[idx], ts) for ts in text_small), default=0.0)
+        scored.append((*score_candidate(mask, nbox, source_bonus=0.0, consensus_bonus=0.35 if agree >= 0.45 else 0.0), mask, nbox))
     if not scored:
         return None
     scored.sort(key=lambda entry: entry[0], reverse=True)
@@ -365,13 +387,14 @@ def segment_new_regions(
         prompt_text = str(req.get("prompt") or "").strip()
         if prompt_text and prompt_text.isascii():
             text_enc = graph.add("CLIPTextEncode", clip=Graph.out(checkpoint, 1), text=prompt_text)
+            t_thresh, t_refine = sam_detection_params(prompt_text)
             tmask = graph.add(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),
                 image=Graph.out(source_node),
                 individual_masks=True,
-                refine_iterations=2,
-                threshold=0.45,
+                refine_iterations=t_refine,
+                threshold=t_thresh,
                 conditioning=Graph.out(text_enc),
             )
             text_out = graph.add(MASK_OUTPUT_NODE, masks=Graph.out(tmask), filename_prefix=f"{prefix}/{index}_txt")
@@ -399,8 +422,8 @@ def segment_new_regions(
                 model=Graph.out(checkpoint),
                 image=Graph.out(source_node),
                 individual_masks=False,
-                refine_iterations=2,
-                threshold=0.5,
+                refine_iterations=3,
+                threshold=0.48,
                 positive_coords=json.dumps(pos_px),
                 negative_coords=json.dumps(neg_px),
             )
@@ -454,6 +477,7 @@ def segment_new_regions(
                 created[custom_id] = {
                     "id": custom_id,
                     "label": req["label"],
+                    "role": classify_region_role(req.get("prompt") or req["label"]),
                     "mask": filename,
                     "box": nbox,
                 }
