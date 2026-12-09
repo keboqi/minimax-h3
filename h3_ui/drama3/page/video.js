@@ -107,6 +107,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
 
   const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
 
+  let lastInteractStageEl = null;
+  let lastInteractMode = null;
+  let lastHoverMaskUrl = "";
+  let lastHudText = "";
+
   function updateStageInteractUi(hoverRegion = undefined, hoverInfo = undefined) {
     const stageEl = $("video-stage");
     const hud = $("stage-interact-hud");
@@ -114,9 +119,17 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const focusPin = $("stage-focus-pin");
     const resetBtn = $("stage-reset-focus");
     const mode = stageInteractor.getMode();
-    if (stageEl) stageEl.dataset.interactMode = mode;
-    for (const btn of document.querySelectorAll("#stage-interact-mode button")) {
-      btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
+    if (stageEl && stageEl.dataset.interactMode !== mode) stageEl.dataset.interactMode = mode;
+    if (mode !== lastInteractMode || stageEl !== lastInteractStageEl) {
+      if (stageEl !== lastInteractStageEl) {
+        lastHoverMaskUrl = "";
+        lastHudText = "";
+      }
+      lastInteractMode = mode;
+      lastInteractStageEl = stageEl;
+      for (const btn of document.querySelectorAll("#stage-interact-mode button")) {
+        btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
+      }
     }
     const interactState = stageInteractor.getState(currentFrame?.shot);
     const focusTarget = interactState?.focusTarget || null;
@@ -126,18 +139,21 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
         focusPin.hidden = false;
         focusPin.style.left = `${focusTarget.uv[0] * 100}%`;
         focusPin.style.top = `${focusTarget.uv[1] * 100}%`;
-      } else {
+      } else if (!focusPin.hidden) {
         focusPin.hidden = true;
       }
     }
     if (hoverMask) {
       const activeRegion = hoverRegion !== undefined ? hoverRegion : interactState?.hoveredRegion;
-      const showMask = Boolean(activeRegion?.url && (mode === "focus" || hoverInfo?.shiftKey));
-      if (showMask) {
-        hoverMask.style.setProperty("--seg-mask", maskCssUrl(activeRegion.url));
-        hoverMask.dataset.active = "true";
-      } else {
-        delete hoverMask.dataset.active;
+      const nextUrl = (activeRegion?.url && (mode === "focus" || hoverInfo?.shiftKey)) ? activeRegion.url : "";
+      if (nextUrl !== lastHoverMaskUrl) {
+        lastHoverMaskUrl = nextUrl;
+        if (nextUrl) {
+          hoverMask.style.setProperty("--seg-mask", maskCssUrl(nextUrl));
+          hoverMask.dataset.active = "true";
+        } else {
+          delete hoverMask.dataset.active;
+        }
       }
     }
     if (hud) {
@@ -152,8 +168,11 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
       } else if (focusTarget?.label) {
         text = `Focus · ${focusTarget.label}`;
       }
-      hud.textContent = text;
-      hud.hidden = !text;
+      if (text !== lastHudText) {
+        lastHudText = text;
+        hud.textContent = text;
+        hud.hidden = !text;
+      }
     }
   }
 

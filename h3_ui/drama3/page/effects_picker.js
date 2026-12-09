@@ -140,6 +140,10 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     play.textContent = "Play preview";
   }
 
+  const onWebGpuReady = () => {
+    if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value));
+  };
+
   function setTime(seconds) {
     const clamped = Math.min(DURATION, Math.max(0, seconds));
     scrubber.value = String(clamped);
@@ -152,7 +156,7 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
         shotIndex: row.index,
         depthUrl,
         depthMeta,
-        onReady: () => { if (dialog.open && sourceReady && source.value === "shot") setTime(Number(scrubber.value)); },
+        onReady: onWebGpuReady,
       } : null);
     }
   }

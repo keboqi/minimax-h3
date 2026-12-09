@@ -367,17 +367,21 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     }, back, front, overlay, depthOverlay, ...segOverlays, focusPin, hud, ...anchorPins);
     if (showDepth && depthOverlay) paintDepthVisualization(depthOverlay, depthUrl);
 
+    let lastHoverRegionId = null;
+    let lastHudText = "";
     const updateHud = (region, info) => {
       if (draggingPin) return;
-      if (!refine?.region) {
-        setFocusRegions(region ? [region.id] : null);
+      const nextHoverId = region?.id ?? null;
+      if (!refine?.region && nextHoverId !== lastHoverRegionId) {
+        lastHoverRegionId = nextHoverId;
+        setFocusRegions(nextHoverId ? [nextHoverId] : null);
       }
       const focusTarget = previewInteractor?.getState(view)?.focusTarget || null;
       if (focusTarget?.uv) {
         focusPin.hidden = false;
         focusPin.style.left = `${focusTarget.uv[0] * 100}%`;
         focusPin.style.top = `${focusTarget.uv[1] * 100}%`;
-      } else {
+      } else if (!focusPin.hidden) {
         focusPin.hidden = true;
       }
       let text = "";
@@ -387,8 +391,11 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       } else if (focusTarget?.label) {
         text = `Focus · ${focusTarget.label}`;
       }
-      hud.textContent = text;
-      hud.hidden = !text;
+      if (text !== lastHudText) {
+        lastHudText = text;
+        hud.textContent = text;
+        hud.hidden = !text;
+      }
     };
 
     const paint = () => dialog()?.open && overlay.isConnected && paintStage(

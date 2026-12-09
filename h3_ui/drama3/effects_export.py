@@ -79,6 +79,27 @@ def _launch(chromium):
                   f"{str(primary_error).splitlines()[0]}") from primary_error
 
 
+def _static_shot_index(timeline: list[dict], time_s: float) -> int:
+    """Return the active shot index when a frame is completely static (no effects, layers, focus cues, or dissolve)."""
+    if not timeline:
+        return -1
+    low, high = 0, len(timeline)
+    while low < high:
+        mid = (low + high) // 2
+        if float(timeline[mid]["start"]) <= time_s:
+            low = mid + 1
+        else:
+            high = mid
+    index = max(0, low - 1)
+    shot = timeline[index]
+    fade = float(shot.get("fade") or 0.0)
+    if index > 0 and fade > 0.0 and time_s + 1e-6 < float(shot["start"]) + fade:
+        return -1
+    if shot.get("effects") or shot.get("effect_layers") or shot.get("focus_cues"):
+        return -1
+    return index
+
+
 def capture_frames(folder, shots, sounds, images, size, total_frames, progress=None, *, stopped=None):
     """Yield bounded JPEG streams at 24 fps, including held shots and dissolves."""
     try:
@@ -151,6 +172,8 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 page.goto(f"{ORIGIN}/export_stage.html")
                 page.evaluate("scene => window.prepareStage(scene)", {"shots": timeline, "sounds": sounds})
                 stream = folder / "stage-frames.mjpeg"
+                cached_static_idx = -1
+                cached_static_jpeg: bytes | None = None
                 for start in range(0, total_frames, BATCH_FRAMES):
                     check_cancelled()
                     if stopped is not None and stopped():
@@ -162,8 +185,20 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                         for frame in range(start, end):
                             if stopped is not None and stopped():
                                 raise JobCancelled("Video export interrupted.")
-                            page.evaluate("time => window.paintFrame(time)", frame / FPS)
-                            frames.write(page.screenshot(type="jpeg", quality=95))
+                            frame_time = frame / FPS
+                            static_idx = _static_shot_index(timeline, frame_time)
+                            if static_idx >= 0 and static_idx == cached_static_idx and cached_static_jpeg is not None:
+                                frames.write(cached_static_jpeg)
+                                continue
+                            page.evaluate("time => window.paintFrame(time)", frame_time)
+                            jpeg = page.screenshot(type="jpeg", quality=95)
+                            frames.write(jpeg)
+                            if static_idx >= 0:
+                                cached_static_idx = static_idx
+                                cached_static_jpeg = jpeg
+                            else:
+                                cached_static_idx = -1
+                                cached_static_jpeg = None
                     yield stream, end - start
             finally:
                 browser.close()

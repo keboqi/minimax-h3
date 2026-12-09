@@ -53,6 +53,12 @@ def _graph(image, labels, prefix, clicks=None):
     return graph.nodes, outputs
 
 
+_BINARY_LUT = [255 if n >= 128 else 0 for n in range(256)]
+_DIM_RGB_LUT = [int(n * 0.55) for n in range(256)] * 3
+_FILL_ALPHA_LUT = [92 if n else 0 for n in range(256)]
+_EDGE_ALPHA_LUT = [240 if n else 0 for n in range(256)]
+
+
 def _same_mask(first, second):
     overlap = ImageChops.multiply(first, second).histogram()[255]
     union = ImageChops.lighter(first, second).histogram()[255]
@@ -60,7 +66,7 @@ def _same_mask(first, second):
 
 
 def _valid_mask(mask, total_pixels, filter_full_frame):
-    binary = mask.point(lambda n: 255 if n >= 128 else 0)
+    binary = mask.point(_BINARY_LUT)
     box = binary.getbbox()
     if not box:
         return None
@@ -70,20 +76,24 @@ def _valid_mask(mask, total_pixels, filter_full_frame):
     return box
 
 
-def _collect_masks(assets, output_folder, total_pixels, *, merge, filter_full_frame):
-    masks = []
+def _collect_masks(assets, output_folder, total_pixels, *, merge, filter_full_frame, with_boxes=False):
+    valid: list[tuple[Image.Image, tuple[int, int, int, int]]] = []
     for asset in assets:
         name = Path(asset["filename"]).name
         with Image.open(output_folder / name) as image:
             mask = image.convert("L")
-        if _valid_mask(mask, total_pixels, filter_full_frame):
-            masks.append(mask)
-    if merge and len(masks) > 1:
-        combined = masks[0]
-        for extra in masks[1:]:
+        box = _valid_mask(mask, total_pixels, filter_full_frame)
+        if box:
+            valid.append((mask, box))
+    if merge and len(valid) > 1:
+        combined = valid[0][0]
+        for extra, _ in valid[1:]:
             combined = ImageChops.lighter(combined, extra)
-        return [combined]
-    return masks
+        box = _valid_mask(combined, total_pixels, filter_full_frame)
+        if not box:
+            return []
+        valid = [(combined, box)]
+    return valid if with_boxes else [mask for mask, _ in valid]
 
 
 def _norm_box(pixel_box, width: int, height: int) -> list[float]:
@@ -148,13 +158,10 @@ def segment(path, labels, services, runtime, *, clicks=None):
             scratch = Path(temporary)
             for node, label in outputs.items():
                 assets = (history_outputs.get(node) or {}).get("images", [])
-                for mask in _collect_masks(assets, output_folder, width * height,
-                                           merge=clicks is None and label in MERGE_LABELS,
-                                           filter_full_frame=clicks is None):
-                    box = _valid_mask(mask, width * height, clicks is None)
-                    if not box:
-                        continue
-                    small = mask.resize((96, 96)).point(lambda n: 255 if n >= 128 else 0)
+                for mask, box in _collect_masks(assets, output_folder, width * height,
+                                                merge=clicks is None and label in MERGE_LABELS,
+                                                filter_full_frame=clicks is None, with_boxes=True):
+                    small = mask.resize((96, 96)).point(_BINARY_LUT)
                     if any(_same_mask(small, other) for other in seen):
                         continue
                     seen.append(small)
@@ -341,7 +348,7 @@ def segment_new_regions(
             continue
         alpha = _read_mask_alpha(mask_dir / mask_name)
         if alpha is not None:
-            existing_small.append((region["id"], alpha.resize((96, 96)).point(lambda n: 255 if n >= 128 else 0)))
+            existing_small.append((region["id"], alpha.resize((96, 96)).point(_BINARY_LUT)))
 
     client = uuid4().hex
     output_folder = Path(runtime.output_dir) / "h3" / "soundstage_masks" / client
@@ -426,7 +433,7 @@ def segment_new_regions(
                     skipped.append(req["label"])
                     continue
                 mask, nbox = chosen
-                small = mask.resize((96, 96)).point(lambda n: 255 if n >= 128 else 0)
+                small = mask.resize((96, 96)).point(_BINARY_LUT)
                 duplicate_id = next(
                     (rid for rid, other in existing_small if _same_mask(small, other)),
                     None,
@@ -490,7 +497,7 @@ def render_regions_preview(
     else:
         size = rgb.size
     width, height = size
-    canvas = rgb.point(lambda v: int(v * 0.55)).convert("RGBA")
+    canvas = rgb.point(_DIM_RGB_LUT).convert("RGBA")
     badges: list[tuple[int, int, str, tuple[int, int, int]]] = []
 
     for index, region in enumerate(regions):
@@ -502,22 +509,30 @@ def render_regions_preview(
             continue
         if alpha.size != size:
             alpha = alpha.resize(size, Image.Resampling.BILINEAR)
-        binary = alpha.point(lambda v: 255 if v >= 128 else 0)
+        binary = alpha.point(_BINARY_LUT)
         bbox = binary.getbbox()
         if not bbox:
             continue
         color = SEGMENT_PALETTE[index % len(SEGMENT_PALETTE)]
 
-        fill_layer = Image.new("RGBA", size, (*color, 0))
-        fill_layer.putalpha(binary.point(lambda v: 92 if v else 0))
-        canvas = Image.alpha_composite(canvas, fill_layer)
-
-        dilated = binary.filter(ImageFilter.MaxFilter(5))
-        eroded = binary.filter(ImageFilter.MinFilter(3))
+        # Composite fill + dilated edge only over the padded bounding box instead of full-frame RGBA buffers.
+        px0 = max(0, bbox[0] - 3)
+        py0 = max(0, bbox[1] - 3)
+        px1 = min(width, bbox[2] + 3)
+        py1 = min(height, bbox[3] + 3)
+        crop_box = (px0, py0, px1, py1)
+        crop_size = (px1 - px0, py1 - py0)
+        bin_crop = binary.crop(crop_box)
+        dilated = bin_crop.filter(ImageFilter.MaxFilter(5))
+        eroded = bin_crop.filter(ImageFilter.MinFilter(3))
         edge = ImageChops.subtract(dilated, eroded)
-        edge_layer = Image.new("RGBA", size, (*color, 0))
-        edge_layer.putalpha(edge.point(lambda v: 240 if v else 0))
-        canvas = Image.alpha_composite(canvas, edge_layer)
+
+        fill_alpha = bin_crop.point(_FILL_ALPHA_LUT)
+        edge_alpha = edge.point(_EDGE_ALPHA_LUT)
+        combined_alpha = ImageChops.lighter(fill_alpha, edge_alpha)
+        patch = Image.new("RGBA", crop_size, (*color, 0))
+        patch.putalpha(combined_alpha)
+        canvas.alpha_composite(patch, dest=(px0, py0))
 
         cx = int((bbox[0] + bbox[2]) * 0.5)
         cy = int((bbox[1] + bbox[3]) * 0.5)

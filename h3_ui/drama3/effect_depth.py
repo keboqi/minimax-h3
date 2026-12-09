@@ -149,83 +149,10 @@ def prepare(services, depth_model: str | None = None) -> None:
     services.models.ensure_model_keys((model_key, SOUNDSTAGE_DEPTH_FOCAL_KEY))
 
 
-def estimate_still(path: Path, depth_model: str, services, runtime) -> dict:
-    """Estimate and atomically commit a still's RG8 depth PNG and anchor JSON."""
-    preset = normalize_depth_model(depth_model)
-    model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
-    path = Path(path)
-    folder = path.parent
-    png_target, json_target = artifact_paths(folder, path.name, preset)
-    png_target.parent.mkdir(parents=True, exist_ok=True)
-    client = uuid4().hex
-    output_folder = Path(runtime.output_dir) / "h3" / "soundstage_depth" / client
-    staged = services.media.stage_file(str(path), "soundstage_depth", reuse=True)
-
-    graph = Graph()
-    source = graph.add("LoadImage", image=staged)
-    node = graph.add(
-        DEPTH_NODE,
-        image=Graph.out(source),
-        preset=preset,
-        model_name=MODEL_SPECS[model_key].local_name,
-        focal_model_name=MODEL_SPECS[SOUNDSTAGE_DEPTH_FOCAL_KEY].local_name,
-        filename_prefix=f"h3/soundstage_depth/{client}/depth",
-    )
-
-    try:
-        prompt = services.execution.submit_prompt(graph.nodes, client)
-        for _ in services.execution.poll_comfy_progress(prompt, graph.nodes):
-            check_cancelled()
-        history = services.execution.wait_for_history(prompt)
-        entries = (history.get("outputs", {}).get(node) or {}).get("depth_maps", [])
-        if not entries:
-            raise H3Error("Depth Pro 2 produced no depth output for this still.")
-        entry = entries[0]
-        src_png = output_folder / Path(entry["filename"]).name
-        meta = entry.get("meta")
-        if not src_png.is_file() or not isinstance(meta, dict):
-            raise H3Error("Depth Pro 2 output files were incomplete.")
-        check_cancelled()
-        stored_meta = {**meta, "png": png_target.name}
-        with TemporaryDirectory(dir=png_target.parent) as temporary:
-            scratch = Path(temporary)
-            tmp_png = scratch / png_target.name
-            tmp_json = scratch / json_target.name
-            copyfile(src_png, tmp_png)
-            tmp_json.write_text(json.dumps(stored_meta, ensure_ascii=False), encoding="utf-8")
-            tmp_png.replace(png_target)
-            tmp_json.replace(json_target)
-        return {"png": png_target.name, "meta": stored_meta}
-    finally:
-        if output_folder.is_dir():
-            for asset in output_folder.glob("*.png"):
-                asset.unlink(missing_ok=True)
-            try:
-                output_folder.rmdir()
-            except OSError:
-                pass
-
-
-def missing_stills(folder: Path | str, images, depth_model: str | None) -> list[str]:
-    """Return deduplicated existing image filenames that lack exact depth artifacts."""
-    root = Path(folder)
-    preset = normalize_depth_model(depth_model)
-    unique = list(dict.fromkeys(str(name) for name in images if name))
-    return [
-        name for name in unique
-        if (root / name).is_file() and read_depth(root, name, preset, exact=True) is None
-    ]
-
-
-DEPTH_BATCH_SIZE = 8
-
-
-def estimate_stills_batch(paths: list[Path], depth_model: str, services, runtime) -> list[dict]:
-    """Estimate and commit up to ``DEPTH_BATCH_SIZE`` same-size stills in one GPU pass."""
+def _estimate_stills_graph(paths: list[Path], depth_model: str, services, runtime) -> list[dict]:
+    """Run Depth Pro 2 for one or more same-size stills and atomically commit RG8 PNG + anchor JSON."""
     if not paths:
         return []
-    if len(paths) == 1:
-        return [estimate_still(paths[0], depth_model, services, runtime)]
     preset = normalize_depth_model(depth_model)
     model_key = SOUNDSTAGE_DEPTH_MODEL_KEYS[preset]
     paths = [Path(p) for p in paths]
@@ -237,13 +164,13 @@ def estimate_stills_batch(paths: list[Path], depth_model: str, services, runtime
     staged = [services.media.stage_file(str(p), "soundstage_depth", reuse=True) for p in paths]
 
     graph = Graph()
-    batched = graph.add("LoadImage", image=staged[0])
+    image_node = graph.add("LoadImage", image=staged[0])
     for staged_img in staged[1:]:
         nxt = graph.add("LoadImage", image=staged_img)
-        batched = graph.add("ImageBatch", image1=Graph.out(batched), image2=Graph.out(nxt))
+        image_node = graph.add("ImageBatch", image1=Graph.out(image_node), image2=Graph.out(nxt))
     node = graph.add(
         DEPTH_NODE,
-        image=Graph.out(batched),
+        image=Graph.out(image_node),
         preset=preset,
         model_name=MODEL_SPECS[model_key].local_name,
         focal_model_name=MODEL_SPECS[SOUNDSTAGE_DEPTH_FOCAL_KEY].local_name,
@@ -256,7 +183,11 @@ def estimate_stills_batch(paths: list[Path], depth_model: str, services, runtime
             check_cancelled()
         history = services.execution.wait_for_history(prompt)
         entries = (history.get("outputs", {}).get(node) or {}).get("depth_maps", [])
-        if len(entries) != len(paths):
+        if len(paths) == 1:
+            if not entries:
+                raise H3Error("Depth Pro 2 produced no depth output for this still.")
+            entries = entries[:1]
+        elif len(entries) != len(paths):
             raise H3Error("Depth Pro 2 batch output count did not match requested stills.")
         check_cancelled()
         committed = []
@@ -287,6 +218,34 @@ def estimate_stills_batch(paths: list[Path], depth_model: str, services, runtime
                 output_folder.rmdir()
             except OSError:
                 pass
+
+
+def estimate_still(path: Path, depth_model: str, services, runtime) -> dict:
+    """Estimate and atomically commit a still's RG8 depth PNG and anchor JSON."""
+    return _estimate_stills_graph([Path(path)], depth_model, services, runtime)[0]
+
+
+def missing_stills(folder: Path | str, images, depth_model: str | None) -> list[str]:
+    """Return deduplicated existing image filenames that lack exact depth artifacts."""
+    root = Path(folder)
+    preset = normalize_depth_model(depth_model)
+    unique = list(dict.fromkeys(str(name) for name in images if name))
+    return [
+        name for name in unique
+        if (root / name).is_file() and read_depth(root, name, preset, exact=True) is None
+    ]
+
+
+DEPTH_BATCH_SIZE = 8
+
+
+def estimate_stills_batch(paths: list[Path], depth_model: str, services, runtime) -> list[dict]:
+    """Estimate and commit up to ``DEPTH_BATCH_SIZE`` same-size stills in one GPU pass."""
+    if not paths:
+        return []
+    if len(paths) == 1:
+        return [estimate_still(paths[0], depth_model, services, runtime)]
+    return _estimate_stills_graph(paths, depth_model, services, runtime)
 
 
 def _group_same_size_batches(folder: Path, names: list[str], batch_size: int) -> list[list[Path]]:
@@ -531,6 +490,13 @@ def _depth_vis_lut() -> tuple[tuple[int, int, int], ...]:
     return tuple(entries)
 
 
+@lru_cache(maxsize=1)
+def _depth_vis_lut_np():
+    import numpy as np
+
+    return np.asarray(_depth_vis_lut(), dtype=np.uint8)
+
+
 def render_depth_preview(
     folder: Path | str,
     depth_entry: dict | None,
@@ -544,27 +510,31 @@ def render_depth_preview(
     src_path = Path(folder) / DEPTH_FOLDER / str(depth_entry["png"])
     if not src_path.is_file():
         return None
-    lut = _depth_vis_lut()
     try:
         with Image.open(src_path) as d_img:
             packed = d_img.convert("RGB")
             width, height = packed.size
             if width <= 0 or height <= 0:
                 return None
+            # Downscale packed RG8 depth with NEAREST before colorizing to preserve 16-bit codes and avoid full-res LUT work.
+            longest = max(width, height)
+            if max_side > 0 and longest > max_side:
+                scale = max_side / float(longest)
+                width, height = max(1, round(width * scale)), max(1, round(height * scale))
+                packed = packed.resize((width, height), Image.Resampling.NEAREST)
             try:
                 import numpy as np
 
                 arr = np.asarray(packed, dtype=np.uint16)
                 q = (arr[..., 0] << 8) | arr[..., 1]
-                idx = (q >> 6).astype(np.int32)
-                lut_arr = np.asarray(lut, dtype=np.uint8)
-                vis_arr = lut_arr[idx]
+                vis_arr = _depth_vis_lut_np()[q >> 6]
                 sky = (arr[..., 2] >= 200) & (q < 655)
                 if sky.any():
                     vis_arr = vis_arr.copy()
                     vis_arr[sky] = _SKY_VIS_RGB
                 vis = Image.fromarray(vis_arr, mode="RGB")
             except ImportError:
+                lut = _depth_vis_lut()
                 raw_pixels = getattr(packed, "get_flattened_data", packed.getdata)()
                 colorized = [
                     _SKY_VIS_RGB if (b >= 200 and ((r << 8) | g) < 655) else lut[((r << 8) | g) >> 6]
@@ -575,11 +545,6 @@ def render_depth_preview(
     except OSError:
         return None
 
-    longest = max(vis.size)
-    if max_side > 0 and longest > max_side:
-        scale = max_side / float(longest)
-        target_size = (max(1, round(vis.size[0] * scale)), max(1, round(vis.size[1] * scale)))
-        vis = vis.resize(target_size, Image.Resampling.LANCZOS)
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     vis.save(dest, format="PNG")

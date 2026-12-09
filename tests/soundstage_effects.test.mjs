@@ -796,6 +796,34 @@ test("camera moves deliver organic Steadicam arcs, handheld micro-roll, and rota
   assert.ok(Math.abs(tiltMid.tx) > 0.2, "dutch_tilt adds lateral tension drift mid-shot");
 });
 
+test("colorizeDepthRgba LUT maps endpoints and intermediate depths monotonically", () => {
+  const pixels = new Uint8ClampedArray([
+    0, 0, 0, 255,       // u = 0.0 -> dark indigo (13, 8, 41)
+    128, 0, 0, 255,     // u ~ 0.5 -> warm crimson/orange midtone
+    255, 255, 0, 255,   // u = 1.0 -> bright yellow (252, 242, 156)
+  ]);
+  colorizeDepthRgba(pixels);
+  assert.deepEqual([...pixels.slice(0, 4)], [13, 8, 41, 255]);
+  assert.ok(pixels[4] > 150 && pixels[4] < 245, `mid red ${pixels[4]}`);
+  assert.equal(pixels[7], 255);
+  assert.deepEqual([...pixels.slice(8, 12)], [252, 242, 156, 255]);
+});
+
+test("WebGPU shader module exposes optimized parallax and normal sharing helpers", async () => {
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {camMoves, pointerEngaged} = await import("../h3_ui/drama3/page/effects_webgpu.js");
+  assert.ok(WGSL.includes("struct ParallaxSample"));
+  assert.ok(WGSL.includes("fn decodeNormInvDepthFast("));
+  assert.ok(WGSL.includes("fn fbm3("));
+  assert.equal(camMoves({tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0}), false);
+  assert.equal(camMoves({tx: 0, ty: 0, scale: 1.05, shake: 0, angle: 0, blur: 0}), true);
+  assert.equal(camMoves(null, ["rack_focus"]), true);
+  assert.equal(pointerEngaged(null), false);
+  assert.equal(pointerEngaged({active: 0.5, mode: 1, parallaxX: 0, parallaxY: 0}), true);
+  assert.equal(pointerEngaged({active: 0, mode: 0, parallaxX: 0.2, parallaxY: 0}), true);
+});
+
+
 
 
 

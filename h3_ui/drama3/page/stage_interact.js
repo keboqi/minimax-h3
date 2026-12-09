@@ -11,9 +11,26 @@ const SAMPLE_H = 72;
 const MAX_BITMAP_CACHE = 24;
 const depthBitmapCache = new Map();
 const maskBitmapCache = new Map();
+const scratchContexts = new WeakMap();
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const round2 = (v) => Math.round(v * 100) / 100;
+
+function getScratchContext(doc) {
+  if (!doc?.createElement) return null;
+  let ctx = scratchContexts.get(doc);
+  if (ctx !== undefined) return ctx;
+  const canvas = doc.createElement("canvas");
+  if (!canvas) {
+    scratchContexts.set(doc, null);
+    return null;
+  }
+  canvas.width = SAMPLE_W;
+  canvas.height = SAMPLE_H;
+  ctx = canvas.getContext?.("2d", {willReadFrequently: true}) || null;
+  scratchContexts.set(doc, ctx);
+  return ctx;
+}
 
 function readBitmap(cache, url, img) {
   if (!url || !img?.naturalWidth || !img?.naturalHeight) return null;
@@ -23,12 +40,7 @@ function readBitmap(cache, url, img) {
     cache.set(url, cached);
     return cached;
   }
-  const doc = img.ownerDocument || globalThis.document;
-  const canvas = doc?.createElement?.("canvas");
-  if (!canvas) return null;
-  canvas.width = SAMPLE_W;
-  canvas.height = SAMPLE_H;
-  const ctx = canvas.getContext?.("2d", {willReadFrequently: true});
+  const ctx = getScratchContext(img.ownerDocument || globalThis.document);
   if (!ctx) return null;
   ctx.clearRect(0, 0, SAMPLE_W, SAMPLE_H);
   ctx.drawImage(img, 0, 0, SAMPLE_W, SAMPLE_H);

@@ -279,6 +279,23 @@ class SoundStageEffectDepthTests(unittest.TestCase):
                 self.assertLess(far_px[0], 60)
                 self.assertEqual(sky_px, effect_depth._SKY_VIS_RGB)
 
+    def test_static_shot_index_skips_dissolves_and_active_effects(self):
+        from h3_ui.drama3.effects_export import _static_shot_index
+
+        timeline = [
+            {"index": 0, "start": 0.0, "end": 2.0, "fade": 0.0, "effects": []},
+            {"index": 1, "start": 2.0, "end": 4.0, "fade": 0.5, "effects": []},
+            {"index": 2, "start": 4.0, "end": 6.0, "fade": 0.0, "effects": ["rain"]},
+            {"index": 3, "start": 6.0, "end": 8.0, "fade": 0.0, "effects": [], "effect_layers": [{"preset": "fog"}]},
+            {"index": 4, "start": 8.0, "end": 10.0, "fade": 0.0, "effects": [], "focus_cues": [{"time": 0, "z": 2.0}]},
+        ]
+        self.assertEqual(_static_shot_index(timeline, 0.5), 0)
+        self.assertEqual(_static_shot_index(timeline, 2.2), -1)  # still dissolving
+        self.assertEqual(_static_shot_index(timeline, 2.5), 1)   # dissolve complete, static shot
+        self.assertEqual(_static_shot_index(timeline, 4.5), -1)  # has effects
+        self.assertEqual(_static_shot_index(timeline, 6.5), -1)  # has effect_layers
+        self.assertEqual(_static_shot_index(timeline, 8.5), -1)  # has focus_cues
+
 
 if __name__ == "__main__":
     unittest.main()

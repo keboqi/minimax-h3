@@ -107,6 +107,12 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         fixes = data.setdefault("video_effect_regions", {})
         fixes[shot_id] = {"image": image, "regions": {**saved_shot_regions(data, shot_id, image), **updates}}
 
+    def missing_depth_for(folder, target_items, depth_model):
+        get_services = getattr(export.deps, "generation_services", None)
+        if not callable(get_services) or get_services() is None:
+            return []
+        return effect_depth.missing_stills(folder, [item["image"] for item in target_items], depth_model)
+
     @app.post(f"{api}/project/video/effects/segment", include_in_schema=False)
     @guarded
     def segment_effects(name: str, request: Request, body: dict = Body(default={})):
@@ -116,12 +122,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
         depth_model = settings["depth_model"]
         target_items = [find_effect_shot(items, body)] if body.get("shot_id") else items
         pending = {(item["image"], tuple(item["labels"])) for item in target_items if item["regions"] is None}
-        get_services = getattr(export.deps, "generation_services", None)
-        has_depth_services = callable(get_services) and get_services() is not None
-        depth_images = (
-            effect_depth.missing_stills(folder, [item["image"] for item in target_items], depth_model)
-            if has_depth_services else []
-        )
+        depth_images = missing_depth_for(folder, target_items, depth_model)
         if not pending and not depth_images:
             return {**payload(owner_of(request), name), "message": "Shot regions are already available."}
         owner, session = owner_of(request), session_of(request)
@@ -395,12 +396,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
             if has_gpu() and not run.stop_requested:
                 try:
                     need_sam = cur_item["regions"] is None
-                    get_services = getattr(export.deps, "generation_services", None)
-                    has_depth_services = callable(get_services) and get_services() is not None
-                    need_depth = (
-                        effect_depth.missing_stills(cur_folder, [cur_item["image"]], cur_settings["depth_model"])
-                        if has_depth_services else []
-                    )
+                    need_depth = missing_depth_for(cur_folder, [cur_item], cur_settings["depth_model"])
                     if need_sam or need_depth:
                         def prep_visuals():
                             services = export.deps.generation_services()

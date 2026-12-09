@@ -36,6 +36,11 @@ _CJK_OBJECT_PATTERNS = (
     ("microphone", r"麦克风|话筒|广播话筒"),
     ("telephone", r"电话|听筒|话机|对讲机|步话机"),
 )
+_CJK_BY_LABEL = {label: re.compile(pattern) for label, pattern in _CJK_OBJECT_PATTERNS}
+_OBJECT_PATTERNS = tuple(
+    (label, re.compile(rf"\b{label}(?:s|es)?\b"), _CJK_BY_LABEL.get(label))
+    for label in OBJECTS
+)
 MERGE_LABELS = frozenset({"window", "lamp", "candle", "fire", "tree"})
 MAX_REGIONS = 12
 
@@ -70,9 +75,8 @@ def concepts_with_people(row, subjects):
     ))
     text = raw_text.lower()
     detected_words = [
-        label for label in OBJECTS
-        if re.search(rf"\b{label}(?:s|es)?\b", text)
-        or any(target == label and re.search(pattern, raw_text) for target, pattern in _CJK_OBJECT_PATTERNS)
+        label for label, en_re, cjk_re in _OBJECT_PATTERNS
+        if en_re.search(text) or (cjk_re is not None and cjk_re.search(raw_text))
     ]
     labels = list(dict.fromkeys([*descriptions, "person", *detected_words, "window", "door", "lamp"]))[:MAX_REGIONS]
     return labels, sorted(people)

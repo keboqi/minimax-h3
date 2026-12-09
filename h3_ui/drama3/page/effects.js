@@ -1,22 +1,25 @@
 import {
   ATMO_IDS,
   LIGHT_IDS,
+  camMoves,
   clearWebGPU,
   destroyWebGPUCanvas,
   gpuStatus,
+  pointerEngaged,
   probeWebGPU,
   renderWebGPU,
   renderWebGPULayers,
   warmWebGPUAssets,
 } from "./effects_webgpu.js";
+import {blendLayer2D, paintLayer2D, withComposite} from "./effects_canvas2d.js";
 
 // Animation derives from media time: pausing freezes it; seeking reconstructs it.
-const fraction = (value) => value - Math.floor(value);
 const clamp01 = (value) => Math.max(0, Math.min(1, value));
 const easeInOut = (p) => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(p));
 const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
 
 const IDENTITY_CAMERA = Object.freeze({ tx: 0, ty: 0, scale: 1, shake: 0, angle: 0, blur: 0 });
+const STATIC_FRAME = Object.freeze({...IDENTITY_CAMERA, css: "none", filter: "none"});
 
 function rackBlurDecay(p, t) {
   const time = t ?? p * 4;
@@ -101,15 +104,7 @@ const CAMERA_MOVES = {
     const css = Math.abs(angle) < 0.001
       ? `translate(${tx}%, ${ty}%) scale(${scale})`
       : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return {
-      css,
-      tx,
-      ty,
-      scale,
-      shake: round3(decay),
-      angle,
-      blur: 0,
-    };
+    return { css, tx, ty, scale, shake: round3(decay), angle, blur: 0 };
   },
   dutch_tilt: (p) => {
     const e = easeInOut(p);
@@ -143,83 +138,23 @@ export function cameraFrame(effects, progress, seconds, cueSeconds = seconds) {
   return {...camera, filter: camera.blur > 0 ? `blur(${round3(camera.blur * 4.5)}px)` : "none"};
 }
 
-const STATIC_FRAME = Object.freeze({...IDENTITY_CAMERA, css: "none", filter: "none"});
+export function cameraTransform(effects, progress, seconds) {
+  return evaluateCamera(effects, progress, seconds)?.css ?? "none";
+}
+
+export function cameraFilter(effects, progress, seconds) {
+  return cameraFrame(effects, progress, seconds).filter;
+}
+
+export function cameraMotion(effects, progress, seconds) {
+  const evaluated = evaluateCamera(effects, progress, seconds);
+  if (!evaluated) return { ...IDENTITY_CAMERA };
+  const { tx, ty, scale, shake, angle, blur } = evaluated;
+  return { tx, ty, scale, shake, angle, blur };
+}
 
 const atmosphereEffects = new Set(Object.keys(ATMO_IDS));
 const lightEffects = new Set(Object.keys(LIGHT_IDS));
-
-// Precomputed Float32Array seed tables for deterministic, zero-hash particle loops.
-const MAX_PARTICLES = 120;
-const SEEDS = new Float32Array(MAX_PARTICLES);
-const DEPTHS = new Float32Array(MAX_PARTICLES);
-const PHASES = new Float32Array(MAX_PARTICLES);
-for (let i = 0; i < MAX_PARTICLES; i++) {
-  const s = fraction(Math.sin(i * 127.1 + 7) * 43758.5453);
-  SEEDS[i] = s;
-  DEPTHS[i] = 0.35 + s * 0.65;
-  PHASES[i] = fraction(i * 0.618034);
-}
-
-let sprites = null;
-function makeSprite(size, paint) {
-  const c = globalThis.document?.createElement?.("canvas");
-  if (!c) return null;
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext("2d");
-  if (!ctx) return null;
-  paint(ctx, size);
-  return c;
-}
-
-function radialSprite(size, stops) {
-  return makeSprite(size, (ctx, s) => {
-    const g = ctx.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
-    for (const [offset, color] of stops) g.addColorStop(offset, color);
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, s, s);
-  });
-}
-
-function getSprites() {
-  if (sprites !== null || !globalThis.document?.createElement) return sprites;
-  const fog = radialSprite(128, [[0, "rgba(218,230,235,0.28)"], [0.55, "rgba(218,230,235,0.10)"], [1, "rgba(218,230,235,0)"]]);
-  const smoke = radialSprite(128, [[0, "rgba(128,136,146,0.28)"], [0.5, "rgba(116,124,134,0.12)"], [1, "rgba(110,118,128,0)"]]);
-  const snow = radialSprite(32, [[0, "rgba(248,252,255,0.95)"], [0.45, "rgba(240,248,255,0.45)"], [1, "rgba(240,248,255,0)"]]);
-  const ember = radialSprite(32, [[0, "rgba(255,220,120,0.98)"], [0.35, "rgba(255,130,45,0.65)"], [1, "rgba(255,80,20,0)"]]);
-  const firefly = radialSprite(32, [[0, "rgba(255,248,165,0.96)"], [0.42, "rgba(182,250,105,0.52)"], [1, "rgba(150,240,80,0)"]]);
-  const caustic = radialSprite(64, [[0, "rgba(105,228,255,0.22)"], [0.55, "rgba(85,205,240,0.08)"], [1, "rgba(65,180,225,0)"]]);
-  const bubble = makeSprite(24, (ctx, s) => {
-    const r = s * 0.42, cx = s / 2, cy = s / 2;
-    const g = ctx.createRadialGradient(cx, cy, r * 0.4, cx, cy, r);
-    g.addColorStop(0, "rgba(205,246,255,0.05)");
-    g.addColorStop(0.75, "rgba(205,246,255,0.28)");
-    g.addColorStop(0.95, "rgba(235,252,255,0.65)");
-    g.addColorStop(1, "rgba(205,246,255,0)");
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "rgba(255,255,255,0.85)";
-    ctx.beginPath();
-    ctx.arc(cx - r * 0.32, cy - r * 0.32, r * 0.16, 0, Math.PI * 2);
-    ctx.fill();
-  });
-  const grain = makeSprite(128, (ctx, s) => {
-    const img = ctx.createImageData(s, s);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const idx = i >> 2;
-      const rnd = fraction(Math.sin(idx * 12.9898 + 78.233) * 43758.5453);
-      const bright = rnd >= 0.5;
-      const v = bright ? 255 : 0;
-      const a = Math.round(Math.abs(rnd - 0.5) * 2 * 22);
-      img.data[i] = v; img.data[i + 1] = v; img.data[i + 2] = v; img.data[i + 3] = a;
-    }
-    ctx.putImageData(img, 0, 0);
-  });
-  sprites = fog && snow && ember ? { fog, smoke, snow, ember, firefly, caustic, bubble, grain } : false;
-  return sprites;
-}
 
 export function effectTrack(h, {shots, presets, place, pick, picked}) {
   const clips = shots.filter((shot) => shot.effects?.length).map((shot) => {
@@ -354,28 +289,6 @@ export function resolveFocusDepthMeta(depthMeta, focusCues, elapsed) {
   return { ...depthMeta, focus_z: z };
 }
 
-export function cameraTransform(effects, progress, seconds) {
-  return evaluateCamera(effects, progress, seconds)?.css ?? "none";
-}
-
-export function cameraFilter(effects, progress, seconds) {
-  return cameraFrame(effects, progress, seconds).filter;
-}
-
-export function cameraMotion(effects, progress, seconds) {
-  const evaluated = evaluateCamera(effects, progress, seconds);
-  if (!evaluated) return { ...IDENTITY_CAMERA };
-  const { tx, ty, scale, shake, angle, blur } = evaluated;
-  return { tx, ty, scale, shake, angle, blur };
-}
-
-function withComposite(ctx, mode, draw) {
-  if (!ctx.save || !ctx.restore) return draw();
-  ctx.save();
-  ctx.globalCompositeOperation = mode;
-  try { draw(); } finally { ctx.restore(); }
-}
-
 function sizeCanvas(canvas, w, h) {
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
@@ -416,7 +329,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
     const lightId = LIGHT_IDS[lights[0]] || 0;
     const depthImage = readyDepthImage(options.depthUrl);
     const hasDepthCam = Boolean(
-      depthImage && (options.depthMeta?.depth_strength ?? 1) > 0.01 && camMovesForDepth(camera, effects)
+      depthImage && (options.depthMeta?.depth_strength ?? 1) > 0.01 && camMoves(camera, effects)
     );
     if (
       (atmoId || lightId || hasDepthCam) &&
@@ -460,17 +373,11 @@ const stackBuffers = new WeakMap();
 
 const layerMaskUrls = (layer) => layer.mask_urls?.length ? layer.mask_urls : (layer.mask_url ? [layer.mask_url] : []);
 
-const readyDepthImage = (url) => {
-  const image = url ? depthImages.get(url)?.image : null;
+const readyPoolImage = (pool, url) => {
+  const image = url ? pool.get(url)?.image : null;
   return image?.complete && image.naturalWidth > 0 ? image : null;
 };
-
-const camMovesForDepth = (cam, list) => Boolean(
-  list?.includes?.("rack_focus") ||
-  (cam && (cam.blur || cam.shake ||
-    Math.abs(cam.tx || 0) > 0.001 || Math.abs(cam.ty || 0) > 0.001 ||
-    Math.abs((cam.scale ?? 1) - 1) > 0.001 || Math.abs(cam.angle || 0) > 0.001))
-);
+const readyDepthImage = (url) => readyPoolImage(depthImages, url);
 
 const MAX_CACHED_IMAGES = 48;
 
@@ -504,8 +411,7 @@ export function getCachedDepthImage(url) {
 }
 
 export function getCachedMaskImage(url) {
-  const image = url ? maskImages.get(url)?.image : null;
-  return image?.complete && image.naturalWidth > 0 ? image : null;
+  return readyPoolImage(maskImages, url);
 }
 
 export function preloadRegionMasks(regions) {
@@ -516,6 +422,15 @@ export function preloadEffectDepths(shots) {
   return preloadImagePool(depthImages, (shots || []).map((shot) => shot?.depth_url), { swallowErrors: true });
 }
 
+export function preloadEffectMasks(shots) {
+  return preloadImagePool(maskImages, (shots || []).flatMap((shot) => (shot?.effect_layers || []).flatMap(layerMaskUrls)), { swallowErrors: true });
+}
+
+export function warmUpcomingShot(hostDoc, shot) {
+  if (!hostDoc || !shot?.effect_layers?.length) return false;
+  return warmWebGPUAssets(hostDoc, attachLayerAssets(shot.effect_layers));
+}
+
 const DEPTH_PALETTE = [
   [13, 8, 41],
   [92, 26, 122],
@@ -524,19 +439,35 @@ const DEPTH_PALETTE = [
   [252, 242, 156],
 ];
 
-/** Convert RG8-encoded inverse-depth RGBA pixels in-place into a readable near-bright false-color map. */
-export function colorizeDepthRgba(data) {
+let depthVisLut = null;
+function getDepthVisLut() {
+  if (depthVisLut) return depthVisLut;
+  const lut = new Uint8Array(1024 * 3);
   const maxIdx = DEPTH_PALETTE.length - 1;
-  for (let i = 0; i < data.length; i += 4) {
-    const u = ((data[i] << 8) | data[i + 1]) / 65535;
-    const t = Math.pow(Math.max(0, Math.min(1, u)), 0.7) * maxIdx;
+  for (let step = 0; step < 1024; step++) {
+    const u = step / 1023;
+    const t = Math.pow(u, 0.7) * maxIdx;
     const lo = Math.min(maxIdx - 1, Math.floor(t));
     const f = t - lo;
     const a = DEPTH_PALETTE[lo];
     const b = DEPTH_PALETTE[lo + 1];
-    data[i] = Math.round(a[0] + (b[0] - a[0]) * f);
-    data[i + 1] = Math.round(a[1] + (b[1] - a[1]) * f);
-    data[i + 2] = Math.round(a[2] + (b[2] - a[2]) * f);
+    const base = step * 3;
+    lut[base] = Math.round(a[0] + (b[0] - a[0]) * f);
+    lut[base + 1] = Math.round(a[1] + (b[1] - a[1]) * f);
+    lut[base + 2] = Math.round(a[2] + (b[2] - a[2]) * f);
+  }
+  depthVisLut = lut;
+  return lut;
+}
+
+/** Convert RG8-encoded inverse-depth RGBA pixels in-place into a readable near-bright false-color map. */
+export function colorizeDepthRgba(data) {
+  const lut = getDepthVisLut();
+  for (let i = 0; i < data.length; i += 4) {
+    const base = (((data[i] << 8) | data[i + 1]) >> 6) * 3;
+    data[i] = lut[base];
+    data[i + 1] = lut[base + 1];
+    data[i + 2] = lut[base + 2];
     data[i + 3] = 255;
   }
   return data;
@@ -559,16 +490,6 @@ export async function paintDepthVisualization(canvas, depthUrl) {
   return true;
 }
 
-export function preloadEffectMasks(shots) {
-  return preloadImagePool(maskImages, (shots || []).flatMap((shot) => (shot?.effect_layers || []).flatMap(layerMaskUrls)), { swallowErrors: true });
-}
-
-export function warmUpcomingShot(hostDoc, shot) {
-  if (!hostDoc || !shot?.effect_layers?.length) return false;
-  const layers = attachLayerAssets(shot.effect_layers);
-  return warmWebGPUAssets(hostDoc, layers);
-}
-
 function drawInShot(ctx, image, cam, w, h) {
   const scale = Math.min(w / image.naturalWidth, h / image.naturalHeight);
   const width = image.naturalWidth * scale;
@@ -578,6 +499,8 @@ function drawInShot(ctx, image, cam, w, h) {
   ctx.scale(cam.scale, cam.scale);
   ctx.drawImage(image, -width / 2, -height / 2, width, height);
 }
+
+const fullFrame = (presets) => (presets || []).map((preset) => ({ preset, mode: "full_frame" }));
 
 function paintShotStack(target, scratch, matte, image, layers, seconds, cue, seed, cam, lightCue = -1) {
   const {width: w, height: h} = target.canvas;
@@ -632,7 +555,6 @@ function paintEnhancedScene(canvas, scene, effects, t, cue, fading) {
   }
   const [back, front, layer, matte] = stackBuffers.get(canvas);
   for (const context of [ctx, back, front, layer, matte]) sizeCanvas(context.canvas, w, h);
-  const fullFrame = (presets) => presets.map((preset) => ({preset, mode: "full_frame"}));
   const lightCue = scene?.lightningCueElapsed ?? -1;
   const backLightCue = scene?.backLightningCueElapsed ?? -1;
   paintShotStack(back, layer, matte, scene.stillBack,
@@ -669,7 +591,6 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     if (gpuStatus() === "idle" || gpuStatus() === "ready") {
       probeWebGPU(repaintLast);
     }
-    const fullFrame = (presets) => (presets || []).map((preset) => ({ preset, mode: "full_frame" }));
     const gpuLayers = attachLayerAssets(scene?.layers ?? fullFrame(effects));
     const gpuBackLayers = fading ? attachLayerAssets(scene?.backLayers ?? fullFrame(scene?.backEffects)) : null;
     const gpuScene = {
@@ -691,16 +612,10 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     return;
   }
 
-  const ptrActive = Boolean(
-    scene?.pointer && (
-      ((scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1) ||
-      Math.abs(scene.pointer.parallaxX || 0) > 0.002 ||
-      Math.abs(scene.pointer.parallaxY || 0) > 0.002
-    )
-  );
+  const ptrActive = pointerEngaged(scene?.pointer);
   const hasDepthCam = Boolean(
-    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMovesForDepth(scene?.cam, effects))) ||
-    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMovesForDepth(scene?.backCam, scene?.backEffects))) ||
+    (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
+    (fading && backDepthImage && (scene?.backDepthMeta?.depth_strength ?? 1) > 0.01 && (scene?.backDepthMeta?.focus_z || ptrActive || camMoves(scene?.backCam, scene?.backEffects))) ||
     (scene?.pointer && (scene.pointer.active ?? 0) > 0.01 && scene.pointer.mode === 1)
   );
 
@@ -790,463 +705,4 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT);
   }
   showBackend?.("Canvas 2D");
-}
-
-const ATMO_PAINTERS = {
-  fog: paintCloud,
-  smoke: paintCloud,
-  sunbeams: (_effect, ctx, t, w, h, sx, sy) => paintSunbeams(ctx, t, w, h, sx, sy),
-  petals: (_effect, ctx, t, w, h, sx, sy) => paintPetals(ctx, t, w, h, sx, sy),
-  underwater: (_effect, ctx, t, w, h, sx, sy) => paintUnderwater(ctx, t, w, h, sx, sy),
-  fireflies: (_effect, ctx, t, w, h, sx, sy) => paintFireflies(ctx, t, w, h, sx, sy),
-};
-
-function blendLayer2D(ctx, layer, atmospheres, lights, t, cueT, weight, shotSeed, cam, lightCueT = -1) {
-  if (!weight || (!atmospheres.length && !lights.length)) return;
-  const {width, height} = layer.canvas;
-  layer.clearRect(0, 0, width, height);
-  paintLayer2D(layer, atmospheres, lights, t, cueT, width, height, shotSeed, cam, lightCueT);
-  ctx.globalAlpha = weight;
-  ctx.drawImage(layer.canvas, 0, 0);
-}
-
-function paintLayer2D(ctx, atmospheres, lights, t, cueT, w, h, shotSeed, cam, lightCueT = -1) {
-  const shiftX = cam ? (cam.tx || 0) * 0.01 * w : 0;
-  const shiftY = cam ? (cam.ty || 0) * 0.01 * h : 0;
-  for (const effect of atmospheres) {
-    const painter = ATMO_PAINTERS[effect] || paintParticles;
-    painter(effect, ctx, t, w, h, shiftX, shiftY);
-  }
-  for (const effect of lights) {
-    paintLight(ctx, effect, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT);
-  }
-}
-
-function paintVignette(ctx, _t, _cueT, w, h) {
-  const gradient = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.22,
-    w / 2, h / 2, Math.max(w, h) * 0.68);
-  gradient.addColorStop(0, "rgba(0,0,0,0)");
-  gradient.addColorStop(0.55, "rgba(0,0,0,0.14)");
-  gradient.addColorStop(1, "rgba(0,0,0,0.54)");
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, w, h);
-}
-
-function paintSpotlight(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
-  const cx = w * (0.5 + Math.sin(t * 0.28) * 0.035) + shiftX;
-  const cy = h * 0.48 + shiftY;
-  if (ctx.createRadialGradient) {
-    const shade = ctx.createRadialGradient(cx, cy, Math.min(w, h) * 0.12, cx, cy, Math.max(w, h) * 0.62);
-    shade.addColorStop(0, "rgba(6,8,14,0)");
-    shade.addColorStop(0.58, "rgba(6,8,14,0.22)");
-    shade.addColorStop(1, "rgba(6,8,14,0.56)");
-    ctx.fillStyle = shade;
-    ctx.fillRect(0, 0, w, h);
-  }
-  withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const beam = ctx.createRadialGradient(cx, h * 0.36 + shiftY, 0, cx, cy, Math.max(w, h) * 0.48);
-      beam.addColorStop(0, "rgba(255,240,204,0.15)");
-      beam.addColorStop(0.55, "rgba(255,232,184,0.06)");
-      beam.addColorStop(1, "rgba(255,225,170,0)");
-      ctx.fillStyle = beam;
-    } else {
-      ctx.fillStyle = "rgba(255,240,204,0.12)";
-    }
-    ctx.fillRect(0, 0, w, h);
-  });
-}
-
-function paintWarmGlow(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
-  const pulse = 0.085 + Math.sin(t * 0.8) * 0.03;
-  withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * (0.5 + Math.sin(t * 0.22) * 0.06) + shiftX;
-      const cy = h * (0.42 + Math.cos(t * 0.18) * 0.04) + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.72);
-      gradient.addColorStop(0, `rgba(255,196,112,${round3(pulse * 1.6)})`);
-      gradient.addColorStop(0.55, `rgba(255,162,72,${round3(pulse * 0.75)})`);
-      gradient.addColorStop(1, "rgba(255,140,50,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(255,177,85,${pulse})`;
-    }
-    ctx.fillRect(0, 0, w, h);
-  });
-}
-
-function paintColdTint(ctx, t, _cueT, w, h) {
-  const pulse = 0.09 + Math.sin(t * 0.5) * 0.02;
-  if (ctx.createRadialGradient) {
-    const gradient = ctx.createRadialGradient(w * 0.5, h * 0.35, Math.min(w, h) * 0.1,
-      w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
-    gradient.addColorStop(0, `rgba(110,165,235,${round3(pulse * 0.45)})`);
-    gradient.addColorStop(1, `rgba(48,96,175,${round3(pulse * 1.45)})`);
-    ctx.fillStyle = gradient;
-  } else {
-    ctx.fillStyle = `rgba(80,130,210,${pulse})`;
-  }
-  ctx.fillRect(0, 0, w, h);
-}
-
-function paintFlicker(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
-  const wave = 0.5 + 0.3 * Math.sin(t * 7.3) + 0.2 * Math.sin(t * 13.1);
-  const alpha = round3(0.035 + wave * 0.075);
-  withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * (0.5 + Math.sin(t * 5.1) * 0.02) + shiftX;
-      const cy = h * 0.62 + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.65);
-      gradient.addColorStop(0, `rgba(255,168,76,${round3(alpha * 1.7)})`);
-      gradient.addColorStop(1, "rgba(255,120,40,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(255,160,72,${alpha})`;
-    }
-    ctx.fillRect(0, 0, w, h);
-  });
-}
-
-function paintFilmGrain(ctx, t, _cueT, w, h) {
-  const tile = getSprites()?.grain;
-  const frame = Math.floor(t * 24);
-  if (tile && ctx.createPattern && ctx.save && ctx.restore) {
-    const ox = Math.floor(fraction(Math.sin(frame * 12.9898) * 43758.5453) * 128);
-    const oy = Math.floor(fraction(Math.cos(frame * 78.233) * 19341.123) * 128);
-    const pattern = ctx.createPattern(tile, "repeat");
-    if (!pattern) return;
-    ctx.save();
-    ctx.translate?.(-ox, -oy);
-    ctx.fillStyle = pattern;
-    ctx.fillRect(ox, oy, w + ox, h + oy);
-    ctx.restore();
-    return;
-  }
-  ctx.fillStyle = `rgba(128,128,128,${round3(0.03 + (frame % 3) * 0.01)})`;
-  ctx.fillRect(0, 0, w, h);
-}
-
-function paintDreamBloom(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
-  const pulse = 0.14 + Math.sin(t * 0.55) * 0.03;
-  withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * 0.5 + shiftX;
-      const cy = h * 0.45 + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.72);
-      gradient.addColorStop(0, `rgba(250,225,245,${round3(pulse)})`);
-      gradient.addColorStop(0.6, `rgba(245,215,240,${round3(pulse * 0.55)})`);
-      gradient.addColorStop(1, "rgba(240,210,235,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(250,225,245,${round3(pulse * 0.6)})`;
-    }
-    ctx.fillRect(0, 0, w, h);
-  });
-}
-
-function paintScanlines(ctx, t, _cueT, w, h) {
-  ctx.fillStyle = "rgba(10,22,32,0.14)";
-  for (let y = 0; y < h; y += 3) {
-    ctx.fillRect(0, y, w, 1);
-  }
-  const barY = fraction(t * 0.08) * h;
-  ctx.fillStyle = "rgba(90,215,242,0.06)";
-  ctx.fillRect(0, barY, w, Math.max(4, h * 0.04));
-}
-
-function paintSurgeFlash(effect, ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT = -1) {
-  // Lightning syncs to thunder sound cues when present, or pulses once every 7s otherwise.
-  // Flash uses cueT so it can trigger on one-shot sound cues as well as at shot start.
-  const seedOffset = shotSeed > 0 ? fraction(Math.sin(shotSeed * 91.7 + 13.3) * 43758.5453) * 4.5 : 0;
-  const boltX = shotSeed > 0 ? 0.22 + fraction(Math.sin(shotSeed * 47.3) * 43758.5453) * 0.56 : 0.52;
-  let alpha = 0;
-  if (effect === "flash") {
-    alpha = Math.max(0, 1 - cueT / 0.45) * 0.35;
-  } else if (lightCueT >= 0) {
-    const primary = Math.max(0, 1 - Math.abs(lightCueT - 0.05) / 0.11) * 0.34;
-    const echo = Math.max(0, 1 - Math.abs(lightCueT - 0.22) / 0.09) * 0.16;
-    alpha = Math.max(primary, echo);
-  } else {
-    const phase = (t + seedOffset) % 7;
-    const primary = Math.max(0, 1 - Math.abs(phase - 0.12) / 0.12) * 0.32;
-    const echo = Math.max(0, 1 - Math.abs(phase - 0.30) / 0.08) * 0.14;
-    alpha = Math.max(primary, echo);
-  }
-  withComposite(ctx, "screen", () => {
-    if (effect === "lightning" && alpha > 0 && ctx.createRadialGradient) {
-      const bx = w * boltX + shiftX;
-      const by = h * 0.15 + shiftY;
-      const bloom = ctx.createRadialGradient(bx, by, 0, bx, h * 0.2 + shiftY, Math.max(w, h) * 0.75);
-      bloom.addColorStop(0, `rgba(235,245,255,${round3(alpha * 0.75)})`);
-      bloom.addColorStop(1, "rgba(180,210,255,0)");
-      ctx.fillStyle = bloom;
-      ctx.fillRect(0, 0, w, h);
-    }
-    ctx.fillStyle = `rgba(225,237,255,${alpha})`;
-    ctx.fillRect(0, 0, w, h);
-  });
-}
-
-const LIGHT_PAINTERS = {
-  vignette: paintVignette,
-  spotlight: paintSpotlight,
-  warm_glow: paintWarmGlow,
-  cold_tint: paintColdTint,
-  flicker: paintFlicker,
-  film_grain: paintFilmGrain,
-  dream_bloom: paintDreamBloom,
-  scanlines: paintScanlines,
-  lightning: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT) => paintSurgeFlash("lightning", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT),
-  flash: (ctx, t, cueT, w, h, shotSeed, shiftX, shiftY) => paintSurgeFlash("flash", ctx, t, cueT, w, h, shotSeed, shiftX, shiftY),
-};
-
-function paintLight(ctx, effect, t, cueT, w, h, shotSeed = 0, shiftX = 0, shiftY = 0, lightCueT = -1) {
-  LIGHT_PAINTERS[effect]?.(ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, lightCueT);
-}
-
-function paintCloud(effect, ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  const smoke = effect === "smoke";
-  const sprite = smoke ? getSprites()?.smoke : getSprites()?.fog;
-  for (let i = 0; i < 6; i++) {
-    const dir = i % 2 === 0 ? 1 : -1;
-    const speed = 0.012 + (i % 3) * 0.006;
-    const x = (smoke
-      ? (fraction(i * 0.193 + Math.sin(t * 0.25 + i) * 0.05 + dir * t * 0.008) * 1.3 - 0.15) * w
-      : (fraction(i * 0.213 + dir * t * speed) * 1.9 - 0.45) * w) + shiftX;
-    const y = (smoke
-      ? (1.05 - fraction(i * 0.17 + t * (0.045 + (i % 3) * 0.015)) * 1.15) * h
-      : (0.38 + i * 0.11 + Math.sin(t * 0.18 + i) * 0.025) * h) + shiftY;
-    const radius = w * (smoke ? 0.32 + (i % 3) * 0.08 : 0.42 + (i % 3) * 0.1);
-    if (sprite && ctx.drawImage && ctx.save && ctx.restore) {
-      ctx.save();
-      ctx.globalAlpha = (ctx.globalAlpha ?? 1) * (smoke ? 0.55 : 0.65);
-      ctx.drawImage(sprite, x - radius, y - radius, radius * 2, radius * 2);
-      ctx.restore();
-    } else {
-      const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
-      const base = smoke ? "128,136,146" : "218,230,235";
-      gradient.addColorStop(0, `rgba(${base},${0.12 + (i % 2) * 0.04})`);
-      gradient.addColorStop(0.6, `rgba(${base},0.05)`);
-      gradient.addColorStop(1, `rgba(${base},0)`);
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, w, h);
-    }
-  }
-}
-
-function paintSunbeams(ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  withComposite(ctx, "screen", () => {
-    const originX = w * 0.22 + shiftX;
-    for (let i = 0; i < 5; i++) {
-      const sway = Math.sin(t * 0.18 + i * 1.35) * 0.045;
-      const topX = originX + (i * 0.13 + sway) * w;
-      const bottomSpread = (0.18 + i * 0.22 + sway * 1.6) * w;
-      const beamW = w * (0.12 + (i % 2) * 0.055);
-      const alpha = round3(0.058 + 0.028 * Math.sin(t * 0.42 + i * 1.1));
-      const g = ctx.createLinearGradient?.(topX, 0, originX + bottomSpread, h);
-      if (g) {
-        g.addColorStop(0, `rgba(255,238,192,${alpha})`);
-        g.addColorStop(0.68, `rgba(255,230,175,${round3(alpha * 0.32)})`);
-        g.addColorStop(1, "rgba(255,225,165,0)");
-        ctx.fillStyle = g;
-      } else {
-        ctx.fillStyle = `rgba(255,236,188,${alpha})`;
-      }
-      ctx.beginPath();
-      ctx.moveTo(topX - beamW * 0.32, 0);
-      ctx.lineTo(topX + beamW * 0.32, 0);
-      ctx.lineTo(originX + bottomSpread + beamW * 0.95, h);
-      ctx.lineTo(originX + bottomSpread - beamW * 0.55, h);
-      ctx.closePath();
-      ctx.fill();
-    }
-  });
-}
-
-function paintPetals(ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  const scale = Math.max(0.5, w / 960);
-  const count = 36;
-  for (let i = 0; i < count; i++) {
-    const seed = SEEDS[i];
-    const depth = DEPTHS[i];
-    const y = fraction(seed + t * 0.11 * depth) * (h + 36) - 18 + shiftY * depth;
-    const x = fraction(PHASES[i] + t * 0.06 * depth + Math.sin(t * 1.1 + i) * 0.035) * w + shiftX * depth;
-    const r = (4.2 + seed * 3.0) * depth * scale;
-    const angle = t * (1.2 + seed * 1.4) + i;
-    const tumble = 0.28 + 0.72 * Math.abs(Math.cos(t * (1.5 + seed * 1.3) + i * 0.9));
-    ctx.beginPath();
-    ctx.fillStyle = i % 3 === 0
-      ? `rgba(245,154,108,${round3(depth * 0.72)})`
-      : `rgba(250,188,204,${round3(depth * 0.75)})`;
-    if (ctx.ellipse) {
-      ctx.ellipse(x, y, r, r * 0.62 * tumble, angle, 0, Math.PI * 2);
-    } else {
-      ctx.arc(x, y, r * 0.7, 0, Math.PI * 2);
-    }
-    ctx.fill();
-  }
-}
-
-function paintUnderwater(ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  const scale = Math.max(0.5, w / 960);
-  const causticSprite = getSprites()?.caustic;
-  const bubbleSprite = getSprites()?.bubble;
-  withComposite(ctx, "screen", () => {
-    const baseAlpha = ctx.globalAlpha ?? 1;
-    for (let i = 0; i < 4; i++) {
-      const cx = (0.18 + i * 0.22 + Math.sin(t * 0.45 + i * 1.3) * 0.06) * w + shiftX;
-      const cy = (0.18 + Math.cos(t * 0.35 + i) * 0.05) * h + shiftY;
-      const pulse = 0.23 + 0.11 * Math.sin(t * 0.8 + i);
-      if (causticSprite && ctx.drawImage && ctx.save && ctx.restore) {
-        const radius = w * 0.34;
-        ctx.save();
-        ctx.globalAlpha = baseAlpha * pulse;
-        ctx.drawImage(causticSprite, cx - radius, cy - radius, radius * 2, radius * 2);
-        ctx.restore();
-      } else {
-        const alpha = round3(0.05 + 0.025 * Math.sin(t * 0.8 + i));
-        if (ctx.createRadialGradient) {
-          const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, w * 0.34);
-          g.addColorStop(0, `rgba(105,228,255,${alpha})`);
-          g.addColorStop(1, "rgba(65,180,225,0)");
-          ctx.fillStyle = g;
-        } else {
-          ctx.fillStyle = `rgba(105,228,255,${alpha})`;
-        }
-        ctx.fillRect(0, 0, w, h);
-      }
-    }
-    const count = 44;
-    for (let i = 0; i < count; i++) {
-      const seed = SEEDS[i], depth = DEPTHS[i];
-      const y = fraction(seed - t * 0.14 * depth) * (h + 32) - 16 + shiftY * depth;
-      const wobble = Math.sin(t * (1.2 + seed) + i * 1.5) * 0.028;
-      const x = fraction(PHASES[i] + wobble) * w + shiftX * depth;
-      const radius = (1.6 + seed * 2.2) * depth * scale;
-      if (bubbleSprite && ctx.drawImage && ctx.save && ctx.restore) {
-        const size = radius * 2.6;
-        ctx.save();
-        ctx.globalAlpha = baseAlpha * clamp01(depth * 0.85);
-        ctx.drawImage(bubbleSprite, x - size / 2, y - size / 2, size, size);
-        ctx.restore();
-      } else {
-        ctx.beginPath();
-        ctx.fillStyle = `rgba(205,246,255,${round3(depth * 0.62)})`;
-        ctx.arc(x, y, radius, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  });
-}
-
-function paintFireflies(ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  const scale = Math.max(0.5, w / 960);
-  const count = 32;
-  const sprite = getSprites()?.firefly;
-  withComposite(ctx, "screen", () => {
-    const baseAlpha = ctx.globalAlpha ?? 1;
-    for (let i = 0; i < count; i++) {
-      const seed = SEEDS[i], depth = DEPTHS[i];
-      const phase = PHASES[i] * Math.PI * 2;
-      const x = fraction(PHASES[i] + Math.sin(t * (0.35 + seed * 0.3) + phase) * 0.08) * w + shiftX * depth;
-      const y = fraction(seed + Math.cos(t * (0.28 + seed * 0.25) + i) * 0.07 - t * 0.015 * depth) * h + shiftY * depth;
-      const pulse = 0.2 + 0.8 * Math.pow(0.5 + 0.5 * Math.sin(t * (1.7 + seed * 2.0) + phase), 2);
-      const radius = (2.0 + seed * 1.8) * depth * scale;
-      const alpha = round3(depth * pulse * 0.88);
-      if (sprite && ctx.drawImage && ctx.save && ctx.restore) {
-        const size = radius * 7.2;
-        ctx.save();
-        ctx.globalAlpha = baseAlpha * clamp01(alpha);
-        ctx.drawImage(sprite, x - size / 2, y - size / 2, size, size);
-        ctx.restore();
-      } else if (ctx.createRadialGradient) {
-        const g = ctx.createRadialGradient(x, y, 0, x, y, radius * 3.6);
-        g.addColorStop(0, `rgba(255,248,165,${alpha})`);
-        g.addColorStop(0.45, `rgba(182,250,105,${round3(alpha * 0.55)})`);
-        g.addColorStop(1, "rgba(150,240,80,0)");
-        ctx.fillStyle = g;
-        ctx.fillRect(x - radius * 3.6, y - radius * 3.6, radius * 7.2, radius * 7.2);
-      } else {
-        ctx.beginPath();
-        ctx.fillStyle = `rgba(215,250,125,${alpha})`;
-        ctx.arc(x, y, radius, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  });
-}
-
-const RAIN_LAYERS = [
-  { minDepth: 0, maxDepth: 0.58, width: 0.55, minWidth: 0.7, style: "rgba(195,220,240,0.18)", speed: 0.76, slant: 4.5 },
-  { minDepth: 0.58, maxDepth: 0.8, width: 0.9, minWidth: 0.9, style: "rgba(195,220,240,0.28)", speed: 0.94, slant: 5.5 },
-  { minDepth: 0.8, maxDepth: 2, width: 1.25, minWidth: 1.15, style: "rgba(205,228,248,0.38)", speed: 1.16, slant: 6.5 },
-].map((layer) => ({
-  ...layer,
-  indices: Array.from({length: 115}, (_, index) => index)
-    .filter((index) => DEPTHS[index] >= layer.minDepth && DEPTHS[index] < layer.maxDepth),
-}));
-
-function paintRain(ctx, t, w, h, shiftX, shiftY, scale) {
-  for (const layer of RAIN_LAYERS) {
-    ctx.beginPath();
-    ctx.strokeStyle = layer.style;
-    ctx.lineWidth = Math.max(layer.minWidth, layer.width * scale);
-    for (const i of layer.indices) {
-      const depth = DEPTHS[i];
-      const seed = SEEDS[i];
-      const y = fraction(seed + t * layer.speed * depth) * (h + 40) - 20 + shiftY * depth;
-      const x = fraction(PHASES[i] - t * 0.13 * depth) * w + shiftX * depth;
-      ctx.moveTo(x, y);
-      ctx.lineTo(x - layer.slant * depth * scale, y + (15 + seed * 12) * depth * scale);
-    }
-    ctx.stroke();
-  }
-  if (ctx.createLinearGradient) {
-    const mist = ctx.createLinearGradient(0, h * 0.72, 0, h);
-    if (mist) {
-      mist.addColorStop(0, "rgba(185,205,220,0)");
-      mist.addColorStop(1, "rgba(185,205,220,0.12)");
-      ctx.fillStyle = mist;
-      ctx.fillRect(0, h * 0.72, w, h * 0.28);
-    }
-  }
-}
-
-function paintParticles(effect, ctx, t, w, h, shiftX = 0, shiftY = 0) {
-  const scale = Math.max(0.5, w / 960);
-  if (effect === "rain") {
-    paintRain(ctx, t, w, h, shiftX, shiftY, scale);
-    return;
-  }
-  const ember = effect === "embers", dust = effect === "dust";
-  const count = dust ? 38 : ember ? 56 : 64;
-  const sprite = ember ? getSprites()?.ember : !dust ? getSprites()?.snow : null;
-  const draw = () => {
-    const baseAlpha = ctx.globalAlpha ?? 1;
-    for (let i = 0; i < count; i++) {
-      const seed = SEEDS[i], depth = DEPTHS[i];
-      const speed = ember ? -0.17 : dust ? -0.022 : 0.085;
-      const y = fraction(seed + t * speed * depth) * (h + 36) - 18 + shiftY * depth;
-      const drift = Math.sin(t * (ember ? 0.9 : 0.35) + i * 1.7) * (dust ? 0.025 : 0.04);
-      const x = fraction(PHASES[i] + drift) * w + shiftX * depth;
-      const radius = (dust ? 1.5 : ember ? 2.1 : 2.6) * depth * scale;
-      if (sprite && ctx.drawImage && ctx.save && ctx.restore) {
-        const size = radius * (ember ? 5.2 : 4.4);
-        const twinkle = ember ? (0.68 + 0.32 * Math.sin(t * 9.5 + i * 2.3)) : 1;
-        ctx.save();
-        ctx.globalAlpha = baseAlpha * clamp01(depth * (ember ? 0.95 * twinkle : 0.85));
-        ctx.drawImage(sprite, x - size / 2, y - size / 2, size, size);
-        ctx.restore();
-      } else {
-        ctx.beginPath();
-        ctx.fillStyle = ember ? `rgba(255,${Math.round(135 + seed * 95)},75,${round3(depth * 0.85)})`
-          : dust ? `rgba(255,235,185,${round3(depth * 0.42)})`
-          : `rgba(245,250,255,${round3(depth * 0.78)})`;
-        ctx.arc(x, y, radius, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-  };
-  if (ember || dust) withComposite(ctx, "screen", draw);
-  else draw();
 }
