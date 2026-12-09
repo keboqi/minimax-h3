@@ -88,7 +88,10 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
     if (enabled && depthMeta && interaction?.focusZ > 0) {
       depthMeta = {...depthMeta, focus_z: interaction.focusZ};
     }
-    const backDepthMeta = fading && background.depth_meta
+    if (depthMeta && interaction?.parallax === false) {
+      depthMeta = {...depthMeta, parallax_scale: 0};
+    }
+    let backDepthMeta = fading && background.depth_meta
       ? resolveShotFocusDepthMeta(
         background.depth_meta,
         enabled ? background.effect_layers : null,
@@ -98,6 +101,9 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
         backEffects,
       )
       : null;
+    if (backDepthMeta && interaction?.parallax === false) {
+      backDepthMeta = {...backDepthMeta, parallax_scale: 0};
+    }
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
     paintEffects(overlay, effects, elapsed, (backend) => {
       showBackend?.(backend, Boolean(

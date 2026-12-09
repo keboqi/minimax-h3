@@ -536,7 +536,8 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
         onUpdate: paint,
         onHoverRegion: updateHud,
         onFocusChange: () => updateHud(null, null),
-        initialMode: previewLightProbe ? "light" : "parallax",
+        initialMode: previewLightProbe ? "light" : "off",
+        initialParallax: false,
       });
       previewInteractor.bind(stage);
     }

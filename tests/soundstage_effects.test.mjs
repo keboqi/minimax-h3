@@ -766,7 +766,14 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
     onFocusChange: (f) => { lastFocus = f; },
   });
   interactor.bind(fakeStage);
-  assert.equal(interactor.getMode(), "parallax");
+  assert.equal(interactor.getMode(), "off");
+  assert.equal(interactor.getParallax(), false);
+  assert.equal(interactor.getState(shot).parallax, false);
+  interactor.setParallax(true);
+  assert.equal(interactor.getParallax(), true);
+  assert.equal(interactor.getState(shot).parallax, true);
+  interactor.setParallax(false);
+  assert.equal(interactor.getParallax(), false);
   interactor.setMode("light");
   assert.equal(interactor.getMode(), "light");
   assert.ok(interactor.pullFocusAt(60, 50));
@@ -777,6 +784,15 @@ test("stage_interact maps letterboxed coordinates, hit-tests SAM regions, and dr
   assert.equal(interactor.getState({shot_id: "shot_2", url: "shot_2.jpg"}).focusTarget, null);
   assert.ok(updates >= 1);
   interactor.unbind();
+
+  const {readFileSync} = await import("node:fs");
+  const stageSrc = readFileSync(new URL("../h3_ui/drama3/page/stage.js", import.meta.url), "utf8");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const mixSrc = readFileSync(new URL("../h3_ui/drama3/page/mix.js", import.meta.url), "utf8");
+  assert.ok(stageSrc.includes("interaction?.parallax === false"));
+  assert.ok(stageSrc.includes("parallax_scale: 0"));
+  assert.ok(webgpuSrc.includes("1440 / Math.max(1, stillSlot.width, stillSlot.height)"));
+  assert.ok(mixSrc.includes('id: "stage-3d-look"'));
 });
 
 test("camera moves deliver organic Steadicam arcs, handheld micro-roll, and rotational impact impulse", () => {

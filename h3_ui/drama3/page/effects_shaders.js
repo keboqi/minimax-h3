@@ -614,7 +614,8 @@ fn parallaxContainUv(
   if (shiftLen <= 0.0003) {
     return ParallaxHit(baseUv, baseUv, rawBase.z, 0.0, 0.0);
   }
-  let maxShift = 0.0215 * strength;
+  let maxDim = max(res.x, res.y);
+  let maxShift = min(0.0215, max(0.0085, 20.0 / max(640.0, maxDim))) * strength;
   if (shiftLen > maxShift) {
     viewShift = viewShift * (maxShift / shiftLen);
   }
@@ -712,11 +713,11 @@ fn parallaxContainUv(
 
   let cliff = dAfter - dBefore;
   let gapOpenPx = (clampedLen * max(0.0, cliff)) / max(1e-6, texelStep);
-  let motionActive = smoothstep(0.45, 1.8, gapOpenPx);
+  let motionActive = smoothstep(0.65, 2.4, gapOpenPx);
 
   // 1) Direct cliff / stretched side-wall hit & immediate retreating-edge transition.
-  let cliffW = smoothstep(0.055, 0.115, cliff);
-  let belowFg = smoothstep(0.004, 0.026, dAfter - finalD);
+  let cliffW = smoothstep(0.060, 0.135, cliff);
+  let belowFg = smoothstep(0.010, 0.055, dAfter - finalD);
   let wallDisocc = cliffW * belowFg * motionActive;
 
   // 2) Retreating-silhouette halo feather (3-6px outside a disoccluding edge).
@@ -1804,7 +1805,8 @@ fn sampleScene(
   let radial = (uv - vec2f(0.5)) * dist.z;
   var rgb = sampleRgbWithCa(tex, tuv, radial, dist.z);
   if (allowCrisp) {
-    rgb = sampleCrispStill(tex, tuv, texSize, rgb);
+    let crispRgb = sampleCrispStill(tex, tuv, texSize, rgb);
+    rgb = mix(crispRgb, rgb, smoothstep(0.0, 0.25, mapped.disocc));
   }
 
   var useBgForDof = false;
@@ -1820,7 +1822,7 @@ fn sampleScene(
     } else {
       bgRgb = sampleRgbWithCa(tex, mapped.bgUv, radial, dist.z);
     }
-    rgb = mix(rgb, bgRgb, mapped.disocc);
+    rgb = mix(rgb, bgRgb, smoothstep(0.0, 1.0, mapped.disocc));
   }
 
   var zCenter = dp.subjectZ;
@@ -3471,7 +3473,7 @@ fn fsBgSeed(in: VSOut) -> @location(0) vec4f {
   let cRgb = textureSampleLevel(texA, prepSampler, uv, 0.0).rgb;
 
   // Eroded halo radius clears wispy backlit hair / anti-aliased edge bleed outside foreground cliffs.
-  let rHalo = max(3.5, maxDim * 0.0058);
+  let rHalo = max(3.5, maxDim * 0.0072);
   let rMid = max(8.0, maxDim * 0.0105);
   let rFar = max(14.0, maxDim * 0.0185);
 

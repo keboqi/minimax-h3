@@ -657,7 +657,7 @@ function syncParallaxPrep(name, stillSlot, depthSlot, depthMeta, { needBg = true
     }
   }
   if (needBgNow) {
-    const bgScale = Math.min(1.0, 960 / Math.max(1, stillSlot.width, stillSlot.height));
+    const bgScale = Math.min(1.0, 1440 / Math.max(1, stillSlot.width, stillSlot.height));
     const bgW = Math.max(32, Math.round(stillSlot.width * bgScale));
     const bgH = Math.max(32, Math.round(stillSlot.height * bgScale));
     if (!bg || bg.width !== bgW || bg.height !== bgH) {
@@ -1242,8 +1242,8 @@ function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
 }
 
 function syncShotPrepPair(back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta, backCam, frontCam, pointer, encoder) {
-  const backNeedBg = parallaxMotionActive(backCam, pointer);
-  const frontNeedBg = parallaxMotionActive(frontCam, pointer);
+  const backNeedBg = parallaxMotionActive(backCam, pointer) && (backDepthMeta?.parallax_scale ?? 1) > 0.01;
+  const frontNeedBg = parallaxMotionActive(frontCam, pointer) && (frontDepthMeta?.parallax_scale ?? 1) > 0.01;
   let backPrep = null;
   let frontPrep = null;
   if (back && backDepth) {

@@ -120,10 +120,19 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
       visualSource() === "stills" ? h("span", {id: "effects-engine", class: "muted small"}, "FX · Idle") : null,
       visualSource() === "stills" && stageInteraction ? (() => {
         const interact = stageInteraction();
-        const curMode = interact?.getMode?.() || "parallax";
+        const curMode = interact?.getMode?.() || "off";
+        const parallaxOn = Boolean(interact?.getParallax?.());
         return h("div", {class: "seg stage-interact-seg", id: "stage-interact-mode", role: "group", "aria-label": "Interactive stage mode"},
+          h("button", {
+            type: "button",
+            id: "stage-3d-look",
+            "data-parallax": "toggle",
+            "aria-pressed": String(parallaxOn),
+            disabled: !effectsOn,
+            title: "Toggle 2.5D depth parallax movement (Off by default for sharpest fullscreen)",
+            onclick: () => interact?.setParallax?.(!interact.getParallax?.()),
+          }, "3D Look"),
           [
-            ["parallax", "3D Look", "Move cursor for 2.5D depth parallax (Shift+click to focus, Alt+move for 3D light)"],
             ["focus", "Focus", "Click any depth or segmented object to pull optical focus"],
             ["light", "3D Light", "Move cursor to relight the 3D scene with live depth-map shadows"],
           ].map(([id, label, tip]) => h("button", {
@@ -132,7 +141,7 @@ export function createMix({state, $, h, API, STATUS_LABELS, FILTERS, ICONS, take
             "aria-pressed": String(curMode === id),
             disabled: !effectsOn,
             title: tip,
-            onclick: () => interact?.setMode?.(id),
+            onclick: () => interact?.setMode?.(interact.getMode?.() === id ? "off" : id),
           }, label)));
       })() : null,
       visualSource() === "stills" && stageInteraction ? h("button", {

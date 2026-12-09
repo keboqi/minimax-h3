@@ -162,6 +162,7 @@ export function formatDepthLabel(z, region = null) {
 }
 
 export const INTERACT_MODES = {
+  off: 0,
   parallax: 0,
   light: 1,
   focus: 2,
@@ -169,8 +170,8 @@ export const INTERACT_MODES = {
 
 /**
  * Interactive pointer controller for a Sound Stage playback or preview stage.
- * Drives spring-smoothed 3D parallax, 3D cursor relighting, optical click-to-focus,
- * and pixel-accurate SAM object inspection without touching headless exports.
+ * Drives toggleable 2.5D pointer look-around parallax, 3D cursor relighting,
+ * optical click-to-focus, and pixel-accurate SAM object inspection without touching headless exports.
  */
 export function createStageInteractor({
   getShot,
@@ -179,9 +180,11 @@ export function createStageInteractor({
   onUpdate = () => {},
   onHoverRegion = null,
   onFocusChange = null,
-  initialMode = "parallax",
+  initialMode = "off",
+  initialParallax = false,
 } = {}) {
   let mode = initialMode;
+  let parallaxEnabled = Boolean(initialParallax);
   let stageEl = null;
   let hovering = false;
   let altHeld = false;
@@ -201,7 +204,7 @@ export function createStageInteractor({
   const shotKeyOf = (shot) => shot ? `${shot.shot_id ?? shot.index ?? ""}:${shot.url ?? ""}` : "";
 
   function effectiveModeId() {
-    if (altHeld && mode === "parallax") return INTERACT_MODES.light;
+    if (altHeld && (mode === "off" || mode === "parallax")) return INTERACT_MODES.light;
     return INTERACT_MODES[mode] ?? 0;
   }
 
@@ -287,9 +290,11 @@ export function createStageInteractor({
     targetU = info.stageU;
     targetV = info.stageV;
     const activeMode = effectiveModeId();
-    const parallaxGain = activeMode === INTERACT_MODES.focus ? 0.25 : activeMode === INTERACT_MODES.light ? 0.38 : 1;
-    targetPx = info.inside ? (info.u - 0.5) * 2 * parallaxGain : 0;
-    targetPy = info.inside ? (info.v - 0.5) * 2 * parallaxGain : 0;
+    const parallaxGain = !parallaxEnabled ? 0
+      : activeMode === INTERACT_MODES.focus ? 0.25
+        : activeMode === INTERACT_MODES.light ? 0.38 : 1;
+    targetPx = (info.inside && parallaxEnabled) ? (info.u - 0.5) * 2 * parallaxGain : 0;
+    targetPy = (info.inside && parallaxEnabled) ? (info.v - 0.5) * 2 * parallaxGain : 0;
     targetActive = info.inside ? 1 : 0;
     if (info.z > 0) ptrDepthZ = info.z;
     const prevId = hoveredRegion?.id ?? null;
@@ -350,6 +355,19 @@ export function createStageInteractor({
     onUpdate();
   }
 
+  function setParallax(on) {
+    const next = Boolean(on);
+    if (parallaxEnabled === next) return;
+    parallaxEnabled = next;
+    if (!next) {
+      targetPx = 0;
+      targetPy = 0;
+      curPx = 0;
+      curPy = 0;
+    }
+    onUpdate();
+  }
+
   function bind(element) {
     unbind();
     stageEl = element;
@@ -393,6 +411,7 @@ export function createStageInteractor({
       : null;
     return {
       mode,
+      parallax: parallaxEnabled,
       pointer,
       focusZ: focusTarget ? curFocusZ : 0,
       focusTarget,
@@ -405,6 +424,8 @@ export function createStageInteractor({
     unbind,
     setMode,
     getMode: () => mode,
+    setParallax,
+    getParallax: () => parallaxEnabled,
     pullFocusAt,
     clearFocus,
     inspectPoint,

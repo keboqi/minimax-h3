@@ -1,6 +1,7 @@
 import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
 import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
+import {readPref, writePref} from "./layout.js";
 import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
 import {createStageInteractor, formatDepthLabel} from "./stage_interact.js";
 
@@ -107,6 +108,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
 
   let lastInteractStageEl = null;
   let lastInteractMode = null;
+  let lastInteractParallax = null;
   let lastHoverMaskUrl = "";
   let lastHudText = "";
 
@@ -117,15 +119,19 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const focusPin = $("stage-focus-pin");
     const resetBtn = $("stage-reset-focus");
     const mode = stageInteractor.getMode();
+    const parallaxOn = stageInteractor.getParallax();
     if (stageEl && stageEl.dataset.interactMode !== mode) stageEl.dataset.interactMode = mode;
-    if (mode !== lastInteractMode || stageEl !== lastInteractStageEl) {
+    if (mode !== lastInteractMode || parallaxOn !== lastInteractParallax || stageEl !== lastInteractStageEl) {
       if (stageEl !== lastInteractStageEl) {
         lastHoverMaskUrl = "";
         lastHudText = "";
       }
       lastInteractMode = mode;
+      lastInteractParallax = parallaxOn;
       lastInteractStageEl = stageEl;
-      for (const btn of document.querySelectorAll("#stage-interact-mode button")) {
+      const lookBtn = $("stage-3d-look");
+      if (lookBtn) lookBtn.setAttribute("aria-pressed", String(parallaxOn));
+      for (const btn of document.querySelectorAll("#stage-interact-mode button[data-mode]")) {
         btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
       }
     }
@@ -156,7 +162,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     }
     if (hud) {
       let text = "";
-      if (hoverInfo?.inside && (mode !== "parallax" || hoverRegion)) {
+      if (hoverInfo?.inside && (mode === "focus" || mode === "light" || hoverRegion)) {
         const label = formatDepthLabel(hoverInfo.z, hoverRegion);
         if (label) {
           text = mode === "focus" ? `${label} · Click to focus`
@@ -181,12 +187,21 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     onUpdate: () => sync(),
     onHoverRegion: (region, info) => updateStageInteractUi(region, info),
     onFocusChange: () => updateStageInteractUi(),
+    initialMode: "off",
+    initialParallax: readPref("3d-look", false) === true,
   });
 
   const stageInteraction = {
     getMode: () => stageInteractor.getMode(),
     setMode: (nextMode) => {
       stageInteractor.setMode(nextMode);
+      updateStageInteractUi();
+    },
+    getParallax: () => stageInteractor.getParallax(),
+    setParallax: (on) => {
+      const next = Boolean(on);
+      writePref("3d-look", next);
+      stageInteractor.setParallax(next);
       updateStageInteractUi();
     },
     clearFocus: () => {
