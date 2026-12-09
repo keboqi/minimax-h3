@@ -724,9 +724,8 @@ function paintShotStack(target, scratch, matte, image, layers, seconds, cue, see
     const {preset, mode} = layer;
     const atmosphere = atmosphereEffects.has(preset);
     if (!atmosphere && !lightEffects.has(preset)) continue;
-    const urls = layerMaskUrls(layer);
-    const masks = urls.map((url) => maskImages.get(url)?.image).filter((img) => img?.naturalWidth);
-    if (mode !== "full_frame" && (!masks.length || masks.length !== urls.length)) continue;
+    const masks = layer.maskImages;
+    if (mode !== "full_frame" && (!masks.length || masks.length !== layer.maskUrls.length)) continue;
     scratch.clearRect(0, 0, w, h);
     paintLayer2D(scratch, atmosphere ? [preset] : [], atmosphere ? [] : [preset], seconds, cue, w, h, seed, cam, lightCue, layer);
     if (mode !== "full_frame" && masks.length) {
@@ -751,29 +750,29 @@ function paintShotStack(target, scratch, matte, image, layers, seconds, cue, see
   }
 }
 
-function paintEnhancedScene(canvas, scene, effects, t, cue, fading) {
+function paintEnhancedScene(canvas, scene, t, width, height) {
   clearWebGPU(canvas);
   const ctx = canvas.getContext("2d");
   if (!ctx) return false;
-  const width = Math.max(1, Math.round(canvas.clientWidth));
-  const height = Math.max(1, Math.round(canvas.clientHeight));
+  const {layers, backLayers, fading, cueElapsed: cue} = scene;
   const scale = Math.min(1, 1280 / Math.max(width, height));
   const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
   if (!stackBuffers.has(canvas)) {
-    stackBuffers.set(canvas, Array.from({length: 4}, () => canvas.ownerDocument.createElement("canvas").getContext("2d")));
+    stackBuffers.set(canvas, Array.from({length: 3}, () => canvas.ownerDocument.createElement("canvas").getContext("2d")));
   }
-  const [back, front, layer, matte] = stackBuffers.get(canvas);
-  for (const context of [ctx, back, front, layer, matte]) sizeCanvas(context.canvas, w, h);
+  const [front, layer, matte] = stackBuffers.get(canvas);
+  sizeCanvas(canvas, w, h);
+  sizeCanvas(layer.canvas, w, h);
+  sizeCanvas(matte.canvas, w, h);
   const lightCue = scene?.lightningCueElapsed ?? -1;
   const backLightCue = scene?.backLightningCueElapsed ?? -1;
-  paintShotStack(back, layer, matte, scene.stillBack,
-    fading ? scene.backLayers ?? fullFrame(scene.backEffects) : scene.layers ?? fullFrame(effects),
+  paintShotStack(ctx, layer, matte, scene.stillBack, fading ? backLayers : layers,
     fading ? scene.backElapsed : t, fading ? scene.backCueElapsed : cue,
     fading ? scene.backShotIndex : scene.shotIndex, fading ? scene.backCam : scene.cam,
     fading ? backLightCue : lightCue);
-  ctx.drawImage(back.canvas, 0, 0);
   if (fading) {
-    paintShotStack(front, layer, matte, scene.stillFront, scene.layers ?? fullFrame(effects),
+    sizeCanvas(front.canvas, w, h);
+    paintShotStack(front, layer, matte, scene.stillFront, layers,
       t, cue, scene.shotIndex, scene.cam, lightCue);
     ctx.save();
     ctx.globalAlpha = clamp01(scene.fadeMix);
@@ -784,9 +783,7 @@ function paintEnhancedScene(canvas, scene, effects, t, cue, fading) {
 }
 
 export function paintEffects(canvas, effects, seconds, showBackend, scene = null) {
-  const { atmospheres, lights } = splitEffects(effects);
   const fading = Boolean(scene?.fading && (scene?.fadeMix ?? 1) < 1);
-  const { atmospheres: backAtmospheres, lights: backLights } = splitEffects(fading ? scene?.backEffects : null);
   const width = Math.max(1, Math.round(canvas.clientWidth));
   const height = Math.max(1, Math.round(canvas.clientHeight));
   const t = Math.max(0, seconds);
@@ -800,9 +797,7 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     if (gpuStatus() === "idle" || gpuStatus() === "ready") {
       probeWebGPU(repaintLast);
     }
-    const gpuLayers = attachLayerAssets(scene?.layers ?? fullFrame(effects));
-    const gpuBackLayers = fading ? attachLayerAssets(scene?.backLayers ?? fullFrame(scene?.backEffects)) : null;
-    const gpuScene = {
+    const layerScene = {
       ...scene,
       fading,
       cueElapsed: cueT,
@@ -810,19 +805,20 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
       backDepthImage,
       regionAssets: attachRegionAssets(scene?.regions),
       backRegionAssets: fading ? attachRegionAssets(scene?.backRegions) : null,
-      layers: gpuLayers,
-      backLayers: gpuBackLayers,
+      layers: attachLayerAssets(scene?.layers ?? fullFrame(effects)),
+      backLayers: fading ? attachLayerAssets(scene?.backLayers ?? fullFrame(scene?.backEffects)) : null,
     };
-    if (renderWebGPULayers(canvas, gpuLayers, t, width, height, gpuScene)) {
+    if (renderWebGPULayers(canvas, layerScene.layers, t, width, height, layerScene)) {
       showBackend?.("WebGPU");
       return;
     }
-    clearWebGPU(canvas);
-    const painted = paintEnhancedScene(canvas, scene, effects, t, cueT, fading);
+    const painted = paintEnhancedScene(canvas, layerScene, t, width, height);
     showBackend?.(painted ? "Canvas 2D" : "Unavailable");
     return;
   }
 
+  const { atmospheres, lights } = splitEffects(effects);
+  const { atmospheres: backAtmospheres, lights: backLights } = splitEffects(fading ? scene?.backEffects : null);
   const ptrActive = pointerEngaged(scene?.pointer);
   const hasDepthCam = Boolean(
     (depthImage && (scene?.depthMeta?.depth_strength ?? 1) > 0.01 && (scene?.depthMeta?.focus_z || ptrActive || camMoves(scene?.cam, effects))) ||
