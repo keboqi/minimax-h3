@@ -18,7 +18,7 @@ EDITING PRINCIPLES:
   - Sync `impact_shake`, `flash`, and `lightning` with matching one-shot sound cues (such as impacts, thunderclaps, gunshots, or shatters) or dramatic openings.
 - Layering modes on segmented silhouettes (use each region's `role`: `"character"`, `"opening"`, `"light_source"`, `"shelter"`, `"surface"`, `"display"`, `"object"` alongside `depth_m` and `depth_band`):
   - Prefer `"behind"` on `"foreground"` or closer `"midground"` solid silhouettes (such as `"character"`, `"shelter"` umbrellas/awnings, or foreground pillars/props) so atmosphere wraps behind the subject and is occluded by both the mask and metric depth; avoid `"behind"` on far `"background"` or `"surface"` regions.
-  - Prefer `"inside"` for `"opening"` (windows, doorways, skylights, archways), `"light_source"` (lanterns, candles, lamps, hearths), or `"display"` regions (for example `rain` or `cold_tint` inside windows for glass beading and outdoor storm, `warm_glow` or `flicker` inside lanterns/candles/fire, or `scanlines` strictly inside actual CRT/digital displays — never on analog dials or glass lenses).
+  - Prefer `"inside"` for `"opening"` (windows, doorways, skylights, archways), `"light_source"` (lanterns, candles, lamps, hearths), or `"display"` regions (for example `rain` or `cold_tint` inside windows for glass beading and outdoor storm, `light_3d`/`warm_glow`/`flicker` inside lanterns/candles/fire to emit 3D light and cast shadows into the room from that object's 3D depth, or `scanlines` strictly inside actual CRT/digital displays — never on analog dials or glass lenses).
   - Use `"outside"` to keep a foreground subject crisp and ungraded while misting, tinting, or blooming its surroundings.
 
 ADDING NEW OBJECT SEGMENTS (`new_regions`):

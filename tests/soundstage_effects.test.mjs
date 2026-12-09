@@ -906,7 +906,7 @@ test("3D camera moves drive viewpoint orbitX/orbitY and resolveShotFocusDepthMet
     focus_centers: [[0.3, 0.6], [0.7, 0.3]],
   }];
   const startFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.05, 0.2, ["dolly_focus"]);
-  const midFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.45, 1.8, ["dolly_focus"]);
+  const midFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.38, 1.5, ["dolly_focus"]);
   const endFocus = resolveShotFocusDepthMeta(meta, layers, null, 0.9, 3.6, ["dolly_focus"]);
   assert.equal(startFocus.focus_z, 1.5);
   assert.ok(midFocus.focus_z > 1.5 && midFocus.focus_z < 12.0, `expected smooth diopter focus pull, got ${midFocus.focus_z}`);

@@ -413,10 +413,10 @@ export function resolveShotFocusDepthMeta(depthMeta, layers, focusCues, progress
     if (mode === "shallow") {
       mixAmt = 1;
     } else if (mode === "rack_in") {
-      mixAmt = easeInOut((t - 0.08) / 1.12);
+      mixAmt = easeInOut((t - 0.08) / 0.95);
     } else {
-      // Hold Plane A briefly (0..16%), pull smoothly across 16..74%, settle crisp on Plane B (74..100%).
-      mixAmt = easeInOut((p - 0.16) / 0.58);
+      // Hold Plane A cleanly (0..24%), snap smoothly across empty air (24..52%), lock crisp on Plane B (52..100%).
+      mixAmt = easeInOut((p - 0.24) / 0.28);
     }
     const focusZ = diopterLerp(zStart, zEnd, mixAmt);
     const nextMeta = { ...depthMeta, focus_z: focusZ, explicit_focus_pull: true };

@@ -1125,6 +1125,7 @@ function writeShotUniformSlot(slotIdx, {
 
 const IMAGE_ATMOSPHERE = new Set(["rain", "fog", "embers", "sunbeams", "smoke", "underwater"].map((id) => ATMO_IDS[id]));
 const IMAGE_LIGHT = new Set(Object.values(LIGHT_IDS).filter((id) => id !== LIGHT_IDS.vignette));
+const EMITTER_LIGHT_IDS = new Set([LIGHT_IDS.light_3d, LIGHT_IDS.warm_glow, LIGHT_IDS.flicker, LIGHT_IDS.env_light]);
 
 export function camMoves(cam, effects = null) {
   return Boolean(
@@ -1163,13 +1164,16 @@ const usesImage = (atmo, light, cam, hasDepth, rackActive, pointer, hasRegions =
   (Boolean(hasRegions) && atmo > 0) ||
   (Boolean(hasDepth) && (atmo > 0 || light > 0 || camMoves(cam) || pointerEngaged(pointer)));
 
-function scaleTargetDims(w, h, back, front, texMode) {
+function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
   if (texMode) {
-    const maxDim = Math.min(1920, Math.max(1280, back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0));
-    const ratio = Math.min(globalThis.devicePixelRatio || 1, maxDim / Math.max(w, h));
+    const baseMax = Math.max(1280, back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0);
+    const maxDim = layerCount >= 3 ? Math.min(1280, baseMax) : layerCount >= 2 ? Math.min(1440, baseMax) : Math.min(1920, baseMax);
+    const rawDpr = globalThis.devicePixelRatio || 1;
+    const dprCap = layerCount >= 3 ? 1.15 : layerCount >= 2 ? 1.25 : rawDpr;
+    const ratio = Math.min(Math.min(rawDpr, dprCap), maxDim / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
   }
-  const ratio = Math.min(1, 960 / Math.max(w, h));
+  const ratio = Math.min(1, 960 / Math.max(1, w, h));
   return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
 }
 
@@ -1389,7 +1393,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     return false;
   }
 
-  [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1);
+  const activeLayerCount = (layers || []).filter((l) => ATMO_IDS[l.preset] || LIGHT_IDS[l.preset]).length;
+  [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
@@ -1431,10 +1436,12 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
     const depthView = prepSlot?.refinedDepth?.view || depthSlot?.view;
     const bgView = prepSlot?.bgReady ? prepSlot.bg?.view : null;
     const normalAoView = prepSlot?.normalAo?.view || null;
-    const hasFullFrameEffect = Boolean(shotRegions?.length && (shotLayers || []).some(
-      (l) => (MASK_MODE_IDS[l.mode || "full_frame"] ?? 0) === 0 && (ATMO_IDS[l.preset] || LIGHT_IDS[l.preset])
-    ));
-    const sceneSeg = hasFullFrameEffect
+    const hasSceneSegEffect = Boolean(shotRegions?.length && (shotLayers || []).some((l) => {
+      const m = MASK_MODE_IDS[l.mode || "full_frame"] ?? 0;
+      return (m === 0 && (ATMO_IDS[l.preset] || LIGHT_IDS[l.preset])) ||
+        (m === 1 && Boolean(depthSlot) && EMITTER_LIGHT_IDS.has(LIGHT_IDS[l.preset]));
+    }));
+    const sceneSeg = hasSceneSegEffect
       ? syncSceneRegionsTexture(hostCanvas.ownerDocument, shotRegions, depthMeta, stillSlot.width, stillSlot.height)
       : null;
     const baseSlot = nextSlot++;
@@ -1467,20 +1474,25 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       const lightId = LIGHT_IDS[preset] || 0;
       if (!atmoId && !lightId) continue;
       const maskModeName = layer.mode || "full_frame";
-      const maskMode = MASK_MODE_IDS[maskModeName] ?? 0;
+      const rawMaskMode = MASK_MODE_IDS[maskModeName] ?? 0;
+      const is3dEmitter = Boolean(
+        rawMaskMode === 1 && depthSlot && atmoId === 0 && EMITTER_LIGHT_IDS.has(lightId)
+      );
+      const maskMode = is3dEmitter ? 4 : rawMaskMode;
       let maskEntry = null;
-      if (maskMode > 0 && layer.maskImages?.length) {
+      if (!is3dEmitter && rawMaskMode > 0 && layer.maskImages?.length) {
         maskEntry = syncMaskTexture(hostCanvas.ownerDocument, layer.maskImages, layer.feather, layer.maskUrls);
       }
-      if (maskMode > 0 && !maskEntry) continue;
+      if (!is3dEmitter && rawMaskMode > 0 && !maskEntry) continue;
       const intensity = layer.intensity ?? 1;
       const maskRefZ = layer.region_depth_m ?? 0;
-      const anchor = resolveLayerAnchor(layer, maskMode);
+      const anchor = resolveLayerAnchor(layer, rawMaskMode);
       const lightColor = lightId > 0 ? parseLightColor(layer.color) : null;
       const lightStyle = lightId > 0 ? resolveLayerLightStyle(layer) : null;
       const prev = resolvedLayers.length ? resolvedLayers[resolvedLayers.length - 1] : null;
       if (
         prev &&
+        !is3dEmitter &&
         prev.atmoId > 0 && prev.lightId === 0 &&
         atmoId === 0 && lightId > 0 &&
         prev.maskMode === maskMode &&
@@ -1504,8 +1516,8 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
       if (slot >= MAX_UNIFORM_SLOTS) return null;
       if (!scratchRt) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba8unorm");
       const dstRt = currentRt === rtA ? scratchRt : rtA;
-      const useSceneSeg = item.maskMode === 0 && Boolean(sceneSeg);
-      const boundMaskView = item.maskMode > 0 ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
+      const useSceneSeg = (item.maskMode === 0 || item.maskMode === 4) && Boolean(sceneSeg);
+      const boundMaskView = (item.maskMode > 0 && item.maskMode < 4) ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);
       const isDirectOpaque = directPresent && prefix === "back" && li === resolvedLayers.length - 1;
       writeShotUniformSlot(slot, {
         w, h,
