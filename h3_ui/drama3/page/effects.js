@@ -492,8 +492,11 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
     const atmoId = ATMO_IDS[atmospheres[0]] || 0;
     const lightId = LIGHT_IDS[lights[0]] || 0;
     const depthImage = readyDepthImage(options.depthUrl);
+    const pointer = options.pointer || null;
+    const explicit3d = Boolean(effects?.includes?.("look_3d") || effects?.includes?.("dolly_focus"));
     const hasDepthCam = Boolean(
-      depthImage && (options.depthMeta?.depth_strength ?? 1) > 0.01 && camMoves(camera, effects)
+      depthImage && (options.depthMeta?.depth_strength ?? 1) > 0.01 &&
+      (camMoves(camera, effects) || pointerEngaged(pointer) || options.focusZ > 0)
     );
     if ((atmoId || lightId || hasDepthCam) && isSingleLayerPair(atmospheres, lights, atmoId, lightId)) {
       if (gpuStatus() === "idle") probeWebGPU(options.onReady);
@@ -501,9 +504,15 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
       const h = Math.max(1, Math.round(canvas.clientHeight || canvas.height || 360));
       const t = Math.max(0, seconds);
       const progress = clamp01(seconds / Math.max(0.001, duration));
-      const resolvedDepthMeta = options.depthMeta
+      let resolvedDepthMeta = options.depthMeta
         ? resolveShotFocusDepthMeta(options.depthMeta, null, null, progress, t, effects)
         : null;
+      if (resolvedDepthMeta && options.focusZ > 0) {
+        resolvedDepthMeta = { ...resolvedDepthMeta, focus_z: options.focusZ };
+      }
+      if (resolvedDepthMeta && options.parallax === false && !explicit3d) {
+        resolvedDepthMeta = { ...resolvedDepthMeta, parallax_scale: 0 };
+      }
       if (renderWebGPU(canvas, atmoId, lightId, t, w, h, {
         stillBack: image,
         cam: camera,
@@ -513,6 +522,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
         depthMeta: resolvedDepthMeta,
         regionAssets: attachRegionAssets(options.regions),
         rackActive: Boolean(effects?.includes?.("rack_focus") || effects?.includes?.("dolly_focus")),
+        pointer,
         progress,
       })) {
         return;

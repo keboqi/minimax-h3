@@ -219,7 +219,7 @@ function setAccentColor(set, colors, catalog) {
 export function createEffectsPass({state, $, h, call, copy, writer, interrupt, busy}) {
   let project, selected, mode, draftSets, pasted = "", includeManual = false;
   let shotDirection = "", shotPasted = "", appliedProposalId = null, beforeProposalSets = null, showBeforeProposal = false;
-  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, previewLightProbe = false, playFrame = null;
+  let before = false, refine, frameTime = 0, showSegments = false, showDepth = false, previewParallax = false, previewLightProbe = false, playFrame = null;
   let previewInteractor = null;
   const cloneSets = (sets) => (sets || []).map((set) => ({
     ...set,
@@ -308,6 +308,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     frameTime = 0;
     showSegments = false;
     showDepth = false;
+    previewParallax = false;
     previewLightProbe = false;
     if (!dialog().open) dialog().showModal();
     render(true);
@@ -537,7 +538,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
         onHoverRegion: updateHud,
         onFocusChange: () => updateHud(null, null),
         initialMode: previewLightProbe ? "light" : "off",
-        initialParallax: false,
+        initialParallax: previewParallax,
       });
       previewInteractor.bind(stage);
     }
@@ -619,7 +620,14 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           h("select", {"aria-label": "Preview shot", onchange: (event) => { selected = event.target.value; frameTime = 0; render(true); }},
             changed.map((item) => h("option", {value: item.shot_id, selected: item === target},
               `Shot ${shots.find((shot) => shot.shot_id === item.shot_id).index + 1}`))),
-          button(before ? "Show proposal" : "Show current", () => { before = !before; render(true); })) : null,
+          button(before ? "Show proposal" : "Show current", () => { before = !before; render(true); }),
+          stillOf(previewShot)?.depth_url ? h("button", {
+            type: "button",
+            class: "btn btn-small pass-seg-toggle",
+            "aria-pressed": String(previewParallax),
+            title: "Move cursor over the preview to inspect 2.5D depth parallax",
+            onclick: () => { previewParallax = !previewParallax; render(true); },
+          }, previewParallax ? "3D Look: On" : "3D Look") : null) : null,
         previewShot ? preview(previewShot, before ? withMasks(previewShot, previewShot.effects ?? previewShot.default) : target.layers) : null,
         h("div", {class: "pass-proposal-cards"},
           ...items.map((item) => {
@@ -1169,6 +1177,10 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           h("div", {class: "effect-options-controls"},
             h("strong", {}, `Shot ${shot.index + 1}`),
             h("div", {class: "pass-preview-toggles"},
+              hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewParallax),
+                title: "Move cursor over the preview to inspect 2.5D depth parallax & disocclusion",
+                onclick: () => { previewParallax = !previewParallax; render(true); }},
+              previewParallax ? "3D Look: On" : "3D Look") : null,
               hasDepth ? h("button", {type: "button", class: "btn btn-small pass-seg-toggle", "aria-pressed": String(previewLightProbe),
                 title: "Sweep a 3D cursor light across the depth map to inspect 3D relief & shadows",
                 onclick: () => { previewLightProbe = !previewLightProbe; render(true); }},

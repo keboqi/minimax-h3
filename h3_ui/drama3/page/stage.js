@@ -88,7 +88,8 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
     if (enabled && depthMeta && interaction?.focusZ > 0) {
       depthMeta = {...depthMeta, focus_z: interaction.focusZ};
     }
-    if (depthMeta && interaction?.parallax === false) {
+    const explicit3dMove = (list) => Boolean(list?.includes?.("look_3d") || list?.includes?.("dolly_focus"));
+    if (depthMeta && interaction?.parallax === false && !explicit3dMove(effects)) {
       depthMeta = {...depthMeta, parallax_scale: 0};
     }
     let backDepthMeta = fading && background.depth_meta
@@ -101,7 +102,7 @@ export function paintStage({back, front, overlay}, {shot, background, fading, ti
         backEffects,
       )
       : null;
-    if (backDepthMeta && interaction?.parallax === false) {
+    if (backDepthMeta && interaction?.parallax === false && !explicit3dMove(backEffects)) {
       backDepthMeta = {...backDepthMeta, parallax_scale: 0};
     }
     const pointer = enabled ? (interaction?.pointer ?? null) : null;
