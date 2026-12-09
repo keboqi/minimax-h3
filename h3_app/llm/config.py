@@ -38,7 +38,7 @@ PROVIDER_LABELS: dict[str, str] = {
 PROVIDER_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     PROVIDER_GEMINI: (
         "Hosted",
-        "Text, images, video, and audio via the Gemini API. Uses the session Gemini key or server GEMINI_API_KEY.",
+        "Text, images, video, and audio via the Gemini API. Uses the session Gemini key, GEMINI_FREE_API_KEY for light models, or GEMINI_API_KEY.",
     ),
     PROVIDER_BASALT: (
         "Local GPU",

@@ -152,7 +152,7 @@ class Translation:
                 return result
         target_model = load_llm_settings().gemini_model if self.translator == TRANSLATOR_LLM else self.model
         try:
-            with gemini.Session(gemini.api_key(self.api_key)) as session:
+            with gemini.Session(gemini.api_key(self.api_key, model=target_model)) as session:
                 payload = session.generate(target_model, [{"text": f"{instructions}\n\n{prompt}"}],
                                            generation_config={"temperature": 0.2, "maxOutputTokens": 8192,
                                                               "thinkingConfig": {"thinkingLevel": "MINIMAL"}},

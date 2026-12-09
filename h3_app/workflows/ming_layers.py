@@ -211,11 +211,12 @@ def plan_layers_with_gemini(
                 raise H3Error(f"{cfg.provider_label} returned an empty layer plan.")
             planned_count, plan = parse_planned_layers(text)
             return {"count": planned_count, "plan": plan, "mode": mode, "model": used_model}
-        key = gemini.api_key()
+        target_model = model or cfg.gemini_model
+        key = gemini.api_key(model=target_model)
         with gemini.Session(key) as session:
             parts = [session.file_part(Path(image_path)), {"text": user_text}]
             payload = session.generate(
-                model or cfg.gemini_model,
+                target_model,
                 parts,
                 generation_config={"temperature": 0.2, "maxOutputTokens": 2048},
                 system_prompt=system_prompt,

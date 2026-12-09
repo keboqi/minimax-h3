@@ -119,7 +119,7 @@ def check_translations(session_id: str, indices: list[int] | None, *, runtime,
 
     key = decisions.key_or_none(api_key)
     if key is None:
-        raise H3Error("Translation checks use Gemini Decision: set GEMINI_API_KEY on the server "
+        raise H3Error("Translation checks use Gemini Decision: set GEMINI_API_KEY (or GEMINI_FREE_API_KEY) on the server "
                       "or enter a temporary Gemini API key in Analyze.")
     session = sessions.load(runtime, session_id)
     lines = session.segments

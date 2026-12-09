@@ -332,7 +332,7 @@ def _request_drama3_batch(
             raise H3Error(f"{cfg.provider_label} returned no text.")
     else:
         chosen_model = model if model in GEMINI_PROMPT_MODELS else cfg.gemini_model
-        key = gemini.api_key(api_key)
+        key = gemini.api_key(api_key, model=chosen_model)
         config = {"temperature": 0.3, "topP": 0.9, "maxOutputTokens": 16384, "responseMimeType": "application/json"}
         with gemini.Session(key) as client:
             payload = client.generate(
@@ -452,7 +452,7 @@ def _request_drama3_refine_batch(
             raise H3Error(f"{cfg.provider_label} returned no text.")
     else:
         chosen_model = model if model in GEMINI_PROMPT_MODELS else cfg.gemini_model
-        key = gemini.api_key(api_key)
+        key = gemini.api_key(api_key, model=chosen_model)
         config = {"temperature": 0.25, "topP": 0.9, "maxOutputTokens": 16384, "responseMimeType": "application/json"}
         with gemini.Session(key) as client:
             payload = client.generate(
@@ -529,7 +529,7 @@ def _save_enhancements(
 
 
 def _has_any_gemini_key(api_key: str) -> bool:
-    return bool(str(api_key or "").strip() or gemini.session_key() or os.getenv("GEMINI_API_KEY", "").strip())
+    return bool(gemini.resolve_key(api_key, load_llm_settings().gemini_model))
 
 
 def _has_any_llm(api_key: str) -> bool:
@@ -552,7 +552,7 @@ def _require_active_llm(api_key: str) -> None:
 
             openai_compatible.api_key("", cfg.openai_base_url or None, allow_server_key_for_url=True)
             return
-    gemini.api_key(api_key)
+    gemini.api_key(api_key, model=load_llm_settings().gemini_model)
 
 
 def enhance_session_lines(

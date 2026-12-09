@@ -94,23 +94,72 @@ def session_key(owner: str | None = None) -> str:
         return _session_keys.get(target, "")
 
 
+FREE_KEY_ENV = "GEMINI_FREE_API_KEY"
+LIGHT_MODELS = frozenset({
+    "gemini-3.5-flash-lite",
+    "gemini-decision-1",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+})
+
+
+def is_light_model(model: str | None) -> bool:
+    """True when ``model`` is one of the light Gemini/Gemma/Decision models eligible for GEMINI_FREE_API_KEY."""
+    normalized = str(model or "").strip().lower()
+    if normalized.startswith("models/"):
+        normalized = normalized[len("models/"):]
+    return normalized in LIGHT_MODELS
+
+
+def free_env_key() -> str:
+    """Return the server's GEMINI_FREE_API_KEY (or lowercase gemini_free_api_key), stripped."""
+    return (os.getenv(FREE_KEY_ENV) or os.getenv(FREE_KEY_ENV.lower()) or "").strip()
+
+
+def env_key(model: str | None = None) -> str:
+    """Server env key for ``model``: GEMINI_FREE_API_KEY before GEMINI_API_KEY for light models, else GEMINI_API_KEY."""
+    paid = os.getenv("GEMINI_API_KEY", "").strip()
+    if is_light_model(model):
+        return free_env_key() or paid
+    return paid
+
+
+def resolve_key(temporary_key: str | None = None, model: str | None = None) -> str:
+    """Explicit key, else System session key, else env key for ``model`` (free key prioritized for light models)."""
+    return str(temporary_key or "").strip() or session_key() or env_key(model)
+
+
 def session_key_status(owner: str | None = None) -> dict[str, Any]:
     """Non-secret summary of the active Gemini key source for ``owner``."""
     saved = session_key(owner)
     env_set = bool(os.getenv("GEMINI_API_KEY", "").strip())
-    active_source = "session" if saved else ("env" if env_set else "none")
+    free_set = bool(free_env_key())
+    if saved:
+        active_source = "session"
+    elif env_set:
+        active_source = "env"
+    elif free_set:
+        active_source = "free_env"
+    else:
+        active_source = "none"
     return {
         "session_set": bool(saved),
         "env_set": env_set,
+        "free_env_set": free_set,
         "active_source": active_source,
         "masked": mask_key(saved) if saved else "",
     }
 
 
-def api_key(temporary_key: str | None = None) -> str:
-    """An explicit key, else this session's System key, else GEMINI_API_KEY; never stored."""
-    key = str(temporary_key or "").strip() or session_key() or os.getenv("GEMINI_API_KEY", "").strip()
+def api_key(temporary_key: str | None = None, model: str | None = None) -> str:
+    """An explicit key, else this session's System key, else GEMINI_FREE_API_KEY (for light models) / GEMINI_API_KEY."""
+    key = resolve_key(temporary_key, model)
     if not key:
+        if is_light_model(model):
+            raise H3Error(
+                "Set GEMINI_FREE_API_KEY or GEMINI_API_KEY in the server environment "
+                "or enter a temporary Gemini API key in System."
+            )
         raise H3Error(
             "Set GEMINI_API_KEY in the server environment or enter a temporary "
             "Gemini API key in System."

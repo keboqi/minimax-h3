@@ -322,7 +322,9 @@ class StoryboardHandlers(StoryboardApiHandlers):
         if not decisions.enabled():
             raise H3Error("Gemini Decision scoring is turned off (H3_DECISION=0).")
         _, chosen_key = self._gemini_review_settings(owner, {"gemini_api_key": gemini_api_key})
-        resolved_key = gemini.api_key(chosen_key)
+        resolved_key = decisions.key_or_none(chosen_key)
+        if resolved_key is None:
+            raise H3Error("Set GEMINI_API_KEY or GEMINI_FREE_API_KEY, or enter a Gemini key in System.")
 
         scheduled = 0
         already_scored = 0

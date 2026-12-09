@@ -95,7 +95,7 @@ def rewrite_story(story, connect, seconds, count, *, backend, gemini_prompt_mode
             action="storyboard expansion",
         )
     elif backend == "Gemini":
-        with gemini.Session(gemini.api_key(gemini_api_key)) as session:
+        with gemini.Session(gemini.api_key(gemini_api_key, model=gemini_prompt_model)) as session:
             payload = session.generate(
                 gemini_prompt_model, [{"text": content}], system_prompt=system_prompt,
                 generation_config={"temperature": 0.7, "maxOutputTokens": 16384,

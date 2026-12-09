@@ -604,6 +604,7 @@ Useful environment variables include `H3_MODAL_APP_NAME`,
 `H3_MODAL_VOLUME`, `H3_MODAL_MIN_CONTAINERS`,
 `H3_MODAL_SCALEDOWN_WINDOW`, and `H3_MODAL_PROXY_AUTH`. Set
 `H3_MODAL_PROXY_AUTH=1` for Modal proxy authentication.
+For hosted Gemini API calls, set `GEMINI_API_KEY` and optionally `GEMINI_FREE_API_KEY` (used ahead of `GEMINI_API_KEY` for light models `gemini-3.5-flash-lite`, `gemini-decision-1`, `gemma-4-31b-it`, and `gemma-4-26b-a4b-it`, below any System session key; add it to Modal's `custom-secret` secret to enable it on Modal).
 
 The Gradio service also exposes the full ComfyUI interface at `/comfyui/`
 on the same public URL. HTTP, uploads, and live WebSocket progress are proxied

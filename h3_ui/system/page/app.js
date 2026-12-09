@@ -525,7 +525,12 @@
       gPill.textContent = `Session key active · ${gk.masked}`;
     } else if (gk.env_set) {
       gPill.className = "pill muted-pill";
-      gPill.textContent = "Using server GEMINI_API_KEY";
+      gPill.textContent = gk.free_env_set
+        ? "Using server GEMINI_API_KEY · GEMINI_FREE_API_KEY for light models"
+        : "Using server GEMINI_API_KEY";
+    } else if (gk.free_env_set) {
+      gPill.className = "pill muted-pill";
+      gPill.textContent = "Using server GEMINI_FREE_API_KEY (light models only)";
     } else {
       gPill.className = "pill warn";
       gPill.textContent = "Not configured";

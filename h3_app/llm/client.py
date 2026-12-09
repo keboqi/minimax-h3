@@ -210,7 +210,7 @@ def complete(
     # Gemini
     if target.model not in GEMINI_PROMPT_MODELS:
         raise H3Error(f"Unsupported Gemini prompt model: {target.model}")
-    key = gemini.api_key(target.gemini_api_key)
+    key = gemini.api_key(target.gemini_api_key, model=target.model)
     parts: list[dict[str, Any]] = [{"text": user_text}]
     gen_config: dict[str, Any] = {
         "temperature": 0.6 if temperature is None else float(temperature),

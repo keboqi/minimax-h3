@@ -275,7 +275,7 @@ class SystemPageTests(unittest.TestCase):
 
     # 6. Global Session Gemini API key -----------------------------------------
     def test_session_gemini_key_is_memory_only_owner_isolated_and_propagated(self):
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "H3_DECISION": "1"}, clear=False):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GEMINI_FREE_API_KEY": "", "gemini_free_api_key": "", "H3_DECISION": "1"}, clear=False):
             initial = self.ok(self.client.get(f"{API}/gemini-key"))["gemini_key"]
             self.assertFalse(initial["session_set"])
             self.assertEqual(initial["active_source"], "none")

@@ -134,7 +134,7 @@ def _enhance_h3_prompt_with_gemini(
     try:
         if model not in GEMINI_PROMPT_MODELS:
             raise H3Error(f"Unsupported Gemini prompt model: {model}")
-        key = gemini.api_key(temporary_api_key)
+        key = gemini.api_key(temporary_api_key, model=model)
         system_prompt, media, request_text = _prepare_h3_hosted_request(
             prompt=prompt,
             mode=mode,

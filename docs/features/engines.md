@@ -4,6 +4,17 @@ LTX 2.5, MiniMax Music 3, Qwen Image 2.1, MOSS-Image, Fibo 2.0 and YuE2. Each
 shares the Create workspace, job queue, Media library and output settings with
 MiniMax H3.
 
+## Gemini API keys
+
+For light Gemini models (`gemini-3.5-flash-lite`, `gemini-decision-1`, `gemma-4-31b-it`, `gemma-4-26b-a4b-it`), key resolution follows this priority order:
+
+1. Explicit/temporary key passed by the caller or UI
+2. Session key set on the **System** page (`gemini.session_key()`)
+3. `GEMINI_FREE_API_KEY` (or lowercase `gemini_free_api_key`)
+4. `GEMINI_API_KEY`
+
+All other Gemini models (including Pro/Flash prompt models and Nano Banana image models) use: explicit/UI key > System session key > `GEMINI_API_KEY` (they never use `GEMINI_FREE_API_KEY`). On Modal deployments, add `GEMINI_FREE_API_KEY` to the `custom-secret` secret (`H3_MODAL_HF_SECRET`) in each workspace for it to take effect.
+
 ## LTX 2.5
 
 The gated LTX-2.5 distilled transformers are available as **INT8 ConvRot

@@ -255,7 +255,7 @@ def write_prompt(
     try:
         if model not in GEMINI_PROMPT_MODELS:
             raise H3Error(f"Unsupported Gemini prompt model: {model}")
-        key = gemini.api_key(temporary_api_key)
+        key = gemini.api_key(temporary_api_key, model=model)
         system_prompt = (
             system_prompt_override.strip()
             if system_prompt_override is not None

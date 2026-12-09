@@ -24,7 +24,7 @@ import requests
 from h3_app.catalog import GEMINI_API_ROOT
 
 from . import repair_json
-from .gemini import session_key
+from .gemini import env_key, session_key
 
 MODELS = ("gemma-4-31b-it", "gemma-4-26b-a4b-it")
 REQUESTS_PER_MINUTE = 30
@@ -52,7 +52,8 @@ def uses_writer_key(writer: Callable) -> Callable:
     """Run a prompt writer with its own Gemini key for the Gemma checks it makes.
 
     The writer takes ``temporary_api_key`` and ``backend``; an OpenAI-compatible
-    writer has no Gemini key to share, so Gemma falls back to GEMINI_API_KEY.
+    writer has no Gemini key to share, so Gemma falls back to the System session
+    key, then GEMINI_FREE_API_KEY, then GEMINI_API_KEY.
     """
     signature = inspect.signature(writer)
 
@@ -71,11 +72,11 @@ def enabled() -> bool:
 
 
 def _api_key() -> str:
-    return _key.get() or session_key() or os.getenv("GEMINI_API_KEY", "").strip()
+    return _key.get() or session_key() or env_key(MODELS[0])
 
 
 def current_key() -> str:
-    """The key Gemma calls use here: one a writer set with ``credentials``, else GEMINI_API_KEY."""
+    """The key Gemma calls use here: writer key, else session key, else GEMINI_FREE_API_KEY, else GEMINI_API_KEY."""
     return _api_key()
 
 

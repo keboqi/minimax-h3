@@ -265,12 +265,13 @@ def transcribe(audio: Path, *, model: str, api_key: str, target_language: str, t
                ignore_non_speech: bool, notes: str = "", style: str = "", shorten: bool = False,
                readings: bool = False, drama3_tags: bool = False) -> dict:
     """Transcribe one audio file with speaker descriptions and overlap intervals."""
-    key = gemini.api_key(api_key)
+    resolved_model = _model(model)
+    key = gemini.api_key(api_key, model=resolved_model)
     prompt = transcribe_prompt(target_language=target_language, translate=translate,
                                ignore_non_speech=ignore_non_speech, notes=notes, style=style, shorten=shorten,
                                readings=readings, drama3_tags=drama3_tags)
     with gemini.Session(key) as session:
-        raw = _generate(session, _model(model), [{"text": prompt}, session.file_part(Path(audio))],
+        raw = _generate(session, resolved_model, [{"text": prompt}, session.file_part(Path(audio))],
                         json_reply=True)
     try:
         transcript = segment_tools.parse_transcript(raw)
@@ -456,8 +457,8 @@ def rewrite(texts: list[str], *, model: str, api_key: str, language: str = "", n
             "rewrite",
             cfg.provider_label,
         )
-    key = gemini.api_key(api_key)
     resolved_model = _model(model)
+    key = gemini.api_key(api_key, model=resolved_model)
     with gemini.Session(key) as session:
         return _batch_with_bisect(
             session,
@@ -497,8 +498,8 @@ def translate(texts: list[str], *, model: str, api_key: str, target_language: st
             "translation",
             cfg.provider_label,
         )
-    key = gemini.api_key(api_key)
     resolved_model = _model(model)
+    key = gemini.api_key(api_key, model=resolved_model)
     with gemini.Session(key) as session:
         return _batch_with_bisect(
             session,
@@ -579,8 +580,8 @@ def refine(
             cfg.provider_label,
             parser=parser,
         )
-    key = gemini.api_key(api_key)
     resolved_model = _model(model)
+    key = gemini.api_key(api_key, model=resolved_model)
     with gemini.Session(key) as session:
         return _batch_with_bisect(
             session,
