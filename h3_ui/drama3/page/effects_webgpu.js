@@ -273,8 +273,8 @@ async function ensureLayerPipelines() {
     const module = gpuShaderModule;
     const layout = gpuPipelineLayout;
     layerPipelinesPromise = Promise.all([
-      createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba8unorm", "rgba16float"]),
-      createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba8unorm"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba16float", "rgba16float"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"]),
       createFragmentPipeline(device, layout, module, "vs", "fsLayer", [gpuFormat]),
       createFragmentPipeline(device, layout, module, "vs", "fsComposite", [gpuFormat]),
     ]).then(([basePipeline, layerPipeline, layerPresentPipeline, compositePipeline]) => {
@@ -1135,11 +1135,12 @@ const usesImage = (atmo, light, cam, hasDepth, rackActive, pointer, hasRegions =
 
 function scaleTargetDims(w, h, back, front, texMode, layerCount = 0) {
   if (texMode) {
-    const baseMax = Math.max(1280, back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0);
-    const maxDim = layerCount >= 3 ? Math.min(1280, baseMax) : layerCount >= 2 ? Math.min(1440, baseMax) : Math.min(1920, baseMax);
+    const stillMax = Math.max(back?.width || 0, back?.height || 0, front?.width || 0, front?.height || 0);
+    const baseMax = Math.max(1920, stillMax);
+    const maxDim = layerCount >= 4 ? Math.min(1920, baseMax) : Math.min(2560, baseMax);
     const rawDpr = globalThis.devicePixelRatio || 1;
-    const dprCap = layerCount >= 3 ? 1.15 : layerCount >= 2 ? 1.25 : rawDpr;
-    const ratio = Math.min(Math.min(rawDpr, dprCap), maxDim / Math.max(1, w, h));
+    const dprCap = layerCount >= 4 ? Math.min(rawDpr, 1.75) : Math.min(rawDpr, 2.0);
+    const ratio = Math.min(dprCap, maxDim / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio))];
   }
   const ratio = Math.min(1, 960 / Math.max(1, w, h));
@@ -1422,7 +1423,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
 
   try {
     function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1) {
-      const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba8unorm");
+      const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba16float");
       const pxRt = syncRenderTarget(`${prefix}Px`, w, h, "rgba16float");
       let currentRt = rtA;
       let scratchRt = null;
@@ -1508,7 +1509,7 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
         const item = resolvedLayers[li];
         const slot = nextSlot++;
         if (slot >= MAX_UNIFORM_SLOTS) return null;
-        if (!scratchRt) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba8unorm");
+        if (!scratchRt) scratchRt = syncRenderTarget(`${prefix}B`, w, h, "rgba16float");
         const dstRt = currentRt === rtA ? scratchRt : rtA;
         const useSceneSeg = (item.maskMode === 0 || item.maskMode === 4) && Boolean(sceneSeg);
         const boundMaskView = (item.maskMode > 0 && item.maskMode < 4) ? item.maskEntry?.view : (useSceneSeg ? sceneSeg?.view : null);

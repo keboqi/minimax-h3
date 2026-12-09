@@ -139,23 +139,23 @@ const CAMERA_MOVES = {
   look_3d: (p) => {
     const e = easeInOut(p);
     const arc = Math.sin(Math.PI * p);
-    const tx = round3(-0.65 + e * 1.3);
-    const ty = round3(-arc * 0.28);
-    const scale = round3(1.035 + arc * 0.025);
-    const angle = round3((e - 0.5) * 0.42);
+    const tx = round3(-0.40 + e * 0.80);
+    const ty = round3(-arc * 0.16);
+    const scale = round3(1.02 + arc * 0.015);
+    const angle = round3((e - 0.5) * 0.32);
     const orbitX = round3(-0.92 + e * 1.84);
-    const orbitY = round3(-arc * 0.36);
+    const orbitY = round3(-arc * 0.30);
     const css = `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
     return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
   },
   dolly_focus: (p) => {
     const e = easeInOut(p);
     const arc = Math.sin(Math.PI * p);
-    const tx = round3(-0.45 + e * 0.9);
-    const ty = round3(-arc * 0.24);
-    const scale = round3(1.015 + e * 0.065);
+    const tx = round3(-0.32 + e * 0.64);
+    const ty = round3(-arc * 0.15);
+    const scale = round3(1.01 + e * 0.045);
     const orbitX = round3(-0.74 + e * 1.48);
-    const orbitY = round3(-arc * 0.28);
+    const orbitY = round3(-arc * 0.24);
     const css = `translate(${tx}%, ${ty}%) scale(${scale})`;
     return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
   },

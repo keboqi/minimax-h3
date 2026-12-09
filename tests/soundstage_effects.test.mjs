@@ -1064,3 +1064,26 @@ test("single-region focus_regions locks focus, keeps depth/center alignment, gat
   assert.ok(webgpuSrc.replace(/\r\n/g, "\n").includes("finally {\n    layerPassOps.length = 0;\n  }"));
 });
 
+test("WebGPU pipeline preserves highlights in linear light, jitters floor splashes, avoids 720p cap, and prompts respect baked lighting", async () => {
+  const {WGSL} = await import("../h3_ui/drama3/page/effects_shaders.js");
+  const {readFileSync} = await import("node:fs");
+  const webgpuSrc = readFileSync(new URL("../h3_ui/drama3/page/effects_webgpu.js", import.meta.url), "utf8");
+  const batchPrompt = readFileSync(new URL("../prompts/prompt_soundstage_effects.txt", import.meta.url), "utf8");
+  const shotPrompt = readFileSync(new URL("../prompts/prompt_soundstage_shot_effects.txt", import.meta.url), "utf8");
+
+  assert.ok(WGSL.includes("fn srgbToLinear("));
+  assert.ok(WGSL.includes("fn linearToSrgb("));
+  assert.ok(WGSL.includes("fn loadExactTexel("));
+  assert.ok(WGSL.includes("hiProtect"));
+  assert.ok(WGSL.includes("compoundDamp"));
+  assert.ok(WGSL.includes("let jitter = (rndPos - vec2f(0.5)) * 0.50;"));
+
+  assert.ok(webgpuSrc.includes('syncRenderTarget(`${prefix}A`, w, h, "rgba16float")'));
+  assert.ok(webgpuSrc.includes('syncRenderTarget(`${prefix}B`, w, h, "rgba16float")'));
+  assert.ok(webgpuSrc.includes('createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba16float"])'));
+  assert.ok(!webgpuSrc.includes("layerCount >= 3 ? Math.min(1280, baseMax)"));
+
+  assert.match(batchPrompt, /baked lighting/i);
+  assert.match(shotPrompt, /baked lighting/i);
+});
+

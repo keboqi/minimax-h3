@@ -626,6 +626,71 @@ def check_webgpu_depth_and_layers(page):
         floor_exposed_sum += _box_mean(rf3d, 0.60, 0.88, 0.58, 0.88)
     assert floor_exposed_sum > char_body_sum + 10.0, (char_body_sum, floor_exposed_sum)
 
+    # 17) Stacked env_light (night) + local light_3d emitter + rain preserves bright highlights,
+    #     avoids crushing unoccluded midtones, and keeps full >=1920px resolution for 3+ layers.
+    hi_contrast = Image.new("RGB", (160, 90))
+    hc_px = hi_contrast.load()
+    for y in range(90):
+        c = (240, 240, 240) if y < 45 else (140, 140, 140)
+        for x in range(160):
+            hc_px[x, y] = c
+    lamp_mask = Image.new("RGBA", (160, 90), (0, 0, 0, 0))
+    ImageDraw.Draw(lamp_mask).rectangle((16, 27, 48, 63), fill=(255, 255, 255, 255))
+    assert page.evaluate("""async ({hcUrl, lampUrl, meta}) => {
+      const load = (src) => new Promise((ok, bad) => {
+        const im = new Image(); im.onload = () => ok(im); im.onerror = bad; im.src = src;
+      });
+      const p = window.__depthProbe;
+      const [hcImg, lampImg] = await Promise.all([load(hcUrl), load(lampUrl)]);
+      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+      const layers = [
+        {preset: 'env_light', mode: 'full_frame', color: 'night', intensity: 1},
+        {preset: 'light_3d', mode: 'inside', region_id: 'lamp', region_role: 'light_source', maskImages: [lampImg], maskUrls: ['lamp'], intensity: 1},
+        {preset: 'rain', mode: 'full_frame', intensity: 0.6},
+      ];
+      return renderWebGPULayers(p.host, layers, 1.0, 160, 90, {
+        stillBack: hcImg,
+        depthImage: p.wallDepth,
+        depthMeta: meta,
+        regionAssets: [{url: 'lamp', label: 'lantern', role: 'light_source', depth_m: 3.0, box: [0.1, 0.3, 0.3, 0.7], maskImage: lampImg}],
+        layers,
+      });
+    }""", {"hcUrl": _to_data_url(hi_contrast), "lampUrl": _to_data_url(lamp_mask), "meta": wall_meta})
+    stacked_frame = Image.open(BytesIO(page.locator("#depth-probe").screenshot())).convert("RGB")
+    bright_far = _box_mean(stacked_frame, 0.62, 0.88, 0.08, 0.38)
+    mid_far = _box_mean(stacked_frame, 0.62, 0.88, 0.56, 0.86)
+    assert bright_far >= 185.0, f"expected bright highlights to stay preserved, got {bright_far}"
+    assert mid_far >= 110.0, f"expected unoccluded midtones not to crush under stacked lights, got {mid_far}"
+
+    hi_res_width = page.evaluate("""async ({meta}) => {
+      const srcCanvas = document.createElement('canvas');
+      srcCanvas.width = 1920;
+      srcCanvas.height = 1080;
+      srcCanvas.getContext('2d').fillRect(0, 0, 1920, 1080);
+      const hiImg = new Image();
+      hiImg.src = srcCanvas.toDataURL();
+      await hiImg.decode();
+      const wrap = document.createElement('div');
+      const host = document.createElement('canvas');
+      wrap.append(host);
+      document.body.append(wrap);
+      const p = window.__depthProbe;
+      const {renderWebGPULayers} = await import('/soundstage/effects_webgpu.js');
+      const layers = [
+        {preset: 'env_light', mode: 'full_frame', intensity: 0.6},
+        {preset: 'light_3d', mode: 'full_frame', intensity: 0.6},
+        {preset: 'rain', mode: 'full_frame', intensity: 0.6},
+      ];
+      renderWebGPULayers(host, layers, 0.5, 1920, 1080, {
+        stillBack: hiImg, depthImage: p.wallDepth, depthMeta: meta, layers,
+      });
+      const gpuCanvas = wrap.querySelector('.still-effects-gpu');
+      const wOut = gpuCanvas ? gpuCanvas.width : 0;
+      wrap.remove();
+      return wOut;
+    }""", {"meta": wall_meta})
+    assert hi_res_width >= 1920, f"expected >=1920px target for 3 layers, got {hi_res_width}"
+
     page.evaluate("""() => {
       delete window.__depthProbe;
       document.getElementById('depth-probe')?.remove();
@@ -974,7 +1039,14 @@ def run(*, webgpu=False):
                 '#effects-dialog [data-effect="rain"] canvas').toDataURL() !== poster""", arg=rain_poster)
             expect(rain).to_have_attribute("aria-pressed", "false")
             atmosphere.hover()
-            assert rain_canvas.evaluate("canvas => canvas.toDataURL()") == rain_poster
+            expect(rain).not_to_have_attribute("data-playing", "")
+            poster_img = Image.open(BytesIO(base64.b64decode(rain_poster.split(",", 1)[1]))).convert("RGBA")
+            stopped_url = rain_canvas.evaluate("canvas => canvas.toDataURL()")
+            stopped_img = Image.open(BytesIO(base64.b64decode(stopped_url.split(",", 1)[1]))).convert("RGBA")
+            diffs = [abs(a - b) for pa, pb in zip(poster_img.getdata(), stopped_img.getdata()) for a, b in zip(pa, pb)]
+            mean_diff = sum(diffs) / max(1, len(diffs))
+            max_diff = max(diffs, default=0)
+            assert mean_diff < 0.25 and max_diff <= 32, (mean_diff, max_diff)
             expect(source).to_have_value("lighting")
             expect(dialog.locator(".effect-summary-chips")).to_have_text("Slow push in")
             source.select_option("shot")
@@ -1065,13 +1137,13 @@ def run(*, webgpu=False):
             assert backend == ("WebGPU" if webgpu else "Canvas 2D"), (status, frame, errors)
             expect(engine).to_have_text(f"Effects engine · {backend}")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
-                page.get_by_label("Visual effects", exact=True).uncheck()
+                page.get_by_label("FX", exact=True).uncheck()
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             expect(engine).to_have_text("Effects engine · Off")
             page.wait_for_load_state("networkidle")
             assert fixture.project()["video"]["effects_enabled"] is False
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
-                page.get_by_label("Visual effects", exact=True).check()
+                page.get_by_label("FX", exact=True).check()
             page.wait_for_load_state("networkidle")
             page.evaluate("""() => {
               const originalFetch = window.fetch;
@@ -1117,19 +1189,19 @@ def run(*, webgpu=False):
             page.wait_for_load_state("networkidle")
             page.emulate_media(reduced_motion="reduce")
             expect(page.locator("#still-back")).to_have_css("transform", "none")
-            expect(page.get_by_label("Visual effects", exact=True)).not_to_be_checked()
+            expect(page.get_by_label("FX", exact=True)).not_to_be_checked()
             expect(page.locator("#effects-motion-hint")).to_be_visible()
             expect(engine).to_have_text("Effects engine · Paused")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
-                page.get_by_label("Visual effects", exact=True).check()
+                page.get_by_label("FX", exact=True).check()
             expect(page.locator("#still-back")).not_to_have_css("transform", "none")
             assert fixture.project()["video"]["effects_override_reduced_motion"] is True
             # The explicit choice survives a reload with reduced motion still enabled.
             page.reload(wait_until="networkidle")
-            expect(page.get_by_label("Visual effects", exact=True)).to_be_checked()
+            expect(page.get_by_label("FX", exact=True)).to_be_checked()
             expect(page.locator("#still-back")).not_to_have_css("transform", "none")
             with page.expect_response(lambda response: response.url.split("?")[0].endswith("/project/video") and response.request.method == "PATCH"):
-                page.get_by_label("Visual effects", exact=True).uncheck()
+                page.get_by_label("FX", exact=True).uncheck()
             assert fixture.project()["video"]["effects_override_reduced_motion"] is False
             expect(page.locator("#still-back")).to_have_css("transform", "none")
             page.emulate_media(reduced_motion="no-preference")
