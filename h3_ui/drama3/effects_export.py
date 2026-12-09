@@ -1,5 +1,6 @@
 """Capture the shared Soundstage stage on the export's frame clock."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256
@@ -83,14 +84,7 @@ def _static_shot_index(timeline: list[dict], time_s: float) -> int:
     """Return the active shot index when a frame is completely static (no effects, layers, focus cues, or dissolve)."""
     if not timeline:
         return -1
-    low, high = 0, len(timeline)
-    while low < high:
-        mid = (low + high) // 2
-        if float(timeline[mid]["start"]) <= time_s:
-            low = mid + 1
-        else:
-            high = mid
-    index = max(0, low - 1)
+    index = max(0, bisect_right(timeline, time_s, key=lambda item: float(item["start"])) - 1)
     shot = timeline[index]
     fade = float(shot.get("fade") or 0.0)
     if index > 0 and fade > 0.0 and time_s + 1e-6 < float(shot["start"]) + fade:
@@ -114,9 +108,20 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
     timeline = []
     for shot, image in zip(shots, images, strict=True):
         entry = {**shot, "url": urls[image]}
+        image_parent = Path(image).parent
+        mask_dir = image_parent / MASK_FOLDER
+
+        def register_mask(mask_name: str, *, require_exists: bool = False) -> str | None:
+            mask_path = mask_dir / mask_name
+            if require_exists and not mask_path.is_file():
+                return None
+            url_path = f"/masks/{mask_name}"
+            masks_by_url[url_path] = mask_path
+            return url_path
+
         if depth_file := shot.get("depth_file"):
             depth_url = f"/depth/{depth_file}"
-            depths_by_url[depth_url] = Path(image).parent / DEPTH_FOLDER / depth_file
+            depths_by_url[depth_url] = image_parent / DEPTH_FOLDER / depth_file
             entry["depth_url"] = depth_url
         else:
             entry.pop("depth_url", None)
@@ -124,16 +129,9 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
             entry["effect_layers"] = []
             for layer in shot["effect_layers"]:
                 if files := layer.get("mask_files"):
-                    paths = []
-                    for mask in files:
-                        path = f"/masks/{mask}"
-                        masks_by_url[path] = Path(image).parent / MASK_FOLDER / mask
-                        paths.append(path)
-                    layer = {**layer, "mask_urls": paths}
+                    layer = {**layer, "mask_urls": [register_mask(mask) for mask in files]}
                 elif mask := layer.get("mask_file"):
-                    path = f"/masks/{mask}"
-                    masks_by_url[path] = Path(image).parent / MASK_FOLDER / mask
-                    layer = {**layer, "mask_url": path}
+                    layer = {**layer, "mask_url": register_mask(mask)}
                 entry["effect_layers"].append(layer)
         if "regions" in shot and isinstance(shot["regions"], list):
             entry_regions = []
@@ -143,12 +141,8 @@ def capture_frames(folder, shots, sounds, images, size, total_frames, progress=N
                 mask_name = region.get("mask")
                 if not mask_name and isinstance(region.get("url"), str):
                     mask_name = (parse_qs(urlsplit(region["url"]).query).get("file") or [None])[0]
-                if mask_name:
-                    mask_path = Path(image).parent / MASK_FOLDER / mask_name
-                    if mask_path.is_file():
-                        url_path = f"/masks/{mask_name}"
-                        masks_by_url[url_path] = mask_path
-                        entry_regions.append({**region, "url": url_path})
+                if mask_name and (url_path := register_mask(mask_name, require_exists=True)):
+                    entry_regions.append({**region, "url": url_path})
             if entry_regions:
                 entry["regions"] = entry_regions
         timeline.append(entry)

@@ -1,6 +1,6 @@
 import {effectsEnabled, effectTrack, lastAtOrBefore, preloadEffectDepths, preloadEffectMasks, preloadRegionMasks, warmUpcomingShot} from "./effects.js";
 import {openEffectsPicker} from "./effects_picker.js";
-import {createEffectsPass} from "./effects_pass.js";
+import {createEffectsPass, layerRegionIds, maskCssUrl} from "./effects_pass.js";
 import {paintStage, showStageStills, stageFrame, stageTimeline} from "./stage.js";
 import {createStageInteractor, formatDepthLabel} from "./stage_interact.js";
 
@@ -104,8 +104,6 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
   const stageResize = typeof ResizeObserver === "function" ? new ResizeObserver(() => sync()) : null;
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   reducedMotion?.addEventListener("change", () => { renderPlayer(); sync(); });
-
-  const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
 
   let lastInteractStageEl = null;
   let lastInteractMode = null;
@@ -446,7 +444,7 @@ export function createVideo({state, $, h, mixAudio, mixVideo, clock, saveVideo, 
     const effectChips = effectLayers.map((layer) => {
       const name = presets[layer.preset]?.label;
       if (!name) return null;
-      const rids = layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
+      const rids = layerRegionIds(layer);
       const names = rids.map((id) => regionsById.get(id)).filter(Boolean);
       const modeLabel = layer.mode && layer.mode !== "full_frame"
         ? `${layer.mode[0].toUpperCase()}${layer.mode.slice(1)}${names.length ? ` ${names.join(" + ")}` : ""}`

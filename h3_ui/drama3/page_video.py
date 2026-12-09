@@ -96,13 +96,7 @@ def video_settings(data: dict, engines: list) -> dict:
 
 _WARM_SOURCE_PRIORITY = {"fire": 0, "candle": 1, "lamp": 2}
 _NARRATOR_LABELS = frozenset({"narrator", "旁白", "storyteller", "story teller"})
-
-
-def _region_center(region: dict) -> tuple[float, float] | None:
-    box = region.get("box")
-    if isinstance(box, list) and len(box) == 4:
-        return (round((box[0] + box[2]) * 0.5, 4), round((box[1] + box[3]) * 0.5, 4))
-    return None
+_region_center = effects_pass.region_center
 
 
 def _refine_subject_meta(meta: dict | None, enhanced: dict | None) -> dict | None:
@@ -280,15 +274,12 @@ def stills_payload(
                 "effects": row.get("effects", []), "shot_id": shot_id}
         enhanced = by_id.get(shot_id)
         if enhanced and enhanced["image"] == item["image"] and enhanced.get("regions"):
-            person_set = set(enhanced.get("person_labels") or ("person", "woman", "man"))
-            shot["regions"] = [
-                {
-                    **effects_pass.effect_regions.describe(region, is_person=region.get("label") in person_set),
-                    "url": effects_pass.region_url(name, region["mask"]),
-                    **({"is_person": True} if region.get("label") in person_set else {}),
-                }
-                for region in enhanced["regions"]
-            ]
+            shot["regions"] = effects_pass.describe_shot_regions(
+                enhanced["regions"],
+                enhanced.get("person_labels"),
+                project=name,
+                include_person_flag=True,
+            )
         if enhanced and enhanced["image"] == item["image"] and enhanced["applied"] is not None:
             shot["effect_layers"] = effects_pass.layer_payload(name, enhanced, enhanced["applied"])
             shot["effects"] = [layer["preset"] for layer in shot["effect_layers"]]

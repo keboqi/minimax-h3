@@ -1,6 +1,8 @@
 // Deterministic Canvas 2D fallback renderer for Sound Stage visual effects.
 // Used for card thumbnails, environments without WebGPU, and Canvas 2D masked stacks.
 
+import {parseLightColor} from "./effects_webgpu.js";
+
 const fraction = (value) => value - Math.floor(value);
 const clamp01 = (value) => Math.max(0, Math.min(1, value));
 const round3 = (value) => (Math.round(value * 1000) / 1000) || 0;
@@ -134,6 +136,19 @@ function withPreservedAlpha(ctx, draw) {
   try { draw(prevAlpha); } finally { ctx.globalAlpha = prevAlpha; }
 }
 
+function fillRadial(ctx, cx, cy, r0, r1, stops, fallbackStyle, w, h) {
+  if (ctx.createRadialGradient) {
+    const grad = ctx.createRadialGradient(cx, cy, r0, cx, cy, r1);
+    for (const [offset, color] of stops) grad.addColorStop(offset, color);
+    ctx.fillStyle = grad;
+  } else if (fallbackStyle) {
+    ctx.fillStyle = fallbackStyle;
+  } else {
+    return;
+  }
+  ctx.fillRect(0, 0, w, h);
+}
+
 function paintVignette(ctx, _t, _cueT, w, h) {
   const gradient = getCachedGradient(ctx, "vignette", `${w}x${h}`, () => {
     const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.22,
@@ -150,75 +165,47 @@ function paintVignette(ctx, _t, _cueT, w, h) {
 function paintSpotlight(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
   const cx = w * (0.5 + Math.sin(t * 0.28) * 0.035) + shiftX;
   const cy = h * 0.48 + shiftY;
-  if (ctx.createRadialGradient) {
-    const shade = ctx.createRadialGradient(cx, cy, Math.min(w, h) * 0.12, cx, cy, Math.max(w, h) * 0.62);
-    shade.addColorStop(0, "rgba(6,8,14,0)");
-    shade.addColorStop(0.58, "rgba(6,8,14,0.22)");
-    shade.addColorStop(1, "rgba(6,8,14,0.56)");
-    ctx.fillStyle = shade;
-    ctx.fillRect(0, 0, w, h);
-  }
+  fillRadial(ctx, cx, cy, Math.min(w, h) * 0.12, Math.max(w, h) * 0.62, [
+    [0, "rgba(6,8,14,0)"], [0.58, "rgba(6,8,14,0.22)"], [1, "rgba(6,8,14,0.56)"],
+  ], null, w, h);
   withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const beam = ctx.createRadialGradient(cx, h * 0.36 + shiftY, 0, cx, cy, Math.max(w, h) * 0.48);
-      beam.addColorStop(0, "rgba(255,240,204,0.15)");
-      beam.addColorStop(0.55, "rgba(255,232,184,0.06)");
-      beam.addColorStop(1, "rgba(255,225,170,0)");
-      ctx.fillStyle = beam;
-    } else {
-      ctx.fillStyle = "rgba(255,240,204,0.12)";
-    }
-    ctx.fillRect(0, 0, w, h);
+    fillRadial(ctx, cx, h * 0.36 + shiftY, 0, Math.max(w, h) * 0.48, [
+      [0, "rgba(255,240,204,0.15)"], [0.55, "rgba(255,232,184,0.06)"], [1, "rgba(255,225,170,0)"],
+    ], "rgba(255,240,204,0.12)", w, h);
   });
 }
 
 function paintWarmGlow(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
   const pulse = 0.085 + Math.sin(t * 0.8) * 0.03;
   withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * (0.5 + Math.sin(t * 0.22) * 0.06) + shiftX;
-      const cy = h * (0.42 + Math.cos(t * 0.18) * 0.04) + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.72);
-      gradient.addColorStop(0, `rgba(255,196,112,${round3(pulse * 1.6)})`);
-      gradient.addColorStop(0.55, `rgba(255,162,72,${round3(pulse * 0.75)})`);
-      gradient.addColorStop(1, "rgba(255,140,50,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(255,177,85,${pulse})`;
-    }
-    ctx.fillRect(0, 0, w, h);
+    const cx = w * (0.5 + Math.sin(t * 0.22) * 0.06) + shiftX;
+    const cy = h * (0.42 + Math.cos(t * 0.18) * 0.04) + shiftY;
+    fillRadial(ctx, cx, cy, 0, Math.max(w, h) * 0.72, [
+      [0, `rgba(255,196,112,${round3(pulse * 1.6)})`],
+      [0.55, `rgba(255,162,72,${round3(pulse * 0.75)})`],
+      [1, "rgba(255,140,50,0)"],
+    ], `rgba(255,177,85,${pulse})`, w, h);
   });
 }
 
 function paintColdTint(ctx, t, _cueT, w, h) {
   const pulse = 0.09 + Math.sin(t * 0.5) * 0.02;
-  if (ctx.createRadialGradient) {
-    const gradient = ctx.createRadialGradient(w * 0.5, h * 0.35, Math.min(w, h) * 0.1,
-      w * 0.5, h * 0.5, Math.max(w, h) * 0.75);
-    gradient.addColorStop(0, `rgba(110,165,235,${round3(pulse * 0.45)})`);
-    gradient.addColorStop(1, `rgba(48,96,175,${round3(pulse * 1.45)})`);
-    ctx.fillStyle = gradient;
-  } else {
-    ctx.fillStyle = `rgba(80,130,210,${pulse})`;
-  }
-  ctx.fillRect(0, 0, w, h);
+  fillRadial(ctx, w * 0.5, h * 0.35, Math.min(w, h) * 0.1, Math.max(w, h) * 0.75, [
+    [0, `rgba(110,165,235,${round3(pulse * 0.45)})`],
+    [1, `rgba(48,96,175,${round3(pulse * 1.45)})`],
+  ], `rgba(80,130,210,${pulse})`, w, h);
 }
 
 function paintFlicker(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
   const wave = 0.5 + 0.3 * Math.sin(t * 7.3) + 0.2 * Math.sin(t * 13.1);
   const alpha = round3(0.035 + wave * 0.075);
   withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * (0.5 + Math.sin(t * 5.1) * 0.02) + shiftX;
-      const cy = h * 0.62 + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.65);
-      gradient.addColorStop(0, `rgba(255,168,76,${round3(alpha * 1.7)})`);
-      gradient.addColorStop(1, "rgba(255,120,40,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(255,160,72,${alpha})`;
-    }
-    ctx.fillRect(0, 0, w, h);
+    const cx = w * (0.5 + Math.sin(t * 5.1) * 0.02) + shiftX;
+    const cy = h * 0.62 + shiftY;
+    fillRadial(ctx, cx, cy, 0, Math.max(w, h) * 0.65, [
+      [0, `rgba(255,168,76,${round3(alpha * 1.7)})`],
+      [1, "rgba(255,120,40,0)"],
+    ], `rgba(255,160,72,${alpha})`, w, h);
   });
 }
 
@@ -243,18 +230,11 @@ function paintFilmGrain(ctx, t, _cueT, w, h) {
 function paintDreamBloom(ctx, t, _cueT, w, h, _shotSeed, shiftX, shiftY) {
   const pulse = 0.14 + Math.sin(t * 0.55) * 0.03;
   withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const cx = w * 0.5 + shiftX;
-      const cy = h * 0.45 + shiftY;
-      const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.72);
-      gradient.addColorStop(0, `rgba(250,225,245,${round3(pulse)})`);
-      gradient.addColorStop(0.6, `rgba(245,215,240,${round3(pulse * 0.55)})`);
-      gradient.addColorStop(1, "rgba(240,210,235,0)");
-      ctx.fillStyle = gradient;
-    } else {
-      ctx.fillStyle = `rgba(250,225,245,${round3(pulse * 0.6)})`;
-    }
-    ctx.fillRect(0, 0, w, h);
+    fillRadial(ctx, w * 0.5 + shiftX, h * 0.45 + shiftY, 0, Math.max(w, h) * 0.72, [
+      [0, `rgba(250,225,245,${round3(pulse)})`],
+      [0.6, `rgba(245,215,240,${round3(pulse * 0.55)})`],
+      [1, "rgba(240,210,235,0)"],
+    ], `rgba(250,225,245,${round3(pulse * 0.6)})`, w, h);
   });
 }
 
@@ -305,34 +285,16 @@ function paintSurgeFlash(effect, ctx, t, cueT, w, h, shotSeed, shiftX, shiftY, l
   });
 }
 
-const LIGHT_2D_COLORS = {
-  warm: [255, 190, 115],
-  amber: [255, 168, 76],
-  gold: [255, 226, 154],
-  white: [245, 248, 255],
-  daylight: [255, 246, 229],
-  golden_hour: [255, 173, 92],
-  dawn: [255, 191, 163],
-  dusk: [122, 136, 216],
-  night: [77, 116, 184],
-  overcast: [184, 200, 220],
-  cool: [142, 192, 255],
-  moonlight: [148, 191, 255],
-  cyan: [92, 225, 255],
-  fire: [255, 123, 54],
-  crimson: [255, 77, 77],
-  emerald: [75, 232, 176],
-  violet: [197, 139, 255],
-};
+const light2dColorCache = new Map();
 
 function resolve2dColor(color, fallback = [255, 204, 132]) {
   if (typeof color !== "string") return fallback;
-  const key = color.trim().toLowerCase();
-  if (Object.hasOwn(LIGHT_2D_COLORS, key)) return LIGHT_2D_COLORS[key];
-  if (/^#[0-9a-f]{6}$/.test(key)) {
-    return [parseInt(key.slice(1, 3), 16), parseInt(key.slice(3, 5), 16), parseInt(key.slice(5, 7), 16)];
-  }
-  return fallback;
+  const cached = light2dColorCache.get(color);
+  if (cached !== undefined) return cached || fallback;
+  const rgb = parseLightColor(color);
+  const resolved = rgb ? [Math.round(rgb[0] * 255), Math.round(rgb[1] * 255), Math.round(rgb[2] * 255)] : null;
+  if (light2dColorCache.size < 64) light2dColorCache.set(color, resolved);
+  return resolved || fallback;
 }
 
 function paintLight3d(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT = -1, layer = null) {
@@ -365,17 +327,12 @@ function paintLight3d(ctx, t, _cueT, w, h, shotSeed, shiftX, shiftY, _lightCueT 
   const cy = h * clamp01(anchorV + dy) + shiftY;
   const alpha = round3(Math.min(0.48, levelAlpha * energy));
   withComposite(ctx, "screen", () => {
-    if (ctx.createRadialGradient) {
-      const radius = Math.max(w, h) * (level === "dramatic" ? 0.56 : level === "bright" ? 0.84 : 0.68);
-      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
-      grad.addColorStop(0, `rgba(${r},${g},${b},${alpha})`);
-      grad.addColorStop(0.5, `rgba(${r},${g},${b},${round3(alpha * 0.42)})`);
-      grad.addColorStop(1, `rgba(${r},${g},${b},0)`);
-      ctx.fillStyle = grad;
-    } else {
-      ctx.fillStyle = `rgba(${r},${g},${b},${alpha})`;
-    }
-    ctx.fillRect(0, 0, w, h);
+    const radius = Math.max(w, h) * (level === "dramatic" ? 0.56 : level === "bright" ? 0.84 : 0.68);
+    fillRadial(ctx, cx, cy, 0, radius, [
+      [0, `rgba(${r},${g},${b},${alpha})`],
+      [0.5, `rgba(${r},${g},${b},${round3(alpha * 0.42)})`],
+      [1, `rgba(${r},${g},${b},0)`],
+    ], `rgba(${r},${g},${b},${alpha})`, w, h);
   });
 }
 

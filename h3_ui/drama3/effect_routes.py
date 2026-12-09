@@ -556,8 +556,7 @@ def install_effect_routes(app, *, api, export, store, gpu, runs, owner_of, sessi
                 any(type(n) not in (int, float) or not 0 <= n <= 1 for n in p) for p in points
             ):
                 raise H3Error("Mask points must be inside the image.")
-            clicks[key] = [{"x": min(width - 1, int(x * width)), "y": min(height - 1, int(y * height))}
-                           for x, y in points]
+            clicks[key] = effect_regions.norm_points_to_pixels(points, width, height)
         if not clicks["include"]:
             raise H3Error("Add at least one Include point inside the object.")
         return clicks

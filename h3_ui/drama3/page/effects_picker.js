@@ -71,6 +71,45 @@ function createHoverController(canPlay) {
   return {playHover, stopHover};
 }
 
+function buildEffectCard(h, {
+  id,
+  preset,
+  kind,
+  imageSrc,
+  className = "style-card effect-choice",
+  frameClassName = "effect-preview-frame",
+  badges = null,
+  pressed = undefined,
+  disabled = false,
+  playHover,
+  stopHover,
+  onclick,
+}) {
+  const still = h("img", {src: imageSrc, alt: "", loading: "lazy"});
+  const overlay = h("canvas", {width: 256, height: 144, "aria-hidden": "true"});
+  const posterTime = previewTime(id ? [id] : []);
+  const paint = (time) => paintCardPreview(overlay, still, id, time);
+  const playback = cardPlayback(kind, id);
+  if (id) paint(posterTime);
+  const canHover = Boolean(id && !disabled);
+  return h("button", {
+    type: "button",
+    class: className,
+    "data-effect": id,
+    "aria-label": preset.label,
+    "aria-description": preset.description,
+    ...(pressed !== undefined ? {"aria-pressed": String(pressed)} : {}),
+    ...(disabled ? {disabled: true} : {}),
+    onpointerenter: canHover ? (event) => playHover(event, still, paint, posterTime, playback) : null,
+    onpointerleave: canHover ? stopHover : null,
+    onpointercancel: canHover ? stopHover : null,
+    onclick,
+  },
+  h("span", {class: frameClassName, "aria-hidden": "true"}, still, overlay, badges),
+  h("strong", {class: "style-name"}, preset.label),
+  h("span", {class: "muted small"}, preset.description));
+}
+
 export function openEffectsPicker({h, dialog, row, orientation, presets, depthUrl = null, depthMeta = null, regions = null, openEnhanceEditor = null, save, restoreFocus}) {
   const initial = row.effects || [];
   const selected = new Map(initial.map((id) => [presets[id]?.kind, id]));
@@ -307,29 +346,21 @@ export function openEffectsPicker({h, dialog, row, orientation, presets, depthUr
     grid.setAttribute("aria-label", label);
     const options = [["", {label: "None", description: `Skip ${label.toLowerCase()} for this shot.`}],
       ...choices.filter(([, preset]) => preset.kind === kind)];
-    grid.replaceChildren(...options.map(([id, preset]) => {
-      const still = h("img", {src: scene, alt: "", loading: "lazy"});
-      const overlay = h("canvas", {width: 256, height: 144, "aria-hidden": "true"});
-      const posterTime = previewTime(id ? [id] : []);
-      const paint = (time) => paintCardPreview(overlay, still, id, time);
-      const playback = cardPlayback(kind, id);
-      if (id) paint(posterTime);
-      return h("button", {type: "button", class: "style-card effect-choice", "data-effect": id,
-        "aria-label": preset.label, "aria-description": preset.description,
-        onpointerenter: id ? (event) => playHover(event, still, paint, posterTime, playback) : null,
-        onpointerleave: id ? stopHover : null,
-        onpointercancel: id ? stopHover : null,
-        onclick: () => {
-          if (saving || (selected.get(kind) || "") === id) return;
-          if (id) selected.set(kind, id);
-          else selected.delete(kind);
-          error.textContent = "";
-          renderSelection();
-        }},
-        h("span", {class: "effect-preview-frame", "aria-hidden": "true"}, still, overlay),
-        h("strong", {class: "style-name"}, preset.label),
-        h("span", {class: "muted small"}, preset.description));
-    }));
+    grid.replaceChildren(...options.map(([id, preset]) => buildEffectCard(h, {
+      id,
+      preset,
+      kind,
+      imageSrc: scene,
+      playHover,
+      stopHover,
+      onclick: () => {
+        if (saving || (selected.get(kind) || "") === id) return;
+        if (id) selected.set(kind, id);
+        else selected.delete(kind);
+        error.textContent = "";
+        renderSelection();
+      },
+    })));
     markSelection();
   }
 
@@ -461,28 +492,23 @@ export function openEffectPresetPopup({
     const isCurrent = id === currentPreset;
     const isUsed = !isCurrent && usedPresets.has(id);
     const disabled = Boolean(blockedReasons[preset.kind]);
-    const still = h("img", {src: useShot && shotImage ? shotImage : demo(preset.kind), alt: "", loading: "lazy"});
-    const overlay = h("canvas", {width: 256, height: 144, "aria-hidden": "true"});
-    const posterTime = previewTime([id]);
-    const paint = (time) => paintCardPreview(overlay, still, id, time);
-    paint(posterTime);
     const badges = isCurrent || isUsed
       ? h("span", {class: "effect-preset-badges", "aria-hidden": "true"},
         isCurrent ? h("span", {class: "effect-preset-badge is-current"}, "Current") : null,
         isUsed ? h("span", {class: "effect-preset-badge"}, "In stack") : null)
       : null;
-    const playback = cardPlayback(preset.kind, id);
-    return h("button", {
-      type: "button",
-      class: `style-card effect-choice pass-preset-card pass-kind-${preset.kind}`,
-      "data-effect": id,
-      "aria-label": preset.label,
-      "aria-description": preset.description,
-      "aria-pressed": String(isCurrent),
+    return buildEffectCard(h, {
+      id,
+      preset,
+      kind: preset.kind,
+      imageSrc: useShot && shotImage ? shotImage : demo(preset.kind),
+      className: `style-card effect-choice pass-preset-card pass-kind-${preset.kind}`,
+      frameClassName: useShot && shotImage ? "effect-preview-frame effect-preview-shot" : "effect-preview-frame",
+      badges,
+      pressed: isCurrent,
       disabled,
-      onpointerenter: disabled ? null : (event) => playHover(event, still, paint, posterTime, playback),
-      onpointerleave: disabled ? null : stopHover,
-      onpointercancel: disabled ? null : stopHover,
+      playHover,
+      stopHover,
       onclick: () => {
         if (disabled) return;
         stopHover();
@@ -490,13 +516,7 @@ export function openEffectPresetPopup({
         dialog.close();
         onSelect(id);
       },
-    },
-    h("span", {
-      class: useShot && shotImage ? "effect-preview-frame effect-preview-shot" : "effect-preview-frame",
-      "aria-hidden": "true",
-    }, still, overlay, badges),
-    h("strong", {class: "style-name"}, preset.label),
-    h("span", {class: "muted small"}, preset.description));
+    });
   }
 
   function renderGrid() {

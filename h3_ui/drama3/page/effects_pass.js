@@ -61,18 +61,31 @@ const MODE_LABELS = {full_frame: "Full frame", inside: "Inside", outside: "Outsi
 const SEG_COLORS = 12;
 const regionColor = (index) => `var(--seg-${index % SEG_COLORS})`;
 const regionColorMap = (shot) => new Map((shot?.regions || []).map((region, index) => [region.id, regionColor(index)]));
-const maskUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
-const layerRegions = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
+export const maskCssUrl = (url) => `url("${String(url).replace(/["\\]/g, "\\$&")}")`;
+export const layerRegionIds = (layer) => layer.region_ids?.length ? layer.region_ids : (layer.region_id ? [layer.region_id] : []);
 const sameRegions = (a, b) => a.length === b.length && a.every((id, index) => id === b[index]);
 const sameAnchor = (a, b) => (!a && !b) || (Array.isArray(a) && Array.isArray(b) && a[0] === b[0] && a[1] === b[1]);
 const sameLightStyle = (a, b) => (a.color || "") === (b.color || "") && (a.light_level || "") === (b.light_level || "") && (a.light_motion || "") === (b.light_motion || "");
 const round4 = (v) => Math.round(v * 10000) / 10000;
 
+function regionBoxBounds(boxes) {
+  if (!boxes.length) return null;
+  let x0 = boxes[0][0], y0 = boxes[0][1], x1 = boxes[0][2], y1 = boxes[0][3];
+  for (let i = 1; i < boxes.length; i++) {
+    const b = boxes[i];
+    if (b[0] < x0) x0 = b[0];
+    if (b[1] < y0) y0 = b[1];
+    if (b[2] > x1) x1 = b[2];
+    if (b[3] > y1) y1 = b[3];
+  }
+  return [x0, y0, x1, y1];
+}
+
 export function layersToSets(layers, catalog = {}) {
   const sets = [];
   for (const layer of layers || []) {
     const mode = layer.mode || FULL_FRAME;
-    const regionIds = mode === FULL_FRAME ? [] : layerRegions(layer);
+    const regionIds = mode === FULL_FRAME ? [] : layerRegionIds(layer);
     const isCamera = catalog[layer.preset]?.kind === "camera";
     const anchor = Array.isArray(layer.anchor) && layer.anchor.length === 2 ? [...layer.anchor] : undefined;
     const focusRegions = isCamera && Array.isArray(layer.focus_regions) && layer.focus_regions.length ? [...layer.focus_regions] : undefined;
@@ -303,7 +316,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
   function withMasks(shot, effects) {
     const byId = new Map((shot.regions || []).map((region) => [region.id, region]));
     return effects.map((effect) => {
-      const ids = layerRegions(effect);
+      const ids = layerRegionIds(effect);
       const targets = ids.map((id) => byId.get(id)).filter(Boolean);
       const depthVals = targets.map((r) => r.depth_m).filter((value) => value != null);
       const boxes = targets.map((r) => r.box).filter((b) => Array.isArray(b) && b.length === 4);
@@ -319,11 +332,9 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           .map((b) => [round4((b[0] + b[2]) * 0.5), round4((b[1] + b[3]) * 0.5)]);
         if (fCenters.length) extra.focus_centers = fCenters;
       }
-      if (boxes.length) {
-        const x0 = Math.min(...boxes.map((b) => b[0]));
-        const y0 = Math.min(...boxes.map((b) => b[1]));
-        const x1 = Math.max(...boxes.map((b) => b[2]));
-        const y1 = Math.max(...boxes.map((b) => b[3]));
+      const bounds = regionBoxBounds(boxes);
+      if (bounds) {
+        const [x0, y0, x1, y1] = bounds;
         extra.region_box = [round4(x0), round4(y0), round4(x1), round4(y1)];
         extra.region_center = [round4((x0 + x1) * 0.5), round4((y0 + y1) * 0.5)];
       }
@@ -339,7 +350,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (!effects?.length) return [h("span", {class: "muted small"}, "No effects")];
     return effects.map((layer) => {
       const label = catalog[layer.preset]?.label || layer.preset;
-      const ids = layerRegions(layer);
+      const ids = layerRegionIds(layer);
       const names = ids.map((id) => regions.get(id)).filter(Boolean);
       const modeText = layer.mode && layer.mode !== FULL_FRAME
         ? ` · ${MODE_LABELS[layer.mode] || layer.mode}${names.length ? ` ${names.join(" + ")}` : ""}`
@@ -356,11 +367,9 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     if (Array.isArray(set.anchor) && set.anchor.length === 2) return set.anchor;
     const byId = new Map((shot.regions || []).map((r) => [r.id, r]));
     const boxes = (set.region_ids || []).map((id) => byId.get(id)?.box).filter((b) => Array.isArray(b) && b.length === 4);
-    if (boxes.length) {
-      const x0 = Math.min(...boxes.map((b) => b[0]));
-      const y0 = Math.min(...boxes.map((b) => b[1]));
-      const x1 = Math.max(...boxes.map((b) => b[2]));
-      const y1 = Math.max(...boxes.map((b) => b[3]));
+    const bounds = regionBoxBounds(boxes);
+    if (bounds) {
+      const [x0, y0, x1, y1] = bounds;
       if (set.presets.includes("sunbeams")) return [(x0 + x1) * 0.5, Math.max(0.04, y0 * 0.72 + y1 * 0.28)];
       return [(x0 + x1) * 0.5, (y0 + y1) * 0.5];
     }
@@ -387,7 +396,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
         class: `pass-seg-overlay${region.id === activeRegion ? " is-focused" : ""}`,
         "data-region-id": region.id,
         "aria-hidden": "true",
-        style: {"--seg-color": regionColor(index), "--seg-mask": maskUrl(region.url)},
+        style: {"--seg-color": regionColor(index), "--seg-mask": maskCssUrl(region.url)},
       }))
       : [];
     const stillShot = stillOf(shot);
@@ -794,7 +803,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       onclick: (event) => addPoint(event, refine.type),
       oncontextmenu: (event) => { event.preventDefault(); addPoint(event, "exclude"); },
     }, image, isAdd ? null : h("div", {class: "pass-mask-overlay", "aria-hidden": "true",
-      style: {"--seg-color": color || "var(--accent)", "--seg-mask": maskUrl(region.url)}}));
+      style: {"--seg-color": color || "var(--accent)", "--seg-mask": maskCssUrl(region.url)}}));
     syncPoints();
     return h("div", {class: "pass-proposal"},
       h("div", {class: "pass-mask-head"},
@@ -933,6 +942,19 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
     const accentColor = setAccentColor(set, colors, catalog);
     const select = (name, onchange, options, extra = {}) =>
       h("select", {"aria-label": name, disabled: locked, onchange, ...extra}, options);
+    const labeledSelect = (title, ariaLabel, currentValue, options, onValue) => {
+      const el = select(ariaLabel, (event) => {
+        onValue(event.target.value);
+        render(true);
+      }, options.map(([val, label]) => h("option", {value: val, selected: val === currentValue}, label)));
+      el.value = currentValue;
+      return h("label", {class: "pass-range"}, h("span", {class: "pass-range-head"}, h("span", {}, title)), el);
+    };
+    const regionLabelOpt = (region) => [region.id, `${region.label}${region.depth_m != null ? ` (${region.depth_m}m)` : ""}`];
+    const updateFocusRegions = (first, second) => {
+      const next = [first, second].filter(Boolean);
+      set.focus_regions = next.length ? [...new Set(next)] : undefined;
+    };
 
     const applyModes = [FULL_FRAME, ...(shot.regions.length ? ["inside", "outside", "behind"] : [])];
     const applySelect = select("Apply", (event) => {
@@ -992,89 +1014,24 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
               onchange: (event) => { set[key] = Number(event.target.value); render(true); }}));
         })) : null,
     set.presets.some((id) => DYNAMIC_LIGHT_PRESETS.has(id)) ? h("div", {class: "pass-layer-ranges"},
-      h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Light color")),
-        (() => {
-          const curColor = set.color || "";
-          const hasNamed = LIGHT_COLOR_OPTIONS.some(([val]) => val === curColor);
-          const opts = hasNamed ? LIGHT_COLOR_OPTIONS : [...LIGHT_COLOR_OPTIONS, [curColor, curColor]];
-          const el = select("Light color", (event) => {
-            set.color = event.target.value || undefined;
-            render(true);
-          }, opts.map(([val, label]) => h("option", {value: val, selected: val === curColor}, label)));
-          el.value = curColor;
-          return el;
-        })()),
-      h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Light level")),
-        (() => {
-          const curLvl = set.light_level || "";
-          const el = select("Light level", (event) => {
-            set.light_level = event.target.value || undefined;
-            render(true);
-          }, LIGHT_LEVEL_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curLvl}, label)));
-          el.value = curLvl;
-          return el;
-        })()),
-      h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Light motion")),
-        (() => {
-          const curMot = set.light_motion || "";
-          const el = select("Light motion", (event) => {
-            set.light_motion = event.target.value || undefined;
-            render(true);
-          }, LIGHT_MOTION_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curMot}, label)));
-          el.value = curMot;
-          return el;
-        })())) : null,
+      labeledSelect("Light color", "Light color", set.color || "",
+        LIGHT_COLOR_OPTIONS.some(([val]) => val === (set.color || ""))
+          ? LIGHT_COLOR_OPTIONS
+          : [...LIGHT_COLOR_OPTIONS, [set.color, set.color]],
+        (val) => { set.color = val || undefined; }),
+      labeledSelect("Light level", "Light level", set.light_level || "", LIGHT_LEVEL_OPTIONS,
+        (val) => { set.light_level = val || undefined; }),
+      labeledSelect("Light motion", "Light motion", set.light_motion || "", LIGHT_MOTION_OPTIONS,
+        (val) => { set.light_motion = val || undefined; })) : null,
     hasCamera ? h("div", {class: "pass-layer-ranges"},
-      h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Focus switch")),
-        (() => {
-          const curFp = set.focus_pull || "";
-          const el = select("Focus switch", (event) => {
-            set.focus_pull = event.target.value || undefined;
-            render(true);
-          }, FOCUS_PULL_OPTIONS.map(([val, label]) => h("option", {value: val, selected: val === curFp}, label)));
-          el.value = curFp;
-          return el;
-        })()),
-      shot.regions.length ? h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Focus start")),
-        (() => {
-          const r0 = set.focus_regions?.[0] || "";
-          const el = select("Focus start region", (event) => {
-            const next0 = event.target.value;
-            const prev1 = set.focus_regions?.[1];
-            const next = [next0, prev1].filter(Boolean);
-            set.focus_regions = next.length ? [...new Set(next)] : undefined;
-            render(true);
-          }, [
-            h("option", {value: "", selected: !r0}, "Auto depth"),
-            ...shot.regions.map((region) => h("option", {value: region.id, selected: region.id === r0},
-              `${region.label}${region.depth_m != null ? ` (${region.depth_m}m)` : ""}`)),
-          ]);
-          el.value = r0;
-          return el;
-        })()) : null,
-      shot.regions.length > 1 && set.focus_regions?.[0] ? h("label", {class: "pass-range"},
-        h("span", {class: "pass-range-head"}, h("span", {}, "Focus end")),
-        (() => {
-          const r1 = set.focus_regions?.[1] || "";
-          const el = select("Focus end region", (event) => {
-            const next1 = event.target.value;
-            const cur0 = set.focus_regions?.[0];
-            const next = [cur0, next1].filter(Boolean);
-            set.focus_regions = next.length ? [...new Set(next)] : undefined;
-            render(true);
-          }, [
-            h("option", {value: "", selected: !r1}, "Hold single"),
-            ...shot.regions.filter((r) => r.id !== set.focus_regions?.[0]).map((region) => h("option", {value: region.id, selected: region.id === r1},
-              `${region.label}${region.depth_m != null ? ` (${region.depth_m}m)` : ""}`)),
-          ]);
-          el.value = r1;
-          return el;
-        })()) : null) : null,
+      labeledSelect("Focus switch", "Focus switch", set.focus_pull || "", FOCUS_PULL_OPTIONS,
+        (val) => { set.focus_pull = val || undefined; }),
+      shot.regions.length ? labeledSelect("Focus start", "Focus start region", set.focus_regions?.[0] || "",
+        [["", "Auto depth"], ...shot.regions.map(regionLabelOpt)],
+        (val) => updateFocusRegions(val, set.focus_regions?.[1])) : null,
+      shot.regions.length > 1 && set.focus_regions?.[0] ? labeledSelect("Focus end", "Focus end region", set.focus_regions?.[1] || "",
+        [["", "Hold single"], ...shot.regions.filter((r) => r.id !== set.focus_regions?.[0]).map(regionLabelOpt)],
+        (val) => updateFocusRegions(set.focus_regions?.[0], val)) : null) : null,
     set.presets.some((id) => ANCHORABLE_PRESETS.has(id)) ? h("div", {class: "pass-anchor-row"},
       h("span", {class: "muted small"}, set.anchor
         ? `Origin · ${Math.round(set.anchor[0] * 100)}%, ${Math.round(set.anchor[1] * 100)}% (drag pin on preview)`
@@ -1314,6 +1271,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
       const current = setsToLayers(draftSets, catalog);
       return JSON.stringify(saved) !== JSON.stringify(current);
     };
+    const dirty = hasDraftChanges();
     const closeDialog = () => {
       if (hasDraftChanges() && typeof confirm === "function" && !confirm("Discard unsaved visual effects changes for this shot?")) return;
       stopPlayback();
@@ -1330,7 +1288,7 @@ export function createEffectsPass({state, $, h, call, copy, writer, interrupt, b
           render(true);
         }, running) : null,
       h("h2", {id: "effect-pass-title"}, mode === "edit" && shot ? `Shot ${shot.index + 1} effects` : "Enhance visual effects"),
-      hasDraftChanges() ? h("span", {class: "chip"}, "Unsaved") : null,
+      dirty ? h("span", {class: "chip"}, "Unsaved") : null,
       h("span", {class: "spacer"}),
       running ? button("Interrupt", interrupt) : null,
       button("Close", closeDialog)),

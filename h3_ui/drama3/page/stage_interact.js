@@ -101,37 +101,51 @@ export function sampleDepthAt(depthUrl, depthMeta, u, v) {
   return {z: round2(z), sky};
 }
 
+function maskHitAt(region, u, v) {
+  const img = getCachedMaskImage(region.url);
+  const bmp = readBitmap(maskBitmapCache, region.url, img);
+  if (!bmp) return null;
+  const px = Math.min(bmp.w - 1, Math.max(0, Math.floor(clamp01(u) * bmp.w)));
+  const py = Math.min(bmp.h - 1, Math.max(0, Math.floor(clamp01(v) * bmp.h)));
+  return bmp.data[(py * bmp.w + px) * 4 + 3] >= 96;
+}
+
 /** Hit-test SAM 3.1 regions at normalized image UV, preferring pixel-accurate mask alpha and nearest depth. */
 export function hitTestRegionsAt(regions, u, v) {
   if (!Array.isArray(regions) || !regions.length) return null;
   const pad = 0.004;
-  const candidates = [];
+  let first = null;
+  let candidates = null;
   for (let i = 0; i < regions.length; i++) {
     const region = regions[i];
     const box = region?.box;
+    let area = 1;
     if (Array.isArray(box) && box.length === 4) {
       if (u < box[0] - pad || u > box[2] + pad || v < box[1] - pad || v > box[3] + pad) continue;
-      const area = Math.max(1e-4, (box[2] - box[0]) * (box[3] - box[1]));
-      candidates.push({region, index: i, depth: region.depth_m ?? 999, area});
+      area = Math.max(1e-4, (box[2] - box[0]) * (box[3] - box[1]));
+    }
+    const cand = {region, index: i, depth: region.depth_m ?? 999, area};
+    if (!first) {
+      first = cand;
     } else {
-      candidates.push({region, index: i, depth: region.depth_m ?? 999, area: 1});
+      if (!candidates) candidates = [first];
+      candidates.push(cand);
     }
   }
-  if (!candidates.length) return null;
+  if (!first) return null;
+  if (!candidates) {
+    const hit = maskHitAt(first.region, u, v);
+    if (hit === false) return null;
+    return {...first.region, index: first.index};
+  }
   candidates.sort((a, b) => (a.depth - b.depth) || (a.area - b.area));
 
   let anyBitmap = false;
   for (const cand of candidates) {
-    const img = getCachedMaskImage(cand.region.url);
-    const bmp = readBitmap(maskBitmapCache, cand.region.url, img);
-    if (!bmp) continue;
+    const hit = maskHitAt(cand.region, u, v);
+    if (hit === null) continue;
     anyBitmap = true;
-    const px = Math.min(bmp.w - 1, Math.max(0, Math.floor(clamp01(u) * bmp.w)));
-    const py = Math.min(bmp.h - 1, Math.max(0, Math.floor(clamp01(v) * bmp.h)));
-    const alpha = bmp.data[(py * bmp.w + px) * 4 + 3];
-    if (alpha >= 96) {
-      return {...cand.region, index: cand.index};
-    }
+    if (hit) return {...cand.region, index: cand.index};
   }
   if (anyBitmap) return null;
   // Fallback before masks finish decoding: smallest containing box among candidates.

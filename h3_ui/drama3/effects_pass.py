@@ -11,6 +11,36 @@ from . import effect_depth, effect_regions
 from .visuals import stills_dir
 
 
+DEFAULT_PERSON_LABELS = ("person", "woman", "man")
+
+
+def region_center(region: dict) -> tuple[float, float] | None:
+    box = region.get("box")
+    if isinstance(box, list) and len(box) == 4:
+        return (round((box[0] + box[2]) * 0.5, 4), round((box[1] + box[3]) * 0.5, 4))
+    return None
+
+
+def describe_shot_regions(
+    regions,
+    person_labels=None,
+    *,
+    project: str | None = None,
+    include_person_flag: bool = False,
+) -> list[dict]:
+    person_set = set(person_labels or DEFAULT_PERSON_LABELS)
+    out = []
+    for region in regions or ():
+        is_person = region.get("label") in person_set
+        described = effect_regions.describe(region, is_person=is_person)
+        if project is not None:
+            described["url"] = region_url(project, region["mask"])
+        if include_person_flag and is_person:
+            described["is_person"] = True
+        out.append(described)
+    return out
+
+
 def _stack_regions_valid(stack, region_ids):
     for layer in stack:
         focus_ids = layer_focus_region_ids(layer)
@@ -116,13 +146,12 @@ def prompt_input(items, sounds, include_manual=False):
     for item in items:
         if not item["regions"] or (item["manual"] and not include_manual):
             continue
-        person_set = set(item.get("person_labels") or ("person", "woman", "man"))
         shot = {"shot_id": item["shot_id"], "beat": item["beat"],
                 "speech": [{"speaker": s["speaker"], "text": s["text"]} for s in item["speech"]],
                 "effects": item["applied"] if item["applied"] is not None else item["default"],
                 "sounds": [sound["name"] for sound in sounds
                            if sound["start"] is not None and item["start"] <= sound["start"] < item["end"]],
-                "regions": [effect_regions.describe(region, is_person=region.get("label") in person_set) for region in item["regions"]]}
+                "regions": describe_shot_regions(item["regions"], item.get("person_labels"))}
         if item.get("depth_meta"):
             meta = item["depth_meta"]
             shot["depth_summary"] = {
@@ -181,7 +210,6 @@ def shot_prompt_input(
             cue_entry["description"] = sound["description"]
         shot_sounds.append(cue_entry)
 
-    person_set = set(item.get("person_labels") or ("person", "woman", "man"))
     shot = {
         "shot_id": item["shot_id"],
         "shot_number": item["index"] + 1,
@@ -197,7 +225,7 @@ def shot_prompt_input(
         "sounds": shot_sounds,
         "effects": current_effects,
         "segmented": item["regions"] is not None,
-        "regions": [effect_regions.describe(region, is_person=region.get("label") in person_set) for region in item["regions"] or ()],
+        "regions": describe_shot_regions(item["regions"], item.get("person_labels")),
     }
     if item.get("depth_meta"):
         meta = item["depth_meta"]
@@ -279,11 +307,11 @@ def layer_payload(project, item, stack):
             focus_depths = [depths[rid] for rid in focus_ids if rid in depths]
             if focus_depths:
                 extra["focus_depths_m"] = focus_depths
-            focus_centers = []
-            for rid in focus_ids:
-                box = by_id.get(rid, {}).get("box")
-                if isinstance(box, list) and len(box) == 4:
-                    focus_centers.append([round((box[0] + box[2]) * 0.5, 4), round((box[1] + box[3]) * 0.5, 4)])
+            focus_centers = [
+                [center[0], center[1]]
+                for rid in focus_ids
+                if rid in by_id and (center := region_center(by_id[rid])) is not None
+            ]
             if focus_centers:
                 extra["focus_centers"] = focus_centers
         if boxes:
@@ -359,7 +387,6 @@ def public_pass(project, items, sounds, data):
                    "segmented": item["regions"] is not None, "effects": item["applied"],
                    "manual": item["manual"], "default": item["default"],
                    "proposal": format_shot_proposal(item),
-                   "regions": [{**effect_regions.describe(region), "url": region_url(project, region["mask"])}
-                               for region in item["regions"] or ()]} for item in items],
+                   "regions": describe_shot_regions(item["regions"], item.get("person_labels"), project=project)} for item in items],
         "proposal": proposal,
     }

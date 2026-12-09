@@ -155,8 +155,9 @@ const bgScratchTargets = {
 const maskTextureCache = new Map();
 const sceneSegTextureCache = new Map();
 const bindGroupCache = new Map();
-let lastSceneSegMemo = null;
+const sceneSegMemo = new WeakMap();
 const maskArrayMemo = new WeakMap();
+const layerPassOps = [];
 let viewIds = new WeakMap();
 let nextViewId = 1;
 let configuredCanvases = new WeakSet();
@@ -194,32 +195,25 @@ function destroyPrepSlot(slot) {
   destroyTextureEntry(slot.bg);
 }
 
+function clearTextureCache(cache) {
+  for (const entry of cache.values()) destroyTextureEntry(entry);
+  cache.clear();
+}
+
+function clearSlotRecord(record, destroyFn = destroyTextureEntry) {
+  for (const key of Object.keys(record)) {
+    destroyFn(record[key]);
+    record[key] = null;
+  }
+}
+
 function resetGpuResources() {
-  for (const key of Object.keys(textureSlots)) {
-    destroyTextureEntry(textureSlots[key]);
-    textureSlots[key] = null;
-  }
-  for (const key of Object.keys(renderTargets)) {
-    destroyTextureEntry(renderTargets[key]);
-    renderTargets[key] = null;
-  }
-  for (const key of Object.keys(parallaxPrepSlots)) {
-    destroyPrepSlot(parallaxPrepSlots[key]);
-    parallaxPrepSlots[key] = null;
-  }
-  for (const key of Object.keys(bgScratchTargets)) {
-    destroyTextureEntry(bgScratchTargets[key]);
-    bgScratchTargets[key] = null;
-  }
-  for (const entry of maskTextureCache.values()) {
-    destroyTextureEntry(entry);
-  }
-  maskTextureCache.clear();
-  for (const entry of sceneSegTextureCache.values()) {
-    destroyTextureEntry(entry);
-  }
-  sceneSegTextureCache.clear();
-  lastSceneSegMemo = null;
+  clearSlotRecord(textureSlots);
+  clearSlotRecord(renderTargets);
+  clearSlotRecord(parallaxPrepSlots, destroyPrepSlot);
+  clearSlotRecord(bgScratchTargets);
+  clearTextureCache(maskTextureCache);
+  clearTextureCache(sceneSegTextureCache);
   bindGroupCache.clear();
   viewIds = new WeakMap();
   nextViewId = 1;
@@ -261,6 +255,15 @@ function notifyProbeListeners({ clear = false } = {}) {
   }
 }
 
+function createFragmentPipeline(device, layout, module, vsEntry, fsEntry, formats) {
+  return device.createRenderPipelineAsync({
+    layout,
+    vertex: { module, entryPoint: vsEntry },
+    fragment: { module, entryPoint: fsEntry, targets: formats.map((format) => ({ format })) },
+    primitive: { topology: "triangle-list" },
+  });
+}
+
 async function ensureLayerPipelines() {
   if (gpuBasePipeline && gpuLayerPipeline && gpuLayerPresentPipeline && gpuCompositePipeline) return true;
   if (!gpuDevice || !gpuShaderModule || !gpuPipelineLayout || gpuState !== "ready") return false;
@@ -269,34 +272,10 @@ async function ensureLayerPipelines() {
     const module = gpuShaderModule;
     const layout = gpuPipelineLayout;
     layerPipelinesPromise = Promise.all([
-      device.createRenderPipelineAsync({
-        layout,
-        vertex: { module, entryPoint: "vs" },
-        fragment: {
-          module,
-          entryPoint: "fsBase",
-          targets: [{ format: "rgba8unorm" }, { format: "rgba16float" }],
-        },
-        primitive: { topology: "triangle-list" },
-      }),
-      device.createRenderPipelineAsync({
-        layout,
-        vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint: "fsLayer", targets: [{ format: "rgba8unorm" }] },
-        primitive: { topology: "triangle-list" },
-      }),
-      device.createRenderPipelineAsync({
-        layout,
-        vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint: "fsLayer", targets: [{ format: gpuFormat }] },
-        primitive: { topology: "triangle-list" },
-      }),
-      device.createRenderPipelineAsync({
-        layout,
-        vertex: { module, entryPoint: "vs" },
-        fragment: { module, entryPoint: "fsComposite", targets: [{ format: gpuFormat }] },
-        primitive: { topology: "triangle-list" },
-      }),
+      createFragmentPipeline(device, layout, module, "vs", "fsBase", ["rgba8unorm", "rgba16float"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsLayer", ["rgba8unorm"]),
+      createFragmentPipeline(device, layout, module, "vs", "fsLayer", [gpuFormat]),
+      createFragmentPipeline(device, layout, module, "vs", "fsComposite", [gpuFormat]),
     ]).then(([basePipeline, layerPipeline, layerPresentPipeline, compositePipeline]) => {
       if (gpuDevice !== device || gpuState !== "ready") return false;
       gpuBasePipeline = basePipeline;
@@ -381,36 +360,11 @@ export async function probeWebGPU(onChange, { layers = false } = {}) {
         const prepLayout = device.createPipelineLayout({ bindGroupLayouts: [prepBindGroupLayout] });
 
         const [pipeline, refineDepthPipeline, bakeNormalAoPipeline, bgSeedPipeline, bgInpaintPipeline] = await Promise.all([
-          device.createRenderPipelineAsync({
-            layout,
-            vertex: { module, entryPoint: "vs" },
-            fragment: { module, entryPoint: "fs", targets: [{ format: gpuFormat }] },
-            primitive: { topology: "triangle-list" },
-          }),
-          device.createRenderPipelineAsync({
-            layout: prepLayout,
-            vertex: { module: prepModule, entryPoint: "vsPrep" },
-            fragment: { module: prepModule, entryPoint: "fsRefineDepth", targets: [{ format: "rgba8unorm" }] },
-            primitive: { topology: "triangle-list" },
-          }),
-          device.createRenderPipelineAsync({
-            layout: prepLayout,
-            vertex: { module: prepModule, entryPoint: "vsPrep" },
-            fragment: { module: prepModule, entryPoint: "fsBakeNormalAo", targets: [{ format: "rgba8unorm" }] },
-            primitive: { topology: "triangle-list" },
-          }),
-          device.createRenderPipelineAsync({
-            layout: prepLayout,
-            vertex: { module: prepModule, entryPoint: "vsPrep" },
-            fragment: { module: prepModule, entryPoint: "fsBgSeed", targets: [{ format: "rgba8unorm" }] },
-            primitive: { topology: "triangle-list" },
-          }),
-          device.createRenderPipelineAsync({
-            layout: prepLayout,
-            vertex: { module: prepModule, entryPoint: "vsPrep" },
-            fragment: { module: prepModule, entryPoint: "fsBgInpaint", targets: [{ format: "rgba8unorm" }] },
-            primitive: { topology: "triangle-list" },
-          }),
+          createFragmentPipeline(device, layout, module, "vs", "fs", [gpuFormat]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsRefineDepth", ["rgba8unorm"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBakeNormalAo", ["rgba8unorm"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgSeed", ["rgba8unorm"]),
+          createFragmentPipeline(device, prepLayout, prepModule, "vsPrep", "fsBgInpaint", ["rgba8unorm"]),
         ]);
 
         const uniformBuffer = device.createBuffer({
@@ -729,25 +683,30 @@ function syncMaskTexture(hostDoc, maskImages, feather, maskUrls) {
     return cached;
   }
 
-  if (!maskScratchA) {
-    maskScratchA = hostDoc.createElement("canvas").getContext("2d");
-    maskScratchB = hostDoc.createElement("canvas").getContext("2d");
-  }
-  if (!maskScratchA || !maskScratchB) return null;
-  ensureCanvasSize(maskScratchA.canvas, mw, mh);
-  maskScratchA.clearRect(0, 0, mw, mh);
-  for (const img of readyMasks) {
-    maskScratchA.drawImage(img, 0, 0, mw, mh);
-  }
-  let uploadSource = maskScratchA.canvas;
-  if (fVal > 0) {
-    ensureCanvasSize(maskScratchB.canvas, mw, mh);
-    maskScratchB.clearRect(0, 0, mw, mh);
-    maskScratchB.save();
-    maskScratchB.filter = `blur(${fVal * Math.max(mw, mh) / 1280}px)`;
-    maskScratchB.drawImage(maskScratchA.canvas, 0, 0, mw, mh);
-    maskScratchB.restore();
-    uploadSource = maskScratchB.canvas;
+  let uploadSource;
+  if (readyMasks.length === 1 && fVal <= 0 && first.naturalWidth === mw && first.naturalHeight === mh) {
+    uploadSource = first;
+  } else {
+    if (!maskScratchA) {
+      maskScratchA = hostDoc.createElement("canvas").getContext("2d");
+      maskScratchB = hostDoc.createElement("canvas").getContext("2d");
+    }
+    if (!maskScratchA || !maskScratchB) return null;
+    ensureCanvasSize(maskScratchA.canvas, mw, mh);
+    maskScratchA.clearRect(0, 0, mw, mh);
+    for (const img of readyMasks) {
+      maskScratchA.drawImage(img, 0, 0, mw, mh);
+    }
+    uploadSource = maskScratchA.canvas;
+    if (fVal > 0) {
+      ensureCanvasSize(maskScratchB.canvas, mw, mh);
+      maskScratchB.clearRect(0, 0, mw, mh);
+      maskScratchB.save();
+      maskScratchB.filter = `blur(${fVal * Math.max(mw, mh) / 1280}px)`;
+      maskScratchB.drawImage(maskScratchA.canvas, 0, 0, mw, mh);
+      maskScratchB.restore();
+      uploadSource = maskScratchB.canvas;
+    }
   }
 
   const texture = gpuDevice.createTexture({
@@ -788,16 +747,16 @@ function regionBoxArea(region) {
 // (G=0,   B=255) = solid prop/structure (occludes rain & casts shadows).
 function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, stillHeight) {
   if (!hostDoc?.createElement || !Array.isArray(regionAssets) || !regionAssets.length) return null;
+  const memo = sceneSegMemo.get(regionAssets);
   if (
-    lastSceneSegMemo &&
-    lastSceneSegMemo.device === gpuDevice &&
-    lastSceneSegMemo.regions === regionAssets &&
-    lastSceneSegMemo.meta === depthMeta &&
-    lastSceneSegMemo.w === stillWidth &&
-    lastSceneSegMemo.h === stillHeight &&
-    sceneSegTextureCache.get(lastSceneSegMemo.key) === lastSceneSegMemo.entry
+    memo &&
+    memo.device === gpuDevice &&
+    memo.meta === depthMeta &&
+    memo.w === stillWidth &&
+    memo.h === stillHeight &&
+    sceneSegTextureCache.get(memo.key) === memo.entry
   ) {
-    return lastSceneSegMemo.entry;
+    return memo.entry;
   }
   const ready = regionAssets.filter((r) => readyStill(r?.maskImage));
   if (!ready.length) return null;
@@ -843,7 +802,7 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
   if (cached) {
     sceneSegTextureCache.delete(key);
     sceneSegTextureCache.set(key, cached);
-    lastSceneSegMemo = { device: gpuDevice, regions: regionAssets, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry: cached };
+    sceneSegMemo.set(regionAssets, { device: gpuDevice, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry: cached });
     return cached;
   }
 
@@ -881,10 +840,9 @@ function syncSceneRegionsTexture(hostDoc, regionAssets, depthMeta, stillWidth, s
   );
   const entry = { texture, view: texture.createView(), width: sw, height: sh };
   sceneSegTextureCache.set(key, entry);
-  lastSceneSegMemo = { device: gpuDevice, regions: regionAssets, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry };
+  sceneSegMemo.set(regionAssets, { device: gpuDevice, meta: depthMeta, w: stillWidth, h: stillHeight, key, entry });
   while (sceneSegTextureCache.size > MAX_SCENE_SEG_CACHE) {
     const oldest = sceneSegTextureCache.keys().next().value;
-    if (lastSceneSegMemo?.key === oldest) lastSceneSegMemo = null;
     destroyTextureEntry(sceneSegTextureCache.get(oldest));
     sceneSegTextureCache.delete(oldest);
   }
@@ -1182,6 +1140,71 @@ function presentCanvas(hostCanvas, gpuCanvas) {
   if (hostCanvas.style) hostCanvas.style.visibility = "hidden";
 }
 
+function resolveShotDepthState(scene, fading) {
+  const backDepthImg = fading ? (scene?.backDepthImage ?? null) : (scene?.depthImage ?? null);
+  const frontDepthImg = fading ? (scene?.depthImage ?? null) : null;
+  const backDepthSrc = readyStill(backDepthImg);
+  const frontDepthSrc = readyStill(frontDepthImg);
+  const backDepthMeta = fading ? (scene?.backDepthMeta ?? null) : (scene?.depthMeta ?? null);
+  const frontDepthMeta = fading ? (scene?.depthMeta ?? null) : null;
+  const hasBackDepth = Boolean(backDepthSrc && backDepthMeta && (backDepthMeta.depth_strength ?? 1) > 0.01);
+  const hasFrontDepth = Boolean(frontDepthSrc && frontDepthMeta && (frontDepthMeta.depth_strength ?? 1) > 0.01);
+  return {
+    backDepthImg, frontDepthImg, backDepthSrc, frontDepthSrc,
+    backDepthMeta, frontDepthMeta, hasBackDepth, hasFrontDepth,
+  };
+}
+
+function syncShotTextures(scene, fading, backSrc, frontSrc, depthState) {
+  let back = null, front = null, backDepth = null, frontDepth = null;
+  try {
+    back = syncStillTexture("back", scene.stillBack, backSrc);
+    if (!back) return null;
+    if (depthState.hasBackDepth) {
+      backDepth = syncDepthTexture("backDepth", depthState.backDepthImg, depthState.backDepthSrc);
+    }
+    if (fading) {
+      front = frontSrc === backSrc ? back : syncStillTexture("front", scene.stillFront, frontSrc);
+      if (!front) return null;
+      if (depthState.hasFrontDepth) {
+        frontDepth = depthState.frontDepthSrc === depthState.backDepthSrc && backDepth
+          ? backDepth
+          : syncDepthTexture("frontDepth", depthState.frontDepthImg, depthState.frontDepthSrc);
+      }
+    }
+  } catch {
+    return null;
+  }
+  return { back, front, backDepth, frontDepth };
+}
+
+function syncShotPrepPair(back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta, backCam, frontCam, pointer, encoder) {
+  const backNeedBg = parallaxMotionActive(backCam, pointer);
+  const frontNeedBg = parallaxMotionActive(frontCam, pointer);
+  let backPrep = null;
+  let frontPrep = null;
+  if (back && backDepth) {
+    backPrep = syncParallaxPrep("back", back, backDepth, backDepthMeta, { needBg: backNeedBg, encoder });
+  }
+  if (front && frontDepth) {
+    frontPrep = front === back && frontDepth === backDepth && frontDepthMeta === backDepthMeta && backPrep && (!frontNeedBg || backPrep.bgReady)
+      ? backPrep
+      : syncParallaxPrep("front", front, frontDepth, frontDepthMeta, { needBg: frontNeedBg, encoder });
+  }
+  return { backPrep, frontPrep };
+}
+
+function resolveLayerLightStyle(layer) {
+  const hasLevel = typeof layer.light_level === "string" && Object.hasOwn(LIGHT_LEVEL_IDS, layer.light_level);
+  const hasMotion = typeof layer.light_motion === "string" && Object.hasOwn(LIGHT_MOTION_IDS, layer.light_motion);
+  if (!hasLevel && !hasMotion) return null;
+  return {
+    levelId: hasLevel ? LIGHT_LEVEL_IDS[layer.light_level] : 0,
+    motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (layer.preset === "light_3d" ? 1 : 0),
+    hasStyle: true,
+  };
+}
+
 export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene = null) {
   if (gpuState !== "ready" || !gpuDevice || !gpuPipeline) return false;
   const fading = Boolean(scene?.fading);
@@ -1190,45 +1213,23 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   const backSrc = readyStill(scene?.stillBack);
   const frontSrc = fading && readyStill(scene.stillFront);
 
-  const depthBackImg = fading ? (scene?.backDepthImage ?? null) : scene?.depthImage;
-  const depthFrontImg = fading ? scene?.depthImage : null;
-  const depthBackSrc = readyStill(depthBackImg);
-  const depthFrontSrc = readyStill(depthFrontImg);
-  const depthBackMeta = fading ? (scene?.backDepthMeta ?? null) : scene?.depthMeta;
-  const depthFrontMeta = fading ? scene?.depthMeta : null;
-  const hasBackDepth = Boolean(depthBackSrc && depthBackMeta && (depthBackMeta.depth_strength ?? 1) > 0.01);
-  const hasFrontDepth = Boolean(depthFrontSrc && depthFrontMeta && (depthFrontMeta.depth_strength ?? 1) > 0.01);
+  const depthState = resolveShotDepthState(scene, fading);
+  const { backDepthMeta, frontDepthMeta, hasBackDepth, hasFrontDepth } = depthState;
   const rackActive = Boolean(scene?.rackActive);
   const backRackActive = Boolean(scene?.backRackActive);
 
   const pointer = scene?.pointer || null;
   const frontRegions = scene?.regionAssets || null;
   const backRegions = fading ? (scene?.backRegionAssets || null) : frontRegions;
-  let back = null, front = null, backDepth = null, frontDepth = null, backPrep = null, frontPrep = null;
+  let back = null, front = null, backDepth = null, frontDepth = null;
   if (
     backSrc && (!fading || frontSrc) && (
       usesImage(atmoId, lightId, scene?.cam, fading ? hasFrontDepth : hasBackDepth, rackActive || scene?.depthMeta?.focus_z, pointer, Boolean(frontRegions?.length)) ||
       (fading && usesImage(backAtmoId, backLightId, scene?.backCam, hasBackDepth, backRackActive || scene?.backDepthMeta?.focus_z, pointer, Boolean(backRegions?.length)))
     )
   ) {
-    try {
-      back = syncStillTexture("back", scene.stillBack, backSrc);
-      if (back && hasBackDepth) {
-        backDepth = syncDepthTexture("backDepth", depthBackImg, depthBackSrc);
-      }
-      if (fading && back) {
-        front = frontSrc === backSrc ? back : syncStillTexture("front", scene.stillFront, frontSrc);
-        if (!front) {
-          back = null;
-        } else if (hasFrontDepth) {
-          frontDepth = depthFrontSrc === depthBackSrc && backDepth
-            ? backDepth
-            : syncDepthTexture("frontDepth", depthFrontImg, depthFrontSrc);
-        }
-      }
-    } catch {
-      back = null;
-    }
+    const synced = syncShotTextures(scene, fading, backSrc, frontSrc, depthState);
+    if (synced) ({ back, front, backDepth, frontDepth } = synced);
   }
 
   const texMode = front ? 2 : back ? 1 : 0;
@@ -1239,19 +1240,13 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
   const { gpuCanvas, ctx } = target;
 
   const encoder = gpuDevice.createCommandEncoder();
-  const backNeedBg = parallaxMotionActive(fading ? scene?.backCam : scene?.cam, pointer);
-  const frontNeedBg = parallaxMotionActive(scene?.cam, pointer);
-  if (back && backDepth) {
-    backPrep = syncParallaxPrep("back", back, backDepth, depthBackMeta, { needBg: backNeedBg, encoder });
-  }
-  if (front && frontDepth) {
-    frontPrep = front === back && frontDepth === backDepth && depthFrontMeta === depthBackMeta && backPrep && (!frontNeedBg || backPrep.bgReady)
-      ? backPrep
-      : syncParallaxPrep("front", front, frontDepth, depthFrontMeta, { needBg: frontNeedBg, encoder });
-  }
+  const { backPrep, frontPrep } = syncShotPrepPair(
+    back, front, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
+    fading ? scene?.backCam : scene?.cam, scene?.cam, pointer, encoder,
+  );
 
   const activeStill = front || back;
-  const activeDepthMeta = fading ? depthFrontMeta : depthBackMeta;
+  const activeDepthMeta = fading ? frontDepthMeta : backDepthMeta;
   const wantsSceneSeg = Boolean(
     texMode > 0 && frontRegions?.length &&
     (atmoId > 0 || lightId > 0 || (pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1))
@@ -1287,7 +1282,7 @@ export function renderWebGPU(hostCanvas, atmoId, lightId, seconds, w, h, scene =
     backLightId,
     depthMeta: activeDepthMeta,
     hasDepth: fading ? Boolean(frontDepth) : Boolean(backDepth),
-    backDepthMeta: depthBackMeta,
+    backDepthMeta,
     hasBackDepth: Boolean(backDepth),
     hasSceneSeg: Boolean(sceneSeg),
     pointer,
@@ -1364,68 +1359,37 @@ export function renderWebGPULayers(hostCanvas, layers, seconds, w, h, scene = nu
   const frontSrc = fading && readyStill(scene.stillFront);
   if (!backSrc || (fading && !frontSrc)) return false;
 
-  const backDepthImg = fading ? (scene.backDepthImage ?? null) : scene.depthImage;
-  const backDepthSrc = readyStill(backDepthImg);
-  const backDepthMeta = fading ? (scene.backDepthMeta ?? null) : scene.depthMeta;
-  const hasBackDepth = Boolean(backDepthMeta && (backDepthMeta.depth_strength ?? 1) > 0.01 && backDepthSrc);
-  const fDepthSrc = fading ? readyStill(scene.depthImage) : null;
-  const hasFrontDepth = Boolean(fading && scene.depthMeta && (scene.depthMeta.depth_strength ?? 1) > 0.01 && fDepthSrc);
-
+  const depthState = resolveShotDepthState(scene, fading);
+  const { backDepthMeta, frontDepthMeta } = depthState;
   const pointer = scene?.pointer || null;
   const backCam = fading ? (scene.backCam || IDENTITY_CAM) : (scene?.cam || IDENTITY_CAM);
-  let stillBack, stillFront = null, backDepth = null, frontDepth = null, backPrep = null, frontPrep = null;
-  try {
-    stillBack = syncStillTexture("back", scene.stillBack, backSrc);
-    if (!stillBack) return false;
-    if (hasBackDepth) {
-      backDepth = syncDepthTexture("backDepth", backDepthImg, backDepthSrc);
-    }
-    if (fading) {
-      stillFront = frontSrc === backSrc ? stillBack : syncStillTexture("front", scene.stillFront, frontSrc);
-      if (!stillFront) return false;
-      if (hasFrontDepth) {
-        frontDepth = fDepthSrc === backDepthSrc && backDepth
-          ? backDepth
-          : syncDepthTexture("frontDepth", scene.depthImage, fDepthSrc);
-      }
-    }
-  } catch {
-    return false;
-  }
+  const synced = syncShotTextures(scene, fading, backSrc, frontSrc, depthState);
+  if (!synced) return false;
+  const { back: stillBack, front: stillFront, backDepth, frontDepth } = synced;
 
-  const activeLayerCount = (layers || []).filter((l) => ATMO_IDS[l.preset] || LIGHT_IDS[l.preset]).length;
+  let activeLayerCount = 0;
+  if (layers) {
+    for (let i = 0; i < layers.length; i++) {
+      const preset = layers[i].preset;
+      if (ATMO_IDS[preset] || LIGHT_IDS[preset]) activeLayerCount++;
+    }
+  }
   [w, h] = scaleTargetDims(w, h, stillBack, stillFront, 1, activeLayerCount);
   const target = prepareContext(hostCanvas, w, h);
   if (!target) return false;
   const { gpuCanvas, ctx } = target;
 
   const encoder = gpuDevice.createCommandEncoder();
-  const backNeedBg = parallaxMotionActive(backCam, pointer);
-  const frontNeedBg = parallaxMotionActive(scene?.cam, pointer);
-  if (backDepth) {
-    backPrep = syncParallaxPrep("back", stillBack, backDepth, backDepthMeta, { needBg: backNeedBg, encoder });
-  }
-  if (stillFront && frontDepth) {
-    frontPrep = stillFront === stillBack && frontDepth === backDepth && scene.depthMeta === backDepthMeta && backPrep && (!frontNeedBg || backPrep.bgReady)
-      ? backPrep
-      : syncParallaxPrep("front", stillFront, frontDepth, scene.depthMeta, { needBg: frontNeedBg, encoder });
-  }
+  const { backPrep, frontPrep } = syncShotPrepPair(
+    stillBack, stillFront, backDepth, frontDepth, backDepthMeta, frontDepthMeta,
+    backCam, scene?.cam, pointer, encoder,
+  );
 
   const ptrLightActive = Boolean(pointer && (pointer.active ?? 0) > 0.01 && pointer.mode === 1);
   const directPresent = !fading && !ptrLightActive;
   let nextSlot = 0;
-  const passOps = [];
-
-  function resolveLayerLightStyle(layer) {
-    const hasLevel = typeof layer.light_level === "string" && Object.hasOwn(LIGHT_LEVEL_IDS, layer.light_level);
-    const hasMotion = typeof layer.light_motion === "string" && Object.hasOwn(LIGHT_MOTION_IDS, layer.light_motion);
-    if (!hasLevel && !hasMotion) return null;
-    return {
-      levelId: hasLevel ? LIGHT_LEVEL_IDS[layer.light_level] : 0,
-      motionId: hasMotion ? LIGHT_MOTION_IDS[layer.light_motion] : (layer.preset === "light_3d" ? 1 : 0),
-      hasStyle: true,
-    };
-  }
+  layerPassOps.length = 0;
+  const passOps = layerPassOps;
 
   function scheduleShot(prefix, stillSlot, depthSlot, prepSlot, depthMeta, cam, shotT, shotCueT, shotLightCueT, shotSeed, shotLayers, shotRegions = null, shotProgress = -1) {
     const rtA = syncRenderTarget(`${prefix}A`, w, h, "rgba8unorm");

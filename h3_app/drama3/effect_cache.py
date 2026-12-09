@@ -47,16 +47,20 @@ def manifest_candidates(
     prefix_len = len(prefix)
     expected_len = prefix_len + _KEY_LEN + len(suffix)
     preferred_name = preferred.name
+
+    def is_revision(name: str) -> bool:
+        return (
+            name != preferred_name
+            and len(name) == expected_len
+            and name.startswith(prefix)
+            and name.endswith(suffix)
+            and all(ch in _HEX_DIGITS for ch in name[prefix_len:prefix_len + _KEY_LEN])
+        )
+
     candidates: list[tuple[int, str, Path]] = []
     if dir_names is not None:
         for name in dir_names:
-            if (
-                name == preferred_name
-                or len(name) != expected_len
-                or not name.startswith(prefix)
-                or not name.endswith(suffix)
-                or not all(ch in _HEX_DIGITS for ch in name[prefix_len:prefix_len + _KEY_LEN])
-            ):
+            if not is_revision(name):
                 continue
             path = directory / name
             try:
@@ -69,13 +73,7 @@ def manifest_candidates(
             with os.scandir(directory) as entries:
                 for entry in entries:
                     name = entry.name
-                    if (
-                        name == preferred_name
-                        or len(name) != expected_len
-                        or not name.startswith(prefix)
-                        or not name.endswith(suffix)
-                        or not all(ch in _HEX_DIGITS for ch in name[prefix_len:prefix_len + _KEY_LEN])
-                    ):
+                    if not is_revision(name):
                         continue
                     try:
                         if not entry.is_file():

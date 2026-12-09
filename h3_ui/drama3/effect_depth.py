@@ -336,12 +336,28 @@ def ensure_stills_depth(
     completed = 0
     processed = 0
     total = len(missing)
+
+    def estimate_one(path: Path) -> bool:
+        nonlocal completed, processed
+        check_cancelled()
+        processed += 1
+        if on_progress is not None:
+            on_progress(processed, total)
+        try:
+            estimate_still(path, preset, services, runtime)
+            completed += 1
+            return True
+        except (H3Error, OSError, ValueError) as exc:
+            check_cancelled()
+            _LOG.warning("Depth Pro 2 failed for %s: %s", path.name, exc)
+            return False
+
     if can_batch and total > 1:
         for batch in _group_same_size_batches(folder, missing, DEPTH_BATCH_SIZE):
             check_cancelled()
-            if on_progress is not None:
-                on_progress(min(total, processed + 1), total)
             if len(batch) > 1:
+                if on_progress is not None:
+                    on_progress(min(total, processed + 1), total)
                 try:
                     done = estimate_stills_batch(batch, preset, services, runtime)
                     completed += len(done)
@@ -351,28 +367,11 @@ def ensure_stills_depth(
                     check_cancelled()
                     _LOG.warning("Depth Pro 2 batch failed (%s); retrying individually.", exc)
             for path in batch:
-                check_cancelled()
-                processed += 1
-                if on_progress is not None:
-                    on_progress(processed, total)
-                try:
-                    estimate_still(path, preset, services, runtime)
-                    completed += 1
-                except (H3Error, OSError, ValueError) as exc:
-                    check_cancelled()
-                    _LOG.warning("Depth Pro 2 failed for %s: %s", path.name, exc)
+                estimate_one(path)
         return completed
 
-    for index, name in enumerate(missing, 1):
-        check_cancelled()
-        if on_progress is not None:
-            on_progress(index, total)
-        try:
-            estimate_still(folder / name, preset, services, runtime)
-            completed += 1
-        except (H3Error, OSError, ValueError) as exc:
-            check_cancelled()
-            _LOG.warning("Depth Pro 2 failed for %s: %s", name, exc)
+    for name in missing:
+        estimate_one(folder / name)
     return completed
 
 
@@ -421,7 +420,8 @@ def _cached_region_depth_stats(
     del mask_mtime_ns, mask_size
     kind, z_grid, sky_grid = _decoded_depth_grid(depth_path_str, depth_mtime_ns, depth_size, inv_min, inv_span)
     with Image.open(mask_path_str) as m_img:
-        mask_alpha = m_img.convert("RGBA").resize(_STATS_GRID, Image.Resampling.NEAREST).getchannel("A")
+        alpha_chan = m_img.getchannel("A") if "A" in m_img.getbands() else m_img.convert("RGBA").getchannel("A")
+        mask_alpha = alpha_chan.resize(_STATS_GRID, Image.Resampling.NEAREST)
         if kind == "np":
             import numpy as np
 
@@ -459,6 +459,20 @@ def _cached_region_depth_stats(
     return (round(median_z, 2), band)
 
 
+def _parse_depth_meta_params(meta: dict | None) -> tuple[float, float, float, float] | None:
+    if not isinstance(meta, dict):
+        return None
+    try:
+        inv_min = round(float(meta.get("inv_min", 0.0)), 6)
+        inv_max = round(float(meta["inv_max"]), 6)
+        z_p25 = round(float(meta.get("z_p25", 2.0)), 4)
+        z_p75 = round(float(meta.get("z_p75", 10.0)), 4)
+    except (KeyError, TypeError, ValueError):
+        return None
+    inv_span = round(inv_max - inv_min, 6)
+    return (inv_min, inv_span, z_p25, z_p75) if inv_span > 0.0 else None
+
+
 def region_depth_stats(
     folder: Path | str,
     depth_entry: dict | None,
@@ -470,18 +484,14 @@ def region_depth_stats(
     folder = Path(folder)
     depth_path = folder / DEPTH_FOLDER / str(depth_entry.get("png") or "")
     mask_path = folder / ".effect-masks" / str(mask_filename)
-    meta = depth_entry.get("meta") or {}
+    params = _parse_depth_meta_params(depth_entry.get("meta"))
+    if params is None:
+        return None
+    inv_min, inv_span, z_p25, z_p75 = params
     try:
         d_stat = depth_path.stat()
         m_stat = mask_path.stat()
-        inv_min = round(float(meta.get("inv_min", 0.0)), 6)
-        inv_max = round(float(meta["inv_max"]), 6)
-        z_p25 = round(float(meta.get("z_p25", 2.0)), 4)
-        z_p75 = round(float(meta.get("z_p75", 10.0)), 4)
-    except (OSError, KeyError, TypeError, ValueError):
-        return None
-    inv_span = round(inv_max - inv_min, 6)
-    if inv_span <= 0.0:
+    except OSError:
         return None
     try:
         res = _cached_region_depth_stats(
@@ -508,6 +518,14 @@ def _clear_region_stats_disk_cache() -> None:
         _DISK_STATS_CACHE.clear()
 
 
+def _store_disk_stats_cache(key: str, mtime_ns: int, size: int, entries: dict[str, list]) -> None:
+    with _DISK_STATS_LOCK:
+        _DISK_STATS_CACHE[key] = (mtime_ns, size, entries)
+        _DISK_STATS_CACHE.move_to_end(key)
+        while len(_DISK_STATS_CACHE) > _DISK_STATS_LIMIT:
+            _DISK_STATS_CACHE.popitem(last=False)
+
+
 def _load_region_stats_cache(cache_path: Path, *, exists_hint: bool | None = None) -> dict[str, list]:
     if exists_hint is False:
         return {}
@@ -530,11 +548,7 @@ def _load_region_stats_cache(cache_path: Path, *, exists_hint: bool | None = Non
     entries = raw.get("entries")
     if not isinstance(entries, dict):
         return {}
-    with _DISK_STATS_LOCK:
-        _DISK_STATS_CACHE[key] = (st.st_mtime_ns, st.st_size, entries)
-        _DISK_STATS_CACHE.move_to_end(key)
-        while len(_DISK_STATS_CACHE) > _DISK_STATS_LIMIT:
-            _DISK_STATS_CACHE.popitem(last=False)
+    _store_disk_stats_cache(key, st.st_mtime_ns, st.st_size, entries)
     return entries
 
 
@@ -551,12 +565,7 @@ def _save_region_stats_cache(cache_path: Path, entries: dict[str, list]) -> None
         except OSError:
             pass
         return
-    key = str(cache_path)
-    with _DISK_STATS_LOCK:
-        _DISK_STATS_CACHE[key] = (st.st_mtime_ns, st.st_size, entries)
-        _DISK_STATS_CACHE.move_to_end(key)
-        while len(_DISK_STATS_CACHE) > _DISK_STATS_LIMIT:
-            _DISK_STATS_CACHE.popitem(last=False)
+    _store_disk_stats_cache(str(cache_path), st.st_mtime_ns, st.st_size, entries)
 
 
 def _stat_path_pair(path: Path) -> tuple[Path, tuple[int, int] | None]:
@@ -596,19 +605,11 @@ def enrich_regions_depth_batch(
         if not depth_png or (depth_names is not None and depth_png not in depth_names):
             parsed_shots.append(None)
             continue
-        meta = depth_entry.get("meta") or {}
-        try:
-            inv_min = round(float(meta.get("inv_min", 0.0)), 6)
-            inv_max = round(float(meta["inv_max"]), 6)
-            z_p25 = round(float(meta.get("z_p25", 2.0)), 4)
-            z_p75 = round(float(meta.get("z_p75", 10.0)), 4)
-        except (KeyError, TypeError, ValueError):
+        params = _parse_depth_meta_params(depth_entry.get("meta"))
+        if params is None:
             parsed_shots.append(None)
             continue
-        inv_span = round(inv_max - inv_min, 6)
-        if inv_span <= 0.0:
-            parsed_shots.append(None)
-            continue
+        inv_min, inv_span, z_p25, z_p75 = params
         depth_path = depth_dir / depth_png
         unique_paths[depth_path] = None
         for region in regions:

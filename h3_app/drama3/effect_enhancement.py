@@ -122,6 +122,12 @@ def _check_light_color(value):
     raise H3Error(f"Unsupported light color: {value}.")
 
 
+def _check_choice(value, allowed, field_name):
+    if not isinstance(value, str) or value not in allowed:
+        raise H3Error(f"Effect {field_name} must be one of {', '.join(allowed)}.")
+    return value
+
+
 def _check_focus_regions(raw, regions):
     if not isinstance(raw, list) or not 1 <= len(raw) <= 2 or any(
         not isinstance(rid, str) or rid not in regions for rid in raw
@@ -181,10 +187,7 @@ def check_stack(value, regions):
             clean = {"preset": preset, "mode": mode, **target}
             if spec["kind"] == "camera":
                 if "focus_pull" in layer and layer["focus_pull"] is not None:
-                    fp = layer["focus_pull"]
-                    if not isinstance(fp, str) or fp not in FOCUS_PULL_MODES:
-                        raise H3Error(f"Effect focus_pull must be one of {', '.join(FOCUS_PULL_MODES)}.")
-                    clean["focus_pull"] = fp
+                    clean["focus_pull"] = _check_choice(layer["focus_pull"], FOCUS_PULL_MODES, "focus_pull")
                 if "focus_regions" in layer and layer["focus_regions"] is not None:
                     clean["focus_regions"] = _check_focus_regions(layer["focus_regions"], regions)
             else:
@@ -208,15 +211,9 @@ def check_stack(value, regions):
                     if "color" in layer and layer["color"] is not None:
                         clean["color"] = _check_light_color(layer["color"])
                     if "light_level" in layer and layer["light_level"] is not None:
-                        lvl = layer["light_level"]
-                        if not isinstance(lvl, str) or lvl not in LIGHT_LEVELS:
-                            raise H3Error(f"Effect light_level must be one of {', '.join(LIGHT_LEVELS)}.")
-                        clean["light_level"] = lvl
+                        clean["light_level"] = _check_choice(layer["light_level"], LIGHT_LEVELS, "light_level")
                     if "light_motion" in layer and layer["light_motion"] is not None:
-                        mot = layer["light_motion"]
-                        if not isinstance(mot, str) or mot not in LIGHT_MOTIONS:
-                            raise H3Error(f"Effect light_motion must be one of {', '.join(LIGHT_MOTIONS)}.")
-                        clean["light_motion"] = mot
+                        clean["light_motion"] = _check_choice(layer["light_motion"], LIGHT_MOTIONS, "light_motion")
             stack.append(clean)
             if len(stack) > MAX_LAYERS:
                 raise H3Error(f"Use an ordered list of up to {MAX_LAYERS} effect layers.")
@@ -234,18 +231,19 @@ def request_text(shots, token):
     }, ensure_ascii=False)
 
 
-def prompt_path(runtime):
+def _prompt_path(runtime, system_key, filename):
     systems = getattr(runtime, "prompt_systems", {})
-    if "Sound Stage effects" in systems:
-        return systems["Sound Stage effects"]
-    return runtime.script_dir / "prompts" / "prompt_soundstage_effects.txt"
+    if system_key in systems:
+        return systems[system_key]
+    return runtime.script_dir / "prompts" / filename
+
+
+def prompt_path(runtime):
+    return _prompt_path(runtime, "Sound Stage effects", "prompt_soundstage_effects.txt")
 
 
 def shot_prompt_path(runtime):
-    systems = getattr(runtime, "prompt_systems", {})
-    if "Sound Stage shot effects" in systems:
-        return systems["Sound Stage shot effects"]
-    return runtime.script_dir / "prompts" / "prompt_soundstage_shot_effects.txt"
+    return _prompt_path(runtime, "Sound Stage shot effects", "prompt_soundstage_shot_effects.txt")
 
 
 def copy_prompt(shots, token, runtime):
@@ -466,20 +464,24 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
     labels_by_new = {r["id"]: r["label"] for r in decision.get("new_regions", ())}
     remapped = []
     dropped_labels = []
+
+    def resolve_ids(ids):
+        resolved = []
+        for rid in ids:
+            if rid in existing_ids:
+                resolved.append(rid)
+            elif rid in mapping:
+                resolved.append(mapping[rid])
+            else:
+                label = labels_by_new.get(rid, rid)
+                if label not in dropped_labels:
+                    dropped_labels.append(label)
+        return list(dict.fromkeys(resolved))
+
     for layer in decision["effects"]:
         item = dict(layer)
         if "focus_regions" in item:
-            resolved_focus = []
-            for rid in layer_focus_region_ids(item):
-                if rid in existing_ids:
-                    resolved_focus.append(rid)
-                elif rid in mapping:
-                    resolved_focus.append(mapping[rid])
-                else:
-                    label = labels_by_new.get(rid, rid)
-                    if label not in dropped_labels:
-                        dropped_labels.append(label)
-            resolved_focus = list(dict.fromkeys(resolved_focus))
+            resolved_focus = resolve_ids(layer_focus_region_ids(item))
             if resolved_focus:
                 item["focus_regions"] = resolved_focus
             else:
@@ -487,17 +489,7 @@ def resolve_shot_stack(decision, shot, region_id_map=None, *, extra_warnings=())
         if item.get("mode", FULL_FRAME) == FULL_FRAME:
             remapped.append(item)
             continue
-        resolved_ids = []
-        for rid in layer_region_ids(item):
-            if rid in existing_ids:
-                resolved_ids.append(rid)
-            elif rid in mapping:
-                resolved_ids.append(mapping[rid])
-            else:
-                label = labels_by_new.get(rid, rid)
-                if label not in dropped_labels:
-                    dropped_labels.append(label)
-        resolved_ids = list(dict.fromkeys(resolved_ids))
+        resolved_ids = resolve_ids(layer_region_ids(item))
         if not resolved_ids:
             continue
         target = {"region_id": resolved_ids[0]} if len(resolved_ids) == 1 else {"region_ids": resolved_ids}

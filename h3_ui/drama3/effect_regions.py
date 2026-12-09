@@ -79,6 +79,24 @@ def _clean_mask(mask: Image.Image) -> Image.Image:
     return mask.point(_CLEAN_ALPHA_LUT)
 
 
+def _small_binary(mask: Image.Image) -> Image.Image:
+    return mask.resize((96, 96)).point(_BINARY_LUT)
+
+
+def _combine_masks(masks: list[Image.Image]) -> Image.Image:
+    combined = masks[0]
+    for extra in masks[1:]:
+        combined = ImageChops.lighter(combined, extra)
+    return combined
+
+
+def norm_points_to_pixels(points, width: int, height: int) -> list[dict[str, int]]:
+    return [
+        {"x": min(width - 1, max(0, int(u * width))), "y": min(height - 1, max(0, int(v * height)))}
+        for u, v in points
+    ]
+
+
 def _valid_mask(mask, total_pixels, filter_full_frame):
     binary = mask.point(_BINARY_LUT)
     box = binary.getbbox()
@@ -100,9 +118,7 @@ def _collect_masks(assets, output_folder, total_pixels, *, merge, filter_full_fr
         if box:
             valid.append((mask, box))
     if merge and len(valid) > 1:
-        combined = valid[0][0]
-        for extra, _ in valid[1:]:
-            combined = ImageChops.lighter(combined, extra)
+        combined = _combine_masks([mask for mask, _ in valid])
         box = _valid_mask(combined, total_pixels, filter_full_frame)
         if not box:
             return []
@@ -125,7 +141,7 @@ def _read_mask_alpha(path: Path) -> Image.Image | None:
         return None
     try:
         with Image.open(path) as img:
-            return (img.convert("RGBA").getchannel("A") if "A" in img.getbands() else img.convert("L")).copy()
+            return (img.getchannel("A") if "A" in img.getbands() else img.convert("L")).copy()
     except OSError:
         return None
 
@@ -175,7 +191,7 @@ def segment(path, labels, services, runtime, *, clicks=None):
                 for mask, box in _collect_masks(assets, output_folder, width * height,
                                                 merge=clicks is None and label in MERGE_LABELS,
                                                 filter_full_frame=clicks is None, with_boxes=True):
-                    small = mask.resize((96, 96)).point(_BINARY_LUT)
+                    small = _small_binary(mask)
                     if any(_same_mask(small, other) for other in seen):
                         continue
                     seen.append(small)
@@ -231,29 +247,26 @@ SEGMENT_PALETTE = (
 )
 
 
+def _box_intersection_area(box_a, box_b) -> float:
+    ix0, iy0 = max(box_a[0], box_b[0]), max(box_a[1], box_b[1])
+    ix1, iy1 = min(box_a[2], box_b[2]), min(box_a[3], box_b[3])
+    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+
+def _box_area(box) -> float:
+    return max(1e-6, (box[2] - box[0]) * (box[3] - box[1]))
+
+
 def _box_iou(box_a, box_b) -> float:
-    ax0, ay0, ax1, ay1 = box_a
-    bx0, by0, bx1, by1 = box_b
-    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-    if ix1 <= ix0 or iy1 <= iy0:
+    inter = _box_intersection_area(box_a, box_b)
+    if inter <= 0.0:
         return 0.0
-    inter = (ix1 - ix0) * (iy1 - iy0)
-    area_a = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
-    area_b = max(1e-6, (bx1 - bx0) * (by1 - by0))
-    return inter / max(1e-6, area_a + area_b - inter)
+    return inter / max(1e-6, _box_area(box_a) + _box_area(box_b) - inter)
 
 
 def _box_containment(mask_box_norm, hint_box) -> float:
-    mx0, my0, mx1, my1 = mask_box_norm
-    hx0, hy0, hx1, hy1 = hint_box
-    ix0, iy0 = max(mx0, hx0), max(my0, hy0)
-    ix1, iy1 = min(mx1, hx1), min(my1, hy1)
-    if ix1 <= ix0 or iy1 <= iy0:
-        return 0.0
-    inter = (ix1 - ix0) * (iy1 - iy0)
-    mask_area = max(1e-6, (mx1 - mx0) * (my1 - my0))
-    return inter / mask_area
+    inter = _box_intersection_area(mask_box_norm, hint_box)
+    return inter / _box_area(mask_box_norm) if inter > 0.0 else 0.0
 
 
 def _mask_point_hits(mask, points, width: int, height: int) -> float:
@@ -277,17 +290,16 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
         req.get("prompt") in MERGE_LABELS and not include and hint_box is None
     )
 
-    valid_text = []
-    for mask in text_masks:
-        pbox = _valid_mask(mask, total_pixels, True)
-        if pbox:
-            valid_text.append((mask, _norm_box(pbox, width, height)))
+    def valid_norm(masks):
+        out = []
+        for mask in masks:
+            pbox = _valid_mask(mask, total_pixels, True)
+            if pbox:
+                out.append((mask, _norm_box(pbox, width, height)))
+        return out
 
-    valid_point = []
-    for mask in point_masks:
-        pbox = _valid_mask(mask, total_pixels, True)
-        if pbox:
-            valid_point.append((mask, _norm_box(pbox, width, height)))
+    valid_text = valid_norm(text_masks)
+    valid_point = valid_norm(point_masks)
 
     if want_merge and len(valid_text) > 1:
         matching = [
@@ -296,9 +308,7 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
             and (not exclude or _mask_point_hits(mask, exclude, width, height) < 0.5)
         ]
         pool = matching or [mask for mask, _ in valid_text]
-        combined = pool[0]
-        for extra in pool[1:]:
-            combined = ImageChops.lighter(combined, extra)
+        combined = _combine_masks(pool)
         pbox = _valid_mask(combined, total_pixels, True)
         if pbox:
             return combined, _norm_box(pbox, width, height)
@@ -316,18 +326,14 @@ def _select_best_new_mask(text_masks, point_masks, req: dict, width: int, height
         if hint_box is not None:
             iou = _box_iou(nbox, hint_box)
             contain = _box_containment(nbox, hint_box)
-            hx0, hy0, hx1, hy1 = hint_box
-            hint_area = max(1e-6, (hx1 - hx0) * (hy1 - hy0))
-            ix0, iy0 = max(nbox[0], hx0), max(nbox[1], hy0)
-            ix1, iy1 = min(nbox[2], hx1), min(nbox[3], hy1)
-            recall = (max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)) / hint_area
+            recall = _box_intersection_area(nbox, hint_box) / _box_area(hint_box)
             score += 1.6 * iou + 0.45 * contain + 0.35 * recall
             if iou >= 0.05 or contain >= 0.2:
                 matched = True
         return score, matched
 
-    text_small = [mask.resize((96, 96)).point(_BINARY_LUT) for mask, _ in valid_text]
-    point_small = [mask.resize((96, 96)).point(_BINARY_LUT) for mask, _ in valid_point]
+    text_small = [_small_binary(mask) for mask, _ in valid_text]
+    point_small = [_small_binary(mask) for mask, _ in valid_point]
     scored = []
     for idx, (mask, nbox) in enumerate(valid_text):
         agree = max((_mask_iou(text_small[idx], ps) for ps in point_small), default=0.0)
@@ -370,7 +376,7 @@ def segment_new_regions(
             continue
         alpha = _read_mask_alpha(mask_dir / mask_name)
         if alpha is not None:
-            existing_small.append((region["id"], alpha.resize((96, 96)).point(_BINARY_LUT)))
+            existing_small.append((region["id"], _small_binary(alpha)))
 
     client = uuid4().hex
     output_folder = Path(runtime.output_dir) / "h3" / "soundstage_masks" / client
@@ -409,14 +415,8 @@ def segment_new_regions(
             else:
                 inc = [[cx, by0 + (by1 - by0) * 0.35], [cx, by0 + (by1 - by0) * 0.65]]
         if inc:
-            pos_px = [
-                {"x": min(width - 1, max(0, int(u * width))), "y": min(height - 1, max(0, int(v * height)))}
-                for u, v in inc
-            ]
-            neg_px = [
-                {"x": min(width - 1, max(0, int(u * width))), "y": min(height - 1, max(0, int(v * height)))}
-                for u, v in (req.get("exclude") or ())
-            ]
+            pos_px = norm_points_to_pixels(inc, width, height)
+            neg_px = norm_points_to_pixels(req.get("exclude") or (), width, height)
             pmask = graph.add(
                 "SAM3_Detect",
                 model=Graph.out(checkpoint),
@@ -456,7 +456,7 @@ def segment_new_regions(
                     skipped.append(req["label"])
                     continue
                 mask, nbox = chosen
-                small = mask.resize((96, 96)).point(_BINARY_LUT)
+                small = _small_binary(mask)
                 duplicate_id = next(
                     (rid for rid, other in existing_small if _same_mask(small, other)),
                     None,

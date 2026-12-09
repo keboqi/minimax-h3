@@ -28,78 +28,61 @@ function rackBlurDecay(p, t) {
   return round3(0.5 + 0.5 * Math.cos(Math.PI * ((time - 0.08) / 1.02)));
 }
 
+function zoomMove(startScale, deltaScale, orbitXScale, orbitYScale) {
+  return (p) => {
+    const e = easeInOut(p);
+    const scale = round3(startScale + e * deltaScale);
+    const arc = Math.sin(Math.PI * p);
+    return {
+      css: `scale(${scale})`,
+      tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0,
+      orbitX: round3(arc * orbitXScale),
+      orbitY: round3(arc * orbitYScale),
+    };
+  };
+}
+
+function panHorizontal(dir) {
+  return (p) => {
+    const e = easeInOut(p);
+    const tx = round3(dir * (-3 + e * 6));
+    const arc = Math.sin(Math.PI * p);
+    const ty = round3(-arc * 0.42);
+    const scale = round3(1.08 + arc * 0.015);
+    const angle = round3(dir * arc * 0.22);
+    const orbitX = round3(dir * (-0.72 + e * 1.44));
+    const orbitY = round3(-arc * 0.16);
+    const css = Math.abs(ty) < 0.001
+      ? `translateX(${tx}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
+  };
+}
+
+function panVertical(dir) {
+  return (p) => {
+    const e = easeInOut(p);
+    const ty = round3(dir * (-3 + e * 6));
+    const arc = Math.sin(Math.PI * p);
+    const tx = round3(dir * arc * 0.36);
+    const scale = round3(1.08 + arc * 0.015);
+    const orbitX = round3(dir * arc * 0.24);
+    const orbitY = round3(dir * (0.68 - e * 1.36));
+    const css = Math.abs(tx) < 0.001
+      ? `translateY(${ty}%) scale(${scale})`
+      : `translate(${tx}%, ${ty}%) scale(${scale})`;
+    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
+  };
+}
+
 // Single source of truth for 3D camera kinematics; drives both CSS transforms and WebGPU 3D viewpoint parallax / focus coupling.
 const CAMERA_MOVES = {
-  push_in: (p) => {
-    const e = easeInOut(p);
-    const scale = round3(1 + e * 0.08);
-    const arc = Math.sin(Math.PI * p);
-    const orbitX = round3(arc * 0.44);
-    const orbitY = round3(-arc * 0.16);
-    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
-  },
-  pull_out: (p) => {
-    const e = easeInOut(p);
-    const scale = round3(1.08 - e * 0.08);
-    const arc = Math.sin(Math.PI * p);
-    const orbitX = round3(-arc * 0.44);
-    const orbitY = round3(arc * 0.15);
-    return { css: `scale(${scale})`, tx: 0, ty: 0, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
-  },
-  pan_left: (p) => {
-    const e = easeInOut(p);
-    const tx = round3(3 - e * 6);
-    const arc = Math.sin(Math.PI * p);
-    const ty = round3(-arc * 0.42);
-    const scale = round3(1.08 + arc * 0.015);
-    const angle = round3(-arc * 0.22);
-    const orbitX = round3(0.72 - e * 1.44);
-    const orbitY = round3(-arc * 0.16);
-    const css = Math.abs(ty) < 0.001
-      ? `translateX(${tx}%) scale(${scale})`
-      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
-  },
-  pan_right: (p) => {
-    const e = easeInOut(p);
-    const tx = round3(-3 + e * 6);
-    const arc = Math.sin(Math.PI * p);
-    const ty = round3(-arc * 0.42);
-    const scale = round3(1.08 + arc * 0.015);
-    const angle = round3(arc * 0.22);
-    const orbitX = round3(-0.72 + e * 1.44);
-    const orbitY = round3(-arc * 0.16);
-    const css = Math.abs(ty) < 0.001
-      ? `translateX(${tx}%) scale(${scale})`
-      : `translate(${tx}%, ${ty}%) rotate(${angle}deg) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle, blur: 0, orbitX, orbitY };
-  },
-  pan_up: (p) => {
-    const e = easeInOut(p);
-    const ty = round3(-3 + e * 6);
-    const arc = Math.sin(Math.PI * p);
-    const tx = round3(arc * 0.36);
-    const scale = round3(1.08 + arc * 0.015);
-    const orbitX = round3(arc * 0.24);
-    const orbitY = round3(0.68 - e * 1.36);
-    const css = Math.abs(tx) < 0.001
-      ? `translateY(${ty}%) scale(${scale})`
-      : `translate(${tx}%, ${ty}%) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
-  },
-  pan_down: (p) => {
-    const e = easeInOut(p);
-    const ty = round3(3 - e * 6);
-    const arc = Math.sin(Math.PI * p);
-    const tx = round3(-arc * 0.36);
-    const scale = round3(1.08 + arc * 0.015);
-    const orbitX = round3(-arc * 0.24);
-    const orbitY = round3(-0.68 + e * 1.36);
-    const css = Math.abs(tx) < 0.001
-      ? `translateY(${ty}%) scale(${scale})`
-      : `translate(${tx}%, ${ty}%) scale(${scale})`;
-    return { css, tx, ty, scale, shake: 0, angle: 0, blur: 0, orbitX, orbitY };
-  },
+  push_in: zoomMove(1, 0.08, 0.44, -0.16),
+  pull_out: zoomMove(1.08, -0.08, -0.44, 0.15),
+  pan_left: panHorizontal(-1),
+  pan_right: panHorizontal(1),
+  pan_up: panVertical(1),
+  pan_down: panVertical(-1),
   subtle_sway: (p, t) => {
     const time = t ?? p * 4;
     const tx = round3(Math.sin(time * 0.78) * 0.65 + Math.sin(time * 1.43) * 0.25 + Math.sin(time * 0.37) * 0.16);
@@ -450,9 +433,7 @@ export function resolveFocusDepthMeta(depthMeta, focusCues, elapsed) {
   const prev = focusCues[idx - 1];
   const curr = focusCues[idx];
   const p = easeInOut((t - curr.time) / FOCUS_PULL_SECONDS);
-  const invPrev = 1 / Math.max(0.2, prev.z ?? depthMeta.subject_z ?? 4);
-  const invCurr = 1 / Math.max(0.2, curr.z ?? depthMeta.subject_z ?? 4);
-  const z = round3(1 / Math.max(1e-4, invPrev + (invCurr - invPrev) * p));
+  const z = diopterLerp(prev.z ?? depthMeta.subject_z ?? 4, curr.z ?? depthMeta.subject_z ?? 4, p);
   return { ...depthMeta, focus_z: z };
 }
 
@@ -480,6 +461,11 @@ function splitEffects(list) {
   return layers;
 }
 
+function isSingleLayerPair(atmospheres, lights, atmoId, lightId) {
+  return atmospheres.length <= 1 && lights.length <= 1 &&
+    (!atmospheres.length || Boolean(atmoId)) && (!lights.length || Boolean(lightId));
+}
+
 export function clearEffectPreview(canvas) {
   if (!canvas) return;
   destroyWebGPUCanvas(canvas);
@@ -498,13 +484,7 @@ export function paintEffectPreview(canvas, image, effects, seconds, duration, op
     const hasDepthCam = Boolean(
       depthImage && (options.depthMeta?.depth_strength ?? 1) > 0.01 && camMoves(camera, effects)
     );
-    if (
-      (atmoId || lightId || hasDepthCam) &&
-      atmospheres.length <= 1 &&
-      lights.length <= 1 &&
-      (!atmospheres.length || atmoId) &&
-      (!lights.length || lightId)
-    ) {
+    if ((atmoId || lightId || hasDepthCam) && isSingleLayerPair(atmospheres, lights, atmoId, lightId)) {
       if (gpuStatus() === "idle") probeWebGPU(options.onReady);
       const w = Math.max(1, Math.round(canvas.clientWidth || canvas.width || 640));
       const h = Math.max(1, Math.round(canvas.clientHeight || canvas.height || 360));
@@ -734,6 +714,7 @@ function paintShotStack(target, scratch, matte, image, layers, seconds, cue, see
       const feather = layer.feather ?? 1;
       if (feather) scratch.filter = `blur(${feather * Math.max(w, h) / 1280}px)`;
       // Draw through a full-frame matte so destination-in also clears outside the image rectangle.
+      sizeCanvas(matte.canvas, w, h);
       matte.clearRect(0, 0, w, h);
       for (const mask of masks) {
         matte.save();
@@ -763,7 +744,6 @@ function paintEnhancedScene(canvas, scene, t, width, height) {
   const [front, layer, matte] = stackBuffers.get(canvas);
   sizeCanvas(canvas, w, h);
   sizeCanvas(layer.canvas, w, h);
-  sizeCanvas(matte.canvas, w, h);
   const lightCue = scene?.lightningCueElapsed ?? -1;
   const backLightCue = scene?.backLightningCueElapsed ?? -1;
   paintShotStack(ctx, layer, matte, scene.stillBack, fading ? backLayers : layers,
@@ -858,14 +838,8 @@ export function paintEffects(canvas, effects, seconds, showBackend, scene = null
     backRackActive: Boolean(fading && (scene.backEffects?.includes?.("rack_focus") || scene.backEffects?.includes?.("dolly_focus"))),
   } : null;
   if (
-    atmospheres.length <= 1 &&
-    lights.length <= 1 &&
-    backAtmospheres.length <= 1 &&
-    backLights.length <= 1 &&
-    (!atmospheres.length || atmoId) &&
-    (!lights.length || lightId) &&
-    (!backAtmospheres.length || backAtmoId) &&
-    (!backLights.length || backLightId) &&
+    isSingleLayerPair(atmospheres, lights, atmoId, lightId) &&
+    isSingleLayerPair(backAtmospheres, backLights, backAtmoId, backLightId) &&
     renderWebGPU(canvas, atmoId, lightId, t, width, height, gpuScene)
   ) {
     showBackend?.("WebGPU");
