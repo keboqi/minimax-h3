@@ -399,6 +399,7 @@ export function bindResult(app) {
         regenerate: failedNums, word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
         fallback_failed_takes: true,
         fill_empty_with_original: !!s.fill_empty_with_original,
+        denoise_references: !!s.denoise_references,
       });
     } else if (action === "retry-failed") {
       app.filter = "failed";

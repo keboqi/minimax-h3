@@ -91,6 +91,15 @@
     "Fast (UVR-MDX-NET)": "Fast",
     "Balanced (BS-Roformer)": "Balanced",
     "Quality (Mel-Band-Roformer)": "Quality",
+    "Speech Denoise (Inworld Voice Isolator)": "Speech Denoise (Inworld)",
+  };
+
+  const STEM_HINTS = {
+    off: "Use the original audio as-is.",
+    "Fast (UVR-MDX-NET)": "Quick stereo music/vocal split (UVR-MDX-NET).",
+    "Balanced (BS-Roformer)": "Stereo vocal/music separation (BS-Roformer).",
+    "Quality (Mel-Band-Roformer)": "High-quality stereo vocal/music separation (Mel-Band-Roformer).",
+    "Speech Denoise (Inworld Voice Isolator)": "48 kHz speech denoiser for noisy field audio, interviews, crowds, and reverberant rooms.",
   };
 
   let boot = null;
@@ -2095,6 +2104,11 @@
           renderAnalyzeControls();
         },
       );
+      const stemsHint = $("tr-stems-hint");
+      if (stemsHint) {
+        const mode = boot.state.transcribe.stem_separation || "off";
+        stemsHint.textContent = STEM_HINTS[mode] || "";
+      }
       $("tr-engine-cards").replaceChildren(...boot.asr_engines.map((e) => {
         const [title, tag, desc] = ASR_ENGINE_COPY[e.id] || [e.label, "Ready", ""];
         const active = boot.state.transcribe.engine === e.id;

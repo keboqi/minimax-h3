@@ -38,6 +38,9 @@ SEPARATOR_MODELS = {
     "Balanced (BS-Roformer)": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "Quality (Mel-Band-Roformer)": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
 }
+VOICE_ISOLATOR_MODEL = "Speech Denoise (Inworld Voice Isolator)"
+VOICE_ISOLATOR_REPO = "inworld/voice-isolator"
+VOICE_ISOLATOR_RATE = 48000
 ASR_RATE = 16000
 # ForcedAligner predicts on an 80 ms grid; equal adjacent boundaries are valid.
 ALIGNMENT_TIME_STEP = .08
@@ -379,6 +382,8 @@ class Worker:
         op = request.get("op")
         if op == "separate":
             return self.separate(request)
+        if op == "isolate_voice":
+            return self.isolate_voice(request)
         if op == "separate_overlap":
             return self.separate_overlap(request)
         if op == "transcribe_stems":
@@ -403,20 +408,130 @@ class Worker:
         if self.torch().cuda.is_available():
             self.torch().cuda.empty_cache()
 
-    # -- vocal separation ---------------------------------------------------
+    # -- vocal separation & voice isolation ---------------------------------
+
+    def _load_voice_isolator(self):
+        from inworld import voice_isolation
+
+        key = f"voice_isolator:{VOICE_ISOLATOR_REPO}"
+        isolator = self.models.get(key)
+        if isolator is None:
+            self.progress("Loading or downloading Inworld Voice Isolator")
+            for name in [name for name in self.models if name.startswith("separator:")]:
+                self.unload(name)
+            torch = self.torch()
+            precision = "bf16" if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else "fp32"
+            isolator = voice_isolation.VoiceIsolator(
+                VOICE_ISOLATOR_REPO,
+                device=self.device(),
+                precision=precision,
+                mode="offline",
+            )
+            self.models[key] = isolator
+        return isolator
+
+    @staticmethod
+    def _load_mono_for_isolator(path: str):
+        """Read any audio/video file as (mono float32 torch.Tensor [T], sample_rate)."""
+        import subprocess
+        import numpy as np
+        import soundfile
+        import torch
+
+        try:
+            data, sample_rate = soundfile.read(path, dtype="float32", always_2d=True)
+            mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+            return torch.from_numpy(np.ascontiguousarray(mono, dtype=np.float32)), int(sample_rate)
+        except Exception:
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-i", str(path),
+                    "-vn", "-ac", "1", "-ar", str(VOICE_ISOLATOR_RATE),
+                    "-f", "f32le", "pipe:1",
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                detail = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
+                raise RuntimeError(f"Could not decode audio for Voice Isolator: {detail or path}")
+            mono = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+            return torch.from_numpy(mono), VOICE_ISOLATOR_RATE
+
+    def _isolate_to_stems(self, source: str, output_dir: Path) -> dict:
+        from inworld import voice_isolation
+
+        isolator = self._load_voice_isolator()
+        self.progress("Denoising speech with Inworld Voice Isolator")
+        wav, sample_rate = self._load_mono_for_isolator(source)
+        if wav.numel() == 0:
+            raise RuntimeError("Audio file contains no samples.")
+        if sample_rate != VOICE_ISOLATOR_RATE:
+            wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
+            sample_rate = VOICE_ISOLATOR_RATE
+        voice = isolator.isolate(wav, sample_rate, output_sample_rate=sample_rate)
+        voice = voice.to(dtype=wav.dtype, device=wav.device)
+        if voice.numel() > wav.numel():
+            voice = voice[:wav.numel()]
+        elif voice.numel() < wav.numel():
+            voice = self.torch().nn.functional.pad(voice, (0, wav.numel() - voice.numel()))
+        background = wav - voice
+        vocals_path = output_dir / "vocals.wav"
+        backing_path = output_dir / "backing.wav"
+        voice_isolation.save_audio(str(vocals_path), voice, sample_rate, subtype="PCM_16")
+        voice_isolation.save_audio(str(backing_path), background, sample_rate, subtype="PCM_16")
+        return {"vocals": str(vocals_path), "backing": str(backing_path)}
+
+    def isolate_voice(self, request: dict) -> dict:
+        """Denoise one or more mono/stereo speech clips with Inworld Voice Isolator."""
+        import numpy as np
+        from inworld import voice_isolation
+
+        clips = request.get("clips")
+        if clips is None and request.get("input") and request.get("output"):
+            clips = [{"input": request["input"], "output": request["output"]}]
+        if not clips:
+            return {"outputs": []}
+        isolator = self._load_voice_isolator()
+        total = len(clips)
+        outputs: list[str | None] = []
+        for idx, item in enumerate(clips, start=1):
+            src = str(item["input"])
+            dst = Path(item["output"])
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            self.progress(f"Denoising speaker reference {idx}/{total} with Inworld Voice Isolator")
+            wav, sample_rate = self._load_mono_for_isolator(src)
+            if wav.numel() < max(1, sample_rate // 10):
+                outputs.append(None)
+                continue
+            arr = wav.numpy()
+            if not np.isfinite(arr).all() or float(arr.std()) < 1e-5:
+                outputs.append(None)
+                continue
+            if sample_rate != VOICE_ISOLATOR_RATE:
+                wav = voice_isolation.resample(wav, sample_rate, VOICE_ISOLATOR_RATE)
+                sample_rate = VOICE_ISOLATOR_RATE
+            voice = isolator.isolate(wav, sample_rate, output_sample_rate=sample_rate)
+            voice_isolation.save_audio(str(dst), voice, sample_rate, subtype="PCM_16")
+            outputs.append(str(dst))
+        return {"outputs": outputs}
 
     def separate(self, request: dict) -> dict:
-        from audio_separator.separator import Separator
-
-        model = SEPARATOR_MODELS.get(request.get("model"), SEPARATOR_MODELS["Balanced (BS-Roformer)"])
+        requested = request.get("model")
         output_dir = Path(request["output_dir"])
         output_dir.mkdir(parents=True, exist_ok=True)
+        if requested == VOICE_ISOLATOR_MODEL:
+            return self._isolate_to_stems(request["input"], output_dir)
+
+        from audio_separator.separator import Separator
+
+        model = SEPARATOR_MODELS.get(requested, SEPARATOR_MODELS["Balanced (BS-Roformer)"])
         key = f"separator:{model}"
         separator = self.models.get(key)
         if separator is None:
             self.progress("Loading or downloading the vocal separation model")
             # One separator at a time; another model replaces it.
-            for name in [name for name in self.models if name.startswith("separator:")]:
+            for name in [name for name in self.models if name.startswith(("separator:", "voice_isolator:"))]:
                 self.unload(name)
             separator = Separator(model_file_dir=str(self.root / "audio-separator"), output_dir=str(output_dir),
                                   output_format="WAV")

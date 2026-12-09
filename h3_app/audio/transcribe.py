@@ -30,11 +30,14 @@ ASR_ENGINE_CHOICES: tuple[tuple[str, str], ...] = (
     ("Nemotron 3.5 Transcribe 30B (overlapping speakers)", ASR_NEMOTRON),
 )
 
+VOICE_ISOLATOR_STEM = dub_tools.layout.VOICE_ISOLATOR_MODEL
+
 STEM_MODES: tuple[tuple[str, str], ...] = (
     ("Off (raw audio)", "off"),
     ("Fast (UVR-MDX-NET)", "Fast (UVR-MDX-NET)"),
     ("Balanced (BS-Roformer)", "Balanced (BS-Roformer)"),
     ("Quality (Mel-Band-Roformer)", "Quality (Mel-Band-Roformer)"),
+    (VOICE_ISOLATOR_STEM, VOICE_ISOLATOR_STEM),
 )
 
 
@@ -202,7 +205,10 @@ def transcribe_audio(
         asr_input = mono_16k
 
         if stem_separation and stem_separation.lower() != "off":
-            report(f"Separating vocals ({stem_separation})")
+            if stem_separation == VOICE_ISOLATOR_STEM:
+                report("Denoising speech (Inworld Voice Isolator)")
+            else:
+                report(f"Separating vocals ({stem_separation})")
             stems_dir = Path(runtime.output_dir) / "audio" / "stems" / uuid.uuid4().hex
             stems_dir.mkdir(parents=True, exist_ok=True)
             sep_reply = dub_tools.run(

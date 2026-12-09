@@ -893,6 +893,156 @@ class AudioTranscribeBackendTests(unittest.TestCase):
                     transcribe.transcribe_audio(source, runtime, language=requested, free_gpu=lambda: None)
             self.assertEqual([p["language"] for p in payloads], ["English", "English", "Chinese", "Japanese", None, None])
 
+    def test_voice_isolator_stem_mode_in_transcribe_and_worker(self):
+        import sys
+        import types
+        from types import SimpleNamespace
+
+        from h3_app.audio import transcribe
+        from h3_app.dubbing import tools_worker
+
+        mode = tools_worker.VOICE_ISOLATOR_MODEL
+        self.assertIn((mode, mode), transcribe.STEM_MODES)
+        self.assertNotIn(mode, tools_worker.SEPARATOR_MODELS)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = SimpleNamespace(output_dir=root)
+            t = np.linspace(0.0, 1.0, 16000, endpoint=False, dtype=np.float32)
+            source = audio_pcm.write_wav(np.sin(2.0 * np.pi * 440.0 * t) * 0.25, 16000, root / "noisy.wav")
+
+            def extract(_source, target, **_kwargs):
+                target.write_bytes(source.read_bytes())
+                return target
+
+            seen_reports: list[str] = []
+
+            def fake_run(op, payload, _runtime, **kwargs):
+                if op == "separate":
+                    self.assertEqual(payload["model"], mode)
+                    out = Path(payload["output_dir"])
+                    return {stem: str(extract(source, out / f"{stem}.wav")) for stem in ("vocals", "backing")}
+                self.assertEqual(op, "transcribe")
+                self.assertEqual(Path(payload["audio"]).name, "vocals_16k.wav")
+                return {
+                    "segments": [{"start": 0.0, "end": 0.8, "text": "Clean speech"}],
+                    "groups": [{"words": [{"text": "Clean", "start": 0.0, "end": 0.4}]}],
+                    "language": "English",
+                }
+
+            with patch.object(audio_pcm, "extract_mono_wav", side_effect=extract), \
+                 patch.object(transcribe.dub_tools, "run", side_effect=fake_run):
+                result = transcribe.transcribe_audio(
+                    source,
+                    runtime,
+                    stem_separation=mode,
+                    free_gpu=lambda: None,
+                    report=seen_reports.append,
+                )
+            self.assertEqual(result.text, "Clean speech")
+            self.assertEqual(result.vocals_path.name, "vocals.wav")
+            self.assertEqual(result.background_path.name, "backing.wav")
+            self.assertTrue(any("Inworld Voice Isolator" in msg for msg in seen_reports))
+
+            # Verify DubToolsWorker.separate (Voice Isolator mode) and isolate_voice ops directly.
+            class FakeTensor:
+                def __init__(self, arr):
+                    self._arr = np.asarray(arr, dtype=np.float32)
+
+                def numel(self):
+                    return int(self._arr.size)
+
+                def numpy(self):
+                    return self._arr
+
+                def to(self, **_kwargs):
+                    return self
+
+                @property
+                def dtype(self):
+                    return self._arr.dtype
+
+                @property
+                def device(self):
+                    return "cpu"
+
+                def __getitem__(self, item):
+                    return FakeTensor(self._arr[item])
+
+                def __sub__(self, other):
+                    return FakeTensor(self._arr - other._arr)
+
+            saved_files: list[tuple[str, int, str]] = []
+            isolated_calls: list[tuple[int, int]] = []
+
+            class FakeVoiceIsolator:
+                def __init__(self, repo, device=None, precision=None, mode="offline"):
+                    self.repo = repo
+                    self.device = device
+                    self.precision = precision
+                    self.mode = mode
+
+                def isolate(self, wav, sample_rate, output_sample_rate=None):
+                    isolated_calls.append((sample_rate, output_sample_rate or sample_rate))
+                    return FakeTensor(wav.numpy() * 0.6)
+
+            fake_vi = types.ModuleType("inworld.voice_isolation")
+            fake_vi.VoiceIsolator = FakeVoiceIsolator
+            fake_vi.resample = lambda wav, src_sr, dst_sr: FakeTensor(
+                np.interp(
+                    np.linspace(0, max(1, wav.numel() - 1), int(round(wav.numel() * dst_sr / src_sr))),
+                    np.arange(wav.numel()),
+                    wav.numpy(),
+                )
+            )
+            fake_vi.save_audio = lambda path, wav, sr, subtype="PCM_16": (
+                saved_files.append((str(path), int(sr), subtype)),
+                audio_pcm.write_wav(wav.numpy(), int(sr), Path(path)),
+            )
+            fake_inworld = types.ModuleType("inworld")
+            fake_inworld.voice_isolation = fake_vi
+
+            fake_torch = types.SimpleNamespace(
+                cuda=types.SimpleNamespace(is_available=lambda: False, is_bf16_supported=lambda: False, empty_cache=lambda: None),
+                from_numpy=lambda arr: FakeTensor(arr),
+            )
+            worker = tools_worker.Worker(root / "models")
+            short_clip = audio_pcm.write_wav(np.ones(400, dtype=np.float32) * 0.2, 16000, root / "short.wav")
+            silent_clip = audio_pcm.write_wav(np.zeros(16000, dtype=np.float32), 16000, root / "silent.wav")
+            ref_out_ok = root / "out" / "clean.wav"
+            ref_out_short = root / "out" / "short_clean.wav"
+            ref_out_silent = root / "out" / "silent_clean.wav"
+
+            def load_wav_tensor(path: str):
+                import wave
+
+                with wave.open(str(path), "rb") as wf:
+                    sr = wf.getframerate()
+                    pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+                return FakeTensor(pcm), sr
+
+            with patch.dict(sys.modules, {"inworld": fake_inworld, "inworld.voice_isolation": fake_vi}), \
+                 patch.object(worker, "torch", return_value=fake_torch), \
+                 patch.object(worker, "_load_mono_for_isolator", side_effect=load_wav_tensor):
+                stems = worker.handle({"op": "separate", "input": str(source), "output_dir": str(root / "stems"), "model": mode})
+                self.assertTrue(Path(stems["vocals"]).is_file())
+                self.assertTrue(Path(stems["backing"]).is_file())
+
+                batch = worker.handle({
+                    "op": "isolate_voice",
+                    "clips": [
+                        {"input": str(source), "output": str(ref_out_ok)},
+                        {"input": str(short_clip), "output": str(ref_out_short)},
+                        {"input": str(silent_clip), "output": str(ref_out_silent)},
+                    ],
+                })
+                self.assertEqual(batch["outputs"], [str(ref_out_ok), None, None])
+                self.assertTrue(ref_out_ok.is_file())
+                self.assertFalse(ref_out_short.is_file())
+                self.assertFalse(ref_out_silent.is_file())
+                self.assertEqual(isolated_calls, [(48000, 48000), (48000, 48000)])
+                self.assertTrue(all(sr == 48000 and subtype == "PCM_16" for _, sr, subtype in saved_files))
+
 
 if __name__ == "__main__":
     unittest.main()

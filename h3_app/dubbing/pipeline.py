@@ -240,6 +240,9 @@ class DubRequest:
     fallback_failed_takes: bool = False
     # When True (and vocals are separated), fill empty gaps between lines with the original vocal stem.
     fill_empty_with_original: bool = True
+    # When True, denoise extracted speaker reference clips with Inworld Voice Isolator before TTS cloning
+    # while leaving the stereo backing track and original vocals untouched.
+    denoise_references: bool = False
 
 
 @dataclass
@@ -370,6 +373,7 @@ def _stems(session: sessions.Session, model: str, donor: sessions.Session | None
              for key in ("vocals", "backing")}
     shutil.rmtree(session.root / "stems", ignore_errors=True)  # converted copies replace the raw stems
     shutil.rmtree(session.root / "references", ignore_errors=True)  # drop any pre-separation reference clips
+    shutil.rmtree(session.root / "references_denoised", ignore_errors=True)
     return stems
 
 
@@ -432,6 +436,7 @@ def finish_separation(session: sessions.Session, *, runtime, free_gpu, hf_token=
     stems = yield from _stems(session, model, _earlier_stems(sessions.same_source(session), model),
                               runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
     shutil.rmtree(session.root / "references", ignore_errors=True)
+    shutil.rmtree(session.root / "references_denoised", ignore_errors=True)
 
     def apply(latest: sessions.Session) -> None:
         for key, path in stems.items():
@@ -1395,12 +1400,76 @@ def _plan(session: sessions.Session, indices: list[int], voice_mode: str, runtim
     return planned
 
 
-def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token):
+def _denoised_reference_path(session: sessions.Session, ref_path: Path) -> Path:
+    """Cache path for a Voice-Isolator-cleaned copy of a session-owned reference clip."""
+    rel = ref_path.resolve().relative_to(session.root.resolve())
+    flat = "__".join(rel.with_suffix("").parts)
+    return session.root / "references_denoised" / f"{flat}.wav"
+
+
+def _is_session_reference(session: sessions.Session, ref_path: Path) -> bool:
+    """True when ``ref_path`` is an extracted clip inside the session (not a saved Voice Library preset)."""
+    try:
+        ref_path.resolve().relative_to(session.root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _denoise_planned_references(
+    session: sessions.Session,
+    planned: list[_Line],
+    *,
+    runtime,
+    free_gpu,
+    hf_token,
+) -> Iterator[str]:
+    """Clean extracted speaker reference clips in one batch via Inworld Voice Isolator."""
+    mapping: dict[Path, Path] = {}
+    pending: list[dict[str, str]] = []
+    for line in planned:
+        ref = line.reference
+        if ref in mapping or not ref.is_file() or not _is_session_reference(session, ref):
+            continue
+        dst = _denoised_reference_path(session, ref)
+        mapping[ref] = dst
+        if not dst.is_file() or dst.stat().st_size == 0:
+            pending.append({"input": str(ref), "output": str(dst)})
+    if pending:
+        yield from blocking(
+            "Denoising voice-clone references with Inworld Voice Isolator",
+            lambda report: tools.run(
+                "isolate_voice",
+                {"clips": pending},
+                runtime,
+                free_gpu=free_gpu,
+                hf_token=hf_token,
+                report=report,
+            ),
+        )
+    for line in planned:
+        dst = mapping.get(line.reference)
+        if dst is not None and dst.is_file() and dst.stat().st_size > 0:
+            line.reference = dst
+
+
+def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token,
+                  denoise_references: bool = False):
     if voice_mode != VOICE_OVERLAP:
-        return _plan(session, indices, voice_mode, runtime), ""
+        planned = _plan(session, indices, voice_mode, runtime)
+        if denoise_references and planned:
+            yield from _denoise_planned_references(
+                session, planned, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+            )
+        return planned, ""
     if not overlap_references_available(session):
-        return (_plan(session, indices, default_voice_mode(session.data.get("pipeline"),
-                                                           diarized=session_has_diarization(session)), runtime),
+        planned = _plan(session, indices, default_voice_mode(session.data.get("pipeline"),
+                                                             diarized=session_has_diarization(session)), runtime)
+        if denoise_references and planned:
+            yield from _denoise_planned_references(
+                session, planned, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+            )
+        return (planned,
                 "Overlap references require a speaker transcript from Nemotron, MAI Transcribe 2.5, Gemini, "
                 "speaker diarization, or a pasted reply.")
     from . import overlap
@@ -1413,7 +1482,12 @@ def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token):
                   if index not in clean and lines[index]["source"] and lines[index]["translation"]
                   and lines[index]["speaker"] not in chosen_voices}
     if not candidates or not overlap.has_overlap_candidates(session, candidates):
-        return _plan(session, indices, voice_mode, runtime, clean=clean, chosen_voices=chosen_voices), ""
+        planned = _plan(session, indices, voice_mode, runtime, clean=clean, chosen_voices=chosen_voices)
+        if denoise_references and planned:
+            yield from _denoise_planned_references(
+                session, planned, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+            )
+        return planned, ""
     try:
         isolated, message = yield from blocking(
             "Preparing isolated voice references",
@@ -1425,7 +1499,12 @@ def _prepare_plan(session, indices, voice_mode, *, runtime, free_gpu, hf_token):
         check_cancelled()
         logging.getLogger(__name__).exception("Could not prepare isolated voice reference files")
         isolated, message = {}, "Could not prepare isolated voice files. Used nearest clean voice behavior."
-    return _plan(session, indices, voice_mode, runtime, isolated=isolated, clean=clean, chosen_voices=chosen_voices), message
+    planned = _plan(session, indices, voice_mode, runtime, isolated=isolated, clean=clean, chosen_voices=chosen_voices)
+    if denoise_references and planned:
+        yield from _denoise_planned_references(
+            session, planned, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+        )
+    return planned, message
 
 
 def _stretch(samples: np.ndarray, rate: int, tempo: float, cache: Path | None = None) -> np.ndarray:
@@ -1744,6 +1823,10 @@ def _drama3_fallback_retries(
             try:
                 clip, transcript = _trimmed(session, lines[best])
                 ref_path = _reference_clip(session, clip)
+                if request.denoise_references:
+                    cached_denoised = _denoised_reference_path(session, ref_path)
+                    if cached_denoised.is_file() and cached_denoised.stat().st_size > 0:
+                        ref_path = cached_denoised
             except (OSError, ValueError, H3Error):
                 continue
             if ref_path == line.reference and transcript == line.transcript:
@@ -1883,7 +1966,8 @@ def preview_line(request: DubRequest, index: int, *, runtime, free_gpu, hf_token
     if not 0 <= index < len(lines):
         raise H3Error(f"No line {index + 1}; the table has {len(lines)} line(s).")
     planned, reference_note = yield from _prepare_plan(
-        session, [index], request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
+        session, [index], request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+        denoise_references=request.denoise_references)
     if not planned:
         raise H3Error(f"Line {index + 1} has no translation to speak.")
     yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
@@ -2291,7 +2375,8 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         raise H3Error("No line is ready to dub: give lines a translation and tick Dub.")
     duration = float(session.data.get("duration") or 0.0) or max(s["end"] for s in lines) + 1.0
     planned, reference_note = yield from _prepare_plan(
-        session, chosen, request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
+        session, chosen, request.voice_mode, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token,
+        denoise_references=request.denoise_references)
     serving = yield from _synthesize(planned, request, session, runtime=runtime, free_gpu=free_gpu, hf_token=hf_token)
 
     from h3_app.audio.tts import ENGINE_BREEZE_TTS2, normalize_speech_engine
@@ -2412,6 +2497,7 @@ def dub(request: DubRequest, *, runtime, free_gpu, hf_token=None) -> Iterator[st
         "sped_up_lines": sum(line.speed > 1.01 for line in planned), "session": session.id,
         "word_timing": bool(request.word_timing),
         "fill_empty_with_original": bool(request.fill_empty_with_original and separated),
+        "denoise_references": bool(request.denoise_references),
         "tts_engine": resolved_tts,
         "drama3_backend": backend,
         "drama3_model": model,

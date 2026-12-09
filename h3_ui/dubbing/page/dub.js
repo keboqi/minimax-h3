@@ -112,6 +112,8 @@ function settings(app) {
                 ? `${app.session.readiness.drama3_enhanced} of ${app.session.readiness.voiced} voiced lines use Drama 3 cues & tags.`
                 : "Optional: enhance lines with Drama 3 audio tags in Review lines.")}</span></div>` : ""}
         </div>
+        <label class="check top-gap"><input type="checkbox" data-setting="denoise_references" data-redraw ${s.denoise_references ? "checked" : ""}>
+          <span>Clean voice-clone references with Inworld Voice Isolator <span class="muted small">· strips room noise, chatter, and reverb from extracted speaker clips while keeping the stereo backing track untouched</span></span></label>
       </div>
       <div class="sec">
         <h3>Timing</h3>
@@ -187,7 +189,7 @@ function readiness(app) {
           <li class="${kind}">${icon("warn", 18)}<span class="grow">${text}</span>
             ${fix ? '<button type="button" class="linkish" data-action="to-review">Fix</button>' : ""}</li>`).join("")}</ul>` : ""}
         <div class="recap small">
-          <span><strong>${esc(s.voice_mode)}</strong> · ${esc(s.preset)} delivery</span>
+          <span><strong>${esc(s.voice_mode)}</strong> · ${esc(s.preset)} delivery${s.denoise_references ? " · denoised references" : ""}</span>
           <span>${esc(timing?.label || "")}${timing?.key !== matchKey(app) ? ` · up to ${Number(s.max_speed).toFixed(2)}×` : ""} · mix ${s.speech_volume}% / ${s.background_volume}%</span>
           <span>${s.keep_original ? "Original audio kept as a second track" : "No original track"} · word subtitles ${s.word_timing ? "on" : "off"}${s.fill_empty_with_original ? " · original gaps kept" : ""}</span>
         </div>
@@ -290,7 +292,8 @@ export function bindDub(app) {
         background_volume: s.background_volume, keep_original: s.keep_original, regenerate: s.regenerate,
         word_timing: s.word_timing, tts_engine: s.tts_engine || "drama3",
         fallback_failed_takes: !!s.fallback_failed_takes,
-        fill_empty_with_original: !!s.fill_empty_with_original});
+        fill_empty_with_original: !!s.fill_empty_with_original,
+        denoise_references: !!s.denoise_references});
     } else if (action === "interrupt") {
       try {
         toast((await api.post("interrupt", {kind: "dub", session: app.session.id})).message);

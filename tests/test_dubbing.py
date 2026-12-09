@@ -3154,6 +3154,97 @@ class SpeechEnhancementTests(Workspace):
         self.assertIsNotNone(line3.take)
         self.assertEqual(seen3[-1], (bare, "long clean reference"))
 
+    def test_denoise_references_cleans_extracted_clips_only_and_preserves_backing(self):
+        source = _tone_wav(self.root / "denoise_src.wav", 8.0)
+        session = sessions.create(self.runtime, source, video=False)
+        vocals = _tone_wav(session.root / "vocals.wav", 8.0)
+        backing = _tone_wav(session.root / "backing.wav", 8.0)
+        session.set_file("audio", _tone_wav(session.root / "audio.wav", 8.0))
+        session.set_file("vocals", vocals)
+        session.set_file("backing", backing)
+        session.segments = [
+            {"start": 0.0, "end": 3.0, "speaker": "speaker1", "source": "Hello noisy room", "translation": "你好"},
+            {"start": 3.5, "end": 6.5, "speaker": "speaker2", "source": "Saved voice line", "translation": "再见"},
+        ]
+        session.data["pipeline"] = pipeline.PIPELINE_GEMINI
+        session.data["speaker_settings"] = {"speaker2": {"voice": "saved_preset", "volume": 100.0}}
+        session.save()
+
+        (self.root / "voice_library").mkdir(parents=True, exist_ok=True)
+        saved_voice_wav = _tone_wav(self.root / "voice_library" / "saved_preset.wav", 3.0)
+        backing_bytes_before = backing.read_bytes()
+        vocals_bytes_before = vocals.read_bytes()
+
+        calls: list[list[dict]] = []
+
+        def fake_tools_run(op, payload, _runtime, **_kwargs):
+            self.assertEqual(op, "isolate_voice")
+            clips = list(payload["clips"])
+            calls.append(clips)
+            outputs = []
+            for item in clips:
+                out = Path(item["output"])
+                out.parent.mkdir(parents=True, exist_ok=True)
+                _tone_wav(out, 3.0)
+                outputs.append(str(out))
+            return {"outputs": outputs}
+
+        from types import SimpleNamespace
+
+        fake_preset = SimpleNamespace(audio=saved_voice_wav, transcript="preset words")
+        with patch.object(pipeline.tools, "run", side_effect=fake_tools_run), \
+                patch("h3_app.audio.speakers.load_speaker", return_value=fake_preset):
+            gen1 = pipeline._prepare_plan(
+                session, [0, 1], pipeline.VOICE_LINE,
+                runtime=self.runtime, free_gpu=lambda: None, hf_token=None,
+                denoise_references=True,
+            )
+            try:
+                while True:
+                    next(gen1)
+            except StopIteration as done:
+                planned1, _ = done.value
+
+            # Only speaker1's session-extracted reference was denoised; speaker2's saved Voice Library file was untouched.
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls[0]), 1)
+            self.assertIn("references_denoised", str(planned1[0].reference))
+            self.assertTrue(planned1[0].reference.is_file())
+            self.assertEqual(planned1[1].reference, saved_voice_wav)
+            # Stereo backing track and original vocals remain completely untouched.
+            self.assertEqual(backing.read_bytes(), backing_bytes_before)
+            self.assertEqual(vocals.read_bytes(), vocals_bytes_before)
+
+            # A second call reuses the cached denoised reference without invoking Voice Isolator again.
+            gen2 = pipeline._prepare_plan(
+                session, [0, 1], pipeline.VOICE_LINE,
+                runtime=self.runtime, free_gpu=lambda: None, hf_token=None,
+                denoise_references=True,
+            )
+            try:
+                while True:
+                    next(gen2)
+            except StopIteration as done:
+                planned2, _ = done.value
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(planned2[0].reference, planned1[0].reference)
+
+        # Handler plumbing propagates denoise_references into DubRequest cleanly.
+        from h3_ui.dubbing.handlers import DubbingHandlers
+
+        handlers = DubbingHandlers(SimpleNamespace(
+            runtime_config=lambda: self.runtime,
+            free_gpu=lambda: None,
+            hf_token=lambda: None,
+            gpu=True,
+        ))
+        req_default = handlers._dub_request(session.id, pipeline.VOICE_LINE, "Balance", pipeline.TIMING_SMART, 1.35, 8)
+        self.assertFalse(req_default.denoise_references)
+        req_enabled = handlers._dub_request(
+            session.id, pipeline.VOICE_LINE, "Balance", pipeline.TIMING_SMART, 1.35, 8, denoise_references=True,
+        )
+        self.assertTrue(req_enabled.denoise_references)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,7 @@ CHECK = """
 import sys
 
 class Blocked:
-    NAMES = {"scipy", "torch", "torchaudio", "transformers", "soundfile", "librosa", "qwen_asr", "audio_separator"}
+    NAMES = {"scipy", "torch", "torchaudio", "transformers", "soundfile", "librosa", "qwen_asr", "audio_separator", "inworld"}
     def find_spec(self, name, path=None, target=None):
         if name.partition(".")[0] in self.NAMES:
             raise ModuleNotFoundError(f"No module named {name!r}", name=name)

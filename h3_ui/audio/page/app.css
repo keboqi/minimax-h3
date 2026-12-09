@@ -114,6 +114,7 @@ html[data-framed="true"] .studio-shell { min-height: 0; }
 }
 .seg.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .seg.two-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+.seg.two-grid > button:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .seg.three { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .seg.four { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .seg.compact-seg { border-radius: 8px; }

@@ -1255,7 +1255,8 @@ export function bindReview(app) {
       app.startRun("preview", {session: app.session.id, line: targetLine, fresh: action === "take",
         ...(action === "take" ? {lines: lineNumbers(app)} : {}),
         voice_mode: s.voice_mode, preset: s.preset, timing: s.timing, max_speed: s.max_speed,
-        parallel: s.parallel, tts_engine: s.tts_engine || "drama3"});
+        parallel: s.parallel, tts_engine: s.tts_engine || "drama3",
+        denoise_references: !!s.denoise_references});
     } else if (action === "translate") {
       app.startRun("translate", translateBody(app, [...app.picks]));
     } else if (action === "fill") {

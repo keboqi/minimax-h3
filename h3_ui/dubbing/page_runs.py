@@ -277,8 +277,11 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
             raise H3Error("Pick a line first.")
         callback = handlers.preview_new_take if fresh else handlers.preview_line
         values = [session_id, ",".join(str(index + 1) for index in sorted(set(indices))), *dub_settings(body)]
-        if body.get("tts_engine"):
-            values.append(str(body["tts_engine"]))
+        denoise_refs = bool(body.get("denoise_references", False))
+        if body.get("tts_engine") or denoise_refs:
+            values.append(str(body.get("tts_engine") or "drama3"))
+        if denoise_refs:
+            values.append(True)
         return start(request, LINES, session_id, "take" if fresh else "preview", callback, values,
                      reader(1, audio_index=0), session_id=session_id)
 
@@ -287,12 +290,15 @@ def install_dub_run_routes(app: FastAPI, ctx) -> None:
                   float(body.get("background_volume", 100)), bool(body.get("keep_original", True)),
                   str(body.get("regenerate") or ""), bool(body.get("word_timing", True))]
         fill_gaps = bool(body.get("fill_empty_with_original", True))
-        if body.get("tts_engine") or body.get("fallback_failed_takes") or not fill_gaps:
+        denoise_refs = bool(body.get("denoise_references", False))
+        if body.get("tts_engine") or body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
             inputs.append(str(body.get("tts_engine") or "drama3"))
-        if body.get("fallback_failed_takes") or not fill_gaps:
+        if body.get("fallback_failed_takes") or not fill_gaps or denoise_refs:
             inputs.append(bool(body.get("fallback_failed_takes", False)))
-        if not fill_gaps:
-            inputs.append(False)
+        if not fill_gaps or denoise_refs:
+            inputs.append(fill_gaps)
+        if denoise_refs:
+            inputs.append(True)
         return inputs
 
     @app.post(f"{API}/dub", include_in_schema=False)

@@ -43,7 +43,7 @@ PROJECT_KEYS = ("source_language", "target_language", "style", "notes", "pipelin
                 "gemini_model", "separate", "separator_model", "reuse", "aligner", "merge_gap",
                 "refine_timestamps", "translation_context", "voice_mode", "preset", "timing", "max_speed",
                 "speech_volume", "background_volume", "keep_original", "regenerate", "parallel", "word_timing",
-                "fill_empty_with_original", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
+                "fill_empty_with_original", "denoise_references", "tts_engine", "rewrite", "rewrite_style", "rewrite_by_hand",
                 "shorten_lines", "readings", "drama3_tags", "enhance_target", "enhance_refine")
 TRANSCRIPTIONS = (
     (pipeline.PIPELINE_LOCAL, "Qwen3-ASR", "Word timing + Nemotron 3 speaker diarization."),
@@ -271,7 +271,7 @@ def result_payload(session: sessions.Session, *, include_player: bool = True) ->
             "fill_empty_with_original": fill_empty,
             "can_fill_gaps": can_fill_gaps,
             "settings": {key: settings.get(key) for key in (
-                "timing", "preset", "voice_mode", "word_timing", "fill_empty_with_original",
+                "timing", "preset", "voice_mode", "word_timing", "fill_empty_with_original", "denoise_references",
             )}}
 
 

@@ -363,6 +363,12 @@ original, or change its volume. Changes save at once.
   fails, the line uses *Nearest clean voice* behavior. A saved speaker voice still
   takes priority. The Gemini API and Copy Prompt workflows both ask for separate
   overlapping utterances and the times when those voices are speaking together.
+- **Clean voice-clone references with Inworld Voice Isolator** (off by default):
+  runs `inworld/voice-isolator` (48 kHz speech denoiser) only on extracted
+  speaker reference clips before TTS cloning, stripping room noise, crowd
+  chatter, and reverb tail while leaving saved Voice Library presets, original
+  vocals, and BS-Roformer's stereo backing track untouched. Denoised clips are
+  cached in the session and reused across previews and dubs.
 - **Delivery**: Strict, Balance (default) or Expressive Drama 3 sampling.
 - **Timing**:
   - *Smart timing* (default) keeps each take as Drama 3 spoke it whenever it
@@ -552,7 +558,9 @@ choice.
 
 - Dubbing tools run in `h3/dub-tools-venv` (`H3_DUB_TOOLS_VENV`), separate from
   ComfyUI and from the VoiceDesign/Stable Audio environment. qwen-asr pins
-  Transformers 4.57.6, and audio-separator needs NumPy 2. The environment is
+  Transformers 4.57.6, and audio-separator needs NumPy 2. The environment also
+  includes `inworld-voice-isolation` for 48 kHz speech denoising (Audio
+  Transcribe's Voice Isolator stem mode and Dubbing's reference cleanup). It is
   installed on first use with `uv`; Modal bakes it into the image. Logs go to
   `ComfyUI/output/dub_tools`.
 - First-use setup reports whether it is creating the environment, installing
