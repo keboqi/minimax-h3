@@ -23,8 +23,8 @@ from h3_app.gpt_image import (
     gpt_image_max_concurrency, gpt_image_quality_choices, normalize_gpt_image_endpoints, validate_gpt_image_quality,
 )
 from h3_app.hosted_image import (
-    API_IMAGE_ENGINES, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, RESOLUTION_PIXELS,
-    hosted_image_dimensions, hosted_image_endpoint,
+    API_IMAGE_ENGINES, DEFAULT_NANO_BANANA_TASK, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA,
+    RESOLUTION_PIXELS, hosted_image_dimensions, hosted_image_endpoint, is_nano_banana_3,
 )
 from h3_app import catalog, media_review
 from h3_app.capabilities import engines_for_task
@@ -89,7 +89,7 @@ GROUP_OF = {
 # Options Compose shows itself; a change to one is not a change to the preset's settings.
 COMPOSE = ("preset", "batch_count", "batch_edit_inputs", "edit_size", "layout",
            "output_resolution_1k", "output_resolution_2k", "models", "endpoints", "resolution", "aspect_ratio",
-           "match_first_aspect")
+           "match_first_aspect", "task", "background", "thinking_level", "grounding")
 EDIT_ONLY = ("reference_resolution", "cache_device", "cache_dtype")
 
 
@@ -258,7 +258,9 @@ class ImagePageState(OwnerPageState):
                 tier = saved_options.get(resolution)
                 if not isinstance(tier, str) or tier not in RESOLUTION_PIXELS:
                     tier = options[resolution]
-                options[resolution] = provider.clamp_resolution(options[model], tier)
+                task = (options.get(key_of(engine, "task"), DEFAULT_NANO_BANANA_TASK)
+                        if is_nano_banana_3(engine, options[model]) else DEFAULT_NANO_BANANA_TASK)
+                options[resolution] = provider.clamp_resolution(options[model], tier, task=task)
         writer = self.load_writer(owner, saved)
         files = lambda paths: [str(path) for path in paths or [] if path and Path(path).is_file()]
         # Earlier drafts stored absolute paths under the old output directory.
@@ -340,9 +342,11 @@ class ImagePageState(OwnerPageState):
                 _clamp_gpt_image_options(options)
         if parameter in ("width", "height") and engine == "qwen":
             options[at("output_resolution_1k")] = options[at("output_resolution_2k")] = None
-        if engine in HOSTED_IMAGE_PROVIDERS and parameter == "model_choice":
+        if engine in HOSTED_IMAGE_PROVIDERS and parameter in ("model_choice", "task"):
             provider = HOSTED_IMAGE_PROVIDERS[engine]
-            options[at("resolution")] = provider.clamp_resolution(options[name], options[at("resolution")])
+            model = options[at("model_choice")]
+            task = options.get(at("task"), DEFAULT_NANO_BANANA_TASK) if is_nano_banana_3(engine, model) else DEFAULT_NANO_BANANA_TASK
+            options[at("resolution")] = provider.clamp_resolution(model, options[at("resolution")], task=task)
 
     def apply(self, state: dict[str, Any], action: str, changes: dict[str, Any], name: str | None = None) -> None:
         """One edit of the draft or of a model's options."""
@@ -375,7 +379,9 @@ class ImagePageState(OwnerPageState):
                 spec = self.services.fields[changed]
                 if provider is not None and parameter == "resolution":
                     model = options[key_of(changed_engine, "model_choice")]
-                    spec = replace(spec, choices=provider.resolution_choices(model))
+                    task = (options.get(key_of(changed_engine, "task"), DEFAULT_NANO_BANANA_TASK)
+                            if is_nano_banana_3(changed_engine, model) else DEFAULT_NANO_BANANA_TASK)
+                    spec = replace(spec, choices=provider.resolution_choices(model, task=task))
                 options[changed] = coerce(spec, value)
                 if changed == "gpt_image__quality":
                     validate_gpt_image_quality(options[changed], options["gpt_image__models"])
@@ -425,6 +431,16 @@ class ImagePageState(OwnerPageState):
             options["gpt_image__models"] = clean["gpt_image__models"]
             options["gpt_image__endpoints"] = list(gpt_image_credentials().default_endpoints)
             _clamp_gpt_image_options(options)
+        if engine == NANO_BANANA:
+            for parameter in ("task", "background", "thinking_level", "grounding"):
+                key = key_of(engine, parameter)
+                if key in clean:
+                    options[key] = clean[key]
+            provider = HOSTED_IMAGE_PROVIDERS[engine]
+            options[key_of(engine, "resolution")] = provider.clamp_resolution(
+                options[key_of(engine, "model_choice")], options[key_of(engine, "resolution")],
+                task=options.get(key_of(engine, "task"), DEFAULT_NANO_BANANA_TASK),
+            )
 
     def fine_names(self, engine: str) -> list[str]:
         if engine in HOSTED_IMAGE_PROVIDERS:
@@ -516,6 +532,16 @@ class ImagePageState(OwnerPageState):
             note += " Refer to images as <Picture 1>, <Picture 2>, …"
         if editing and engine == "flux3":
             note += " Layout boxes can name <ref_image_0>, <ref_image_1>, …; a tag adds its name there."
+        if is_nano_banana_3(engine, state["options"].get("nano_banana__model_choice", "")):
+            nb_task = state["options"].get("nano_banana__task", DEFAULT_NANO_BANANA_TASK)
+            if nb_task == "upscale":
+                note += " Direct upscale preserves each input image's aspect ratio (prompt is not used)."
+            elif nb_task == "svg_layering":
+                note += " Generates an editable layered SVG alongside a flattened PNG preview."
+            elif nb_task == "hard_mask":
+                note += " Image 1 is the base image; Image 2 is a matching-size PNG mask (white = edit, black = keep)."
+            else:
+                note += " Supports native alpha cutouts, multi-layer decomposition, and object segmentation."
         if not editing and count:
             note += f" {count} saved image{'s are' if count > 1 else ' is'} inactive in Generate."
         return note.strip()
@@ -541,9 +567,17 @@ class ImagePageState(OwnerPageState):
         creds = gpt_image_credentials()
         provider = HOSTED_IMAGE_PROVIDERS.get(engine)
         hosted_model = compose("model_choice") if provider else None
+        nb3 = bool(provider and hosted_model and is_nano_banana_3(engine, hosted_model["value"]))
+        nb3_task = options.get("nano_banana__task", DEFAULT_NANO_BANANA_TASK) if nb3 else DEFAULT_NANO_BANANA_TASK
+        upscaling = nb3 and nb3_task == "upscale"
+        svg_layering = nb3 and nb3_task == "svg_layering"
         hosted_resolution = compose("resolution") if provider else None
         hosted_ratio = compose("aspect_ratio") if provider else None
-        match_first_aspect = compose("match_first_aspect", editing)
+        hosted_task = compose("task") if nb3 else None
+        hosted_background = ({**compose("background"), "disabled": upscaling} if nb3 and self.has(engine, "background") else None)
+        hosted_thinking = ({**compose("thinking_level"), "disabled": upscaling} if nb3 and self.has(engine, "thinking_level") else None)
+        hosted_grounding = ({**compose("grounding"), "disabled": upscaling or svg_layering} if nb3 and self.has(engine, "grounding") else None)
+        match_first_aspect = compose("match_first_aspect", editing and not upscaling)
         matched = None
         if match_first_aspect and match_first_aspect["value"]:
             try:
@@ -551,14 +585,22 @@ class ImagePageState(OwnerPageState):
             except H3Error as exc:
                 issue = issue or str(exc)
         if hosted_resolution:
-            hosted_resolution["choices"] = provider.resolution_choices(hosted_model["value"])
-            width, height = hosted_image_dimensions(engine, hosted_resolution["value"], matched or hosted_ratio["value"])
+            hosted_resolution["choices"] = provider.resolution_choices(hosted_model["value"], task=nb3_task)
+            width, height = hosted_image_dimensions(
+                engine, hosted_resolution["value"], matched or hosted_ratio["value"], model=hosted_model["value"],
+            )
         elif matched:
             width, height = GPT_IMAGE_ASPECT_SIZES[matched]
         else:
             width, height = options[key_of(engine, "width")], options[key_of(engine, "height")]
         api_availability = {"gpt_image": creds.available}
         size_note = ""
+        if upscaling and hosted_resolution:
+            size_note = (
+                "Preserves each input image's aspect ratio. 8K direct upscale requires at least a 2K input."
+                if hosted_resolution["value"] == "8K"
+                else "Preserves each input image's aspect ratio."
+            )
         for hosted_engine in HOSTED_IMAGE_PROVIDERS:
             endpoint = hosted_image_endpoint(hosted_engine)
             api_availability[hosted_engine] = endpoint is not None
@@ -584,6 +626,9 @@ class ImagePageState(OwnerPageState):
             "available": api_availability.get(engine, True),
             "api_availability": api_availability,
             "hosted_model": hosted_model, "hosted_resolution": hosted_resolution, "hosted_aspect_ratio": hosted_ratio,
+            "hosted_task": hosted_task, "hosted_background": hosted_background,
+            "hosted_thinking": hosted_thinking, "hosted_grounding": hosted_grounding,
+            "prompt_optional": upscaling, "aspect_disabled": upscaling,
             "match_first_aspect": match_first_aspect, "matched_aspect_ratio": matched,
             "size_note": size_note,
             "requests_per_minute": provider.requests_per_minute if provider else None,
@@ -609,6 +654,7 @@ class ImagePageState(OwnerPageState):
             "writer": state["writer"]["backend"],
             "global_llm": global_llm_summary(owner),
             "results": {"images": [{"path": path, "name": Path(path).name, "url": f"{API}/file?path={_quote(path)}",
+                                    "svg": Path(path).suffix.lower() == ".svg",
                                     "review": media_review.public(path)} for path in paths],
                         "settings": render_snapshot(paths) if paths else ""},
         }
@@ -766,6 +812,8 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
                     raise H3Error("MOSS-Image supports generation only. Choose an edit-capable model first.")
                 if path not in state["results"] or not Path(path).is_file():
                     raise H3Error("Select an image result first.")
+                if Path(path).suffix.lower() == ".svg":
+                    raise H3Error("SVG outputs cannot be used as raster edit inputs. Select the PNG preview instead.")
                 state.update(references=[pages.keep(owner, path, rollback)], mode=EDIT_MODE)
 
             return pages.edit(owner, change, answer, rollback=rollback)
@@ -821,8 +869,9 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
                         pages.save(owner, latest)
             for path in run.results:
                 # In the background: the score and tags arrive after the image is shown.
-                media_review.schedule(path, prompt, api_key=writer.get("gemini_api_key") or "",
-                                      enabled=bool(writer.get("review", True)), edited=bool(references))
+                if Path(path).suffix.lower() != ".svg":
+                    media_review.schedule(path, prompt, api_key=writer.get("gemini_api_key") or "",
+                                          enabled=bool(writer.get("review", True)), edited=bool(references))
             if not run.status.startswith(label):
                 run.status = f"{label} · {run.status}"
 
@@ -868,6 +917,7 @@ def install_image_page(app: FastAPI, pages: ImagePageState, *, gpu: bool = True)
         generation = runs[GENERATE].latest(owner, RUN_KEY)
         if generation is not None:
             found["progress"] = [{"path": path, "name": Path(path).name,
+                                  "svg": Path(path).suffix.lower() == ".svg",
                                   "url": f"{API}/file?path={_quote(pages.grant(owner, path))}"}
                                  for path in generation.results]
         if state:

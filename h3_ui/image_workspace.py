@@ -17,7 +17,12 @@ from h3_app.gpt_image import (
     GPT_IMAGE_QUALITIES, GPT_IMAGE_QUALITY, GPT_IMAGE_RESOLUTION_PRESETS,
     gpt_image_credentials,
 )
-from h3_app.hosted_image import API_IMAGE_ENGINES, DEFAULT_ASPECT_RATIO, HOSTED_IMAGE_PROVIDERS, hosted_aspect_ratios
+from h3_app.hosted_image import (
+    API_IMAGE_ENGINES, DEFAULT_ASPECT_RATIO, DEFAULT_NANO_BANANA_BACKGROUND, DEFAULT_NANO_BANANA_GROUNDING,
+    DEFAULT_NANO_BANANA_TASK, DEFAULT_NANO_BANANA_THINKING, GEMINI_NANO_BANANA_3, HOSTED_IMAGE_PROVIDERS,
+    NANO_BANANA, NANO_BANANA_3_BACKGROUNDS, NANO_BANANA_3_GROUNDING, NANO_BANANA_3_TASKS,
+    NANO_BANANA_3_THINKING_LEVELS, hosted_aspect_ratios,
+)
 from .engines.controls import QUIET, generation_actions, prompt_writer, resolution_presets
 from .image_controller import IMAGE_MODELS, reference_tag
 from .image_library import build_image_file_input
@@ -158,6 +163,7 @@ def _build_size_settings(engine_views):
 def _build_model_settings(engine_views, h3, labels, hosted_fields):
     option_groups = {}
     batch_counts = {"qwen": engine_views["qwen"].batch_count}
+    nb3_fields = {}
     with gr.Accordion("Model settings", open=False):
         for engine in IMAGE_MODELS:
             with gr.Group(visible=engine == "qwen") as option_groups[engine]:
@@ -203,12 +209,35 @@ def _build_model_settings(engine_views, h3, labels, hosted_fields):
                         1, provider.requests_per_minute, value=1, step=1, label="Concurrent images",
                         info=f"Shared limit of {provider.requests_per_minute} requests per minute.",
                     )
+                    if engine == NANO_BANANA:
+                        is_nb3 = provider.default_model == GEMINI_NANO_BANANA_3
+                        nb3_fields["nano_banana__task"] = gr.Dropdown(
+                            list(NANO_BANANA_3_TASKS), value=DEFAULT_NANO_BANANA_TASK,
+                            label="Task", visible=is_nb3,
+                            info="Nano Banana 3 workflows: Standard (incl. layer decomposition & cutouts), "
+                                 "Direct upscale (2K/4K/8K), Layered SVG, or Hard mask edit.",
+                        )
+                        nb3_fields["nano_banana__background"] = gr.Dropdown(
+                            list(NANO_BANANA_3_BACKGROUNDS), value=DEFAULT_NANO_BANANA_BACKGROUND,
+                            label="Background", visible=is_nb3,
+                            info="Native RGBA alpha transparency (Transparent) or solid background (Opaque).",
+                        )
+                        nb3_fields["nano_banana__thinking_level"] = gr.Dropdown(
+                            list(NANO_BANANA_3_THINKING_LEVELS), value=DEFAULT_NANO_BANANA_THINKING,
+                            label="Thinking", visible=is_nb3,
+                            info="Higher thinking helps with dense layouts, multi-object cutouts, and layer splits.",
+                        )
+                        nb3_fields["nano_banana__grounding"] = gr.Dropdown(
+                            list(NANO_BANANA_3_GROUNDING), value=DEFAULT_NANO_BANANA_GROUNDING,
+                            label="Search grounding", visible=is_nb3,
+                            info="Ground generations with Google Web Search and Image Search.",
+                        )
                 else:
                     for name in OPTION_FIELDS[engine]:
                         _move(getattr(engine_views[engine], name))
     return (
         option_groups, base, backend, expand_prompt, batch_counts,
-        gpt_image_models, gpt_image_endpoints, gpt_image_quality,
+        gpt_image_models, gpt_image_endpoints, gpt_image_quality, nb3_fields,
     )
 
 
@@ -256,7 +285,7 @@ def build_image_view(root, engine, engine_views, h3):
             with gr.Column(scale=2, min_width=320):
                 (
                     option_groups, base, backend, expand_prompt, batch_counts,
-                    gpt_image_models, gpt_image_endpoints, gpt_image_quality,
+                    gpt_image_models, gpt_image_endpoints, gpt_image_quality, nb3_fields,
                 ) = _build_model_settings(engine_views, h3, labels, hosted_fields)
                 with gr.Accordion("Prompt assistance", open=False):
                     writer, enhance, enhance_status = prompt_writer("Suggest a prompt")
@@ -269,7 +298,7 @@ def build_image_view(root, engine, engine_views, h3):
         gpt_image_height=gpt_image_height, gpt_image_seed=gpt_image_seed,
         gpt_image_models=gpt_image_models, gpt_image_endpoints=gpt_image_endpoints,
         gpt_image_quality=gpt_image_quality,
-        hosted_fields={**hosted_fields, **hosted_ratios},
+        hosted_fields={**hosted_fields, **hosted_ratios, **nb3_fields},
         reference_panel=reference_panel,
         batch_counts=batch_counts,
         guidance=guidance, readiness=readiness, size_groups=size_groups, option_groups=option_groups,

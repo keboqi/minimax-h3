@@ -16,8 +16,9 @@ from h3_app.gpt_image import (
     normalize_gpt_image_endpoints, normalize_gpt_image_models, validate_gpt_image_settings,
 )
 from h3_app.hosted_image import (
-    API_IMAGE_ENGINES, DEFAULT_ASPECT_RATIO, HOSTED_IMAGE_PROVIDERS,
-    hosted_aspect_ratios, validate_hosted_image_settings,
+    API_IMAGE_ENGINES, DEFAULT_ASPECT_RATIO, DEFAULT_NANO_BANANA_BACKGROUND, DEFAULT_NANO_BANANA_GROUNDING,
+    DEFAULT_NANO_BANANA_TASK, DEFAULT_NANO_BANANA_THINKING, HOSTED_IMAGE_PROVIDERS, NANO_BANANA,
+    hosted_aspect_ratios, is_nano_banana_3, validate_hosted_image_settings,
 )
 from .h3.layout import start_frame_generation_resolution
 
@@ -35,6 +36,10 @@ def matched_api_aspect(engine, mode, references, settings):
     if (engine not in API_IMAGE_ENGINES or mode != "Image edit" or not references
             or not settings.get(f"{engine}__match_first_aspect")):
         return None
+    if engine == NANO_BANANA:
+        model = settings.get("nano_banana__model_choice", HOSTED_IMAGE_PROVIDERS[NANO_BANANA].default_model)
+        if is_nano_banana_3(engine, model) and settings.get("nano_banana__task") == "upscale":
+            return None
     try:
         with Image.open(references[0]) as source:
             width, height = source.size
@@ -112,20 +117,31 @@ def draft_issue(engine, mode, prompt, references, variant="Off", fibo_model="Dev
             )
         except H3Error as exc:
             return str(exc)
+    nb3_task = DEFAULT_NANO_BANANA_TASK
     if engine in HOSTED_IMAGE_PROVIDERS:
         settings = hosted_options or {}
+        model, resolution, batch_count = hosted_image_options(engine, settings)
+        nb3_opts = nano_banana_3_options(settings)
+        if is_nano_banana_3(engine, model):
+            nb3_task = nb3_opts["task"]
         try:
             validate_hosted_image_settings(
-                engine, *hosted_image_options(engine, settings),
+                engine, model, resolution, batch_count,
                 aspect_ratio=settings.get(f"{engine}__aspect_ratio", DEFAULT_ASPECT_RATIO),
+                **(nb3_opts if is_nano_banana_3(engine, model) else {}),
             )
         except H3Error as exc:
             return str(exc)
-    if not (prompt or "").strip():
+    if nb3_task == "upscale":
+        if not editing or not references:
+            return "Direct upscale requires Edit mode with 1 to 14 reference images."
+    elif not (prompt or "").strip():
         return "Write an image prompt or edit instruction."
     if editing:
         if not references:
             return "Add at least one image to edit."
+        if nb3_task == "hard_mask" and len(references) < 2:
+            return "Hard mask edit requires Edit mode with Image 1 as the base image and Image 2 as a matching-size PNG mask."
         limit = reference_limit(engine, variant, h3_backend)
         if not (engine == "qwen" and separate) and len(references) > limit:
             return f"This model supports up to {limit} references per edit. Remove inputs or choose another model."
@@ -133,6 +149,8 @@ def draft_issue(engine, mode, prompt, references, variant="Off", fibo_model="Dev
             matched_api_aspect(engine, mode, references, hosted_options or {})
         except H3Error as exc:
             return str(exc)
+    elif nb3_task == "hard_mask":
+        return "Hard mask edit requires Edit mode with Image 1 as the base image and Image 2 as a matching-size PNG mask."
     return ""
 
 
@@ -141,6 +159,15 @@ def hosted_image_options(engine, fields):
     return (fields.get(f"{engine}__model_choice", provider.default_model),
             fields.get(f"{engine}__resolution", "1K"),
             fields.get(f"{engine}__batch_count", 1))
+
+
+def nano_banana_3_options(fields):
+    return {
+        "task": fields.get("nano_banana__task", DEFAULT_NANO_BANANA_TASK),
+        "background": fields.get("nano_banana__background", DEFAULT_NANO_BANANA_BACKGROUND),
+        "thinking_level": fields.get("nano_banana__thinking_level", DEFAULT_NANO_BANANA_THINKING),
+        "grounding": fields.get("nano_banana__grounding", DEFAULT_NANO_BANANA_GROUNDING),
+    }
 
 
 def h3_image_size(edit_size, references, width, height, backend=H3_IMAGE_OFFICIAL):
@@ -313,9 +340,12 @@ class ImageGenerationController:
         if engine in HOSTED_IMAGE_PROVIDERS:
             from h3_app.generation.hosted_image import generate_hosted_image
 
-            return generate_hosted_image(engine, *hosted_image_options(engine, captured),
+            model, resolution, batch_count = hosted_image_options(engine, captured)
+            extra = nano_banana_3_options(captured) if is_nano_banana_3(engine, model) else {}
+            return generate_hosted_image(engine, model, resolution, batch_count,
                                          prompt, active_references, self.deps.runtime_config(),
-                                         aspect_ratio=matched or captured.get(f"{engine}__aspect_ratio", DEFAULT_ASPECT_RATIO))
+                                         aspect_ratio=matched or captured.get(f"{engine}__aspect_ratio", DEFAULT_ASPECT_RATIO),
+                                         **extra)
         if engine == "gpt_image":
             from h3_app.generation.gpt_image import GptImageRequest, generate_gpt_image
 

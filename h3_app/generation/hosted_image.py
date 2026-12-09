@@ -7,12 +7,15 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import uuid
 
+from PIL import Image, ImageOps
 import requests
 
 from h3_app.errors import H3Error
 from h3_app.hosted_image import (
-    DEFAULT_ASPECT_RATIO, GEMINI_FLASH_LITE, HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA,
-    hosted_image_dimensions, validate_hosted_image_settings,
+    DEFAULT_ASPECT_RATIO, DEFAULT_NANO_BANANA_BACKGROUND, DEFAULT_NANO_BANANA_GROUNDING,
+    DEFAULT_NANO_BANANA_TASK, DEFAULT_NANO_BANANA_THINKING, GEMINI_FLASH_LITE, GEMINI_NANO_BANANA_3,
+    HOSTED_IMAGE_PROVIDERS, MAI_IMAGE, NANO_BANANA, hosted_image_dimensions, is_nano_banana_3,
+    validate_hosted_image_settings,
 )
 from h3_app.jobs import JobCancelled, check_cancelled, record_failure
 from h3_app.llm import gemini
@@ -27,18 +30,105 @@ RATE_LIMITERS = {engine: GptImageRateLimiter(limit=provider.requests_per_minute)
                  for engine, provider in HOSTED_IMAGE_PROVIDERS.items()}
 
 
-def _gemini_image(endpoint, model, prompt, resolution, references, *, aspect_ratio=DEFAULT_ASPECT_RATIO):
-    parts = [{"text": prompt}]
-    parts.extend({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}}
-                 for _, data, mime in references)
-    image_config = {"aspectRatio": aspect_ratio}
-    if model != GEMINI_FLASH_LITE:
-        image_config["imageSize"] = resolution
+def _save_svg(raw_bytes: bytes, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f"{target.stem}.{uuid.uuid4().hex[:8]}.tmp.svg")
+    try:
+        temporary.write_bytes(raw_bytes)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _validate_hard_mask(references) -> None:
+    if len(references) < 2:
+        raise H3Error("Hard mask edit requires Image 1 as the base image and Image 2 as a matching-size PNG mask.")
+    try:
+        with Image.open(references[0]) as base:
+            base_size = ImageOps.exif_transpose(base).size
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise H3Error("Could not read Image 1 (base image) for hard mask editing.") from exc
+    try:
+        with Image.open(references[1]) as mask:
+            if (mask.format or "").upper() != "PNG":
+                raise H3Error("Hard mask edit requires Image 2 to be a lossless PNG mask.")
+            mask_size = mask.size
+            if mask_size != base_size:
+                raise H3Error(
+                    f"Hard mask edit requires Image 2 ({mask_size[0]}×{mask_size[1]}) to match "
+                    f"Image 1's dimensions ({base_size[0]}×{base_size[1]})."
+                )
+            _, brightest = mask.convert("L").getextrema()
+            if brightest <= 127:
+                raise H3Error("Hard mask edit requires at least one white pixel (> 127) in Image 2 to mark the editable region.")
+    except H3Error:
+        raise
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise H3Error("Could not read Image 2 (PNG mask) for hard mask editing.") from exc
+
+
+def _gemini_image(
+    endpoint, model, prompt, resolution, references,
+    *, aspect_ratio=DEFAULT_ASPECT_RATIO,
+    task=DEFAULT_NANO_BANANA_TASK,
+    background=DEFAULT_NANO_BANANA_BACKGROUND,
+    thinking_level=DEFAULT_NANO_BANANA_THINKING,
+    grounding=DEFAULT_NANO_BANANA_GROUNDING,
+):
+    nb3 = model == GEMINI_NANO_BANANA_3
+    active_task = task if nb3 else DEFAULT_NANO_BANANA_TASK
+    if active_task == "upscale":
+        parts = [{"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}}
+                 for _, data, mime in references]
+    elif active_task == "hard_mask":
+        parts = []
+        for idx, (_, data, mime) in enumerate(references):
+            part = {"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}}
+            if idx == 0:
+                part["imageMetadata"] = {"referenceType": "BASE_IMAGE"}
+            elif idx == 1:
+                part["imageMetadata"] = {"referenceType": "MASK"}
+            parts.append(part)
+        parts.append({"text": prompt})
+    else:
+        parts = [{"text": prompt}]
+        parts.extend({"inlineData": {"mimeType": mime, "data": base64.b64encode(data).decode("ascii")}}
+                     for _, data, mime in references)
+
+    if active_task == "upscale":
+        image_config = {"task": "UPSCALE", "imageSize": resolution}
+    else:
+        image_config = {"aspectRatio": aspect_ratio}
+        if model != GEMINI_FLASH_LITE:
+            image_config["imageSize"] = resolution
+        if nb3:
+            if active_task == "svg_layering":
+                image_config["task"] = "SVG_LAYERING"
+            if background in ("transparent", "opaque"):
+                image_config["background"] = background.upper()
+
+    needs_text_modality = nb3 and (
+        active_task in ("svg_layering", "hard_mask")
+        or (active_task != "upscale" and grounding != "off")
+    )
+    generation_config = {
+        "responseModalities": ["TEXT", "IMAGE"] if needs_text_modality else ["IMAGE"],
+        "imageConfig": image_config,
+    }
+    if nb3 and active_task != "upscale":
+        generation_config["thinkingConfig"] = {"thinkingLevel": str(thinking_level).upper()}
+
+    body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": generation_config}
+    if nb3 and active_task not in ("upscale", "svg_layering") and grounding != "off":
+        search_types = {"webSearch": {}}
+        if grounding == "web_image":
+            search_types["imageSearch"] = {}
+        body["tools"] = [{"googleSearch": {"searchTypes": search_types}}]
+
     response = requests.post(
         f"{endpoint.url}/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": endpoint.api_key},
-        json={"contents": [{"role": "user", "parts": parts}],
-              "generationConfig": {"responseModalities": ["IMAGE"], "imageConfig": image_config}},
+        json=body,
         timeout=600,
     )
     if response.status_code == 429:
@@ -46,14 +136,20 @@ def _gemini_image(endpoint, model, prompt, resolution, references, *, aspect_rat
     if not response.ok:
         raise gemini.error(response, "image generation")
     payload = response.json()
+    outputs = []
     for candidate in payload.get("candidates", []):
         for part in candidate.get("content", {}).get("parts", []):
             if part.get("thought"):
                 continue
             image = part.get("inlineData") or part.get("inline_data") or {}
             if image.get("data"):
-                return base64.b64decode(image["data"])
-    raise H3Error(f"Gemini returned no image ({gemini.empty_reply_reason(payload)}).")
+                mime = str(image.get("mimeType") or image.get("mime_type") or "image/png")
+                outputs.append((base64.b64decode(image["data"]), mime))
+    if not outputs:
+        raise H3Error(f"Gemini returned no image ({gemini.empty_reply_reason(payload)}).")
+    if len(outputs) == 1 and "svg" not in outputs[0][1].lower():
+        return outputs[0][0]
+    return outputs
 
 
 def _foundry_error(response):
@@ -103,22 +199,42 @@ def _mai_image(endpoint, model, prompt, resolution, references, *, aspect_ratio=
     return _extract_image_bytes(response, label="MAI-Image")
 
 
-def generate_hosted_image(engine, model, resolution, batch_count, prompt, references, runtime,
-                          *, aspect_ratio=DEFAULT_ASPECT_RATIO):
-    endpoint = validate_hosted_image_settings(engine, model, resolution, batch_count, aspect_ratio=aspect_ratio)
+def generate_hosted_image(
+    engine, model, resolution, batch_count, prompt, references, runtime,
+    *, aspect_ratio=DEFAULT_ASPECT_RATIO,
+    task=DEFAULT_NANO_BANANA_TASK,
+    background=DEFAULT_NANO_BANANA_BACKGROUND,
+    thinking_level=DEFAULT_NANO_BANANA_THINKING,
+    grounding=DEFAULT_NANO_BANANA_GROUNDING,
+):
+    endpoint = validate_hosted_image_settings(
+        engine, model, resolution, batch_count,
+        aspect_ratio=aspect_ratio, task=task, background=background,
+        thinking_level=thinking_level, grounding=grounding,
+    )
     provider = HOSTED_IMAGE_PROVIDERS[engine]
-    prompt = str(prompt or "").strip()
-    if not prompt:
+    nb3 = is_nano_banana_3(engine, model)
+    active_task = task if nb3 else DEFAULT_NANO_BANANA_TASK
+    prompt = "" if active_task == "upscale" else str(prompt or "").strip()
+    if active_task == "upscale":
+        if not references:
+            raise H3Error("Direct upscale requires 1 to 14 reference images.")
+    elif not prompt:
         raise H3Error("Write an image prompt or edit instruction.")
     if len(references) > provider.max_references:
         raise H3Error(f"{provider.label} supports up to {provider.max_references} reference images per edit.")
+    if active_task == "hard_mask":
+        _validate_hard_mask(references)
     limiter = RATE_LIMITERS[engine]
     generate = _gemini_image if engine == NANO_BANANA else _mai_image
     job_id = uuid.uuid4().hex
     notices = SimpleQueue()
     count = int(batch_count)
 
-    yield GenerationUpdate(None, f"{model} · Preparing {count} image request(s) at {resolution} · {aspect_ratio}…")
+    if active_task == "upscale":
+        yield GenerationUpdate(None, f"{model} · Upscaling {len(references)} image(s) to {resolution}…")
+    else:
+        yield GenerationUpdate(None, f"{model} · Preparing {count} image request(s) at {resolution} · {aspect_ratio}…")
     encoded = [_encode_reference_file(path) for path in references]
 
     def run_one(index):
@@ -128,7 +244,14 @@ def generate_hosted_image(engine, model, resolution, batch_count, prompt, refere
                             on_wait=lambda delay: notices.put(f"{provider.label} · Waiting {delay:.0f}s for quota"))
             check_cancelled()
             try:
-                raw = generate(endpoint, model, prompt, resolution, encoded, aspect_ratio=aspect_ratio)
+                if nb3:
+                    raw = generate(
+                        endpoint, model, prompt, resolution, encoded,
+                        aspect_ratio=aspect_ratio, task=active_task, background=background,
+                        thinking_level=thinking_level, grounding=grounding,
+                    )
+                else:
+                    raw = generate(endpoint, model, prompt, resolution, encoded, aspect_ratio=aspect_ratio)
                 break
             except Exception as exc:
                 delay = _rate_limit_delay(exc)
@@ -142,14 +265,48 @@ def generate_hosted_image(engine, model, resolution, batch_count, prompt, refere
                                if engine == NANO_BANANA else _foundry_error(response)) from exc
                     raise
         check_cancelled()
-        target = runtime.output_dir / f"{engine}_{job_id}_{index + 1:05d}.png"
-        width, height = _save_png(raw, target)
-        write_snapshot(target, {"job_id": job_id, "family": provider.label, "settings": {
-            "model": model, "resolution": resolution, "aspect_ratio": aspect_ratio,
-            "width": width, "height": height, "batch_count": count,
-            "variant_index": index, "reference_count": len(references),
-        }})
-        return str(target)
+        items = [(raw, "image/png")] if isinstance(raw, (bytes, bytearray)) else list(raw)
+        rasters = [item for item in items if "svg" not in item[1].lower()]
+        svgs = [item for item in items if "svg" in item[1].lower()]
+        ordered = [*rasters, *svgs]
+        base_settings = {
+            "model": model, "resolution": resolution,
+            "batch_count": count, "variant_index": index, "reference_count": len(references),
+        }
+        if active_task != "upscale":
+            base_settings["aspect_ratio"] = aspect_ratio
+        if nb3:
+            base_settings["task"] = active_task
+            if active_task != "upscale":
+                base_settings["background"] = background
+                base_settings["thinking_level"] = thinking_level
+            if active_task not in ("upscale", "svg_layering"):
+                base_settings["grounding"] = grounding
+
+        saved: list[str] = []
+        stem = f"{engine}_{job_id}_{index + 1:05d}"
+        for part_index, (data, mime) in enumerate(ordered):
+            is_svg = "svg" in mime.lower()
+            same_kind = svgs if is_svg else rasters
+            suffix_part = f"_part{part_index + 1:02d}" if len(same_kind) > 1 else ""
+            if is_svg:
+                target = runtime.output_dir / f"{stem}{suffix_part}.svg"
+                _save_svg(data, target)
+                write_snapshot(target, {"job_id": job_id, "family": provider.label, "settings": {
+                    **base_settings, "format": "svg", "part_index": part_index,
+                }})
+            else:
+                target = runtime.output_dir / f"{stem}{suffix_part}.png"
+                width, height = _save_png(data, target)
+                part_meta = {"part_index": part_index} if len(ordered) > 1 else {}
+                write_snapshot(target, {"job_id": job_id, "family": provider.label, "settings": {
+                    **base_settings, "width": width, "height": height, **part_meta,
+                }})
+            saved.append(str(target))
+        return saved
+
+    def flatten(mapping):
+        return [path for key in sorted(mapping) for path in mapping[key]]
 
     executor = ThreadPoolExecutor(max_workers=count, thread_name_prefix=engine)
     outputs = {}
@@ -172,10 +329,10 @@ def generate_hosted_image(engine, model, resolution, batch_count, prompt, refere
                     raise
                 except Exception as exc:
                     errors.append(exc)
-                    yield GenerationUpdate([outputs[i] for i in sorted(outputs)] or None,
+                    yield GenerationUpdate(flatten(outputs) or None,
                                            f"{count - len(pending)}/{count} · {model} failed: {exc}")
                 else:
-                    yield GenerationUpdate([outputs[i] for i in sorted(outputs)],
+                    yield GenerationUpdate(flatten(outputs),
                                            f"{model} · Completed {len(outputs)}/{count} requests")
     except JobCancelled as exc:
         record_failure(exc)
@@ -183,9 +340,9 @@ def generate_hosted_image(engine, model, resolution, batch_count, prompt, refere
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
-    paths = [outputs[index] for index in sorted(outputs)]
+    paths = flatten(outputs)
     if errors:
         record_failure(errors[0])
         yield GenerationUpdate(paths, f"Error: {model} · {errors[0]}")
     else:
-        yield GenerationUpdate(paths, f"{model} · Generated {len(paths)} image(s) at {resolution}")
+        yield GenerationUpdate(paths, f"{model} · Generated {len(paths)} output(s) at {resolution}")

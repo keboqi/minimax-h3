@@ -57,7 +57,8 @@ ENGINES += (
     EngineCapability("gpt_image", "GPT Image", ("Image",),
                      "OpenAI GPT Image at 1920×1088 or 1088×1920. GPT Image 2.5 Sunburst and Flare support medium quality."),
     EngineCapability("nano_banana", "Nano Banana", ("Image",),
-                     "Gemini image generation and editing with model-specific native sizes up to 4K."),
+                     "Gemini image generation and editing with Nano Banana 3 (up to 8K, alpha transparency, "
+                     "direct upsampling, layered SVG, hard masks, thinking, and search grounding)."),
     EngineCapability("mai_image", "MAI-Image", ("Image",),
                      "MAI-Image 2.7 and 2.7 Flash generation and editing at native 1K and 2K sizes."),
     EngineCapability("remake", "Remake", ("Remake",),

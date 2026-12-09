@@ -10,7 +10,7 @@ from PIL import Image
 
 from h3_app.errors import H3Error
 from h3_app.gpt_image import GptImageEndpoint
-from h3_app.hosted_image import MAI_IMAGE, NANO_BANANA
+from h3_app.hosted_image import GEMINI_NANO_BANANA_3, MAI_IMAGE, NANO_BANANA, hosted_image_dimensions
 from h3_app.generation.hosted_image import _gemini_image, _mai_image, generate_hosted_image
 
 
@@ -149,3 +149,174 @@ class HostedImageTests(unittest.TestCase):
                     SimpleNamespace(output_dir=Path(directory)),
                 ))
         record.assert_called_once()
+
+    def test_nano_banana_3_transparency_thinking_grounding_and_8k(self):
+        endpoint = GptImageEndpoint("Gemini", "https://gemini.example", "key")
+        rgba_buf = io.BytesIO()
+        Image.new("RGBA", (32, 32), (255, 0, 0, 128)).save(rgba_buf, format="PNG")
+        response = MagicMock(status_code=200, ok=True)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(rgba_buf.getvalue()).decode()}},
+        ]}}]}
+        with TemporaryDirectory() as directory, \
+                patch("h3_app.hosted_image.hosted_image_endpoint", return_value=endpoint), \
+                patch("h3_app.generation.hosted_image.RATE_LIMITERS"), \
+                patch("h3_app.generation.hosted_image.requests.post", return_value=response) as post:
+            updates = list(generate_hosted_image(
+                NANO_BANANA, GEMINI_NANO_BANANA_3, "8K", 1, "glass compass icon", [],
+                SimpleNamespace(output_dir=Path(directory)),
+                aspect_ratio="16:9", background="transparent", thinking_level="high", grounding="web_image",
+            ))
+            output_path = updates[-1][0][0]
+            with Image.open(output_path) as saved:
+                self.assertEqual(saved.mode, "RGBA")
+                self.assertEqual(saved.getpixel((0, 0)), (255, 0, 0, 128))
+        body = post.call_args.kwargs["json"]
+        self.assertEqual(body["generationConfig"]["responseModalities"], ["TEXT", "IMAGE"])
+        self.assertEqual(body["generationConfig"]["imageConfig"], {
+            "aspectRatio": "16:9", "imageSize": "8K", "background": "TRANSPARENT",
+        })
+        self.assertEqual(body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "HIGH"})
+        self.assertEqual(body["tools"], [{"googleSearch": {"searchTypes": {"webSearch": {}, "imageSearch": {}}}}])
+        self.assertEqual(hosted_image_dimensions(NANO_BANANA, "8K", "16:9", model=GEMINI_NANO_BANANA_3), (10880, 6120))
+
+    def test_nano_banana_3_direct_upscale_omits_prompt_aspect_tools_and_saves_all(self):
+        endpoint = GptImageEndpoint("Gemini", "https://gemini.example", "key")
+        out_a, out_b = io.BytesIO(), io.BytesIO()
+        Image.new("RGB", (64, 48), "red").save(out_a, format="PNG")
+        Image.new("RGB", (48, 64), "blue").save(out_b, format="PNG")
+        response = MagicMock(status_code=200, ok=True)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(out_a.getvalue()).decode()}},
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(out_b.getvalue()).decode()}},
+        ]}}]}
+        with TemporaryDirectory() as directory, \
+                patch("h3_app.hosted_image.hosted_image_endpoint", return_value=endpoint), \
+                patch("h3_app.generation.hosted_image.RATE_LIMITERS"), \
+                patch("h3_app.generation.hosted_image.requests.post", return_value=response) as post:
+            root = Path(directory)
+            ref1, ref2 = root / "in1.png", root / "in2.png"
+            Image.new("RGB", (16, 12), "red").save(ref1)
+            Image.new("RGB", (12, 16), "blue").save(ref2)
+            with self.assertRaisesRegex(H3Error, "Direct upscale supports"):
+                list(generate_hosted_image(
+                    NANO_BANANA, GEMINI_NANO_BANANA_3, "1K", 1, "", [str(ref1)],
+                    SimpleNamespace(output_dir=root), task="upscale",
+                ))
+            with self.assertRaisesRegex(H3Error, "1 to 14 reference"):
+                list(generate_hosted_image(
+                    NANO_BANANA, GEMINI_NANO_BANANA_3, "4K", 1, "", [],
+                    SimpleNamespace(output_dir=root), task="upscale",
+                ))
+            updates = list(generate_hosted_image(
+                NANO_BANANA, GEMINI_NANO_BANANA_3, "4K", 1, "ignored prompt", [str(ref1), str(ref2)],
+                SimpleNamespace(output_dir=root), aspect_ratio="16:9",
+                task="upscale", background="transparent", thinking_level="high", grounding="web",
+            ))
+            paths = updates[-1][0]
+            self.assertEqual(len(paths), 2)
+            with Image.open(paths[0]) as first, Image.open(paths[1]) as second:
+                self.assertEqual((first.size, second.size), ((64, 48), (48, 64)))
+        body = post.call_args.kwargs["json"]
+        self.assertNotIn("tools", body)
+        self.assertNotIn("thinkingConfig", body["generationConfig"])
+        self.assertEqual(body["generationConfig"]["imageConfig"], {"task": "UPSCALE", "imageSize": "4K"})
+        self.assertTrue(all("inlineData" in part and "text" not in part for part in body["contents"][0]["parts"]))
+
+    def test_nano_banana_3_svg_layering_saves_png_preview_and_svg(self):
+        endpoint = GptImageEndpoint("Gemini", "https://gemini.example", "key")
+        png_buf = io.BytesIO()
+        Image.new("RGB", (32, 48), "navy").save(png_buf, format="PNG")
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><text>PARIS JAZZ</text></svg>'
+        response = MagicMock(status_code=200, ok=True)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/svg+xml", "data": base64.b64encode(svg_bytes).decode()}},
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_buf.getvalue()).decode()}},
+        ]}}]}
+        with TemporaryDirectory() as directory, \
+                patch("h3_app.hosted_image.hosted_image_endpoint", return_value=endpoint), \
+                patch("h3_app.generation.hosted_image.RATE_LIMITERS"), \
+                patch("h3_app.generation.hosted_image.requests.post", return_value=response) as post:
+            updates = list(generate_hosted_image(
+                NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "Jazz poster", [],
+                SimpleNamespace(output_dir=Path(directory)), aspect_ratio="3:4",
+                task="svg_layering", thinking_level="medium", grounding="web_image",
+            ))
+            paths = updates[-1][0]
+            self.assertEqual(len(paths), 2)
+            self.assertTrue(paths[0].endswith(".png"))
+            self.assertTrue(paths[1].endswith(".svg"))
+            self.assertEqual(Path(paths[1]).read_bytes(), svg_bytes)
+        body = post.call_args.kwargs["json"]
+        self.assertNotIn("tools", body)
+        self.assertEqual(body["generationConfig"]["responseModalities"], ["TEXT", "IMAGE"])
+        self.assertEqual(body["generationConfig"]["imageConfig"]["task"], "SVG_LAYERING")
+
+    def test_nano_banana_3_hard_mask_validates_and_tags_metadata(self):
+        endpoint = GptImageEndpoint("Gemini", "https://gemini.example", "key")
+        out_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), "green").save(out_buf, format="PNG")
+        response = MagicMock(status_code=200, ok=True)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(out_buf.getvalue()).decode()}},
+        ]}}]}
+        with TemporaryDirectory() as directory, \
+                patch("h3_app.hosted_image.hosted_image_endpoint", return_value=endpoint), \
+                patch("h3_app.generation.hosted_image.RATE_LIMITERS"), \
+                patch("h3_app.generation.hosted_image.requests.post", return_value=response) as post:
+            root = Path(directory)
+            base_img = root / "base.png"
+            mask_jpg = root / "mask.jpg"
+            mask_wrong_size = root / "mask_small.png"
+            mask_black = root / "mask_black.png"
+            mask_ok = root / "mask_ok.png"
+            Image.new("RGB", (64, 64), "blue").save(base_img)
+            Image.new("RGB", (64, 64), "white").save(mask_jpg, format="JPEG")
+            Image.new("L", (32, 32), 255).save(mask_wrong_size)
+            Image.new("L", (64, 64), 0).save(mask_black)
+            mask = Image.new("L", (64, 64), 0)
+            mask.putpixel((10, 10), 255)
+            mask.save(mask_ok)
+
+            with self.assertRaisesRegex(H3Error, "lossless PNG mask"):
+                list(generate_hosted_image(NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "edit",
+                                           [str(base_img), str(mask_jpg)], SimpleNamespace(output_dir=root), task="hard_mask"))
+            with self.assertRaisesRegex(H3Error, "match Image 1"):
+                list(generate_hosted_image(NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "edit",
+                                           [str(base_img), str(mask_wrong_size)], SimpleNamespace(output_dir=root), task="hard_mask"))
+            with self.assertRaisesRegex(H3Error, "white pixel"):
+                list(generate_hosted_image(NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "edit",
+                                           [str(base_img), str(mask_black)], SimpleNamespace(output_dir=root), task="hard_mask"))
+            updates = list(generate_hosted_image(
+                NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "replace mug",
+                [str(base_img), str(mask_ok)], SimpleNamespace(output_dir=root), task="hard_mask",
+            ))
+        parts = post.call_args.kwargs["json"]["contents"][0]["parts"]
+        self.assertEqual(parts[0]["imageMetadata"], {"referenceType": "BASE_IMAGE"})
+        self.assertEqual(parts[1]["imageMetadata"], {"referenceType": "MASK"})
+        self.assertEqual(parts[2], {"text": "replace mug"})
+        self.assertEqual(len(updates[-1][0]), 1)
+
+    def test_nano_banana_3_layer_decomposition_saves_all_layers_in_order(self):
+        endpoint = GptImageEndpoint("Gemini", "https://gemini.example", "key")
+        layer_bytes = []
+        for color in ("black", "red", "green", "blue"):
+            buf = io.BytesIO()
+            Image.new("RGBA", (16, 16), color).save(buf, format="PNG")
+            layer_bytes.append(buf.getvalue())
+        response = MagicMock(status_code=200, ok=True)
+        response.json.return_value = {"candidates": [{"content": {"parts": [
+            {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(blob).decode()}}
+            for blob in layer_bytes
+        ]}}]}
+        with TemporaryDirectory() as directory, \
+                patch("h3_app.hosted_image.hosted_image_endpoint", return_value=endpoint), \
+                patch("h3_app.generation.hosted_image.RATE_LIMITERS"), \
+                patch("h3_app.generation.hosted_image.requests.post", return_value=response):
+            updates = list(generate_hosted_image(
+                NANO_BANANA, GEMINI_NANO_BANANA_3, "2K", 1, "Decompose into 4 layers", [],
+                SimpleNamespace(output_dir=Path(directory)), thinking_level="high",
+            ))
+        paths = updates[-1][0]
+        self.assertEqual(len(paths), 4)
+        self.assertEqual([Path(p).stem.rsplit("_", 1)[-1] for p in paths], ["part01", "part02", "part03", "part04"])

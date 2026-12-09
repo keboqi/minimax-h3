@@ -104,7 +104,10 @@ def file_response(
     """Serve ``path``, or 404 when it is no file."""
     if not path or not Path(path).is_file():
         raise not_found()
-    return FileResponse(path, media_type=media_type, filename=filename, headers={"Cache-Control": cache})
+    headers = {"Cache-Control": cache}
+    if Path(path).suffix.lower() == ".svg" and filename is None:
+        headers["Content-Security-Policy"] = "sandbox"
+    return FileResponse(path, media_type=media_type, filename=filename, headers=headers)
 
 COMMON_STATIC = Path(__file__).with_name("page_static")
 COMMON_STATIC_TYPES = {

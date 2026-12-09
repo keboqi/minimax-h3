@@ -173,11 +173,19 @@ class ImagePageTests(unittest.TestCase):
                                     "GPT_IMAGE_API_KEY": "mai-test"}):
             state = self.change("engine", engine="nano_banana")
             self.assertTrue(state["available"])
+            self.assertEqual(state["hosted_model"]["value"], "gemini-nano-banana-3")
             self.assertEqual(state["batch"]["maximum"], 10)
             native_choices = dict((value, label) for label, value in state["hosted_resolution"]["choices"])
             self.assertIn("$0.113", native_choices["4K"])
+            self.assertIn("$0.3402", native_choices["8K"])
             state = self.change(nano_banana__resolution="4K", nano_banana__aspect_ratio="9:16")
+            self.assertEqual((state["width"], state["height"]), (3060, 5440))
+            state = self.change(nano_banana__resolution="8K")
+            self.assertEqual((state["width"], state["height"]), (6120, 10880))
+            state = self.change(nano_banana__model_choice="gemini-nano-banana-2.1")
+            self.assertEqual(state["hosted_resolution"]["value"], "4K")
             self.assertEqual((state["width"], state["height"]), (3072, 5504))
+            self.assertIsNone(state["hosted_task"])
             state = self.change(nano_banana__model_choice="gemini-3.1-flash-lite-image",
                                 nano_banana__batch_count=10)
             choices = dict((value, label) for label, value in state["hosted_resolution"]["choices"])
@@ -213,7 +221,7 @@ class ImagePageTests(unittest.TestCase):
         self.assertEqual((state["width"], state["height"]), (4096, 1024))
         state = self.post("/references/move", **{"from": 1, "to": 0})["state"]
         self.assertEqual(state["matched_aspect_ratio"], "9:16")
-        self.assertEqual((state["width"], state["height"]), (1536, 2752))
+        self.assertEqual((state["width"], state["height"]), (1530, 2720))
         self.change("engine", engine="mai_image")
         self.change(mai_image__resolution="2K", mai_image__match_first_aspect=True)
         state = self.post("/references/move", **{"from": 1, "to": 0})["state"]
@@ -223,6 +231,73 @@ class ImagePageTests(unittest.TestCase):
         self.assertIsNone(state["match_first_aspect"])
         self.assertIsNone(state["matched_aspect_ratio"])
         self.assertEqual((state["width"], state["height"]), (2048, 2048))
+
+    def test_nano_banana_3_features_and_constraints(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test"}):
+            state = self.change("engine", engine="nano_banana")
+            self.assertEqual(state["hosted_model"]["value"], "gemini-nano-banana-3")
+            self.assertEqual(state["hosted_task"]["value"], "standard")
+            self.assertEqual(state["hosted_background"]["value"], "auto")
+            self.assertEqual(state["hosted_thinking"]["value"], "medium")
+            self.assertEqual(state["hosted_grounding"]["value"], "off")
+
+            # Direct upscale bumps 1K -> 2K, hides 1K, disables aspect/background/thinking/grounding, allows empty prompt.
+            state = self.change(nano_banana__task="upscale")
+            self.assertEqual(state["hosted_resolution"]["value"], "2K")
+            self.assertEqual([value for _, value in state["hosted_resolution"]["choices"]], ["2K", "4K", "8K"])
+            self.assertTrue(state["prompt_optional"])
+            self.assertTrue(state["aspect_disabled"])
+            self.assertTrue(state["hosted_background"]["disabled"])
+            self.assertTrue(state["hosted_thinking"]["disabled"])
+            self.assertTrue(state["hosted_grounding"]["disabled"])
+            self.assertFalse(state["readiness"]["ready"])
+            self.assertIn("Direct upscale", state["readiness"]["message"])
+            self.assertEqual(self.client.post(f"{API}/settings", json={"changes": {"nano_banana__resolution": "1K"}}).status_code, 400)
+
+            state = self.upload("photo.png", size=(64, 64))
+            self.assertTrue(state["readiness"]["ready"])
+            self.post("/generate")
+            self.finished("generate")
+            self.assertEqual(self.generated[-1]["nano_banana__task"], "upscale")
+
+            # Hard mask edit requires at least 2 references and a prompt.
+            state = self.change(nano_banana__task="hard_mask")
+            self.assertFalse(state["prompt_optional"])
+            self.assertFalse(state["aspect_disabled"])
+            self.assertFalse(state["readiness"]["ready"])
+            self.post("/prompt", prompt="Replace object")
+            self.assertIn("Image 2", self.boot_state()["readiness"]["message"])
+            state = self.upload("mask.png", size=(64, 64))
+            self.assertTrue(state["readiness"]["ready"])
+
+            # Layered SVG disables search grounding and keeps background/thinking enabled.
+            state = self.change(nano_banana__task="svg_layering", nano_banana__background="transparent",
+                                nano_banana__thinking_level="high", nano_banana__grounding="web_image")
+            self.assertTrue(state["hosted_grounding"]["disabled"])
+            self.assertFalse(state["hosted_background"]["disabled"])
+            self.assertFalse(state["hosted_thinking"]["disabled"])
+
+            # Restore resets Nano Banana 3 options back to defaults.
+            restored = self.change("restore")
+            self.assertEqual(restored["hosted_task"]["value"], "standard")
+            self.assertEqual(restored["hosted_background"]["value"], "auto")
+            self.assertEqual(restored["hosted_thinking"]["value"], "medium")
+            self.assertEqual(restored["hosted_grounding"]["value"], "off")
+
+            # SVG files are served sandboxed and rejected as raster edit inputs.
+            svg_file = self.root / "layered.svg"
+            svg_file.write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>', encoding="utf-8")
+            owner = next(iter(self.pages_owner()))
+            pages = self.page_state()
+            saved = pages.load(owner)
+            saved["results"] = [str(svg_file)]
+            pages.save(owner, saved)
+            boot = self.boot_state()
+            self.assertTrue(boot["results"]["images"][0]["svg"])
+            fetched = self.client.get(boot["results"]["images"][0]["url"])
+            self.assertEqual(fetched.status_code, 200)
+            self.assertEqual(fetched.headers.get("content-security-policy"), "sandbox")
+            self.assertEqual(self.client.post(f"{API}/references/use-result", json={"path": str(svg_file)}).status_code, 400)
 
     def test_a_qwen_preset_sets_its_sampling_and_a_change_is_counted(self):
         state = self.change(qwen__preset="Quality")

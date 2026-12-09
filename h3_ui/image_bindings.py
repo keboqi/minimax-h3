@@ -12,7 +12,9 @@ from h3_app.gpt_image import (
     gpt_image_credentials, gpt_image_max_concurrency, gpt_image_quality_choices, normalize_gpt_image_models,
 )
 from h3_app.h3_image import H3_IMAGE_OFFICIAL
-from h3_app.hosted_image import HOSTED_IMAGE_PROVIDERS
+from h3_app.hosted_image import (
+    DEFAULT_NANO_BANANA_TASK, GEMINI_NANO_BANANA_3, HOSTED_IMAGE_PROVIDERS, NANO_BANANA, is_nano_banana_3,
+)
 from .engines.controls import QUIET, bind_resolution_presets, resolution_preset_values
 from .image_controller import (
     GENERATE_ONLY_IMAGE_MODELS, IMAGE_MODELS, ImageGenerationController, draft_issue, image_mode, matched_api_aspect,
@@ -73,12 +75,43 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
     for engine, provider in HOSTED_IMAGE_PROVIDERS.items():
         model = view.hosted_fields[f"{engine}__model_choice"]
         resolution = view.hosted_fields[f"{engine}__resolution"]
-        def hosted_sizes(value, tier, provider=provider):
-            selected = value or provider.default_model
-            return gr.update(choices=provider.resolution_choices(selected),
-                             value=provider.clamp_resolution(selected, tier))
+        if engine == NANO_BANANA and "nano_banana__task" in view.hosted_fields:
+            nb_task = view.hosted_fields["nano_banana__task"]
+            nb_bg = view.hosted_fields["nano_banana__background"]
+            nb_think = view.hosted_fields["nano_banana__thinking_level"]
+            nb_ground = view.hosted_fields["nano_banana__grounding"]
+            nb_aspect = view.hosted_fields["nano_banana__aspect_ratio"]
 
-        model.change(hosted_sizes, inputs=[model, resolution], outputs=resolution, **QUIET)
+            def nano_banana_controls(value, tier, task_value, provider=provider):
+                selected = value or provider.default_model
+                nb3 = selected == GEMINI_NANO_BANANA_3
+                active_task = (task_value or DEFAULT_NANO_BANANA_TASK) if nb3 else DEFAULT_NANO_BANANA_TASK
+                upscaling = nb3 and active_task == "upscale"
+                svg = nb3 and active_task == "svg_layering"
+                return (
+                    gr.update(choices=provider.resolution_choices(selected, task=active_task),
+                              value=provider.clamp_resolution(selected, tier, task=active_task)),
+                    gr.update(visible=nb3),
+                    gr.update(visible=nb3, interactive=not upscaling),
+                    gr.update(visible=nb3, interactive=not upscaling),
+                    gr.update(visible=nb3, interactive=not (upscaling or svg)),
+                    gr.update(interactive=not upscaling),
+                )
+
+            gr.on(
+                triggers=[model.change, nb_task.change],
+                fn=nano_banana_controls,
+                inputs=[model, resolution, nb_task],
+                outputs=[resolution, nb_task, nb_bg, nb_think, nb_ground, nb_aspect],
+                **QUIET,
+            )
+        else:
+            def hosted_sizes(value, tier, provider=provider):
+                selected = value or provider.default_model
+                return gr.update(choices=provider.resolution_choices(selected),
+                                 value=provider.clamp_resolution(selected, tier))
+
+            model.change(hosted_sizes, inputs=[model, resolution], outputs=resolution, **QUIET)
 
     # As in the other engines, a chosen preset takes priority over the first image's size.
     bind_resolution_presets(
@@ -192,6 +225,14 @@ def bind_image_workspace(view, app_views, engine_views, handlers, h3, deps, demo
         if editing and engine == "flux3":
             note += (" Layout descriptions can refer to `<ref_image_0>`, `<ref_image_1>`, …; "
                      "clicking an image adds its name to Layout boxes.")
+        if is_nano_banana_3(engine, hosted_options.get("nano_banana__model_choice", "")):
+            nb_task = hosted_options.get("nano_banana__task", DEFAULT_NANO_BANANA_TASK)
+            if nb_task == "upscale":
+                note += " Direct upscale preserves each input's aspect ratio; prompt is not used."
+            elif nb_task == "svg_layering":
+                note += " Generates an editable layered SVG alongside a flattened PNG preview."
+            elif nb_task == "hard_mask":
+                note += " Image 1 is the base image; Image 2 is a matching-size PNG mask (white = edit, black = keep)."
         if not editing and paths:
             note += f" {len(paths)} saved reference(s) are inactive in Generate mode."
         if not issue and (aspect := matched_api_aspect(engine, intent, paths, hosted_options)):

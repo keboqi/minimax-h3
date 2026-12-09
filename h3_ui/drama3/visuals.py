@@ -129,6 +129,8 @@ def widescreen(engine, captured, orientation="landscape"):
     captured.update(qwen__batch_count=1, qwen__batch_edit_inputs=False, moss_image__layout="", flux3__layout="",
                     qwen__output_resolution_1k=None, qwen__output_resolution_2k=None, gpt_image__batch_count=1,
                     **{f"{name}__batch_count": 1 for name in HOSTED_IMAGE_PROVIDERS})
+    if engine == "nano_banana":
+        captured.update(nano_banana__task="standard", nano_banana__background="auto")
     width, height = _WIDESCREEN.get(engine, (1344, 768))
     _size(engine, captured, *((height, width) if orientation == "portrait" else (width, height)))
 

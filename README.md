@@ -504,9 +504,12 @@ GPT Image shows the estimated output cost for the selected quality at its
 supported canvas sizes. [OpenAI image generation cost calculator](https://developers.openai.com/api/docs/guides/image-generation#calculating-costs).
 The Image page in Studio and CPU Workshop also supports **Nano Banana** with
 `GEMINI_API_KEY` and **MAI-Image** with the primary `GPT_IMAGE_API_URL` and
-`GPT_IMAGE_API_KEY`. Nano Banana shares 10 requests per minute across its two
+`GPT_IMAGE_API_KEY`. Nano Banana shares 10 requests per minute across its three
 Gemini models. MAI-Image 2.7 and 2.7 Flash share 6 requests per minute.
-The picker shows native sizes, aspect ratios, and estimated prices. Nano Banana 2.1
+The picker shows native sizes, aspect ratios, and estimated prices. Nano Banana 3
+offers 1K, 2K, 4K and 8K alongside native alpha transparency, direct upsampling
+(2K/4K/8K), layered SVG output, hard mask-based editing, layer decomposition,
+configurable thinking levels, and Google Web/Image Search grounding. Nano Banana 2.1
 offers 1K, 2K and 4K. Gemini 3.1 Flash Lite offers 1K, and both MAI models
 offer 1K and 2K. For Foundry image edits, the selected framing is passed as
 prompt guidance. MAI estimates

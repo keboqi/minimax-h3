@@ -176,12 +176,15 @@
     const items = app.s.references;
     $("reference-count").textContent = items.length ? `${items.length} added` : "";
     $("clear-references").hidden = !items.length;
-    const drawn = JSON.stringify([items.map((item) => [item.path, item.tag]), Boolean(app.s.separate?.value), app.s.engine]);
+    const hardMask = app.s.hosted_task?.value === "hard_mask";
+    const drawn = JSON.stringify([items.map((item) => [item.path, item.tag]), Boolean(app.s.separate?.value), app.s.engine, hardMask]);
     if ($("reference-list").dataset.drawn !== drawn) $("reference-list").replaceChildren(...items.map((item, index) => h("div", {class: "pic"},
       h("img", {class: "thumb", src: item.url, alt: `Image ${index + 1}`}),
       h("div", {class: "body"},
         h("div", {class: "row tightrow"}, h("strong", {class: "small", text: `Image ${index + 1}`}),
-          index === 0 && !app.s.separate?.value ? h("span", {class: "chip good", text: "edit target"}) : null),
+          hardMask && index === 0 ? h("span", {class: "chip good", text: "base image"})
+          : hardMask && index === 1 ? h("span", {class: "chip warn", text: "mask (white = edit)"})
+          : index === 0 && !app.s.separate?.value ? h("span", {class: "chip good", text: "edit target"}) : null),
         h("span", {class: "small muted detail", text: item.detail}),
         h("div", {class: "row tightrow"},
           item.tag ? h("button", {type: "button", class: "btn compact tag", text: `+ ${item.tag}`, title: app.s.engine === "flux3" ? "Add this name to Layout boxes" : "Add this name to the prompt", onclick: () => insertTag(item.tag)}) : null,
@@ -221,7 +224,9 @@
   };
   const renderOutput = () => {
     const {preset, batch, edit_size: editSize, gpt_models: gptModels, gpt_endpoints: endpoints,
-      hosted_model: hostedModel, hosted_resolution: hostedSize, hosted_aspect_ratio: hostedRatio} = app.s;
+      hosted_model: hostedModel, hosted_resolution: hostedSize, hosted_aspect_ratio: hostedRatio,
+      hosted_task: hostedTask, hosted_background: hostedBg, hosted_thinking: hostedThinking,
+      hosted_grounding: hostedGrounding} = app.s;
     $("preset-box").hidden = !preset;
     $("no-preset").hidden = Boolean(preset || hostedModel);
     if (preset) {
@@ -239,6 +244,17 @@
     $("hosted-model-row").hidden = !hostedModel;
     if (hostedModel) {
       seg($("hosted-model"), hostedModel.choices, hostedModel.value, (value) => change("edit", {[hostedModel.name]: value}));
+    }
+    for (const [rowId, segId, field] of [
+      ["hosted-task-row", "hosted-task", hostedTask],
+      ["hosted-background-row", "hosted-background", hostedBg],
+      ["hosted-thinking-row", "hosted-thinking", hostedThinking],
+      ["hosted-grounding-row", "hosted-grounding", hostedGrounding],
+    ]) {
+      $(rowId).hidden = !field;
+      if (field) {
+        seg($(segId), field.choices, field.value, (value) => change("edit", {[field.name]: value}), {disabled: Boolean(field.disabled)});
+      }
     }
     $("gpt-endpoints-row").hidden = !endpoints;
     if (endpoints) {
@@ -273,9 +289,10 @@
     $("match-first").onchange = match ? (event) => change("edit", {[match.name]: event.target.checked}) : null;
     $("open-size").hidden = Boolean(hostedSize) || matching;
     $("open-size").textContent = restricted ? "Exact size" : "Exact size & seed";
+    const aspectDisabled = Boolean(app.s.aspect_disabled);
     if (hostedSize) {
       seg($("aspect"), hostedRatio.choices, app.s.matched_aspect_ratio || hostedRatio.value,
-        (value) => change("edit", {[hostedRatio.name]: value}), {disabled: matching});
+        (value) => change("edit", {[hostedRatio.name]: value}), {disabled: matching || aspectDisabled});
       seg($("tier"), hostedSize.choices, hostedSize.value, (value) => change("edit", {[hostedSize.name]: value}));
     } else {
       seg($("aspect"), restricted ? ratios : [...ratios, "Custom"], chosen.ratio,
@@ -287,9 +304,16 @@
     const matchNote = matching
       ? app.s.matched_aspect_ratio ? ` · ${app.s.matched_aspect_ratio} from first image` : " · add a first image to match"
       : "";
-    $("resolution").replaceChildren(h("span", {class: "mono", text: `${app.s.width} × ${app.s.height}`}),
-      h("span", {class: "muted", text: ` · ${(app.s.width * app.s.height / 1e6).toFixed(1)} MP${follows ? " · this edit follows Edit size; pick a size to override it" : ""}${matchNote}`}),
-      ...(app.s.size_note ? [h("span", {class: "muted", text: ` · ${app.s.size_note}`})] : []));
+    if (aspectDisabled && hostedSize) {
+      $("resolution").replaceChildren(
+        h("span", {class: "mono", text: `Target ${hostedSize.value}`}),
+        ...(app.s.size_note ? [h("span", {class: "muted", text: ` · ${app.s.size_note}`})] : []),
+      );
+    } else {
+      $("resolution").replaceChildren(h("span", {class: "mono", text: `${app.s.width} × ${app.s.height}`}),
+        h("span", {class: "muted", text: ` · ${(app.s.width * app.s.height / 1e6).toFixed(1)} MP${follows ? " · this edit follows Edit size; pick a size to override it" : ""}${matchNote}`}),
+        ...(app.s.size_note ? [h("span", {class: "muted", text: ` · ${app.s.size_note}`})] : []));
+    }
   };
 
   // Prompt ------------------------------------------------------------------
@@ -316,8 +340,11 @@
   };
   const renderPrompt = () => {
     const editing = app.s.editing;
-    $("prompt-label").textContent = editing ? "Edit instruction" : "Image prompt";
-    $("prompt").placeholder = editing ? "Describe what to change and what to preserve." : "Describe the image you want to create.";
+    const promptOptional = Boolean(app.s.prompt_optional);
+    $("prompt-label").textContent = promptOptional ? "Edit instruction (not used for upscale)" : editing ? "Edit instruction" : "Image prompt";
+    $("prompt").placeholder = promptOptional
+      ? "Direct upscale uses your reference images without a text prompt."
+      : editing ? "Describe what to change and what to preserve." : "Describe the image you want to create.";
     if (document.activeElement !== $("prompt") && $("prompt").value !== app.s.prompt) $("prompt").value = app.s.prompt;
     $("generate-note").hidden = editing || !app.s.guidance;
     $("generate-note").textContent = app.s.guidance;
@@ -366,15 +393,19 @@
 
   const renderReadiness = () => {
     const hasPrompt = app.s.prompt.trim().length > 0;
-    const steps = [["Prompt", hasPrompt ? "done" : "now"]];
+    const promptOptional = Boolean(app.s.prompt_optional);
+    const steps = [];
+    if (!promptOptional) steps.push(["Prompt", hasPrompt ? "done" : "now"]);
     if (app.s.editing) steps.push(["Images", app.s.references.length ? "done" : "now"]);
     $("steps").replaceChildren(...steps.map(([label, state]) => h("span", {class: `step ${state}`}, h("span", {class: "dot", "aria-hidden": "true"}), label)));
     const run = app.runs.generate;
-    const ready = app.s.readiness.ready && hasPrompt;
+    const ready = app.s.readiness.ready && (promptOptional || hasPrompt);
     $("readiness").textContent = run?.active ? "Working. You can keep editing the next run."
       : app.s.available === false ? app.s.readiness.message
-      : !hasPrompt ? "Write an image prompt or edit instruction." : app.s.readiness.message;
-    $("run-label").textContent = app.s.editing ? "Edit image" : "Generate image";
+      : !promptOptional && !hasPrompt ? "Write an image prompt or edit instruction." : app.s.readiness.message;
+    $("run-label").textContent = app.s.hosted_task?.value === "upscale"
+      ? "Upscale images"
+      : app.s.editing ? "Edit image" : "Generate image";
     $("run").disabled = !(app.boot.gpu || engine().api) || !ready || Boolean(run?.active);
     $("stop").hidden = !run?.active;
     const status = $("run-status");
@@ -411,7 +442,9 @@
     const run = app.runs.generate;
     const images = run?.active ? app.progress : app.s.results.images;
     app.take = Math.min(app.take, Math.max(0, images.length - 1));
-    seg($("takes"), Array.from({length: Math.max(1, images.length)}, (_, index) => [`Image ${index + 1}`, index]), app.take, (index) => { app.take = index; render(); });
+    seg($("takes"), Array.from({length: Math.max(1, images.length)}, (_, index) => [
+      images[index]?.svg ? `SVG ${index + 1}` : `Image ${index + 1}`, index,
+    ]), app.take, (index) => { app.take = index; render(); });
     const current = images[app.take];
     const picture = $("result-image");
     if (current && (picture.dataset.path !== current.path || picture.getAttribute("src") !== current.url)) {
@@ -430,7 +463,7 @@
     renderReview(run?.active ? null : current);
     $("download").hidden = !current;
     if (current) { $("download").href = `${current.url}&download=true`; $("download").download = current.name; }
-    $("use-result").hidden = !current || run?.active || app.s.generate_only;
+    $("use-result").hidden = !current || Boolean(current.svg) || run?.active || app.s.generate_only;
     const used = app.s.results.settings || "Settings used will appear with the generated result.";
     if ($("settings-used").dataset.html !== used) { $("settings-used").innerHTML = used; $("settings-used").dataset.html = used; }
   };
@@ -440,7 +473,10 @@
     const follows = editSize && editSize.value !== editSize.choices[editSize.choices.length - 1][1];
     const count = batch ? batch.value : 1;
     const modelsText = gptModels ? (gptModels.value || []).join(", ") : app.s.hosted_model?.value;
-    $("summary").textContent = [engine().label, preset?.value, modelsText, follows ? editSize.value : `${app.s.width} × ${app.s.height}`,
+    const sizeLabel = app.s.aspect_disabled && app.s.hosted_resolution
+      ? `Target ${app.s.hosted_resolution.value}`
+      : follows ? editSize.value : `${app.s.width} × ${app.s.height}`;
+    $("summary").textContent = [engine().label, preset?.value, modelsText, sizeLabel,
       `${count} ${count === 1 ? "image" : "images"}`].filter(Boolean).join(" · ");
     const chips = [editing ? `Edit · ${app.s.references.length} ${app.s.references.length === 1 ? "image" : "images"}` : "Generate"];
     if (app.s.engine === "gpt_image") {
@@ -449,6 +485,18 @@
         chips.push(endpoints.choices.filter(([, id]) => endpoints.value.includes(id)).map(([label]) => label).join(" + "));
       }
       chips.push(`Max ${batch ? batch.maximum : 2} concurrent`);
+    } else if (app.s.hosted_task) {
+      const choiceLabel = (field) => field?.choices?.find(([, val]) => val === field.value)?.[0] || field?.value;
+      if (app.s.hosted_task.value !== "standard") chips.push(choiceLabel(app.s.hosted_task));
+      if (!app.s.hosted_background?.disabled && app.s.hosted_background?.value && app.s.hosted_background.value !== "auto") {
+        chips.push(`${choiceLabel(app.s.hosted_background)} background`);
+      }
+      if (!app.s.hosted_thinking?.disabled && app.s.hosted_thinking?.value && app.s.hosted_thinking.value !== "medium") {
+        chips.push(`Thinking ${choiceLabel(app.s.hosted_thinking)}`);
+      }
+      if (!app.s.hosted_grounding?.disabled && app.s.hosted_grounding?.value && app.s.hosted_grounding.value !== "off") {
+        chips.push(choiceLabel(app.s.hosted_grounding));
+      }
     } else if (!app.s.hosted_model) {
       chips.push(app.s.seed === -1 ? "Random seed" : `Seed ${app.s.seed}`);
     }

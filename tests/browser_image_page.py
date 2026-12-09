@@ -62,6 +62,15 @@ def run():
             elif "nano_banana__match_first_aspect" in changes:
                 state["match_first_aspect"]["value"] = changes["nano_banana__match_first_aspect"]
                 state.update(matched_aspect_ratio="9:16", width=768, height=1376)
+            elif "nano_banana__task" in changes:
+                task = changes["nano_banana__task"]
+                state["hosted_task"]["value"] = task
+                upscaling = task == "upscale"
+                state.update(prompt_optional=upscaling, aspect_disabled=upscaling,
+                             size_note="Preserves each input image's aspect ratio." if upscaling else "")
+                state["hosted_background"]["disabled"] = upscaling
+                state["hosted_thinking"]["disabled"] = upscaling
+                state["hosted_grounding"]["disabled"] = upscaling or task == "svg_layering"
             request.fulfill(json={"state": state, "runs": {}})
         elif path == "/image/api/empty":
             writes.append("empty")
@@ -204,6 +213,41 @@ def run():
         expect(page.locator("#resolution")).to_contain_text("768 × 1376")
         expect(page.locator("#resolution")).to_contain_text("9:16 from first image")
         expect(portrait).to_be_disabled()
+        state.update(
+            prompt="", editing=True, mode="Image edit",
+            references=[
+                {"path": "base.png", "url": "/fixture/0.png", "detail": "base.png", "tag": None},
+                {"path": "mask.png", "url": "/fixture/1.png", "detail": "mask.png", "tag": None},
+            ],
+            hosted_model={"name": "nano_banana__model_choice", "value": "gemini-nano-banana-3",
+                          "choices": [["gemini-nano-banana-3", "gemini-nano-banana-3"]]},
+            hosted_resolution={"name": "nano_banana__resolution", "value": "4K",
+                               "choices": [["2K · ~$0.0504/image", "2K"], ["4K · ~$0.113/image", "4K"], ["8K · ~$0.3402/image", "8K"]]},
+            hosted_task={"name": "nano_banana__task", "value": "standard",
+                         "choices": [["Standard", "standard"], ["Direct upscale", "upscale"], ["Layered SVG", "svg_layering"], ["Hard mask edit", "hard_mask"]]},
+            hosted_background={"name": "nano_banana__background", "value": "auto", "disabled": False,
+                               "choices": [["Auto", "auto"], ["Transparent", "transparent"], ["Opaque", "opaque"]]},
+            hosted_thinking={"name": "nano_banana__thinking_level", "value": "medium", "disabled": False,
+                             "choices": [["Minimal", "minimal"], ["Medium", "medium"], ["High", "high"]]},
+            hosted_grounding={"name": "nano_banana__grounding", "value": "off", "disabled": False,
+                              "choices": [["Off", "off"], ["Web search", "web"], ["Web + Image", "web_image"]]},
+            match_first_aspect=None, matched_aspect_ratio=None,
+            results={"images": [
+                {"path": "preview.png", "name": "preview.png", "url": "/fixture/0.png", "svg": False},
+                {"path": "layered.svg", "name": "layered.svg", "url": "/fixture/1.png", "svg": True},
+            ], "settings": ""},
+        )
+        page.reload()
+        page.get_by_role("group", name="Nano Banana 3 task").get_by_role("button", name="Direct upscale").click()
+        expect(page.locator("#run")).to_be_enabled()
+        expect(page.locator("#run-label")).to_have_text("Upscale images")
+        expect(page.locator("#resolution")).to_contain_text("Target 4K")
+        expect(page.get_by_role("group", name="Background").get_by_role("button", name="Transparent")).to_be_disabled()
+        page.get_by_role("group", name="Nano Banana 3 task").get_by_role("button", name="Hard mask edit").click()
+        expect(page.locator("#reference-list")).to_contain_text("base image")
+        expect(page.locator("#reference-list")).to_contain_text("mask (white = edit)")
+        page.get_by_role("button", name="SVG 2", exact=True).click()
+        expect(page.locator("#use-result")).to_be_hidden()
         assert not errors, errors
         browser.close()
     print("Image page: toolbar layout, delayed draft saves, model switching, preview pixels and Empty passed.")
